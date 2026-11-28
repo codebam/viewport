@@ -97,6 +97,114 @@ function floatGapsOf(workspace) {
   };
 }
 
+/* How much of a window falls inside its output or layout cell.
+ *
+ * A scrolled strip pushes columns past the edge, and `overflow: hidden`
+ * does not help: it bounds what the *shell* paints, and the window is a real
+ * Wayland surface the compositor draws itself. Left unclipped, a column
+ * scrolled off the left of one monitor appears on the monitor beside it.
+ * In the overview a window is bounded by its thumbnail, not by the output.
+ * In solar's Lagrange field it is bounded by the monitor it was parked on,
+ * which is not the one showing its workspace — clipped against that, a
+ * parked window would be cropped away entirely. */
+function clipAreaFor(id, view) {
+  const specialOutput = view.special
+    ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
+  const cell = view.overview?.cell ?? view.solar?.cell ?? specialOutput;
+  if (cell) {
+    const r = measureOf(cell);
+    return {
+      left: r.left, top: r.top,
+      right: r.left + r.width, bottom: r.top + r.height,
+    };
+  }
+  return isFloating(id)
+    ? windowsAreaOf(workspaceOf(id))
+    : windowsContentAreaOf(workspaceOf(id));
+}
+
+/* Intersect on screen, where the window is drawn — with a scale in effect
+ * the measured rect is much smaller than the window's real size, so
+ * intersecting the real size against screen coordinates would clip almost
+ * everything away and, at zero width, hide the window entirely.
+ *
+ * The result is then converted back into the window's own coordinates,
+ * which is the space the compositor expects and the only one that means
+ * anything to the client's buffer. Measured against the inset rect and
+ * inwards again at the output edge so a clip never hands back overhang. */
+function intersectClipRect(inset, box, scale, area) {
+  if (!area) return null;
+  const left = Math.max(inset.left, Math.ceil(area.left));
+  const top = Math.max(inset.top, Math.ceil(area.top));
+  const right = Math.min(inset.right, Math.floor(area.right));
+  const bottom = Math.min(inset.bottom, Math.floor(area.bottom));
+
+  return {
+    x: Math.round(box.x + (left - inset.left) / scale),
+    y: Math.round(box.y + (top - inset.top) / scale),
+    width: Math.max(0, Math.round((right - left) / scale)),
+    height: Math.max(0, Math.round((bottom - top) / scale)),
+  };
+}
+
+/* The frame the shell drew around a lifted window, so the compositor can
+ * draw that piece of the shell above the windows underneath it.
+ *
+ * Everything the shell paints is under every client surface — the windows
+ * are holes in one buffer — so a border that falls inside another window's
+ * hole is covered by that client. Bounded by the output area because
+ * `.desktop` is `overflow: hidden` while getBoundingClientRect measures the
+ * unclipped element: reporting a frame reaching onto a neighbouring monitor
+ * would lift that monitor's desktop pixels above its own windows. */
+function liftedFrameRect(view, area) {
+  const frameEl = view.el ? measureOf(view.el) : null;
+  if (!frameEl) return null;
+  const frame = {
+    x: Math.round(frameEl.left),
+    y: Math.round(frameEl.top),
+    width: Math.round(frameEl.width),
+    height: Math.round(frameEl.height),
+  };
+  if (!area) return frame;
+  const left = Math.max(frame.x, Math.round(area.left));
+  const top = Math.max(frame.y, Math.round(area.top));
+  const right = Math.min(frame.x + frame.width, Math.round(area.right));
+  const bottom = Math.min(frame.y + frame.height, Math.round(area.bottom));
+  return right > left && bottom > top
+    ? { x: left, y: top, width: right - left, height: bottom - top }
+    : null;
+}
+
+/* Smart radius and workspace appearance rules: whether this window is being
+ * drawn square and borderless. The stylesheet rounds the frame and the
+ * compositor crops the client, so the compositor has to be told what CSS
+ * decided via `square`. A workspace's `decorate: false` implies no border
+ * while rounding stays its own `no_rounding` rule. Applied before the
+ * unchanged-geometry early return so a rule change updates classes even when
+ * the rect does not move. */
+function applyWorkspaceAppearance(id, view) {
+  const workspace = workspaceOf(id);
+  const wsAppearance = workspaceRule(workspace);
+  const wsBare = wsAppearance.decorate === false;
+  const wsNoBorder = wsBare || wsAppearance.no_border === true;
+  const wsNoRounding = wsAppearance.no_rounding === true;
+  if (view.el) {
+    view.el.classList.toggle('ws-no-border', wsNoBorder);
+    view.el.classList.toggle('ws-no-rounding', wsNoRounding);
+  }
+  return !overviewActive
+    && (wsNoRounding || (smartRadius() && singleWindowOn(workspace)));
+}
+
+function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
+  const prev = view.box;
+  return Boolean(prev) && prev.x === box.x && prev.y === box.y
+    && prev.width === box.width && prev.height === box.height
+    && prev.scale === scale && sameBox(view.clip, clip)
+    && sameBox(view.frame, frame) && view.reportedFloating === floating
+    && view.reportedSquare === square;
+}
+
 /* Returns whether a view.layout was sent, which is what pumpGeometry() reads
    to decide the layout is still moving. Every path answers that one question:
    a window that vanished, one measured at zero size and one that has not moved
@@ -106,36 +214,14 @@ function reportGeometry(id) {
   if (!view) return false;
 
   const rect = measureOf(view.viewport);
-  /* In the overview the element is inside a scaled container, so the measured
-     rect is where it appears but not the size the client should be. The
-     compositor is told the real size and the factor to draw it at.
-
-     The solar layout's outer orbit does the same thing for the same reason: a
-     cold window keeps the size of a warm one and is merely drawn small, so
-     that a focus change — which reshuffles every orbit on the workspace — does
-     not reconfigure half the clients on it. See solar.js. */
-  /* A layout may already scale the window (overview thumbnails, solar's
-     orbits, the canvas plane); an entrance scales on top of that, so the two
-     multiply. The compositor is told the product for the same reason the
-     measured rectangle is the transformed one. */
+  /* A layout may scale the window (overview thumbnails, solar's outer orbits,
+     the canvas plane); an entrance scales on top of that, so the two multiply.
+     The compositor is told the real client size and the product scale. */
   const layoutScale = view.overview?.scale ?? view.solar?.scale
     ?? view.canvas?.scale ?? 1;
   const scale = layoutScale * (view.entrance?.scale ?? 1);
-  /* The whole device pixels *inside* the measured rect, rather than the ones
-     nearest its edges.
-
-     Layout is fractional and a hole is not: a column 1671.4 pixels wide starts
-     somewhere in the middle of a pixel, and rounding to nearest moves the hole
-     half a pixel either way. Half of the time that is outwards, and the
-     compositor then draws the client over the pixel the page painted the
-     border into — which is invisible with a 2px border, where one pixel
-     survives, and is the whole border when it is 1px wide. Rounding inwards
-     can only ever leave a sliver of the frame showing, and the frame is what
-     is drawn underneath anyway.
-
-     Sizes stay divided by the thumbnail scale: the compositor is told the size
-     the *client* should be, which is the on-screen rectangle only when it is
-     being drawn at full size. */
+  /* Whole device pixels *inside* the measured rect (rounding inwards so the
+     client never covers a 1px frame border); sizes stay divided by scale. */
   const inset = {
     left: Math.ceil(rect.left),
     top: Math.ceil(rect.top),
@@ -150,14 +236,9 @@ function reportGeometry(id) {
   };
 
   if (box.width <= 0 || box.height <= 0) {
-    /* Only on the visible-to-invisible edge, exactly as the hide path in
-       relayoutAll guards: `view.box` is the last state reported to the
-       compositor, so a window that has never been visible has nothing to
-       retract and one already retracted must not say it again. Without this
-       the early return re-sent the same message on every pump frame — an
-       unhidden view measuring zero emits up to sixty identical messages per
-       pump bout — and it is the edge, not the state, the compositor needs to
-       hear about. */
+    /* Only on the visible-to-invisible edge, matching the hide path in
+       syncViewsState: `view.box` is the last state reported to the compositor,
+       so a zero-rect view emits the retraction once instead of every frame. */
     if (view.box !== null) {
       view.box = null;
       send({ type: 'view.visible', id, visible: false });
@@ -166,149 +247,17 @@ function reportGeometry(id) {
     return false;
   }
 
-  /* How much of the window falls inside its output.
-   *
-   * A scrolled strip pushes columns past the edge, and `overflow: hidden`
-   * does not help: it bounds what the *shell* paints, and the window is a real
-   * Wayland surface the compositor draws itself. Left unclipped, a column
-   * scrolled off the left of one monitor appears on the monitor beside it. The
-   * compositor crops the surface to this rect. */
-  /* In the overview a window is bounded by its thumbnail, not by the output.
-     In solar's Lagrange field it is bounded by the monitor it was parked on,
-     which is not the one showing its workspace — clipped against that, a
-     parked window would be cropped away entirely. */
-  /* Lifted: above the windows it overlaps, rather than merely somewhere on the
-     workspace. Floating is the usual reason and solar's sun is the other one —
-     it sits over its own orbits by design, and its border falls inside their
-     holes exactly as a dialog's falls inside the window beneath it. The
-     canvas's focused window is the third: windows on a plane overlap freely,
-     so the one being typed into has to be the one in front. */
+  /* Lifted: floating windows, solar's sun, or the canvas's focused window.
+     Forwarded as `floating` so the compositor raises it into the upper band. */
   const lifted = isFloating(id) || view.solar?.lift === true
     || view.canvas?.lift === true;
-
-  const specialOutput = view.special
-    ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
-  const cell = view.overview?.cell ?? view.solar?.cell ?? specialOutput;
-  const area = cell
-    ? (() => {
-      const r = measureOf(cell);
-      return { left: r.left, top: r.top,
-        right: r.left + r.width, bottom: r.top + r.height };
-    })()
-    : (isFloating(id) ? windowsAreaOf(workspaceOf(id))
-      : windowsContentAreaOf(workspaceOf(id)));
-  let clip = null;
-  if (area) {
-    /* Intersect on screen, where the window is drawn — with a scale in effect
-       the measured rect is much smaller than the window's real size, so
-       intersecting the real size against screen coordinates would clip almost
-       everything away and, at zero width, hide the window entirely.
-
-       The result is then converted back into the window's own coordinates,
-       which is the space the compositor expects and the only one that means
-       anything to the client's buffer. */
-    /* Against the inset rect, not the measured one, and inwards again at the
-       output edge for the same reason: a clip that reaches half a pixel past
-       the hole hands the overhang straight back. */
-    const left = Math.max(inset.left, Math.ceil(area.left));
-    const top = Math.max(inset.top, Math.ceil(area.top));
-    const right = Math.min(inset.right, Math.floor(area.right));
-    const bottom = Math.min(inset.bottom, Math.floor(area.bottom));
-
-    clip = {
-      x: Math.round(box.x + (left - inset.left) / scale),
-      y: Math.round(box.y + (top - inset.top) / scale),
-      width: Math.max(0, Math.round((right - left) / scale)),
-      height: Math.max(0, Math.round((bottom - top) / scale)),
-    };
-  }
-
-  /* The frame the shell drew around a floating window, so the compositor can
-     draw that piece of the shell above the windows underneath it.
-     
-     Everything the shell paints is under every client surface — the windows
-     are holes in one buffer — so a border that falls inside another window's
-     hole is covered by that client. A tiled border never does: it sits in the
-     gap between two windows, where there is no surface to hide it. A floating
-     window is the case where it does, every time. */
-  /* Bounded by the output, exactly as the clip above is, and for a sharper
-     reason than tidiness.
-
-     `.desktop` is `overflow: hidden`, so the page never paints a window's
-     frame past the edge of the monitor it is on — but getBoundingClientRect
-     measures the element, not what was painted of it, so a window dragged
-     towards the next screen measures a frame that reaches onto it. The
-     compositor takes that rectangle and draws *the shell's pixels there* above
-     the windows. On the neighbouring monitor those pixels are that monitor's
-     own desktop, borders and all, which is how dragging a window off the right
-     of DP-1 put a strip of DP-2's window frames over DP-2's windows.
-
-     So the frame reported is the frame drawn: intersected with the area, and
-     dropped when nothing of it is left. */
-  const frameEl = lifted && view.el ? measureOf(view.el) : null;
-  let frame = frameEl
-    ? {
-      x: Math.round(frameEl.left),
-      y: Math.round(frameEl.top),
-      width: Math.round(frameEl.width),
-      height: Math.round(frameEl.height),
-    }
-    : null;
-  if (frame && area) {
-    const left = Math.max(frame.x, Math.round(area.left));
-    const top = Math.max(frame.y, Math.round(area.top));
-    const right = Math.min(frame.x + frame.width, Math.round(area.right));
-    const bottom = Math.min(frame.y + frame.height, Math.round(area.bottom));
-    frame = right > left && bottom > top
-      ? { x: left, y: top, width: right - left, height: bottom - top }
-      : null;
-  }
-
-  /* Stacking is the compositor's — the space it keeps is what it draws from
-     and what it tests a click against — and floating is the one thing about a
-     window's stacking that only the shell knows. Without it a click on a tiled
-     window raises that window over the dialog sitting on top of it.
-
-     The compositor offers exactly two bands — restack() raises everything
-     marked floating above everything else and stops there — so this is also
-     how solar keeps its sun in front: the sun is lifted, the orbits are not,
-     and the one window being typed into is never occluded. */
+  const area = clipAreaFor(id, view);
+  const clip = intersectClipRect(inset, box, scale, area);
+  const frame = lifted ? liftedFrameRect(view, area) : null;
   const floating = lifted;
+  const square = applyWorkspaceAppearance(id, view);
 
-  /* Smart radius: whether this window is being drawn square. The stylesheet
-     rounds the frame and the compositor crops the client, so the second has to
-     be told what the first decided — the class above is CSS, and CSS is not
-     something the compositor can read. */
-  /* A workspace's no_border / no_rounding rules override the global border and
-     radius for the windows on it, and its `decorate` rule is the umbrella over
-     them the way it is in Hyprland: no decorations means no border (shadows and
-     groupbars are not drawn by this shell), while rounding stays its own rule.
-     The frame is CSS, so the classes do the drawing; no_rounding also has to
-     reach the compositor as `square` — the same channel the smart radius uses —
-     or the client would be cropped round inside a square frame. Applied before
-     the unchanged-geometry early return below so a rule change reaches the
-     classes even when the rect does not move. */
-  const wsAppearance = workspaceRule(workspaceOf(id));
-  const wsBare = wsAppearance.decorate === false;
-  const wsNoBorder = wsBare || wsAppearance.no_border === true;
-  const wsNoRounding = wsAppearance.no_rounding === true;
-  if (view.el) {
-    view.el.classList.toggle('ws-no-border', wsNoBorder);
-    view.el.classList.toggle('ws-no-rounding', wsNoRounding);
-  }
-  const square = !overviewActive
-    && (wsNoRounding || (smartRadius() && singleWindowOn(workspaceOf(id))));
-
-  const prev = view.box;
-  const prevClip = view.clip;
-  const prevFrame = view.frame;
-  const prevFloating = view.reportedFloating;
-  const prevSquare = view.reportedSquare;
-  if (prev && prev.x === box.x && prev.y === box.y &&
-      prev.width === box.width && prev.height === box.height &&
-      prev.scale === scale && sameBox(prevClip, clip) &&
-      sameBox(prevFrame, frame) && prevFloating === floating &&
-      prevSquare === square) {
+  if (sameReportedGeometry(view, box, scale, clip, frame, floating, square)) {
     return false;
   }
 
@@ -324,9 +273,6 @@ function reportGeometry(id) {
   if (frame) message.frame = frame;
   if (floating) message.floating = true;
   if (square) message.square = true;
-  /* Anything that gets past the comparison above differs, so this goes out
-     unconditionally — including the case where the scale alone changed, which
-     is worth a message even though the rect did not move. */
   send(message);
   vpdbg('layout', { id, x: box.x, y: box.y, w: box.width, h: box.height,
     scale, clip, floating, square });
@@ -1051,25 +997,7 @@ registerBuiltinLayout('canvas', {
 const lastWorkspacesByOutput = new Map();
 let arrivalDirections = new Map();
 
-function relayoutAll() {
-  /* The overview is a grid of the outputs. With none left there is nothing to
-     draw it on and the assignment below would divide by zero; clear it and
-     tell the compositor, or input stays routed to a shell page that is gone. */
-  if (outputs.size === 0 && overviewActive) {
-    overviewActive = false;
-    clearOverviewState();
-    send({ type: 'shell.overview', active: false });
-  }
-
-  syncGestureCapture();
-  /* A dynamic tiling mode derives the shape from which windows are open, so
-     the tree may be out of date before anything is measured. Cheap when
-     nothing changed: it compares the window set against what it last built
-     for and returns. */
-  arrangeAll();
-
-  const modesInUse = new Set([...outputs.values()].map(
-    (output) => layoutModeOf(output.workspace)));
+function prepareLayoutPlans(modesInUse) {
   for (const [name, descriptor] of layoutRegistry) {
     if (overviewActive || !modesInUse.has(name) || descriptor.builtin) {
       descriptor.clear(layoutContext());
@@ -1084,27 +1012,28 @@ function relayoutAll() {
       }
     }
   }
+  return layoutPlans;
+}
 
-  /* Where everything was, before the tree is thrown away and rebuilt.
-     Not while a gesture is running: a window under the hand is not animated
-     from where it was a delta ago — see flipFrom's call site below — so the
-     measurement would be a forced layout per window per frame for a slide
-     nothing is going to play. */
+/* Where everything was, before the tree is thrown away and rebuilt.
+ * Not while a gesture is running: a window under the hand is not animated
+ * from where it was a delta ago, so measuring would force a layout per
+ * window per frame for a slide nothing is going to play. */
+function captureFlipSnapshot() {
   const before = new Map();
   if (!isGesturing()) {
     for (const [id, view] of views) {
       if (!view.el.hidden) before.set(id, view.el.getBoundingClientRect());
     }
   }
+  return before;
+}
 
-  /* workspace -> output showing it. A workspace appears at most once. */
-  const shown = new Map();
-  for (const [name, output] of outputs) shown.set(output.workspace, name);
-
-  /* Which outputs changed workspace since the last relayout, and which way
-     the new one came from: higher numbers slide in from the right, lower from
-     the left, which is the order a workspace strip implies. A relayout that
-     is not a switch leaves the map empty and nothing slides. */
+/* Which outputs changed workspace since the last relayout, and which way
+ * the new one came from: higher numbers slide in from the right, lower from
+ * the left, which is the order a workspace strip implies. A relayout that
+ * is not a switch leaves the map empty and nothing slides. */
+function updateArrivalDirections() {
   const directions = new Map();
   for (const [name, output] of outputs) {
     const previous = lastWorkspacesByOutput.get(name);
@@ -1114,265 +1043,165 @@ function relayoutAll() {
     lastWorkspacesByOutput.set(name, output.workspace);
   }
   arrivalDirections = directions;
+}
 
-  /* Render first, then decide what is visible. Which windows are on screen is
-     now a result of rendering rather than something knowable in advance: a
-     collapsed tab, or a column scrolled off the strip, is on its workspace and
-     still not shown. */
-  renderedIds = new Set();
-  /* The groups are about to be rendered again; keep only this pass's
-     elements — see groupAtPoint. */
-  if (typeof resetGroupElements === 'function') resetGroupElements();
-
-  if (overviewActive) {
-    clearOverviewState();
+/* Floating windows are positioned rather than laid out, so they are appended
+ * after the tree and take their rect from their own record. Skipped during
+ * overview (thumbnails place their own) and on layouts that absorb floating
+ * windows (canvas places every window on its plane). */
+function placeFloatingWindows(output, descriptor) {
+  if (overviewActive || descriptor.absorbsFloating) return;
+  for (const [id, floating, view] of floatingEntries()) {
+    if (floating.workspace !== output.workspace || isMinimized(id)) continue;
+    view.el.classList.add('floating');
+    output.windowsEl.append(view.el);
+    renderedIds.add(id);
+    if (isFullscreen(id) || isMaximized(id)) continue; // covering state wins
+    Object.assign(view.el.style, {
+      left: `${floating.x}px`,
+      top: `${floating.y}px`,
+      width: `${floating.width}px`,
+      height: `${floating.height}px`,
+      maxWidth: '',
+      maxHeight: '',
+      minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
+      minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
+      flexGrow: '',
+    });
   }
-  const assignment = overviewActive ? overviewAssignment() : null;
+}
 
-  for (const [name, output] of outputs) {
-    const root = workspaces.get(output.workspace);
-    const mode = layoutModeOf(output.workspace);
-    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
-    const workspaceGaps = workspaceRule(output.workspace).gaps ?? {};
-    for (const [field, property] of [['inner', '--gap'], ['outer', '--gap-outer']]) {
-      if (Number.isFinite(workspaceGaps[field])) {
-        output.windowsEl.style.setProperty(property, `${workspaceGaps[field]}px`);
-      } else {
-        output.windowsEl.style.removeProperty(property);
-      }
+/* Scratchpads and pinned windows are output-owned overlays, not members of
+ * the numbered workspace or any layout model. */
+function placeSpecialWindows(name, output) {
+  if (overviewActive) return;
+  for (const [id, floating, view] of specialEntries()) {
+    if (view.specialOutput !== name || view.specialHidden) continue;
+    view.canvas = null;
+    view.el.classList.remove('plane', 'front');
+    view.el.classList.add('floating');
+    output.windowsEl.append(view.el);
+    renderedIds.add(id);
+    Object.assign(view.el.style, {
+      left: `${floating.x}px`, top: `${floating.y}px`,
+      width: `${floating.width}px`, height: `${floating.height}px`,
+      minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
+      minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
+      flexGrow: '',
+    });
+  }
+}
+
+function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
+  const root = workspaces.get(output.workspace);
+  const mode = layoutModeOf(output.workspace);
+  const workspaceGaps = workspaceRule(output.workspace).gaps ?? {};
+  for (const [field, property] of [['inner', '--gap'], ['outer', '--gap-outer']]) {
+    if (Number.isFinite(workspaceGaps[field])) {
+      output.windowsEl.style.setProperty(property, `${workspaceGaps[field]}px`);
+    } else {
+      output.windowsEl.style.removeProperty(property);
     }
-    renderingWorkspace = output.workspace;
-    /* Only one output shows the overview: a window element exists once in the
-       DOM, so two grids would fight over the same windows and the second would
-       simply steal them. The others go blank for the duration. */
-    const rendered = overviewActive
-      ? renderOverview(output, assignment.get(name) ?? [])
-      : descriptor.render(layoutContext(output, root, layoutPlans.get(mode) ?? null));
-    renderingWorkspace = null;
+  }
+  renderingWorkspace = output.workspace;
+  /* Only one output shows the overview: a window element exists once in the
+     DOM, so two grids would fight over the same windows and the second would
+     simply steal them. The others go blank for the duration. */
+  const rendered = overviewActive
+    ? renderOverview(output, assignment.get(name) ?? [])
+    : descriptor.render(layoutContext(output, root, layoutPlans.get(mode) ?? null));
+  renderingWorkspace = null;
 
-    output.windowsEl.replaceChildren();
-    for (const name of layoutRegistry.keys()) {
-      output.windowsEl.classList.toggle(name, name === mode);
-    }
-    /* Everything this output draws follows the hand directly while a gesture
-       is running. The dragged window has a class of its own and has had one
-       for as long as dragging has worked; this is for the windows it is not.
-       Panning the canvas moves every window on the plane, and a resize drag
-       moves the neighbour the divider is being taken from — both of those
-       were easing toward the pointer over the animation duration, which is
-       the whole plane sliding along behind the cursor. */
-    output.windowsEl.classList.toggle('gesture', isGesturing());
-    /* Smart gaps: a lone window on the workspace drops the inner gap, and the
-       CSS padding has to match what edgeGapPx() (used by the layout math)
-       computes, or the drawn edge and the measured one drift apart. */
-    output.windowsEl.classList.toggle('smart-single',
-      (workspaceRule(output.workspace).gaps?.smart ?? gapsSmart)
-        && singleWindowOn(output.workspace));
-    /* Smart radius: the same lone window, drawn square. A separate class from
-       the one above because the two settings can be set apart — and off in the
-       overview, where the windows are thumbnails whose corners are the
-       thumbnail's, not the desktop's. */
-    output.windowsEl.classList.toggle('smart-square',
-      !overviewActive && smartRadius() && singleWindowOn(output.workspace));
-    if (rendered) output.windowsEl.append(rendered);
+  output.windowsEl.replaceChildren();
+  for (const layoutName of layoutRegistry.keys()) {
+    output.windowsEl.classList.toggle(layoutName, layoutName === mode);
+  }
+  /* Everything this output draws follows the hand directly while a gesture
+     is running (canvas pan, divider resize neighbour). */
+  output.windowsEl.classList.toggle('gesture', isGesturing());
+  /* Smart gaps: a lone window on the workspace drops the inner gap, matching
+     what edgeGapPx() computes so drawn and measured edges stay aligned. */
+  output.windowsEl.classList.toggle('smart-single',
+    (workspaceRule(output.workspace).gaps?.smart ?? gapsSmart)
+      && singleWindowOn(output.workspace));
+  /* Smart radius: the same lone window drawn square; off in overview where
+     windows are thumbnails. */
+  output.windowsEl.classList.toggle('smart-square',
+    !overviewActive && smartRadius() && singleWindowOn(output.workspace));
+  if (rendered) output.windowsEl.append(rendered);
 
-    /* Floating windows are positioned rather than laid out, so they are
-       appended after the tree and take their rect from their own record. CSS
-       lifts them above the tiled windows; the compositor stacks the real
-       surfaces to match when it is told their new rects. */
-    for (const [id, floating, view] of floatingEntries()) {
-      if (overviewActive) break; // thumbnails place their own
-      /* And the canvas places its own, floating included: on a plane every
-         window is placed by hand at a rectangle of its own, so there is nothing
-         for "floating" to mean and nothing here to add. Writing the rect again
-         would nail the window to the screen — the rect is in screen
-         coordinates, so the window would sit still while the plane panned
-         underneath it. */
-      if (descriptor.absorbsFloating) break;
-      if (floating.workspace !== output.workspace || isMinimized(id)) continue;
-      view.el.classList.add('floating');
+  placeFloatingWindows(output, descriptor);
+
+  /* Keep a maximized tiled window out of layout-specific transformed
+     containers. A scrolling strip or canvas plane would otherwise become
+     its containing block and maximize only inside the translated content. */
+  const maximizedId = maximizedOn(output.workspace);
+  if (!overviewActive && maximizedId !== null && !isFullscreen(maximizedId)
+      && !isMinimized(maximizedId)) {
+    const view = views.get(maximizedId);
+    if (view) {
       output.windowsEl.append(view.el);
-      renderedIds.add(id);
-      if (isFullscreen(id) || isMaximized(id)) continue; // covering state wins
-      Object.assign(view.el.style, {
-        left: `${floating.x}px`,
-        top: `${floating.y}px`,
-        width: `${floating.width}px`,
-        height: `${floating.height}px`,
-        maxWidth: '',
-        maxHeight: '',
-        minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
-        minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
-        flexGrow: '',
-      });
+      renderedIds.add(maximizedId);
     }
-
-    /* Keep a maximized tiled window out of layout-specific transformed
-       containers. A scrolling strip or canvas plane would otherwise become
-       its containing block and maximize only inside the translated content. */
-    const maximizedId = maximizedOn(output.workspace);
-    if (!overviewActive && maximizedId !== null && !isFullscreen(maximizedId)
-        && !isMinimized(maximizedId)) {
-      const view = views.get(maximizedId);
-      if (view) {
-        output.windowsEl.append(view.el);
-        renderedIds.add(maximizedId);
-      }
-    }
-
-    /* Scratchpads and pinned windows are output-owned overlays, not members of
-       the numbered workspace or any layout model. */
-    if (!overviewActive) {
-      for (const [id, floating, view] of specialEntries()) {
-        if (view.specialOutput !== name || view.specialHidden) continue;
-        view.canvas = null;
-        view.el.classList.remove('plane', 'front');
-        view.el.classList.add('floating');
-        output.windowsEl.append(view.el);
-        renderedIds.add(id);
-        Object.assign(view.el.style, {
-          left: `${floating.x}px`, top: `${floating.y}px`,
-          width: `${floating.width}px`, height: `${floating.height}px`,
-          minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
-          minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
-          flexGrow: '',
-        });
-      }
-    }
-
-    /* A monitor holding another workspace's Lagrange field has nothing of its
-       own on it and is not empty, so the placeholder is answered by what was
-       drawn rather than by whose workspace it was. */
-    const layoutContent = typeof descriptor.content === 'function'
-      ? descriptor.content(layoutContext(output, root, layoutPlans.get(mode) ?? null)) : 0;
-    const specialContent = [...specialEntries()].some(([id, , view]) =>
-      view.specialOutput === name && !view.specialHidden && renderedIds.has(id));
-    output.emptyEl.hidden = idsOf(output.workspace).length > 0
-      || layoutContent > 0 || specialContent;
-
-    /* A fullscreen window covers the whole output, bar included — that is what
-     * fullscreen means, and a video with a status bar across the top is not
-     * fullscreen. The bar also stays hidden while explicitly toggled off. */
-    const fullscreenHere = fullscreenOn(output.workspace) !== null;
-    output.el.classList.toggle('overview-active', overviewActive);
-    output.el.classList.toggle('has-fullscreen',
-      fullscreenHere && !overviewActive);
-    /* Under 'auto' the bar is hidden except while Mod4 is held; the per-output
-       toggle (Mod4+n) still wins, so a bar someone asked for does not vanish
-       the moment they let go of the key that revealed it. */
-    /* Game mode hides the bar outright, whatever the bar mode or the per-output
-       toggle — a chord someone pressed to game should not leave the bar up. */
-    const hidden = (typeof gameMode !== 'undefined' && gameMode)
-      || (barMode === 'auto'
-        ? (output.barHidden && !logoHeld)
-        : output.barHidden);
-    /* The reveal is an edge, not a state, and this runs on every relayout, so
-       what the bar was doing last time is remembered rather than read back off
-       the element — the first pass over a new output finds no `bar-hidden`
-       class on it and has to count as an arrival all the same.
-
-       An edge is what there is to work with: `display` cannot be transitioned
-       and an element coming from display:none has no previous style to move
-       from, so the entrance has to be started by whatever did the revealing.
-
-       Both ways of hiding it count. `bar-hidden` is the toggle and the auto
-       mode; fullscreen covers the output, bar included, through a class of its
-       own — and coming back out of a fullscreen video is the bar arriving
-       exactly as much as pressing Mod4+n is. */
-    const onScreen = !hidden && !(fullscreenHere && !overviewActive);
-    const revealed = onScreen && !output.barShown;
-    output.barShown = onScreen;
-    output.el.classList.toggle('bar-hidden', hidden);
-    if (revealed) animateBarIn(output);
-    /* A bar going away takes the calendar hanging off its clock with it. Under
-       `bar: auto` that is a second after it was opened — the bar is only up
-       while Mod4 is held — and a dropdown left pointing at a bar nobody can
-       see is a rectangle the compositor goes on drawing over the windows with
-       nothing above it to say what it is. */
-    if (!onScreen) closeCalendarOff(output);
-    /* The same argument one screen over: this output has just become covered,
-       so a popup still sitting in its corner is a rectangle of shell the
-       compositor goes on drawing in front of the fullscreen window, over a
-       message nobody asked to see again. Left here rather than at the two
-       places that set fullscreen, because arriving on a workspace that already
-       holds a fullscreen window covers the output just as surely as the window
-       going fullscreen does. */
-    if (fullscreenHere) suppressNotificationPopups(output);
-    /* Auto draws the bar over the windows rather than above them, so revealing
-       it does not resize anything. */
-    output.el.classList.toggle('bar-auto', barMode === 'auto');
-    /* And the compositor has to be told, or it is drawn over nothing. The
-       shell is one buffer *under* the clients: a bar given no room of its own
-       lands behind every window on the output, which looks like it covers
-       their borders — those are drawn by the shell — and stops dead at the
-       edge of the client's own surface. Naming the rectangle gets this buffer
-       drawn again, cropped to the bar, in front.
-       Only under 'auto': the other modes reserve space, so nothing is over
-       anything and there is nothing to lift.
-
-       And it takes the pointer, which it used to decline.
-     *
-     * Declining was for the windows underneath: the bar is revealed by Mod4,
-     * Mod4 is what a window is dragged and resized with, and a bar that took
-     * those left a window moved up under it unable to be grabbed there. What
-     * it cost was every click the bar itself exists to receive — a workspace
-     * pill, a window's title in the taskbar, a widget — because under 'auto'
-     * the bar is on screen *only* while Mod4 is held, so a click on it always
-     * arrives with that modifier down. A bar that cannot be clicked is not a
-     * trade, it is a strip of decoration.
-     *
-     * So the bar takes the pointer and the compositor declines the gesture
-     * over it instead: a Mod4 press on anything the shell drew in front is a
-     * click on that thing rather than a drag of what is behind it. The cost is
-     * the top few pixels of a window that has been moved under the bar, which
-     * can still be grabbed anywhere else in it. */
-    const barFloats = barMode === 'auto' && onScreen;
-    /* A floating bar is glass: the windows under it are blurred, because a
-       bar that is only up while Mod4 is held has nothing behind it to draw
-       an opaque background over. `bar_blur: false` in the config file leaves
-       it flat instead, and a docked bar sits on the wallpaper and blurs
-       nothing either way. */
-    setOverlay(`bar:${name}`, barFloats ? output.barEl : null,
-      { blur: barFloats && barBlur });
-    renderBar(name);
-    /* A bar that has just come back on screen asks for its periodic jobs again
-       at once: their timers were cleared while it was hidden. */
-    if (revealed) onBarReveal();
   }
 
-  /* Windows a fade was just started on, so that anything else with an opinion
-     about their opacity does not talk over the tween. */
+  placeSpecialWindows(name, output);
+
+  /* A monitor holding another workspace's Lagrange field has nothing of its
+     own on it and is not empty, so the placeholder is answered by what was
+     drawn rather than by whose workspace it was. */
+  const layoutContent = typeof descriptor.content === 'function'
+    ? descriptor.content(layoutContext(output, root, layoutPlans.get(mode) ?? null)) : 0;
+  const specialContent = [...specialEntries()].some(([id, , view]) =>
+    view.specialOutput === name && !view.specialHidden && renderedIds.has(id));
+  output.emptyEl.hidden = idsOf(output.workspace).length > 0
+    || layoutContent > 0 || specialContent;
+}
+
+/* A fullscreen window covers the whole output, bar included. Under 'auto' the
+ * bar is hidden except while Mod4 is held (per-output toggle wins), and game
+ * mode hides it outright. Reveal is tracked as an edge (`output.barShown`)
+ * because display:none has no CSS transition start state. Floating auto bars
+ * are lifted as a blurred shell overlay so they draw above clients and take
+ * clicks. */
+function syncOutputBar(name, output, fullscreenHere) {
+  output.el.classList.toggle('overview-active', overviewActive);
+  output.el.classList.toggle('has-fullscreen',
+    fullscreenHere && !overviewActive);
+  const hidden = (typeof gameMode !== 'undefined' && gameMode)
+    || (barMode === 'auto'
+      ? (output.barHidden && !logoHeld)
+      : output.barHidden);
+  const onScreen = !hidden && !(fullscreenHere && !overviewActive);
+  const revealed = onScreen && !output.barShown;
+  output.barShown = onScreen;
+  output.el.classList.toggle('bar-hidden', hidden);
+  if (revealed) animateBarIn(output);
+  if (!onScreen) closeCalendarOff(output);
+  if (fullscreenHere) suppressNotificationPopups(output);
+  output.el.classList.toggle('bar-auto', barMode === 'auto');
+  const barFloats = barMode === 'auto' && onScreen;
+  setOverlay(`bar:${name}`, barFloats ? output.barEl : null,
+    { blur: barFloats && barBlur });
+  renderBar(name);
+  if (revealed) onBarReveal();
+}
+
+/* Reconcile per-view DOM visibility, compositor visibility retractions,
+ * entrance fades, focus flare, and state classes against `renderedIds`.
+ * Returns the set of view IDs on which a fade was just started so post-layout
+ * opacity passes (solar) do not talk over the tween. */
+function syncViewsState(shown) {
   const faded = new Set();
 
   for (const [id, view] of views) {
     const workspace = workspaceOf(id);
-    /* Normally a window is on screen only if its workspace is: `shown` maps
-       each displayed workspace to the output showing it. The overview breaks
-       that rule on purpose — it draws every workspace at once, including the
-       ones no monitor is displaying — so there the thumbnail's own render is
-       the whole answer. Without this exception a window on a workspace that
-       happened to be off screen stayed hidden, and its thumbnail came out
-       labelled empty. */
     const visible = view.special
       ? (!overviewActive && renderedIds.has(id))
       : (overviewActive
         ? renderedIds.has(id)
         : (workspace !== null && shown.has(workspace) && renderedIds.has(id)));
 
-    /* A window that was not on screen a moment ago fades in exactly as a
-       newly opened one does, and for the same reason: its contents are a
-       surface the compositor draws, so the only way to bring it up gently is
-       to tween the opacity over IPC. This is what gives a workspace switch
-       some motion — nothing else about it moves, the outgoing windows are
-       hidden and the incoming ones simply exist — and it is what makes the
-       overview arrive as miniatures appearing rather than as a grid that was
-       always there.
-
-       Bounded by the same 120ms as an opening window, and sampled at the same
-       30Hz, so switching to a workspace holding four windows costs the
-       compositor four surface-tree walks per sample and then stops. A window
-       already on screen is not touched, so a relayout that moves things about
-       fades nothing. */
     const wasVisible = !view.el.hidden;
     view.el.hidden = !visible;
     if (visible && !wasVisible && fadeIn(id, 'workspaces')) faded.add(id);
@@ -1394,58 +1223,68 @@ function relayoutAll() {
     view.el.classList.toggle('minimized', isMinimized(id));
   }
 
-  /* The orbits' resting opacities, now that it is settled which windows are on
-     screen and which of those are already fading in from zero. Sending them
-     from renderSolar instead would put a window's resting value on the wire
-     immediately before the fade set it back to zero, which is a window that
-     flashes at its final brightness on the frame it opens. */
+  return faded;
+}
+
+function relayoutAll() {
+  /* The overview is a grid of the outputs. With none left there is nothing to
+     draw it on and the assignment below would divide by zero; clear it and
+     tell the compositor, or input stays routed to a shell page that is gone. */
+  if (outputs.size === 0 && overviewActive) {
+    overviewActive = false;
+    clearOverviewState();
+    send({ type: 'shell.overview', active: false });
+  }
+
+  syncGestureCapture();
+  arrangeAll();
+
+  const modesInUse = new Set([...outputs.values()].map(
+    (output) => layoutModeOf(output.workspace)));
+  const layoutPlans = prepareLayoutPlans(modesInUse);
+  const before = captureFlipSnapshot();
+
+  /* workspace -> output showing it. A workspace appears at most once. */
+  const shown = new Map();
+  for (const [name, output] of outputs) shown.set(output.workspace, name);
+  updateArrivalDirections();
+
+  /* Render first, then decide what is visible. */
+  renderedIds = new Set();
+  if (typeof resetGroupElements === 'function') resetGroupElements();
+  if (overviewActive) clearOverviewState();
+  const assignment = overviewActive ? overviewAssignment() : null;
+
+  for (const [name, output] of outputs) {
+    const mode = layoutModeOf(output.workspace);
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
+    renderOutputLayout(name, output, descriptor, layoutPlans, assignment);
+    syncOutputBar(name, output, fullscreenOn(output.workspace) !== null);
+  }
+
+  const faded = syncViewsState(shown);
+
+  /* Post-layout hooks (e.g. solar resting opacities) run after visibility and
+     entrance fades settle so resting values do not flash before a fade. */
   for (const mode of modesInUse) {
     const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
     descriptor.after?.({ ...layoutContext(null, null, layoutPlans.get(mode) ?? null), faded });
   }
 
-  /* Offset every window back to where it was and let it slide into place.
-     Except under the hand: a drag is already a window following a pointer at
-     the pointer's own speed, and a slide toward each frame's destination is
-     the ice `.window.dragging` exists to prevent — applied to everything else
-     the gesture moved, which on the canvas is the whole plane when it pans.
-     `releaseStrips` still has to run, exactly as on the reduced-motion path:
-     it is what puts a scrolled strip at its new offset rather than animating
-     it there. */
   if (isGesturing()) releaseStrips();
   else flipFrom(before);
 
-  /* The workspace set as it now stands, for anything outside the shell that
-     asked to be told through `ext-workspace-v1` — an external bar's workspace
-     buttons are drawn from this and nothing else. Here because everything that
-     changes the workspaces ends in a relayout: a switch, a window opening, the
-     last one on a workspace closing. Cheap when nothing changed; it sends only
-     when the list differs from the one last sent. */
   publishWorkspaces();
 
-  /* Measure after the browser has laid the new tree out, and keep measuring
-     for as long as it is still moving. */
-  /* Under the hand, measure now rather than next frame. The pump samples on
-     an animation frame, so a relayout that already runs on one reports the
-     drag a whole frame after the frame that drew it — the shell's border
-     under the pointer and the client's picture one step behind it, which is
-     the drag lagging its own window. The forced layout this costs is the one
-     the FLIP above would have forced anyway and no longer does. */
+  /* Under the hand, measure immediately rather than waiting a frame. */
   if (isGesturing()) reportAllGeometry();
   pumpGeometry();
 
-  /* With no outputs at all the bar loop above ran no render, so a monitor
-     being unplugged would leave the clock or weather timer armed for a bar
-     that no longer exists. Re-evaluate both — a no-op whenever a bar is still
-     there, because renderBar() has just done the same. */
   if (outputs.size === 0) {
     armClockTick();
     armWeatherRefresh();
   }
 
-  /* Keep reactive user shell extension subscribers in sync with window,
-     workspace, focus and output changes. Early-returns with zero work when no
-     extension has subscribed. */
   if (typeof notifyShellExtensionsState === 'function') {
     notifyShellExtensionsState();
   }
