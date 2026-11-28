@@ -110,7 +110,10 @@ function floatGapsOf(workspace) {
 function clipAreaFor(id, view) {
   const specialOutput = view.special
     ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
-  const cell = view.overview?.cell ?? view.solar?.cell ?? specialOutput;
+  const covering = !overviewActive && isFullscreen(id);
+  const cell = view.overview?.cell
+    ?? (covering ? null : view.solar?.cell)
+    ?? specialOutput;
   if (cell) {
     const r = measureOf(cell);
     return {
@@ -118,7 +121,7 @@ function clipAreaFor(id, view) {
       right: r.left + r.width, bottom: r.top + r.height,
     };
   }
-  return isFloating(id)
+  return (isFloating(id) || covering)
     ? windowsAreaOf(workspaceOf(id))
     : windowsContentAreaOf(workspaceOf(id));
 }
@@ -247,14 +250,18 @@ function reportGeometry(id) {
     return false;
   }
 
-  /* Lifted: floating windows, solar's sun, or the canvas's focused window.
-     Forwarded as `floating` so the compositor raises it into the upper band. */
+  /* Lifted: floating windows, solar's sun, the canvas's focused window, or a
+     fullscreen window covering its output. Forwarded as `floating` so the
+     compositor raises it into the upper band above tiled windows (and so a
+     fullscreen tiled game is not left behind floating windows). A fullscreen
+     window paints no border, so it never lifts a shell frame. */
+  const fullscreen = !overviewActive && isFullscreen(id);
   const lifted = isFloating(id) || view.solar?.lift === true
     || view.canvas?.lift === true;
   const area = clipAreaFor(id, view);
   const clip = intersectClipRect(inset, box, scale, area);
-  const frame = lifted ? liftedFrameRect(view, area) : null;
-  const floating = lifted;
+  const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;
+  const floating = lifted || fullscreen;
   const square = applyWorkspaceAppearance(id, view);
 
   if (sameReportedGeometry(view, box, scale, clip, frame, floating, square)) {
@@ -469,17 +476,20 @@ function flipFrom(before) {
  * started: the `flipping` class turns the transition off, the offset is
  * cleared, one forced reflow commits the position, and the class comes back
  * off. See flipFrom for the same trick in the other direction. */
-function cancelFlip(id) {
+function cancelFlip(id, report = true) {
   const view = views.get(id);
   if (!view || !view.el) return;
+  view.entrance = null;
   view.el.classList.add('flipping');
   view.el.style.transform = '';
   void document.documentElement?.offsetWidth;
   view.el.classList.remove('flipping');
   /* Landing is a geometry change like any other: without this the compositor
      keeps the mid-slide rectangle until the next relayout happens to re-send
-     it, which on an otherwise idle desktop is never. */
-  reportGeometry(id);
+     it, which on an otherwise idle desktop is never. Callers about to run
+     relayoutAll() pass report=false so they do not send the pre-fullscreen
+     rectangle before the fullscreen classes have landed. */
+  if (report) reportGeometry(id);
 }
 
 /* Strips that were rendered at their previous scroll position and still need
@@ -782,13 +792,20 @@ function fadeIn(id, category = 'windows_in') {
   const fades = style !== 'slide';
   send({ type: 'view.opacity', id, opacity: fades ? 0 : resting });
 
-  const move = entranceTransform(view, style, category);
+  const move = isFullscreen(id) ? null : entranceTransform(view, style, category);
   if (move) view.entrance = { x: move.x, y: move.y, scale: move.scale };
 
   if (view) view.entranceTween = true;
   const started = runMotion(leaf, (progress) => {
     if (fades) send({ type: 'view.opacity', id, opacity: resting * progress });
     if (!move) return;
+    if (isFullscreen(id)) {
+      if (view.entrance) {
+        view.entrance = null;
+        view.el.style.transform = '';
+      }
+      return;
+    }
     const left = move.x * (1 - progress);
     const top = move.y * (1 - progress);
     const scale = 1 + (move.scale - 1) * (1 - progress);

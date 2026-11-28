@@ -10,6 +10,21 @@ use smithay::wayland::shell::xdg::ToplevelSurface;
 use crate::state::ViewportState;
 use crate::views::{Configured, NO_VIEW};
 
+/// Resolve the output geometry a fullscreen window should cover: the client's
+/// requested `wl_output` if present, then the output the window is already on,
+/// then the fallback output for a newly opened view.
+pub(crate) fn fullscreen_output_geometry(
+    state: &ViewportState,
+    window: &smithay::desktop::Window,
+    requested: Option<&smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    let output = requested
+        .and_then(smithay::output::Output::from_resource)
+        .or_else(|| state.space.outputs_for_element(window).into_iter().next())
+        .or_else(|| state.output_by_name(&state.output_for_new_view()));
+    output.and_then(|output| state.space.output_geometry(&output))
+}
+
 /// Configure an X11 window to cover its output, at the moment fullscreen is
 /// granted to it.
 ///
@@ -40,17 +55,7 @@ pub(crate) fn configure_x11_fullscreen(state: &mut ViewportState, id: u32) {
         return;
     };
     let min = view.min_size();
-    // The output the window is on, and fullscreen covers that one. Before the
-    // first layout there is no element in the space to ask about, and the
-    // answer then is the one the announce path already gave the shell: the
-    // output a new window is told it is on.
-    let output = state
-        .space
-        .outputs_for_element(&view.window)
-        .into_iter()
-        .next()
-        .or_else(|| state.output_by_name(&state.output_for_new_view()));
-    let Some(geometry) = output.and_then(|output| state.space.output_geometry(&output)) else {
+    let Some(geometry) = fullscreen_output_geometry(state, &view.window, None) else {
         return;
     };
     // Clamped exactly as `view_layout` clamps what the shell asks for: a
@@ -92,6 +97,17 @@ pub(crate) fn set_view_fullscreen(state: &mut ViewportState, id: u32, fullscreen
     };
     if let Some(toplevel) = window.toplevel() {
         set_toplevel_state(toplevel, xdg_toplevel::State::Fullscreen, fullscreen);
+        if fullscreen {
+            if let Some(view) = state.views.get(id) {
+                if let Some(geometry) = fullscreen_output_geometry(state, &view.window, None) {
+                    let (w, h) =
+                        configure_size((geometry.size.w, geometry.size.h), view.min_size());
+                    toplevel.with_pending_state(|pending| {
+                        pending.size = Some((w, h).into());
+                    });
+                }
+            }
+        }
         toplevel.send_pending_configure();
     } else if let Some(x11) = window.x11_surface() {
         if let Err(e) = x11.set_fullscreen(fullscreen) {
@@ -216,7 +232,7 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
 /// likes, which leaves the window overflowing the hole the shell drew with the
 /// two unable to agree (`src/xdg_shell.c:855`). Zero on an axis means
 /// unconstrained.
-fn configure_size(box_: (i32, i32), min: (i32, i32)) -> (i32, i32) {
+pub(crate) fn configure_size(box_: (i32, i32), min: (i32, i32)) -> (i32, i32) {
     (box_.0.max(min.0), box_.1.max(min.1))
 }
 

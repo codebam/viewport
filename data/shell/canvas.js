@@ -1263,18 +1263,18 @@ function renderCanvas(placements, output) {
     const view = views.get(placement.id);
     if (!view) continue;
 
+    /* A fullscreen window covers the output and is not on the plane while it
+       does. Its place is untouched, so leaving fullscreen puts it back exactly
+       where it was — the same treatment solar gives a covering window. */
+    const covering = isFullscreen(placement.id);
+
     /* Off the edge of the view. Left out of renderedIds and out of the DOM,
        which is the whole of what "not drawn" means here: relayoutAll hides
        what it did not render and tells the compositor the window is off
        screen, so its surface stops being painted into a hole that is not
        there. That is the same route a collapsed tab takes, and it is what
        stops a plane holding fifty windows from costing fifty holes. */
-    if (placement.offscreen) continue;
-
-    /* A fullscreen window covers the output and is not on the plane while it
-       does. Its place is untouched, so leaving fullscreen puts it back exactly
-       where it was — the same treatment solar gives a covering window. */
-    const covering = isFullscreen(placement.id);
+    if (placement.offscreen && !covering) continue;
     const scale = covering ? 1 : placement.scale;
 
     view.canvas = {

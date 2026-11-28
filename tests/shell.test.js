@@ -5816,6 +5816,57 @@ if (mode === 'scrolling') {
     emit({ type: 'shell.command', command: 'layout.float.toggle', args: [] });
     emit({ type: 'view.focused', id: target });
   }
+
+  /* Fullscreen tiled windows cover the entire `.windows` border box — CSS sets
+   * `.desktop.has-fullscreen .windows { inset: 0; padding: 0; }` — so clipping
+   * them against `windowsContentAreaOf` cropped `edgeGapPx` off every edge and
+   * left an outline border of desktop around fullscreen games. Entering
+   * fullscreen must also never send a pre-fullscreen tiled rectangle from
+   * `cancelFlip` before `.fullscreen` has landed. */
+  {
+    const view = views.get(target);
+    const outEl = [...globalThis.__shell.outputs.values()]
+      .find((o) => o.workspace === globalThis.__shell.workspaceOfForTest(target))
+      .windowsEl;
+    const area = outEl.getBoundingClientRect();
+    const tiledRect = { left: 10, top: 40, width: area.width - 20, height: area.height - 50 };
+    const fullRect = { left: area.left, top: area.top, width: area.width, height: area.height };
+    const origGetRect = view.viewport.getBoundingClientRect.bind(view.viewport);
+    view.viewport.getBoundingClientRect = () =>
+      view.el.classList.contains('fullscreen')
+        ? { ...fullRect, x: fullRect.left, y: fullRect.top }
+        : { ...tiledRect, x: tiledRect.left, y: tiledRect.top };
+    view.box = null;
+
+    const beforeFs = sent.length;
+    emit({ type: 'shell.command', command: 'window.fullscreen.set',
+      args: [String(target), '1'] });
+    const fsLayouts = sent.slice(beforeFs)
+      .filter((m) => m.type === 'view.layout' && m.id === target);
+    const fsLast = fsLayouts.at(-1);
+
+    check('fullscreen window never reports the pre-fullscreen tiled rectangle',
+      fsLayouts.length > 0 && fsLayouts.every((m) =>
+        m.width === fullRect.width && m.height === fullRect.height));
+    check('fullscreen tiled window clips to the full output without edge-gap inset',
+      fsLast?.clip?.x === fullRect.left && fsLast?.clip?.y === fullRect.top &&
+      fsLast?.clip?.width === fullRect.width && fsLast?.clip?.height === fullRect.height);
+    check('fullscreen window lifts above floating windows without lifting a border frame',
+      fsLast?.floating === true && fsLast?.frame === undefined);
+    if (mode === 'matrix') {
+      check('fullscreen window in matrix drops slot tier classes',
+        !view.el.classList.contains('primary') &&
+        !view.el.classList.contains('slot') &&
+        !view.el.classList.contains('stacked'));
+    }
+
+    emit({ type: 'shell.command', command: 'window.fullscreen.set',
+      args: [String(target), '0'] });
+    view.viewport.getBoundingClientRect = origGetRect;
+    view.viewport.__rect = { left: 100, top: 100, width: 800, height: 600 };
+    view.box = null;
+    emit({ type: 'view.focused', id: target });
+  }
 }
 
 /* --- the bar that hides ------------------------------------------------

@@ -22,8 +22,8 @@ pub use output::from_smithay_transform;
 pub(crate) use output::output_configure_matches_live;
 pub use view::focus_view;
 pub(crate) use view::{
-    configure_x11_fullscreen, set_toplevel_state, set_view_fullscreen, set_view_maximized,
-    set_view_minimized,
+    configure_size, configure_x11_fullscreen, fullscreen_output_geometry, set_toplevel_state,
+    set_view_fullscreen, set_view_maximized, set_view_minimized,
 };
 
 /// How many bindings the `bind.add` message may grow the list to.

@@ -547,7 +547,7 @@ function renderSolar(placements, output) {
          monitor that is not its workspace's host: reportGeometry otherwise
          clips against the output showing the workspace, which for a parked
          window is the wrong screen and would crop it away entirely. */
-      cell: placement.tier === 'lagrange' ? output.windowsEl : null,
+      cell: !covering && placement.tier === 'lagrange' ? output.windowsEl : null,
     };
 
     view.el.classList.add('orbit');

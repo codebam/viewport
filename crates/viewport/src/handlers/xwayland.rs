@@ -106,17 +106,34 @@ impl XwmHandler for ViewportState {
     /// waits forever. It gets what it asked for now and the shell's answer a
     /// moment later, which is the same order a Wayland client sees.
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let geometry = window.geometry();
+        let fallback = window.last_configure();
         if let Err(e) = window.set_mapped(true) {
             tracing::warn!("could not map an X11 window: {e}");
             return;
         }
-        if let Err(e) = window.configure(geometry) {
-            tracing::warn!("could not configure an X11 window: {e}");
-        }
+        let is_fullscreen = window.is_fullscreen();
         // `_NET_WM_PID` is supplied by the X client and is not proof of process
         // ownership. Leave identity absent rather than enabling unsafe swallow.
-        let id = self.views.insert(Window::new_x11_window(window), None);
+        let id = self
+            .views
+            .insert(Window::new_x11_window(window.clone()), None);
+        let target = if is_fullscreen {
+            self.views
+                .get(id)
+                .and_then(|view| {
+                    let min = view.min_size();
+                    crate::apply::fullscreen_output_geometry(self, &view.window, None).map(|g| {
+                        let (w, h) = crate::apply::configure_size((g.size.w, g.size.h), min);
+                        Rectangle::new(g.loc, (w, h).into())
+                    })
+                })
+                .unwrap_or(fallback)
+        } else {
+            fallback
+        };
+        if let Err(e) = window.configure(target) {
+            tracing::warn!("could not configure an X11 window: {e}");
+        }
         tracing::debug!("new X11 window, view {id}");
     }
 
@@ -216,8 +233,11 @@ impl XwmHandler for ViewportState {
     ///
     /// Answered rather than ignored, because an X client that gets no reply
     /// waits rather than carrying on — unlike a Wayland one, which is why the
-    /// xdg-shell side ignores the equivalent. What it is told is the rectangle
-    /// it already has, since only the shell may change that.
+    /// xdg-shell side ignores the equivalent. Once a window is placed — or
+    /// while it is fullscreen — `last_configure` is authoritative, so returning
+    /// early lets Smithay's post-hook `surface.configure(None)` answer with
+    /// that exact rectangle without resetting `loc` to `(0, 0)` or reverting a
+    /// pending fullscreen resize back to the last committed buffer size.
     fn configure_request(
         &mut self,
         _xwm: XwmId,
@@ -228,20 +248,22 @@ impl XwmHandler for ViewportState {
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        let mut geometry = window.geometry();
-        // An unplaced window has nothing to keep, so its own idea of its size
-        // is better than a zero.
-        let placed = window
-            .wl_surface()
-            .and_then(|surface| self.views.find_by_surface(&surface).map(|view| view.placed))
+        let placed = self
+            .views
+            .find_by_x11(&window)
+            .map(|view| view.placed)
             .unwrap_or(false);
-        if !placed {
-            if let Some(w) = w {
-                geometry.size.w = w.min(MAX_X11_CONFIGURE_DIMENSION) as i32;
-            }
-            if let Some(h) = h {
-                geometry.size.h = h.min(MAX_X11_CONFIGURE_DIMENSION) as i32;
-            }
+        if placed || window.is_fullscreen() {
+            return;
+        }
+        // An unplaced non-fullscreen window has nothing to keep, so its own
+        // idea of its size is better than a zero.
+        let mut geometry = window.last_configure();
+        if let Some(w) = w {
+            geometry.size.w = w.min(MAX_X11_CONFIGURE_DIMENSION) as i32;
+        }
+        if let Some(h) = h {
+            geometry.size.h = h.min(MAX_X11_CONFIGURE_DIMENSION) as i32;
         }
         if let Err(e) = window.configure(geometry) {
             tracing::warn!("could not answer an X11 configure request: {e}");
@@ -561,13 +583,10 @@ impl ViewportState {
             tracing::warn!("could not set fullscreen on an X11 window: {e}");
             return;
         }
-        let Some(surface) = window.wl_surface() else {
-            // No surface yet, so no view and nothing announced. The state is
-            // on the window now and `wants_fullscreen` reads it back when the
-            // window is finally announced.
-            return;
-        };
-        let Some(view) = self.views.find_by_surface(&surface) else {
+        let Some(view) = self.views.find_by_x11(window) else {
+            // Not mapped/inserted yet, so no view and nothing announced. The
+            // state is on the window now and `map_window_request` /
+            // `wants_fullscreen` read it back when the window is mapped.
             return;
         };
         let (id, mapped) = (view.id, view.mapped);
@@ -578,14 +597,14 @@ impl ViewportState {
             self.view_is_minimized(id),
             fullscreen,
         );
+        // Resized before the shell hears about it (and even if `wl_surface`
+        // association is still in flight): `view_layout` will not configure
+        // this window while it is fullscreen, so this is where the covering
+        // rectangle is sent. See `crate::apply::configure_x11_fullscreen`.
+        if fullscreen {
+            crate::apply::configure_x11_fullscreen(self, id);
+        }
         if mapped {
-            // Resized before the shell hears about it: the layout will not
-            // configure this window while it is fullscreen, so this is where
-            // the covering rectangle is sent. See
-            // `crate::apply::configure_x11_fullscreen`.
-            if fullscreen {
-                crate::apply::configure_x11_fullscreen(self, id);
-            }
             self.notify_fullscreen(id, fullscreen);
         }
     }
@@ -703,5 +722,26 @@ mod drag_tests {
         assert!(!x11_button_matches(4, 0x113));
         assert!(!x11_button_matches(1, 0x111));
         assert!(!x11_button_matches(u32::MAX, 0x110));
+    }
+
+    #[test]
+    fn configure_request_preserves_last_configure_for_placed_or_fullscreen() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn configure_request(")
+            .expect("configure_request in xwayland.rs");
+        let end = src[start..]
+            .find("fn configure_notify(")
+            .expect("configure_notify after configure_request");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("if placed || window.is_fullscreen()"),
+            "placed or fullscreen X11 windows must keep last_configure on ConfigureRequest"
+        );
+        assert!(
+            !body.contains("window.geometry()"),
+            "configure_request must not overwrite last_configure with window.geometry()"
+        );
     }
 }

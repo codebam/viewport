@@ -612,6 +612,12 @@ async function main() {
    * sitting two pixels inside a frame. */
   check('with no frame inset left around it',
     full.x === screen.x && full.width === screen.width);
+  check('and its clip covers the whole output without an edge-gap border',
+    full.clip === undefined || same(full.clip, {
+      x: screen.x, y: screen.y, width: screen.width, height: screen.height,
+    }));
+  check('and no lifted border frame is reported for fullscreen',
+    full.frame === undefined);
 
   reap();
   /* The compositor holds the log until it exits, and the socket file with it.

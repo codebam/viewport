@@ -106,13 +106,13 @@ impl XdgShellHandler for ViewportState {
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        self.answer_fullscreen(&surface, true);
+        self.answer_fullscreen(&surface, true, output.as_ref());
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.answer_fullscreen(&surface, false);
+        self.answer_fullscreen(&surface, false, None);
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -657,8 +657,28 @@ impl ViewportState {
     }
 
     /// Set the state a client asked for and tell the shell.
-    fn answer_fullscreen(&mut self, surface: &ToplevelSurface, fullscreen: bool) {
+    fn answer_fullscreen(
+        &mut self,
+        surface: &ToplevelSurface,
+        fullscreen: bool,
+        output: Option<&smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
         crate::apply::set_toplevel_state(surface, xdg_toplevel::State::Fullscreen, fullscreen);
+        if fullscreen {
+            if let Some(view) = self.views.find_by_surface(surface.wl_surface()) {
+                if let Some(geometry) =
+                    crate::apply::fullscreen_output_geometry(self, &view.window, output)
+                {
+                    let (w, h) = crate::apply::configure_size(
+                        (geometry.size.w, geometry.size.h),
+                        view.min_size(),
+                    );
+                    surface.with_pending_state(|pending| {
+                        pending.size = Some((w, h).into());
+                    });
+                }
+            }
+        }
         surface.send_configure();
 
         let Some(view) = self.views.find_by_surface(surface.wl_surface()) else {

@@ -383,6 +383,11 @@ function renderMatrix(geometries, output) {
     const view = views.get(geometry.id);
     if (!view) continue;
 
+    /* A fullscreen window covers the output and is not in a matrix slot while
+       it does: drop the slot tier classes (`.primary` carries a shadow later in
+       the stylesheet than `.fullscreen`) and keep it rendered even if it was
+       buried in a stacked slot. */
+    const covering = isFullscreen(geometry.id);
     view.matrix = { tier: geometry.tier, slot: geometry.slot };
 
     /* A window under the top of the stack is in the DOM and drawn nowhere.
@@ -392,10 +397,10 @@ function renderMatrix(geometries, output) {
        that is not there. That is the same route a collapsed tab takes. */
     view.el.classList.add('tile');
     for (const tier of ['primary', 'slot', 'stacked']) {
-      view.el.classList.toggle(tier, tier === geometry.tier);
+      view.el.classList.toggle(tier, !covering && tier === geometry.tier);
     }
 
-    if (geometry.tier === 'stacked' && !geometry.hidden && buried > 1) {
+    if (!covering && geometry.tier === 'stacked' && !geometry.hidden && buried > 1) {
       view.el.dataset.stack = String(buried);
     } else {
       delete view.el.dataset.stack;
@@ -409,7 +414,7 @@ function renderMatrix(geometries, output) {
       flexGrow: '',
     });
 
-    if (!geometry.hidden) renderedIds.add(geometry.id);
+    if (covering || !geometry.hidden) renderedIds.add(geometry.id);
     el.append(view.el);
   }
 
