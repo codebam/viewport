@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Output configuration (`output.configure`) and Smithay/IPC transform mapping.
+
+use smithay::output::{Mode as OutputMode, Output, Scale};
+use smithay::utils::Transform as SmithayTransform;
+
+use viewport_ipc::request::{ModeRequest, OutputConfigure};
+use viewport_ipc::Transform;
+
+use crate::state::ViewportState;
+
+use super::reject;
+
+/// The modeline a `mode` request resolves to, if it names one.
+///
+/// An exact modeline the display advertised wins; a custom one is the fallback
+/// for unusual panels. A request with no refresh (`0`) takes the first
+/// advertised mode at that size, which is not necessarily the one being driven
+/// now — so this is also what tells "any rate at this size" from "already
+/// there" for the no-op checks below.
+fn resolve_output_mode(output: &Output, requested: ModeRequest) -> Option<OutputMode> {
+    let exact = output.modes().into_iter().find(|m| {
+        m.size.w == requested.width
+            && m.size.h == requested.height
+            && (requested.refresh == 0 || m.refresh == requested.refresh)
+    });
+    exact.or_else(|| {
+        (requested.width > 0 && requested.height > 0 && requested.refresh > 0).then(|| OutputMode {
+            size: (requested.width, requested.height).into(),
+            refresh: requested.refresh,
+        })
+    })
+}
+
+/// Whether `config` would leave `output` exactly as it already is.
+///
+/// Only the fields the request names are compared: an absent field is an
+/// instruction to leave that one alone, not a request to reset it. A request
+/// to switch off a screen that is already off is the whole request, because
+/// `output_configure` returns from its disabled branch before reading any other
+/// field — that first branch still owes the layout tell, which is why the
+/// caller asks about the first application separately.
+pub(crate) fn output_configure_matches_live(
+    state: &ViewportState,
+    output: &Output,
+    config: &OutputConfigure,
+) -> bool {
+    if config.enabled == Some(false) {
+        return !state.output_is_enabled(output);
+    }
+
+    let resolved_mode = config
+        .mode
+        .and_then(|requested| resolve_output_mode(output, requested));
+    if let Some(mode) = resolved_mode {
+        // Preferred as well as current: naming a mode also makes it the
+        // advertised preferred one, so a head whose current mode matches but
+        // whose preferred mode does not still has that repair coming.
+        if output.current_mode() != Some(mode) || output.preferred_mode() != Some(mode) {
+            return false;
+        }
+    }
+    if let Some(scale) = config.scale {
+        if output.current_scale().fractional_scale() != scale {
+            return false;
+        }
+    }
+    if let Some(transform) = config.transform {
+        if output.current_transform() != to_smithay_transform(transform) {
+            return false;
+        }
+    }
+    // The map `output_configure` writes, not `configured_vrr`: a request that
+    // pins the policy this head already has is a change even when the global
+    // `adaptive_sync` default happens to give the same effective answer.
+    let wanted_vrr = config.vrr.or(config.adaptive_sync.map(|enabled| {
+        if enabled {
+            viewport_ipc::event::VrrMode::Always
+        } else {
+            viewport_ipc::event::VrrMode::Off
+        }
+    }));
+    if let Some(vrr) = wanted_vrr {
+        if state.output_vrr.get(&output.name()) != Some(&vrr) {
+            return false;
+        }
+    }
+    if config.x.is_some() || config.y.is_some() {
+        let Some(geometry) = state.space.output_geometry(output) else {
+            // The path below maps the output at the requested position, so an
+            // unmapped one is work even when the numbers agree with whatever
+            // it carries while dark.
+            return false;
+        };
+        if config.x.is_some_and(|x| x != geometry.loc.x)
+            || config.y.is_some_and(|y| y != geometry.loc.y)
+        {
+            return false;
+        }
+    }
+
+    // A mode, a scale or a rotation maps an output that is switched off back
+    // into the space as it applies, so one of those named for an unmapped
+    // output is work even when its value matches what the output carries.
+    let geometry_named =
+        resolved_mode.is_some() || config.scale.is_some() || config.transform.is_some();
+    if !state.output_is_enabled(output) && (geometry_named || config.enabled == Some(true)) {
+        return false;
+    }
+    true
+}
+
+pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigure) {
+    // Including one that is already off, or it can never be turned back on:
+    // a disabled output is unmapped from the space, and `output_by_name` only
+    // sees what is mapped.
+    let Some(output) = state.any_output_by_name(&config.name) else {
+        reject(state, "output.configure", "no such output");
+        return;
+    };
+
+    // A non-positive scale is refused outright, as `apply_output_configuration`
+    // refuses it: a scale of zero or less is not a thing a monitor can have,
+    // and it used to be dropped silently, which reported success for a change
+    // that was never made. Before the enabled check below, so a message that
+    // carries both is refused whole rather than half-applied — the same
+    // validate-everything-first rule the management path runs.
+    if let Some(scale) = config.scale {
+        // `NaN <= 0.0` is false, so an infinite or NaN scale used to pass
+        // this and reach the renderer. Every use of it assumes a real,
+        // positive number. And a finite one is not enough on its own: `1e300`
+        // collapses the geometry to a pixel and later overflows the cursor
+        // load, so the same bounded predicate as the output-management path
+        // is the one that decides.
+        if !crate::output_management::output_scale_ok(scale) {
+            reject(
+                state,
+                "output.configure",
+                &format!("scale {scale} is outside the accepted range"),
+            );
+            return;
+        }
+    }
+    // The same bounds the wlr-output-management path enforces. This request
+    // comes from the shell or the CLI, so it is a trusted sender — but a page
+    // mistake must not become a compositor abort, and an unbounded custom mode
+    // here bypasses every check `apply_output_configuration` makes.
+    if let Some(mode) = config.mode {
+        use crate::output_management::custom_mode_size_ok;
+        if !custom_mode_size_ok(mode.width, mode.height) {
+            reject(
+                state,
+                "output.configure",
+                "mode is larger than the compositor will carry",
+            );
+            return;
+        }
+    }
+    {
+        use crate::output_management::layout_coord_ok;
+        for coord in [config.x, config.y].into_iter().flatten() {
+            if !layout_coord_ok(coord) {
+                reject(
+                    state,
+                    "output.configure",
+                    "position is outside the accepted layout",
+                );
+                return;
+            }
+        }
+    }
+
+    if config.mirror.is_some()
+        && (config.enabled.is_some()
+            || config.mode.is_some()
+            || config.scale.is_some()
+            || config.transform.is_some()
+            || config.x.is_some()
+            || config.y.is_some())
+    {
+        reject(
+            state,
+            "output.configure",
+            "mirror must be configured separately from mode, scale, transform, position or power",
+        );
+        return;
+    }
+    if (config.mode.is_some() || config.scale.is_some() || config.transform.is_some())
+        && (state.output_mirrors.contains_key(&config.name)
+            || state
+                .output_mirrors
+                .values()
+                .any(|source| source == &config.name))
+    {
+        reject(
+            state,
+            "output.configure",
+            "detach this mirror group before changing mode, scale or transform",
+        );
+        return;
+    }
+    if (config.x.is_some() || config.y.is_some()) && state.output_mirrors.contains_key(&config.name)
+    {
+        reject(
+            state,
+            "output.configure",
+            "a mirror sink has no independent logical position",
+        );
+        return;
+    }
+    // Whether the mapping this request names differs from the one in place.
+    // `mirror` is the one field whose change is applied before the no-op check
+    // below; `configure_mirror` skips the teardown and rebuild when it does
+    // not change, but the tail after a change still has to run.
+    let previous_mirror = state.output_mirrors.get(&config.name).cloned();
+    let wanted_mirror = config
+        .mirror
+        .as_deref()
+        .filter(|source| !source.is_empty())
+        .map(str::to_owned);
+    let mirror_changed = config.mirror.is_some() && previous_mirror != wanted_mirror;
+    if let Some(source) = config.mirror.as_deref() {
+        if let Err(e) = state.configure_mirror(&output, Some(source)) {
+            reject(state, "output.configure", &e);
+            return;
+        }
+    }
+
+    // The last refusal, hoisted out of the `enabled` branch below so that
+    // every `return` meaning "nothing happened" is above the point where the
+    // change becomes provisional. A refused configuration that had already
+    // armed a countdown would spend twelve seconds waiting to put back a
+    // desktop nothing had moved.
+    //
+    // A desk with every output disabled is not a state anything can be
+    // recovered from by pointing at a screen, which is why this is refused at
+    // all — the same rule `apply_output_configuration` follows.
+    let disabling_logical = state.space.outputs().any(|candidate| candidate == &output);
+    let has_surviving_mirror = state.output_mirrors.iter().any(|(sink, source)| {
+        source == &config.name
+            && state
+                .any_output_by_name(sink)
+                .is_some_and(|output| state.output_is_enabled(&output))
+    });
+    if config.enabled == Some(false)
+        && disabling_logical
+        && state.space.outputs().count() <= 1
+        && !has_surviving_mirror
+    {
+        reject(
+            state,
+            "output.configure",
+            "refusing to turn off the only output left on",
+        );
+        return;
+    }
+
+    // A request that names nothing different from what the output is already
+    // doing is not a reason to send `wl_output.done`, re-arrange the layers,
+    // reset the DRM buffers if the shape moved, or tell every client the layout
+    // changed. The first request for an output is never treated as a no-op
+    // whatever it says: it is what introduces the head to the shell and
+    // output-management clients, which a head that came up exactly as the file
+    // asks still needs.
+    let first_application = !state.output_configure_applied.contains(&config.name);
+    if !mirror_changed
+        && !first_application
+        && output_configure_matches_live(state, &output, &config)
+    {
+        return;
+    }
+
+    // Everything above this point refuses or returns without doing anything;
+    // everything below it changes the hardware. So this is where the change
+    // becomes provisional and where the monitor is written down as one
+    // somebody has an opinion about — after the last `return` that means
+    // "nothing happened", and before the first line that means something did.
+    //
+    // Which fields count: a mode, a scale, a rotation or the power. Those are
+    // the four that can leave a person looking at a screen they can no longer
+    // read the undo button on. A position cannot — a monitor moved in the
+    // layout is still showing what it showed — so moving one does not start a
+    // countdown, and a panel dragging a monitor about does not have to answer
+    // a dialog for every pixel of it.
+    let risky = config.mode.is_some()
+        || config.scale.is_some()
+        || config.transform.is_some()
+        || config.enabled.is_some();
+    if !state.output_config_replay {
+        state.output_settings_touched.insert(config.name.clone());
+        if risky {
+            state.arm_output_revert();
+        }
+    }
+
+    // Turning a screen off, which this request has documented since it was
+    // written and never did.
+    //
+    // `enabled` is parsed, listed in docs/ipc.md, and was read by nothing —
+    // `grep -c config.enabled` came back zero. So asking the compositor to
+    // switch a monitor off over its own control socket did nothing at all and
+    // reported success. The wlr-output-management path has always honoured it,
+    // which is why this went unnoticed: every tool that turns a screen off
+    // uses that protocol, and the one place the compositor offers the same
+    // thing itself quietly ignored it.
+    //
+    // The last one on is refused, matching `apply_output_configuration` — that
+    // check is a few lines above rather than here, so that a refusal cannot
+    // leave a revert armed behind it.
+    if let Some(enabled) = config.enabled {
+        if !enabled {
+            // Written down before the unmap, not after: `remember_output`
+            // reads the position out of the space, and once the output is
+            // unmapped there is nothing left to read — the memory is the only
+            // record of where it goes when it is turned back on.
+            state.remember_output(&output);
+            state.set_output_enabled(&output, false);
+            // Nothing below applies to a screen that is off, and a mode or a
+            // position for one is not an error worth reporting either. What
+            // does apply is the tail every applied configuration runs on the
+            // management path, which the early return here used to skip: the
+            // windows it carried were never put back anywhere, output-management
+            // clients kept heads describing a screen that had gone dark, and
+            // the frame that showed the desktop without it was never asked
+            // for.
+            state.remap_placed_views();
+            state.notify_output_layout();
+            state.advertise_outputs();
+            state.needs_render = true;
+            state.output_configure_applied.insert(config.name.clone());
+            return;
+        }
+        state.set_output_enabled(&output, enabled);
+    }
+
+    if let Some(mode) = config.vrr.or(config.adaptive_sync.map(|enabled| {
+        if enabled {
+            viewport_ipc::event::VrrMode::Always
+        } else {
+            viewport_ipc::event::VrrMode::Off
+        }
+    })) {
+        state.output_vrr.insert(config.name.clone(), mode);
+        state.output_vrr_wanted.remove(&config.name);
+        state.needs_render = true;
+    }
+
+    // Prefer an exact modeline the display advertised; fall back to a custom
+    // mode so unusual panels stay configurable. The fallback needs a refresh:
+    // the kernel takes a whole modeline, and a custom mode with none of its
+    // own was a silent no-op waiting to be programmed.
+    let mode = config
+        .mode
+        .and_then(|requested| resolve_output_mode(&output, requested));
+
+    // Refused above when non-positive, so what is left is taken as given.
+    let scale = config.scale.map(Scale::Fractional);
+    let transform = config.transform.map(to_smithay_transform);
+    // Said out loud, because a rotated output has three sizes that must agree
+    // and only one of them is visible from any given place: the mode the panel
+    // is driven at, the logical rectangle the layout gives it, and the page the
+    // shell draws that rectangle into. A picture that comes out wrong on
+    // rotation is one of the three not having moved.
+    if let Some(transform) = transform {
+        tracing::info!("{}: transform {transform:?}", output.name());
+    }
+
+    // The description fields first: a transform or a scale is part of the
+    // shape the mode is arranged into, so it has to be in place before
+    // `set_output_mode` re-arranges the layer map. The mode itself is not
+    // passed here — `set_output_mode` is the one routine that programs the
+    // CRTC, and `change_current_state` alone moves what every client is told
+    // while a real panel keeps scanning out the old resolution.
+    if transform.is_some() || scale.is_some() {
+        output.change_current_state(None, transform, scale, None);
+    }
+    if let Some(mode) = mode {
+        state.set_output_mode(&output, mode);
+        output.set_preferred(mode);
+    }
+
+    // The layer map holds the output's shape from when it was last arranged,
+    // and everything reserved against it — a bar's exclusive zone, and the
+    // area left over for windows. A mode change or a rotation makes all of
+    // that the wrong shape, and nothing else recomputes it.
+    //
+    // Rotating a monitor without this left the usable area landscape on a
+    // portrait screen: the shell was told the output was 1440x2560 and that
+    // windows could use 2560x1440 of it, so it laid out a desktop wider than
+    // the screen and half of it fell off the side.
+    if mode.is_none() && (transform.is_some() || scale.is_some()) {
+        // `set_output_mode` has already re-arranged an output whose mode
+        // changed, with the transform and scale above in place. This is what
+        // arranges a transform or scale on its own.
+        let current = state.space.output_geometry(&output).unwrap_or_default();
+        let x = config.x.unwrap_or(current.loc.x);
+        let y = config.y.unwrap_or(current.loc.y);
+        state.map_output_at(&output, (x, y));
+        state.output_reshaped(&output);
+    } else if config.x.is_some() || config.y.is_some() {
+        let current = state.space.output_geometry(&output).unwrap_or_default();
+        let x = config.x.unwrap_or(current.loc.x);
+        let y = config.y.unwrap_or(current.loc.y);
+        state.map_output_at(&output, (x, y));
+    }
+
+    // Where this monitor goes when it is plugged in again. Asked for rather
+    // than drifted into, which is the only kind of arrangement worth restoring
+    // — so a request that named no position refreshes the mode, the scale and
+    // the rotation and leaves the position it remembered alone. The live
+    // rectangle is the backend's invented placement while a monitor is being
+    // brought back up, and writing that down is how one wake's ordering
+    // accident became the arrangement every later wake restored.
+    if crate::state::names_a_position(config.x, config.y) {
+        state.remember_output(&output);
+    } else {
+        state.remember_output_shape(&output);
+    }
+    state.notify_output_layout();
+    state.advertise_outputs();
+    state.needs_render = true;
+    state.output_configure_applied.insert(config.name.clone());
+}
+
+/// What the shell is told an output is turned to.
+///
+/// It was `Normal` unconditionally, which is a rotated monitor described to
+/// the shell as though it were not.
+pub fn from_smithay_transform(transform: SmithayTransform) -> Transform {
+    match transform {
+        SmithayTransform::Normal => Transform::Normal,
+        SmithayTransform::_90 => Transform::_90,
+        SmithayTransform::_180 => Transform::_180,
+        SmithayTransform::_270 => Transform::_270,
+        SmithayTransform::Flipped => Transform::Flipped,
+        SmithayTransform::Flipped90 => Transform::Flipped90,
+        SmithayTransform::Flipped180 => Transform::Flipped180,
+        SmithayTransform::Flipped270 => Transform::Flipped270,
+    }
+}
+
+fn to_smithay_transform(transform: Transform) -> SmithayTransform {
+    match transform {
+        Transform::Normal => SmithayTransform::Normal,
+        Transform::_90 => SmithayTransform::_90,
+        Transform::_180 => SmithayTransform::_180,
+        Transform::_270 => SmithayTransform::_270,
+        Transform::Flipped => SmithayTransform::Flipped,
+        Transform::Flipped90 => SmithayTransform::Flipped90,
+        Transform::Flipped180 => SmithayTransform::Flipped180,
+        Transform::Flipped270 => SmithayTransform::Flipped270,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A configure that names no position must leave the remembered one alone.
+    ///
+    /// The mode, scale and rotation requests are the ones that arrive while a
+    /// monitor is being brought back up — a panel changing a refresh rate, a
+    /// settings dialog setting a rotation — and the rectangle at that moment is
+    /// the backend's invented placement. Writing it down turns one wake's
+    /// connector ordering into the arrangement every later wake restores; the
+    /// guarded write is what keeps the two apart.
+    #[test]
+    fn an_output_configure_without_a_position_keeps_the_remembered_one() {
+        let source = include_str!("output.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = &rest[..end];
+        assert!(
+            body.contains("names_a_position(config.x, config.y)"),
+            "the write has to ask whether the request named a position"
+        );
+        assert!(
+            body.contains("remember_output_shape(&output)"),
+            "a request without a position must keep the remembered rectangle"
+        );
+    }
+
+    /// The shell's `output.configure` used to call `change_current_state` with
+    /// the mode and nothing else. On udev that moves what every client is told
+    /// and leaves the CRTC scanning out whatever it was driving, so the panel
+    /// mode dropdown, `viewport msg -t output.configure --mode ...` and a
+    /// config-reload mode change were all silent no-ops on real hardware.
+    ///
+    /// The fix is that this path delegates to the same `set_output_mode` that
+    /// wlr-output-management uses. A DRM rig is not available in a unit test,
+    /// so — like the lock-surface walks in `state/frame_barriers.rs` — the
+    /// invariant is checked against the source the path is written in.
+    #[test]
+    fn output_configure_programs_a_mode_through_the_shared_crtc_path() {
+        let source = include_str!("output.rs");
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").expect("the end of output_configure");
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("state.set_output_mode(&output, mode)"),
+            "output.configure must program a mode through ViewportState::set_output_mode"
+        );
+        assert!(
+            body.contains("change_current_state(None"),
+            "the mode travels through set_output_mode; change_current_state must not carry it again"
+        );
+
+        let outputs = include_str!("../state/outputs.rs");
+        assert!(
+            outputs.contains("pub(crate) fn set_output_mode("),
+            "set_output_mode has to be reachable from apply/output.rs"
+        );
+    }
+}

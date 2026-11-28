@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// View placement, focus, and window state transitions (`view.layout`,
+// `view.focus`, fullscreen/maximized/minimized).
+
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::shell::xdg::ToplevelSurface;
+
+use crate::state::ViewportState;
+use crate::views::{Configured, NO_VIEW};
+
+/// Configure an X11 window to cover its output, at the moment fullscreen is
+/// granted to it.
+///
+/// `view_layout` will not configure a fullscreen X11 window at all — the
+/// rectangles it sees while anything is animating are ones wine reads as its
+/// handshake having been refused, and drops back out of fullscreen on
+/// (`apply: stop configuring a fullscreen X11 window from the layout`). That
+/// guard is about the journey; the destination still has to be sent once, and
+/// the note over the skip assumed the request path already had — which was
+/// only ever true for a client that sized its own window before mapping (a
+/// wine game, `mpv --fullscreen`). A window the SHELL fullscreened — the
+/// `window.fullscreen` chord, `view.fullscreen` over the socket — was granted
+/// the state, lost its frame, and stayed exactly the size it was: a
+/// borderless tile instead of a covered output.
+///
+/// EWMH's answer for every client, whichever way it got here: "The window
+/// MUST be resized to the size of the monitor." One configure per grant, at
+/// the output the window is on, deduplicated against `last_configure` so a
+/// client already holding this rectangle — a game that mapped at the output's
+/// size — is told nothing at all. Wine counts configures.
+pub(crate) fn configure_x11_fullscreen(state: &mut ViewportState, id: u32) {
+    let Some(view) = state.views.get(id) else {
+        return;
+    };
+    let Some(x11) = view.window.x11_surface().cloned() else {
+        // The xdg side needs nothing here: `view_layout` configures a
+        // toplevel's size whether it is fullscreen or not.
+        return;
+    };
+    let min = view.min_size();
+    // The output the window is on, and fullscreen covers that one. Before the
+    // first layout there is no element in the space to ask about, and the
+    // answer then is the one the announce path already gave the shell: the
+    // output a new window is told it is on.
+    let output = state
+        .space
+        .outputs_for_element(&view.window)
+        .into_iter()
+        .next()
+        .or_else(|| state.output_by_name(&state.output_for_new_view()));
+    let Some(geometry) = output.and_then(|output| state.space.output_geometry(&output)) else {
+        return;
+    };
+    // Clamped exactly as `view_layout` clamps what the shell asks for: a
+    // client configured under its minimum is entitled to ignore it, and a
+    // window that ignores this one is the bug again.
+    let (width, height) = configure_size((geometry.size.w, geometry.size.h), min);
+    let rect = smithay::utils::Rectangle::new(geometry.loc, (width, height).into());
+    if x11.last_configure() == rect {
+        return;
+    }
+    if let Err(e) = x11.configure(rect) {
+        tracing::warn!("could not configure an X11 window into fullscreen: {e}");
+    }
+}
+
+/// Set or unset one state bit in an xdg toplevel's pending state.
+///
+/// Only the state flip: the caller keeps its own configure — `send_configure`
+/// when answering a client's request, `send_pending_configure` when applying
+/// state from elsewhere — so the timing of each path is unchanged.
+pub(crate) fn set_toplevel_state(toplevel: &ToplevelSurface, state: xdg_toplevel::State, on: bool) {
+    toplevel.with_pending_state(|pending| {
+        if on {
+            pending.states.set(state);
+        } else {
+            pending.states.unset(state);
+        }
+    });
+}
+
+/// Apply fullscreen state to either kind of managed client.
+///
+/// Resizing the hole is not enough: applications rearrange their own layout
+/// when this state changes. Shared by shell IPC and foreign-toplevel requests
+/// so neither path can update only the frame around the client.
+pub(crate) fn set_view_fullscreen(state: &mut ViewportState, id: u32, fullscreen: bool) -> bool {
+    let Some(window) = state.views.get(id).map(|view| view.window.clone()) else {
+        return false;
+    };
+    if let Some(toplevel) = window.toplevel() {
+        set_toplevel_state(toplevel, xdg_toplevel::State::Fullscreen, fullscreen);
+        toplevel.send_pending_configure();
+    } else if let Some(x11) = window.x11_surface() {
+        if let Err(e) = x11.set_fullscreen(fullscreen) {
+            tracing::warn!("could not set fullscreen on an X11 window: {e}");
+            return false;
+        }
+        // The state alone is not the resize. See `configure_x11_fullscreen`:
+        // the layout will not configure this window again while it is
+        // fullscreen, so the covering rectangle has to come from here.
+        if fullscreen {
+            configure_x11_fullscreen(state, id);
+        }
+    } else {
+        return false;
+    }
+
+    state.foreign_management_state.set_state(
+        id,
+        state.focused == id,
+        state.view_is_maximized(id),
+        state.view_is_minimized(id),
+        fullscreen,
+    );
+    state.needs_render = true;
+    // Fullscreen is the property auto-HDR reads, and this is the
+    // compositor-driven half of the change: a shell `view.fullscreen` or a
+    // taskbar's foreign-toplevel request. The client-request paths mark the
+    // same re-evaluation through `notify_fullscreen`; without it here, an HDR
+    // game put fullscreen by either of these kept the screen in SDR until
+    // something else happened to move.
+    state.auto_hdr_pending = true;
+    true
+}
+
+/// Apply maximized state to either kind of managed client.
+pub(crate) fn set_view_maximized(state: &mut ViewportState, id: u32, maximized: bool) -> bool {
+    let Some(window) = state.views.get(id).map(|view| view.window.clone()) else {
+        return false;
+    };
+    if let Some(toplevel) = window.toplevel() {
+        set_toplevel_state(toplevel, xdg_toplevel::State::Maximized, maximized);
+        toplevel.send_pending_configure();
+    } else if let Some(x11) = window.x11_surface() {
+        if let Err(e) = x11.set_maximized(maximized) {
+            tracing::warn!("could not set maximized on an X11 window: {e}");
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    state.foreign_management_state.set_state(
+        id,
+        state.focused == id,
+        maximized,
+        state.view_is_minimized(id),
+        state.view_is_fullscreen(id),
+    );
+    true
+}
+
+/// Set compositor-owned minimize state and mirror it to Xwayland and observers.
+pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: bool) -> bool {
+    let Some(window) = state.views.get(id).map(|view| view.window.clone()) else {
+        return false;
+    };
+
+    if let Some(x11) = window.x11_surface() {
+        if let Err(e) = x11.set_hidden(minimized) {
+            tracing::warn!("could not set hidden state on an X11 window: {e}");
+            return false;
+        }
+    }
+    if let Some(view) = state.views.get_mut(id) {
+        view.minimized = minimized;
+    }
+    // A minimized window is not the fullscreen HDR one any more, and a
+    // restored one may be: the same re-evaluation `notify_fullscreen` asks
+    // for, on the other property the auto-HDR filter reads.
+    state.auto_hdr_pending = true;
+
+    state.foreign_management_state.set_state(
+        id,
+        state.focused == id && !minimized,
+        state.view_is_maximized(id),
+        minimized,
+        state.view_is_fullscreen(id),
+    );
+
+    // Not while locked. `state.focused` still names the window the keyboard
+    // had before the lock, so a `view.minimized` for it would drop keyboard
+    // focus off the lock screen exactly as a `view.focus` would — and the
+    // lock gates above do not reach `set_view_minimized`, because it is also
+    // called from `minimize_request` on the client's own ask. A lock screen
+    // that can be unfocused from a socket message is a password going
+    // nowhere.
+    if minimized && state.focused == id && !state.locked {
+        if let Some(keyboard) = state.seat.get_keyboard() {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(
+                state,
+                Option::<crate::keyboard_focus::KeyboardFocus>::None,
+                serial,
+            );
+        }
+        state.notify_focus(NO_VIEW);
+    }
+    if minimized {
+        // The keyboard has left, and with it any capture the window held. A
+        // game that locked the pointer and was put away otherwise keeps the
+        // cursor hidden and the next click, with no window on screen to
+        // release it from.
+        state.release_capture_of(id);
+    }
+    true
+}
+
+/// The size to configure a client with for a rectangle the shell asked for.
+///
+/// Never below what the client says it can handle: a client configured under
+/// its minimum is entitled to ignore the configure and commit whatever size it
+/// likes, which leaves the window overflowing the hole the shell drew with the
+/// two unable to agree (`src/xdg_shell.c:855`). Zero on an axis means
+/// unconstrained.
+fn configure_size(box_: (i32, i32), min: (i32, i32)) -> (i32, i32) {
+    (box_.0.max(min.0), box_.1.max(min.1))
+}
+
+/// Keep the clip the shell meant, drop one that cannot be one.
+///
+/// A window is cropped to the hole the shell drew for it so that a window
+/// scrolled half off its column, or mid-animation, cannot paint over its
+/// neighbours — and a column scrolled *entirely* out of its strip is cropped to
+/// nothing on purpose. That empty crop is how the scrolling layout hides the
+/// columns on either side of the focused one, so it is honoured: drawing such a
+/// window "uncropped to be safe" is how a column from the right monitor ends up
+/// painted onto the left one.
+///
+/// What cannot be an intended crop is one with area that does not meet the
+/// window at all: the shell computes the clip as an intersection with the area
+/// reserved for windows, and an intersection that misses its own rectangle
+/// means the rectangle and the area disagreed — the window would be cropped
+/// away while the shell's frame stayed drawn, which is the see-through hole
+/// with a border around it. That one is dropped, once per window, so the
+/// window is visible while the disagreement is still worth a warning.
+fn usable_clip(
+    id: u32,
+    clip: Option<viewport_ipc::geometry::Box>,
+    box_: viewport_ipc::geometry::Box,
+    warn: bool,
+) -> Option<viewport_ipc::geometry::Box> {
+    let clip = clip?;
+    // Empty in either direction: the shell means "none of this window".
+    // Honoured exactly as sent, which is the whole point of a crop — but
+    // only down to empty: a *negative* dimension means the same thing and
+    // is clamped here, because the rectangle the renderer builds from the
+    // clip carries a size that is only ever non-negative, and a hostile or
+    // merely buggy `view.layout` must not turn one into a debug-build panic
+    // or, in a release build, a rectangle whose far edge is below its
+    // origin. The zero it becomes is the documented spelling of the same
+    // "none of this window", so nothing downstream has to know the
+    // difference.
+    if clip.width <= 0 || clip.height <= 0 {
+        return Some(viewport_ipc::geometry::Box {
+            width: clip.width.max(0),
+            height: clip.height.max(0),
+            ..clip
+        });
+    }
+    let right = clip.x.saturating_add(clip.width);
+    let bottom = clip.y.saturating_add(clip.height);
+    let box_right = box_.x.saturating_add(box_.width);
+    let box_bottom = box_.y.saturating_add(box_.height);
+    let meets = clip.x < box_right && clip.y < box_bottom && right > box_.x && bottom > box_.y;
+    if meets {
+        return Some(clip);
+    }
+    if warn {
+        tracing::warn!(
+            "view {id}: the shell clipped it to a rectangle that does not meet it \
+             ({}x{} at {:+}{:+} against {}x{} at {:+}{:+}); drawing it uncropped",
+            clip.width,
+            clip.height,
+            clip.x,
+            clip.y,
+            box_.width,
+            box_.height,
+            box_.x,
+            box_.y
+        );
+    }
+    None
+}
+
+pub(super) fn view_layout(
+    state: &mut ViewportState,
+    mut layout: viewport_ipc::request::ViewLayout,
+) {
+    // Out of the page's coordinates and into the layout's, before anything is
+    // resolved against a rectangle that is already in the layout's.
+    //
+    // See `ViewportState::dispatch_origin`. A desktop confined to the second
+    // monitor lays out from (0, 0), because that is where its document starts,
+    // and a window placed at those numbers lands on the *first* monitor — while
+    // the frame the shell drew for it, being part of the page, is offset
+    // correctly and appears on the second. A border with no window in it, and a
+    // window where nothing asked for one.
+    //
+    // Positions only: a width is a width wherever the page begins.
+    let origin = state.dispatch_origin;
+    let asked = (layout.box_.x, layout.box_.y);
+    if origin.x != 0 || origin.y != 0 {
+        // Saturating rather than wrapping: these numbers come off the socket,
+        // where serde takes an i32, and the origin is the real position of
+        // the monitor the shell lives on. A page coordinate near i32::MAX is
+        // nonsense but arrives without complaint, and adding to it used to
+        // wrap in a release build — putting the window back on the first
+        // monitor, the exact bug this translation is here to prevent — and
+        // panic in a debug one. Clamped to the edge of the coordinate space,
+        // a nonsense rectangle stays nonsense without taking the desktop
+        // with it.
+        layout.box_.x = layout.box_.x.map(|x| x.saturating_add(origin.x));
+        layout.box_.y = layout.box_.y.map(|y| y.saturating_add(origin.y));
+        if let Some(clip) = layout.clip.as_mut() {
+            clip.x = clip.x.map(|x| x.saturating_add(origin.x));
+            clip.y = clip.y.map(|y| y.saturating_add(origin.y));
+        }
+        if let Some(frame) = layout.frame.as_mut() {
+            frame.x = frame.x.saturating_add(origin.x);
+            frame.y = frame.y.saturating_add(origin.y);
+        }
+    }
+
+    let Some(view) = state.views.get(layout.id) else {
+        return;
+    };
+    let Some(mut resolved) = layout.resolve(view.box_) else {
+        // A degenerate box is dropped without an error, as in the C build.
+        return;
+    };
+    // A clip with no area in it cuts every surface the window has away. Its
+    // frame is the shell's and stays drawn, so what is left is exactly the
+    // reported see-through window: a frame with the desktop showing through it.
+    // It is never a crop worth honouring — the shell computes the clip from the
+    // hole it drew against the area reserved for windows, so an empty
+    // intersection means that area and the rectangle disagree, and cropping to
+    // it is the one answer that cannot be right.
+    let asked_clip = resolved.clip;
+    let warn = !state
+        .views
+        .get(layout.id)
+        .is_some_and(|view| view.clip_mismatch_warned);
+    resolved.clip = usable_clip(layout.id, asked_clip, resolved.box_, warn);
+    // Remembered so a shell that keeps sending the same disagreement does not
+    // fill the log while the window is being dragged; a later layout that
+    // agrees again clears it, so a recurrence is still said out loud.
+    let mismatch = asked_clip.is_some() && resolved.clip.is_none();
+
+    // Where the window ended up, in the layout's coordinates, and where the
+    // page asked for it. The first question whenever a window is on the wrong
+    // screen, and the two differ by exactly the page's origin.
+    tracing::debug!(
+        "view {}: placed at {}x{}{:+}{:+}; the page asked for {:?},{:?} from {:+}{:+}",
+        layout.id,
+        resolved.box_.width,
+        resolved.box_.height,
+        resolved.box_.x,
+        resolved.box_.y,
+        asked.0,
+        asked.1,
+        origin.x,
+        origin.y
+    );
+
+    let window = view.window.clone();
+
+    // Never ask a client for less than it says it can handle.
+    //
+    // A client configured below its minimum is entitled to ignore it and
+    // commit whatever size it likes, which leaves the window overflowing the
+    // hole the shell drew, with the layout and the reality unable to agree
+    // (`src/xdg_shell.c:855`).
+    let toplevel = window.toplevel().cloned();
+    let (width, height) =
+        configure_size((resolved.box_.width, resolved.box_.height), view.min_size());
+
+    state.last_layout = Some(std::time::Instant::now());
+    let view = state.views.get_mut(layout.id).expect("just looked it up");
+    // Everything the renderer draws from this window, before this layout is
+    // applied. The question the end of this function answers is whether any
+    // of it is about to change; see the note there.
+    let was = (
+        view.box_,
+        view.scale,
+        view.clip,
+        view.frame,
+        view.floating,
+        view.square,
+        view.visible,
+        view.placed,
+    );
+    view.box_ = resolved.box_;
+    view.scale = resolved.scale;
+    view.clip = resolved.clip;
+    // Absent means there is nothing of this window's frame that has to be
+    // drawn above anything, which is every tiled window. Bounded, because
+    // the frame build subtracts the output's origin from it in raw `i32`
+    // (the redaction bounds, beside the border sides that are widened
+    // already): the same reason the overlay rectangles are bounded, and a
+    // frame at the wire's floor against a monitor at a positive origin is
+    // a subtraction that panics in a debug build. A frame outside the
+    // accepted layout is dropped with a word rather than refusing the
+    // layout — the window is still placed, and the next layout the shell
+    // sends carries a fresh frame — exactly as a clip that cannot meet its
+    // window is.
+    let frame = layout.frame.filter(|frame| {
+        let ok =
+            crate::output_management::layout_rect_ok(frame.x, frame.y, frame.width, frame.height);
+        if !ok {
+            tracing::warn!(
+                "view {}: the shell named a frame rectangle outside the \
+                 accepted layout ({}x{} at {:+}{:+}); drawing the window without it",
+                layout.id,
+                frame.width,
+                frame.height,
+                frame.x,
+                frame.y
+            );
+        }
+        ok
+    });
+    view.frame = frame;
+    view.floating = layout.floating;
+    // Smart radius: the shell drew this one square, so the compositor must not
+    // cut a corner off the client that the frame around it no longer has.
+    view.square = layout.square;
+    view.placed = true;
+    view.clip_mismatch_warned = mismatch;
+    // A rectangle un-hides a window, as in C (`src/xdg_shell.c:832`).
+    //
+    // The shell hides a window by sending `view.visible false` — that is what
+    // a workspace switch is — and shows it again by laying it out, without
+    // sending `visible` a second time. Treating those as independent left a
+    // window hidden for the rest of the session: the shell kept drawing its
+    // frame, because as far as the shell is concerned it is on screen, and
+    // the compositor drew nothing inside it.
+    view.visible = true;
+    // The rectangle the client is about to be placed at, position included.
+    // Two gates come out of the record: `resize`, on the size half alone,
+    // because a toplevel is moved without a configure and must not pay for
+    // one; and `relaid`, on the whole rectangle, for X — which is told where
+    // it is and would otherwise draw its menus at the old place. The record
+    // updates either way; it is what the next layout is compared against.
+    let rect = Configured(width, height, resolved.box_.x, resolved.box_.y);
+    let resize = view.configured.map(Configured::size) != Some((width, height));
+    let relaid = view.configured != Some(rect);
+    view.configured = Some(rect);
+    // Whether anything the renderer draws from just moved, spent at the end
+    // where the rest of what this layout owes is recorded.
+    let redraw = was
+        != (
+            view.box_,
+            view.scale,
+            view.clip,
+            view.frame,
+            view.floating,
+            view.square,
+            view.visible,
+            view.placed,
+        );
+
+    // And say so when that is not the size the shell asked for.
+    //
+    // The clamp above is right — a client configured below its minimum is
+    // entitled to ignore it, so asking is worse than not — but it was silent,
+    // and a silent clamp leaves the shell holding a rectangle for a window
+    // that is a different size. Every sum built on that rectangle is then
+    // wrong by the difference: centring a dialog on its parent is out by half
+    // of it, which is what this was found by.
+    //
+    // Only on a change, so a shell resending the same rectangle on every frame
+    // of an animation is told once and not sixty times. The shell adopting the
+    // size settles it: the next `view.layout` asks for what the client already
+    // has, the clamp does nothing, and nothing more is sent.
+    let mismatch = (width, height) != (resolved.box_.width, resolved.box_.height);
+    let announce = resize && mismatch;
+    let id = layout.id;
+
+    if announce {
+        state.notify(&viewport_ipc::Event::ViewConfigured { id, width, height });
+    }
+
+    // Only when the size actually changed. Every configure is a round trip and
+    // the shell resends the rectangle on every frame of an animation, so
+    // configuring each time would make a move as expensive as a resize.
+    if resize {
+        if let Some(toplevel) = toplevel {
+            toplevel.with_pending_state(|pending| {
+                pending.size = Some((width, height).into());
+            });
+            toplevel.send_pending_configure();
+        }
+    }
+
+    // An X client is told its whole rectangle, position included: X has no
+    // separate notion of "the compositor placed you", so a window that is
+    // moved and not reconfigured believes it is still where it was and draws
+    // its menus there.
+    //
+    // Unless it is fullscreen. Then the only rectangle it will accept is the
+    // one it negotiated, and every frame of a shell animation in between is a
+    // rectangle the client reads as its request having been refused: wine
+    // leaves fullscreen again on the first configure that is not its own, and
+    // a window that asked to cover its output has no journey left to make
+    // anyway. The destination rectangle is sent once, by the grant path (see
+    // `configure_x11_fullscreen`) and by the settled-rectangle branch below,
+    // and the state is what the shell's rectangle falls back to when it stops
+    // being fullscreen.
+    //
+    // And not when the client already holds this exact rectangle. The shell
+    // lays every window out on every frame of an animation and Smithay's
+    // `configure` has no identical-rectangle dedup — it sends a
+    // ConfigureNotify and flushes every time — so every frame of *another*
+    // window's animation used to be an X round trip and a client repaint for
+    // every X window on the desk.
+    //
+    // Two records guard the skip, because either alone can be wrong here.
+    // `relaid` — this rectangle against the previous layout's — cannot see
+    // the configures other paths make: the map answer, a configure-request
+    // answer, a fullscreen negotiation. `last_configure` is what Smithay
+    // last actually sent, from wherever, and a configure that failed leaves
+    // it untouched so the next layout tries again rather than believing the
+    // client was told. Only when both say the client has it is the send
+    // skipped; the toplevel above is spared by its size half and needs no
+    // position at all.
+    if let Some(x11) = window.x11_surface() {
+        let x11_rect = smithay::utils::Rectangle::new(
+            (resolved.box_.x, resolved.box_.y).into(),
+            (width, height).into(),
+        );
+        if !x11.is_fullscreen() {
+            if relaid || x11.last_configure() != x11_rect {
+                if let Err(e) = x11.configure(x11_rect) {
+                    tracing::warn!("could not configure an X11 window: {e}");
+                }
+            }
+        } else {
+            // The one rectangle a fullscreen window may be configured with is
+            // its output's — which is what the settled layout of a fullscreen
+            // window is, and the only one that is safe to send while the state
+            // stands. Without it a window that crossed onto another output
+            // while fullscreen keeps covering the rectangle it started on.
+            // Everything else here is a rectangle still in flight from some
+            // animation, which is exactly the configure wine drops fullscreen
+            // on and the reason this branch does not simply fall through.
+            //
+            // Deduplicated on `last_configure` alone rather than `relaid`:
+            // the settled rectangle arrives more than once — the grant path
+            // (see `configure_x11_fullscreen`) usually sent it first, and
+            // transient layouts are skipped in between — and wine counts
+            // configures.
+            let settled = {
+                let resolved_rect = smithay::utils::Rectangle::new(
+                    (resolved.box_.x, resolved.box_.y).into(),
+                    (resolved.box_.width, resolved.box_.height).into(),
+                );
+                state
+                    .space
+                    .outputs()
+                    .any(|output| state.space.output_geometry(output) == Some(resolved_rect))
+            };
+            if settled && x11.last_configure() != x11_rect {
+                if let Err(e) = x11.configure(x11_rect) {
+                    tracing::warn!("could not configure an X11 window: {e}");
+                }
+            }
+        }
+    }
+
+    state
+        .space
+        .map_element(window, (resolved.box_.x, resolved.box_.y), false);
+
+    // The frame that will carry this rectangle has not been drawn yet, so a
+    // `drawn_at` from before it says nothing about it. Recording the debt here
+    // is what lets `settle_undrawn_views` catch the case where no frame ever
+    // pays it out — the new window that stays missing until something else
+    // forces a redraw. See the note on that function.
+    state.undrawn_pending = true;
+    if let Some(view) = state.views.get_mut(id) {
+        view.placed_at = Some(std::time::Instant::now());
+        view.redraw_asks = 0;
+    }
+
+    // Mapping puts a window on top of the stack, and the shell lays every
+    // window out on every frame of an animation — so the last one it happened
+    // to send ended up in front, which is a floating window disappearing
+    // behind the tiled ones it is supposed to sit over. Stacking follows
+    // focus, as it does in C (`src/xdg_shell.c:940`), so the focused window
+    // goes back on top.
+    if state.focused != layout.id {
+        if let Some(window) = state
+            .views
+            .get(state.focused)
+            .map(|view| view.window.clone())
+        {
+            state.space.raise_element(&window, false);
+        }
+    }
+
+    // And whatever the focused window is, the floats stay over it.
+    //
+    // Owed rather than done: the shell lays every window out on every frame of
+    // an animation, and the stack that comes out of eight of those is the stack
+    // that comes out of the first. `settle` does it once, before anything can
+    // look — see the note on `apply` for why nothing can look before then.
+    state.needs_restack = true;
+
+    // A window that just crossed onto another monitor is being shown in a
+    // different colour space than the one it was drawing for. Nothing else
+    // notices: the outputs themselves did not change, so `notify_output_colour`
+    // never runs, and a client that asked once would keep the answer it got on
+    // the screen it started on.
+    //
+    // Owed for the same reason, and here there is not even a reader to be
+    // early for: the answer is an event to a client, and a client cannot see
+    // one that has not been flushed yet.
+    state.needs_colour_notify = true;
+
+    // And the taskbars: a window that crossed onto another monitor belongs in
+    // a different monitor's list now. Owed like the rest, but per view:
+    // `settle` asks about only the views a run of `view.layout` messages named,
+    // and `set_outputs` diffs each against what it last sent, so an unchanged
+    // window sends nothing. See `foreign_outputs_dirty`.
+    if !state.foreign_outputs_dirty.contains(&layout.id) {
+        state.foreign_outputs_dirty.push(layout.id);
+    }
+
+    // And pixels, where they changed. A window moved, re-clipped, re-framed
+    // or shown back up is drawn somewhere it was not, and no commit follows
+    // to mark that — the client did nothing. `render_if_needed` draws for
+    // `needs_render` and nothing else, so a script's one `view.layout` on a
+    // still desk, or the watchdog's rescue columns with the shell dead, left
+    // the change on the floor until something unrelated drew. A layout
+    // that changed none of it — the shell resending the same rectangle on
+    // every frame of some other window's animation — needs no redraw and
+    // gets no mark.
+    if redraw {
+        state.needs_render = true;
+    }
+}
+
+pub fn focus_view(state: &mut ViewportState, id: u32) {
+    // The workspace-switch warp is owed to the first focus after the switch,
+    // whichever window that is. Take it now so an early return below — locked,
+    // or a window that cannot be focused — cannot leave it armed for a later,
+    // unrelated focus to inherit.
+    let workspace_warp = std::mem::take(&mut state.pending_workspace_warp);
+    // A locked session has one destination for the keyboard, and this is not
+    // it. The IPC path and the foreign-toplevel request already refuse while
+    // locked; this is the floor under every caller, including the portal
+    // picker whose focus restore runs as the chooser comes down.
+    if state.locked {
+        tracing::debug!("ignoring focus for view {id} while the session is locked");
+        return;
+    }
+    // Activation is also restore. This covers shell taskbars, foreign
+    // toplevels, and direct IPC with one rule rather than leaving a focused
+    // surface omitted from layout.
+    if state.view_is_minimized(id) {
+        if !set_view_minimized(state, id, false) {
+            return;
+        }
+        state.notify_minimized(id, false);
+    }
+    // By window, not by surface: an X11 window's surface would take the
+    // keyboard on the Wayland side while the X server went on believing
+    // nothing was focused.
+    let Some(focus) = state
+        .views
+        .get(id)
+        .and_then(|view| crate::keyboard_focus::KeyboardFocus::for_window(&view.window))
+    else {
+        return;
+    };
+    if let Some(keyboard) = state.seat.get_keyboard() {
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.set_focus(state, Some(focus), serial);
+    }
+    if let Some(view) = state.views.get(id) {
+        let window = view.window.clone();
+        // Raised without activating: `notify_focus` owns that, because the
+        // state Smithay sets here only reaches the client on a configure and a
+        // raise sends none.
+        state.space.raise_element(&window, false);
+    }
+    state.restack();
+    state.notify_focus(id);
+    // Moving the keyboard is the other way a capture stops being the pointer
+    // of this desk: focus_view is the whole of the compositor's focus changes,
+    // and a locked window that is no longer the front of the desk must not go
+    // on holding the cursor. The refresh is what sends the leave.
+    let _ = state.refresh_pointer_focus();
+    // The switch asked for the pointer here: the centre of the window just
+    // focused, through the same absolute path a scripted move takes, so the
+    // warp is subject to the same clamping and constraints as any other move.
+    // A window with no placed geometry has no centre to name and is left
+    // alone; the pointer stays where the switch found it.
+    if workspace_warp {
+        let centre = state.views.get(id).and_then(|view| {
+            state.space.element_bbox(&view.window).map(|bbox| {
+                (
+                    bbox.loc.x as f64 + bbox.size.w as f64 / 2.0,
+                    bbox.loc.y as f64 + bbox.size.h as f64 / 2.0,
+                )
+            })
+        });
+        if let Some((x, y)) = centre {
+            state.inject_pointer(x, y);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_crop_is_a_crop_and_a_misplaced_one_is_not() {
+        let window = viewport_ipc::geometry::Box::new(10, 20, 300, 200);
+        let full = viewport_ipc::geometry::Box::new(0, 0, 1920, 1080);
+        assert_eq!(usable_clip(1, Some(full), window, true), Some(full));
+        // Empty in either direction is how the scrolling strip hides a column
+        // scrolled out of view. Honoured, not "fixed".
+        let empty_width = viewport_ipc::geometry::Box::new(10, 20, 0, 200);
+        let empty_height = viewport_ipc::geometry::Box::new(10, 20, 300, 0);
+        assert_eq!(
+            usable_clip(1, Some(empty_width), window, true),
+            Some(empty_width)
+        );
+        assert_eq!(
+            usable_clip(1, Some(empty_height), window, true),
+            Some(empty_height)
+        );
+        // Has area and lands somewhere else entirely: that cannot be the
+        // shell's own intersection, so it is dropped and the window drawn.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(-500, -500, 300, 200)),
+                window,
+                true
+            ),
+            None
+        );
+        // Touching only at an edge cannot carry any of the window either.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(310, 20, 300, 200)),
+                window,
+                true
+            ),
+            None
+        );
+        // Half over the edge of its own column is the case the crop exists
+        // for, and it is kept.
+        let half = viewport_ipc::geometry::Box::new(-150, 0, 300, 200);
+        assert_eq!(usable_clip(1, Some(half), window, true), Some(half));
+        assert_eq!(usable_clip(1, None, window, true), None);
+    }
+
+    #[test]
+    fn a_negative_crop_is_the_empty_one_rather_than_a_poisoned_rectangle() {
+        let window = viewport_ipc::geometry::Box::new(10, 20, 300, 200);
+        // A negative dimension means what the empty one does — "none of
+        // this window" — and is clamped to it on the way in, because the
+        // rectangle the renderer builds from the clip carries a size that
+        // is only ever non-negative. Before the clamp these reached that
+        // construction as-is: a debug build panicked in it and a release
+        // one drew from a rectangle whose far edge was below its origin.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(10, 20, -5, 200)),
+                window,
+                true
+            ),
+            Some(viewport_ipc::geometry::Box::new(10, 20, 0, 200))
+        );
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(10, 20, 300, -1)),
+                window,
+                true
+            ),
+            Some(viewport_ipc::geometry::Box::new(10, 20, 300, 0))
+        );
+        // Both directions at once, for the compositor that miscounted twice.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(10, 20, -5, -1)),
+                window,
+                true
+            ),
+            Some(viewport_ipc::geometry::Box::new(10, 20, 0, 0))
+        );
+    }
+
+    #[test]
+    fn a_client_is_never_configured_below_its_minimum() {
+        // It would be entitled to ignore the configure and commit whatever
+        // size it liked, leaving the window overflowing the shell's hole.
+        assert_eq!(configure_size((100, 50), (200, 80)), (200, 80));
+        // Zero means unconstrained on that axis.
+        assert_eq!(configure_size((2540, 1390), (0, 0)), (2540, 1390));
+        assert_eq!(configure_size((2540, 10), (0, 39)), (2540, 39));
+    }
+
+    #[test]
+    fn a_move_is_not_a_resize() {
+        // The shell resends the whole rectangle on every frame of an
+        // animation. A window sliding across the screen changes position sixty
+        // times a second and its size not at all, and every configure is a
+        // round trip — so the size decides whether one is sent, and the
+        // position never does.
+        let first = configure_size((2540, 1390), (6, 39));
+        let moved = configure_size((2540, 1390), (6, 39));
+        assert_eq!(first, moved, "a move must not look like a resize");
+
+        let resized = configure_size((1270, 1390), (6, 39));
+        assert_ne!(first, resized, "a real resize must still be seen");
+    }
+}
