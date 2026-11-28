@@ -42,7 +42,7 @@ use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
 use gtk4 as gtk;
-use viewport_shell_bridge::{init_tracing, Line, Options};
+use viewport_shell_bridge::{init_tracing, EventQueue, Line, Options, DEFAULT_QUEUE_LIMIT};
 // One prelude, not two: webkit6's re-exports the GTK traits this uses, and
 // importing both is an unused import rather than a missing one.
 use webkit6::prelude::*;
@@ -92,14 +92,6 @@ const DEGRADED_RELOAD_CAP: std::time::Duration = std::time::Duration::from_secs(
 /// Distinct from [`RETRY_WITHOUT_DMABUF`] so the two decisions can be told
 /// apart in a log or a wait status; the number is arbitrary beyond that.
 const DEGRADED_EXHAUSTED: i32 = 88;
-
-/// How many events may wait for a page that has not committed yet.
-///
-/// A few hundred covers any ordinary load with room to spare — the queue
-/// exists for the second or two before Committed — and a ceiling is what
-/// keeps it from being a second, unbounded copy of everything the desktop
-/// does when the page never arrives at all.
-const QUEUE_LIMIT: usize = 512;
 
 fn main() -> Result<()> {
     init_tracing();
@@ -337,7 +329,7 @@ fn bridge(
     // relayout or a reload must not let the reader thread grow this for the
     // life of the session. The reader cannot block — the compositor would
     // then drop the whole shell — so an overflow is dropped.
-    let (in_tx, in_rx) = async_channel::bounded::<Line>(QUEUE_LIMIT);
+    let (in_tx, in_rx) = async_channel::bounded::<Line>(DEFAULT_QUEUE_LIMIT);
     let out = viewport_shell_bridge::connect(&options.socket, move |line| {
         // A closed channel means the loop below has already stopped, which is
         // to say the process is on its way out.
@@ -399,25 +391,27 @@ fn bridge(
     // process dying before it got there — would otherwise queue everything
     // the desktop did for as long as the shell was up. Past the limit the
     // oldest event goes, which is the one the page would make least of.
-    let queue: Rc<std::cell::RefCell<std::collections::VecDeque<String>>> =
-        Rc::new(Default::default());
+    let queue: Rc<std::cell::RefCell<EventQueue>> =
+        Rc::new(std::cell::RefCell::new(EventQueue::with_default_limit()));
     let loaded = Rc::new(std::cell::Cell::new(false));
-    let dropped = Rc::new(std::cell::Cell::new(0usize));
 
     {
         let queue = queue.clone();
         let loaded = loaded.clone();
-        let dropped = dropped.clone();
         view.connect_load_changed(move |view, event| match event {
             webkit6::LoadEvent::Committed => {
                 // Committed, not Finished: the document and its scripts exist
                 // here, and waiting for every subresource would hold the
                 // desktop's state back behind a slow image.
                 loaded.set(true);
-                let dropped = dropped.replace(0);
-                for json in queue.borrow_mut().drain(..) {
-                    post(view, &json);
-                }
+                let dropped = {
+                    let mut queue = queue.borrow_mut();
+                    let dropped = queue.take_dropped();
+                    for json in queue.drain() {
+                        post(view, &json);
+                    }
+                    dropped
+                };
                 // Said here rather than per drop: a busy desktop behind a page
                 // that never commits sheds hundreds of events a second, and
                 // each line would be the same line.
@@ -465,12 +459,7 @@ fn bridge(
                         if loaded.get() {
                             post(&view, &json);
                         } else {
-                            let mut queue = queue.borrow_mut();
-                            if queue.len() >= QUEUE_LIMIT {
-                                queue.pop_front();
-                                dropped.set(dropped.get() + 1);
-                            }
-                            queue.push_back(json);
+                            queue.borrow_mut().push(json);
                         }
                     }
                     Line::Closed => {

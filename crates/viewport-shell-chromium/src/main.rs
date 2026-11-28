@@ -33,23 +33,20 @@
 // what it can do there is drive the desktop; the pipe is two file descriptors
 // that only this process holds.
 
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 
 use viewport_shell_bridge::{
-    extra_args_env, init_tracing, private_dir, DocumentGuard, Line, Options,
+    extra_args_env, init_tracing, DocumentGuard, EventQueue, Line, Options, PrivateDir,
+    DEFAULT_QUEUE_LIMIT,
 };
-
-/// How many events may wait for a page that never arrives.
-const QUEUE_LIMIT: usize = 512;
 
 /// Where the browser is.
 fn chromium_binary() -> String {
@@ -65,17 +62,17 @@ fn main() -> Result<()> {
     // A profile directory of its own, thrown away with the process. Chromium
     // refuses to share one between instances, and a shell that inherited the
     // user's browsing profile would be a desktop with their cookies in it.
-    // The name and mode are the shared private directory's; see
-    // `viewport_shell_bridge::private_dir`.
-    let profile = private_dir("viewport-shell")?;
+    // The RAII handle removes the directory on drop even if `Browser::start`
+    // fails.
+    let profile = PrivateDir::new("viewport-shell")?;
 
-    let mut browser = Browser::start(&options, &profile)?;
+    let mut browser = Browser::start(&options, profile.path())?;
     let result = run(&mut browser, &options);
 
     // Whatever happened, do not leave a browser running against a compositor
-    // that is no longer listening to it.
+    // that is no longer listening to it. Stop the browser before `profile`
+    // drops and deletes its user-data directory.
     browser.stop();
-    let _ = std::fs::remove_dir_all(&profile);
     result
 }
 
@@ -104,26 +101,6 @@ fn forward_compositor(tx: &mpsc::SyncSender<Incoming>, line: Line) -> bool {
     }
 }
 
-/// Park one compositor event until the page can take it, bounded like the
-/// gtk and cef shells' queues: past the limit, the oldest goes.
-fn queue_event(queued: &mut VecDeque<String>, json: String) {
-    if queued.len() >= QUEUE_LIMIT {
-        queued.pop_front(); // full: drop the oldest
-    }
-    queued.push_back(json);
-}
-
-/// Whether a DevTools frame message had to be dropped under load.
-///
-/// Dropped frame bookkeeping could leave the origin guard believing an old,
-/// allowed URL while the document has moved elsewhere, so the loop fails
-/// closed and asks for the frame tree again when this is set.
-static GUARD_STALE: AtomicBool = AtomicBool::new(false);
-
-/// Whether a dropped disposable DevTools message has been logged, for the
-/// same reason the pre-attach drop warning is once-per-session.
-static DEVTOOLS_DROP_WARNED: AtomicBool = AtomicBool::new(false);
-
 /// The session a reload has to be sent to, if there is one yet.
 ///
 /// A reload is a control message, not page data: with no session to carry it
@@ -140,26 +117,367 @@ fn reload_target<'a>(session: Option<&'a str>, pending: &mut bool) -> Option<&'a
     }
 }
 
-/// Whether a DevTools message is one the frame guard cannot lose.
-///
-/// The main frame's navigation and the frame-tree reply are what move the
-/// document the origin policy is about; losing one of those is not like
-/// losing a binding call from a subframe. They are rare, and the overflow
-/// path marks them stale rather than dropping them silently. Everything else
-/// a page can flood — binding calls, console output — is checked against the
-/// guard when it is delivered, so dropping it cannot grant anything.
-fn guard_critical(message: &Value) -> bool {
-    if message.pointer("/result/frameTree/frame").is_some() {
-        return true;
+/// DevTools command sink driven by [`ShellSession`].
+trait CdpSink {
+    fn send(&mut self, message: &Value) -> Result<()>;
+}
+
+impl CdpSink for Browser {
+    fn send(&mut self, message: &Value) -> Result<()> {
+        Browser::send(self, message)
     }
-    match message.get("method").and_then(Value::as_str) {
-        // Only the top frame's navigation moves the URL the policy is about.
-        Some("Page.frameNavigated") => message
-            .pointer("/params/frame/parentId")
-            .is_none_or(Value::is_null),
-        // Clearing the execution contexts is what clears the main context.
-        Some("Runtime.executionContextsCleared") => true,
-        _ => false,
+}
+
+/// Page-to-compositor sink driven by [`ShellSession`].
+trait OutboundSink {
+    fn send(&self, json: String);
+}
+
+impl OutboundSink for viewport_shell_bridge::Sender {
+    fn send(&self, json: String) {
+        viewport_shell_bridge::Sender::send(self, json);
+    }
+}
+
+/// State machine for one DevTools-driven Chromium shell session.
+///
+/// Tracks target attachment, document origin/load gating, pre-load event
+/// queueing, deferred reloads, and stale-guard recovery without touching the
+/// process transport directly.
+struct ShellSession {
+    /// Origin and load gate for the current shell document. The load half of
+    /// `ready` is tracked by the gate inside, so no bookkeeping message can
+    /// open it: see `LoadGate` for the race this closes.
+    doc: DocumentGuard,
+    /// One line per session when a message is refused, not one per message:
+    /// a subframe that keeps trying must not become the log.
+    warned_drop: bool,
+    /// Attached CDP page session id, once `Target.attachToTarget` succeeds.
+    session: Option<String>,
+    /// Chromium announces more than one target and the reply to an attach does
+    /// not arrive before the next announcement does. Without this the shell
+    /// attaches to the page three times over, installs the bridge three times,
+    /// and every message the page sends arrives in triplicate.
+    attaching: bool,
+    /// Whether compositor events can be evaluated directly into the page.
+    ready: bool,
+    /// Compositor events waiting until the shell document is attached and loaded.
+    queued: EventQueue,
+    /// A reload that arrived before there was a session to send it to. The
+    /// message is not page data and must not be queued as if it were; it is
+    /// replayed once the page is attached.
+    pending_reload: bool,
+    /// Set when a DevTools frame message was dropped: events wait until a
+    /// fresh frame tree names the document again.
+    waiting_for_url: bool,
+    next_id: i64,
+}
+
+impl ShellSession {
+    fn new() -> Self {
+        Self {
+            doc: DocumentGuard::default(),
+            warned_drop: false,
+            session: None,
+            attaching: false,
+            ready: false,
+            queued: EventQueue::with_default_limit(),
+            pending_reload: false,
+            waiting_for_url: false,
+            next_id: 1,
+        }
+    }
+
+    /// Ask Chromium to announce the `--app` page target.
+    fn start(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        sink.send(&json!({
+            "id": take(&mut self.next_id),
+            "method": "Target.setDiscoverTargets",
+            "params": {"discover": true},
+        }))
+    }
+
+    /// Fail closed after a guard-critical DevTools message was dropped under
+    /// load: forget the URL, hold events, and ask for a fresh frame tree.
+    fn handle_stale_guard(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        self.doc.guard.forget_url();
+        self.ready = false;
+        self.waiting_for_url = true;
+        tracing::warn!("the shell's frame state is stale; waiting for a fresh frame tree");
+        if let Some(session) = self.session.as_deref() {
+            Self::call_session(
+                &mut self.next_id,
+                sink,
+                session,
+                "Page.getFrameTree",
+                json!({}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn handle_compositor_event(&mut self, sink: &mut impl CdpSink, json: String) -> Result<()> {
+        if !self.doc.guard.events_allowed() {
+            if !self.warned_drop {
+                self.warned_drop = true;
+                tracing::warn!(
+                    "dropping a compositor event: the shell left the allowed \
+                     origin; set {}=1 to allow a remote shell",
+                    viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
+                );
+            }
+            return Ok(());
+        }
+        if viewport_shell_bridge::is_reload(&json) {
+            tracing::info!("reloading the shell");
+            return self.trigger_reload(sink);
+        }
+        if self.waiting_for_url {
+            // A frame message was dropped; keep the event, bounded,
+            // until a fresh frame tree says which document it is for.
+            self.queued.push(json);
+            return Ok(());
+        }
+        match (self.ready, self.session.as_deref()) {
+            (true, Some(session)) => Self::evaluate_session(
+                &mut self.next_id,
+                sink,
+                session,
+                &viewport_ipc::js::dispatch(&json),
+            ),
+            _ => {
+                self.queued.push(json);
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_cdp(
+        &mut self,
+        sink: &mut impl CdpSink,
+        out: &impl OutboundSink,
+        message: Value,
+    ) -> Result<()> {
+        if let Some(id) = attached_session(&message) {
+            tracing::info!("attached to the page");
+            self.install_bridge(sink, &id)?;
+            self.session = Some(id);
+            self.attaching = false;
+            if self.pending_reload {
+                // A reload asked for while the page was still coming
+                // up. The shim is installed above, so the document the
+                // reload produces has it; the queued events wait for
+                // its load event rather than going into the document
+                // that is being replaced.
+                self.trigger_reload(sink)?;
+            } else {
+                // Ready only once the document has actually loaded —
+                // the gate opens on `Page.loadEventFired`, not on the
+                // frame bookkeeping that named the URL. Until then
+                // queued events wait rather than being evaluated into
+                // a document that is still coming up; if the URL is
+                // known and disallowed, the queue is dropped outright.
+                self.sync_ready_and_drain(sink, true)?;
+            }
+            return Ok(());
+        }
+
+        if let Some(target) = page_target(&message) {
+            if self.session.is_none() && !self.attaching {
+                sink.send(&json!({
+                    "id": take(&mut self.next_id),
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": target, "flatten": true},
+                }))?;
+                self.attaching = true;
+            }
+            return Ok(());
+        }
+
+        if self.doc.note(&message) {
+            // The frame tree or a navigation just arrived. The URL is
+            // now known, but the gate does not open on bookkeeping:
+            // a committed navigation is not a loaded document, and
+            // the queue waits for its load event. The gate wiring
+            // itself rides the note — see `DocumentGuard::note`.
+            self.sync_ready_and_drain(sink, false)?;
+            return Ok(());
+        }
+
+        if let Some((payload, context_id)) = binding_called(&message) {
+            if self.doc.guard.context_allows(Some(context_id)) && self.doc.guard.url_allows() {
+                out.send(payload);
+            } else if !self.warned_drop {
+                self.warned_drop = true;
+                tracing::warn!(
+                    "dropping a page-to-compositor message: it did not come from \
+                     the top frame's execution context, or the main frame's URL \
+                     is not a file:/loopback origin; set {}=1 to allow a remote shell",
+                    viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
+                );
+            }
+            return Ok(());
+        }
+
+        // A document was replaced — a reload, or the shell navigating.
+        // The shim is re-installed by `addScriptToEvaluateOnNewDocument`
+        // before any of the page's own scripts run, so this only has to
+        // let messages flow again.
+        //
+        // This is the one thing that opens the gate: the document has
+        // loaded, its scripts have run, and the listener the events are
+        // dispatched to exists.
+        if message.get("method").and_then(Value::as_str) == Some("Page.loadEventFired") {
+            self.doc.gate.load_event_fired();
+            // The new document is up, so the events that arrived while
+            // it was loading can go to it. The attach branch above
+            // drains only on first attach, which a reload does not
+            // produce, so without this every `config`,
+            // `output.layout` and `session.restore` replay sent across
+            // a reload sat in the queue for the life of the process.
+            self.sync_ready_and_drain(sink, true)?;
+            return Ok(());
+        }
+
+        if let Some(error) = message.get("error") {
+            tracing::warn!("devtools refused a command: {error}");
+        }
+        Ok(())
+    }
+
+    fn trigger_reload(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        if let Some(session) = reload_target(self.session.as_deref(), &mut self.pending_reload) {
+            self.pending_reload = false;
+            self.ready = false;
+            self.doc.gate.reload_requested();
+            Self::call_session(
+                &mut self.next_id,
+                sink,
+                session,
+                "Page.reload",
+                json!({"ignoreCache": true}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_ready_and_drain(
+        &mut self,
+        sink: &mut impl CdpSink,
+        drop_disallowed_queue: bool,
+    ) -> Result<()> {
+        if self.waiting_for_url && self.doc.guard.main_url.is_some() {
+            self.waiting_for_url = false;
+        }
+        self.ready = self.session.is_some() && self.doc.gate.ready() && !self.waiting_for_url;
+        if let Some(session) = self.session.as_deref() {
+            if self.ready {
+                Self::drain_queued(&mut self.next_id, sink, session, &mut self.queued)?;
+            } else if drop_disallowed_queue
+                && self.doc.guard.main_url.is_some()
+                && !self.waiting_for_url
+            {
+                self.queued.clear();
+                tracing::warn!(
+                    "dropping queued compositor events: the shell left the allowed origin"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Put the page-to-compositor half of the bridge in place, for this
+    /// document and every document after it.
+    fn install_bridge(&mut self, sink: &mut impl CdpSink, session: &str) -> Result<()> {
+        Self::call_session(&mut self.next_id, sink, session, "Page.enable", json!({}))?;
+        // The reply names the main frame; keep it, because execution contexts
+        // carry a frame id and a subframe's context is not the shell's.
+        Self::call_session(
+            &mut self.next_id,
+            sink,
+            session,
+            "Page.getFrameTree",
+            json!({}),
+        )?;
+        Self::call_session(
+            &mut self.next_id,
+            sink,
+            session,
+            "Runtime.enable",
+            json!({}),
+        )?;
+        // The outbound half: a real function in the page that calls back out
+        // here with whatever string it is given.
+        Self::call_session(
+            &mut self.next_id,
+            sink,
+            session,
+            "Runtime.addBinding",
+            json!({"name": viewport_ipc::js::BINDING}),
+        )?;
+        // The name the shell actually reaches for, wrapped around that
+        // function. On every new document, before any of the page's own scripts
+        // run — `data/shell/state.js` reads the handler at load time, so
+        // arriving late is the same as not arriving.
+        Self::call_session(
+            &mut self.next_id,
+            sink,
+            session,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": viewport_ipc::js::BRIDGE_SHIM}),
+        )?;
+        // And once for the document that is already loaded, which the line
+        // above is too late for.
+        Self::evaluate_session(
+            &mut self.next_id,
+            sink,
+            session,
+            viewport_ipc::js::BRIDGE_SHIM,
+        )
+    }
+
+    /// Evaluate every queued compositor event into the page, in arrival order.
+    fn drain_queued(
+        next_id: &mut i64,
+        sink: &mut impl CdpSink,
+        session: &str,
+        queued: &mut EventQueue,
+    ) -> Result<()> {
+        for json in queued.drain() {
+            let script = viewport_ipc::js::dispatch(&json);
+            Self::evaluate_session(next_id, sink, session, &script)?;
+        }
+        Ok(())
+    }
+
+    fn call_session(
+        next_id: &mut i64,
+        sink: &mut impl CdpSink,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<()> {
+        sink.send(&json!({
+            "id": take(next_id),
+            "sessionId": session,
+            "method": method,
+            "params": params,
+        }))
+    }
+
+    fn evaluate_session(
+        next_id: &mut i64,
+        sink: &mut impl CdpSink,
+        session: &str,
+        script: &str,
+    ) -> Result<()> {
+        Self::call_session(
+            next_id,
+            sink,
+            session,
+            "Runtime.evaluate",
+            json!({"expression": script, "awaitPromise": false, "returnByValue": false}),
+        )
     }
 }
 
@@ -169,9 +487,15 @@ fn run(browser: &mut Browser, options: &Options) -> Result<()> {
     // producers, and the main loop can block writing a command to a browser
     // that is not reading, so an unbounded channel here grew with a flood
     // until the shell was killed for it.
-    let (tx, rx) = mpsc::sync_channel::<Incoming>(QUEUE_LIMIT);
+    let (tx, rx) = mpsc::sync_channel::<Incoming>(DEFAULT_QUEUE_LIMIT);
+    let guard_stale = Arc::new(AtomicBool::new(false));
+    let devtools_drop_warned = Arc::new(AtomicBool::new(false));
 
-    browser.read_into(tx.clone())?;
+    browser.read_into(
+        tx.clone(),
+        Arc::clone(&guard_stale),
+        Arc::clone(&devtools_drop_warned),
+    )?;
     let out = {
         let tx = tx.clone();
         viewport_shell_bridge::connect(&options.socket, move |line| {
@@ -181,56 +505,12 @@ fn run(browser: &mut Browser, options: &Options) -> Result<()> {
         })?
     };
 
-    // Which page we are attached to, and whether the bridge is in it yet.
-    // Until both are true, anything from the compositor waits: a script
-    // evaluated against a page that does not exist is dropped on the floor,
-    // and the compositor starts talking the moment it accepts the connection.
-    //
-    // The load half of `ready` is tracked by the gate inside, so no
-    // bookkeeping message can open it: see `LoadGate` for the race this
-    // closes.
-    let mut doc = DocumentGuard::default();
-    // One line per session when a message is refused, not one per message:
-    // a subframe that keeps trying must not become the log.
-    let mut warned_drop = false;
-    let mut session: Option<String> = None;
-    // Chromium announces more than one target and the reply to an attach does
-    // not arrive before the next announcement does. Without this the shell
-    // attaches to the page three times over, installs the bridge three times,
-    // and every message the page sends arrives in triplicate.
-    let mut attaching = false;
-    let mut ready = false;
-    let mut queued: VecDeque<String> = VecDeque::new();
-    // A reload that arrived before there was a session to send it to. The
-    // message is not page data and must not be queued as if it were; it is
-    // replayed once the page is attached.
-    let mut pending_reload = false;
-    // Set when a DevTools frame message was dropped: events wait until a
-    // fresh frame tree names the document again.
-    let mut waiting_for_url = false;
-    let mut next_id = 1_i64;
-
-    // Ask to be told about the page. Chromium has already created it — this is
-    // an `--app` window — so the answer arrives immediately.
-    browser.send(&json!({
-        "id": take(&mut next_id),
-        "method": "Target.setDiscoverTargets",
-        "params": {"discover": true},
-    }))?;
+    let mut session = ShellSession::new();
+    session.start(browser)?;
 
     while let Ok(event) = rx.recv() {
-        // A frame message was dropped because the queue was full. What the
-        // guard believes about the document may no longer be true, so fail
-        // closed: forget the URL, hold events, and ask the browser to name
-        // its frame tree again.
-        if GUARD_STALE.swap(false, Ordering::AcqRel) {
-            doc.guard.forget_url();
-            ready = false;
-            waiting_for_url = true;
-            tracing::warn!("the shell's frame state is stale; waiting for a fresh frame tree");
-            if let Some(session) = session.as_deref() {
-                browser.call(&mut next_id, session, "Page.getFrameTree", json!({}))?;
-            }
+        if guard_stale.swap(false, Ordering::AcqRel) {
+            session.handle_stale_guard(browser)?;
         }
         match event {
             Incoming::Gone => {
@@ -242,219 +522,12 @@ fn run(browser: &mut Browser, options: &Options) -> Result<()> {
                 return Ok(());
             }
             Incoming::Compositor(Line::Event(json)) => {
-                if !doc.guard.events_allowed() {
-                    if !warned_drop {
-                        warned_drop = true;
-                        tracing::warn!(
-                            "dropping a compositor event: the shell left the allowed \
-                             origin; set {}=1 to allow a remote shell",
-                            viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
-                        );
-                    }
-                    continue;
-                }
-                if viewport_shell_bridge::is_reload(&json) {
-                    tracing::info!("reloading the shell");
-                    if let Some(session) = reload_target(session.as_deref(), &mut pending_reload) {
-                        ready = false;
-                        doc.gate.reload_requested();
-                        browser.call(
-                            &mut next_id,
-                            session,
-                            "Page.reload",
-                            json!({"ignoreCache": true}),
-                        )?;
-                    }
-                    continue;
-                }
-                if waiting_for_url {
-                    // A frame message was dropped; keep the event, bounded,
-                    // until a fresh frame tree says which document it is for.
-                    queue_event(&mut queued, json);
-                    continue;
-                }
-                match (ready, session.as_deref()) {
-                    (true, Some(session)) => browser.evaluate(
-                        &mut next_id,
-                        session,
-                        &viewport_ipc::js::dispatch(&json),
-                    )?,
-                    _ => queue_event(&mut queued, json),
-                }
+                session.handle_compositor_event(browser, json)?;
             }
             Incoming::Cdp(message) => {
-                if let Some(id) = attached_session(&message) {
-                    tracing::info!("attached to the page");
-                    install_bridge(browser, &mut next_id, &id)?;
-                    session = Some(id);
-                    attaching = false;
-                    if pending_reload {
-                        // A reload asked for while the page was still coming
-                        // up. The shim is installed above, so the document the
-                        // reload produces has it; the queued events wait for
-                        // its load event rather than going into the document
-                        // that is being replaced.
-                        pending_reload = false;
-                        ready = false;
-                        doc.gate.reload_requested();
-                        let session = session.as_deref().expect("just set");
-                        browser.call(
-                            &mut next_id,
-                            session,
-                            "Page.reload",
-                            json!({"ignoreCache": true}),
-                        )?;
-                    } else {
-                        // Ready only once the document has actually loaded —
-                        // the gate opens on `Page.loadEventFired`, not on the
-                        // frame bookkeeping that named the URL. Until then
-                        // queued events wait rather than being evaluated into
-                        // a document that is still coming up; if the URL is
-                        // known and disallowed, the queue is dropped outright.
-                        ready = doc.gate.ready();
-                        if ready {
-                            let session = session.as_deref().expect("just set");
-                            drain_queued(browser, &mut next_id, session, &mut queued)?;
-                        } else if doc.guard.main_url.is_some() && !waiting_for_url {
-                            queued.clear();
-                            tracing::warn!(
-                                "dropping queued compositor events: the shell left the allowed origin"
-                            );
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(target) = page_target(&message) {
-                    if session.is_none() && !attaching {
-                        browser.send(&json!({
-                            "id": take(&mut next_id),
-                            "method": "Target.attachToTarget",
-                            "params": {"targetId": target, "flatten": true},
-                        }))?;
-                        attaching = true;
-                    }
-                    continue;
-                }
-
-                if doc.note(&message) {
-                    // The frame tree or a navigation just arrived. The URL is
-                    // now known, but the gate does not open on bookkeeping:
-                    // a committed navigation is not a loaded document, and
-                    // the queue waits for its load event. The gate wiring
-                    // itself rides the note — see `DocumentGuard::note`.
-                    if waiting_for_url && doc.guard.main_url.is_some() {
-                        waiting_for_url = false;
-                    }
-                    if !waiting_for_url && !ready && doc.guard.main_url.is_some() {
-                        ready = doc.gate.ready();
-                        if ready {
-                            if let Some(session) = session.as_deref() {
-                                drain_queued(browser, &mut next_id, session, &mut queued)?;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some((payload, context_id)) = binding_called(&message) {
-                    if doc.guard.context_allows(Some(context_id)) && doc.guard.url_allows() {
-                        out.send(payload);
-                    } else if !warned_drop {
-                        warned_drop = true;
-                        tracing::warn!(
-                            "dropping a page-to-compositor message: it did not come from \
-                             the top frame's execution context, or the main frame's URL \
-                             is not a file:/loopback origin; set {}=1 to allow a remote shell",
-                            viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
-                        );
-                    }
-                    continue;
-                }
-
-                // A document was replaced — a reload, or the shell navigating.
-                // The shim is re-installed by `addScriptToEvaluateOnNewDocument`
-                // before any of the page's own scripts run, so this only has to
-                // let messages flow again.
-                //
-                // This is the one thing that opens the gate: the document has
-                // loaded, its scripts have run, and the listener the events are
-                // dispatched to exists.
-                if message.get("method").and_then(Value::as_str) == Some("Page.loadEventFired") {
-                    if waiting_for_url && doc.guard.main_url.is_some() {
-                        waiting_for_url = false;
-                    }
-                    doc.gate.load_event_fired();
-                    ready = session.is_some() && doc.gate.ready() && !waiting_for_url;
-                    // The new document is up, so the events that arrived while
-                    // it was loading can go to it. The attach branch above
-                    // drains only on first attach, which a reload does not
-                    // produce, so without this every `config`,
-                    // `output.layout` and `session.restore` replay sent across
-                    // a reload sat in the queue for the life of the process.
-                    if let Some(session) = session.as_deref() {
-                        if doc.gate.ready() && !waiting_for_url {
-                            drain_queued(browser, &mut next_id, session, &mut queued)?;
-                        } else if doc.guard.main_url.is_some() && !waiting_for_url {
-                            queued.clear();
-                            tracing::warn!(
-                                "dropping queued compositor events: the shell left the allowed origin"
-                            );
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(error) = message.get("error") {
-                    tracing::warn!("devtools refused a command: {error}");
-                }
+                session.handle_cdp(browser, &out, message)?;
             }
         }
-    }
-    Ok(())
-}
-
-/// Put the page-to-compositor half of the bridge in place, for this document
-/// and every document after it.
-fn install_bridge(browser: &mut Browser, next_id: &mut i64, session: &str) -> Result<()> {
-    browser.call(next_id, session, "Page.enable", json!({}))?;
-    // The reply names the main frame; keep it, because execution contexts
-    // carry a frame id and a subframe's context is not the shell's.
-    browser.call(next_id, session, "Page.getFrameTree", json!({}))?;
-    browser.call(next_id, session, "Runtime.enable", json!({}))?;
-    // The outbound half: a real function in the page that calls back out here
-    // with whatever string it is given.
-    browser.call(
-        next_id,
-        session,
-        "Runtime.addBinding",
-        json!({"name": viewport_ipc::js::BINDING}),
-    )?;
-    // The name the shell actually reaches for, wrapped around that function.
-    // On every new document, before any of the page's own scripts run —
-    // `data/shell/state.js` reads the handler at load time, so arriving late
-    // is the same as not arriving.
-    browser.call(
-        next_id,
-        session,
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({"source": viewport_ipc::js::BRIDGE_SHIM}),
-    )?;
-    // And once for the document that is already loaded, which the line above
-    // is too late for.
-    browser.evaluate(next_id, session, viewport_ipc::js::BRIDGE_SHIM)
-}
-
-/// Evaluate every queued compositor event into the page, in arrival order.
-fn drain_queued(
-    browser: &mut Browser,
-    next_id: &mut i64,
-    session: &str,
-    queued: &mut VecDeque<String>,
-) -> Result<()> {
-    for json in queued.drain(..) {
-        let script = viewport_ipc::js::dispatch(&json);
-        browser.evaluate(next_id, session, &script)?;
     }
     Ok(())
 }
@@ -604,7 +677,12 @@ impl Browser {
     }
 
     /// Read the browser's half of the protocol on a thread of its own.
-    fn read_into(&mut self, tx: mpsc::SyncSender<Incoming>) -> Result<()> {
+    fn read_into(
+        &mut self,
+        tx: mpsc::SyncSender<Incoming>,
+        guard_stale: Arc<AtomicBool>,
+        drop_warned: Arc<AtomicBool>,
+    ) -> Result<()> {
         let read = self
             .read
             .take()
@@ -647,14 +725,14 @@ impl Browser {
                                         // happen and has no policy to run.
                                         return;
                                     };
-                                    if guard_critical(&value) {
-                                        if !GUARD_STALE.swap(true, Ordering::AcqRel) {
+                                    if DocumentGuard::is_guard_critical(&value) {
+                                        if !guard_stale.swap(true, Ordering::AcqRel) {
                                             tracing::warn!(
                                                 "the shell's incoming queue is full; a frame \
                                                  update was dropped, waiting for a frame tree"
                                             );
                                         }
-                                    } else if !DEVTOOLS_DROP_WARNED.swap(true, Ordering::Relaxed) {
+                                    } else if !drop_warned.swap(true, Ordering::Relaxed) {
                                         tracing::warn!(
                                             "the shell's incoming queue is full; dropping a \
                                              devtools message"
@@ -687,31 +765,6 @@ impl Browser {
             .write_all(&bytes)
             .context("writing a devtools command")?;
         Ok(())
-    }
-
-    /// A command on a page session.
-    fn call(
-        &mut self,
-        next_id: &mut i64,
-        session: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<()> {
-        self.send(&json!({
-            "id": take(next_id),
-            "sessionId": session,
-            "method": method,
-            "params": params,
-        }))
-    }
-
-    fn evaluate(&mut self, next_id: &mut i64, session: &str, script: &str) -> Result<()> {
-        self.call(
-            next_id,
-            session,
-            "Runtime.evaluate",
-            json!({"expression": script, "awaitPromise": false, "returnByValue": false}),
-        )
     }
 
     /// Ask the browser to go, then make sure it did.
@@ -820,34 +873,336 @@ mod tests {
         );
     }
 
-    /// Only the messages that move the document the origin policy checks are
-    /// worth failing closed over; a page's own chatter may be dropped.
+    #[derive(Default)]
+    struct MockCdp {
+        sent: Vec<Value>,
+    }
+
+    impl CdpSink for MockCdp {
+        fn send(&mut self, message: &Value) -> Result<()> {
+            self.sent.push(message.clone());
+            Ok(())
+        }
+    }
+
+    impl MockCdp {
+        fn methods(&self) -> Vec<&str> {
+            self.sent
+                .iter()
+                .filter_map(|msg| msg.get("method").and_then(Value::as_str))
+                .collect()
+        }
+
+        fn evaluated_expressions(&self) -> Vec<&str> {
+            self.sent
+                .iter()
+                .filter(|msg| msg.get("method").and_then(Value::as_str) == Some("Runtime.evaluate"))
+                .filter_map(|msg| msg.pointer("/params/expression").and_then(Value::as_str))
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct MockOutbound {
+        sent: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl OutboundSink for MockOutbound {
+        fn send(&self, json: String) {
+            self.sent.borrow_mut().push(json);
+        }
+    }
+
+    fn frame_tree_msg(url: &str) -> Value {
+        json!({"result": {"frameTree": {"frame": {"id": "main", "url": url}}}})
+    }
+
+    fn main_context_msg(id: i64) -> Value {
+        json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": id, "auxData": {"isDefault": true, "frameId": "main"}}},
+        })
+    }
+
     #[test]
-    fn frame_moving_devtools_messages_are_the_critical_ones() {
-        assert!(guard_critical(
-            &json!({"result": {"frameTree": {"frame": {}}}})
-        ));
-        assert!(guard_critical(&json!({
-            "method": "Page.frameNavigated",
-            "params": {"frame": {"id": "main"}},
-        })));
-        assert!(guard_critical(&json!({
-            "method": "Page.frameNavigated",
-            "params": {"frame": {"id": "main", "parentId": null}},
-        })));
-        assert!(!guard_critical(&json!({
-            "method": "Page.frameNavigated",
-            "params": {"frame": {"id": "sub", "parentId": "main"}},
-        })));
-        assert!(guard_critical(
-            &json!({"method": "Runtime.executionContextsCleared"})
-        ));
-        assert!(!guard_critical(&json!({
-            "method": "Runtime.bindingCalled",
-            "params": {"name": viewport_ipc::js::BINDING, "payload": "{}"},
-        })));
-        assert!(!guard_critical(
-            &json!({"method": "Runtime.consoleAPICalled"})
-        ));
+    fn session_attaches_once_and_drains_queued_events_on_load() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ShellSession::new();
+
+        session.start(&mut cdp).expect("start");
+        assert_eq!(cdp.methods(), ["Target.setDiscoverTargets"]);
+
+        // Queue a compositor event before attach.
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":1}"#.into())
+            .expect("queue before attach");
+        assert_eq!(session.queued.len(), 1);
+
+        // Duplicate target announcements only attach once.
+        let target = json!({
+            "method": "Target.targetCreated",
+            "params": {"targetInfo": {"targetId": "T1", "type": "page"}},
+        });
+        session
+            .handle_cdp(&mut cdp, &out, target.clone())
+            .expect("first target");
+        session
+            .handle_cdp(&mut cdp, &out, target)
+            .expect("duplicate target ignored");
+        assert_eq!(
+            cdp.methods()
+                .into_iter()
+                .filter(|m| *m == "Target.attachToTarget")
+                .count(),
+            1
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach reply");
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Page.enable",
+                "Page.getFrameTree",
+                "Runtime.enable",
+                "Runtime.addBinding",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+            ]
+        );
+        assert!(!session.ready);
+        assert_eq!(session.queued.len(), 1);
+
+        // Frame bookkeeping names the URL and context, but does not drain yet.
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(7))
+            .expect("context");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.queued.len(), 1);
+
+        // Load event opens the gate and drains queued events.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.added","id":1}"#
+            )]
+        );
+
+        // Subsequent events evaluate directly, and valid bindings forward out.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.removed","id":1}"#.into())
+            .expect("direct dispatch");
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.removed","id":1}"#
+            )]
+        );
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "params": {
+                        "name": viewport_ipc::js::BINDING,
+                        "payload": r#"{"type":"view.query"}"#,
+                        "executionContextId": 7,
+                    },
+                }),
+            )
+            .expect("binding");
+        assert_eq!(out.sent.borrow().as_slice(), [r#"{"type":"view.query"}"#]);
+    }
+
+    #[test]
+    fn session_replays_pending_reload_on_attach_and_holds_events_until_load() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ShellSession::new();
+
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("pre-attach reload");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"config"}"#.into())
+            .expect("pre-attach event");
+        assert!(session.pending_reload);
+        assert_eq!(session.queued.len(), 1);
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        assert!(!session.pending_reload);
+        assert!(!session.ready);
+        assert_eq!(cdp.methods().last().copied(), Some("Page.reload"));
+        assert_eq!(session.queued.len(), 1);
+
+        // Once the reloaded document commits and loads, queued events drain.
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(r#"{"type":"config"}"#)]
+        );
+
+        // A live reload closes the gate again until the next load event.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("live reload");
+        assert!(!session.ready);
+        assert_eq!(cdp.methods(), ["Page.reload"]);
+
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"output.layout"}"#.into())
+            .expect("event during reload");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.queued.len(), 1);
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("reloaded");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(r#"{"type":"output.layout"}"#)]
+        );
+    }
+
+    #[test]
+    fn stale_guard_holds_events_until_fresh_frame_tree_arrives() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ShellSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+
+        cdp.sent.clear();
+        session.handle_stale_guard(&mut cdp).expect("stale guard");
+        assert!(!session.ready);
+        assert!(session.waiting_for_url);
+        assert_eq!(session.doc.guard.main_url, None);
+        assert_eq!(cdp.methods(), ["Page.getFrameTree"]);
+
+        // Events wait instead of evaluating while waiting for a fresh frame tree.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.focused","id":3}"#.into())
+            .expect("queued while stale");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.queued.len(), 1);
+
+        // Fresh frame tree naming an allowed URL re-opens without a new load event.
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("fresh frame tree");
+        assert!(!session.waiting_for_url);
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.focused","id":3}"#
+            )]
+        );
+    }
+
+    #[test]
+    fn disallowed_origin_drops_events_and_clears_queue_on_load() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ShellSession::new();
+
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"queued.before.nav"}"#.into())
+            .expect("queued");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        cdp.sent.clear();
+
+        // Main frame navigates to a disallowed remote origin.
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Page.frameNavigated",
+                    "params": {"frame": {"id": "main", "url": "https://example.com/"}},
+                }),
+            )
+            .expect("navigated away");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(2))
+            .expect("remote context");
+
+        // New compositor events are dropped at the door and warned once.
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"secret.clipboard"}"#.into())
+            .expect("dropped");
+        assert!(session.warned_drop);
+        assert_eq!(session.queued.len(), 1);
+
+        // Load event on disallowed origin clears queued events instead of draining.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load remote");
+        assert!(!session.ready);
+        assert!(session.queued.is_empty());
+        assert!(cdp.sent.is_empty());
+
+        // Binding call from disallowed origin is also dropped.
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "params": {
+                        "name": viewport_ipc::js::BINDING,
+                        "payload": r#"{"type":"view.close"}"#,
+                        "executionContextId": 2,
+                    },
+                }),
+            )
+            .expect("binding blocked");
+        assert!(out.sent.borrow().is_empty());
     }
 }

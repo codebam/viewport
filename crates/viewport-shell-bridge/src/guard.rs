@@ -12,6 +12,17 @@
 
 use serde_json::Value;
 
+fn is_frame_tree(message: &Value) -> bool {
+    message.pointer("/result/frameTree/frame").is_some()
+}
+
+fn is_top_frame_navigated(message: &Value) -> bool {
+    message.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+        && message
+            .pointer("/params/frame/parentId")
+            .is_none_or(Value::is_null)
+}
+
 /// Whether queued events may be evaluated into the document.
 ///
 /// Two facts, and the gate is their conjunction: the document is *loaded*
@@ -131,10 +142,12 @@ impl FrameGuard {
     }
 
     fn note_frame_tree(&mut self, message: &Value) -> bool {
-        let Some(frame) = message.pointer("/result/frameTree/frame") else {
+        if !is_frame_tree(message) {
             return false;
-        };
-        self.set_main_frame(frame);
+        }
+        if let Some(frame) = message.pointer("/result/frameTree/frame") {
+            self.set_main_frame(frame);
+        }
         true
     }
 
@@ -142,23 +155,18 @@ impl FrameGuard {
         if message.get("method").and_then(Value::as_str) != Some("Page.frameNavigated") {
             return false;
         }
-        let Some(frame) = message.get("params").and_then(|params| params.get("frame")) else {
-            return true;
-        };
         // A subframe navigation is not a navigation of the shell document.
-        let top = match frame.get("parentId") {
-            None | Some(Value::Null) => true,
-            Some(_) => false,
-        };
-        if top {
-            self.set_main_frame(frame);
-            // A cross-document navigation replaces the default context. Until
-            // its `executionContextCreated` arrives, fail closed rather than
-            // accept messages from the outgoing document.
-            if let Some(frame_id) = self.main_frame.clone() {
-                self.contexts.retain(|(id, _)| id != &frame_id);
+        if is_top_frame_navigated(message) {
+            if let Some(frame) = message.pointer("/params/frame") {
+                self.set_main_frame(frame);
+                // A cross-document navigation replaces the default context. Until
+                // its `executionContextCreated` arrives, fail closed rather than
+                // accept messages from the outgoing document.
+                if let Some(frame_id) = self.main_frame.clone() {
+                    self.contexts.retain(|(id, _)| id != &frame_id);
+                }
+                self.main_context = None;
             }
-            self.main_context = None;
         }
         true
     }
@@ -289,12 +297,8 @@ impl DocumentGuard {
         // not replace the shell document. Treating its navigation as the main
         // document's would close an open gate until a main-document load event
         // that the subframe will never cause, stranding queued shell events.
-        let frame_tree = message.pointer("/result/frameTree/frame").is_some();
-        let main_navigation = message.get("method").and_then(Value::as_str)
-            == Some("Page.frameNavigated")
-            && message
-                .pointer("/params/frame")
-                .is_none_or(|frame| frame.get("parentId").is_none_or(Value::is_null));
+        let frame_tree = is_frame_tree(message);
+        let main_navigation = is_top_frame_navigated(message);
         if !self.guard.note(message) {
             return false;
         }
@@ -310,6 +314,21 @@ impl DocumentGuard {
             self.gate.context_created();
         }
         true
+    }
+
+    /// Whether a DevTools message is one the frame guard cannot lose.
+    ///
+    /// The main frame's navigation, the frame-tree reply, and clearing the
+    /// execution contexts are what move or invalidate the document the origin
+    /// policy is about; losing one of those under load requires failing closed
+    /// and re-querying the frame tree. Everything else a page can flood —
+    /// binding calls, console output, subframe navigations — is checked
+    /// against the guard when delivered, so dropping it cannot grant anything.
+    pub fn is_guard_critical(message: &Value) -> bool {
+        is_frame_tree(message)
+            || is_top_frame_navigated(message)
+            || message.get("method").and_then(Value::as_str)
+                == Some("Runtime.executionContextsCleared")
     }
 
     /// The document has loaded — the one event that can open the gate.
@@ -689,5 +708,37 @@ mod tests {
             }}},
         })));
         assert!(doc.gate.ready());
+    }
+
+    /// Only the messages that move or clear the document the origin policy
+    /// checks are worth failing closed over; a page's own chatter or subframe
+    /// navigations may be dropped under load.
+    #[test]
+    fn frame_moving_devtools_messages_are_guard_critical() {
+        assert!(DocumentGuard::is_guard_critical(
+            &json!({"result": {"frameTree": {"frame": {}}}})
+        ));
+        assert!(DocumentGuard::is_guard_critical(&json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main"}},
+        })));
+        assert!(DocumentGuard::is_guard_critical(&json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main", "parentId": null}},
+        })));
+        assert!(!DocumentGuard::is_guard_critical(&json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "sub", "parentId": "main"}},
+        })));
+        assert!(DocumentGuard::is_guard_critical(
+            &json!({"method": "Runtime.executionContextsCleared"})
+        ));
+        assert!(!DocumentGuard::is_guard_critical(&json!({
+            "method": "Runtime.bindingCalled",
+            "params": {"name": viewport_ipc::js::BINDING, "payload": "{}"},
+        })));
+        assert!(!DocumentGuard::is_guard_critical(
+            &json!({"method": "Runtime.consoleAPICalled"})
+        ));
     }
 }

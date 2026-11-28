@@ -21,10 +21,12 @@
 // The origin check on the page to load is `Options::parse_checked`.
 
 mod guard;
+pub mod queue;
 mod startup;
 
 pub use guard::{DocumentGuard, FrameGuard, LoadGate};
-pub use startup::{extra_args_env, init_tracing, private_dir, random_hex};
+pub use queue::{EventQueue, DEFAULT_QUEUE_LIMIT};
+pub use startup::{extra_args_env, init_tracing, private_dir, random_hex, PrivateDir};
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read as _, Write};

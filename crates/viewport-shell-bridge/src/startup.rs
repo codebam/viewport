@@ -6,11 +6,17 @@
 // may carry. None of it knows what an engine is, so it lives here once rather
 // than once per backend — where the private directory's copies had drifted.
 
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context as _, Result};
+
+fn random_hex_io(bytes: usize) -> io::Result<String> {
+    let mut bytes = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
 
 /// Random bytes, as hex, from the kernel's own source.
 ///
@@ -44,6 +50,45 @@ pub fn private_dir(prefix: &str) -> Result<PathBuf> {
         "could not create a private {prefix} directory under {}",
         std::env::temp_dir().display()
     ))
+}
+
+/// An RAII handle for a fresh `0700` directory under the temporary directory.
+///
+/// Dropping the handle removes the directory tree so startup failures and early
+/// returns cannot leave stale profile directories behind.
+#[derive(Debug)]
+pub struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    /// Create a fresh `0700` directory under the temporary directory.
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        for _ in 0..8 {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", random_hex_io(8)?));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "could not create a private {prefix} directory under {}",
+                std::env::temp_dir().display()
+            ),
+        ))
+    }
+
+    /// Path to the private directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The log subscriber every shell starts with: the environment's filter when
@@ -111,6 +156,28 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn private_dir_guard_is_0700_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = {
+            let dir = PrivateDir::new("viewport-bridge-raii").expect("a private dir");
+            let path = dir.path().to_path_buf();
+            assert!(path.is_dir(), "{path:?}");
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{path:?}");
+            std::fs::write(path.join("marker"), b"ok").expect("write inside private dir");
+            path
+        };
+        assert!(
+            !path.exists(),
+            "PrivateDir must remove its directory on drop"
+        );
     }
 
     #[test]
