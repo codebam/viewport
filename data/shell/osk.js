@@ -387,15 +387,7 @@ function renderOsk() {
      rather than to the bottom of the whole multi-monitor page, which on a
      two-monitor desk would put the keyboard under the seam between them
      more often than not. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(oskEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(oskEl);
 
   reportOskRect(panel);
 }

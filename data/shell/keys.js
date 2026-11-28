@@ -425,3 +425,18 @@ function keyNavRowEl(el, label) {
   if (label) el.setAttribute?.('aria-label', label);
   return el;
 }
+
+/* Position a page-level overlay docking box over a single output (the active
+ * one by default), rather than across the whole multi-monitor page where flex
+ * centring would land a dialog on the seam between screens. Leaves the
+ * element untouched when the output has no rect yet. */
+function dockToOutput(el, output = outputs.get(activeOutputName())) {
+  if (!el || !output?.rect) return false;
+  Object.assign(el.style, {
+    left: `${output.rect.x}px`,
+    top: `${output.rect.y}px`,
+    width: `${output.rect.width}px`,
+    height: `${output.rect.height}px`,
+  });
+  return true;
+}

@@ -96,15 +96,7 @@ function renderScreencastPicker() {
      the shell is one page spanning the whole layout, so a dialog centred in it
      lands in the middle of the desk — between two monitors, on the usual
      two-monitor desk. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(screencastEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(screencastEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'screencast-dialog';
@@ -269,15 +261,7 @@ function renderShortcutsPicker() {
   }
   screencastEl.hidden = false;
 
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(screencastEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(screencastEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'screencast-dialog';
@@ -360,15 +344,7 @@ let anrId = 0;
 
 function showAnrDialog(message) {
   anrId = message.id;
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(anrEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(anrEl);
   anrEl.hidden = false;
   anrEl.replaceChildren();
 

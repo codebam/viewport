@@ -92,15 +92,7 @@ function renderNotificationCentre() {
   /* Over the output being looked at, for the reason renderClipboard gives:
      the shell is one page spanning the whole layout, so a dialog centred in it
      lands between the monitors rather than on one. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(notificationCentreEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(notificationCentreEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'notification-centre-dialog';

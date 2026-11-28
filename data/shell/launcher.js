@@ -103,15 +103,7 @@ function renderLauncher() {
      it lands in the middle of the desk — between two monitors, on the usual
      two-monitor desk. `#launcher` is only the docking box; the dialog inside
      it is what the flex rules put where a launcher is looked for. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(launcherEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(launcherEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'launcher-dialog';

@@ -229,15 +229,7 @@ function renderSettings() {
      see renderClipboard's own comment for why 50%/50% is the wrong centre on a
      multi-monitor desk. `#settings` is only the docking box; the dialog inside
      it is what the box's flex centring puts in the middle of that box. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(settingsEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(settingsEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'settings-dialog';

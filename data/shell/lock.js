@@ -274,14 +274,7 @@ function renderLockScreen() {
   for (const [name, output] of panes) {
     const pane = document.createElement('div');
     pane.className = 'lock-pane';
-    if (output?.rect) {
-      Object.assign(pane.style, {
-        left: `${output.rect.x}px`,
-        top: `${output.rect.y}px`,
-        width: `${output.rect.width}px`,
-        height: `${output.rect.height}px`,
-      });
-    }
+    dockToOutput(pane, output);
 
     const timeEl = document.createElement('div');
     timeEl.className = 'lock-time';

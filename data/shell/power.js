@@ -50,15 +50,7 @@ function renderPowerPicker() {
      a multi-monitor desk. `#power-picker` is only the docking box; the dialog
      inside it is what `.power-dialog`'s flex centring puts in the middle of
      that box. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(powerEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(powerEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'power-dialog';

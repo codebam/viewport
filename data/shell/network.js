@@ -125,15 +125,7 @@ function renderNetworkPicker() {
      inside it is what `.radio-dialog`'s flex centring puts in the middle of
      that box, the same way osk.js docks the keyboard over the output being
      typed into — see renderOsk's own comment there. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(networkEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(networkEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'radio-dialog';
@@ -408,15 +400,7 @@ function renderBluetoothPicker() {
 
   /* Over the output being looked at — see renderNetworkPicker's own comment
      for why 50%/50% is the wrong centre on a multi-monitor desk. */
-  const output = outputs.get(activeOutputName());
-  if (output?.rect) {
-    Object.assign(bluetoothEl.style, {
-      left: `${output.rect.x}px`,
-      top: `${output.rect.y}px`,
-      width: `${output.rect.width}px`,
-      height: `${output.rect.height}px`,
-    });
-  }
+  dockToOutput(bluetoothEl);
 
   const dialog = document.createElement('div');
   dialog.className = 'radio-dialog';
