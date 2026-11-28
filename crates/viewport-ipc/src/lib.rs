@@ -334,8 +334,9 @@ fn struct_field_names(sources: &[&str], name: &str) -> Vec<String> {
 /// deserialises.
 ///
 /// `struct_sources` are searched for the struct behind a newtype variant and
-/// for a flattened field; `event.rs` keeps its payloads beside the enum,
-/// `request.rs` needs `geometry.rs` for `PartialBox`.
+/// for a flattened field; `event.rs` splits its payloads across
+/// `event/config.rs` and `event/snapshots.rs`, while `request.rs` needs
+/// `geometry.rs` for `PartialBox`.
 #[cfg(test)]
 fn enum_variant_fields(
     source: &str,
@@ -686,7 +687,11 @@ mod tests {
             (
                 include_str!("event.rs"),
                 "Event",
-                vec![include_str!("event.rs")],
+                vec![
+                    include_str!("event.rs"),
+                    include_str!("event/config.rs"),
+                    include_str!("event/snapshots.rs"),
+                ],
             ),
             (
                 include_str!("request.rs"),
