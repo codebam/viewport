@@ -354,6 +354,25 @@ function validLayoutDescriptor(name, descriptor) {
     && typeof descriptor.clear === 'function';
 }
 
+/* Shared registration guard for all four extension families (layout, widget,
+ * wallpaper, notification). The load that fetched this script stamped it with
+ * the name it was asked to provide and the generation in flight; a script that
+ * registers a different name, or that finishes only after a newer config has
+ * bumped the generation, is refused. One name has one owner for the life of
+ * the page, so duplicate registrations throw instead of silently taking over. */
+function commitExtensionRegistration(kind, name, descriptor, registry, generation) {
+  const script = document.currentScript;
+  const expectedName = script?.dataset?.[`${kind}Name`];
+  if (expectedName) {
+    if (expectedName !== name
+        || Number(script.dataset[`${kind}Generation`]) !== generation) {
+      throw new Error(`stale or mismatched ${kind} registration: ${name}`);
+    }
+  }
+  if (registry.has(name)) throw new Error(`${kind} ${name} is already registered`);
+  registry.set(name, Object.freeze({ ...descriptor, name }));
+}
+
 /* Public extension API. One name has one owner for the life of the page; in
  * particular, a local script cannot silently replace shipped policy. */
 function registerLayout(name, descriptor) {
@@ -363,15 +382,7 @@ function registerLayout(name, descriptor) {
   if (BUILTIN_LAYOUT_MODES.includes(name)) {
     throw new Error(`layout ${name} is built in and cannot be replaced`);
   }
-  const script = document.currentScript;
-  if (script?.dataset?.layoutName) {
-    if (script.dataset.layoutName !== name
-        || Number(script.dataset.layoutGeneration) !== layoutLoadGeneration) {
-      throw new Error(`stale or mismatched layout registration: ${name}`);
-    }
-  }
-  if (layoutRegistry.has(name)) throw new Error(`layout ${name} is already registered`);
-  layoutRegistry.set(name, Object.freeze({ ...descriptor, name }));
+  commitExtensionRegistration('layout', name, descriptor, layoutRegistry, layoutLoadGeneration);
   LAYOUT_MODES.push(name);
 }
 
@@ -420,20 +431,7 @@ function registerWidget(name, descriptor) {
   if (BUILTIN_WIDGET_NAMES.includes(name) || BUILTIN_MODULE_NAMES.includes(name)) {
     throw new Error(`widget ${name} is built in and cannot be replaced`);
   }
-  /* The load that fetched this script stamped it with the name it was asked to
-   * provide and the generation in flight. A script that registers a different
-   * name, or that finishes only after a newer config has bumped the
-   * generation, is not the one the current bar is waiting for — the same
-   * stale-dataset guard the layout half uses. */
-  const script = document.currentScript;
-  if (script?.dataset?.widgetName) {
-    if (script.dataset.widgetName !== name
-        || Number(script.dataset.widgetGeneration) !== widgetLoadGeneration) {
-      throw new Error(`stale or mismatched widget registration: ${name}`);
-    }
-  }
-  if (widgetRegistry.has(name)) throw new Error(`widget ${name} is already registered`);
-  widgetRegistry.set(name, Object.freeze({ ...descriptor, name }));
+  commitExtensionRegistration('widget', name, descriptor, widgetRegistry, widgetLoadGeneration);
 }
 
 /* An extension may declare its options so the settings panel can draw them as
@@ -466,15 +464,7 @@ function registerWallpaper(name, descriptor) {
   if (!validWallpaperDescriptor(name, descriptor)) {
     throw new TypeError('registerWallpaper requires a valid name and an apply function');
   }
-  const script = document.currentScript;
-  if (script?.dataset?.wallpaperName) {
-    if (script.dataset.wallpaperName !== name
-        || Number(script.dataset.wallpaperGeneration) !== wallpaperLoadGeneration) {
-      throw new Error(`stale or mismatched wallpaper registration: ${name}`);
-    }
-  }
-  if (wallpaperRegistry.has(name)) throw new Error(`wallpaper ${name} is already registered`);
-  wallpaperRegistry.set(name, Object.freeze({ ...descriptor, name }));
+  commitExtensionRegistration('wallpaper', name, descriptor, wallpaperRegistry, wallpaperLoadGeneration);
 }
 
 /* Notification extensions: the fourth member of the extension family (layout,
@@ -497,15 +487,7 @@ function registerNotification(name, descriptor) {
   if (!validNotificationDescriptor(name, descriptor)) {
     throw new TypeError('registerNotification requires a valid name and a filter or render function');
   }
-  const script = document.currentScript;
-  if (script?.dataset?.notificationName) {
-    if (script.dataset.notificationName !== name
-        || Number(script.dataset.notificationGeneration) !== notificationLoadGeneration) {
-      throw new Error(`stale or mismatched notification registration: ${name}`);
-    }
-  }
-  if (notificationRegistry.has(name)) throw new Error(`notification ${name} is already registered`);
-  notificationRegistry.set(name, Object.freeze({ ...descriptor, name }));
+  commitExtensionRegistration('notification', name, descriptor, notificationRegistry, notificationLoadGeneration);
 }
 
 let layoutMode = 'tiling';

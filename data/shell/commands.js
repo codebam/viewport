@@ -23,144 +23,6 @@ function shQuote(word) {
   return `'${String(word).replace(/'/g, "'\\''")}'`;
 }
 
-/* The extensions the shell plays as a moving wallpaper.
- *
- * A video is the one wallpaper the page cannot draw as a CSS background:
- * there is no `url()` an engine plays, and `object-fit` lives on a media
- * element rather than on a `background-image`. The list is by extension
- * because that is all a resolved URL carries — the compositor checks the
- * file, not the container — and a codec the engine cannot decode shows the
- * desktop colour where the film would be, the same as an unsupported image
- * does. */
-const WALLPAPER_VIDEO_EXTENSIONS = new Set([
-  'mp4', 'm4v', 'mov', 'webm', 'ogv', 'mkv',
-]);
-
-/* What a resolved wallpaper URL names, when it names a video.
- *
- * CSS values are never films, however they are spelled: `url(/pic/loop.mp4)`
- * is a picture the engine is asked for and not something this can play, and a
- * gradient has no file at all. A URL's extension is read without its query or
- * fragment, because a server that hands a film out usually appends a token to
- * it. Returns the URL itself, or null for "draw it as a picture". */
-function wallpaperVideoUrl(value) {
-  if (/^(url\(|[a-z-]*gradient\()/i.test(value)) return null;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null;
-  const path = value.split('#')[0].split('?')[0];
-  const slash = path.lastIndexOf('/');
-  const dot = path.lastIndexOf('.');
-  if (dot <= slash) return null;
-  return WALLPAPER_VIDEO_EXTENSIONS.has(path.slice(dot + 1).toLowerCase())
-    ? value : null;
-}
-
-/* Play a video as one output's desktop background, or stop and unload the
- * one it was playing when `url` is null.
- *
- * There is one media element per output desktop, because one element across
- * the page is one film cropped by the seam between two monitors. This is the
- * only thing that fills any of them. `src` is compared first so that a config
- * message about something else — a gap, a border, a theme — does not restart
- * the film from its first frame every time it arrives, which is exactly what a
- * desk would look like while somebody adjusted it. */
-function applyWallpaperMediaTo(media, url) {
-  /* A custom shell need not have the element: the still-picture half of this
-     event is all it has to honour for the compositor's config to be right. */
-  if (!media) return;
-  const previous = media.getAttribute('src');
-  if (url === null) {
-    if (previous === null) {
-      media.hidden = true;
-      return;
-    }
-    if (typeof media.pause === 'function') media.pause();
-    media.removeAttribute('src');
-    media.hidden = true;
-    /* Dropping the source is not enough for every engine: `load()` is what
-       makes it stop decoding, release the buffer and let the file go. */
-    if (typeof media.load === 'function') media.load();
-    return;
-  }
-  if (previous !== url) {
-    media.setAttribute('src', url);
-    if (typeof media.load === 'function') media.load();
-  }
-  media.hidden = false;
-  /* Muted and looping are not a choice here: a desktop that made noise would
-     be a bug, and one that stopped after a few seconds would be a broken
-     wallpaper. Both are stated again in script because an engine that only
-     begins autoplay for an already-muted element must see it muted before
-     the source is played, not after. */
-  media.autoplay = true;
-  media.muted = true;
-  media.loop = true;
-  media.playsInline = true;
-  if (typeof media.play === 'function') {
-    const playing = media.play();
-    /* Autoplay can still be refused. There is no console to say so in a web
-       view, so the element is left showing its own background colour: a
-       desktop is still a desktop, rather than a rectangle of nothing that no
-       setting can explain. It must not be hidden — a film's page and desktop
-       are transparent so the negative-z element can show through, and hiding
-       it would leave nothing there. The source is compared first because a
-       second wallpaper can arrive while this play is pending, and its refusal
-       must not disturb the one that replaced it. */
-    if (playing && typeof playing.catch === 'function') {
-      playing.catch(() => {
-        if (media.getAttribute('src') === url) media.hidden = false;
-      });
-    }
-  }
-}
-
-/* Copy the page-level wallpaper state onto one output's own desktop. The
- * root classes are what an older shell and an output that has not been built
- * yet read; the desktop classes are what lets the wallpaper rules match an
- * output's own element without walking up to `html`, which matters while a
- * desktop is being built in a detached subtree. */
-function syncOutputWallpaper(output) {
-  const el = output?.el;
-  if (!el) return;
-  const root = document.documentElement;
-  /* An output running a wallpaper extension draws its own background, so the
-     ordinary picture/film classes are suppressed on it alone — its neighbours
-     without an extension still show the picture. */
-  const hasExt = activeWallpaperExtensions.has(output.name);
-  el.classList.toggle('wallpaper',
-    !hasExt && root.classList.contains('wallpaper'));
-  el.classList.toggle('wallpaper-video',
-    !hasExt && root.classList.contains('wallpaper-video'));
-  for (const mode of WALLPAPER_MODES) {
-    el.classList.toggle(`wallpaper-${mode}`,
-      !hasExt && root.classList.contains(`wallpaper-${mode}`));
-  }
-}
-
-/* Every media element currently drawing a film: one per output desktop, plus
- * the page-level element a custom shell may have kept. The output elements are
- * the real ones; the id is a fallback for a shell that has not moved to the
- * per-output markup. */
-function wallpaperMediaElements() {
-  const elements = [];
-  for (const output of outputs.values()) {
-    if (output.wallpaperEl && !elements.includes(output.wallpaperEl)) {
-      elements.push(output.wallpaperEl);
-    }
-  }
-  const page = document.getElementById('wallpaper-media');
-  if (page && !elements.includes(page)) elements.push(page);
-  return elements;
-}
-
-/* Apply one film URL to every output, or unload every element when it is
- * null. The still-picture half of the config is CSS and needs no equivalent:
- * each `.desktop` carries the background rules itself. */
-function applyWallpaperMedia(url) {
-  for (const media of wallpaperMediaElements()) {
-    applyWallpaperMediaTo(media, url);
-  }
-}
-
 function handleShellCommand(command, args) {
   const arg = args[0];
   const n = Number(arg);
@@ -665,228 +527,155 @@ let sessionRestored = false;
 let layoutLoadGeneration = 0;
 let widgetLoadGeneration = 0;
 let wallpaperLoadGeneration = 0;
+let notificationLoadGeneration = 0;
 const pendingViewReplay = [];
 
-function loadLayoutScript(entry, generation) {
+const EXTENSION_SPECS = {
+  layout: {
+    kind: 'layout',
+    registry: layoutRegistry,
+    sources: layoutSources,
+    getGeneration: () => layoutLoadGeneration,
+    bumpGeneration: () => ++layoutLoadGeneration,
+  },
+  widget: {
+    kind: 'widget',
+    registry: widgetRegistry,
+    sources: widgetSources,
+    getGeneration: () => widgetLoadGeneration,
+    bumpGeneration: () => ++widgetLoadGeneration,
+  },
+  wallpaper: {
+    kind: 'wallpaper',
+    registry: wallpaperRegistry,
+    sources: wallpaperSources,
+    getGeneration: () => wallpaperLoadGeneration,
+    bumpGeneration: () => ++wallpaperLoadGeneration,
+  },
+  notification: {
+    kind: 'notification',
+    registry: notificationRegistry,
+    sources: notificationSources,
+    getGeneration: () => notificationLoadGeneration,
+    bumpGeneration: () => ++notificationLoadGeneration,
+  },
+};
+
+function loadExtensionScript(spec, entry, generation) {
+  const { kind, registry, sources, getGeneration } = spec;
   return new Promise((resolve, reject) => {
     if (!entry || typeof entry.name !== 'string' || typeof entry.url !== 'string') {
-      reject(new Error('invalid layout extension manifest entry'));
+      reject(new Error(`invalid ${kind} extension manifest entry`));
       return;
     }
-    if (layoutSources.get(entry.name) === entry.url) {
+    if (sources.get(entry.name) === entry.url) {
       resolve();
       return;
     }
-    if (layoutRegistry.has(entry.name)) {
-      reject(new Error(`layout ${entry.name} was already registered by another script`));
+    if (registry.has(entry.name)) {
+      reject(new Error(`${kind} ${entry.name} was already registered by another script`));
       return;
     }
     const script = document.createElement('script');
     script.src = entry.url;
     script.async = false;
-    script.dataset.layoutName = entry.name;
-    script.dataset.layoutGeneration = String(generation);
+    script.dataset[`${kind}Name`] = entry.name;
+    script.dataset[`${kind}Generation`] = String(generation);
     script.onload = () => {
-      if (generation !== layoutLoadGeneration) {
+      if (generation !== getGeneration()) {
         reject(new Error(`stale load of ${entry.url}`));
         return;
       }
-      if (!layoutRegistry.has(entry.name)) {
-        reject(new Error(`${entry.url} did not register layout ${entry.name}`));
+      if (!registry.has(entry.name)) {
+        reject(new Error(`${entry.url} did not register ${kind} ${entry.name}`));
         return;
       }
-      layoutSources.set(entry.name, entry.url);
+      sources.set(entry.name, entry.url);
       resolve();
     };
     script.onerror = () => reject(new Error(`could not load ${entry.url}`));
     document.head.append(script);
   });
+}
+
+function loadExtensionManifest(spec, entries, generation) {
+  const manifest = Array.isArray(entries) ? entries : [];
+  const pending = manifest.filter((entry) => spec.sources.get(entry?.name) !== entry?.url);
+  if (pending.length === 0) return null;
+  return (async () => {
+    let ok = true;
+    for (const entry of pending) {
+      try {
+        await loadExtensionScript(spec, entry, generation);
+      } catch (error) {
+        ok = false;
+        console.error(`${spec.kind} extension: ${error.message}`);
+      }
+    }
+    return ok;
+  })();
+}
+
+/* Bump the load generation for `spec`, fetch any pending manifest scripts,
+ * and run `applyFn(ok)` once ready (synchronously when nothing needs to be
+ * fetched, or after the manifest resolves if still the latest generation).
+ * When `applyNow` is true (widgets), `applyFn(true)` also runs immediately so
+ * built-in items render while custom scripts are in flight. */
+function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = false } = {}) {
+  const generation = spec.bumpGeneration();
+  const loading = loadExtensionManifest(spec, entries, generation);
+  const run = (ok) => {
+    if (generation !== spec.getGeneration()) return;
+    /* Contained: async completions run after the config case has moved on, and
+       a throw here would otherwise be an unhandled rejection nobody sees. */
+    try {
+      applyFn(ok);
+    } catch (error) {
+      console.error(`viewport: ${errorContext}: ${error?.message ?? error}`);
+    }
+  };
+  if (applyNow) {
+    applyFn(true);
+    if (loading) loading.then(run);
+    return;
+  }
+  if (loading) {
+    loading.then(run);
+  } else {
+    run(true);
+  }
+}
+
+function loadLayoutScript(entry, generation) {
+  return loadExtensionScript(EXTENSION_SPECS.layout, entry, generation);
 }
 
 function loadLayoutExtensions(entries, generation) {
-  const manifest = Array.isArray(entries) ? entries : [];
-  const pending = manifest.filter((entry) => layoutSources.get(entry?.name) !== entry?.url);
-  if (pending.length === 0) return null;
-  return (async () => {
-    let ok = true;
-    for (const entry of pending) {
-      try {
-        await loadLayoutScript(entry, generation);
-      } catch (error) {
-        ok = false;
-        console.error(`layout extension: ${error.message}`);
-      }
-    }
-    return ok;
-  })();
+  return loadExtensionManifest(EXTENSION_SPECS.layout, entries, generation);
 }
 
 function loadWidgetScript(entry, generation) {
-  return new Promise((resolve, reject) => {
-    if (!entry || typeof entry.name !== 'string' || typeof entry.url !== 'string') {
-      reject(new Error('invalid widget extension manifest entry'));
-      return;
-    }
-    if (widgetSources.get(entry.name) === entry.url) {
-      resolve();
-      return;
-    }
-    if (widgetRegistry.has(entry.name)) {
-      reject(new Error(`widget ${entry.name} was already registered by another script`));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = entry.url;
-    script.async = false;
-    script.dataset.widgetName = entry.name;
-    script.dataset.widgetGeneration = String(generation);
-    script.onload = () => {
-      if (generation !== widgetLoadGeneration) {
-        reject(new Error(`stale load of ${entry.url}`));
-        return;
-      }
-      if (!widgetRegistry.has(entry.name)) {
-        reject(new Error(`${entry.url} did not register widget ${entry.name}`));
-        return;
-      }
-      widgetSources.set(entry.name, entry.url);
-      resolve();
-    };
-    script.onerror = () => reject(new Error(`could not load ${entry.url}`));
-    document.head.append(script);
-  });
+  return loadExtensionScript(EXTENSION_SPECS.widget, entry, generation);
 }
 
 function loadWidgetExtensions(entries, generation) {
-  const manifest = Array.isArray(entries) ? entries : [];
-  const pending = manifest.filter((entry) => widgetSources.get(entry?.name) !== entry?.url);
-  if (pending.length === 0) return null;
-  return (async () => {
-    let ok = true;
-    for (const entry of pending) {
-      try {
-        await loadWidgetScript(entry, generation);
-      } catch (error) {
-        ok = false;
-        console.error(`widget extension: ${error.message}`);
-      }
-    }
-    return ok;
-  })();
+  return loadExtensionManifest(EXTENSION_SPECS.widget, entries, generation);
 }
 
 function loadWallpaperScript(entry, generation) {
-  return new Promise((resolve, reject) => {
-    if (!entry || typeof entry.name !== 'string' || typeof entry.url !== 'string') {
-      reject(new Error('invalid wallpaper extension manifest entry'));
-      return;
-    }
-    if (wallpaperSources.get(entry.name) === entry.url) {
-      resolve();
-      return;
-    }
-    if (wallpaperRegistry.has(entry.name)) {
-      reject(new Error(`wallpaper ${entry.name} was already registered by another script`));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = entry.url;
-    script.async = false;
-    script.dataset.wallpaperName = entry.name;
-    script.dataset.wallpaperGeneration = String(generation);
-    script.onload = () => {
-      if (generation !== wallpaperLoadGeneration) {
-        reject(new Error(`stale load of ${entry.url}`));
-        return;
-      }
-      if (!wallpaperRegistry.has(entry.name)) {
-        reject(new Error(`${entry.url} did not register wallpaper ${entry.name}`));
-        return;
-      }
-      wallpaperSources.set(entry.name, entry.url);
-      resolve();
-    };
-    script.onerror = () => reject(new Error(`could not load ${entry.url}`));
-    document.head.append(script);
-  });
+  return loadExtensionScript(EXTENSION_SPECS.wallpaper, entry, generation);
 }
 
 function loadWallpaperExtensions(entries, generation) {
-  const manifest = Array.isArray(entries) ? entries : [];
-  const pending = manifest.filter((entry) => wallpaperSources.get(entry?.name) !== entry?.url);
-  if (pending.length === 0) return null;
-  return (async () => {
-    let ok = true;
-    for (const entry of pending) {
-      try {
-        await loadWallpaperScript(entry, generation);
-      } catch (error) {
-        ok = false;
-        console.error(`wallpaper extension: ${error.message}`);
-      }
-    }
-    return ok;
-  })();
+  return loadExtensionManifest(EXTENSION_SPECS.wallpaper, entries, generation);
 }
 
-/* Notification extensions load the way the wallpaper ones do: a manifest of
- * {name, url}, each script fetched and registering its descriptor, a generation
- * guard so a stale load cannot register over a newer config. The selected
- * extension's filter/render are then called per notification in session.js. */
-let notificationLoadGeneration = 0;
-
 function loadNotificationScript(entry, generation) {
-  return new Promise((resolve, reject) => {
-    if (!entry || typeof entry.name !== 'string' || typeof entry.url !== 'string') {
-      reject(new Error('invalid notification extension manifest entry'));
-      return;
-    }
-    if (notificationSources.get(entry.name) === entry.url) {
-      resolve();
-      return;
-    }
-    if (notificationRegistry.has(entry.name)) {
-      reject(new Error(`notification ${entry.name} was already registered by another script`));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = entry.url;
-    script.async = false;
-    script.dataset.notificationName = entry.name;
-    script.dataset.notificationGeneration = String(generation);
-    script.onload = () => {
-      if (generation !== notificationLoadGeneration) {
-        reject(new Error(`stale load of ${entry.url}`));
-        return;
-      }
-      if (!notificationRegistry.has(entry.name)) {
-        reject(new Error(`${entry.url} did not register notification ${entry.name}`));
-        return;
-      }
-      notificationSources.set(entry.name, entry.url);
-      resolve();
-    };
-    script.onerror = () => reject(new Error(`could not load ${entry.url}`));
-    document.head.append(script);
-  });
+  return loadExtensionScript(EXTENSION_SPECS.notification, entry, generation);
 }
 
 function loadNotificationExtensions(entries, generation) {
-  const manifest = Array.isArray(entries) ? entries : [];
-  const pending = manifest.filter((entry) => notificationSources.get(entry?.name) !== entry?.url);
-  if (pending.length === 0) return null;
-  return (async () => {
-    let ok = true;
-    for (const entry of pending) {
-      try {
-        await loadNotificationScript(entry, generation);
-      } catch (error) {
-        ok = false;
-        console.error(`notification extension: ${error.message}`);
-      }
-    }
-    return ok;
-  })();
+  return loadExtensionManifest(EXTENSION_SPECS.notification, entries, generation);
 }
 
 /* Which notification extension is selected, or null for the shell's own
@@ -947,180 +736,6 @@ function applyGameMode(on) {
   if (typeof relayoutAll === 'function') relayoutAll();
 }
 
-/* Which wallpaper extension is drawing each output's background, keyed by
- * output name. The extension renders in the page on that output's own
- * `.desktop`, so it is renderer-agnostic (Vulkan included) and each monitor can
- * run its own scene — one continuous panorama or two independent ones. Taking
- * one down calls its `clear` before another goes up, so two wallpapers are
- * never both in force on one output, the same bargain the picture/film split
- * strikes. */
-const activeWallpaperExtensions = new Map();
-
-/* The last selection the config named, so an output that arrives later is
- * given the same wallpaper: the page-level default plus the per-output
- * overrides. */
-let wallpaperSelection = { extension: null, options: null, outputs: new Map() };
-
-/* Apply (or clear) one output's wallpaper extension. `root` is the output's
- * own desktop element, so the extension paints that monitor alone. */
-function applyOutputWallpaperExtension(output, name, options) {
-  const root = output.el;
-  if (!root) return;
-  const wanted = typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
-  /* What is in force on this output, for the guard below: the extension, the
-     descriptor it resolved to, and the options as text. A descriptor identity
-     is part of it because an extension script that registers after the config
-     was applied has to be mounted then, which is a change of descriptor even
-     though the selection is the same. */
-  const descriptor = wanted === null ? null : wallpaperRegistry.get(wanted) ?? null;
-  let optionsKey = null;
-  try {
-    optionsKey = JSON.stringify(options ?? {});
-  } catch (error) {
-    /* Not serialisable is not the same as equal: leave it unkeyed so the
-       apply goes ahead rather than skipping a selection nobody can compare. */
-    optionsKey = null;
-  }
-  const applied = output.wallpaperExtension;
-  if (applied && applied.name === wanted
-      && applied.descriptor === descriptor && applied.optionsKey === optionsKey
-      && optionsKey !== null) {
-    /* The same selection is already in force. Re-running clear and apply
-       would restart a scene's drift, its video or its shader — and every
-       layer-shell change announces the layout, whose view.query answer is a
-       config that usually changed nothing. The film and the desktop classes
-       are already in the state this call would put them in. */
-    return;
-  }
-  output.wallpaperExtension = { name: wanted, descriptor, optionsKey };
-  const prev = activeWallpaperExtensions.get(output.name);
-  if (prev !== undefined) {
-    const desc = wallpaperRegistry.get(prev);
-    try {
-      if (desc && typeof desc.clear === 'function') desc.clear({ root });
-    } catch (error) {
-      console.error(`wallpaper extension: ${error?.message ?? error}`);
-    }
-    activeWallpaperExtensions.delete(output.name);
-  }
-  if (wanted !== null) {
-    if (!descriptor) {
-      /* A name nothing registered draws nothing rather than aborting: the
-       * shell's own gradient shows, the same fallback a missing layout strikes. */
-      console.error(`wallpaper extension: ${wanted} is not registered`);
-    } else {
-      try {
-        descriptor.apply({ root, options: options ?? {} });
-        activeWallpaperExtensions.set(output.name, wanted);
-        guardWallpaperExtension(output, wanted);
-      } catch (error) {
-        console.error(`wallpaper extension ${wanted}: ${error?.message ?? error}`);
-      }
-    }
-  }
-  /* A film on an output that has an extension is hidden — the extension draws
-     the background, so the film behind it is not wanted; clearing the
-     extension hands the film back. */
-  if (output.wallpaperEl) {
-    if (activeWallpaperExtensions.has(output.name)) {
-      output.wallpaperEl.hidden = true;
-    } else if (typeof applyWallpaperMediaTo === 'function') {
-      applyWallpaperMediaTo(output.wallpaperEl, wallpaperVideoSrc);
-    }
-  }
-  syncOutputWallpaper(output);
-}
-
-/* The page-level entry point: apply one selection to every output. The config
- * handler uses the per-output refresh below, which honours each output's
- * override; this is the whole-desk shorthand. */
-function applyWallpaperExtension(name, options) {
-  for (const output of outputs.values()) {
-    applyOutputWallpaperExtension(output, name, options);
-  }
-}
-
-/* Resolve and apply each output's wallpaper extension: its own override if it
- * named one, else the page-level selection. An override whose extension is an
- * empty string is no extension on that output, so the ordinary picture shows
- * there while its neighbours run a scene. */
-function refreshWallpaperExtensions(message) {
-  const perOutput = new Map();
-  for (const ow of message.output_wallpapers ?? []) {
-    if (ow && typeof ow.name === 'string') perOutput.set(ow.name, ow);
-  }
-  wallpaperSelection = {
-    extension: message.wallpaper_extension,
-    options: message.wallpaper_options,
-    outputs: perOutput,
-  };
-  for (const output of outputs.values()) {
-    const ow = perOutput.get(output.name);
-    const ext = ow && ow.extension !== undefined ? ow.extension : message.wallpaper_extension;
-    const opts = ow && ow.options !== undefined ? ow.options : message.wallpaper_options;
-    applyOutputWallpaperExtension(output, ext, opts);
-  }
-}
-
-/* Give a newly-arrived output the wallpaper the last config selected. */
-function applyStoredWallpaperExtension(output) {
-  const ow = wallpaperSelection.outputs.get(output.name);
-  const ext = ow && ow.extension !== undefined ? ow.extension : wallpaperSelection.extension;
-  const opts = ow && ow.options !== undefined ? ow.options : wallpaperSelection.options;
-  applyOutputWallpaperExtension(output, ext, opts);
-}
-
-/* Take an unplugged output's wallpaper extension down with it. */
-function clearOutputWallpaperExtension(output) {
-  const prev = activeWallpaperExtensions.get(output.name);
-  if (prev === undefined) return;
-  const desc = wallpaperRegistry.get(prev);
-  try {
-    if (desc && typeof desc.clear === 'function') desc.clear({ root: output.el });
-  } catch (error) {
-    console.error(`wallpaper extension: ${error?.message ?? error}`);
-  }
-  activeWallpaperExtensions.delete(output.name);
-  output.wallpaperExtension = undefined;
-}
-
-/* The OLED drive-budget guard: "off", "warn" (default) or "refuse". When a
- * wallpaper extension goes up it is sampled once and measured against the
- * panel-drive budgets (panel.js); "warn" logs a frame that blows them, "refuse"
- * also takes the extension down. Sampling is async and bounded, so it never
- * blocks the apply. */
-let wallpaperOledGuard = 'warn';
-function applyWallpaperOledGuard(value) {
-  wallpaperOledGuard = value === 'off' || value === 'refuse' ? value : 'warn';
-}
-
-/* The decision once a sample is in: warn, or refuse and take the extension
- * down. Split from the sampling so it can be checked on its own. */
-function handleWallpaperSample(output, name, m) {
-  /* The extension may have been taken down while the sample was in flight. */
-  if (activeWallpaperExtensions.get(output.name) !== name) return;
-  const violations = oledBudgetViolations(m);
-  if (violations.length === 0) return;
-  const detail = violations.join('; ');
-  if (wallpaperOledGuard === 'refuse') {
-    console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail}); taking it down`);
-    applyOutputWallpaperExtension(output, null);
-  } else {
-    console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail})`);
-  }
-}
-
-function guardWallpaperExtension(output, name) {
-  if (wallpaperOledGuard === 'off') return Promise.resolve();
-  if (!activeWallpaperExtensions.has(output.name)) return Promise.resolve();
-  if (typeof sampleWallpaper !== 'function') return Promise.resolve();
-  return sampleWallpaper(output.el)
-    .then((m) => handleWallpaperSample(output, name, m))
-    .catch((error) => {
-      console.error(`wallpaper extension ${name}: could not measure panel drive: ${error?.message ?? error}`);
-    });
-}
-
 function finishLayoutConfig(message, extensionsLoaded) {
   /* The gate at the bottom lives in a `finally`, deliberately: it must open
      even when the pass above throws. A layout extension's render, a rule's
@@ -1166,6 +781,140 @@ function finishLayoutConfig(message, extensionsLoaded) {
   }
 }
 
+function applyConfigMessage(message) {
+  /* The whole message, kept as it arrived, for the settings panel to draw
+     its switches from. Before anything below unpacks it: what the panel
+     needs is what the compositor *said*, not what the page did with it. */
+  shellConfig = message;
+  /* Config is the base layer, but it is only a reset until the session has
+     been restored. `session.restore` (which restores the persisted
+     per-workspace layout choices) arrives before the initial Config on a
+     real load, and a Config also arrives for every runtime setter and for
+     the `view.query` that follows an output.layout. Clearing after a
+     restore dropped both those choices and the ones made this session;
+     before any restore there is nothing to lose, which is the one case a
+     plain config message may still reset a runtime command. */
+  if (!sessionRestored) workspaceRuntime.clear();
+  /* Which layout model to run. Sent on connect and on reload, so switching
+     it in the config file and reloading takes effect without a restart —
+     the tree survives, it is only presented differently. */
+  windowRules = Array.isArray(message.rules) ? message.rules : [];
+  applyTheme(message.theme);
+  applyGaps(message.gaps);
+  /* Game mode first, so the motion pace below already knows whether the
+     desk is gaming. The configured pace is kept so toggling game mode off
+     restores it rather than the stylesheet default. */
+  lastMotionConfig = message.motion;
+  applyGameMode(message.game_mode);
+  lockTransparent = message.lock_transparent === true;
+  /* How the desktop moves: the pace and the curve, landed on `--anim`,
+     `--anim-slow` and `--ease`, plus the switch the system's
+     reduced-motion setting also throws. Absent leaves the stylesheet.
+     Game mode zeroes the pace whatever the config says. */
+  applyMotion(gameMode ? { enabled: false } : message.motion);
+  /* Whether a new window joins the tabbed container it was opened from.
+     Absent leaves the shell's own axis rule. */
+  applyGroup(message.group);
+  applyWorkspaceRules(message.workspaces);
+  applyBorder(message.border);
+  /* Whether the floating bar is glass or flat, before the mode that decides
+     whether there is a floating bar to apply it to. Absent is glass, which
+     is what a config file that says nothing has always got. */
+  applyBarBlur(message.bar_blur);
+  applyBarMode(message.bar);
+  /* Widget, wallpaper and notification extensions share the same generation-
+     guarded manifest loader. Widgets also render built-ins immediately while
+     any custom scripts are still in flight. */
+  runExtensionConfig(
+    EXTENSION_SPECS.widget,
+    message.widget_extensions,
+    () => {
+      applyBarWidgets(message.bar_widgets);
+      applyBarItems(message.bar_items);
+    },
+    'bar widgets',
+    { applyNow: true },
+  );
+  /* The OLED drive-budget guard mode, read before the extension is applied
+     so the first sample already honours it. */
+  applyWallpaperOledGuard(message.wallpaper_oled_guard);
+  runExtensionConfig(
+    EXTENSION_SPECS.wallpaper,
+    message.wallpaper_extensions,
+    () => refreshWallpaperExtensions(message),
+    'wallpaper',
+  );
+  runExtensionConfig(
+    EXTENSION_SPECS.notification,
+    message.notification_extensions,
+    () => applyNotificationExtension(message.notification_extension),
+    'notification',
+  );
+  /* How the clock is written, and with it the calendar under it: the
+     locale, the twelve-or-twenty-four-hour choice and an optional format
+     string. Absent is not en-US and not any other tag written down here —
+     it is the locale the engine is running under, which is what the
+     session already said with LANG. */
+  applyClock(message.clock);
+  /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
+     changing it does to a keyboard already on screen. */
+  applyOskMode(message.osk);
+  /* Absent means on: a config file that says nothing should get the
+     explanation, and only someone who has read it once turns it off. */
+  document.documentElement.classList.toggle('no-logo',
+    message.logo === false);
+  document.documentElement.classList.toggle('no-tutorial',
+    message.tutorial === false);
+  /* The keymap as the compositor will really act on it, for the tutorial
+     on an empty desktop. Absent from an older compositor, which leaves the
+     two lines the markup ships with rather than emptying the box. */
+  if (Array.isArray(message.binds)) {
+    keybinds = message.binds.filter(
+      (bind) => bind && typeof bind.chord === 'string'
+        && typeof bind.action === 'string');
+    renderKeybinds();
+  }
+  /* Something is being drawn behind the page — a terminal, as the
+     wallpaper — so the gradient in `body` has to go, or it is painted over
+     the thing it is meant to reveal. Absent means nothing is back there,
+     which is every desktop that has not asked for one. */
+  document.documentElement.classList.toggle('behind',
+    message.background_terminal === true);
+  applyWallpaperConfig(message);
+  /* Absent means on, matching the compositor's own default: only an
+     explicit false keeps focus on the monitor it is on. */
+  focusCrossesOutputs = message.focus_crosses_outputs !== false;
+  /* Absent is manual: the tree of splits this has always built. A mode
+     arriving while windows are open rearranges them on the next relayout,
+     so switching it in the config file and reloading is enough. */
+  {
+    const next = TILING_MODES.includes(message.tiling_mode)
+      ? message.tiling_mode : 'manual';
+    if (next !== tilingMode) {
+      tilingMode = next;
+    }
+  }
+  /* Load every explicitly declared extension before selecting one. The
+   * initial session/view replay is gated in finishLayoutConfig above.
+   *
+   * The layout pass runs whatever changed: everything above is either a style
+   * the browser reflows for or a value the geometry pass reads — the gaps, the
+   * border's width, whether a lone window is drawn square — and the compositor
+   * is told about all of it through `view.layout`, which is only sent when a
+   * measurement differs from the last one that was sent. */
+  if (initialConfigReady) {
+    ++layoutLoadGeneration;
+    finishLayoutConfig(message, true);
+  } else {
+    runExtensionConfig(
+      EXTENSION_SPECS.layout,
+      message.layout_extensions,
+      (ok) => finishLayoutConfig(message, ok),
+      'config',
+    );
+  }
+}
+
 /* Every inbound message, dispatched on its own type.
  *
  * Called from the single 'viewport' listener below under a try/catch, so this
@@ -1175,295 +924,7 @@ function finishLayoutConfig(message, extensionsLoaded) {
 function dispatchViewport(message) {
   switch (message.type) {
     case 'config':
-      /* The whole message, kept as it arrived, for the settings panel to draw
-         its switches from. Before anything below unpacks it: what the panel
-         needs is what the compositor *said*, not what the page did with it. */
-      shellConfig = message;
-      /* Config is the base layer, but it is only a reset until the session has
-         been restored. `session.restore` (which restores the persisted
-         per-workspace layout choices) arrives before the initial Config on a
-         real load, and a Config also arrives for every runtime setter and for
-         the `view.query` that follows an output.layout. Clearing after a
-         restore dropped both those choices and the ones made this session;
-         before any restore there is nothing to lose, which is the one case a
-         plain config message may still reset a runtime command. */
-      if (!sessionRestored) workspaceRuntime.clear();
-      /* Which layout model to run. Sent on connect and on reload, so switching
-         it in the config file and reloading takes effect without a restart —
-         the tree survives, it is only presented differently. */
-      windowRules = Array.isArray(message.rules) ? message.rules : [];
-      applyTheme(message.theme);
-      applyGaps(message.gaps);
-      /* Game mode first, so the motion pace below already knows whether the
-         desk is gaming. The configured pace is kept so toggling game mode off
-         restores it rather than the stylesheet default. */
-      lastMotionConfig = message.motion;
-      applyGameMode(message.game_mode);
-      lockTransparent = message.lock_transparent === true;
-      /* How the desktop moves: the pace and the curve, landed on `--anim`,
-         `--anim-slow` and `--ease`, plus the switch the system's
-         reduced-motion setting also throws. Absent leaves the stylesheet.
-         Game mode zeroes the pace whatever the config says. */
-      applyMotion(gameMode ? { enabled: false } : message.motion);
-      /* Whether a new window joins the tabbed container it was opened from.
-         Absent leaves the shell's own axis rule. */
-      applyGroup(message.group);
-      applyWorkspaceRules(message.workspaces);
-      applyBorder(message.border);
-      /* Whether the floating bar is glass or flat, before the mode that decides
-         whether there is a floating bar to apply it to. Absent is glass, which
-         is what a config file that says nothing has always got. */
-      applyBarBlur(message.bar_blur);
-      applyBarMode(message.bar);
-      /* Widget extensions load the way layout extensions do: the manifest
-         script for each name is fetched before the bar is drawn, so a custom
-         widget has registered by the time its element is built. The bump
-         happens first so any load already in flight is stale the moment this
-         config arrives; the generation guard stops that slower load from
-         re-applying over this one. With nothing to fetch — every config that
-         names no widget_extensions — the bar config is applied synchronously,
-         exactly as before. */
-      {
-        const generation = ++widgetLoadGeneration;
-        const loading = loadWidgetExtensions(message.widget_extensions, generation);
-        /* Built-ins render now; a custom slot the load has not filled yet
-           stays empty until the re-apply below. */
-        applyBarWidgets(message.bar_widgets);
-        applyBarItems(message.bar_items);
-        if (loading) {
-          loading.then(() => {
-            if (generation !== widgetLoadGeneration) return;
-            /* Contained for the same reason the sync path above is: this
-               runs after the config case has moved on, and a throw here would
-               be an unhandled rejection nobody sees. */
-            try {
-              applyBarWidgets(message.bar_widgets);
-              applyBarItems(message.bar_items);
-            } catch (error) {
-              console.error(`viewport: bar widgets: ${error?.message ?? error}`);
-            }
-          });
-        }
-      }
-      /* The OLED drive-budget guard mode, read before the extension is applied
-         so the first sample already honours it. */
-      applyWallpaperOledGuard(message.wallpaper_oled_guard);
-      /* Wallpaper extensions load the way widget extensions do: the manifest
-         script for each name is fetched before the selected one is applied.
-         The extension draws the desktop background in the page, so it works
-         under every compositor renderer, Vulkan included. With nothing to
-         fetch the selected extension is applied synchronously. */
-      {
-        const generation = ++wallpaperLoadGeneration;
-        const loading = loadWallpaperExtensions(message.wallpaper_extensions, generation);
-        const applySelected = () => {
-          if (generation !== wallpaperLoadGeneration) return;
-          try {
-            refreshWallpaperExtensions(message);
-          } catch (error) {
-            console.error(`viewport: wallpaper: ${error?.message ?? error}`);
-          }
-        };
-        if (loading) {
-          loading.then(applySelected);
-        } else {
-          applySelected();
-        }
-      }
-      /* Notification extensions: the manifest loads, then the selected one is
-         named. Its filter/render run per notification in session.js, so there
-         is nothing to draw here — only the selection to record. */
-      {
-        const generation = ++notificationLoadGeneration;
-        const loading = loadNotificationExtensions(message.notification_extensions, generation);
-        const selectNotification = () => {
-          if (generation !== notificationLoadGeneration) return;
-          try {
-            applyNotificationExtension(message.notification_extension);
-          } catch (error) {
-            console.error(`viewport: notification: ${error?.message ?? error}`);
-          }
-        };
-        if (loading) {
-          loading.then(selectNotification);
-        } else {
-          selectNotification();
-        }
-      }
-      /* How the clock is written, and with it the calendar under it: the
-         locale, the twelve-or-twenty-four-hour choice and an optional format
-         string. Absent is not en-US and not any other tag written down here —
-         it is the locale the engine is running under, which is what the
-         session already said with LANG. */
-      applyClock(message.clock);
-      /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
-         changing it does to a keyboard already on screen. */
-      applyOskMode(message.osk);
-      /* Absent means on: a config file that says nothing should get the
-         explanation, and only someone who has read it once turns it off. */
-      document.documentElement.classList.toggle('no-logo',
-        message.logo === false);
-      document.documentElement.classList.toggle('no-tutorial',
-        message.tutorial === false);
-      /* The keymap as the compositor will really act on it, for the tutorial
-         on an empty desktop. Absent from an older compositor, which leaves the
-         two lines the markup ships with rather than emptying the box. */
-      if (Array.isArray(message.binds)) {
-        keybinds = message.binds.filter(
-          (bind) => bind && typeof bind.chord === 'string'
-            && typeof bind.action === 'string');
-        renderKeybinds();
-      }
-      /* Something is being drawn behind the page — a terminal, as the
-         wallpaper — so the gradient in `body` has to go, or it is painted over
-         the thing it is meant to reveal. Absent means nothing is back there,
-         which is every desktop that has not asked for one. */
-      document.documentElement.classList.toggle('behind',
-        message.background_terminal === true);
-      /* The desktop background: a picture the compositor resolved to a URL,
-         a video it resolved the same way, or a CSS value it passed through —
-         `#1a1b26`, `rgb(...)`, a gradient.
-
-         A video is the one that cannot be a `background-image`: CSS has no
-         `url()` an engine plays. It goes to the media element instead, and
-         the picture properties are left empty so the two ways of drawing a
-         desktop are never both in force.
-
-         Everything else is classified by which property it lands on, because
-         a colour is not an image: a `background-image` of `#1a1b26` is
-         nothing at all, and the desktop would come up black with the setting
-         apparently ignored. Absent takes the class off and the shipped
-         gradient comes back — that is what an empty `wallpaper` in the config
-         file and `--path ''` over the socket both arrive as. */
-      {
-        const root = document.documentElement;
-        /* A terminal behind the page wins over anything in it: the two cannot
-           both be seen, since the page is what would cover the terminal, and
-           the terminal is the one somebody asked for by running a program.
-           Decided here rather than left to the order of two CSS rules, so that
-           there is one place to read the answer off. */
-        /* A wallpaper extension draws an output's background itself, so the
-           picture is suppressed on the outputs that run one (see
-           syncOutputWallpaper) rather than cleared page-wide: an output without
-           an extension still shows the picture. The extension is applied
-           separately, once its script loads. */
-        const value = typeof message.wallpaper === 'string'
-          && message.wallpaper.trim() !== ''
-          && message.background_terminal !== true
-          ? message.wallpaper.trim() : null;
-        /* A GIF — or an animated WebP or APNG — is a picture and stays one:
-           the engine animates a `background-image` of it, which keeps all
-           five fittings, `tile` included. Only a video needs the element. */
-        const video = value !== null ? wallpaperVideoUrl(value) : null;
-        /* An image is a `url()` or a gradient of any kind; a URL of its own is
-           wrapped, quoted, because a resolved path is percent-encoded but may
-           still hold a bracket or a comma that an unquoted url() would end at.
-           Everything else is a colour. */
-        let image = null;
-        let colour = null;
-        if (value !== null && video === null) {
-          if (/^(url\(|[a-z-]*gradient\()/i.test(value)) {
-            image = value;
-          } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-            image = `url("${value.replace(/"/g, '%22')}")`;
-          } else {
-            colour = value;
-          }
-        }
-        /* The media element follows the same value, and null stops whatever
-           was playing: a picture, a colour, no wallpaper and a terminal
-           behind the page all mean there is no film on this desktop. The
-           setting is kept before the elements are driven because a monitor
-           that arrives later has to be given the same source. */
-        wallpaperVideoSrc = video;
-        applyWallpaperMedia(video);
-        root.classList.toggle('wallpaper', value !== null);
-        /* A film is the one wallpaper the page does not paint itself: its
-           `.desktop` and the page behind it are made transparent so the
-           negative-z element under the output's own children is visible. */
-        root.classList.toggle('wallpaper-video', video !== null);
-        if (image !== null) {
-          root.style.setProperty('--wallpaper', image);
-        } else {
-          root.style.removeProperty('--wallpaper');
-        }
-        if (colour !== null) {
-          root.style.setProperty('--wallpaper-color', colour);
-        } else {
-          root.style.removeProperty('--wallpaper-color');
-        }
-        /* One class per fitting rather than a data attribute, to match the
-           rest of the shell's styling, and all four removed first so switching
-           mode does not leave the last one on. `fill` is the default and has
-           no class of its own; a colour has nothing to fit, so it gets none of
-           them either. A video does: the classes land on `object-fit`, which
-           is the media element's way of saying what `background-size` says
-           for a picture. */
-        const fitted = image !== null || video !== null;
-        for (const mode of WALLPAPER_MODES) {
-          root.classList.toggle(`wallpaper-${mode}`,
-            fitted && message.wallpaper_mode === mode);
-        }
-        /* The root class is enough for a desktop that is still under `html`;
-           copying it onto each output's own element is what lets the same
-           rules match when the element is handled on its own. */
-        for (const output of outputs.values()) syncOutputWallpaper(output);
-      }
-      /* Absent means on, matching the compositor's own default: only an
-         explicit false keeps focus on the monitor it is on. */
-      focusCrossesOutputs = message.focus_crosses_outputs !== false;
-      /* Absent is manual: the tree of splits this has always built. A mode
-         arriving while windows are open rearranges them on the next relayout,
-         so switching it in the config file and reloading is enough. */
-      {
-        const next = TILING_MODES.includes(message.tiling_mode)
-          ? message.tiling_mode : 'manual';
-        if (next !== tilingMode) {
-          tilingMode = next;
-        }
-      }
-      /* Load every explicitly declared extension before selecting one. The
-       * initial session/view replay is gated in finishLayoutConfig below. */
-      {
-        const generation = ++layoutLoadGeneration;
-        if (initialConfigReady) {
-          finishLayoutConfig(message, true);
-          break;
-        }
-        const loading = loadLayoutExtensions(message.layout_extensions, generation);
-        if (loading) {
-          loading.then((ok) => {
-            if (generation !== layoutLoadGeneration) return;
-            /* Contained: finishLayoutConfig opens the gate in a finally even
-               when its pass throws, and the throw itself would otherwise be an
-               unhandled rejection instead of a logged error. */
-            try {
-              finishLayoutConfig(message, ok);
-            } catch (error) {
-              console.error(`viewport: config: ${error?.message ?? error}`);
-            }
-          });
-          break;
-        }
-        finishLayoutConfig(message, true);
-      }
-      /* The layout pass above runs whatever changed.
-       *
-       * Everything above is either a style the browser reflows for or a value
-       * the geometry pass reads — the gaps, the border's width, whether a lone
-       * window is drawn square — and the compositor is told about all of it
-       * through `view.layout`, which is only sent when a measurement differs
-       * from the last one that was sent. Nothing measures on its own: a
-       * desktop nobody is touching runs no pump, so a setting changed over the
-       * control socket reached the page, changed the stylesheet, and then sat
-       * there.
-       *
-       * That is what "the radius does nothing until I open another window"
-       * was: opening one relayouts, the pass runs, and the values that had
-       * been sitting in the page since the message arrived finally go out.
-       * A config message is rare — a connect, a reload, a line typed at the
-       * socket — so doing this unconditionally costs nothing anybody can
-       * measure. */
+      applyConfigMessage(message);
       break;
 
     case 'modifiers':

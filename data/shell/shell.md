@@ -77,6 +77,7 @@ rather than keeping its own list, so the two cannot drift apart.
 | `lock.js` | The lock screen: a clock on every monitor, a password box on the one being looked at, and a button that raises `osk.js` so a desk with no keyboard can type at it. The compositor decides everything — whether the session is locked, whether a password was right, when it is over — and this draws what it is told to and says when it has drawn it. Saying so matters: while the session is locked the compositor draws this page's buffer and nothing else, and it draws none of it until `session.lock.drawn` has arrived and a frame has landed after it, so anything short of a real lock screen is a black screen rather than the desktop. |
 | `panel.js` | OLED panel-drive sampling (mean linear drive, peak, over-half, wash) shared by `wallpaper_oled_guard` and the `panel` bar module. |
 | `extensions.js` | User shell extension runtime (`window.viewportExtensions`): slot mounting (`bar-left`, `bar-center`, `bar-right`, `desktop`, `overlay`), read-only state subscriptions, error isolation, and live hot-reload. |
+| `wallpaper.js` | Desktop wallpaper: video media lifecycle, per-output class sync, wallpaper extensions, OLED drive-budget guard, and wallpaper config application. |
 | `commands.js` | Commands from the compositor and the inbound message loop. Loaded last: its bottom asks for the state the shell starts from, so everything handling the answer must already exist. |
 
 `shell.css` styles all of it, and `index.html` is the document.
