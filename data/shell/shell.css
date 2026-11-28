@@ -2861,7 +2861,6 @@ html.no-tutorial .empty .tutorial { display: none; }
 :root.locked #extensions-overlay { display: none !important; }
 :root.locked.lock-transparent .desktop .bar,
 :root.locked.lock-transparent .desktop .ext-slot-desktop,
-:root.locked.lock-transparent .desktop .windows,
 :root.locked.lock-transparent .desktop .notifications,
 :root.locked.lock-transparent .desktop .status-osd,
 :root.locked.lock-transparent .desktop .empty,
@@ -2876,6 +2875,21 @@ html.no-tutorial .empty .tutorial { display: none; }
 :root.locked.lock-transparent #calendar,
 :root.locked.lock-transparent #settings {
   display: none !important;
+}
+/* Keep `.windows` in layout while hiding it under the translucent lock scrim:
+ * `display: none` collapses its measured rect to 0x0, so any relayout that
+ * runs while locked — notably DisplayPort monitors unplugging and reconnecting
+ * on DPMS wake — lays scrolling columns out at 1px and drops solar, matrix
+ * and canvas placements. `opacity: 0` guarantees no descendant can paint
+ * through the scrim even if anything sets `visibility: visible`. */
+:root.locked.lock-transparent .desktop .windows {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+:root.locked.lock-transparent .desktop .windows,
+:root.locked.lock-transparent .desktop .windows * {
+  animation-play-state: paused !important;
 }
 
 /* The keyboard, over the lock screen and only there.

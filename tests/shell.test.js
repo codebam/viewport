@@ -7952,9 +7952,90 @@ if (mode === 'scrolling') {
   check('a transparent lock screen marks the document element',
     hasApi && root.classList.contains('locked')
       && root.classList.contains('lock-transparent'));
-  if (hasApi) unlock();
-  check('unlocking clears the transparent class too',
-    hasApi && !root.classList.contains('lock-transparent'));
+
+  /* DPMS wake while locked: monitors unplug and replug while the lock screen
+     is still up. Even if a theme collapsed `.windows` to 0x0 during the lock,
+     unlocking must relayout immediately so columns and windows recover their
+     full size without waiting for a later relayout (such as pressing Mod4). */
+  if (hasApi) {
+    const resumeId = 9951;
+    const savedOutputs = [...sh.outputs.values()].map((o) => ({
+      name: o.name,
+      x: o.rect?.x ?? 0,
+      y: o.rect?.y ?? 0,
+      width: o.rect?.width ?? 1920,
+      height: o.rect?.height ?? 1080,
+    }));
+    const firstName = savedOutputs[0]?.name;
+    const savedWorkspace = firstName ? sh.outputs.get(firstName)?.workspace : 1;
+    emit({
+      type: 'view.added',
+      id: resumeId,
+      title: 'ResumeCheck',
+      app_id: 'resume.check',
+      min_width: 0,
+      min_height: 0,
+    });
+    const resumeView = sh.views.get(resumeId);
+    const resumeWs = sh.workspaceOfForTest(resumeId);
+    if (mode === 'scrolling' && resumeWs != null) {
+      const rootNode = sh.workspaces.get(resumeWs);
+      for (const child of rootNode?.children ?? []) {
+        if (child.type === 'leaf' && child.id === resumeId) child.width = 1;
+      }
+    }
+    emit({ type: 'output.layout', outputs: [] });
+    emit({ type: 'output.layout', outputs: savedOutputs });
+    const reconnected = firstName ? sh.outputs.get(firstName) : null;
+    if (reconnected) {
+      /* Simulate `.windows` measuring 0x0 while locked (e.g. a theme using
+         display: none) and verify unlock still restores full geometry. */
+      const origWinRect = reconnected.windowsEl.getBoundingClientRect;
+      const origVpRect = resumeView?.viewport?.getBoundingClientRect;
+      if (mode === 'scrolling' && resumeWs != null) {
+        sh.scrollOffsets.set(resumeWs, 420);
+      }
+      reconnected.windowsEl.getBoundingClientRect = () => ({
+        left: 0, top: 0, width: 0, height: 0, x: 0, y: 0,
+      });
+      if (resumeView?.viewport) {
+        resumeView.viewport.getBoundingClientRect = () => ({
+          left: 0, top: 0, width: 0, height: 0, x: 0, y: 0,
+        });
+      }
+      emit({ type: 'output.layout', outputs: savedOutputs });
+      if (mode === 'scrolling') {
+        const crushedCol = reconnected.windowsEl.querySelector('.column');
+        check('a zero-width windowsEl during lock reproduces the crushed 1px column',
+          crushedCol?.style?.width === '1px');
+        check('and a zero-width pass does not clobber the saved scroll offset',
+          sh.scrollOffsets.get(resumeWs) === 420);
+      }
+      reconnected.windowsEl.getBoundingClientRect = origWinRect;
+      if (resumeView?.viewport) {
+        resumeView.viewport.getBoundingClientRect = origVpRect;
+      }
+    }
+    sent.length = 0;
+    unlock();
+    check('unlocking clears the transparent class too',
+      !root.classList.contains('lock-transparent'));
+    if (mode === 'scrolling' && reconnected) {
+      const restoredCol = reconnected.windowsEl.querySelector('.column');
+      const colPx = parseInt(restoredCol?.style?.width ?? '0', 10);
+      check('unlocking restores full scrolling column width without needing Mod4',
+        colPx > 1000);
+    }
+    check('unlocking reports live geometry for visible windows',
+      resumeView && !resumeView.el.hidden
+        && sent.some((m) => m.type === 'view.layout' && m.id === resumeId && m.width > 0));
+    emit({ type: 'view.removed', id: resumeId });
+    if (reconnected && savedWorkspace != null && reconnected.workspace !== savedWorkspace) {
+      emit({ type: 'shell.command', command: `workspace.switch ${savedWorkspace}` });
+    }
+  } else {
+    check('unlocking clears the transparent class too', false);
+  }
 
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
@@ -9373,6 +9454,30 @@ if (mode !== 'scrolling') {
     check('and the script asks the engine which of the two it is drawing',
       js.includes("CSS.supports('display', 'grid')")
       && js.includes('maxWidth'));
+
+    /* Translucent lock screen: `.desktop .windows` stays in layout (never
+       `display: none`, which collapses its measured rect to 0x0 on DPMS wake
+       while locked) while painting nothing through the scrim. */
+    {
+      const desktop = new El('main');
+      desktop.className = 'desktop';
+      const winArea = new El('div');
+      winArea.className = 'windows';
+      const barArea = new El('header');
+      barArea.className = 'bar';
+      desktop.append(barArea, winArea);
+      documentElement.append(desktop);
+      documentElement.classList.add('locked', 'lock-transparent');
+      check('a transparent lock keeps .desktop .windows in layout while hiding it',
+        sheet.value(winArea, 'display') !== 'none'
+        && sheet.value(winArea, 'visibility') === 'hidden'
+        && sheet.value(winArea, 'opacity') === '0'
+        && sheet.value(winArea, 'pointer-events') === 'none');
+      check('and still hides the bar under a transparent lock',
+        sheet.value(barArea, 'display') === 'none');
+      documentElement.classList.remove('locked', 'lock-transparent');
+      desktop.remove();
+    }
   }
 
   /* The wallpaper: a picture the compositor resolved, painted by the page.

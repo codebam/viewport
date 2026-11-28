@@ -210,9 +210,12 @@ function renderStrip(root, output, area = null) {
   scroll = Math.max(0, Math.min(scroll, Math.max(0, offset - area.width)));
   /* Whether this workspace already had an offset, read before the map is
      written below: after `set` the answer is always yes and the strip
-     animates in from zero instead of appearing where it belongs. */
+     animates in from zero instead of appearing where it belongs. Only record
+     the new offset when the container actually has width — a hidden or
+     zero-sized pass (such as custom CSS hiding `.windows` while locked) would
+     otherwise clamp the saved scroll position back to zero. */
   const hadOffset = scrollOffsets.has(workspace);
-  scrollOffsets.set(workspace, scroll);
+  if (area.width > 0) scrollOffsets.set(workspace, scroll);
 
   /* The strip element is new every render, so it would simply appear already
      scrolled. Start it where the last one ended and move it in the same frame

@@ -125,6 +125,11 @@ function applySessionUnlock() {
     oskPinned = false;
     syncOskVisibility();
   }
+  /* Re-measure and re-sync the desktop now that the lock screen is down:
+     anything laid out or suppressed while locked — floating bar overlays,
+     DPMS output replugs, or a custom theme that hid `.windows` — must recover
+     immediately on unlock rather than waiting for the next key or relayout. */
+  if (typeof relayoutAll === 'function') relayoutAll();
 }
 
 /* PAM said no. */
