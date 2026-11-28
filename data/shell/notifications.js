@@ -263,3 +263,345 @@ function notificationRow(entry) {
 
   return row;
 }
+
+/* ------------------------------------------------------------------------
+ * Notification popups
+ * --------------------------------------------------------------------- */
+
+/* How long a notification stays when the sender does not say.
+ *
+ * The specification lets an application pass -1 for "you decide" and 0 for
+ * "never expire". Critical notifications are the case that matters: the
+ * specification says they must not expire on their own, and an application
+ * marking something critical has usually decided it needs an answer. */
+const NOTIFICATION_TIMEOUT_MS = 5000;
+
+/* How many popups may be on screen at once.
+ *
+ * A sender can make one permanent with `urgency: 2` or `timeout: 0`, and
+ * nothing else bounds how many it sends, so a spamming client would grow the
+ * page's heap and the shell's overlay rectangles without limit. Past this the
+ * oldest goes, which is what the notification daemons do. */
+const MAX_NOTIFICATION_POPUPS = 8;
+
+/* Which output a notification belongs to — the one showing the window of the
+ * app that sent it.
+ *
+ * The notification names its app, and the shell knows where every window of
+ * that app is (an app is a wayland `app_id`, its windows are the `views` that
+ * carry it). Its output is the one hosting the workspace that window is on. An
+ * app with no window — a daemon, a background service, a notifier run headless
+ * — has no output to claim, so the notification lands on the output being
+ * looked at, which is where a fallback ought to sit. */
+function notificationOutputName(message) {
+  const app = String(message.app_name || '').toLowerCase();
+  for (const [id, view] of views) {
+    if (String(view.app_id || '').toLowerCase() !== app) continue;
+    const root = hostOfWorkspace(workspaceOf(id));
+    if (root) return root;
+  }
+  /* The app has no window on screen — a daemon, a headless notifier — so it
+     claims no output; the fallback is the one being looked at. */
+  return activeOutputName();
+}
+
+/* The two reasons every output is kept quiet at once: the desktop was told to
+ * be quiet, or it is being recorded. Both are properties of the session, so
+ * neither can be answered per screen. */
+function notificationPopupsSuppressedEverywhere() {
+  return notificationDndManual || screencastActive;
+}
+
+/* Whether a popup is kept off *one* output.
+ *
+ * A fullscreen window covers the output showing it and says nothing about the
+ * others, which is the scoping every other reader of `fullscreens` uses — the
+ * bar hides through `fullscreenOn(output.workspace)`, in the same breath as it
+ * asks what that output is showing. Asking the map's size instead made it a
+ * session-wide question, so a video taken fullscreen on the second monitor
+ * silenced every notification on the first, and the same thing happened to a
+ * stale entry left on a workspace nobody was looking at. */
+function notificationPopupsSuppressed(output) {
+  if (notificationPopupsSuppressedEverywhere()) return true;
+  return output ? fullscreenOn(output.workspace) !== null : false;
+}
+
+/* Existing popups leave without becoming dismissed or expired. They remain in
+ * compositor history, and lifting suppression never has anything to replay.
+ *
+ * Given an output, only that one's: a fullscreen window covers the corner it is
+ * drawn in, and the popups on every other monitor are none of its business.
+ * Answering whether anything left is what lets the layout pass call this on
+ * every relayout of a covered screen without walking the rectangles for a
+ * stack that was already empty. */
+function suppressNotificationPopups(output = null) {
+  let removed = false;
+  for (const [id, entry] of notifications) {
+    if (output && entry.output !== output.name) continue;
+    clearTimeout(entry.timer);
+    clearTimeout(entry.fallback);
+    entry.el.remove();
+    notifications.delete(id);
+    removed = true;
+  }
+  if (removed) reportNotificationRect();
+  return removed;
+}
+
+function setNotificationDnd(value) {
+  notificationDndManual = value;
+  if (notificationPopupsSuppressedEverywhere()) suppressNotificationPopups();
+}
+
+function setScreencastActive(value) {
+  screencastActive = value;
+  if (notificationPopupsSuppressedEverywhere()) suppressNotificationPopups();
+}
+
+function showNotification(message) {
+  dropNotification(message.id, false);
+
+  /* A notification is drawn over the output its source window is on, not over
+     some global one — a message from an app sitting on the left monitor
+     belongs in that monitor's corner, not the right one's. Resolved by the
+     app that sent it; a notification from an app with no window (a daemon, a
+     background service) falls back to the output being looked at.
+
+     Resolved before the gate is asked, because which screen this lands on is
+     what decides whether anything covers it. */
+  const output = outputs.get(notificationOutputName(message))
+    ?? [...outputs.values()][0];
+  if (notificationPopupsSuppressed(output)) return;
+
+  const hostEl = output?.notificationsEl;
+  if (!hostEl) return; // no outputs yet; a later layout will not replay this
+
+  /* A notification extension may keep this popup off screen. The notification
+     still reaches the centre and the history — only the popup is filtered. A
+     throw is contained and the popup shows, so a bad filter cannot silence the
+     desktop. */
+  const notifExt = typeof activeNotificationDescriptor === 'function'
+    ? activeNotificationDescriptor() : null;
+  if (notifExt && typeof notifExt.filter === 'function') {
+    let show = true;
+    try {
+      show = notifExt.filter(message) !== false;
+    } catch (error) {
+      console.error(`notification extension filter: ${error?.message ?? error}`);
+    }
+    if (!show) return;
+  }
+
+  const el = document.createElement('div');
+  el.className = 'notification urgency-' + (message.urgency ?? 1);
+
+  const head = document.createElement('div');
+  head.className = 'notification-head';
+
+  const app = document.createElement('span');
+  app.className = 'notification-app';
+  app.textContent = message.app_name || 'notification';
+  head.append(app);
+
+  const close = document.createElement('button');
+  close.className = 'notification-close';
+  close.textContent = '×';
+  close.addEventListener('mousedown', (event) => {
+    event.stopPropagation();
+    send({ type: 'notification.dismiss', id: message.id });
+    dropNotification(message.id, false);
+  });
+  head.append(close);
+  el.append(head);
+
+  if (message.summary) {
+    const summary = document.createElement('div');
+    summary.className = 'notification-summary';
+    summary.textContent = message.summary;
+    el.append(summary);
+  }
+  if (message.body) {
+    const body = document.createElement('div');
+    body.className = 'notification-body';
+    /* textContent, not innerHTML: a notification body is text from an arbitrary
+       program, and the shell is a web page. Rendering it as markup would let
+       any application that can send a notification run script in the desktop. */
+    body.textContent = message.body;
+    el.append(body);
+  }
+
+  const actions = (message.actions ?? []).filter((a) => a.key !== 'default');
+  if (actions.length > 0) {
+    const row = document.createElement('div');
+    row.className = 'notification-actions';
+    for (const action of actions) {
+      const button = document.createElement('button');
+      button.textContent = action.label || action.key;
+      button.addEventListener('mousedown', (event) => {
+        event.stopPropagation();
+        send({ type: 'notification.action', id: message.id, action: action.key });
+        dropNotification(message.id, false);
+      });
+      row.append(button);
+    }
+    el.append(row);
+  }
+
+  /* Clicking the body invokes the default action if there is one, which is what
+     every notification daemon does and what applications expect. */
+  el.addEventListener('mousedown', () => {
+    const fallback = (message.actions ?? []).find((a) => a.key === 'default');
+    if (fallback) {
+      send({ type: 'notification.action', id: message.id, action: 'default' });
+    } else {
+      send({ type: 'notification.dismiss', id: message.id });
+    }
+    dropNotification(message.id, false);
+  });
+
+  /* A notification extension may decorate the popup the shell built — add a
+     badge, recolour it, attach its own controls. It is handed the element and
+     the notification; a throw leaves the default popup intact rather than
+     taking the notification down with it. */
+  if (notifExt && typeof notifExt.render === 'function') {
+    try {
+      notifExt.render({ notification: message, el });
+    } catch (error) {
+      console.error(`notification extension render: ${error?.message ?? error}`);
+    }
+  }
+
+  hostEl.append(el);
+  animateNotificationIn(el);
+
+  const timeout = message.timeout;
+  const critical = (message.urgency ?? 1) >= 2;
+  const ms = timeout > 0 ? timeout
+    : (timeout === 0 || critical ? 0 : NOTIFICATION_TIMEOUT_MS);
+
+  /* The oldest goes before this one is registered: a permanent popup is a
+     thing a sender can ask for, but not an unbounded number of them. */
+  while (notifications.size >= MAX_NOTIFICATION_POPUPS) {
+    const oldest = notifications.keys().next().value;
+    if (oldest === undefined) break;
+    /* The map is what the cap counts, but the element and its fallback timer
+       are not bounded by it: a sender can evict faster than an exit tween
+       finishes. A cap eviction removes synchronously instead. */
+    dropNotification(oldest, true, true);
+  }
+
+  notifications.set(message.id, {
+    el,
+    output: output.name,
+    timer: ms > 0
+      ? setTimeout(() => dropNotification(message.id, true), ms)
+      : null,
+    /* Set when it is on its way out; see dropNotification. */
+    fallback: null,
+  });
+  /* The stack grew, so where it is has changed. Reported after the entry
+     is registered, because the rectangle is measured from the DOM. */
+  reportNotificationRect();
+}
+
+/* Remove one from the screen. `expired` distinguishes a timer running out from
+ * a user acting, because the sending application is told which happened. */
+function dropNotification(id, expired, immediate = false) {
+  const entry = notifications.get(id);
+  if (!entry) return;
+
+  clearTimeout(entry.timer);
+  /* Dropped from the map now, kept on screen a moment longer. The map is what
+     answers a second dismissal, a late expiry and a replacement arriving under
+     the same id, and all three should find this notification already gone —
+     but the element it names is still there being animated away, so the
+     removal is what the animation is handed rather than something that has
+     already happened by the time it starts. */
+  notifications.delete(id);
+
+  let removed = false;
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    clearTimeout(entry.fallback);
+    entry.el.remove();
+    reportNotificationRect();
+  };
+  /* The exit is a tween, and a tween runs on animation frames — which stop
+     while the screens are off, because a client that is not being invited to
+     draw is not drawing. A notification dismissed as the monitor goes to sleep
+     has its removal frozen part way through, and what comes back with the
+     screen is an element nothing on it accounts for: the strip still has a
+     child, so the compositor is still told to draw that rectangle of shell
+     over the windows, and no click and no timer will ever take it away.
+     setTimeout is not on the animation clock, so this is the one that lands. */
+  if (immediate) {
+    /* Called for a cap eviction, where the tween must not be the thing that
+       decides when the element and its timer go: 20 senders can arrive while
+       one exit runs. The map key is already gone; take the element with it. */
+    remove();
+  } else {
+    entry.fallback = setTimeout(remove, NOTIFICATION_EXIT_FALLBACK_MS);
+    animateNotificationOut(entry.el, remove);
+  }
+  reportNotificationRect();
+
+  if (expired) send({ type: 'notification.expire', id });
+}
+
+/* How long an exit animation is given before it is finished by hand. Well past
+ * the two tweens it is made of (`--anim` twice, so under half a second), and
+ * short enough that a stuck notification is a blink rather than something the
+ * user has to live with. */
+const NOTIFICATION_EXIT_FALLBACK_MS = 2000;
+
+/* A monitor went away with notifications still on it.
+ *
+ * Their elements went with its half of the desktop, and the rectangle the
+ * compositor was given for that strip is cleared by dropOverlaysForOutput —
+ * but the notifications themselves are still open as far as the applications
+ * that sent them are concerned, and a message does not stop mattering because
+ * a screen went to sleep. So they move to a screen that is still there, timers
+ * and all, rather than being thrown away.
+ *
+ * With no screen left there is nowhere to move them to. They end as dismissed,
+ * which is what the sender is told, because the alternative is a notification
+ * this shell will never draw again and never close. */
+function rehomeNotifications(gone) {
+  const host = [...outputs.values()][0] ?? null;
+
+  for (const [id, entry] of notifications) {
+    if (entry.output !== gone) continue;
+    if (!host) {
+      clearTimeout(entry.timer);
+      clearTimeout(entry.fallback);
+      entry.el.remove();
+      notifications.delete(id);
+      send({ type: 'notification.dismiss', id });
+      continue;
+    }
+    entry.output = host.name;
+    host.notificationsEl.append(entry.el);
+  }
+  reportNotificationRect();
+}
+
+/* Where the notifications are, so the compositor can draw them above the
+   windows. One rectangle per popup rather than one around the column: the
+   column has a gap between cards and no background of its own, so its
+   rectangle includes the gaps — and the page's pixels there are the desktop's
+   wallpaper, which the compositor would then draw in front of the window the
+   column is over. That is the band of wallpaper seen between notifications.
+   Nothing when a container is empty: the element is still there, and a
+   rectangle of empty shell drawn over a window would be a hole in it.
+   Reported per output, because a notification now lives in the corner of the
+   output it came from — a single rectangle would put every one of them over
+   one screen.
+   One that is animating away still counts as being there: it is still a child
+   of the container until removal, which is what keeps its card composited for
+   the length of its own exit, and its collapse is what its rectangle follows. */
+function reportNotificationRect() {
+  for (const [name, output] of outputs) {
+    setOverlay(`notifications:${name}`, [...output.notificationsEl.children]);
+  }
+}

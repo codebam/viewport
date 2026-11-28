@@ -54,12 +54,13 @@ rather than keeping its own list, so the two cannot drift apart.
 | `motion.js` | The animations that cannot be written as CSS — an element leaving, a stagger, an opacity that is an IPC message. Nothing else in the shell starts a tween. |
 | `keys.js` | The keyboard, for every surface that can be opened: arrow navigation, Enter, Delete, Escape, and the pair that takes the keyboard from the focused window and hands it back. Loaded here with `motion.js` because it is shared behaviour the surfaces further down reach for rather than anything they own. |
 | `tiling.js` | The i3-style tree, and rendering it to nested flexboxes. |
-| `scrolling.js` | niri's endless strip of columns, and the overview. |
+| `scrolling.js` | niri's endless strip of columns, strip focus/move/consume/expel/resize actions, and the overview. |
 | `dynamic.js` | Dynamic tiling arrangements (`master-stack`, `spiral`, `bsp`, `grid`) that generate trees on top of `tiling.js`. |
 | `solar.js` | one window in the middle, the rest in orbit. Layout arithmetic rather than flexbox; see [docs/solar.md](../../docs/solar.md). |
 | `matrix.js` | the focused window large, the focus history halving away beside it. The other layout that computes rectangles; see [docs/matrix.md](../../docs/matrix.md). |
 | `canvas.js` | an unbounded plane per workspace, panned and zoomed over. The third layout that computes rectangles; see [docs/canvas.md](../../docs/canvas.md). |
-| `session.js` | Saving and restoring the layout, window rules, notifications. |
+| `rules.js` | Window matching rules (`ruleFor`, `specialName`) and regex ReDoS guards. |
+| `session.js` | Saving and restoring the layout, slot claiming, and workspace/overview/gesture transitions. |
 | `resize.js` | Dragging the gap between two windows, and resize mode. |
 | `geometry.js` | Measuring what the browser laid out and reporting it to the compositor. The hinge of the whole design. |
 | `outputs.js` | Outputs, workspaces, and moving between them. |
@@ -68,7 +69,7 @@ rather than keeping its own list, so the two cannot drift apart.
 | `calendar.js` | How the clock is written, and the calendar a click on it opens. One file for the two because they are one decision: the module, the month name, the weekday headings and the day the week starts on all come out of the same locale, and a grid that disagreed with the clock above it would be worse than the hardcoded `en-US` it replaced. Anchored under the clock that was clicked, like the tray menu and unlike the centred pickers. |
 | `clipboard.js` | The clipboard history picker. Arrows to choose, Enter to paste, Delete to forget a row. |
 | `launcher.js` | The launcher, opened from `Mod4+d`. The list is the compositor's — the page cannot read `XDG_DATA_DIRS` — so this draws the rows it is sent and sends the filter back on every keystroke; launching names an `id`, and the compositor starts what it scanned with an activation token. Like the network picker's passphrase box, the filter field is real typed text: it asks for the keyboard with `shell.focus` and gives it back — through `keys.js`, which every surface below now shares. |
-| `notifications.js` | The notification centre, opened from `Mod4+Shift+m`: what has been notified, after the popups have gone. The list itself is the compositor's — this draws it and sends back forget-one and forget-all. Arrows to choose, Enter for a row's default action, Delete to forget it. The popups are `session.js`, which is the same notifications and a different job. |
+| `notifications.js` | Notification toast popups and the notification centre, opened from `Mod4+Shift+m`: live timed popups plus the compositor-backed history list. Arrows to choose, Enter for a row's default action, Delete to forget it. |
 | `power.js` | The power-profile picker, opened from the battery widget. Opened by a click and still steerable: whoever opens it that way is not the only person who has to be able to finish it. |
 | `network.js` | The Wi-Fi and Bluetooth pickers, opened from `Mod4+Shift+n`, `Mod4+Shift+t` and the bar's network module. Steered as well as clicked: both take the keyboard when they open, so the rows and the radio switch can be reached with the arrows. The passphrase field inside the first is the one place in the shell that receives real typed text, and it keeps its own keys from reaching the list behind it. |
 | `screencast.js` | The screen-share chooser, the remote-control one, and the shortcut one. Drawn here, steered from the compositor: the shell receives no input of its own, so the highlight arrives in the message. A `screencast.pick` carrying `devices` is the RemoteDesktop portal rather than ScreenCast, and the dialog asks that question instead. A `shortcuts.pick` is the third question — which keys an application may hear while something else has focus — and has no highlight at all, because the answer is yes or no to the whole list. |

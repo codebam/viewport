@@ -443,3 +443,368 @@ function renderOverview(output, list) {
 
   return grid;
 }
+
+/* ------------------------------------------------------------------------
+ * Scrolling strip actions
+ * --------------------------------------------------------------------- */
+
+/* The column holding a window, as an index into the strip. */
+function columnIndexOf(workspace, id) {
+  const root = workspaceRoot(workspace);
+  return root.children.findIndex((column) => column.type === 'leaf'
+    ? column.id === id
+    : [...walk(column)].some(([leaf]) => leaf.id === id));
+}
+
+function focusedWorkspace() {
+  return focusedId != null ? workspaceOf(focusedId) : null;
+}
+
+/* Step onto the monitor in this direction, if that is allowed.
+ *
+ * Every way out of scrollFocus goes through here rather than calling
+ * focusOutputDirection itself, so the setting cannot be honoured at one edge
+ * of the strip and forgotten at another. An explicit `output.focus` binding
+ * still crosses: asking for the next monitor by name is not the same as
+ * falling off the end of this one, and only the second is a surprise. */
+function crossToOutput(direction) {
+  if (!focusCrossesOutputs) return;
+  /* Only the four that name an edge. `next` and `prev` step through the strip
+     and wrap at its ends, so falling off one is not a direction to carry onto
+     another monitor — and `adjacentOutput('next')` would be a search for a
+     screen in a direction that does not exist. */
+  if (!['left', 'right', 'up', 'down'].includes(direction)) return;
+  focusOutputDirection(direction);
+}
+
+/* Move focus along the strip, or up and down inside the focused column. The
+ * compositor cannot do this itself here: the column you are moving to is
+ * usually scrolled off screen, and directional focus works from what is on it. */
+function scrollFocus(direction) {
+  const workspace = focusedWorkspace();
+
+  /* Nothing focused, or nothing on this workspace: the keypress still means
+     "go that way", so it falls through to the monitor in that direction — the
+     same thing the compositor's own directional focus does when it finds no
+     window. */
+  if (workspace === null) {
+    crossToOutput(direction);
+    return;
+  }
+
+  const root = workspaceRoot(workspace);
+  const columns = root.children;
+  if (columns.length === 0) {
+    crossToOutput(direction);
+    return;
+  }
+
+  /* The first leaf of a column, or null for one with nothing under it. */
+  const firstOf = (column) => {
+    if (column.type === 'leaf') return column.id;
+    const first = [...walk(column)][0];
+    return first ? first[0].id : null;
+  };
+
+  /* Step through every window on the strip, in strip order, wrapping at the
+     ends. Mod4+Tab, which the compositor answers itself where every window is
+     drawn — and cannot here, for the reason this function exists: a column
+     scrolled off the screen is reported as not on it, and the compositor's own
+     cycle walks what is on screen. Tabbing could therefore reach the columns
+     either side of the view and nothing beyond them. */
+  if (direction === 'next' || direction === 'prev') {
+    const leaves = columns.flatMap((column) => column.type === 'leaf'
+      ? [column.id] : [...walk(column)].map(([leaf]) => leaf.id));
+    if (leaves.length === 0) return;
+    const at = focusedId != null ? leaves.indexOf(focusedId) : -1;
+    const step = direction === 'next' ? 1 : -1;
+    const to = at < 0
+      ? (direction === 'next' ? 0 : leaves.length - 1)
+      : (at + step + leaves.length) % leaves.length;
+    send({ type: 'view.focus', id: leaves[to] });
+    return;
+  }
+
+  if (direction === 'first' || direction === 'last') {
+    const id = firstOf(columns[direction === 'first' ? 0 : columns.length - 1]);
+    if (id != null) send({ type: 'view.focus', id });
+    return;
+  }
+
+  const index = columnIndexOf(workspace, focusedId);
+
+  if (direction === 'left' || direction === 'right') {
+    const step = direction === 'right' ? 1 : -1;
+    let next = index + step;
+    /* A column with no live window left in it draws nothing; step over it
+       rather than sending focus to null. */
+    while (next >= 0 && next < columns.length && firstOf(columns[next]) == null) {
+      next += step;
+    }
+    /* Off the end of the strip is not a dead end: carry on to the next
+       monitor, which is what the same keys do when tiling. Without this the
+       leftmost and rightmost columns trapped focus on one screen. */
+    if (next < 0 || next >= columns.length) {
+      crossToOutput(direction);
+      return;
+    }
+    send({ type: 'view.focus', id: firstOf(columns[next]) });
+    return;
+  }
+
+  /* Up and down stay inside the column, and fall through to the monitor above
+     or below once there is nothing left to step onto. */
+  const column = columns[index];
+  const leaves = column && column.type !== 'leaf'
+    ? [...walk(column)].map(([leaf]) => leaf) : [];
+  const at = leaves.findIndex((leaf) => leaf.id === focusedId);
+  const next = at + (direction === 'down' ? 1 : -1);
+
+  if (at < 0 || next < 0 || next >= leaves.length) {
+    crossToOutput(direction);
+    return;
+  }
+  send({ type: 'view.focus', id: leaves[next].id });
+}
+
+/* Move the focused window along the strip, or within its column. Moving left or
+ * right carries the whole window into the neighbouring position as its own
+ * column, which is what niri does. */
+function scrollMove(direction, targetId = focusedId) {
+  if (targetId == null) return false;
+  dissolveSwallow(targetId);
+  const workspace = workspaceOf(targetId);
+  if (workspace === null) return false;
+
+  const root = workspaceRoot(workspace);
+  const index = columnIndexOf(workspace, targetId);
+  if (index < 0) return false;
+
+  if (direction === 'left' || direction === 'right') {
+    const target = index + (direction === 'right' ? 1 : -1);
+    if (target < 0 || target >= root.children.length) return false;
+    const [column] = root.children.splice(index, 1);
+    root.children.splice(target, 0, column);
+    treeGeneration++;
+    relayoutAll();
+    return true;
+  }
+
+  const column = root.children[index];
+  if (column.type === 'leaf') return false;
+
+  const at = column.children.findIndex((child) =>
+    child.type === 'leaf' && child.id === targetId);
+  const target = at + (direction === 'down' ? 1 : -1);
+  if (at < 0 || target < 0 || target >= column.children.length) return false;
+
+  [column.children[at], column.children[target]] =
+    [column.children[target], column.children[at]];
+  treeGeneration++;
+  relayoutAll();
+  return true;
+}
+
+function colContainsAnySelected(column) {
+  if (!column) return false;
+  if (column.type === 'leaf') return selectedIds.has(column.id);
+  return [...walk(column)].some(([leaf]) => selectedIds.has(leaf.id));
+}
+
+function scrollMoveSelected(direction) {
+  for (const id of selectedIds) dissolveSwallow(id);
+  const ws = activeWorkspace();
+  if (ws === null) return false;
+
+  const root = workspaceRoot(ws);
+  if (!root || root.children.length === 0) return false;
+
+  const columns = root.children;
+  const selectedIndices = [];
+  columns.forEach((col, idx) => {
+    if (colContainsAnySelected(col)) selectedIndices.push(idx);
+  });
+
+  if (selectedIndices.length === 0) {
+    if (focusedId != null) return scrollMove(direction, focusedId);
+    return false;
+  }
+
+  if (direction === 'left' || direction === 'right') {
+    const isRight = direction === 'right';
+    const edgeIdx = isRight ? selectedIndices[selectedIndices.length - 1] : selectedIndices[0];
+    const targetIdx = edgeIdx + (isRight ? 1 : -1);
+    if (targetIdx >= 0 && targetIdx < columns.length) {
+      const targetCol = columns[targetIdx];
+      const selectedSet = new Set(selectedIndices);
+      const selectedCols = columns.filter((_, idx) => selectedSet.has(idx));
+      const remainingCols = columns.filter((_, idx) => !selectedSet.has(idx));
+
+      const insertPos = remainingCols.indexOf(targetCol) + (isRight ? 1 : 0);
+      remainingCols.splice(insertPos, 0, ...selectedCols);
+      root.children = remainingCols;
+      treeGeneration++;
+      relayoutAll();
+      return true;
+    }
+    let moved = false;
+    for (const id of Array.from(selectedIds)) {
+      if (moveViewToOutput(id, direction)) moved = true;
+    }
+    return moved;
+  }
+
+  if (direction === 'up' || direction === 'down') {
+    let moved = false;
+    for (const col of columns) {
+      if (col.type === 'split' && colContainsAnySelected(col)) {
+        const leaves = col.children;
+        const selInCol = leaves.map((c, i) => (c.type === 'leaf' && selectedIds.has(c.id)) ? i : -1).filter(i => i >= 0);
+        if (selInCol.length > 0) {
+          if (direction === 'down') {
+            const last = selInCol[selInCol.length - 1];
+            if (last < leaves.length - 1) {
+              [leaves[last], leaves[last + 1]] = [leaves[last + 1], leaves[last]];
+              moved = true;
+            }
+          } else if (direction === 'up') {
+            const first = selInCol[0];
+            if (first > 0) {
+              [leaves[first], leaves[first - 1]] = [leaves[first - 1], leaves[first]];
+              moved = true;
+            }
+          }
+        }
+      }
+    }
+    if (moved) {
+      treeGeneration++;
+      relayoutAll();
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/* Pull the first window of the next column into this one, stacking it below the
+ * focused window. The inverse of expel, and the pair is how columns are built
+ * up and taken apart without a tree to split. */
+function consumeWindow() {
+  dissolveSwallow(focusedId);
+  const workspace = focusedWorkspace();
+  if (workspace === null) return;
+
+  const root = workspaceRoot(workspace);
+  const index = columnIndexOf(workspace, focusedId);
+  if (index < 0 || index + 1 >= root.children.length) return;
+
+  const next = root.children[index + 1];
+  let moved;
+  if (next.type === 'leaf') {
+    moved = next;
+    root.children.splice(index + 1, 1);
+  } else {
+    moved = next.children.shift();
+    if (next.children.length === 0) root.children.splice(index + 1, 1);
+  }
+  if (!moved) return;
+
+  let column = root.children[index];
+  if (column.type === 'leaf') {
+    /* A single-window column becomes a real stack the moment it holds two. */
+    const stack = newSplit('vertical');
+    stack.width = column.width ?? COLUMN_WIDTHS[1];
+    stack.children = [column];
+    root.children[index] = stack;
+    column = stack;
+  }
+  column.children.push(moved);
+
+  treeGeneration++;
+  relayoutAll();
+}
+
+/* Push the focused window out of its column into one of its own, to the right. */
+function expelWindow() {
+  dissolveSwallow(focusedId);
+  const workspace = focusedWorkspace();
+  if (workspace === null) return;
+
+  const root = workspaceRoot(workspace);
+  const index = columnIndexOf(workspace, focusedId);
+  if (index < 0) return;
+
+  const column = root.children[index];
+  if (column.type === 'leaf') return; // already alone
+
+  const at = column.children.findIndex((child) =>
+    child.type === 'leaf' && child.id === focusedId);
+  if (at < 0) return;
+
+  const [moved] = column.children.splice(at, 1);
+  moved.width = column.width ?? COLUMN_WIDTHS[1];
+
+  if (column.children.length === 0) {
+    /* The last window in the column left it: the column is gone, and the
+       moved window takes its place rather than leaving an empty split in the
+       strip for focus to step onto. */
+    root.children.splice(index, 1, moved);
+  } else {
+    root.children.splice(index + 1, 0, moved);
+    if (column.children.length === 1 && column.children[0].type === 'leaf') {
+      /* One window left: collapse the stack back to a plain column. */
+      const only = column.children[0];
+      only.width = column.width;
+      root.children[index] = only;
+    }
+  }
+
+  treeGeneration++;
+  relayoutAll();
+}
+
+/* Step the focused column through the width presets. Widening a column pushes
+ * the rest of the strip along rather than taking space from a neighbour. */
+function cycleColumnWidth() {
+  const workspace = focusedWorkspace();
+  if (workspace === null) return;
+
+  /* A maximized window is drawn outside the strip at the whole output, so
+     cycling the column it sits in changes nothing about what is on screen —
+     the window stays at 100% however many presets pass. A client can enter
+     that state on its own (Steam asks for _NET_WM_STATE_MAXIMIZED on
+     launch), and nothing about the window's own size says so. Resizing is
+     the user taking the size back, so the cycle leaves maximize first; the
+     client keeps no say about a state it did not ask to keep. */
+  if (isMaximized(focusedId)) setMaximized(focusedId, false);
+
+  const root = workspaceRoot(workspace);
+  const column = root.children[columnIndexOf(workspace, focusedId)];
+  if (!column) return;
+
+  const current = COLUMN_WIDTHS.indexOf(column.width ?? COLUMN_WIDTHS[1]);
+  column.width = COLUMN_WIDTHS[(current + 1) % COLUMN_WIDTHS.length];
+  relayoutAll();
+}
+
+/* The same for the focused window's share of its column's height. */
+function cycleWindowHeight() {
+  const workspace = focusedWorkspace();
+  if (workspace === null) return;
+
+  // A maximized window's height is the output's, like its width: cycling
+  // the share cannot reach it. See cycleColumnWidth for why the resize
+  // leaves maximize first.
+  if (isMaximized(focusedId)) setMaximized(focusedId, false);
+
+  const found = findLeaf(focusedId);
+  if (!found || found.parent.children.length < 2) return;
+
+  const current = COLUMN_HEIGHTS.indexOf(found.leaf.weight);
+  const next = COLUMN_HEIGHTS[(current + 1) % COLUMN_HEIGHTS.length];
+  /* Weights are relative within the column, so this is a share rather than a
+     fraction of the screen — the same number reads as roughly the same size. */
+  found.leaf.weight = next * found.parent.children.length;
+  relayoutAll();
+}
