@@ -326,7 +326,7 @@
             "viewport-shell-cef pins cef ${cefCrateLine}, but nixpkgs' cef-binary is ${pkgs.cef-binary.version}: the crate's CEF_API_VERSION_LAST (its major line times 100) would be refused at run time. Move the crate and the engine together.";
           craneLib.buildPackage ({
           pname = "viewport-shell-cef";
-          version = "0.11.0";
+          version = "0.12.0";
 
           cargoArtifacts = null;
 
@@ -422,7 +422,7 @@
         cargoVendoring = {
           cargoLock = ./Cargo.lock;
           outputHashes = {
-            "git+https://github.com/codebam/smithay.git?rev=a1193cb87c029c0ecdf832a3959023e868881cc9#a1193cb87c029c0ecdf832a3959023e868881cc9" = "sha256-Ifq3H8/1Qr98SyLtwtGzr0cefNoRMmJ5ds/JPTgPvLM=";
+            "git+https://github.com/codebam/smithay.git?rev=e61b7f7a62c33131a75c4f26f09d347a0a704ed4#e61b7f7a62c33131a75c4f26f09d347a0a704ed4" = "sha256-lM86Vg4Yps11vrmKxb7vOHV1/bSA5p/HZZy33KSA56E=";
             "git+https://github.com/codebam/viewport-vulkan.git?rev=a66ca885b6023974b80fad0bda89f3c31ff73b8a#a66ca885b6023974b80fad0bda89f3c31ff73b8a" = "sha256-nDfpS5XsMh0TAmdEtl5w+ZHKc4QMlt4fc60oAKZwAy8=";
           };
         };
@@ -561,7 +561,7 @@
           # called `viewport`; the store path is the only thing that says which
           # of them a running compositor came from.
           pname = "viewport-${shellBackend}";
-          version = "0.11.0";
+          version = "0.12.0";
           src = self;
           strictDeps = true;
 

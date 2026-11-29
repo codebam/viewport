@@ -11,6 +11,8 @@ to summarise rather than to duplicate.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
 ### Added
 - The compositor measures how *evenly* the shell paints, not only how much.
   `VIEWPORT_SHELL_RATE=1` counted frames over a one-second tick, and a count
@@ -2735,7 +2737,8 @@ deleted C compositor and the tree stopped carrying two implementations.
   missing — WebKit treated such pages as empty documents (see the `wpe`
   PKGBUILD's notes on `shared-mime-info`).
 
-[Unreleased]: https://github.com/codebam/viewport/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/codebam/viewport/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/codebam/viewport/releases/tag/v0.12.0
 [0.11.0]: https://github.com/codebam/viewport/releases/tag/v0.11.0
 [0.10.0]: https://github.com/codebam/viewport/releases/tag/v0.10.0
 [0.9.0]: https://github.com/codebam/viewport/releases/tag/v0.9.0
