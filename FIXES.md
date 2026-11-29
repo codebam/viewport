@@ -1020,3 +1020,17 @@ against a real client. Base `e1b95a6d`.
   capture hands the client neither a leave nor a position. The neighbouring
   pointer suites (`confine_pointer_rule`, `minimize_idle_focus`,
   `cursor_workspace_warp`, `windows_out_fade`) are unchanged and green.
+
+- [x] **96. A virtual-keyboard keymap could fault the compositor with
+  `SIGBUS`.** Smithay's `src/wayland/virtual_keyboard/mod.rs` mapped the
+  client-supplied fd for the client's unsigned `size` and parsed the mapping.
+  A length past EOF faults rather than returning an error, and checking the
+  length before retaining `mmap` would still race a client-side truncate
+  because SCM_RIGHTS shares the open file description. The fork now rejects
+  zero and over-1-MiB keymaps, requires a regular file whose length covers the
+  declaration, copies exactly that many bytes from offset zero, and compiles
+  the owned UTF-8 buffer with `Keymap::new_from_string`. Eight Smithay unit
+  tests cover the reported `u32::MAX` length, EOF and truncation cases,
+  write-only and non-regular descriptors, invalid text, offset-zero semantics
+  and ignored trailing bytes. Fixed in the Smithay fork at `e61b7f7a`; both
+  Viewport Smithay pins and the lockfile now name that commit.

@@ -42,6 +42,11 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- A virtual-keyboard client can no longer kill the compositor by declaring a
+  keymap length past the end of its descriptor or truncating the file while it
+  is being installed. The Smithay fork bounds keymaps to 1 MiB, validates and
+  snapshots the descriptor before compilation, and refuses malformed input
+  without replacing the last valid keymap.
 - A pointer lock no longer outlives the window that asked for it. The
   compositor deliberately does not re-aim a captured pointer — a position is
   aim to the client that holds the lock — and that also suppressed the

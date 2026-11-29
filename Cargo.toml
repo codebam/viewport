@@ -152,7 +152,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "f20aafb09ce712ba8387675c1615b9b2c9c2fd88"
+rev = "e61b7f7a62c33131a75c4f26f09d347a0a704ed4"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -177,7 +177,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "f20aafb09ce712ba8387675c1615b9b2c9c2fd88" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "e61b7f7a62c33131a75c4f26f09d347a0a704ed4" }
 
 [profile.release]
 debug = 1
