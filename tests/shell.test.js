@@ -11693,6 +11693,37 @@ emit({ type: 'view.removed', id: 4 });
     globalThis.__shell.layoutMode === 'runtime-deck' && runtimeRenders > 0);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
+  {
+    const realDate = globalThis.Date;
+    const fixedInstant = new realDate(2026, 7, 21, 15, 5, 0); // Friday Aug 21 2026, 15:05
+    globalThis.Date = class extends realDate {
+      constructor(...args) {
+        super(...(args.length ? args : [fixedInstant.getTime()]));
+      }
+      static now() { return fixedInstant.getTime(); }
+    };
+    try {
+      emit({ type: 'session.lock', generation: 91, can_authenticate: true });
+      emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+        clock: { locale: 'de-DE', hour12: true } });
+      const pane = globalThis.__shell.lockEl.children[0];
+      const timeText = pane?.querySelector('lock-time')?.textContent ?? '';
+      const dateText = pane?.querySelector('lock-date')?.textContent ?? '';
+      const expectedTime = new Intl.DateTimeFormat('de-DE', {
+        hour: '2-digit', minute: '2-digit', hour12: true,
+      }).format(fixedInstant);
+      const expectedDate = new Intl.DateTimeFormat('de-DE', {
+        weekday: 'long', month: 'long', day: 'numeric',
+      }).format(fixedInstant);
+      check('lock screen clock honours clock.locale and clock.hour12 on config update',
+        timeText === expectedTime && dateText === expectedDate);
+    } finally {
+      globalThis.Date = realDate;
+      emit({ type: 'session.unlocked' });
+      emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+    }
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without

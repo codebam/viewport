@@ -184,17 +184,29 @@ function lockSubmit() {
 /* The clock, in the two lines a lock screen shows it in: the time large, the
  * date under it. Deliberately not bar.js's `clockText`, which is one line with
  * a glyph in front of it for a 12-pixel-high bar module. */
-function lockTimeText() {
-  const now = new Date();
+function lockTimeText(now = new Date()) {
+  const text = clockFormat(now, {
+    hour: '2-digit',
+    minute: '2-digit',
+    ...clockHourOptions(),
+  });
+  if (text !== null) return text;
+  if (clockConfig.hour12 === true) {
+    const h24 = now.getHours();
+    const h12 = h24 % 12 || 12;
+    return `${String(h12).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} ${h24 < 12 ? 'AM' : 'PM'}`;
+  }
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
-function lockDateText() {
-  return new Date().toLocaleDateString('en-US', {
+function lockDateText(now = new Date()) {
+  const text = clockFormat(now, {
     weekday: 'long',
     month: 'long',
     day: 'numeric',
   });
+  if (text !== null) return text;
+  return `${CLOCK_DAYS_LONG[now.getDay()]}, ${CLOCK_MONTHS_LONG[now.getMonth()]} ${now.getDate()}`;
 }
 
 /* The whole of what a pane's placement is built from: every output's name and
@@ -239,8 +251,9 @@ function refreshLockScreenForLayout() {
  * the focus off the password box each time, which is unusable. */
 function renderLockClocks() {
   if (!lockIsUp()) return;
-  const time = lockTimeText();
-  const date = lockDateText();
+  const now = new Date();
+  const time = lockTimeText(now);
+  const date = lockDateText(now);
   for (const { timeEl, dateEl } of lockClockEls) {
     if (timeEl && timeEl.textContent !== time) timeEl.textContent = time;
     if (dateEl && dateEl.textContent !== date) dateEl.textContent = date;
@@ -266,6 +279,9 @@ function renderLockScreen() {
   lockClockEls = [];
 
   const active = activeOutputName();
+  const now = new Date();
+  const time = lockTimeText(now);
+  const date = lockDateText(now);
   /* An output list that has not arrived yet — a page that started while the
      session was already locked — still gets one pane, over the whole layout.
      A lock screen with no clock is worth more than no lock screen. */
@@ -278,10 +294,10 @@ function renderLockScreen() {
 
     const timeEl = document.createElement('div');
     timeEl.className = 'lock-time';
-    timeEl.textContent = lockTimeText();
+    timeEl.textContent = time;
     const dateEl = document.createElement('div');
     dateEl.className = 'lock-date';
-    dateEl.textContent = lockDateText();
+    dateEl.textContent = date;
     pane.append(timeEl, dateEl);
     lockClockEls.push({ timeEl, dateEl });
 

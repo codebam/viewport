@@ -95,6 +95,7 @@ function applyClock(clock) {
      only if it is up — its month names came from the locale that just
      changed. */
   renderClocks();
+  if (typeof renderLockClocks === 'function') renderLockClocks();
   /* The format also decides the tick's precision: seconds shown means the next
      second, a minute clock the next minute. */
   armClockTick();
