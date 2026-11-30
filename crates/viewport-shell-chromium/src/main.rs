@@ -375,6 +375,7 @@ impl ShellSession {
                 Self::drain_queued(&mut self.next_id, sink, session, &mut self.queued)?;
             } else if drop_disallowed_queue
                 && self.doc.guard.main_url.is_some()
+                && !self.doc.guard.url_allows()
                 && !self.waiting_for_url
             {
                 self.queued.clear();
@@ -1204,5 +1205,48 @@ mod tests {
             )
             .expect("binding blocked");
         assert!(out.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn allowed_url_before_attach_preserves_queued_events_until_load() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ShellSession::new();
+
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":1}"#.into())
+            .expect("queued before attach");
+        assert_eq!(session.queued.len(), 1);
+
+        // Allowed main-frame URL is already known before attach completes.
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Page.frameNavigated",
+                    "params": {"frame": {"id": "main", "url": "file:///shell/index.html"}},
+                }),
+            )
+            .expect("allowed navigation");
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        assert!(!session.ready);
+        assert_eq!(session.queued.len(), 1);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.added","id":1}"#
+            )]
+        );
     }
 }

@@ -299,6 +299,9 @@ impl DocumentGuard {
         // that the subframe will never cause, stranding queued shell events.
         let frame_tree = is_frame_tree(message);
         let main_navigation = is_top_frame_navigated(message);
+        let prev_main_context = self.guard.main_context;
+        let contexts_cleared = message.get("method").and_then(Value::as_str)
+            == Some("Runtime.executionContextsCleared");
         if !self.guard.note(message) {
             return false;
         }
@@ -310,7 +313,9 @@ impl DocumentGuard {
         // Context bookkeeping rides the same note — a cleared or replaced
         // execution context is the old document going away, which is what
         // the gate exists to hold events back from.
-        if self.guard.main_context.is_none() {
+        if contexts_cleared
+            || (prev_main_context.is_some() && self.guard.main_context != prev_main_context)
+        {
             self.gate.context_created();
         }
         true
@@ -706,6 +711,62 @@ mod tests {
                 "id": "main",
                 "url": "file:///shell/index.html",
             }}},
+        })));
+        assert!(doc.gate.ready());
+    }
+
+    /// A new default execution context replacing the loaded main frame's
+    /// context closes the gate until the new document loads.
+    #[test]
+    fn a_replaced_main_context_closes_an_open_document_guard() {
+        let mut doc = DocumentGuard::default();
+        assert!(doc.note(&json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main", "url": "file:///shell/index.html"}},
+        })));
+        assert!(doc.note(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {
+                "id": 1,
+                "auxData": {"isDefault": true, "frameId": "main"},
+            }},
+        })));
+        assert!(doc.load_event_fired());
+        assert!(doc.gate.ready());
+
+        assert!(doc.note(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {
+                "id": 2,
+                "auxData": {"isDefault": true, "frameId": "main"},
+            }},
+        })));
+        assert!(!doc.gate.ready());
+        assert!(doc.load_event_fired());
+        assert!(doc.gate.ready());
+    }
+
+    /// If `Page.loadEventFired` arrives before both `Page.getFrameTree` and any
+    /// `Runtime.executionContextCreated`, the gate opens when the frame tree
+    /// names an allowed URL and stays open when the initial context arrives.
+    #[test]
+    fn load_event_before_frame_tree_and_any_context_opens_when_frame_tree_arrives() {
+        let mut doc = DocumentGuard::default();
+        assert!(!doc.load_event_fired());
+        assert!(doc.note(&json!({
+            "result": {"frameTree": {"frame": {
+                "id": "main",
+                "url": "file:///shell/index.html",
+            }}},
+        })));
+        assert!(doc.gate.ready());
+
+        assert!(doc.note(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {
+                "id": 1,
+                "auxData": {"isDefault": true, "frameId": "main"},
+            }},
         })));
         assert!(doc.gate.ready());
     }
