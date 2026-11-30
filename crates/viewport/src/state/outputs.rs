@@ -45,11 +45,14 @@ impl ViewportState {
     }
 
     pub fn configured_vrr(&self, name: &str) -> viewport_ipc::event::VrrMode {
-        self.output_vrr.get(name).copied().unwrap_or(if self.adaptive_sync {
-            viewport_ipc::event::VrrMode::Always
-        } else {
-            viewport_ipc::event::VrrMode::Off
-        })
+        self.output_vrr
+            .get(name)
+            .copied()
+            .unwrap_or(if self.adaptive_sync {
+                viewport_ipc::event::VrrMode::Always
+            } else {
+                viewport_ipc::event::VrrMode::Off
+            })
     }
 
     pub fn desired_vrr(&self, target: &Output) -> bool {
@@ -81,17 +84,15 @@ impl ViewportState {
             if !geometry.is_some_and(|area| area.overlaps(layout)) {
                 continue;
             }
-            fullscreen |= view.wants_fullscreen()
-                && geometry.is_some_and(|area| layout.contains_rect(area));
+            fullscreen |=
+                view.wants_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
             if let Some(surface) = view.surface() {
                 with_surface_tree_downward(
                     &surface,
                     (),
                     |_, _, _| TraversalAction::DoChildren(()),
                     |_, states, _| {
-                        let mut state = states
-                            .cached_state
-                            .get::<ContentTypeSurfaceCachedState>();
+                        let mut state = states.cached_state.get::<ContentTypeSurfaceCachedState>();
                         game_or_video |=
                             matches!(state.current().content_type(), Type::Game | Type::Video);
                     },
@@ -108,12 +109,15 @@ impl ViewportState {
         if self.output_vrr_wanted.get(&name) == Some(&wanted) {
             return;
         }
-        let before = self.output_vrr_effective.get(&name).copied().unwrap_or(false);
-        let Some(surface) = self
-            .udev
-            .as_mut()
-            .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == *output))
-        else {
+        let before = self
+            .output_vrr_effective
+            .get(&name)
+            .copied()
+            .unwrap_or(false);
+        let Some(surface) = self.udev.as_mut().and_then(|udev| {
+            udev.surfaces_mut()
+                .find(|surface| surface.output == *output)
+        }) else {
             self.output_vrr_wanted.insert(name.clone(), wanted);
             self.output_vrr_effective.insert(name, false);
             return;
@@ -136,7 +140,13 @@ impl ViewportState {
                 tracing::debug!("VRR unavailable on {name}: {e}");
             }
         }
-        if self.output_vrr_effective.get(&name).copied().unwrap_or(false) != before {
+        if self
+            .output_vrr_effective
+            .get(&name)
+            .copied()
+            .unwrap_or(false)
+            != before
+        {
             self.notify_output_layout();
         }
     }
@@ -149,11 +159,18 @@ impl ViewportState {
     }
 
     fn output_gpu(&self, name: &str) -> Option<usize> {
-        self.udev.as_ref().and_then(|udev| {
-            udev.outputs()
-                .find(|(_, surface)| surface.output.name() == name)
-                .map(|(id, _)| id.device)
-        }).or_else(|| self.headless.as_ref().and_then(|h| h.outputs.contains_key(name).then_some(0)))
+        self.udev
+            .as_ref()
+            .and_then(|udev| {
+                udev.outputs()
+                    .find(|(_, surface)| surface.output.name() == name)
+                    .map(|(id, _)| id.device)
+            })
+            .or_else(|| {
+                self.headless
+                    .as_ref()
+                    .and_then(|h| h.outputs.contains_key(name).then_some(0))
+            })
     }
 
     pub fn configure_mirror(&mut self, sink: &Output, source: Option<&str>) -> Result<(), String> {
@@ -168,19 +185,37 @@ impl ViewportState {
         }
         let mut wanted = self.output_mirrors.clone();
         match source {
-            Some(source) => { wanted.insert(sink_name.clone(), source.to_owned()); }
-            None => { wanted.remove(&sink_name); }
+            Some(source) => {
+                wanted.insert(sink_name.clone(), source.to_owned());
+            }
+            None => {
+                wanted.remove(&sink_name);
+            }
         }
-        let present: std::collections::HashSet<_> = self.physical_outputs().into_iter().map(|o| o.name()).collect();
+        let present: std::collections::HashSet<_> = self
+            .physical_outputs()
+            .into_iter()
+            .map(|o| o.name())
+            .collect();
         crate::output_topology::validate(&wanted, &present, |name| self.output_gpu(name))?;
 
         if let Some(source_name) = source {
-            let source_output = self.any_output_by_name(source_name).ok_or_else(|| format!("mirror source {source_name} does not exist"))?;
-            if !self.output_is_enabled(&source_output) || self.output_mirrors.contains_key(source_name) {
-                return Err(format!("mirror source {source_name} is not an enabled logical output"));
+            let source_output = self
+                .any_output_by_name(source_name)
+                .ok_or_else(|| format!("mirror source {source_name} does not exist"))?;
+            if !self.output_is_enabled(&source_output)
+                || self.output_mirrors.contains_key(source_name)
+            {
+                return Err(format!(
+                    "mirror source {source_name} is not an enabled logical output"
+                ));
             }
-            let sink_size = sink.current_mode().map(|m| sink.current_transform().transform_size(m.size));
-            let source_size = source_output.current_mode().map(|m| source_output.current_transform().transform_size(m.size));
+            let sink_size = sink
+                .current_mode()
+                .map(|m| sink.current_transform().transform_size(m.size));
+            let source_size = source_output
+                .current_mode()
+                .map(|m| source_output.current_transform().transform_size(m.size));
             if sink_size != source_size
                 || sink.current_scale().fractional_scale()
                     != source_output.current_scale().fractional_scale()
@@ -203,7 +238,10 @@ impl ViewportState {
                 self.display_handle.remove_global::<Self>(global);
             }
         } else if self.output_mirrors.contains_key(&sink_name) && self.output_is_enabled(sink) {
-            let source = self.output_mirrors.get(&sink_name).and_then(|name| self.any_output_by_name(name));
+            let source = self
+                .output_mirrors
+                .get(&sink_name)
+                .and_then(|name| self.any_output_by_name(name));
             let location = source
                 .as_ref()
                 .and_then(|source| self.space.output_geometry(source))
@@ -227,6 +265,50 @@ impl ViewportState {
         Ok(())
     }
 
+    /// Promote a surviving mirror sink if `name` was a mirror source, and move
+    /// `active_output` off `name` if it pointed there.
+    fn promote_mirrors_and_repair_active(&mut self, name: &str) {
+        if self.output_mirrors.values().any(|source| source == name) {
+            let old_position = self.output_memory.get(name).map(|m| (m.x, m.y));
+            let enabled: std::collections::HashSet<String> = self
+                .physical_outputs()
+                .into_iter()
+                .filter(|output| output.name() != name && self.output_is_enabled(output))
+                .map(|output| output.name())
+                .collect();
+            let promoted = crate::output_topology::remove(&mut self.output_mirrors, name, &enabled);
+            if let Some(output) = promoted
+                .as_deref()
+                .and_then(|name| self.any_output_by_name(name))
+            {
+                self.map_output_at(&output, old_position.unwrap_or_default());
+                let global = output.create_global::<Self>(&self.display_handle);
+                if let Some(surface) = self
+                    .udev
+                    .as_mut()
+                    .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == output))
+                {
+                    surface.global = Some(global);
+                } else if let Some(headless) = self.headless.as_mut() {
+                    headless.globals.insert(output.name(), global);
+                }
+                self.active_output = Some(output.name());
+            }
+        }
+
+        // The active monitor may be the one that went. `output_for_new_view`
+        // hands this name to every new window, so one left dangling aims them
+        // at a monitor with nothing behind it. The DRM paths patch this at
+        // their call sites; doing it here covers the headless one too.
+        if self.active_output.as_deref() == Some(name) {
+            self.active_output = self
+                .space
+                .outputs()
+                .find(|output| output.name() != name)
+                .map(|output| output.name());
+        }
+    }
+
     /// Repair topology after unplug. A surviving sink is promoted to the old
     /// source's logical position; other sinks follow it.
     pub fn output_removed(&mut self, name: &str) {
@@ -244,42 +326,10 @@ impl ViewportState {
         // takes the name over starts clean.
         self.output_power_state.output_gone(name);
         self.gamma_state.output_gone(name);
-        let old_position = self.output_memory.get(name).map(|m| (m.x, m.y));
-        let enabled: std::collections::HashSet<String> = self
-            .physical_outputs()
-            .into_iter()
-            .filter(|output| output.name() != name && self.output_is_enabled(output))
-            .map(|output| output.name())
-            .collect();
-        let promoted = crate::output_topology::remove(&mut self.output_mirrors, name, &enabled);
         self.output_vrr_wanted.remove(name);
         self.output_vrr_effective.remove(name);
-        if let Some(output) = promoted.as_deref().and_then(|name| self.any_output_by_name(name)) {
-            self.map_output_at(&output, old_position.unwrap_or_default());
-            let global = output.create_global::<Self>(&self.display_handle);
-            if let Some(surface) = self
-                .udev
-                .as_mut()
-                .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == output))
-            {
-                surface.global = Some(global);
-            } else if let Some(headless) = self.headless.as_mut() {
-                headless.globals.insert(output.name(), global);
-            }
-            self.active_output = Some(output.name());
-        }
-
-        // The active monitor may be the one that went. `output_for_new_view`
-        // hands this name to every new window, so one left dangling aims them
-        // at a monitor with nothing behind it. The DRM paths patch this at
-        // their call sites; doing it here covers the headless one too.
-        if self.active_output.as_deref() == Some(name) {
-            self.active_output = self
-                .space
-                .outputs()
-                .find(|output| output.name() != name)
-                .map(|output| output.name());
-        }
+        self.output_mirrors.remove(name);
+        self.promote_mirrors_and_repair_active(name);
     }
 
     pub fn heads(&self) -> Vec<crate::output_management::Head> {
@@ -490,9 +540,7 @@ impl ViewportState {
                 // at the bound is rejected rather than wrapped.
                 let x = projected
                     .iter()
-                    .map(|(_, x, _, width, _)| {
-                        i64::from(*x).saturating_add(i64::from(*width))
-                    })
+                    .map(|(_, x, _, width, _)| i64::from(*x).saturating_add(i64::from(*width)))
                     .max()
                     .unwrap_or(0);
                 (i32::try_from(x).unwrap_or(i32::MAX), 0)
@@ -800,14 +848,14 @@ impl ViewportState {
         }
         self.output_vrr_wanted.remove(&output.name());
 
-        if !enabled
-            && self
-                .output_mirrors
-                .values()
-                .any(|source| source == &output.name())
-        {
-            self.output_removed(&output.name());
+        if let Some(headless) = self.headless.as_mut() {
+            if enabled {
+                headless.disabled.remove(&output.name());
+            } else {
+                headless.disabled.insert(output.name());
+            }
         }
+
         if enabled {
             // Back where it was, from the memory — an unmapped output has no
             // geometry of its own to read. Without an entry there it goes to
@@ -841,11 +889,10 @@ impl ViewportState {
                     .is_some_and(|headless| !headless.globals.contains_key(&output.name()));
             if needs_global && !self.output_mirrors.contains_key(&output.name()) {
                 let global = output.create_global::<Self>(&self.display_handle);
-                if let Some(surface) = self
-                    .udev
-                    .as_mut()
-                    .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == *output))
-                {
+                if let Some(surface) = self.udev.as_mut().and_then(|udev| {
+                    udev.surfaces_mut()
+                        .find(|surface| surface.output == *output)
+                }) {
                     surface.global = Some(global);
                 } else if let Some(headless) = self.headless.as_mut() {
                     headless.globals.insert(output.name(), global);
@@ -859,14 +906,7 @@ impl ViewportState {
             // housekeeping tick finds them. The tick still covers this; this
             // is just not making the client wait a second for the news.
             self.drop_pending_copies_for(output);
-        }
-
-        if let Some(headless) = self.headless.as_mut() {
-            if enabled {
-                headless.disabled.remove(&output.name());
-            } else {
-                headless.disabled.insert(output.name());
-            }
+            self.promote_mirrors_and_repair_active(&output.name());
         }
 
         let Some(udev) = self.udev.as_mut() else {
@@ -1038,7 +1078,9 @@ impl ViewportState {
             // applied — it is a KMS gamma ramp, not part of the pipeline —
             // but the cube it is composed with is not, so the transform is
             // not read.
-            tracing::debug!("{name}: colour management is off; the profile's transform is not used");
+            tracing::debug!(
+                "{name}: colour management is off; the profile's transform is not used"
+            );
             self.apply_effective_gamma(&output);
             return;
         }
@@ -1302,6 +1344,28 @@ mod output_mode_tests {
             2,
             "the cube install and the guarded removal are the two places a cube \
              change reaches the screen; a mark anywhere else is a frame nothing asked for"
+        );
+    }
+
+    #[test]
+    fn disabling_an_output_repairs_topology_without_tearing_down_client_controls() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub(crate) fn set_output_enabled(")
+            .expect("set_output_enabled in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+        assert!(
+            body.contains("self.promote_mirrors_and_repair_active("),
+            "set_output_enabled must promote mirrors and move active_output off a disabled head"
+        );
+        assert!(
+            !body.contains("output_removed"),
+            "disabling an output must not run unplug cleanup (output_removed)"
+        );
+        assert!(
+            !body.contains("output_gone"),
+            "disabling an output must not tear down output-power or gamma client controls"
         );
     }
 

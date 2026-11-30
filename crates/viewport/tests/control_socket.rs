@@ -1667,3 +1667,41 @@ fn a_relative_layout_extension_is_resolved_on_the_socket_too() {
         "the resolved URL should name the file: {url}"
     );
 }
+
+#[test]
+fn disabling_active_output_moves_active_output_to_enabled_head() {
+    let compositor = Compositor::start("disable-active-output");
+    let mut client = compositor.connect();
+
+    client.send(r#"{"type":"output.test_add"}"#);
+    client.wait_for("output.layout");
+
+    client.send(r#"{"type":"output.active","name":"HEADLESS-1"}"#);
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-1","enabled":false}"#);
+    client.send(r#"{"type":"output.query"}"#);
+
+    let mut layout = client.wait_for("output.layout");
+    while layout["outputs"]
+        .as_array()
+        .and_then(|outputs| outputs.iter().find(|o| o["name"] == "HEADLESS-1"))
+        .and_then(|o| o["enabled"].as_bool())
+        != Some(false)
+    {
+        layout = client.wait_for("output.layout");
+    }
+
+    let outputs = layout["outputs"].as_array().expect("outputs array");
+    let headless_1 = outputs
+        .iter()
+        .find(|o| o["name"] == "HEADLESS-1")
+        .expect("HEADLESS-1 in layout");
+    let headless_2 = outputs
+        .iter()
+        .find(|o| o["name"] == "HEADLESS-2")
+        .expect("HEADLESS-2 in layout");
+
+    assert_eq!(headless_1["enabled"], false);
+    assert_eq!(headless_1["active"], false);
+    assert_eq!(headless_2["enabled"], true);
+    assert_eq!(headless_2["active"], true);
+}
