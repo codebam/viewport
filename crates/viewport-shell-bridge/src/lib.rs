@@ -20,6 +20,7 @@
 // directory itself, and the extra engine arguments the environment carries.
 // The origin check on the page to load is `Options::parse_checked`.
 
+pub mod cdp;
 mod guard;
 pub mod queue;
 mod startup;
