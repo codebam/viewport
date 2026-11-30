@@ -136,12 +136,24 @@ function wallpaperMediaElements() {
   return elements;
 }
 
-/* Apply one film URL to every output, or unload every element when it is
- * null. The still-picture half of the config is CSS and needs no equivalent:
- * each `.desktop` carries the background rules itself. */
+/* Apply one film URL to every output without an active wallpaper extension, or
+ * unload every element when it is null or suppressed by an extension. The
+ * still-picture half of the config is CSS and needs no equivalent: each
+ * `.desktop` carries the background rules itself. */
 function applyWallpaperMedia(url) {
-  for (const media of wallpaperMediaElements()) {
-    applyWallpaperMediaTo(media, url);
+  const seen = new Set();
+  for (const output of outputs.values()) {
+    if (!output.wallpaperEl || seen.has(output.wallpaperEl)) continue;
+    seen.add(output.wallpaperEl);
+    applyWallpaperMediaTo(
+      output.wallpaperEl,
+      activeWallpaperExtensions.has(output.name) ? null : url,
+    );
+  }
+  const page = document.getElementById('wallpaper-media');
+  if (page && !seen.has(page)) {
+    const suppressed = outputs.size > 0 && activeWallpaperExtensions.size > 0;
+    applyWallpaperMediaTo(page, suppressed ? null : url);
   }
 }
 
@@ -182,15 +194,23 @@ function applyOutputWallpaperExtension(output, name, options) {
   const applied = output.wallpaperExtension;
   if (applied && applied.name === wanted
       && applied.descriptor === descriptor && applied.optionsKey === optionsKey
+      && (!applied.refused || wallpaperOledGuard === 'refuse')
       && optionsKey !== null) {
-    /* The same selection is already in force. Re-running clear and apply
-       would restart a scene's drift, its video or its shader — and every
-       layer-shell change announces the layout, whose view.query answer is a
-       config that usually changed nothing. The film and the desktop classes
-       are already in the state this call would put them in. */
+    /* The same selection is already in force (or was refused under the active
+       refuse guard). Re-running clear and apply would restart a scene's drift,
+       its video or its shader — or re-mount a refused extension on every
+       unchanged config — and every layer-shell change announces the layout,
+       whose view.query answer is a config that usually changed nothing. The
+       film and the desktop classes are already in the state this call would
+       put them in. */
     return;
   }
-  output.wallpaperExtension = { name: wanted, descriptor, optionsKey };
+  output.wallpaperExtension = {
+    name: wanted,
+    descriptor,
+    optionsKey,
+    refused: false,
+  };
   const prev = activeWallpaperExtensions.get(output.name);
   if (prev !== undefined) {
     const desc = wallpaperRegistry.get(prev);
@@ -221,7 +241,11 @@ function applyOutputWallpaperExtension(output, name, options) {
      extension hands the film back. */
   if (output.wallpaperEl) {
     if (activeWallpaperExtensions.has(output.name)) {
-      output.wallpaperEl.hidden = true;
+      if (typeof applyWallpaperMediaTo === 'function') {
+        applyWallpaperMediaTo(output.wallpaperEl, null);
+      } else {
+        output.wallpaperEl.hidden = true;
+      }
     } else if (typeof applyWallpaperMediaTo === 'function') {
       applyWallpaperMediaTo(output.wallpaperEl, wallpaperVideoSrc);
     }
@@ -302,7 +326,11 @@ function handleWallpaperSample(output, name, m) {
   const detail = violations.join('; ');
   if (wallpaperOledGuard === 'refuse') {
     console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail}); taking it down`);
+    const refusedState = output.wallpaperExtension;
     applyOutputWallpaperExtension(output, null);
+    if (refusedState && refusedState.name === name) {
+      output.wallpaperExtension = { ...refusedState, refused: true };
+    }
   } else {
     console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail})`);
   }

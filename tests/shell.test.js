@@ -7470,8 +7470,45 @@ if (mode === 'scrolling') {
   check('an empty config selection clears it',
     hasApi && !desk.classList.contains('wallpaper-probe'));
 
+  /* A video wallpaper must not leak onto an output running an extension, even
+     though config applies the video after refreshing extensions; clearing the
+     extension restores the video on that output, and re-enabling the extension
+     over an already-playing video unloads and hides it again. */
+  const prevWallpaperEl = out ? out.wallpaperEl : null;
+  const outputVideoEl = new El('video');
+  outputVideoEl._playing = false;
+  outputVideoEl._loads = 0;
+  outputVideoEl.play = function () { this._playing = true; return { catch() {} }; };
+  outputVideoEl.pause = function () { this._playing = false; };
+  outputVideoEl.load = function () { this._loads++; };
+  if (hasApi && !out.wallpaperEl) out.wallpaperEl = outputVideoEl;
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///tmp/loop.mp4',
+    wallpaper_extension: 'probe' });
+  check('an active extension keeps a video wallpaper hidden and unloaded',
+    hasApi && out.wallpaperEl.hidden === true
+      && out.wallpaperEl.getAttribute('src') === null
+      && wallpaperMediaEl.hidden === true
+      && wallpaperMediaEl.getAttribute('src') === null);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///tmp/loop.mp4',
+    wallpaper_extension: '' });
+  check('clearing the extension restores the video wallpaper on that output',
+    hasApi && out.wallpaperEl.hidden === false
+      && out.wallpaperEl.getAttribute('src') === 'file:///tmp/loop.mp4');
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///tmp/loop.mp4',
+    wallpaper_extension: 'probe' });
+  check('enabling an extension over a playing video unloads and hides it',
+    hasApi && out.wallpaperEl.hidden === true
+      && out.wallpaperEl.getAttribute('src') === null);
+
   /* Back to the default desktop for everything after this. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  if (hasApi) out.wallpaperEl = prevWallpaperEl;
 }
 
 /* --- an unchanged selection does not restart the wallpaper --------------
@@ -7569,9 +7606,10 @@ if (mode === 'scrolling') {
   let logged = [];
   console.error = (msg) => { logged.push(String(msg)); };
 
+  let guardApplies = 0;
   if (hasApi) {
     reg('guardprobe', {
-      apply(ctx) { ctx.root.classList.add('guardprobe'); },
+      apply(ctx) { guardApplies++; ctx.root.classList.add('guardprobe'); },
       clear(ctx) { ctx.root.classList.remove('guardprobe'); },
     });
     applyOut(out, 'guardprobe', {});
@@ -7590,14 +7628,66 @@ if (mode === 'scrolling') {
   check('refuse mode takes the extension down', hasApi && !active.has('DP-1'));
 
   /* A within-budget frame is left alone even in refuse mode. */
-  if (hasApi) { applyOut(out, 'guardprobe', {}); setGuard('refuse'); }
+  if (hasApi) { applyOut(out, null); applyOut(out, 'guardprobe', {}); setGuard('refuse'); }
   logged = [];
   if (hasApi) decide(out, 'guardprobe', calm);
   check('a within-budget frame is not flagged', hasApi && logged.length === 0);
   check('and stays up', hasApi && active.get('DP-1') === 'guardprobe');
 
+  /* Once refuse mode takes a config-selected extension down, re-emitting the
+     same config must not remount it; changing options or switching the guard
+     away from refuse does. */
+  if (hasApi) {
+    setGuard('warn');
+    applyOut(out, null);
+    guardApplies = 0;
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'refuse',
+      wallpaper_extension: 'guardprobe',
+      wallpaper_options: { tag: 'x' } });
+  }
+  const appliesBeforeRefuse = guardApplies;
+  logged = [];
+  if (hasApi) decide(out, 'guardprobe', bright);
+  check('refuse mode takes the config-selected extension down',
+    hasApi && appliesBeforeRefuse === 1 && !active.has('DP-1'));
+
+  if (hasApi) {
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'refuse',
+      wallpaper_extension: 'guardprobe',
+      wallpaper_options: { tag: 'x' } });
+  }
+  check('re-emitting the same config does not remount a refused extension',
+    hasApi && guardApplies === appliesBeforeRefuse && !active.has('DP-1'));
+
+  if (hasApi) {
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'refuse',
+      wallpaper_extension: 'guardprobe',
+      wallpaper_options: { tag: 'y' } });
+  }
+  check('changing options mounts the extension again even after refusal',
+    hasApi && guardApplies === appliesBeforeRefuse + 1
+      && active.get('DP-1') === 'guardprobe');
+
+  if (hasApi) {
+    decide(out, 'guardprobe', bright);
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'warn',
+      wallpaper_extension: 'guardprobe',
+      wallpaper_options: { tag: 'y' } });
+  }
+  check('switching the guard away from refuse mounts the refused extension again',
+    hasApi && guardApplies === appliesBeforeRefuse + 2
+      && active.get('DP-1') === 'guardprobe');
+
   console.error = realError;
-  if (hasApi) { setGuard('warn'); applyOut(out, null); }
+  if (hasApi) {
+    setGuard('warn');
+    applyOut(out, null);
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  }
 }
 
 /* --- the panel-drive bar widget ----------------------------------------
