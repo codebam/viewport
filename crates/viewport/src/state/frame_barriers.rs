@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Frame barriers, shell overlays, damage and frame intervals.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 /// The client surfaces that still exist, for the walks over the shell's pages
 /// and the wallpaper terminal.
@@ -18,9 +19,7 @@
 /// passes go through it too, for the same reason and with the same
 /// requirement; `every_client_surface_walk_keeps_the_live_ones` names them.
 pub(crate) fn live_surfaces(surfaces: Vec<WlSurface>) -> impl Iterator<Item = WlSurface> {
-    surfaces
-        .into_iter()
-        .filter(smithay::utils::IsAlive::alive)
+    surfaces.into_iter().filter(smithay::utils::IsAlive::alive)
 }
 
 impl ViewportState {
@@ -817,8 +816,7 @@ mod live_lock_walk_tests {
                     continue;
                 }
                 assert!(
-                    window.contains("filter(")
-                        || window.contains("live_lock_surfaces"),
+                    window.contains("filter(") || window.contains("live_lock_surfaces"),
                     "{name}:{} walks lock_surfaces without keeping only the live ones",
                     at + 1
                 );

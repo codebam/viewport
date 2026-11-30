@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The shell client identity, lifecycle, frame import and restart paths.
-// Included by `state.rs` so these impls remain in the `state` module and can
-// share its imports while the subsystem is kept to a reviewable file.
+
+use super::*;
 
 #[derive(Default)]
 pub struct ClientState {

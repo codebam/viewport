@@ -2,8 +2,9 @@
 //
 // The compositor's half of windowsOut: deciding a close is worth fading,
 // photographing the closing window while a renderer is in hand, and keeping
-// the resulting ghosts until their fade is spent. Included into `state.rs`,
-// so it shares the module with `read_window_pixels` and the view stack.
+// the resulting ghosts until their fade is spent.
+
+use super::*;
 
 impl ViewportState {
     /// The close motion the config asks for, resolved through the windowsOut
@@ -163,7 +164,10 @@ impl ViewportState {
         bbox: &smithay::utils::Rectangle<i32, smithay::utils::Logical>,
         style: crate::ghost::OutStyle,
     ) -> f64 {
-        if !matches!(style, crate::ghost::OutStyle::Slide | crate::ghost::OutStyle::Slidefade) {
+        if !matches!(
+            style,
+            crate::ghost::OutStyle::Slide | crate::ghost::OutStyle::Slidefade
+        ) {
             return 0.0;
         }
         let Some(output) = self.space.outputs().find(|o| {

@@ -35,6 +35,25 @@ use crate::ipc::Ipc;
 use crate::shell_pacing::ShellPacing;
 use crate::views::{Views, NO_VIEW};
 
+mod auto_hdr;
+mod capture;
+mod clipboard_launcher;
+mod config_apply;
+mod frame_barriers;
+mod frame_clock;
+mod ghost;
+mod lock_power;
+mod output_controls;
+mod outputs;
+mod render_frame;
+mod screencast;
+mod shell_lifecycle;
+
+pub(crate) use config_apply::input_event_map;
+pub(crate) use frame_barriers::live_surfaces;
+pub(crate) use lock_power::lock_frame_has_landed;
+pub use shell_lifecycle::ClientState;
+
 /// Where an asset shipped with the compositor lives.
 ///
 /// Beside the binary first — `<prefix>/bin/viewport` means
@@ -575,11 +594,6 @@ pub struct ViewportState {
     /// event and the main loop drains it once per turn; see
     /// [`ViewportState::flush_pending_gesture`].
     pub pending_gesture: Option<viewport_ipc::Event>,
-
-    /// Stops the outer GLib loop. calloop's own signal only ends the inner
-    /// dispatch, so quitting has to go through this when the web engine is
-    /// running.
-    #[cfg(feature = "wpe")]
 
     /// The pages the in-process engine is drawing, once they have started.
     ///
@@ -2529,10 +2543,6 @@ impl ViewportState {
     }
 }
 
-include!("state/capture.rs");
-
-include!("state/outputs.rs");
-
 impl ViewportState {
     /// Whether the focused client has asked for the compositor's own chords.
     ///
@@ -2712,9 +2722,7 @@ impl ViewportState {
         tracing::info!("{}: {}", output.name(), if on { "on" } else { "off" });
 
         let on = self.output_powered(output);
-        let state = std::mem::take(&mut self.output_power_state);
-        state.changed(output, on);
-        self.output_power_state = state;
+        self.output_power_state.changed(output, on);
     }
 
     /// Whether a monitor's backlight is on.
@@ -2789,7 +2797,6 @@ impl ViewportState {
     where
         R: Offscreen<B>,
         B: 'static,
-        B: 'static,
     {
         if let Some(buffer) = take_scratch(&mut self.capture_scratch, format, size) {
             return Ok(buffer);
@@ -2835,13 +2842,6 @@ impl ViewportState {
         }
     }
 }
-
-include!("state/screencast.rs");
-
-include!("state/output_controls.rs");
-
-// Automatic HDR: a fullscreen client that asks for it switches its output.
-include!("state/auto_hdr.rs");
 
 impl ViewportState {
     /// Load the fallback page if the shell has not painted in time.
@@ -3542,8 +3542,6 @@ impl ViewportState {
     }
 }
 
-include!("state/lock_power.rs");
-
 impl ViewportState {
     /// The pointer was used, so the hide deadline starts again.
     ///
@@ -4085,9 +4083,6 @@ impl ViewportState {
     }
 }
 
-include!("state/render_frame.rs");
-include!("state/ghost.rs");
-
 /// Whether the Xwayland on PATH knows `-enable-ei-portal`.
 ///
 /// The switch that turns on XTEST-through-the-portal, and the only way to
@@ -4589,16 +4584,6 @@ fn new_view_output(active: Option<&str>, mapped: &[String]) -> String {
         .unwrap_or_else(|| mapped.first().cloned().unwrap_or_default())
 }
 
-include!("state/config_apply.rs");
-
-impl ViewportState {}
-
-include!("state/frame_barriers.rs");
-
-impl ViewportState {}
-
-include!("state/clipboard_launcher.rs");
-
 impl ViewportState {
     pub fn notify_output_layout(&mut self) {
         self.notify_output_layout_to(None);
@@ -4918,8 +4903,6 @@ impl ViewportState {
         );
     }
 }
-
-include!("state/frame_clock.rs");
 
 impl ViewportState {
     /// Tell the clients which one of them has focus. `NO_VIEW` means none does.
@@ -5401,9 +5384,6 @@ impl ViewportState {
             .unwrap_or(false)
     }
 }
-
-// Kept in the same module: see the included file.
-include!("state/shell_lifecycle.rs");
 
 fn blit_shm(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
@@ -5926,6 +5906,9 @@ fn undrawn_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use config_apply::{
+        motion_category, validated_bezier, MOTION_WINDOW_STYLES, MOTION_WORKSPACE_STYLES,
+    };
 
     /// A request that names an axis is an arrangement; one that names neither
     /// is about the mode, the scale or the rotation and must leave the

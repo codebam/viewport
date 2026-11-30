@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Power snapshots, lid policy, locking, unlocking and blanking.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 impl ViewportState {
     /// A snapshot from the UPower worker: paint the bar, and act on the lid
@@ -562,7 +563,9 @@ mod lock_power_tests {
     fn every_builtin_lock_gate_asks_ownership_not_the_configured_mode() {
         let capture = include_str!("capture.rs");
         let capture = capture.split("#[cfg(test)]").next().unwrap_or(capture);
-        let start = capture.find("pub fn surface_under(").expect("surface_under");
+        let start = capture
+            .find("pub fn surface_under(")
+            .expect("surface_under");
         let rest = &capture[start..];
         let body = &rest[..rest
             .find("fn layer_surface_under(")
@@ -597,7 +600,9 @@ mod lock_power_tests {
 
         let apply = include_str!("../apply.rs");
         let apply = apply.split("#[cfg(test)]").next().unwrap_or(apply);
-        let start = apply.find("Request::SessionQuery => {").expect("SessionQuery");
+        let start = apply
+            .find("Request::SessionQuery => {")
+            .expect("SessionQuery");
         let end = start
             + apply[start..]
                 .find("Request::SessionLock =>")
@@ -615,9 +620,7 @@ mod lock_power_tests {
         let lock = include_str!("../handlers/session_lock.rs");
         let lock = lock.split("#[cfg(test)]").next().unwrap_or(lock);
         let start = lock.find("fn unlock(&mut self) {").expect("unlock");
-        let body = &lock[start..lock
-            .find("fn new_surface(")
-            .expect("the end of unlock")];
+        let body = &lock[start..lock.find("fn new_surface(").expect("the end of unlock")];
         assert!(
             !body.contains("lock_mode.is_built_in()"),
             "unlock must not consult the configured mode"

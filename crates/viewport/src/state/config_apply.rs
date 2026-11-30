@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Applying a reloaded configuration to live compositor state.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 /// What a config load does to the lid policy, and to the name the `config`
 /// event carries.
@@ -99,8 +100,11 @@ impl ViewportState {
             // An empty string takes the extension away again, the same bargain
             // the wallpaper itself strikes, without the key having to be a
             // nullable string that also means absent.
-            self.config.wallpaper_extension =
-                if name.trim().is_empty() { None } else { Some(name) };
+            self.config.wallpaper_extension = if name.trim().is_empty() {
+                None
+            } else {
+                Some(name)
+            };
         }
         if let Some(options) = file.wallpaper_options {
             self.config.wallpaper_options = Some(options);
@@ -134,8 +138,11 @@ impl ViewportState {
             self.config.notification_extensions = extensions;
         }
         if let Some(name) = file.notification_extension {
-            self.config.notification_extension =
-                if name.trim().is_empty() { None } else { Some(name) };
+            self.config.notification_extension = if name.trim().is_empty() {
+                None
+            } else {
+                Some(name)
+            };
         }
         {
             let mut ext_changed = false;
@@ -440,7 +447,11 @@ impl ViewportState {
             for (name, value, target) in [
                 ("active", file.opacity.active, &mut opacity.active),
                 ("inactive", file.opacity.inactive, &mut opacity.inactive),
-                ("fullscreen", file.opacity.fullscreen, &mut opacity.fullscreen),
+                (
+                    "fullscreen",
+                    file.opacity.fullscreen,
+                    &mut opacity.fullscreen,
+                ),
             ] {
                 if let Some(value) = value {
                     if value.is_finite() && value >= 0.0 {
@@ -491,7 +502,10 @@ impl ViewportState {
                 .iter()
                 .filter(|(name, previous)| {
                     previous.mirror.is_some()
-                        && file.outputs.get(*name).is_some_and(|next| next.mirror.is_none())
+                        && file
+                            .outputs
+                            .get(*name)
+                            .is_some_and(|next| next.mirror.is_none())
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
@@ -500,7 +514,10 @@ impl ViewportState {
                 .iter()
                 .filter(|(name, previous)| {
                     previous.vrr.is_some()
-                        && file.outputs.get(*name).is_some_and(|next| next.vrr.is_none())
+                        && file
+                            .outputs
+                            .get(*name)
+                            .is_some_and(|next| next.vrr.is_none())
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
@@ -764,7 +781,8 @@ impl ViewportState {
                 );
             }
         }
-        let (lid, announced) = lid_after_file(file.lid.as_deref(), self.lid, self.config.lid.clone());
+        let (lid, announced) =
+            lid_after_file(file.lid.as_deref(), self.lid, self.config.lid.clone());
         self.config.lid = announced;
         self.apply_lid(lid);
 
@@ -952,7 +970,7 @@ impl ViewportState {
 
     /// How many empty ticks before the barrier clock stops. A second at sixty
     /// hertz, and a commit starts it again.
-    const QUIET: u32 = 60;
+    pub(super) const QUIET: u32 = 60;
 }
 
 /// The keyboard description and repeat settings a config asks for, ready for
@@ -985,9 +1003,7 @@ fn keyboard_settings(
     };
     let rate = match keyboard.repeat_rate {
         Some(rate) if rate <= 0 => {
-            tracing::warn!(
-                "keyboard.repeat_rate {rate} is not positive; keeping the default 25"
-            );
+            tracing::warn!("keyboard.repeat_rate {rate} is not positive; keeping the default 25");
             25
         }
         Some(rate) => rate,
@@ -1024,7 +1040,10 @@ impl ViewportState {
     /// Answers whether the keymap was rebuilt. On success `keyboard_config`
     /// is what was applied — a refused layout must not be recorded, or a
     /// libei client would be sent a keymap the seat is not using.
-    pub fn apply_keyboard(&mut self, keyboard: &crate::config::KeyboardConfig) -> Result<bool, String> {
+    pub fn apply_keyboard(
+        &mut self,
+        keyboard: &crate::config::KeyboardConfig,
+    ) -> Result<bool, String> {
         if keyboard == &self.keyboard_config {
             return Ok(false);
         }
@@ -1213,9 +1232,7 @@ impl ViewportState {
                 tiling_mode,
                 gaps,
                 persistent: rule.persistent,
-                default_name: rule
-                    .default_name
-                    .filter(|name| !name.trim().is_empty()),
+                default_name: rule.default_name.filter(|name| !name.trim().is_empty()),
                 on_created_empty: rule
                     .on_created_empty
                     .filter(|command| !command.trim().is_empty()),
@@ -1248,7 +1265,6 @@ impl ViewportState {
         rules.sort_by_key(|rule| rule.workspace);
         rules
     }
-
 
     /// Apply the bar's widget and item lists: store the shell's copy and
     /// point the samplers at what the new bar draws.
@@ -1447,12 +1463,13 @@ pub(crate) fn input_event_map(
 /// The styles a category may name. An unknown one is dropped with a warning
 /// rather than carried: the shell would otherwise silently fall back and the
 /// config would look like it had been ignored, which it would have been.
-const MOTION_WINDOW_STYLES: [&str; 6] = ["fade", "popin", "zoom", "slide", "slidefade", "gnomed"];
+pub(super) const MOTION_WINDOW_STYLES: [&str; 6] =
+    ["fade", "popin", "zoom", "slide", "slidefade", "gnomed"];
 /// The styles a close may name. The entrance-only ones (`popin`, `gnomed`)
 /// are not here: a window leaving fades, slides, zooms or does both, and the
 /// compositor draws each as a transform of the last frame it kept.
 const MOTION_WINDOW_OUT_STYLES: [&str; 4] = ["fade", "slide", "slidefade", "zoom"];
-const MOTION_WORKSPACE_STYLES: [&str; 3] = ["fade", "slide", "slidefade"];
+pub(super) const MOTION_WORKSPACE_STYLES: [&str; 3] = ["fade", "slide", "slidefade"];
 const MOTION_LAYER_STYLES: [&str; 1] = ["fade"];
 
 /// One leaf of the motion tree, validated field by field.
@@ -1467,7 +1484,10 @@ const MOTION_LAYER_STYLES: [&str; 1] = ["fade"];
 /// overlay (`settings::apply`, which used to copy four fields by hand and
 /// drop the rest of the tree on the floor). `what` prefixes the warnings so
 /// a bad value names where it came from.
-pub(crate) fn motion_event(what: &str, block: &crate::config::MotionConfig) -> viewport_ipc::event::Motion {
+pub(crate) fn motion_event(
+    what: &str,
+    block: &crate::config::MotionConfig,
+) -> viewport_ipc::event::Motion {
     viewport_ipc::event::Motion {
         enabled: block.enabled,
         duration: block.duration,
@@ -1504,11 +1524,7 @@ pub(crate) fn motion_event(what: &str, block: &crate::config::MotionConfig) -> v
             block.layers.as_ref(),
             &MOTION_LAYER_STYLES,
         ),
-        border: motion_category(
-            &format!("{what}.border"),
-            block.border.as_ref(),
-            &[],
-        ),
+        border: motion_category(&format!("{what}.border"), block.border.as_ref(), &[]),
         fade_dim: motion_category(
             &format!("{what}.fade_dim"),
             block.fade_dim.as_ref(),
@@ -1522,7 +1538,7 @@ pub(crate) fn motion_event(what: &str, block: &crate::config::MotionConfig) -> v
     }
 }
 
-fn motion_category(
+pub(super) fn motion_category(
     what: &str,
     category: Option<&crate::config::MotionCategory>,
     styles: &[&str],
@@ -1538,7 +1554,9 @@ fn motion_category(
     let duration = category.duration.filter(|value| {
         let valid = value.is_finite() && *value >= 0.0;
         if !valid {
-            tracing::warn!("{what}.duration {value} is not a finite non-negative number; inheriting");
+            tracing::warn!(
+                "{what}.duration {value} is not a finite non-negative number; inheriting"
+            );
         }
         valid
     });
@@ -1588,7 +1606,7 @@ fn validated_ease(what: &str, ease: Option<String>) -> Option<String> {
 /// Four numbers as a curve. The x coordinates have to stay in 0..=1 or the
 /// function is not a cubic-bezier the engine will accept; the y coordinates may
 /// overshoot, which is how a bouncy curve is written.
-fn validated_bezier(what: &str, bezier: Option<[f64; 4]>) -> Option<[f64; 4]> {
+pub(super) fn validated_bezier(what: &str, bezier: Option<[f64; 4]>) -> Option<[f64; 4]> {
     let bezier = bezier?;
     let valid = bezier.iter().all(|value| value.is_finite())
         && (0.0..=1.0).contains(&bezier[0])
@@ -1617,7 +1635,11 @@ mod lid_reload_tests {
     fn a_reload_only_applies_a_lid_the_file_names() {
         // Named: it applies, and the event carries that name.
         assert_eq!(
-            lid_after_file(Some("suspend"), LidAction::Ignore, Some("ignore".to_owned())),
+            lid_after_file(
+                Some("suspend"),
+                LidAction::Ignore,
+                Some("ignore".to_owned())
+            ),
             (LidAction::Suspend, Some("suspend".to_owned()))
         );
 

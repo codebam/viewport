@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Hit testing and the output/window image capture paths.
-// Included as associated items of `ViewportState` by `state.rs`.
+
+use super::*;
 
 /// The system monotonic clock, which is what a capture's `presentation_time`
 /// is in.
@@ -120,13 +121,14 @@ impl ViewportState {
             return;
         }
 
-        let timer =
-            smithay::reexports::calloop::timer::Timer::from_duration(self.frame_interval());
-        let inserted = self.loop_handle.insert_source(timer, |_, _, state: &mut Self| {
-            state.capture_retry_armed = false;
-            state.needs_render = true;
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        });
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(self.frame_interval());
+        let inserted = self
+            .loop_handle
+            .insert_source(timer, |_, _, state: &mut Self| {
+                state.capture_retry_armed = false;
+                state.needs_render = true;
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            });
         match inserted {
             Ok(_) => self.capture_retry_armed = true,
             Err(e) => tracing::warn!("capture service retry: {e}"),
@@ -335,9 +337,11 @@ impl ViewportState {
         let output_geometry = self.space.output_geometry(&output).unwrap_or_default();
         let map = smithay::desktop::layer_map_for_output(&output);
         let mut best = None;
-        for (mapped_at, layer) in map.layers().enumerate().filter(|(_, layer)| {
-            matches!(layer.layer(), Layer::Overlay | Layer::Top) == above
-        }) {
+        for (mapped_at, layer) in map
+            .layers()
+            .enumerate()
+            .filter(|(_, layer)| matches!(layer.layer(), Layer::Overlay | Layer::Top) == above)
+        {
             let Some(layer_geometry) = map.layer_geometry(layer) else {
                 continue;
             };
@@ -375,15 +379,16 @@ impl ViewportState {
         let output_geometry = self.space.output_geometry(output).unwrap_or_default();
         let map = smithay::desktop::layer_map_for_output(output);
         let mut best = None;
-        for (mapped_at, layer) in map.layers().enumerate().filter(|(_, layer)| {
-            matches!(layer.layer(), Layer::Overlay | Layer::Top) == above
-        }) {
+        for (mapped_at, layer) in map
+            .layers()
+            .enumerate()
+            .filter(|(_, layer)| matches!(layer.layer(), Layer::Overlay | Layer::Top) == above)
+        {
             let Some(layer_geometry) = map.layer_geometry(layer) else {
                 continue;
             };
             let at = layer_geometry.loc.to_f64() + output_geometry.loc.to_f64();
-            let Some((surface, offset)) =
-                layer.surface_under(pos - at, WindowSurfaceType::ALL)
+            let Some((surface, offset)) = layer.surface_under(pos - at, WindowSurfaceType::ALL)
             else {
                 continue;
             };
@@ -896,13 +901,13 @@ impl ViewportState {
             CaptureTarget::Window(id) => self.views.get(*id).is_some_and(|view| {
                 !view.minimized
                     && self.space.element_geometry(&view.window).is_some()
-                    && self.space.outputs().any(|output| {
-                        self.output_powered(output) && self.window_is_on(*id, output)
-                    })
+                    && self
+                        .space
+                        .outputs()
+                        .any(|output| self.output_powered(output) && self.window_is_on(*id, output))
             }),
             CaptureTarget::Output(output) => {
-                self.space.outputs().any(|other| other == output)
-                    && self.output_powered(output)
+                self.space.outputs().any(|other| other == output) && self.output_powered(output)
             }
         }
     }
@@ -956,7 +961,7 @@ impl ViewportState {
     ///
     /// The half of [`Self::reap_pending_copies`] that runs the moment an
     /// output goes away rather than a second later.
-    fn drop_pending_copies_for(&mut self, output: &Output) {
+    pub(super) fn drop_pending_copies_for(&mut self, output: &Output) {
         let before = self.pending_copies.len();
         self.pending_copies.retain(|copy| {
             if copy.output != *output {
@@ -986,7 +991,7 @@ impl ViewportState {
     /// so only frames no remaining output can serve are failed; the client is
     /// told `Stopped` rather than left waiting on a `ready` that no render
     /// pass will send.
-    fn drop_pending_capture_frames_for(&mut self, output: &Output) {
+    pub(super) fn drop_pending_capture_frames_for(&mut self, output: &Output) {
         if self.pending_capture_frames.is_empty() {
             return;
         }
@@ -1022,17 +1027,13 @@ impl ViewportState {
     /// compositor does not have. A request that named no output is served by
     /// the first output in the space and by no other, which is the same first
     /// one that has to still exist and be powered for it to be answerable.
-    fn screenshot_request_servable(
-        &self,
-        request: &crate::screenshot::PendingScreenshot,
-    ) -> bool {
+    fn screenshot_request_servable(&self, request: &crate::screenshot::PendingScreenshot) -> bool {
         if request.window_id.is_some() {
             return false;
         }
         match &request.output {
             Some(output) => {
-                self.space.outputs().any(|other| other == output)
-                    && self.output_powered(output)
+                self.space.outputs().any(|other| other == output) && self.output_powered(output)
             }
             None => self
                 .space
@@ -1078,7 +1079,7 @@ impl ViewportState {
     /// the request closes its reply channel, which the portal maps to a failed
     /// reply — the same answer the client would get from a render that could
     /// not read the screen.
-    fn drop_pending_screenshots_for(&mut self, output: &Output) {
+    pub(super) fn drop_pending_screenshots_for(&mut self, output: &Output) {
         if self.pending_screenshots.is_empty() {
             return;
         }
@@ -1226,7 +1227,7 @@ impl ViewportState {
     /// No readback: the frame is rendered where it is going to be read from,
     /// which is what makes recording at a screen's refresh rate possible at
     /// all.
-    fn render_output_into<R>(
+    pub(super) fn render_output_into<R>(
         &mut self,
         output: &Output,
         mut target: smithay::backend::allocator::dmabuf::Dmabuf,
@@ -1369,7 +1370,7 @@ impl ViewportState {
     }
 
     /// Composite the whole desk straight into a consumer's buffer.
-    fn render_desk_into<R>(
+    pub(super) fn render_desk_into<R>(
         &mut self,
         mut target: smithay::backend::allocator::dmabuf::Dmabuf,
         renderer: &mut R,
@@ -1422,7 +1423,11 @@ impl ViewportState {
     /// alive, so a consumer that can take a slice — a client's shared memory
     /// or a PipeWire shared-memory buffer — writes from the mapping rather
     /// than from a copy of it.
-    fn read_desk_pixels<R, B, F>(&mut self, renderer: &mut R, sink: F) -> Result<(), String>
+    pub(super) fn read_desk_pixels<R, B, F>(
+        &mut self,
+        renderer: &mut R,
+        sink: F,
+    ) -> Result<(), String>
     where
         R: Renderer
             + Bind<B>
@@ -1434,10 +1439,7 @@ impl ViewportState {
             + crate::background_effect::BackgroundEffectRenderer,
         // Held between frames; see `capture_scratch`.
         B: 'static,
-        F: FnOnce(
-            &[u8],
-            smithay::utils::Size<i32, smithay::utils::Physical>,
-        ) -> Result<(), String>,
+        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
@@ -1591,10 +1593,7 @@ impl ViewportState {
             + crate::background_effect::BackgroundEffectRenderer,
         // Held between frames; see `capture_scratch`.
         B: 'static,
-        F: FnOnce(
-            &[u8],
-            smithay::utils::Size<i32, smithay::utils::Physical>,
-        ) -> Result<(), String>,
+        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
@@ -1728,6 +1727,247 @@ impl ViewportState {
             },
         )?;
         Ok(pixels)
+    }
+
+    /// Composite one window and copy it into a client's shared memory.
+    ///
+    /// The shm half of `render_window_into`, and the same relationship
+    /// `copy_output_into` has to `render_output_into`: a client that could not
+    /// allocate a DMA-BUF still gets its picture, at the cost of reading every
+    /// pixel back.
+    pub(super) fn copy_window_into<R, B>(
+        &mut self,
+        id: u32,
+        buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        renderer: &mut R,
+    ) -> Result<(), String>
+    where
+        R: Renderer
+            + Bind<B>
+            + Offscreen<B>
+            + ExportMem
+            + smithay::backend::renderer::ImportAll
+            + smithay::backend::renderer::ImportMem
+            + smithay::backend::renderer::ImportDma
+            + crate::background_effect::BackgroundEffectRenderer,
+        // Held between frames; see `capture_scratch`.
+        B: 'static,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        // Straight from the readback mapping into the client's own memory,
+        // with no intermediate full-frame `Vec` in between.
+        self.read_window_pixels::<R, B, _>(id, renderer, |pixels, size| {
+            blit_shm(buffer, pixels, size, "the window")
+        })
+    }
+
+    /// Composite one window straight into a buffer a consumer will read.
+    ///
+    /// The same picture `read_window_pixels` produces, drawn where it is going
+    /// rather than read back and copied.
+    pub(super) fn render_window_into<R>(
+        &mut self,
+        id: u32,
+        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
+        renderer: &mut R,
+    ) -> Result<(), String>
+    where
+        R: Renderer
+            + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
+            + smithay::backend::renderer::ImportAll
+            + smithay::backend::renderer::ImportMem
+            + smithay::backend::renderer::ImportDma
+            + crate::background_effect::BackgroundEffectRenderer,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        let (elements, size) = self.window_elements(id, renderer)?;
+
+        let mut framebuffer = renderer
+            .bind(&mut target)
+            .map_err(|e| format!("binding a window capture target: {e}"))?;
+        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
+            size,
+            1.0,
+            smithay::utils::Transform::Normal,
+        );
+        let result = tracker
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                0,
+                &elements,
+                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
+            )
+            .map_err(|e| format!("compositing a window: {e:?}"))?;
+
+        // Waited for, because nothing else will. Rendering returns once the
+        // work is submitted, and a consumer handed the buffer the GPU is still
+        // writing into reads whatever was there before.
+        result
+            .sync
+            .wait()
+            .map_err(|e| format!("waiting for a window capture to finish: {e}"))
+    }
+
+    /// One window's own surface tree, drawn at its own origin.
+    ///
+    /// Its own tree rather than the part of the screen it occupies: what is on
+    /// top of a window belongs to the desktop, and a client that asked to share
+    /// a window did not ask to share whatever is covering it. Drawn at the
+    /// window's origin so the shadow a client draws outside its geometry falls
+    /// off the edge rather than shifting the picture.
+    ///
+    /// Nothing at all while the session is locked, which every caller composites
+    /// as a black frame of the right size. A screen is blanked for a lock by
+    /// `frame_for` — see `Frame::locked_blank` — and a window is not drawn
+    /// through that at all: it is its own surface tree, composited here, so a
+    /// share of a window went on streaming what was in it across the lock
+    /// screen. A share that stops rather than freezes: the last frame before
+    /// the lock is as much of the desktop as the next one would be.
+    fn window_elements<R>(&mut self, id: u32, renderer: &mut R) -> Result<WindowElements<R>, String>
+    where
+        R: Renderer
+            + smithay::backend::renderer::ImportAll
+            + smithay::backend::renderer::ImportMem
+            + crate::background_effect::BackgroundEffectRenderer,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    {
+        use smithay::backend::renderer::element::Kind;
+        use smithay::desktop::PopupManager;
+        use smithay::wayland::seat::WaylandFocus as _;
+
+        let view = self
+            .views
+            .get(id)
+            .ok_or_else(|| "no such window".to_owned())?;
+        let window = view.window.clone();
+        let geometry = window.geometry();
+        let size: smithay::utils::Size<i32, smithay::utils::Physical> =
+            (geometry.size.w.max(1), geometry.size.h.max(1)).into();
+        let surface = window
+            .wl_surface()
+            .ok_or_else(|| "that window has no surface".to_owned())?
+            .into_owned();
+        if self.locked || !view.capture_allowed {
+            return Ok((Vec::new(), size));
+        }
+
+        let root_at: smithay::utils::Point<i32, smithay::utils::Physical> =
+            (-geometry.loc.x, -geometry.loc.y).into();
+        let mut effects = crate::background_effect::BackgroundEffectBudget::default();
+        let mut elements = Vec::new();
+        for (popup, popup_offset) in PopupManager::popups_for_surface(&surface) {
+            if !matches!(&popup, smithay::desktop::PopupKind::Xdg(_)) {
+                continue;
+            }
+            let popup_at = root_at
+                + (geometry.loc + popup_offset - popup.geometry().loc)
+                    .to_f64()
+                    .to_physical(1.0)
+                    .to_i32_round();
+            elements.extend(crate::render::render_surface_tree(
+                renderer,
+                popup.wl_surface(),
+                popup_at,
+                1.0,
+                1.0,
+                Kind::Unspecified,
+                &mut effects,
+            ));
+        }
+        elements.extend(crate::render::render_surface_tree(
+            renderer,
+            &surface,
+            root_at,
+            1.0,
+            1.0,
+            Kind::Unspecified,
+            &mut effects,
+        ));
+        Ok((elements, size))
+    }
+
+    /// Composite one window on its own, and read it back.
+    ///
+    /// Its own surface tree rather than the part of the screen it occupies:
+    /// what is on top of a window belongs to the desktop, and a client that
+    /// asked to share a window did not ask to share whatever is covering it.
+    ///
+    /// `sink` is handed the mapped pixels while the readback target is still
+    /// alive, so a caller that can consume a slice writes from the mapping
+    /// rather than from a copy of it.
+    pub(super) fn read_window_pixels<R, B, F>(
+        &mut self,
+        id: u32,
+        renderer: &mut R,
+        sink: F,
+    ) -> Result<(), String>
+    where
+        R: Renderer
+            + Bind<B>
+            + Offscreen<B>
+            + ExportMem
+            + smithay::backend::renderer::ImportAll
+            + smithay::backend::renderer::ImportMem
+            + smithay::backend::renderer::ImportDma
+            + crate::background_effect::BackgroundEffectRenderer,
+        // Held between frames; see `capture_scratch`.
+        B: 'static,
+        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        let (elements, size) = self.window_elements(id, renderer)?;
+
+        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
+        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
+            (size.w, size.h).into();
+        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
+
+        let mapping = {
+            let mut framebuffer = renderer
+                .bind(&mut target)
+                .map_err(|e| format!("binding a window capture target: {e}"))?;
+            // A window, not an output: its own size, upright. A window is not
+            // rotated by the screen it happens to be on — what a client asked
+            // to capture is the window.
+            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
+                size,
+                1.0,
+                smithay::utils::Transform::Normal,
+            );
+            tracker
+                .render_output(
+                    renderer,
+                    &mut framebuffer,
+                    0,
+                    &elements,
+                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
+                )
+                .map_err(|e| format!("compositing a window: {e:?}"))?;
+            renderer
+                .copy_framebuffer(
+                    &framebuffer,
+                    smithay::utils::Rectangle::from_size(buffer_size),
+                    format,
+                )
+                .map_err(|e| format!("reading a window back: {e}"))?
+        };
+        // The sink runs while the mapping is alive, so a caller that can
+        // consume a slice never sees an intermediate frame-sized copy. The
+        // readback target goes back to the scratch pool whether the sink
+        // liked what it got or not: the pixels were read successfully either
+        // way.
+        let result = {
+            let pixels = renderer
+                .map_texture(&mapping)
+                .map_err(|e| format!("mapping a window capture: {e}"))?;
+            sink(pixels, size)
+        };
+        self.keep_capture_target(format, buffer_size, target);
+        result
     }
 }
 

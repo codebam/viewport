@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // HDR, global adaptive sync and output enable controls.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 impl ViewportState {
     pub fn hdr_enabled(&self, name: &str) -> bool {
@@ -114,7 +115,10 @@ impl ViewportState {
         // so a request for the state the output already holds is a no-op — and
         // does not pay for the two atomic commits below. A reload that leaves
         // the HDR setting alone used to program it again on every head.
-        if udev.surface(crtc).is_some_and(|surface| surface.hdr == enabled) {
+        if udev
+            .surface(crtc)
+            .is_some_and(|surface| surface.hdr == enabled)
+        {
             return Ok(());
         }
 

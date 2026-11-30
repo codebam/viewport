@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Clipboard history and launcher query/launch handling.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 impl ViewportState {
     /// Read whatever is on the clipboard now, for the history.

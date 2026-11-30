@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // PipeWire cast setup, target selection, rendering and portal handling.
-// Included as associated items of `ViewportState` by `state.rs`.
+
+use super::*;
 
 impl ViewportState {
     /// Start sharing an output, and say which PipeWire node to watch.
@@ -26,10 +27,11 @@ impl ViewportState {
             // in on.
             match smithay::reexports::calloop::ping::make_ping() {
                 Ok((ping, source)) => {
-                    let inserted = self.loop_handle.insert_source(
-                        source,
-                        |(), _, state: &mut ViewportState| state.wake_casts(),
-                    );
+                    let inserted = self
+                        .loop_handle
+                        .insert_source(source, |(), _, state: &mut ViewportState| {
+                            state.wake_casts()
+                        });
                     if inserted.is_ok() {
                         pipewire.wake = Some(ping);
                     } else {
@@ -221,9 +223,10 @@ impl ViewportState {
         // start poll alive so a returning consumer is noticed within
         // `CAST_START_POLL`.
         let can_wake = self.casts_can_wake();
-        let drawn_and_paused = self.casts.iter().any(|cast| {
-            !can_wake && cast.stream.has_drawn() && !cast.stream.is_streaming()
-        });
+        let drawn_and_paused = self
+            .casts
+            .iter()
+            .any(|cast| !can_wake && cast.stream.has_drawn() && !cast.stream.is_streaming());
         if !Self::should_pace(reading, starting, drawn_and_paused) {
             // Nobody is watching, nobody is about to, and nothing here can
             // tell us when that changes. Waking a settled desktop thirty
@@ -434,7 +437,10 @@ impl ViewportState {
         // The work below already knew which output served which share, one
         // predicate at a time; this is the same three predicates asked before
         // the work rather than inside it.
-        let serves = self.casts.iter().any(|cast| cast.stream.wants_frame(Self::CAST_RATE))
+        let serves = self
+            .casts
+            .iter()
+            .any(|cast| cast.stream.wants_frame(Self::CAST_RATE))
             && self.cast_served_by(output, &targets);
         if serves {
             self.feed_casts_from(output, renderer, &targets);
@@ -516,7 +522,9 @@ impl ViewportState {
             .casts
             .iter()
             .zip(targets.iter())
-            .filter(|(cast, _)| cast.stream.wants_frame(Self::CAST_RATE) && !cast.stream.uses_dmabuf())
+            .filter(|(cast, _)| {
+                cast.stream.wants_frame(Self::CAST_RATE) && !cast.stream.uses_dmabuf()
+            })
             .filter_map(|(_, target)| match target {
                 Some(crate::screencast::Target::Window(id)) => Some(*id),
                 _ => None,
@@ -774,7 +782,7 @@ impl ViewportState {
     ///
     /// At least one pixel each way: an empty layout would otherwise negotiate
     /// a zero-sized stream, which PipeWire accepts and no consumer can read.
-    fn desk_size(&self) -> Option<smithay::utils::Size<i32, smithay::utils::Physical>> {
+    pub(super) fn desk_size(&self) -> Option<smithay::utils::Size<i32, smithay::utils::Physical>> {
         let (union, scale) = self.all_outputs_layout()?;
         let size = union.size.to_f64().to_physical(scale);
         // The two dimensions are multiplied together as `stride * height`
@@ -782,7 +790,9 @@ impl ViewportState {
         // monitor can carry must not be saturated into an impossible frame:
         // it is refused while it is still a real number.
         let pixels = size.w * size.h;
-        if !size.w.is_finite() || !size.h.is_finite() || pixels < 1.0
+        if !size.w.is_finite()
+            || !size.h.is_finite()
+            || pixels < 1.0
             || pixels > f64::from(i32::MAX)
         {
             tracing::warn!(
@@ -803,7 +813,7 @@ impl ViewportState {
     /// is on it, and a two-monitor desk where one screen is HiDPI would
     /// otherwise be captured with that screen halved. Oversampling the coarser
     /// monitor costs pixels; undersampling the finer one costs the text.
-    fn all_outputs_layout(&self) -> Option<(Rectangle<i32, Logical>, f64)> {
+    pub(super) fn all_outputs_layout(&self) -> Option<(Rectangle<i32, Logical>, f64)> {
         let mut union: Option<Rectangle<i32, Logical>> = None;
         let mut scale: f64 = 1.0;
         for output in self.space.outputs() {
@@ -1046,250 +1056,6 @@ impl ViewportState {
             .unwrap_or(false)
     }
 
-    /// Composite one window and copy it into a client's shared memory.
-    ///
-    /// The shm half of `render_window_into`, and the same relationship
-    /// `copy_output_into` has to `render_output_into`: a client that could not
-    /// allocate a DMA-BUF still gets its picture, at the cost of reading every
-    /// pixel back.
-    fn copy_window_into<R, B>(
-        &mut self,
-        id: u32,
-        buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
-        renderer: &mut R,
-    ) -> Result<(), String>
-    where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
-        B: 'static,
-        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
-        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
-    {
-        // Straight from the readback mapping into the client's own memory,
-        // with no intermediate full-frame `Vec` in between.
-        self.read_window_pixels::<R, B, _>(id, renderer, |pixels, size| {
-            blit_shm(buffer, pixels, size, "the window")
-        })
-    }
-
-    /// Composite one window straight into a buffer a consumer will read.
-    ///
-    /// The same picture `read_window_pixels` produces, drawn where it is going
-    /// rather than read back and copied.
-    fn render_window_into<R>(
-        &mut self,
-        id: u32,
-        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
-        renderer: &mut R,
-    ) -> Result<(), String>
-    where
-        R: Renderer
-            + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
-        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
-    {
-        let (elements, size) = self.window_elements(id, renderer)?;
-
-        let mut framebuffer = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("binding a window capture target: {e}"))?;
-        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-            size,
-            1.0,
-            smithay::utils::Transform::Normal,
-        );
-        let result = tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                &elements,
-                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-            )
-            .map_err(|e| format!("compositing a window: {e:?}"))?;
-
-        // Waited for, because nothing else will. Rendering returns once the
-        // work is submitted, and a consumer handed the buffer the GPU is still
-        // writing into reads whatever was there before.
-        result
-            .sync
-            .wait()
-            .map_err(|e| format!("waiting for a window capture to finish: {e}"))
-    }
-
-    /// One window's own surface tree, drawn at its own origin.
-    ///
-    /// Its own tree rather than the part of the screen it occupies: what is on
-    /// top of a window belongs to the desktop, and a client that asked to share
-    /// a window did not ask to share whatever is covering it. Drawn at the
-    /// window's origin so the shadow a client draws outside its geometry falls
-    /// off the edge rather than shifting the picture.
-    ///
-    /// Nothing at all while the session is locked, which every caller composites
-    /// as a black frame of the right size. A screen is blanked for a lock by
-    /// `frame_for` — see `Frame::locked_blank` — and a window is not drawn
-    /// through that at all: it is its own surface tree, composited here, so a
-    /// share of a window went on streaming what was in it across the lock
-    /// screen. A share that stops rather than freezes: the last frame before
-    /// the lock is as much of the desktop as the next one would be.
-    fn window_elements<R>(&mut self, id: u32, renderer: &mut R) -> Result<WindowElements<R>, String>
-    where
-        R: Renderer
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + crate::background_effect::BackgroundEffectRenderer,
-        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
-    {
-        use smithay::backend::renderer::element::Kind;
-        use smithay::desktop::PopupManager;
-        use smithay::wayland::seat::WaylandFocus as _;
-
-        let view = self
-            .views
-            .get(id)
-            .ok_or_else(|| "no such window".to_owned())?;
-        let window = view.window.clone();
-        let geometry = window.geometry();
-        let size: smithay::utils::Size<i32, smithay::utils::Physical> =
-            (geometry.size.w.max(1), geometry.size.h.max(1)).into();
-        let surface = window
-            .wl_surface()
-            .ok_or_else(|| "that window has no surface".to_owned())?
-            .into_owned();
-        if self.locked || !view.capture_allowed {
-            return Ok((Vec::new(), size));
-        }
-
-        let root_at: smithay::utils::Point<i32, smithay::utils::Physical> =
-            (-geometry.loc.x, -geometry.loc.y).into();
-        let mut effects = crate::background_effect::BackgroundEffectBudget::default();
-        let mut elements = Vec::new();
-        for (popup, popup_offset) in PopupManager::popups_for_surface(&surface) {
-            if !matches!(&popup, smithay::desktop::PopupKind::Xdg(_)) {
-                continue;
-            }
-            let popup_at = root_at
-                + (geometry.loc + popup_offset - popup.geometry().loc)
-                    .to_f64()
-                    .to_physical(1.0)
-                    .to_i32_round();
-            elements.extend(crate::render::render_surface_tree(
-                renderer,
-                popup.wl_surface(),
-                popup_at,
-                1.0,
-                1.0,
-                Kind::Unspecified,
-                &mut effects,
-            ));
-        }
-        elements.extend(crate::render::render_surface_tree(
-            renderer,
-            &surface,
-            root_at,
-            1.0,
-            1.0,
-            Kind::Unspecified,
-            &mut effects,
-        ));
-        Ok((elements, size))
-    }
-
-    /// Composite one window on its own, and read it back.
-    ///
-    /// Its own surface tree rather than the part of the screen it occupies:
-    /// what is on top of a window belongs to the desktop, and a client that
-    /// asked to share a window did not ask to share whatever is covering it.
-    ///
-    /// `sink` is handed the mapped pixels while the readback target is still
-    /// alive, so a caller that can consume a slice writes from the mapping
-    /// rather than from a copy of it.
-    fn read_window_pixels<R, B, F>(
-        &mut self,
-        id: u32,
-        renderer: &mut R,
-        sink: F,
-    ) -> Result<(), String>
-    where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
-        B: 'static,
-        F: FnOnce(
-            &[u8],
-            smithay::utils::Size<i32, smithay::utils::Physical>,
-        ) -> Result<(), String>,
-        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
-        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
-    {
-        let (elements, size) = self.window_elements(id, renderer)?;
-
-        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
-        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
-            (size.w, size.h).into();
-        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
-
-        let mapping = {
-            let mut framebuffer = renderer
-                .bind(&mut target)
-                .map_err(|e| format!("binding a window capture target: {e}"))?;
-            // A window, not an output: its own size, upright. A window is not
-            // rotated by the screen it happens to be on — what a client asked
-            // to capture is the window.
-            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-                size,
-                1.0,
-                smithay::utils::Transform::Normal,
-            );
-            tracker
-                .render_output(
-                    renderer,
-                    &mut framebuffer,
-                    0,
-                    &elements,
-                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-                )
-                .map_err(|e| format!("compositing a window: {e:?}"))?;
-            renderer
-                .copy_framebuffer(
-                    &framebuffer,
-                    smithay::utils::Rectangle::from_size(buffer_size),
-                    format,
-                )
-                .map_err(|e| format!("reading a window back: {e}"))?
-        };
-        // The sink runs while the mapping is alive, so a caller that can
-        // consume a slice never sees an intermediate frame-sized copy. The
-        // readback target goes back to the scratch pool whether the sink
-        // liked what it got or not: the pixels were read successfully either
-        // way.
-        let result = {
-            let pixels = renderer
-                .map_texture(&mapping)
-                .map_err(|e| format!("mapping a window capture: {e}"))?;
-            sink(pixels, size)
-        };
-        self.keep_capture_target(format, buffer_size, target);
-        result
-    }
-
     /// Carry out what the portal asked for.
     pub fn handle_screencast(&mut self, message: crate::screencast::portal::Message) {
         use crate::screencast::portal::Message;
@@ -1316,17 +1082,17 @@ impl ViewportState {
                 devices,
             } => self.connect_eis(session, stream, devices),
             Message::RevokeEis { session } => self.revoke_eis(&session),
-            Message::StartInputCapture { app_id, capabilities, reply } => {
-                self.open_input_capture_picker(app_id, capabilities, reply)
-            }
+            Message::StartInputCapture {
+                app_id,
+                capabilities,
+                reply,
+            } => self.open_input_capture_picker(app_id, capabilities, reply),
             Message::ConnectInputCaptureEis {
                 session,
                 generation,
                 stream,
                 capabilities,
-            } => {
-                self.connect_input_capture_eis(session, generation, stream, capabilities)
-            }
+            } => self.connect_input_capture_eis(session, generation, stream, capabilities),
             Message::DisableInputCapture {
                 session,
                 generation,
@@ -1335,9 +1101,7 @@ impl ViewportState {
                 session,
                 generation,
                 activation_id,
-            } => {
-                self.release_input_capture(&session, generation, activation_id)
-            }
+            } => self.release_input_capture(&session, generation, activation_id),
             Message::RevokeInputCapture {
                 session,
                 generation,

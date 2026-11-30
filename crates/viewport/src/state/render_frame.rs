@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Assembly of one output frame and its cursor elements.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 struct X11CaptureRedactionId(smithay::backend::renderer::element::Id);
 
@@ -60,9 +61,7 @@ impl ViewStamp {
 fn live_cursor_image(
     status: smithay::input::pointer::CursorImageStatus,
 ) -> smithay::input::pointer::CursorImageStatus {
-    live_cursor_image_when(status, |surface| {
-        smithay::utils::IsAlive::alive(surface)
-    })
+    live_cursor_image_when(status, smithay::utils::IsAlive::alive)
 }
 
 /// The same decision, with the liveness answer passed in.
@@ -240,11 +239,7 @@ fn placed_layer_bounds(
         .min(f64::from(i32::MAX)) as i32)
         .saturating_add(1);
     Rectangle::new(
-        (
-            location.x.saturating_add(x1),
-            location.y.saturating_add(y1),
-        )
-            .into(),
+        (location.x.saturating_add(x1), location.y.saturating_add(y1)).into(),
         (x2.saturating_sub(x1).max(0), y2.saturating_sub(y1).max(0)).into(),
     )
 }
@@ -272,7 +267,11 @@ impl ViewportState {
                 let location = geometry.loc.to_f64().to_physical(scale).to_i32_round();
                 let snapshot = crate::layer::snapshot(layer, &self.layer_rules);
                 let output_bounds = Rectangle::<i32, Physical>::from_size(
-                    output_geometry.size.to_f64().to_physical(scale).to_i32_round(),
+                    output_geometry
+                        .size
+                        .to_f64()
+                        .to_physical(scale)
+                        .to_i32_round(),
                 );
                 let bounds = placed_layer_bounds(location, layer.bbox_with_popups(), scale)
                     .intersection(output_bounds)
@@ -307,8 +306,11 @@ impl ViewportState {
         // What the private-popup answer below is cached against: one cheap
         // pass over the window list per frame, against the per-popup scan it
         // replaces.
-        let views_stamp =
-            ViewStamp::of(self.views.iter().map(|view| (view.id, view.capture_allowed)));
+        let views_stamp = ViewStamp::of(
+            self.views
+                .iter()
+                .map(|view| (view.id, view.capture_allowed)),
+        );
 
         // Front to back, which is the order the renderer draws in and the
         // order `Frame::windows` is documented to be in. Smithay's space
@@ -367,14 +369,13 @@ impl ViewportState {
                 // one. See `render::frame_on_output`.
                 let drawn_on_this_output =
                     crate::render::frame_on_output(logical_clip, output_geometry);
-                let (location, clip) =
-                    crate::render::window_placement(
-                        window,
-                        layout,
-                        output_geometry,
-                        logical_clip,
-                        scale,
-                    );
+                let (location, clip) = crate::render::window_placement(
+                    window,
+                    layout,
+                    output_geometry,
+                    logical_clip,
+                    scale,
+                );
 
                 // The shell's border for this window, where it has said one
                 // has to be drawn above whatever is underneath — as four
@@ -465,11 +466,9 @@ impl ViewportState {
                         }
                     };
                     related.then(|| {
-                        child
-                            .user_data()
-                            .insert_if_missing(|| X11CaptureRedactionId(
-                                smithay::backend::renderer::element::Id::new(),
-                            ));
+                        child.user_data().insert_if_missing(|| {
+                            X11CaptureRedactionId(smithay::backend::renderer::element::Id::new())
+                        });
                         child
                             .user_data()
                             .get::<X11CaptureRedactionId>()
@@ -480,13 +479,7 @@ impl ViewportState {
                 });
                 let privacy = view
                     .filter(|view| !view.capture_allowed)
-                    .map(|view| {
-                        (
-                            view.capture_redaction_id.clone(),
-                            view.scale,
-                            view.frame,
-                        )
-                    })
+                    .map(|view| (view.capture_redaction_id.clone(), view.scale, view.frame))
                     .or_else(|| private_x11_popup.map(|id| (id, 1.0, None)));
                 let redaction = privacy.map(|(id, window_scale, frame)| {
                     let bbox = self.space.element_bbox(window).unwrap_or(layout);
@@ -964,9 +957,18 @@ mod frame_tests {
         let close = |actual: f32, expected: f32| {
             assert!((actual - expected).abs() < f32::EPSILON * 4.0);
         };
-        close(effective_opacity(0.8, 0.5, true, false, Some(&policy)), 0.36);
-        close(effective_opacity(0.8, 0.5, false, false, Some(&policy)), 0.2);
-        close(effective_opacity(0.8, 0.5, false, true, Some(&policy)), 0.32);
+        close(
+            effective_opacity(0.8, 0.5, true, false, Some(&policy)),
+            0.36,
+        );
+        close(
+            effective_opacity(0.8, 0.5, false, false, Some(&policy)),
+            0.2,
+        );
+        close(
+            effective_opacity(0.8, 0.5, false, true, Some(&policy)),
+            0.32,
+        );
         close(effective_opacity(0.8, 0.5, true, true, Some(&policy)), 0.32);
         assert_eq!(effective_opacity(0.8, 2.0, true, false, Some(&policy)), 1.0);
         close(effective_opacity(0.8, 0.5, false, false, None), 0.4);
@@ -1002,10 +1004,7 @@ mod frame_tests {
             1.0,
             Point::<i32, Physical>::from((0, 0)),
         );
-        assert_eq!(
-            offset,
-            Point::<i32, Physical>::from((i32::MIN, i32::MAX))
-        );
+        assert_eq!(offset, Point::<i32, Physical>::from((i32::MIN, i32::MAX)));
 
         let offset = cursor_surface_offset(
             Point::<i32, Logical>::from((0, 0)),
@@ -1034,12 +1033,10 @@ mod frame_tests {
             Rectangle::<i32, Physical>::new((0, -1).into(), (4, 4).into())
         );
 
-        assert!(placed_layer_bounds(
-            (100, 100).into(),
-            Rectangle::<i32, Logical>::default(),
-            1.5,
-        )
-        .is_empty());
+        assert!(
+            placed_layer_bounds((100, 100).into(), Rectangle::<i32, Logical>::default(), 1.5,)
+                .is_empty()
+        );
     }
 
     /// The popup-relation cache is believed while the stamp matches, so every

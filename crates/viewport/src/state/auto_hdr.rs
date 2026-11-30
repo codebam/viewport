@@ -12,6 +12,8 @@
 // connector, and that is not something to do in the middle of a client's
 // commit.
 
+use super::*;
+
 impl ViewportState {
     /// Recompute which outputs should be in HDR for a fullscreen window.
     ///
@@ -151,8 +153,10 @@ impl ViewportState {
 /// only the toplevel therefore saw SDR for every game under Proton, which is
 /// exactly what a fullscreen game asking for HDR looked like. Any surface in
 /// the tree declaring an HDR transfer function is what the window shows.
-fn shows_hdr(surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> bool {
-    use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+fn shows_hdr(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> bool {
+    use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
     let mut hdr = false;
     with_surface_tree_downward(
@@ -160,7 +164,8 @@ fn shows_hdr(surface: &smithay::reexports::wayland_server::protocol::wl_surface:
         (),
         |_, _, _| TraversalAction::DoChildren(()),
         |_, states, _| {
-            if !hdr && crate::color_management::is_hdr(viewport_vulkan::color::description_in(states))
+            if !hdr
+                && crate::color_management::is_hdr(viewport_vulkan::color::description_in(states))
             {
                 hdr = true;
             }

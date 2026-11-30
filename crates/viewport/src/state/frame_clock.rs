@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Event delivery, frame callbacks, frame clocks and conditional rendering.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 impl ViewportState {
     /// Send an event to everything listening: the socket clients and the
@@ -76,7 +77,9 @@ impl ViewportState {
     fn frame_interval_of(&self, output: &Output) -> std::time::Duration {
         output
             .current_mode()
-            .map(|mode| std::time::Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1) as u64))
+            .map(|mode| {
+                std::time::Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1) as u64)
+            })
             .unwrap_or_else(|| self.frame_interval())
     }
 
@@ -401,7 +404,11 @@ impl ViewportState {
             // Every output has something new. One list is enough: `render`
             // borrows `self` mutably, so the borrow of `udev` has to end
             // before the loop.
-            let crtcs = self.udev.as_ref().map(|udev| udev.ids()).unwrap_or_default();
+            let crtcs = self
+                .udev
+                .as_ref()
+                .map(|udev| udev.ids())
+                .unwrap_or_default();
             for crtc in crtcs {
                 self.render(crtc);
             }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Output enumeration, modes, placement, adaptive sync and gamma.
-// Included by `state.rs` to share the state module's imports and privacy.
+
+use super::*;
 
 impl ViewportState {
     /// Every physical head, including disabled heads and mirror sinks that are
