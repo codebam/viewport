@@ -71,6 +71,48 @@ function setActiveOutput(name) {
   syncGestureCapture();
 }
 
+/* Re-dock page-level singleton overlays (and the calendar) onto the surviving
+ * active output or updated output coordinates after an output layout change. */
+function redockOpenOverlays() {
+  if (typeof calendarOpen !== 'undefined' && calendarOpen
+      && typeof positionCalendar === 'function') {
+    positionCalendar();
+    setOverlay('calendar', calendarEl);
+  }
+  if (typeof dockToOutput !== 'function') return;
+  for (const [el, key] of [
+    [clipboardEl, 'clipboard'],
+    [launcherEl, 'launcher'],
+    [notificationCentreEl, 'notifications-centre'],
+    [powerEl, 'power'],
+    [networkEl, 'network'],
+    [bluetoothEl, 'bluetooth'],
+    [settingsEl, 'settings'],
+    [oskEl, 'osk'],
+    [screencastEl, 'screencast'],
+    [anrEl, 'anr'],
+  ]) {
+    if (!el || el.hidden) continue;
+    dockToOutput(el);
+    if (el === screencastEl && typeof reportScreencastRect === 'function') {
+      const picking = (typeof screencastPick !== 'undefined' && screencastPick)
+        || (typeof shortcutsPick !== 'undefined' && shortcutsPick);
+      if (el.children[0] && (picking || overlays.has(key))) {
+        reportScreencastRect(el.children[0]);
+      }
+      continue;
+    }
+    if (overlays.has(key) && el.children[0]) {
+      const prev = overlays.get(key)?.[0];
+      setOverlay(key, el.children[0], {
+        passthrough: Boolean(prev?.passthrough),
+        blur: Boolean(prev?.blur),
+        keepFocus: Boolean(prev?.keep_focus),
+      });
+    }
+  }
+}
+
 function syncOutputs(list) {
   physicalOutputs.clear();
   for (const info of list) physicalOutputs.set(info.name, { name: info.name, info });
@@ -283,6 +325,7 @@ function syncOutputs(list) {
   }
 
   const fallback = firstOutputName();
+  if (activeOutput === null && fallback !== null) setActiveOutput(fallback);
   for (const [, floating, view] of specialEntries()) {
     if (outputs.has(view.specialOutput)) continue;
     view.specialOutput = fallback;
@@ -294,6 +337,7 @@ function syncOutputs(list) {
     if (view.special && view.special !== 'pinned') view.specialHidden = true;
   }
 
+  redockOpenOverlays();
   relayoutAll();
 }
 

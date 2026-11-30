@@ -11606,6 +11606,42 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
+{
+  const twoOutputs = [
+    {
+      name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true,
+    },
+    {
+      name: 'DP-2', x: 1920, y: 0, width: 1920, height: 1080,
+      usable_x: 1920, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true,
+    },
+  ];
+  emit({ type: 'output.layout', outputs: twoOutputs });
+  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
+  emit({ type: 'shell.command', command: 'launcher', args: [] });
+  check('open launcher on active second monitor docks to second monitor coordinates',
+    globalThis.__shell.activeOutput === 'DP-2'
+      && !launcherEl.hidden
+      && launcherEl.style.left === '1920px');
+
+  const beforeUnplug = sent.length;
+  emit({ type: 'output.layout', outputs: [twoOutputs[0]] });
+  const activeFallback = sent.slice(beforeUnplug)
+    .filter((m) => m.type === 'output.active' && m.name === 'DP-1');
+  check('unplugging active monitor sets fallback output.active and redocks open launcher',
+    globalThis.__shell.activeOutput === 'DP-1'
+      && activeFallback.length > 0
+      && !launcherEl.hidden
+      && launcherEl.style.left === '0px');
+
+  emit({ type: 'shell.command', command: 'launcher', args: [] });
+  check('launcher closes cleanly after output unplug redock',
+    launcherEl.hidden === true);
+}
+
 emit({ type: 'view.removed', id: 1 });
 emit({ type: 'view.removed', id: 2 });
 emit({ type: 'view.removed', id: 3 });
