@@ -81,8 +81,7 @@ impl CompositorHandler for ViewportState {
                 ) {
                     states
                         .data_map
-                        .get::<CommittedBuffer>()
-                        .expect("the surface's construction marker")
+                        .get_or_insert_threadsafe(CommittedBuffer::default)
                         .0
                         .store(true, Ordering::Release);
                 }

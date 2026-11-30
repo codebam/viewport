@@ -2793,7 +2793,7 @@ impl ViewportState {
         renderer: &mut R,
         format: smithay::backend::allocator::Fourcc,
         size: smithay::utils::Size<i32, smithay::utils::Buffer>,
-    ) -> Result<B, String>
+    ) -> Result<B, capture::CaptureError>
     where
         R: Offscreen<B>,
         B: 'static,
@@ -2801,9 +2801,9 @@ impl ViewportState {
         if let Some(buffer) = take_scratch(&mut self.capture_scratch, format, size) {
             return Ok(buffer);
         }
-        renderer
-            .create_buffer(format, size)
-            .map_err(|e| format!("allocating a capture target: {e}"))
+        renderer.create_buffer(format, size).map_err(|e| {
+            capture::CaptureError::Backend(format!("allocating a capture target: {e}"))
+        })
     }
 
     /// Keep a capture's buffer for the next one of the same shape.
@@ -5390,19 +5390,20 @@ fn blit_shm(
     pixels: &[u8],
     size: smithay::utils::Size<i32, smithay::utils::Physical>,
     what: &str,
-) -> Result<(), String> {
+) -> Result<(), capture::CaptureError> {
     // The byte counts, worked out before anything is touched. A client names
     // the size it wants copied, and a hostile one names an absurd one; see
     // `shm_blit_layout`, which refuses it here rather than letting it reach
     // the copy — or an allocation upstream.
-    let (want, row) = shm_blit_layout(size, pixels.len(), what)?;
+    let (want, row) = shm_blit_layout(size, pixels.len(), what)
+        .map_err(capture::CaptureError::BufferConstraints)?;
 
     smithay::wayland::shm::with_buffer_contents_mut(buffer, |ptr, len, data| {
         if len < want || data.width < size.w || data.height < size.h {
-            return Err(format!(
+            return Err(capture::CaptureError::BufferConstraints(format!(
                 "the client's buffer is {}x{} and {what} is {}x{}",
                 data.width, data.height, size.w, size.h
-            ));
+            )));
         }
         // The destination is the client's own — `offset` and `stride` are its
         // `create_buffer` arguments and are not trusted here. The check above
@@ -5414,7 +5415,8 @@ fn blit_shm(
         // today, and only 4-bytes-per-pixel formats are registered — but the
         // safety of these writes rests on neither fact, so the far edge is
         // computed and checked here before the first byte is written.
-        let (offset, stride) = shm_blit_dest(data.offset, data.stride, len, row, size.h as usize)?;
+        let (offset, stride) = shm_blit_dest(data.offset, data.stride, len, row, size.h as usize)
+            .map_err(capture::CaptureError::BufferConstraints)?;
         // Row by row, because the client's stride need not be the packed
         // width — and writing as though it were shears the image.
         for y in 0..size.h as usize {
@@ -5435,7 +5437,11 @@ fn blit_shm(
         }
         Ok(())
     })
-    .map_err(|e| format!("the client did not give shared memory: {e}"))??;
+    .map_err(|e| {
+        capture::CaptureError::BufferConstraints(format!(
+            "the client did not give shared memory: {e}"
+        ))
+    })??;
     Ok(())
 }
 

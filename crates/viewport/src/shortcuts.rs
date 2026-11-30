@@ -210,11 +210,11 @@ pub enum Message {
 /// clones it out and lets the lock go first: an emit is socket I/O, and this
 /// runs on the event loop.
 #[derive(Clone, Default)]
-pub struct Signals(Arc<Mutex<Option<crate::dbus::sync::Connection>>>);
+pub struct Signals(crate::dbus_util::BusSignals);
 
 impl Signals {
     pub fn set_connection(&self, connection: crate::dbus::sync::Connection) {
-        *self.0.lock().unwrap() = Some(connection);
+        self.0.set_connection(connection);
     }
 
     /// Tell the frontend a shortcut fired, or stopped firing.
@@ -231,8 +231,7 @@ impl Signals {
         // and rendering together, and a wedged bus would hold the lock away
         // from `set_connection` besides. The lock is worth microseconds, not
         // round trips.
-        let connection = self.0.lock().unwrap().clone();
-        let Some(connection) = connection else {
+        let Some(connection) = self.0.connection() else {
             return;
         };
         let member = if activated {
@@ -478,10 +477,7 @@ impl GlobalShortcuts {
         }
         let path = OwnedObjectPath::from(session_handle);
         tracing::debug!("shortcuts: session {path} for {app_id:?}");
-        self.apps
-            .lock()
-            .unwrap()
-            .insert(path.clone(), app_id.to_owned());
+        crate::dbus_util::lock_unpoisoned(&self.apps).insert(path.clone(), app_id.to_owned());
 
         let session = SessionObject {
             path: path.clone(),
@@ -491,7 +487,7 @@ impl GlobalShortcuts {
         };
         if let Err(e) = server.at(&path, session).await {
             tracing::warn!("shortcuts: could not publish session {path}: {e}");
-            self.apps.lock().unwrap().remove(&path);
+            crate::dbus_util::lock_unpoisoned(&self.apps).remove(&path);
             return (RESPONSE_FAILED, HashMap::new());
         }
         (RESPONSE_SUCCESS, HashMap::new())
@@ -515,10 +511,7 @@ impl GlobalShortcuts {
             return (RESPONSE_FAILED, HashMap::new());
         }
         let session = OwnedObjectPath::from(session_handle);
-        let app_id = self
-            .apps
-            .lock()
-            .unwrap()
+        let app_id = crate::dbus_util::lock_unpoisoned(&self.apps)
             .get(&session)
             .cloned()
             .unwrap_or_default();
@@ -618,9 +611,7 @@ impl GlobalShortcuts {
 }
 
 fn owned_shortcuts(described: Described) -> OwnedVariant {
-    Variant::from(described)
-        .try_to_owned()
-        .expect("a shortcut list is never a file descriptor")
+    crate::dbus_util::owned(described)
 }
 
 fn string(options: &HashMap<String, OwnedVariant>, key: &str) -> String {
@@ -653,7 +644,7 @@ impl SessionObject {
             return;
         }
         tracing::debug!("shortcuts: the frontend closed session {}", self.path);
-        self.apps.lock().unwrap().remove(&self.path);
+        crate::dbus_util::lock_unpoisoned(&self.apps).remove(&self.path);
         let _ = self.sender.send(Message::Close {
             session: self.path.clone(),
         });

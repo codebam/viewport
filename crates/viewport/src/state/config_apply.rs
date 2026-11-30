@@ -326,18 +326,12 @@ impl ViewportState {
                 outer: file.gaps.outer,
                 smart: file.gaps.smart,
             };
-            if gaps.inner.is_some_and(|v| v < 0) {
-                tracing::warn!(
-                    "config.gaps.inner {} is negative; keeping the current value",
-                    gaps.inner.unwrap()
-                );
+            if let Some(v) = gaps.inner.filter(|&v| v < 0) {
+                tracing::warn!("config.gaps.inner {v} is negative; keeping the current value");
                 gaps.inner = prior.inner;
             }
-            if gaps.outer.is_some_and(|v| v < 0) {
-                tracing::warn!(
-                    "config.gaps.outer {} is negative; keeping the current value",
-                    gaps.outer.unwrap()
-                );
+            if let Some(v) = gaps.outer.filter(|&v| v < 0) {
+                tracing::warn!("config.gaps.outer {v} is negative; keeping the current value");
                 gaps.outer = prior.outer;
             }
             self.config.gaps = Some(gaps);
@@ -353,18 +347,12 @@ impl ViewportState {
                 smart: file.border.smart,
                 animated: file.border.animated,
             };
-            if border.radius.is_some_and(|v| v < 0) {
-                tracing::warn!(
-                    "config.border.radius {} is negative; keeping the current value",
-                    border.radius.unwrap()
-                );
+            if let Some(v) = border.radius.filter(|&v| v < 0) {
+                tracing::warn!("config.border.radius {v} is negative; keeping the current value");
                 border.radius = prior.radius;
             }
-            if border.width.is_some_and(|v| v < 0) {
-                tracing::warn!(
-                    "config.border.width {} is negative; keeping the current value",
-                    border.width.unwrap()
-                );
+            if let Some(v) = border.width.filter(|&v| v < 0) {
+                tracing::warn!("config.border.width {v} is negative; keeping the current value");
                 border.width = prior.width;
             }
             self.config.border = Some(border);
@@ -390,19 +378,17 @@ impl ViewportState {
                 no_warps: file.cursor.no_warps,
                 warp_on_change_workspace: file.cursor.warp_on_change_workspace,
             };
-            if cursor.hide_after_ms.is_some_and(|v| v < 0) {
+            if let Some(v) = cursor.hide_after_ms.filter(|&v| v < 0) {
                 tracing::warn!(
-                    "config.cursor.hide_after_ms {} is negative; keeping the current value",
-                    cursor.hide_after_ms.unwrap()
+                    "config.cursor.hide_after_ms {v} is negative; keeping the current value"
                 );
                 cursor.hide_after_ms = prior.hide_after_ms;
             }
             // There is no warp behaviour above 2, so a file that names one
             // keeps what the compositor had rather than inventing a third.
-            if cursor.warp_on_change_workspace.is_some_and(|v| v > 2) {
+            if let Some(v) = cursor.warp_on_change_workspace.filter(|&v| v > 2) {
                 tracing::warn!(
-                    "config.cursor.warp_on_change_workspace {} is not 0, 1 or 2; keeping the current value",
-                    cursor.warp_on_change_workspace.unwrap()
+                    "config.cursor.warp_on_change_workspace {v} is not 0, 1 or 2; keeping the current value"
                 );
                 cursor.warp_on_change_workspace = prior.warp_on_change_workspace;
             }
@@ -1093,7 +1079,7 @@ impl ViewportState {
         let serialized = mods.serialized;
         keyboard.with_xkb_state(self, |mut ctx| {
             let num_mask = {
-                let guard = ctx.xkb().lock().unwrap();
+                let guard = crate::dbus_util::lock_unpoisoned(ctx.xkb());
                 // SAFETY: the keymap reference lives only for this closure,
                 // which runs inside `with_xkb_state` while the `Xkb` that owns
                 // it is borrowed — the ref-count cannot outlive it.

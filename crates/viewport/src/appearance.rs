@@ -165,7 +165,7 @@ impl Appearance {
         session_compositor: bool,
     ) -> anyhow::Result<()> {
         let scheme = settings.color_scheme;
-        *self.settings.lock().unwrap() = settings;
+        *crate::dbus_util::lock_unpoisoned(&self.settings) = settings;
 
         let portal = Portal {
             settings: self.settings.clone(),
@@ -250,7 +250,7 @@ impl Appearance {
     /// window drawing the old size for the rest of the session.
     pub fn set_cursor(&mut self, theme: &str, size: i32) {
         {
-            let mut settings = self.settings.lock().unwrap();
+            let mut settings = crate::dbus_util::lock_unpoisoned(&self.settings);
             if settings.cursor_theme == theme && settings.cursor_size == size {
                 return;
             }
@@ -292,11 +292,11 @@ impl Appearance {
 
     /// What the portal is currently telling clients the cursor size is.
     pub fn cursor_size(&self) -> i32 {
-        self.settings.lock().unwrap().cursor_size
+        crate::dbus_util::lock_unpoisoned(&self.settings).cursor_size
     }
 
     pub fn is_dark(&self) -> bool {
-        self.settings.lock().unwrap().color_scheme == PREFER_DARK
+        crate::dbus_util::lock_unpoisoned(&self.settings).color_scheme == PREFER_DARK
     }
 
     /// Switch the session between dark and light.
@@ -306,7 +306,7 @@ impl Appearance {
     pub fn set_dark(&mut self, dark: bool) {
         let value = if dark { PREFER_DARK } else { PREFER_LIGHT };
         {
-            let mut settings = self.settings.lock().unwrap();
+            let mut settings = crate::dbus_util::lock_unpoisoned(&self.settings);
             if settings.color_scheme == value {
                 return;
             }
@@ -330,7 +330,7 @@ impl Appearance {
         // The values come out of the same functions `ReadAll` answers from, so
         // a key whose spelling changes there changes here with it rather than
         // being announced as one thing and read back as another.
-        let announced = announced(&self.settings.lock().unwrap());
+        let announced = announced(&crate::dbus_util::lock_unpoisoned(&self.settings));
         for (namespace, key, value) in announced {
             if let Err(e) = connection.emit_blocking(
                 None::<&str>,
@@ -386,11 +386,16 @@ struct Portal {
 #[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
 impl Portal {
     fn read_all(&self, _namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedVariant>> {
-        read_all(&self.settings.lock().unwrap())
+        read_all(&crate::dbus_util::lock_unpoisoned(&self.settings))
     }
 
     fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
-        lookup(&self.settings.lock().unwrap(), namespace, key).ok_or_else(|| {
+        lookup(
+            &crate::dbus_util::lock_unpoisoned(&self.settings),
+            namespace,
+            key,
+        )
+        .ok_or_else(|| {
             // This specific error, because it is what a client checks for
             // before falling back to its own default.
             zbus::fdo::Error::UnknownProperty(format!("unknown setting {namespace}/{key}"))

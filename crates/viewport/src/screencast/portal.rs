@@ -482,7 +482,7 @@ pub fn called_by_frontend(
     header: &zbus::message::Header<'_>,
 ) -> bool {
     let sender = header.sender().map(|name| name.as_str());
-    let owner = sessions.lock().unwrap().owner.clone();
+    let owner = crate::dbus_util::lock_unpoisoned(sessions).owner.clone();
     match (owner.as_deref(), sender) {
         (Some(owner), Some(sender)) if owner == sender => true,
         _ => {
@@ -639,10 +639,7 @@ impl ScreenCast {
         // Out of the lock before anything is awaited: the guard is not Send,
         // and holding it across the bus call below would make this whole
         // future one that cannot be polled from the connection's executor.
-        let displaced = self
-            .sessions
-            .lock()
-            .unwrap()
+        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
             .sessions
             .insert(path.clone(), Session::new(app_id, owner, false));
         if let Some(displaced) = displaced {
@@ -707,7 +704,7 @@ impl ScreenCast {
             .unwrap_or(PERSIST_NONE);
 
         let path = OwnedObjectPath::from(session_handle);
-        let mut shared = self.sessions.lock().unwrap();
+        let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
         // Which application this is, before the token is looked up: a
         // remembered source belongs to the application that agreed to it, and
         // that is what the session says rather than what the data says.
@@ -786,7 +783,7 @@ impl ScreenCast {
         }
         let path = OwnedObjectPath::from(session_handle);
         let (app_id, types, restore, persist) = {
-            let shared = self.sessions.lock().unwrap();
+            let shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get(&path) {
                 // A session that RemoteDesktop created is finished on
                 // RemoteDesktop, whose Start asks about the keyboard as well
@@ -850,7 +847,7 @@ impl ScreenCast {
         // conversation that is over and leave the compositor compositing into
         // an orphaned stream forever.
         let recorded = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get_mut(&path) {
                 Some(session) => session.record_start(started.node),
                 None => false,
@@ -901,10 +898,9 @@ impl ScreenCast {
         // frontend names a row in this end's table, and the row is what says
         // which source and which application. See [`Frontend::remembered`].
         if persist != PERSIST_NONE {
-            let token = started
-                .remembered
-                .as_ref()
-                .and_then(|remembered| self.sessions.lock().unwrap().remember(&app_id, remembered));
+            let token = started.remembered.as_ref().and_then(|remembered| {
+                crate::dbus_util::lock_unpoisoned(&self.sessions).remember(&app_id, remembered)
+            });
             match token.as_deref().map(encode) {
                 Some(Ok(data)) => {
                     results.insert("restore_data".to_owned(), data);
@@ -1042,7 +1038,9 @@ impl SessionObject {
             return;
         }
         tracing::debug!("portal: the frontend closed session {}", self.path);
-        let closed = self.sessions.lock().unwrap().sessions.remove(&self.path);
+        let closed = crate::dbus_util::lock_unpoisoned(&self.sessions)
+            .sessions
+            .remove(&self.path);
         // Both things a row can hold die with it — the stream and, for a
         // remote-desktop session, the libei socket. See [`release_session`].
         if let Some(closed) = &closed {
@@ -1117,7 +1115,7 @@ pub fn watch_frontend(
             ) {
                 Ok(owner) => {
                     tracing::info!("the portal frontend is {owner}");
-                    sessions.lock().unwrap().owner = Some(owner.to_string());
+                    crate::dbus_util::lock_unpoisoned(&sessions).owner = Some(owner.to_string());
                 }
                 // Not up yet, which is ordinary: it is started on demand, and
                 // the signal below is what says so when it is.
@@ -1133,7 +1131,7 @@ pub fn watch_frontend(
                 if args.name().as_str() == FRONTEND_NAME {
                     let owner = args.new_owner().as_ref().map(|owner| owner.to_string());
                     tracing::info!("the portal frontend is now {owner:?}");
-                    sessions.lock().unwrap().owner = owner;
+                    crate::dbus_util::lock_unpoisoned(&sessions).owner = owner;
                 }
 
                 // A name that moved to a new owner is a service restarting,
@@ -1143,7 +1141,7 @@ pub fn watch_frontend(
                 }
                 let gone = args.name().to_string();
 
-                let mut held = sessions.lock().unwrap();
+                let mut held = crate::dbus_util::lock_unpoisoned(&sessions);
                 let dead: Vec<_> = held
                     .sessions
                     .iter()

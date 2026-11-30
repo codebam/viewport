@@ -129,7 +129,10 @@ impl Queue {
     }
 
     pub(crate) fn push(&self, item: Item) {
-        let mut state = self.state.lock().expect("the queue lock is never poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(item, Item::Reload) {
             state.reloaded_at = Some(state.end());
         }
@@ -153,7 +156,10 @@ impl Queue {
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.state.lock().expect("the queue lock is never poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
         drop(state);
         self.changed.notify_all();
@@ -162,7 +168,7 @@ impl Queue {
     pub(crate) fn is_closed(&self) -> bool {
         self.state
             .lock()
-            .expect("the queue lock is never poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .closed
     }
 
@@ -178,7 +184,10 @@ impl Queue {
     /// `after`, returns nothing without waiting, and asks again immediately —
     /// a long poll that has become a spin.
     pub(crate) fn since(&self, after: usize, fresh: bool) -> (usize, String) {
-        let mut state = self.state.lock().expect("the queue lock is never poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Asking for what comes after N is the acknowledgement of N. A fresh
         // page asks from 0 and acknowledges nothing, which is why this is a
         // maximum rather than an assignment.
@@ -195,7 +204,7 @@ impl Queue {
             .wait_timeout_while(state, POLL_TIMEOUT, |state| {
                 state.end() <= start && !state.closed
             })
-            .expect("the queue lock is never poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Clamped to `base` as well as to the end: another page's poll can
         // have trimmed past `start` while this one waited, and what is left is
         // the oldest anyone can still be given.

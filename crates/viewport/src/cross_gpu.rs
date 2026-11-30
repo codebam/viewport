@@ -653,7 +653,12 @@ where
         let copied: Option<R::TextureId> = crate::with_gpu!(gpu, |helper| (|| {
             use smithay::backend::allocator::dmabuf::AsDmabuf as _;
             if let Some(acquire) = acquire.as_ref() {
-                let _ = helper.wait(&SyncPoint::from(acquire.clone()));
+                if let Err(e) = helper.wait(&SyncPoint::from(acquire.clone())) {
+                    tracing::warn!(
+                        "cross-GPU copy (GPU): acquire sync wait failed on gpu {helper_index}: {e}"
+                    );
+                    return None;
+                }
             }
             let texture = helper.import_dma_buffer(buffer, surface, &[]).ok()?;
             if let Some(mut shadow) = cached_shadow.take() {
@@ -701,7 +706,12 @@ where
     for (helper_index, gpu) in helpers.iter_mut() {
         let copied: Option<R::TextureId> = crate::with_gpu!(gpu, |helper| (|| {
             if let Some(acquire) = acquire.as_ref() {
-                let _ = helper.wait(&SyncPoint::from(acquire.clone()));
+                if let Err(e) = helper.wait(&SyncPoint::from(acquire.clone())) {
+                    tracing::warn!(
+                        "cross-GPU copy (CPU): acquire sync wait failed on gpu {helper_index}: {e}"
+                    );
+                    return None;
+                }
             }
             let texture = helper.import_dma_buffer(buffer, surface, &[]).ok()?;
             let bytes = read_back(helper, &texture, size)?;

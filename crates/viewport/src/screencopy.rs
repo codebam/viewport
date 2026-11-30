@@ -286,7 +286,7 @@ where
         // One copy per frame object. A second is a protocol error rather than
         // a second screenshot.
         {
-            let mut copied = data.copied.lock().unwrap();
+            let mut copied = crate::dbus_util::lock_unpoisoned(&data.copied);
             if *copied {
                 frame.post_error(
                     zwlr_screencopy_frame_v1::Error::AlreadyUsed,

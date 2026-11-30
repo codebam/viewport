@@ -1524,7 +1524,7 @@ pub(crate) fn initial_configure_sent(toplevel: &ToplevelSurface) -> bool {
         states
             .data_map
             .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-            .map(|data| data.lock().unwrap().initial_configure_sent)
+            .map(|data| crate::dbus_util::lock_unpoisoned(data).initial_configure_sent)
             // No toplevel data at all: nothing this can usefully say, and
             // claiming "not sent" would send a second one.
             .unwrap_or(true)

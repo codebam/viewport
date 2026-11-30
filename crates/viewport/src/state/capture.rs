@@ -4,6 +4,109 @@
 
 use super::*;
 
+/// Offscreen compositing + pixel readback specification shared across desk,
+/// output, and window readback paths.
+struct ReadSpec {
+    render_size: smithay::utils::Size<i32, smithay::utils::Physical>,
+    read_rect: smithay::utils::Rectangle<i32, smithay::utils::Buffer>,
+    scale: f64,
+    what: &'static str,
+}
+
+/// Failure modes for compositor capture and readback paths, mapped directly to
+/// `ext-image-copy-capture` failure reasons.
+#[derive(Debug)]
+pub enum CaptureError {
+    /// Client shared-memory buffer dimensions, stride, or mapping mismatch.
+    BufferConstraints(String),
+    /// Capture source (window, output, or monitor layout) is no longer present.
+    Stopped(&'static str),
+    /// Renderer, DMA-BUF bind, sync wait, or readback failure.
+    Backend(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BufferConstraints(msg) | Self::Backend(msg) => f.write_str(msg),
+            Self::Stopped(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl CaptureError {
+    /// Protocol failure reason corresponding to this capture error.
+    pub fn failure_reason(
+        &self,
+    ) -> smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason{
+        use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
+        match self {
+            Self::BufferConstraints(_) => FailureReason::BufferConstraints,
+            Self::Stopped(_) => FailureReason::Stopped,
+            Self::Backend(_) => FailureReason::Unknown,
+        }
+    }
+}
+
+/// Shared renderer capabilities needed to build capture element trees.
+pub trait CaptureRenderer:
+    Renderer
+    + smithay::backend::renderer::ImportAll
+    + smithay::backend::renderer::ImportMem
+    + smithay::backend::renderer::ImportDma
+    + crate::background_effect::BackgroundEffectRenderer
+where
+    <Self as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <Self as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
+impl<R> CaptureRenderer for R
+where
+    R: Renderer
+        + smithay::backend::renderer::ImportAll
+        + smithay::backend::renderer::ImportMem
+        + smithay::backend::renderer::ImportDma
+        + crate::background_effect::BackgroundEffectRenderer,
+    <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
+/// Renderer capabilities for compositing directly into a client DMA-BUF.
+pub trait DmabufCaptureRenderer:
+    CaptureRenderer + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
+where
+    <Self as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <Self as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
+impl<R> DmabufCaptureRenderer for R
+where
+    R: CaptureRenderer + Bind<smithay::backend::allocator::dmabuf::Dmabuf>,
+    <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
+/// Renderer capabilities for offscreen compositing and pixel readback into `B`.
+pub trait OffscreenCaptureRenderer<B>:
+    CaptureRenderer + Bind<B> + Offscreen<B> + ExportMem
+where
+    <Self as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <Self as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
+impl<R, B> OffscreenCaptureRenderer<B> for R
+where
+    R: CaptureRenderer + Bind<B> + Offscreen<B> + ExportMem,
+    <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+    <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+{
+}
+
 /// The system monotonic clock, which is what a capture's `presentation_time`
 /// is in.
 ///
@@ -691,14 +794,7 @@ impl ViewportState {
     /// Serve pending portal screenshot requests on `output`.
     pub fn service_portal_screenshots<R, B>(&mut self, output: &Output, renderer: &mut R)
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
@@ -806,7 +902,7 @@ impl ViewportState {
                     }
                 }
                 Err(e) => {
-                    let _ = reply.try_send(Err(e));
+                    let _ = reply.try_send(Err(e.to_string()));
                 }
             }
         }
@@ -1167,9 +1263,7 @@ impl ViewportState {
                 }
                 Err(e) => {
                     tracing::warn!("image capture of view {id} failed: {e}");
-                    frame.fail(
-                        smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
-                    );
+                    frame.fail(e.failure_reason());
                 }
             }
         }
@@ -1214,12 +1308,110 @@ impl ViewportState {
                 }
                 Err(e) => {
                     tracing::warn!("image capture failed: {e}");
-                    frame.fail(
-                        smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
-                    );
+                    frame.fail(e.failure_reason());
                 }
             }
         }
+    }
+
+    fn render_elements_into_dmabuf<R, E>(
+        elements: &[E],
+        size: smithay::utils::Size<i32, smithay::utils::Physical>,
+        scale: f64,
+        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
+        renderer: &mut R,
+        what: &str,
+    ) -> Result<(), CaptureError>
+    where
+        R: DmabufCaptureRenderer,
+        E: smithay::backend::renderer::element::RenderElement<R>,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        let mut framebuffer = renderer
+            .bind(&mut target)
+            .map_err(|e| CaptureError::Backend(format!("binding a {what} capture target: {e}")))?;
+        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
+            size,
+            scale,
+            smithay::utils::Transform::Normal,
+        );
+        let result = tracker
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                0,
+                elements,
+                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
+            )
+            .map_err(|e| CaptureError::Backend(format!("compositing {what}: {e:?}")))?;
+
+        // Waited for, because nothing else will. Rendering returns once the
+        // work is submitted, and a consumer handed the buffer the GPU is still
+        // writing into reads whatever was there before.
+        result.sync.wait().map_err(|e| {
+            CaptureError::Backend(format!("waiting for {what} capture to finish: {e}"))
+        })
+    }
+
+    fn read_elements_pixels_with<R, B, E, F>(
+        &mut self,
+        elements: &[E],
+        spec: ReadSpec,
+        renderer: &mut R,
+        sink: F,
+    ) -> Result<(), CaptureError>
+    where
+        R: OffscreenCaptureRenderer<B>,
+        B: 'static,
+        E: smithay::backend::renderer::element::RenderElement<R>,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        // Allocated in the format it will be read back as, because a renderer
+        // is entitled to refuse to convert while copying and the Vulkan one
+        // does ("cannot convert DrmFourcc(AR24) to DrmFourcc(XR24)").
+        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
+        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
+            (spec.render_size.w, spec.render_size.h).into();
+        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
+
+        let mapping = {
+            let mut framebuffer = renderer
+                .bind(&mut target)
+                .map_err(|e| CaptureError::Backend(format!("binding {} target: {e}", spec.what)))?;
+            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
+                spec.render_size,
+                spec.scale,
+                smithay::utils::Transform::Normal,
+            );
+            tracker
+                .render_output(
+                    renderer,
+                    &mut framebuffer,
+                    0,
+                    elements,
+                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
+                )
+                .map_err(|e| CaptureError::Backend(format!("compositing {}: {e:?}", spec.what)))?;
+            renderer
+                .copy_framebuffer(&framebuffer, spec.read_rect, format)
+                .map_err(|e| CaptureError::Backend(format!("reading {} back: {e}", spec.what)))?
+        };
+        let read_size: smithay::utils::Size<i32, smithay::utils::Physical> =
+            (spec.read_rect.size.w, spec.read_rect.size.h).into();
+        let result = {
+            let pixels = renderer
+                .map_texture(&mapping)
+                .map_err(|e| CaptureError::Backend(format!("mapping {}: {e}", spec.what)))?;
+            sink(pixels, read_size)
+        };
+        self.keep_capture_target(format, buffer_size, target);
+        result
     }
 
     /// Composite an output straight into a buffer the client allocated.
@@ -1230,17 +1422,12 @@ impl ViewportState {
     pub(super) fn render_output_into<R>(
         &mut self,
         output: &Output,
-        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
+        target: smithay::backend::allocator::dmabuf::Dmabuf,
         overlay_cursor: bool,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: DmabufCaptureRenderer,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
@@ -1253,43 +1440,16 @@ impl ViewportState {
         let size = output
             .current_mode()
             .map(|mode| output.current_transform().transform_size(mode.size))
-            .ok_or_else(|| "the output has no mode".to_owned())?;
+            .ok_or(CaptureError::Stopped("the output has no mode"))?;
         let elements = crate::render::build_capture(&frame, renderer);
-
-        let mut framebuffer = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("binding the client's buffer: {e}"))?;
-        // From the output, so a rotated screen is drawn into the client's
-        // buffer the way it is displayed rather than the way it is laid out.
-        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
+        Self::render_elements_into_dmabuf(
+            &elements,
             size,
             output.current_scale().fractional_scale(),
-            smithay::utils::Transform::Normal,
-        );
-        let result = tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                &elements,
-                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-            )
-            .map_err(|e| format!("compositing into the client's buffer: {e:?}"))?;
-
-        // Wait for the GPU to finish before the client is told the frame is
-        // ready.
-        //
-        // Rendering is asynchronous: `render_output` returns once the work is
-        // submitted, not once it is done. The shared-memory path reads the
-        // result back, which waits by itself; this one hands the client the
-        // buffer the GPU is still writing into, so a recorder that reads it
-        // immediately sees whatever was there before — an untouched buffer,
-        // which is black. That is a screen share of a black rectangle at the
-        // right resolution and the right frame rate.
-        if let Err(e) = result.sync.wait() {
-            return Err(format!("waiting for the capture to finish: {e}"));
-        }
-        Ok(())
+            target,
+            renderer,
+            "the client's output",
+        )
     }
 
     /// Every monitor at once, as one picture of the desk.
@@ -1303,14 +1463,11 @@ impl ViewportState {
     ///
     /// The pointer comes out right for free: `cursor_for` draws it only on the
     /// output it is over, so exactly one of these frames carries it.
-    fn desk_elements<R>(&mut self, renderer: &mut R) -> Result<DeskElements<R>, String>
+    fn desk_elements<R>(&mut self, renderer: &mut R) -> Result<DeskElements<R>, CaptureError>
     where
-        R: Renderer
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: CaptureRenderer,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         use smithay::backend::renderer::element::utils::{
             CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
@@ -1318,10 +1475,10 @@ impl ViewportState {
 
         let (union, scale) = self
             .all_outputs_layout()
-            .ok_or_else(|| "there are no monitors".to_owned())?;
+            .ok_or(CaptureError::Stopped("there are no monitors"))?;
         let size = self
             .desk_size()
-            .ok_or_else(|| "there are no monitors".to_owned())?;
+            .ok_or(CaptureError::Stopped("there are no monitors"))?;
 
         // Collected first: building a frame needs the whole state, and the
         // space cannot be iterated across that.
@@ -1372,48 +1529,18 @@ impl ViewportState {
     /// Composite the whole desk straight into a consumer's buffer.
     pub(super) fn render_desk_into<R>(
         &mut self,
-        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
+        target: smithay::backend::allocator::dmabuf::Dmabuf,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: DmabufCaptureRenderer,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         let (elements, size) = self.desk_elements(renderer)?;
-
-        let mut framebuffer = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("binding the client's buffer: {e}"))?;
         // Upright and unscaled: every element was already placed in the desk's
         // own physical pixels, including whatever rotation its monitor has.
-        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-            size,
-            1.0,
-            smithay::utils::Transform::Normal,
-        );
-        let result = tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                &elements,
-                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-            )
-            .map_err(|e| format!("compositing the desk into the client's buffer: {e:?}"))?;
-
-        // Waited for, because nothing else will: the client is handed the
-        // buffer the GPU is still writing into, and a consumer that reads it
-        // straight away sees whatever was there before.
-        result
-            .sync
-            .wait()
-            .map_err(|e| format!("waiting for the capture to finish: {e}"))
+        Self::render_elements_into_dmabuf(&elements, size, 1.0, target, renderer, "the desk")
     }
 
     /// Composite the whole desk and read it back, for a stream that cannot be
@@ -1427,70 +1554,30 @@ impl ViewportState {
         &mut self,
         renderer: &mut R,
         sink: F,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
-        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         let (elements, size) = self.desk_elements(renderer)?;
-
-        // The format it will be read back as, because the Vulkan renderer
-        // refuses to convert while copying — see `read_output_pixels_with`.
-        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
-        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
-            (size.w, size.h).into();
-        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
-
-        let mapping = {
-            let mut framebuffer = renderer
-                .bind(&mut target)
-                .map_err(|e| format!("binding a desk capture target: {e}"))?;
-            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-                size,
-                1.0,
-                smithay::utils::Transform::Normal,
-            );
-            tracker
-                .render_output(
-                    renderer,
-                    &mut framebuffer,
-                    0,
-                    &elements,
-                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-                )
-                .map_err(|e| format!("compositing the desk: {e:?}"))?;
-            renderer
-                .copy_framebuffer(
-                    &framebuffer,
-                    smithay::utils::Rectangle::from_size(buffer_size),
-                    format,
-                )
-                .map_err(|e| format!("reading the desk back: {e}"))?
-        };
-        // The sink runs while the mapping is alive, so a caller that can
-        // consume a slice never sees an intermediate frame-sized copy. The
-        // readback target goes back to the scratch pool whether the sink
-        // liked what it got or not: the pixels were read successfully either
-        // way.
-        let result = {
-            let pixels = renderer
-                .map_texture(&mapping)
-                .map_err(|e| format!("mapping a desk capture: {e}"))?;
-            sink(pixels, size)
-        };
-        self.keep_capture_target(format, buffer_size, target);
-        result
+        let read_rect = smithay::utils::Rectangle::from_size((size.w, size.h).into());
+        self.read_elements_pixels_with(
+            &elements,
+            ReadSpec {
+                render_size: size,
+                read_rect,
+                scale: 1.0,
+                what: "the desk",
+            },
+            renderer,
+            sink,
+        )
     }
 
     fn copy_one<R, B>(
@@ -1498,17 +1585,9 @@ impl ViewportState {
         output: &Output,
         copy: &PendingCopy,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
@@ -1534,17 +1613,9 @@ impl ViewportState {
         overlay_cursor: bool,
         buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
@@ -1581,19 +1652,14 @@ impl ViewportState {
         overlay_cursor: bool,
         renderer: &mut R,
         sink: F,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
-        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
@@ -1608,7 +1674,7 @@ impl ViewportState {
         let size = output
             .current_mode()
             .map(|mode| output.current_transform().transform_size(mode.size))
-            .ok_or_else(|| "the output has no mode".to_owned())?;
+            .ok_or(CaptureError::Stopped("the output has no mode"))?;
 
         let elements = crate::render::build_capture(&frame, renderer);
         // What went into the copy. A capture that comes back black is either a
@@ -1622,68 +1688,21 @@ impl ViewportState {
             if frame.shell.is_some() { "yes" } else { "no" }
         );
 
-        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
-            (size.w, size.h).into();
-        // Allocated in the format it will be read back as, because a renderer
-        // is entitled to refuse to convert while copying and the Vulkan one
-        // does: "cannot convert DrmFourcc(AR24) to DrmFourcc(XR24) while
-        // copying" is what every capture on real hardware said, while the
-        // nested GLES renderer converted quietly and hid it.
-        //
-        // XRGB either way, which is what a client is offered: a screenshot has
-        // no transparency to carry, and a client that read the fourth byte as
-        // alpha would show the whole image as see-through.
-        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
-        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
-
-        let mapping = {
-            let mut framebuffer = renderer
-                .bind(&mut target)
-                .map_err(|e| format!("binding the copy target: {e}"))?;
-            // From the output, so the copy carries its scale and its
-            // transform. Hand-rolling it as (mode size, 1.0, Normal)
-            // composites the desktop in the output's logical space — portrait,
-            // for a rotated screen — and writes it into a landscape buffer
-            // without turning it, which is a screenshot lying on its side.
-            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-                size,
-                output.current_scale().fractional_scale(),
-                smithay::utils::Transform::Normal,
-            );
-            tracker
-                .render_output(
-                    renderer,
-                    &mut framebuffer,
-                    0,
-                    &elements,
-                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-                )
-                .map_err(|e| format!("compositing the copy: {e:?}"))?;
-
-            renderer
-                .copy_framebuffer(
-                    &framebuffer,
-                    smithay::utils::Rectangle::new(
-                        (region.loc.x, region.loc.y).into(),
-                        (region.size.w, region.size.h).into(),
-                    ),
-                    format,
-                )
-                .map_err(|e| format!("reading the copy back: {e}"))?
-        };
-        // The sink runs while the mapping is alive, so the shared-memory
-        // paths copy straight from it rather than through a frame-sized `Vec`
-        // of their own. The readback target goes back to the scratch pool
-        // whether the sink liked what it got or not: the pixels were read
-        // successfully either way.
-        let result = {
-            let pixels = renderer
-                .map_texture(&mapping)
-                .map_err(|e| format!("mapping the copy: {e}"))?;
-            sink(pixels, region.size)
-        };
-        self.keep_capture_target(format, buffer_size, target);
-        result
+        let read_rect = smithay::utils::Rectangle::new(
+            (region.loc.x, region.loc.y).into(),
+            (region.size.w, region.size.h).into(),
+        );
+        self.read_elements_pixels_with(
+            &elements,
+            ReadSpec {
+                render_size: size,
+                read_rect,
+                scale: output.current_scale().fractional_scale(),
+                what: "the copy",
+            },
+            renderer,
+            sink,
+        )
     }
 
     /// [`Self::read_output_pixels_with`] with the pixels copied into an owned
@@ -1700,17 +1719,9 @@ impl ViewportState {
         region: smithay::utils::Rectangle<i32, smithay::utils::Physical>,
         overlay_cursor: bool,
         renderer: &mut R,
-    ) -> Result<Vec<u8>, String>
+    ) -> Result<Vec<u8>, CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
@@ -1740,17 +1751,9 @@ impl ViewportState {
         id: u32,
         buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
@@ -1769,46 +1772,16 @@ impl ViewportState {
     pub(super) fn render_window_into<R>(
         &mut self,
         id: u32,
-        mut target: smithay::backend::allocator::dmabuf::Dmabuf,
+        target: smithay::backend::allocator::dmabuf::Dmabuf,
         renderer: &mut R,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<smithay::backend::allocator::dmabuf::Dmabuf>
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: DmabufCaptureRenderer,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         let (elements, size) = self.window_elements(id, renderer)?;
-
-        let mut framebuffer = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("binding a window capture target: {e}"))?;
-        let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-            size,
-            1.0,
-            smithay::utils::Transform::Normal,
-        );
-        let result = tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                &elements,
-                smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-            )
-            .map_err(|e| format!("compositing a window: {e:?}"))?;
-
-        // Waited for, because nothing else will. Rendering returns once the
-        // work is submitted, and a consumer handed the buffer the GPU is still
-        // writing into reads whatever was there before.
-        result
-            .sync
-            .wait()
-            .map_err(|e| format!("waiting for a window capture to finish: {e}"))
+        Self::render_elements_into_dmabuf(&elements, size, 1.0, target, renderer, "a window")
     }
 
     /// One window's own surface tree, drawn at its own origin.
@@ -1826,13 +1799,15 @@ impl ViewportState {
     /// share of a window went on streaming what was in it across the lock
     /// screen. A share that stops rather than freezes: the last frame before
     /// the lock is as much of the desktop as the next one would be.
-    fn window_elements<R>(&mut self, id: u32, renderer: &mut R) -> Result<WindowElements<R>, String>
+    fn window_elements<R>(
+        &mut self,
+        id: u32,
+        renderer: &mut R,
+    ) -> Result<WindowElements<R>, CaptureError>
     where
-        R: Renderer
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + crate::background_effect::BackgroundEffectRenderer,
+        R: CaptureRenderer,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         use smithay::backend::renderer::element::Kind;
         use smithay::desktop::PopupManager;
@@ -1841,14 +1816,14 @@ impl ViewportState {
         let view = self
             .views
             .get(id)
-            .ok_or_else(|| "no such window".to_owned())?;
+            .ok_or(CaptureError::Stopped("no such window"))?;
         let window = view.window.clone();
         let geometry = window.geometry();
         let size: smithay::utils::Size<i32, smithay::utils::Physical> =
             (geometry.size.w.max(1), geometry.size.h.max(1)).into();
         let surface = window
             .wl_surface()
-            .ok_or_else(|| "that window has no surface".to_owned())?
+            .ok_or(CaptureError::Stopped("that window has no surface"))?
             .into_owned();
         if self.locked || !view.capture_allowed {
             return Ok((Vec::new(), size));
@@ -1903,77 +1878,56 @@ impl ViewportState {
         id: u32,
         renderer: &mut R,
         sink: F,
-    ) -> Result<(), String>
+    ) -> Result<(), CaptureError>
     where
-        R: Renderer
-            + Bind<B>
-            + Offscreen<B>
-            + ExportMem
-            + smithay::backend::renderer::ImportAll
-            + smithay::backend::renderer::ImportMem
-            + smithay::backend::renderer::ImportDma
-            + crate::background_effect::BackgroundEffectRenderer,
-        // Held between frames; see `capture_scratch`.
+        R: OffscreenCaptureRenderer<B>,
         B: 'static,
-        F: FnOnce(&[u8], smithay::utils::Size<i32, smithay::utils::Physical>) -> Result<(), String>,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         let (elements, size) = self.window_elements(id, renderer)?;
-
-        let format = smithay::backend::allocator::Fourcc::Xrgb8888;
-        let buffer_size: smithay::utils::Size<i32, smithay::utils::Buffer> =
-            (size.w, size.h).into();
-        let mut target: B = self.take_capture_target(renderer, format, buffer_size)?;
-
-        let mapping = {
-            let mut framebuffer = renderer
-                .bind(&mut target)
-                .map_err(|e| format!("binding a window capture target: {e}"))?;
-            // A window, not an output: its own size, upright. A window is not
-            // rotated by the screen it happens to be on — what a client asked
-            // to capture is the window.
-            let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::new(
-                size,
-                1.0,
-                smithay::utils::Transform::Normal,
-            );
-            tracker
-                .render_output(
-                    renderer,
-                    &mut framebuffer,
-                    0,
-                    &elements,
-                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-                )
-                .map_err(|e| format!("compositing a window: {e:?}"))?;
-            renderer
-                .copy_framebuffer(
-                    &framebuffer,
-                    smithay::utils::Rectangle::from_size(buffer_size),
-                    format,
-                )
-                .map_err(|e| format!("reading a window back: {e}"))?
-        };
-        // The sink runs while the mapping is alive, so a caller that can
-        // consume a slice never sees an intermediate frame-sized copy. The
-        // readback target goes back to the scratch pool whether the sink
-        // liked what it got or not: the pixels were read successfully either
-        // way.
-        let result = {
-            let pixels = renderer
-                .map_texture(&mapping)
-                .map_err(|e| format!("mapping a window capture: {e}"))?;
-            sink(pixels, size)
-        };
-        self.keep_capture_target(format, buffer_size, target);
-        result
+        let read_rect = smithay::utils::Rectangle::from_size((size.w, size.h).into());
+        // A window, not an output: its own size, upright. A window is not
+        // rotated by the screen it happens to be on — what a client asked
+        // to capture is the window.
+        self.read_elements_pixels_with(
+            &elements,
+            ReadSpec {
+                render_size: size,
+                read_rect,
+                scale: 1.0,
+                what: "a window",
+            },
+            renderer,
+            sink,
+        )
     }
 }
 
 #[cfg(test)]
 mod screenshot_encoder_budget_tests {
     use super::*;
+
+    #[test]
+    fn capture_error_maps_to_expected_failure_reasons() {
+        use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
+        assert_eq!(
+            CaptureError::BufferConstraints("bad stride".into()).failure_reason(),
+            FailureReason::BufferConstraints
+        );
+        assert_eq!(
+            CaptureError::Stopped("no such window").failure_reason(),
+            FailureReason::Stopped
+        );
+        assert_eq!(
+            CaptureError::Backend("bind failed".into()).failure_reason(),
+            FailureReason::Unknown
+        );
+    }
 
     /// The budget is a budget: the slots go out at the cap and come back when
     /// the threads holding them end. Without the cap an application driving

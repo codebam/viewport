@@ -102,7 +102,7 @@ pub struct Shared(Arc<Mutex<State>>);
 
 impl Shared {
     pub fn update_zones(&self, zones: Vec<Zone>) -> Vec<OwnedObjectPath> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = crate::dbus_util::lock_unpoisoned(&self.0);
         if state.zones == zones {
             return Vec::new();
         }
@@ -115,7 +115,7 @@ impl Shared {
     }
 
     fn remove(&self, path: &OwnedObjectPath, generation: u64) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = crate::dbus_util::lock_unpoisoned(&self.0);
         if state
             .sessions
             .get(path)
@@ -127,11 +127,11 @@ impl Shared {
 }
 
 #[derive(Clone, Default)]
-pub struct Signals(Arc<Mutex<Option<crate::dbus::sync::Connection>>>);
+pub struct Signals(crate::dbus_util::BusSignals);
 
 impl Signals {
     pub fn set_connection(&self, connection: crate::dbus::sync::Connection) {
-        *self.0.lock().unwrap() = Some(connection);
+        self.0.set_connection(connection);
     }
 
     fn emit(
@@ -140,8 +140,9 @@ impl Signals {
         session: &OwnedObjectPath,
         options: HashMap<String, OwnedVariant>,
     ) {
-        let connection = self.0.lock().unwrap().clone();
-        let Some(connection) = connection else { return };
+        let Some(connection) = self.0.connection() else {
+            return;
+        };
         if let Err(error) = connection.emit_blocking(
             None::<&str>,
             OBJECT_PATH,
@@ -172,7 +173,7 @@ impl Signals {
         options.insert("activation_id".into(), OwnedVariant::from(activation_id));
         options.insert(
             "cursor_position".into(),
-            OwnedVariant::try_from(zbus::Variant::from((cursor.x, cursor.y))).expect("tuple"),
+            crate::dbus_util::owned((cursor.x, cursor.y)),
         );
         options.insert("barrier_id".into(), OwnedVariant::from(barrier_id));
         self.emit("Activated", session, options);
@@ -188,7 +189,7 @@ impl Signals {
         options.insert("activation_id".into(), OwnedVariant::from(activation_id));
         options.insert(
             "cursor_position".into(),
-            OwnedVariant::try_from(zbus::Variant::from((cursor.x, cursor.y))).expect("tuple"),
+            crate::dbus_util::owned((cursor.x, cursor.y)),
         );
         self.emit("Deactivated", session, options);
     }
@@ -218,7 +219,7 @@ impl InputCapture {
     }
 
     fn valid_session(&self, path: &OwnedObjectPath, app_id: &str) -> Result<(), zbus::fdo::Error> {
-        let state = self.shared.0.lock().unwrap();
+        let state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
         match state.sessions.get(path) {
             Some(session) if session.app_id == app_id => Ok(()),
             Some(_) => Err(zbus::fdo::Error::AccessDenied(
@@ -238,30 +239,34 @@ impl InputCapture {
         owner: Option<String>,
     ) -> Result<(), String> {
         let generation = {
-            let mut state = self.shared.0.lock().unwrap();
+            let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
             state.next_generation = state.next_generation.wrapping_add(1).max(1);
             state.next_generation
         };
-        let displaced = self.sessions.lock().unwrap().sessions.insert(
-            path.clone(),
-            crate::screencast::portal::Session::new_input_capture(app_id, owner, generation),
-        );
+        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
+            .sessions
+            .insert(
+                path.clone(),
+                crate::screencast::portal::Session::new_input_capture(app_id, owner, generation),
+            );
         if let Some(displaced) = displaced {
             crate::screencast::portal::release_session(&displaced, &path, &self.sender);
             let _ = server.remove::<SessionObject, _>(&path).await;
         }
-        self.shared.0.lock().unwrap().sessions.insert(
-            path.clone(),
-            Session {
-                generation,
-                app_id: app_id.to_owned(),
-                started: false,
-                capabilities: 0,
-                enabled: false,
-                eis: false,
-                barriers: Vec::new(),
-            },
-        );
+        crate::dbus_util::lock_unpoisoned(&self.shared.0)
+            .sessions
+            .insert(
+                path.clone(),
+                Session {
+                    generation,
+                    app_id: app_id.to_owned(),
+                    started: false,
+                    capabilities: 0,
+                    enabled: false,
+                    eis: false,
+                    barriers: Vec::new(),
+                },
+            );
         if let Err(error) = server
             .at(
                 &path,
@@ -274,7 +279,9 @@ impl InputCapture {
             .await
         {
             self.shared.remove(&path, generation);
-            self.sessions.lock().unwrap().sessions.remove(&path);
+            crate::dbus_util::lock_unpoisoned(&self.sessions)
+                .sessions
+                .remove(&path);
             return Err(error.to_string());
         }
         Ok(())
@@ -306,7 +313,7 @@ impl InputCapture {
             return (RESPONSE_FAILED, HashMap::new());
         }
         let generation = {
-            let state = self.shared.0.lock().unwrap();
+            let state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
             let Some(session) = state.sessions.get(path) else {
                 return (RESPONSE_FAILED, HashMap::new());
             };
@@ -322,7 +329,7 @@ impl InputCapture {
                 return (RESPONSE_CANCELLED, HashMap::new());
             }
         };
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
         let Some(session) = state.sessions.get_mut(path) else {
             return (RESPONSE_CANCELLED, HashMap::new());
         };
@@ -335,7 +342,7 @@ impl InputCapture {
         // the answer is what lets the application start using it and the
         // checks are made against this row.
         let clipboard = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get_mut(path) {
                 Some(portal) => {
                     let asked = portal.clipboard_requested();
@@ -366,7 +373,7 @@ impl InputCapture {
         app_id: &str,
         enabled: bool,
     ) -> (u32, HashMap<String, OwnedVariant>) {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
         let Some(session) = state.sessions.get_mut(&path) else {
             return (RESPONSE_FAILED, HashMap::new());
         };
@@ -492,17 +499,14 @@ impl InputCapture {
         if self.valid_session(&path, app_id).is_err() {
             return (RESPONSE_FAILED, HashMap::new());
         }
-        let state = self.shared.0.lock().unwrap();
+        let state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
         let zones: Vec<(u32, u32, i32, i32)> = state
             .zones
             .iter()
             .map(|z| (z.width, z.height, z.x, z.y))
             .collect();
         let mut results = HashMap::new();
-        results.insert(
-            "zones".into(),
-            OwnedVariant::try_from(zbus::Variant::from(zones)).expect("zones"),
-        );
+        results.insert("zones".into(), crate::dbus_util::owned(zones));
         results.insert("zone_set".into(), OwnedVariant::from(state.zone_set));
         (RESPONSE_SUCCESS, results)
     }
@@ -522,7 +526,7 @@ impl InputCapture {
             return (RESPONSE_FAILED, HashMap::new());
         }
         let path = OwnedObjectPath::from(session_handle);
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
         if state.zone_set != zone_set {
             return (RESPONSE_FAILED, HashMap::new());
         }
@@ -573,10 +577,7 @@ impl InputCapture {
         }
         session.barriers = accepted;
         let mut results = HashMap::new();
-        results.insert(
-            "failed_barriers".into(),
-            OwnedVariant::try_from(zbus::Variant::from(failed)).expect("ids"),
-        );
+        results.insert("failed_barriers".into(), crate::dbus_util::owned(failed));
         (RESPONSE_SUCCESS, results)
     }
 
@@ -624,11 +625,7 @@ impl InputCapture {
             .get("activation_id")
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
-        let generation = self
-            .shared
-            .0
-            .lock()
-            .unwrap()
+        let generation = crate::dbus_util::lock_unpoisoned(&self.shared.0)
             .sessions
             .get(&path)
             .map(|session| session.generation)
@@ -656,7 +653,7 @@ impl InputCapture {
         }
         let path = OwnedObjectPath::from(session);
         let (capabilities, generation) = {
-            let mut state = self.shared.0.lock().unwrap();
+            let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
             let entry = state
                 .sessions
                 .get_mut(&path)
@@ -681,11 +678,7 @@ impl InputCapture {
             })
             .is_err()
         {
-            if let Some(entry) = self
-                .shared
-                .0
-                .lock()
-                .unwrap()
+            if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.shared.0)
                 .sessions
                 .get_mut(&path)
                 .filter(|entry| entry.generation == generation)
@@ -910,11 +903,7 @@ impl crate::state::ViewportState {
             Ok(context) => context,
             Err(error) => {
                 tracing::warn!("input capture: could not create EI context: {error}");
-                if let Some(entry) = self
-                    .input_capture_shared
-                    .0
-                    .lock()
-                    .unwrap()
+                if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
                     .sessions
                     .get_mut(&session)
                 {
@@ -933,11 +922,7 @@ impl crate::state::ViewportState {
             Ok(token) => token,
             Err(error) => {
                 tracing::warn!("input capture: could not watch EI socket: {error}");
-                if let Some(entry) = self
-                    .input_capture_shared
-                    .0
-                    .lock()
-                    .unwrap()
+                if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
                     .sessions
                     .get_mut(&session)
                 {
@@ -1036,21 +1021,26 @@ impl crate::state::ViewportState {
                 {
                     if let Some(keyboard) = self.seat.get_keyboard() {
                         let device = keyboard.with_xkb_state(self, |xkb| {
-                            let keymap =
-                                KeymapFile::new(unsafe { xkb.xkb().lock().unwrap().keymap() });
+                            let keymap = KeymapFile::new(unsafe {
+                                crate::dbus_util::lock_unpoisoned(xkb.xkb()).keymap()
+                            });
                             bind.seat.add_device(
                                 Some("Viewport captured keyboard"),
                                 eis::device::DeviceType::Virtual,
                                 DeviceCapability::Keyboard.into(),
                                 |device| {
                                     if let Some(interface) = device.interface::<eis::Keyboard>() {
-                                        let _ = keymap.with_fd(false, |fd, size| {
+                                        if let Err(e) = keymap.with_fd(false, |fd, size| {
                                             interface.keymap(
                                                 eis::keyboard::KeymapType::Xkb,
                                                 size as u32,
                                                 fd,
                                             )
-                                        });
+                                        }) {
+                                            tracing::warn!(
+                                                "input capture: could not share XKB keymap fd: {e}"
+                                            );
+                                        }
                                     }
                                 },
                             )
@@ -1102,11 +1092,7 @@ impl crate::state::ViewportState {
             self.deactivate_input_capture();
         }
         self.input_capture_connections.live.remove(session);
-        if let Some(entry) = self
-            .input_capture_shared
-            .0
-            .lock()
-            .unwrap()
+        if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
             .sessions
             .get_mut(session)
             .filter(|entry| Some(entry.generation) == generation)
@@ -1167,7 +1153,7 @@ impl crate::state::ViewportState {
 
     pub fn suspend_input_capture(&mut self) {
         let sessions = {
-            let mut shared = self.input_capture_shared.0.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0);
             shared
                 .sessions
                 .iter_mut()
@@ -1213,10 +1199,7 @@ impl crate::state::ViewportState {
         generation: u64,
         require_eis: bool,
     ) -> bool {
-        self.input_capture_shared
-            .0
-            .lock()
-            .unwrap()
+        crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
             .sessions
             .get(session)
             .is_some_and(|entry| {
@@ -1264,6 +1247,7 @@ impl crate::state::ViewportState {
         self.input_capture_connections
             .suppressed_buttons
             .extend(active.captured_buttons);
+        let mut flush_failed = false;
         if let Some(live) = self
             .input_capture_connections
             .live
@@ -1274,8 +1258,14 @@ impl crate::state::ViewportState {
                 device.stop_emulating();
             }
             if let Some(connection) = &live.connection {
-                let _ = connection.flush();
+                if let Err(e) = connection.flush() {
+                    tracing::warn!("input capture: flush on deactivate failed: {e}");
+                    flush_failed = true;
+                }
             }
+        }
+        if flush_failed {
+            self.input_capture_disconnected(&active.session);
         }
         let cursor = self
             .seat
@@ -1310,7 +1300,11 @@ impl crate::state::ViewportState {
             device.start_emulating(id);
         }
         if let Some(connection) = &live.connection {
-            let _ = connection.flush();
+            if let Err(e) = connection.flush() {
+                tracing::warn!("input capture: flush on activate failed: {e}");
+                self.input_capture_disconnected(&session);
+                return false;
+            }
         }
         let modifiers = self
             .seat
@@ -1603,7 +1597,7 @@ impl crate::state::ViewportState {
                 _ => return CaptureRoute::Local,
             };
             let trigger = {
-                let shared = self.input_capture_shared.0.lock().unwrap();
+                let shared = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0);
                 shared
                     .sessions
                     .iter()
@@ -1797,8 +1791,14 @@ impl crate::state::ViewportState {
             }
             _ => return CaptureRoute::Local,
         }
-        if let Some(connection) = &live.connection {
-            let _ = connection.flush();
+        let flush_err = live
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.flush().err());
+        if let Some(e) = flush_err {
+            tracing::warn!("input capture: flush failed during input: {e}");
+            self.input_capture_disconnected(&active);
+            return CaptureRoute::Local;
         }
         if let Some(modifiers) = modifiers {
             self.broadcast_input_capture_modifiers(modifiers);
@@ -1847,8 +1847,14 @@ impl crate::state::ViewportState {
         };
         if let Some(interface) = device.interface::<eis::Keyboard>() {
             send_keyboard_modifiers(live.connection.as_ref(), &interface, modifiers);
-            if let Some(connection) = &live.connection {
-                let _ = connection.flush();
+            if let Some(e) = live
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.flush().err())
+            {
+                tracing::warn!("input capture: flush on modifier prime failed: {e}");
+                self.input_capture_disconnected(session);
+                return;
             }
         }
         self.input_capture_connections.modifiers = Some(modifiers);
@@ -1871,7 +1877,8 @@ impl crate::state::ViewportState {
             return;
         }
         self.input_capture_connections.modifiers = Some(modifiers);
-        for live in self.input_capture_connections.live.values() {
+        let mut disconnected = Vec::new();
+        for (session, live) in &self.input_capture_connections.live {
             for device in live
                 .ready
                 .iter()
@@ -1882,8 +1889,14 @@ impl crate::state::ViewportState {
                 }
             }
             if let Some(connection) = &live.connection {
-                let _ = connection.flush();
+                if let Err(e) = connection.flush() {
+                    tracing::warn!("input capture: flush on modifier sync failed: {e}");
+                    disconnected.push(session.clone());
+                }
             }
+        }
+        for session in disconnected {
+            self.input_capture_disconnected(&session);
         }
     }
 }

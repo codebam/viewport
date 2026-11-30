@@ -218,6 +218,9 @@ pub struct Picker {
     pub app: String,
     /// Where the answer goes when there is one.
     pub reply: Reply,
+    /// Timer registration for `PICK_TIMEOUT`, removed on confirm/cancel so
+    /// answered pickers do not leave stale timers in calloop.
+    pub timeout_token: Option<smithay::reexports::calloop::RegistrationToken>,
 }
 
 /// Who is waiting on the chooser.

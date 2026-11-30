@@ -958,6 +958,7 @@ impl ViewportState {
                                 // a screen rather than a screenshot of one, and
                                 // a share without a pointer is hard to follow.
                                 self.render_output_into(&shared, target.clone(), true, renderer)
+                                    .map_err(|e| e.to_string())
                             });
                     }
                     Some(crate::screencast::Target::Window(id)) => {
@@ -978,6 +979,7 @@ impl ViewportState {
                         cast.stream
                             .with_target(size, &pipewire.thread_loop, |target| {
                                 self.render_window_into(id, target.clone(), renderer)
+                                    .map_err(|e| e.to_string())
                             });
                     }
                     // One monitor's frame does the desk, and the rest skip it:
@@ -989,6 +991,7 @@ impl ViewportState {
                         cast.stream
                             .with_target(size, &pipewire.thread_loop, |target| {
                                 self.render_desk_into(target.clone(), renderer)
+                                    .map_err(|e| e.to_string())
                             });
                     }
                     _ => {}
@@ -1335,6 +1338,7 @@ impl ViewportState {
             shortcuts,
             app,
             reply,
+            timeout_token: None,
         });
 
         // The keys have to come here rather than to whatever was focused: the
@@ -1352,8 +1356,9 @@ impl ViewportState {
 
         // Answered either way, in the end. An application left waiting on a
         // chooser nobody is looking at shows a share that is forever about to
-        // start.
-        let _ = self.loop_handle.insert_source(
+        // start. If registering the deadline itself fails, cancel immediately
+        // so `self.picker` never stays stuck `Some` and wedges keyboard input.
+        match self.loop_handle.insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(Self::PICK_TIMEOUT),
             move |_, _, state| {
                 if state.picker.as_ref().is_some_and(|picker| picker.id == id) {
@@ -1362,7 +1367,17 @@ impl ViewportState {
                 }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
-        );
+        ) {
+            Ok(token) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.timeout_token = Some(token);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("screencast picker: could not arm timeout ({e}); cancelling");
+                self.cancel_screencast_pick();
+            }
+        }
     }
 
     /// Answer a global-shortcuts request.
@@ -1852,9 +1867,12 @@ impl ViewportState {
     /// dialogue. It is not what this one draws, and answering with a subset
     /// nobody chose would be inventing a decision.
     pub fn confirm_screencast_pick(&mut self) {
-        let Some(picker) = self.picker.take() else {
+        let Some(mut picker) = self.picker.take() else {
             return;
         };
+        if let Some(token) = picker.timeout_token.take() {
+            self.loop_handle.remove(token);
+        }
         let id = picker.id;
         let devices = picker.devices;
         let selected = picker.sources.into_iter().nth(picker.selected);
@@ -1923,9 +1941,12 @@ impl ViewportState {
 
     /// Agree to nothing, which the application is told is a refusal.
     pub fn cancel_screencast_pick(&mut self) {
-        let Some(picker) = self.picker.take() else {
+        let Some(mut picker) = self.picker.take() else {
             return;
         };
+        if let Some(token) = picker.timeout_token.take() {
+            self.loop_handle.remove(token);
+        }
         // Dropping the sender would answer too — the other end reads a closed
         // channel as no answer — but saying so keeps the reason in one place.
         self.pending_shortcuts = None;
@@ -2019,21 +2040,6 @@ impl ViewportState {
             );
         });
 
-        // Armed either way, because the two ends of this meet nowhere: the
-        // success announces itself from another thread, and only this thread
-        // may clear what is recorded about the share. At the deadline it
-        // settles the question one way or the other — refusal and teardown
-        // if the node never came, the record swept up if it did.
-        let _ = self.loop_handle.insert_source(
-            smithay::reexports::calloop::timer::Timer::from_duration(
-                crate::screencast::stream::NODE_TIMEOUT,
-            ),
-            move |_, _, state| {
-                state.finish_share(id);
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            },
-        );
-
         self.pending_shares.push(PendingShare {
             id,
             arrival: begun.arrival,
@@ -2041,6 +2047,24 @@ impl ViewportState {
             name: begun.name,
             reply,
         });
+
+        // Armed either way, because the two ends of this meet nowhere: the
+        // success announces itself from another thread, and only this thread
+        // may clear what is recorded about the share. At the deadline it
+        // settles the question one way or the other — refusal and teardown
+        // if the node never came, the record swept up if it did.
+        if let Err(e) = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(
+                crate::screencast::stream::NODE_TIMEOUT,
+            ),
+            move |_, _, state| {
+                state.finish_share(id);
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        ) {
+            tracing::warn!("screencast: could not arm share timeout ({e}); cancelling");
+            self.finish_share(id);
+        }
     }
 
     /// Settle a share whose node was being waited on.

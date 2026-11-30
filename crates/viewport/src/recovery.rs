@@ -1021,35 +1021,27 @@ impl ViewportState {
 
         self.drop_device_outputs(index);
         self.unwatch_device(index);
-        if let Some(device) = self
-            .udev
-            .as_mut()
-            .and_then(|udev| udev.devices.get_mut(index))
-        {
-            device.online = false;
-            device.recovery = Step::Reopen;
-            device.errors = 0;
-            device.attempts = 0;
-            device.stepped_at = None;
-            device.settle = 0;
-            device.offline_since = Some(std::time::Instant::now());
-            // The fd goes back now, not when the replacement opens. A card
-            // that comes back on the *same* minor — a driver rebind without a
-            // fresh device — is taken again through `install_device`, which
-            // opens before it releases (it must: the open has to succeed
-            // before anything is torn down), and logind answers a second
-            // `TakeDevice` on a still-held device with "already taken" for
-            // ever. Releasing here is what makes the same-node retry possible.
-            if let Some(seat_fd) = device.seat_fd.take() {
-                use smithay::backend::session::Session as _;
-                if let Err(e) = self
-                    .udev
-                    .as_mut()
-                    .expect("checked above")
-                    .session
-                    .close(seat_fd)
-                {
-                    tracing::warn!("gpu {index}: could not release the removed device: {e}");
+        if let Some(udev) = self.udev.as_mut() {
+            if let Some(device) = udev.devices.get_mut(index) {
+                device.online = false;
+                device.recovery = Step::Reopen;
+                device.errors = 0;
+                device.attempts = 0;
+                device.stepped_at = None;
+                device.settle = 0;
+                device.offline_since = Some(std::time::Instant::now());
+                // The fd goes back now, not when the replacement opens. A card
+                // that comes back on the *same* minor — a driver rebind without a
+                // fresh device — is taken again through `install_device`, which
+                // opens before it releases (it must: the open has to succeed
+                // before anything is torn down), and logind answers a second
+                // `TakeDevice` on a still-held device with "already taken" for
+                // ever. Releasing here is what makes the same-node retry possible.
+                if let Some(seat_fd) = device.seat_fd.take() {
+                    use smithay::backend::session::Session as _;
+                    if let Err(e) = udev.session.close(seat_fd) {
+                        tracing::warn!("gpu {index}: could not release the removed device: {e}");
+                    }
                 }
             }
             // The lease global goes with the card in the sense that nothing

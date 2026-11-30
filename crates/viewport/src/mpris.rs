@@ -65,23 +65,6 @@ const MAX_ART: usize = 2048;
 /// the outer bound on the string one player can publish.
 const MAX_ART_DATA: usize = 16 << 20;
 
-/// A UTF-8-safe prefix of `text` no longer than `max` bytes.
-fn truncate(mut text: String, max: usize, property: &str) -> String {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    tracing::debug!(
-        "mpris {property} truncated from {} to {end} bytes",
-        text.len()
-    );
-    text.truncate(end);
-    text
-}
-
 /// Bound cover art without corrupting it: a data URL that is too large is
 /// dropped whole, a remote URL is truncated like any other metadata string.
 fn bound_art(url: String) -> String {
@@ -527,16 +510,16 @@ impl Worker {
         };
         // Artists are a list, because a track can have several, and every
         // player sends one even for the single case.
-        let artist = truncate(
-            metadata
+        let artist = crate::text::truncate(
+            &metadata
                 .get("xesam:artist")
                 .and_then(|value| <Vec<String>>::try_from(value.clone()).ok())
                 .unwrap_or_default()
                 .join(", "),
             MAX_ARTIST,
-            "artist",
+            "mpris artist",
         );
-        let title = truncate(text("xesam:title"), MAX_TITLE, "title");
+        let title = crate::text::truncate(&text("xesam:title"), MAX_TITLE, "mpris title");
 
         // A player that is running with nothing loaded — a browser that has
         // published the interface for a tab that has no media yet — has
@@ -554,7 +537,7 @@ impl Worker {
             id: name.strip_prefix(PREFIX).unwrap_or(name).to_owned(),
             title,
             artist,
-            album: truncate(text("xesam:album"), MAX_ALBUM, "album"),
+            album: crate::text::truncate(&text("xesam:album"), MAX_ALBUM, "mpris album"),
             status: status.to_lowercase(),
             art: bound_art(art_url(&text("mpris:artUrl"))),
             can_go_next,
@@ -845,11 +828,14 @@ mod tests {
     #[test]
     fn metadata_is_capped_without_splitting_a_character() {
         // A two-byte character at the cut point moves the cut one byte left.
-        assert_eq!(truncate("aé".to_owned(), 2, "title"), "a");
-        assert_eq!(truncate("aé".to_owned(), 3, "title"), "aé");
-        assert_eq!(truncate("short".to_owned(), 64, "title"), "short");
+        assert_eq!(crate::text::truncate("aé", 2, "mpris title"), "a");
+        assert_eq!(crate::text::truncate("aé", 3, "mpris title"), "aé");
+        assert_eq!(crate::text::truncate("short", 64, "mpris title"), "short");
 
         let long = "x".repeat(MAX_TITLE * 3);
-        assert_eq!(truncate(long, MAX_TITLE, "title").len(), MAX_TITLE);
+        assert_eq!(
+            crate::text::truncate(&long, MAX_TITLE, "mpris title").len(),
+            MAX_TITLE
+        );
     }
 }

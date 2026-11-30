@@ -9,9 +9,32 @@
 // once, gathered so the next service starts from one copy rather than a
 // fifth.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
 use zbus::{OwnedVariant, Variant};
+
+/// Lock a mutex shared across worker/portal threads, recovering the inner value
+/// if another thread panicked while holding it so a worker failure does not
+/// cascade into a compositor panic.
+#[inline]
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Shared connection slot written by the bus setup thread and read from the
+/// compositor event loop to emit portal signals without blocking under a lock.
+#[derive(Clone, Default)]
+pub(crate) struct BusSignals(Arc<Mutex<Option<crate::dbus::sync::Connection>>>);
+
+impl BusSignals {
+    pub fn set_connection(&self, connection: crate::dbus::sync::Connection) {
+        *lock_unpoisoned(&self.0) = Some(connection);
+    }
+
+    pub fn connection(&self) -> Option<crate::dbus::sync::Connection> {
+        lock_unpoisoned(&self.0).clone()
+    }
+}
 
 /// A value the way D-Bus carries it.
 ///

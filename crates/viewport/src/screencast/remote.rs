@@ -317,10 +317,7 @@ impl RemoteDesktop {
             return;
         }
         let path = OwnedObjectPath::from(session_handle);
-        let granted = self
-            .sessions
-            .lock()
-            .unwrap()
+        let granted = crate::dbus_util::lock_unpoisoned(&self.sessions)
             .sessions
             .get(&path)
             .map(|session| session.granted_devices)
@@ -356,7 +353,10 @@ impl RemoteDesktop {
     /// is also what a reader of the table would take as "this session has a
     /// socket", and it would be wrong.
     fn forget_eis(&self, path: &OwnedObjectPath) {
-        if let Some(session) = self.sessions.lock().unwrap().sessions.get_mut(path) {
+        if let Some(session) = crate::dbus_util::lock_unpoisoned(&self.sessions)
+            .sessions
+            .get_mut(path)
+        {
             session.eis = false;
         }
     }
@@ -437,10 +437,12 @@ impl RemoteDesktop {
         //
         // Out of the lock before anything is awaited, for the same reason as
         // on the screen-share side.
-        let displaced = self.sessions.lock().unwrap().sessions.insert(
-            path.clone(),
-            super::portal::Session::new(app_id, owner, true),
-        );
+        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
+            .sessions
+            .insert(
+                path.clone(),
+                super::portal::Session::new(app_id, owner, true),
+            );
         if let Some(displaced) = displaced {
             release_session(&displaced, &path, &self.sender);
             // And the old object off the bus, so the new one can take the
@@ -496,7 +498,7 @@ impl RemoteDesktop {
             & ALL_DEVICES;
 
         let path = OwnedObjectPath::from(session_handle);
-        let mut shared = self.sessions.lock().unwrap();
+        let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
         let Some(session) = shared.sessions.get_mut(&path) else {
             tracing::warn!("remote desktop: select devices for a session that does not exist");
             return (RESPONSE_FAILED, HashMap::new());
@@ -521,7 +523,7 @@ impl RemoteDesktop {
         }
         let path = OwnedObjectPath::from(session_handle);
         let (devices, types, clipboard) = {
-            let shared = self.sessions.lock().unwrap();
+            let shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get(&path) {
                 // One Start per session, as on the screen-share side: a
                 // second would create another stream and overwrite the node
@@ -592,7 +594,7 @@ impl RemoteDesktop {
         // lets the application start sending events and the check those events
         // are made against is this row.
         let recorded = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get_mut(&path) {
                 Some(session) => session.record_remote_start(
                     started.devices,
@@ -909,7 +911,7 @@ impl RemoteDesktop {
         // would leave a window in which a session could be closed while
         // holding a connection nobody would then revoke.
         let devices = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             let Some(session) = shared.sessions.get_mut(&path) else {
                 return Err(zbus::fdo::Error::InvalidArgs(format!(
                     "{path} is not a session this compositor knows"
@@ -1218,11 +1220,8 @@ fn finish_clipboard_transfer(
         // Session table first, then transfers, in that order everywhere both
         // are held. That is what makes "still the owner" one answer rather
         // than a race between the two maps.
-        let mut shared = context.sessions.lock().unwrap();
-        let current = context
-            .transfers
-            .lock()
-            .unwrap()
+        let mut shared = crate::dbus_util::lock_unpoisoned(&context.sessions);
+        let current = crate::dbus_util::lock_unpoisoned(&context.transfers)
             .completed(&context.path, context.serial);
         match shared.sessions.get_mut(&context.path) {
             Some(session) if current && session.clipboard_owner => {
@@ -1318,7 +1317,7 @@ fn watch_local_selection(changes: std::sync::mpsc::Receiver<LocalSelectionChange
         return;
     };
     for change in changes {
-        let Some(server) = bridge.server.lock().unwrap().clone() else {
+        let Some(server) = crate::dbus_util::lock_unpoisoned(&bridge.server).clone() else {
             // An owner cannot exist before the bus object has answered a call,
             // so this only happens while the connection is going away.
             tracing::warn!("clipboard: no bus object to announce the local selection");
@@ -1345,9 +1344,7 @@ fn watch_local_selection(changes: std::sync::mpsc::Receiver<LocalSelectionChange
 /// cleared the flag. A session that is gone answers false: there is nobody to
 /// tell.
 fn selection_still_local(sessions: &Sessions, session: &OwnedObjectPath) -> bool {
-    sessions
-        .lock()
-        .unwrap()
+    crate::dbus_util::lock_unpoisoned(sessions)
         .sessions
         .get(session)
         .is_some_and(|row| !row.clipboard_owner)
@@ -1401,7 +1398,7 @@ fn take_remote_ownership(
     // from being treated as neither owner nor claimant: it either happens
     // before, and its transfer is dropped with the claim, or after, and it
     // gets a fresh serial.
-    let mut shared = sessions.lock().unwrap();
+    let mut shared = crate::dbus_util::lock_unpoisoned(sessions);
     let claimed = shared
         .sessions
         .iter_mut()
@@ -1415,7 +1412,7 @@ fn take_remote_ownership(
     if claimed.is_empty() {
         return claimed;
     }
-    let mut transfers = transfers.lock().unwrap();
+    let mut transfers = crate::dbus_util::lock_unpoisoned(transfers);
     for path in &claimed {
         transfers.released(path);
     }
@@ -1466,7 +1463,7 @@ impl Clipboard {
     /// the selection, so not having it is not a gap.
     fn remember_bus(&self, server: &zbus::ObjectServer) {
         if let Some(bridge) = CLIPBOARD_BRIDGE.get() {
-            *bridge.server.lock().unwrap() = Some(server.clone());
+            *crate::dbus_util::lock_unpoisoned(&bridge.server) = Some(server.clone());
         }
     }
 
@@ -1480,9 +1477,7 @@ impl Clipboard {
     /// `clipboard_enabled` said at Start, and only that may gate the
     /// selection. See `Session::clipboard_granted`.
     fn granted(&self, path: &OwnedObjectPath) -> bool {
-        self.sessions
-            .lock()
-            .unwrap()
+        crate::dbus_util::lock_unpoisoned(&self.sessions)
             .sessions
             .get(path)
             .is_some_and(|session| session.clipboard_granted)
@@ -1511,7 +1506,10 @@ impl Clipboard {
             return;
         }
         let path = OwnedObjectPath::from(session_handle);
-        if let Some(session) = self.sessions.lock().unwrap().sessions.get_mut(&path) {
+        if let Some(session) = crate::dbus_util::lock_unpoisoned(&self.sessions)
+            .sessions
+            .get_mut(&path)
+        {
             if session.ask_for_clipboard() {
                 tracing::debug!("clipboard: {path} asked for access");
             } else {
@@ -1548,14 +1546,14 @@ impl Clipboard {
         // table thinks it owns cannot be read half-way through each other.
         // Both are dropped before anything is awaited.
         let (stored, transfer, released) = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             let Some(session) = shared.sessions.get_mut(&path) else {
                 return;
             };
             if !session.clipboard_granted {
                 return;
             }
-            let mut transfers = self.transfers.lock().unwrap();
+            let mut transfers = crate::dbus_util::lock_unpoisoned(&self.transfers);
             if mimes.is_empty() {
                 // A session advertising no types is giving the selection up,
                 // not claiming one with nothing to offer. The local side has
@@ -1686,7 +1684,7 @@ impl Clipboard {
             .map_err(|e| zbus::fdo::Error::Failed(format!("no pipe for the clipboard: {e}")))?;
 
         let answer = {
-            let mut shared = self.sessions.lock().unwrap();
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             let Some(session) = shared.sessions.get_mut(&path) else {
                 return Err(zbus::fdo::Error::AccessDenied(
                     "this session was not granted the clipboard".to_owned(),
@@ -1702,7 +1700,7 @@ impl Clipboard {
                     "this session does not own the clipboard".to_owned(),
                 ));
             }
-            let answer = self.transfers.lock().unwrap().answered(
+            let answer = crate::dbus_util::lock_unpoisoned(&self.transfers).answered(
                 &path,
                 serial,
                 std::time::Instant::now(),
@@ -1779,7 +1777,7 @@ impl Clipboard {
         // checked here is only that the serial names a write this end actually
         // handed out, so a completion cannot be aimed at a transfer that never
         // existed.
-        if self.transfers.lock().unwrap().written_by(&path, serial) {
+        if crate::dbus_util::lock_unpoisoned(&self.transfers).written_by(&path, serial) {
             tracing::debug!(
                 "clipboard: {path} finished writing transfer {serial} (success={success})"
             );

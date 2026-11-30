@@ -219,25 +219,20 @@ fn run() -> Result<()> {
     // settings the file was meant to change.
     let explicit = flag(&args, "--config").map(std::path::PathBuf::from);
     let config_path = explicit.clone().or_else(config::default_path);
-    let mut config = match config_path.as_deref().map(config::load) {
-        Some(Ok(Some(file))) => {
-            tracing::info!(
-                "loaded config from {}",
-                config_path.as_ref().unwrap().display()
-            );
-            file
-        }
-        Some(Ok(None)) => {
-            if explicit.is_some() {
-                anyhow::bail!("{}: no such file", config_path.unwrap().display());
+    let mut config = match config_path.as_deref() {
+        Some(path) => match config::load(path)? {
+            Some(file) => {
+                tracing::info!("loaded config from {}", path.display());
+                file
             }
-            tracing::debug!(
-                "no config at {}, using defaults",
-                config_path.as_ref().unwrap().display()
-            );
-            config::File::default()
-        }
-        Some(Err(e)) => return Err(e),
+            None => {
+                if explicit.is_some() {
+                    anyhow::bail!("{}: no such file", path.display());
+                }
+                tracing::debug!("no config at {}, using defaults", path.display());
+                config::File::default()
+            }
+        },
         None => config::File::default(),
     };
 

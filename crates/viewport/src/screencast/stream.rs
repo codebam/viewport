@@ -282,7 +282,11 @@ impl Stream {
         if !self.streaming.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
-        needs_renegotiation(*self.agreed.lock().unwrap(), self.renegotiated, size)
+        needs_renegotiation(
+            *crate::dbus_util::lock_unpoisoned(&self.agreed),
+            self.renegotiated,
+            size,
+        )
     }
 
     /// Agree a new format, at the size the source is now.
@@ -304,8 +308,8 @@ impl Stream {
         };
         // Before the offer goes out: PipeWire may ask for buffers as soon as
         // the format is settled, and it asks on its own thread.
-        *self.pool.lock().unwrap() = targets;
-        *self.agreed.lock().unwrap() = agreed;
+        *crate::dbus_util::lock_unpoisoned(&self.pool) = targets;
+        *crate::dbus_util::lock_unpoisoned(&self.agreed) = agreed;
 
         let described = offered_formats(agreed)?;
         let mut params = described
@@ -368,7 +372,7 @@ impl Stream {
         // Which of ours this is. The descriptor is the only part of the buffer
         // that came from this end, so it is what identifies it.
         let fd = data.as_raw().fd;
-        let held = self.memory.lock().unwrap();
+        let held = crate::dbus_util::lock_unpoisoned(&self.memory);
         let Some(Memory::Dma(target)) = held.get(&fd) else {
             tracing::warn!("screencast: a buffer on descriptor {fd} that was never handed out");
             return;
@@ -562,7 +566,7 @@ impl Arrival {
     /// the deadline owes that refusal and has already claimed it.
     pub fn when_named(&self, then: impl FnOnce(u32) + Send + 'static) {
         let node = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = crate::dbus_util::lock_unpoisoned(&self.inner);
             match inner.node {
                 Some(node) if node != INVALID_NODE => node,
                 // Answered badly: the refusal belongs to the deadline.
@@ -581,7 +585,7 @@ impl Arrival {
 
     /// How things stand.
     pub fn status(&self) -> Arrived {
-        match self.inner.lock().unwrap().node {
+        match crate::dbus_util::lock_unpoisoned(&self.inner).node {
             None => Arrived::Yet,
             Some(INVALID_NODE) => Arrived::Never,
             Some(node) => Arrived::Now(node),
@@ -596,7 +600,7 @@ impl Arrival {
     /// the arrival failed as it goes, which is what keeps a `done` event
     /// arriving late from answering anybody twice.
     pub(crate) fn fail(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = crate::dbus_util::lock_unpoisoned(&self.inner);
         match inner.node {
             Some(node) if node != INVALID_NODE => false,
             _ => {
@@ -612,7 +616,7 @@ impl Arrival {
     /// and neither can a first one after the deadline gave up: both find the
     /// cell filled and the audience gone.
     fn announced(&self, node: u32) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = crate::dbus_util::lock_unpoisoned(&self.inner);
         if inner.node.is_some() {
             return;
         }
@@ -820,7 +824,7 @@ impl Pipewire {
                 // Which of the two offers was taken. A format carrying a
                 // modifier is a DMA-BUF one — nothing else needs to describe
                 // how the pixels are laid out in memory the consumer imports.
-                let agreed = *negotiating.lock().unwrap();
+                let agreed = *crate::dbus_util::lock_unpoisoned(&negotiating);
                 let size = agreed.size;
                 let chosen = agreed.layout.filter(|_| carries_modifier(pod));
                 chose_dmabuf.store(chosen.is_some(), Ordering::Relaxed);
@@ -865,10 +869,10 @@ impl Pipewire {
                         return;
                     };
                     // The kinds of memory this buffer will accept, as a mask.
-                    let size = allocating.lock().unwrap().size;
+                    let size = crate::dbus_util::lock_unpoisoned(&allocating).size;
                     let allowed = (*data).type_;
                     if allowed & (1 << spa::sys::SPA_DATA_DmaBuf) != 0 {
-                        match handing_out.lock().unwrap().pop() {
+                        match crate::dbus_util::lock_unpoisoned(&handing_out).pop() {
                             Some(target) => attach_dmabuf(data, target, &added),
                             None => tracing::warn!(
                                 "screencast: pipewire asked for more than {BUFFERS} buffers"
@@ -886,13 +890,13 @@ impl Pipewire {
                 // this returns, so the memory is dropped here and not later.
                 unsafe {
                     let Some(data) = first_data(raw) else { return };
-                    removed.lock().unwrap().remove(&(*data).fd);
+                    crate::dbus_util::lock_unpoisoned(&removed).remove(&(*data).fd);
                 }
             })
             .register()
             .map_err(|e| anyhow::anyhow!("listening to a pipewire stream: {e}"))?;
 
-        let described = offered_formats(*agreed.lock().unwrap())?;
+        let described = offered_formats(*crate::dbus_util::lock_unpoisoned(&agreed))?;
         let mut params = described
             .iter()
             .map(|bytes| {
@@ -1049,7 +1053,7 @@ unsafe fn attach_dmabuf(
 
     // Held until PipeWire gives the buffer back. The descriptor stays open for
     // as long as the target does, which is what the consumer is importing from.
-    held.lock().unwrap().insert(fd, Memory::Dma(target));
+    crate::dbus_util::lock_unpoisoned(held).insert(fd, Memory::Dma(target));
 }
 
 /// Hand shared memory to PipeWire, for a consumer that cannot import a
@@ -1121,7 +1125,7 @@ unsafe fn attach_shared(
         (*chunk).size = len as u32;
     }
 
-    held.lock().unwrap().insert(
+    crate::dbus_util::lock_unpoisoned(held).insert(
         raw,
         Memory::Shared {
             _fd: fd,

@@ -194,7 +194,10 @@ impl OutputManagementState {
     /// to bring about, so the entry stayed until a monitor was replugged.
     fn prune_managers(&mut self) {
         self.managers.retain(|(manager, data)| {
-            manager_entry_is_live(manager.is_alive(), data.lock().unwrap().stopped)
+            manager_entry_is_live(
+                manager.is_alive(),
+                crate::dbus_util::lock_unpoisoned(data).stopped,
+            )
         });
     }
 
@@ -272,7 +275,7 @@ fn send_heads<D>(
     let Some(client) = manager.client() else {
         return;
     };
-    let mut data = data.lock().unwrap();
+    let mut data = crate::dbus_util::lock_unpoisoned(data);
 
     // Old objects first. A client is told they are gone before it is shown
     // their replacements, or it cannot tell which set it is looking at.
@@ -311,7 +314,7 @@ fn send_heads<D>(
 /// the compositor keeps no bookkeeping for them.
 fn retire_manager(manager: &ZwlrOutputManagerV1, data: &Arc<Mutex<ManagerData>>) {
     {
-        let mut data = data.lock().unwrap();
+        let mut data = crate::dbus_util::lock_unpoisoned(data);
         for mode in data.modes.drain(..) {
             mode.finished();
         }
@@ -550,7 +553,7 @@ where
                 let managed = state.output_management_state();
                 if let Some((_, data)) = managed.managers.iter().find(|(other, _)| other == manager)
                 {
-                    data.lock().unwrap().stopped = true;
+                    crate::dbus_util::lock_unpoisoned(data).stopped = true;
                 }
             }
             _ => {}
@@ -626,7 +629,7 @@ where
         match request {
             zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
                 let name = head_name(&head);
-                let mut changes = data.changes.lock().unwrap();
+                let mut changes = crate::dbus_util::lock_unpoisoned(&data.changes);
                 if changes.iter().any(|change| change.name == name) {
                     configuration.post_error(
                         zwlr_output_configuration_v1::Error::AlreadyConfiguredHead,
@@ -649,7 +652,7 @@ where
             }
             zwlr_output_configuration_v1::Request::DisableHead { head } => {
                 let name = head_name(&head);
-                let mut changes = data.changes.lock().unwrap();
+                let mut changes = crate::dbus_util::lock_unpoisoned(&data.changes);
                 if changes.iter().any(|change| change.name == name) {
                     configuration.post_error(
                         zwlr_output_configuration_v1::Error::AlreadyConfiguredHead,
@@ -667,7 +670,7 @@ where
             | zwlr_output_configuration_v1::Request::Test => {
                 let test_only = matches!(request, zwlr_output_configuration_v1::Request::Test);
                 {
-                    let mut used = data.used.lock().unwrap();
+                    let mut used = crate::dbus_util::lock_unpoisoned(&data.used);
                     if *used {
                         configuration.post_error(
                             zwlr_output_configuration_v1::Error::AlreadyUsed,
@@ -686,7 +689,7 @@ where
                     return;
                 }
 
-                let changes = data.changes.lock().unwrap().clone();
+                let changes = crate::dbus_util::lock_unpoisoned(&data.changes).clone();
                 if state.apply_output_configuration(&changes, test_only) {
                     configuration.succeeded();
                 } else {
@@ -717,7 +720,7 @@ where
         let Some(configuration) = data.configuration.data::<ConfigurationData>() else {
             return;
         };
-        let mut changes = configuration.changes.lock().unwrap();
+        let mut changes = crate::dbus_util::lock_unpoisoned(&configuration.changes);
         let Some(change) = changes.iter_mut().find(|change| change.name == data.name) else {
             return;
         };
