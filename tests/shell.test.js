@@ -11551,9 +11551,57 @@ emit({ type: 'view.removed', id: 1 });
 emit({ type: 'view.removed', id: 2 });
 emit({ type: 'view.removed', id: 3 });
 emit({ type: 'view.removed', id: 4 });
-check('teardown clean', process.exitCode !== 1);
-/* Exit rather than fall off the end. The shell installs a one-second interval
- * to redraw its bar, which keeps the event loop alive for ever — so without
- * this the tests pass and then hang, and a runner reports the timeout instead
- * of the result. The session path above already does the same. */
-process.exit(process.exitCode ?? 0);
+
+(async () => {
+  /* Runtime layout_extensions added after initialConfigReady must still load
+     their script and activate, and an unrelated broken layout_extensions entry
+     must not force a registered or built-in layout back to tiling. */
+  let runtimeRenders = 0;
+  emit({
+    type: 'config',
+    layout: 'runtime-deck',
+    rules: HARNESS_RULES,
+    layout_extensions: [
+      { name: 'broken-deck', url: 'file:///broken-deck.js' },
+      { name: 'runtime-deck', url: 'file:///runtime-deck.js' },
+    ],
+  });
+  const brokenScript = headEl.children.find(
+    (el) => el.tagName === 'script' && el.dataset?.layoutName === 'broken-deck',
+  );
+  check('layout_extensions added after startup append script tags to document.head',
+    brokenScript?.src === 'file:///broken-deck.js');
+  const realConsoleError = console.error;
+  console.error = () => {};
+  try {
+    brokenScript?.onerror?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    const runtimeScript = headEl.children.find(
+      (el) => el.tagName === 'script' && el.dataset?.layoutName === 'runtime-deck',
+    );
+    globalThis.__shell.registerLayout('runtime-deck', {
+      render({ root, helpers }) {
+        runtimeRenders++;
+        return root ? helpers.renderTree(root) : null;
+      },
+      clear() {},
+    });
+    runtimeScript?.onload?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  } finally {
+    console.error = realConsoleError;
+  }
+  check('runtime layout extension activates after onload despite an earlier broken entry',
+    globalThis.__shell.layoutMode === 'runtime-deck' && runtimeRenders > 0);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+  check('teardown clean', process.exitCode !== 1);
+  /* Exit rather than fall off the end. The shell installs a one-second interval
+   * to redraw its bar, which keeps the event loop alive for ever — so without
+   * this the tests pass and then hang, and a runner reports the timeout instead
+   * of the result. The session path above already does the same. */
+  process.exit(process.exitCode ?? 0);
+})();

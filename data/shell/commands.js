@@ -603,7 +603,17 @@ function loadExtensionScript(spec, entry, generation) {
 
 function loadExtensionManifest(spec, entries, generation) {
   const manifest = Array.isArray(entries) ? entries : [];
-  const pending = manifest.filter((entry) => spec.sources.get(entry?.name) !== entry?.url);
+  const pending = manifest.filter((entry) => {
+    if (spec.sources.get(entry?.name) === entry?.url) return false;
+    /* An extension already registered directly in-page without a script URL
+       (custom shell markup or test harnesses) needs no fetch; one registered
+       by a different script URL still runs through loadExtensionScript so the
+       duplicate-source conflict is logged and rejected. */
+    if (!spec.sources.has(entry?.name) && spec.registry.has(entry?.name)) {
+      return false;
+    }
+    return true;
+  });
   if (pending.length === 0) return null;
   return (async () => {
     let ok = true;
@@ -739,7 +749,7 @@ function applyGameMode(on) {
   if (typeof relayoutAll === 'function') relayoutAll();
 }
 
-function finishLayoutConfig(message, extensionsLoaded) {
+function finishLayoutConfig(message) {
   /* The gate at the bottom lives in a `finally`, deliberately: it must open
      even when the pass above throws. A layout extension's render, a rule's
      re-apply — anything that runs here is one more piece of code a throw can
@@ -754,7 +764,7 @@ function finishLayoutConfig(message, extensionsLoaded) {
     ];
     LAYOUT_MODES.splice(0, LAYOUT_MODES.length, ...availableModes);
     const available = BUILTIN_LAYOUT_MODES.includes(message.layout) || declared.has(message.layout);
-    const next = extensionsLoaded !== false && available && layoutRegistry.has(message.layout)
+    const next = available && layoutRegistry.has(message.layout)
       ? message.layout : 'tiling';
     if (next !== layoutMode) {
       layoutMode = next;
@@ -905,17 +915,13 @@ function applyConfigMessage(message) {
    * border's width, whether a lone window is drawn square — and the compositor
    * is told about all of it through `view.layout`, which is only sent when a
    * measurement differs from the last one that was sent. */
-  if (initialConfigReady) {
-    ++layoutLoadGeneration;
-    finishLayoutConfig(message, true);
-  } else {
-    runExtensionConfig(
-      EXTENSION_SPECS.layout,
-      message.layout_extensions,
-      (ok) => finishLayoutConfig(message, ok),
-      'config',
-    );
-  }
+  runExtensionConfig(
+    EXTENSION_SPECS.layout,
+    message.layout_extensions,
+    () => finishLayoutConfig(message),
+    'config',
+    { applyNow: initialConfigReady },
+  );
 }
 
 /* Every inbound message, dispatched on its own type.
@@ -1283,7 +1289,7 @@ window.addEventListener('viewport', (event) => {
         /* Loaded as if the extensions were all in: the ones that did load are
            registered, and finishLayoutConfig falls back to tiling for a layout
            that never got as far as registering itself. */
-        finishLayoutConfig(message, true);
+        finishLayoutConfig(message);
       } catch (recoveryError) {
         console.error(`viewport: config recovery: ${recoveryError?.message ?? recoveryError}`);
       }
