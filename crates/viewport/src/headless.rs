@@ -181,49 +181,8 @@ pub fn ensure_subsystem(state: &mut ViewportState) -> anyhow::Result<()> {
                 .cloned()
                 .collect();
             let now = state.start_time.elapsed();
-            // The out-of-process shell is not in the space — it is drawn under
-            // it — so it has to be invited by name or it paints once and stops.
-            let shell = state.shell_client_surfaces();
-            // And the wallpaper, for the same reason: not in the space, drawn
-            // under it, and otherwise painting one frame and stopping.
-            let background = state.background_surfaces();
             for output in &outputs {
-                for window in state.space.elements() {
-                    window.send_frame(output, now, Some(Duration::ZERO), |_, _| {
-                        Some(output.clone())
-                    });
-                }
-                for surface in &shell {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        surface,
-                        output,
-                        now,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
-                for surface in &background {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        surface,
-                        output,
-                        now,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
-                // A lock surface is in neither the desktop space nor the
-                // shell lists. Skipping it here stranded a headless locker
-                // after its first buffer, and left the lifecycle suite with
-                // no presentation observation at all.
-                for lock in state.live_lock_surfaces() {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        lock.wl_surface(),
-                        output,
-                        now,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
+                state.send_unthrottled_output_frames(output, now, true, true);
             }
             state.space.refresh();
             state.popups.cleanup();

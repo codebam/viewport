@@ -203,6 +203,83 @@ impl ViewportState {
         self.needs_render = true;
     }
 
+    /// Tear down a managed XDG or XWayland view once its window is destroyed or
+    /// unmapped: notify foreign-toplevel lists, release pointer captures and
+    /// active drags, defer or remove the view, clear dead keyboard focus, and
+    /// announce `view.removed`.
+    pub(crate) fn close_managed_view(&mut self, id: u32) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        let window = view.window.clone();
+        let announced = view.mapped;
+
+        if let Some(foreign) = view.foreign.as_ref() {
+            foreign.send_closed();
+        }
+        self.foreign_management_state.remove(id);
+        self.release_capture_of(id);
+
+        // A close worth fading keeps its place in the stack for one frame so
+        // the render pass can photograph it into a ghost; the unmap and
+        // removal happen there. Every other close removes now, as before.
+        if !self.defer_close_for_fade(id) {
+            self.space.unmap_elem(&window);
+            self.views.remove(id);
+        }
+        // A closed window cannot be the fullscreen HDR one any more.
+        self.auto_hdr_pending = true;
+
+        // A resize or move in progress belongs to a surface that is going
+        // away. The grab is discarded by Smithay on the next pointer event
+        // because its focus is dead, but the compositor's own record has to go
+        // too or it names a view that no longer exists.
+        if self.pointer_drag.as_ref().is_some_and(|drag| drag.id == id) {
+            if self
+                .pointer_drag
+                .as_ref()
+                .is_some_and(|drag| drag.client_requested)
+            {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.unset_grab(
+                        self,
+                        smithay::utils::SERIAL_COUNTER.next_serial(),
+                        smithay::backend::input::InputTime::now(),
+                    );
+                }
+            } else {
+                self.finish_pointer_drag();
+            }
+        }
+
+        // The seat keeps a dead surface as its keyboard focus unless it is
+        // told otherwise, and keystrokes then go nowhere until something is
+        // clicked — which reads as the keyboard being dead.
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let was_focused = keyboard
+                .current_focus()
+                .zip(crate::keyboard_focus::KeyboardFocus::for_window(&window))
+                .is_some_and(|(current, target)| current == target);
+            if was_focused {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(
+                    self,
+                    Option::<crate::keyboard_focus::KeyboardFocus>::None,
+                    serial,
+                );
+            }
+        }
+
+        self.needs_render = true;
+        if announced {
+            self.notify(&Event::ViewRemoved { id });
+        }
+        if self.focused == id {
+            self.notify_focus(NO_VIEW);
+        }
+        let _ = self.refresh_pointer_focus();
+    }
+
     /// Drop ghosts whose fade is spent. Called by the frame builder, which
     /// also asks for another frame while any remain.
     pub(crate) fn expire_ghosts(&mut self) {

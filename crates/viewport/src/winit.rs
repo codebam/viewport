@@ -464,7 +464,11 @@ pub fn init(
                     // The wallpaper, which is sent frame callbacks below and had
                     // been told about no presentation at all — a background
                     // terminal pacing on `wp_presentation` freezes on that.
-                    if let Some(surface) = state.background_surface_for(&output).cloned() {
+                    if let Some(surface) = state
+                        .background_surface_for(&output)
+                        .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+                        .cloned()
+                    {
                         take_presentation_feedback_surface_tree(
                             &surface,
                             &mut feedback,
@@ -501,55 +505,7 @@ pub fn init(
                 // output already.
                 state.release_frame_barriers(&output, at);
                 state.arm_barrier_tick();
-                state.space.elements().for_each(|window| {
-                    window.send_frame(&output, at, Some(Duration::ZERO), |_, _| {
-                        Some(output.clone())
-                    })
-                });
-                smithay::desktop::layer_map_for_output(&output)
-                    .layers()
-                    .for_each(|layer| {
-                        layer.send_frame(&output, at, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
-                        })
-                    });
-                // The lock screen, which is neither of the above and would
-                // otherwise draw once and stop.
-                for lock in state.live_lock_surfaces() {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        lock.wl_surface(),
-                        &output,
-                        at,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
-                // The out-of-process shell, which is neither of those either —
-                // it is drawn under the desktop from its own buffer rather than
-                // mapped into the space, so nothing above reaches it. Headless
-                // already invites it by name; without the same thing here the
-                // shell paints one frame and stops, which reads as "the page
-                // loaded and then froze".
-                for surface in live_surfaces(state.shell_client_surfaces()) {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        &surface,
-                        &output,
-                        at,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
-                // The wallpaper terminal, which is neither of the above and
-                // would otherwise draw once and stop.
-                if let Some(surface) = state.background_surface_for(&output).cloned() {
-                    smithay::desktop::utils::send_frames_surface_tree(
-                        &surface,
-                        &output,
-                        at,
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    );
-                }
+                state.send_unthrottled_output_frames(&output, at, true, false);
 
                 state.space.refresh();
                 state.popups.cleanup();

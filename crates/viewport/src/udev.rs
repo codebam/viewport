@@ -1895,6 +1895,14 @@ impl ViewportState {
                 |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
             );
         }
+        for lock in self.live_lock_surfaces() {
+            smithay::desktop::utils::take_presentation_feedback_surface_tree(
+                lock.wl_surface(),
+                &mut feedback,
+                |_, _| Some(output.clone()),
+                |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
+            );
+        }
         // And the shell, which is in neither of those and had been getting no
         // feedback at all.
         //
@@ -3058,7 +3066,11 @@ impl ViewportState {
         // map for the same reason the shell is not: it is one surface across
         // the whole layout. Without this it paints its first frame and stops,
         // which is a clock on the desktop that never ticks.
-        if let Some(surface) = self.background_surface_for(output).cloned() {
+        if let Some(surface) = self
+            .background_surface_for(output)
+            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+            .cloned()
+        {
             smithay::desktop::utils::send_frames_surface_tree(
                 &surface,
                 output,

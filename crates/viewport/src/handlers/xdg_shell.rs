@@ -34,7 +34,6 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use viewport_ipc::Event;
 
 use crate::state::ViewportState;
-use crate::views::NO_VIEW;
 
 /// xdg-dialog-v1.
 ///
@@ -179,87 +178,14 @@ impl XdgShellHandler for ViewportState {
         if self.background_toplevel_destroyed(surface.wl_surface()) {
             return;
         }
-        let Some(view) = self.views.find_by_surface(surface.wl_surface()) else {
+        let Some(id) = self
+            .views
+            .find_by_surface(surface.wl_surface())
+            .map(|view| view.id)
+        else {
             return;
         };
-        let id = view.id;
-        let window = view.window.clone();
-        let announced = view.mapped;
-        // Or a taskbar keeps the entry for ever: nothing else tells it the
-        // window is gone.
-        if let Some(foreign) = view.foreign.as_ref() {
-            foreign.send_closed();
-        }
-        // The same on the older protocol, or a taskbar keeps a window that is
-        // gone and clicking it does nothing.
-        self.foreign_management_state.remove(id);
-
-        self.release_capture_of(id);
-
-        // A close worth fading keeps its place in the stack for one frame so
-        // the render pass can photograph it into a ghost; the unmap and
-        // removal happen there. Every other close removes now, as before.
-        if !self.defer_close_for_fade(id) {
-            self.space.unmap_elem(&window);
-            self.views.remove(id);
-        }
-        // A closed window cannot be the fullscreen HDR one any more.
-        self.auto_hdr_pending = true;
-
-        // A resize or move in progress belongs to a surface that is going
-        // away. The grab is discarded by Smithay on the next pointer event
-        // because its focus is dead, but the compositor's own record has to go
-        // too or it names a view that no longer exists.
-        if self.pointer_drag.as_ref().is_some_and(|drag| drag.id == id) {
-            if self
-                .pointer_drag
-                .as_ref()
-                .is_some_and(|drag| drag.client_requested)
-            {
-                if let Some(pointer) = self.seat.get_pointer() {
-                    pointer.unset_grab(
-                        self,
-                        smithay::utils::SERIAL_COUNTER.next_serial(),
-                        smithay::backend::input::InputTime::now(),
-                    );
-                }
-            } else {
-                self.finish_pointer_drag();
-            }
-        }
-
-        // The seat keeps a destroyed surface as its keyboard focus unless it
-        // is told otherwise, and keystrokes then go nowhere until something
-        // is clicked — which reads as the keyboard being dead.
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            let was_focused = keyboard
-                .current_focus()
-                .zip(crate::keyboard_focus::KeyboardFocus::for_window(&window))
-                .map(|(current, target)| current == target)
-                .unwrap_or(false);
-            if was_focused {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(
-                    self,
-                    Option::<crate::keyboard_focus::KeyboardFocus>::None,
-                    serial,
-                );
-            }
-        }
-
-        // The last frame of the closed window would otherwise stay on screen
-        // until unrelated damage drew over it: vblank stops when nothing is
-        // submitted, and nothing submits for a window that is gone.
-        self.needs_render = true;
-
-        // A window the shell was never told about does not need removing.
-        if announced {
-            self.notify(&Event::ViewRemoved { id });
-        }
-        if self.focused == id {
-            self.notify_focus(NO_VIEW);
-        }
-        let _ = self.refresh_pointer_focus();
+        self.close_managed_view(id);
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {

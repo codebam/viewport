@@ -620,6 +620,18 @@ impl View {
             Some(f(&guard))
         })
     }
+
+    /// Ask the client to close this window, handling both XDG toplevels and
+    /// XWayland surfaces uniformly.
+    pub fn request_close(&self) {
+        if let Some(toplevel) = self.window.toplevel() {
+            toplevel.send_close();
+        } else if let Some(x11) = self.window.x11_surface() {
+            if let Err(e) = x11.close() {
+                tracing::warn!("could not close X11 view {}: {e}", self.id);
+            }
+        }
+    }
 }
 
 /// Where a key was last found in a list, remembered so the next lookup does

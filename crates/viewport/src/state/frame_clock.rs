@@ -183,6 +183,15 @@ impl ViewportState {
                 |_, _| Some(output.clone()),
             );
         }
+        for surface in live_surfaces(self.background_surfaces()) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                at,
+                throttle,
+                |_, _| Some(output.clone()),
+            );
+        }
     }
 
     /// Keep inviting clients to draw for as long as any of them is drawing.
@@ -419,6 +428,72 @@ impl ViewportState {
             for crtc in some {
                 self.render(crtc);
             }
+        }
+    }
+
+    /// Send unthrottled frame callbacks across every live surface population on
+    /// `output`. Used by the nested (`winit`) and virtual (`headless`) backends
+    /// after presenting or ticking a frame.
+    pub(crate) fn send_unthrottled_output_frames(
+        &self,
+        output: &Output,
+        at: std::time::Duration,
+        all_space_windows: bool,
+        all_backgrounds: bool,
+    ) {
+        let zero = Some(std::time::Duration::ZERO);
+        if all_space_windows {
+            for window in self.space.elements() {
+                window.send_frame(output, at, zero, |_, _| Some(output.clone()));
+            }
+        } else {
+            for window in self.space.elements_for_output(output) {
+                window.send_frame(output, at, zero, |_, _| Some(output.clone()));
+            }
+        }
+        for layer in smithay::desktop::layer_map_for_output(output).layers() {
+            layer.send_frame(output, at, zero, |_, _| Some(output.clone()));
+        }
+        for lock in self.live_lock_surfaces() {
+            smithay::desktop::utils::send_frames_surface_tree(
+                lock.wl_surface(),
+                output,
+                at,
+                zero,
+                |_, _| Some(output.clone()),
+            );
+        }
+        for surface in live_surfaces(self.shell_client_surfaces()) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                at,
+                zero,
+                |_, _| Some(output.clone()),
+            );
+        }
+        if all_backgrounds {
+            for surface in live_surfaces(self.background_surfaces()) {
+                smithay::desktop::utils::send_frames_surface_tree(
+                    &surface,
+                    output,
+                    at,
+                    zero,
+                    |_, _| Some(output.clone()),
+                );
+            }
+        } else if let Some(surface) = self
+            .background_surface_for(output)
+            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+            .cloned()
+        {
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                at,
+                zero,
+                |_, _| Some(output.clone()),
+            );
         }
     }
 

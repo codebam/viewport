@@ -25,7 +25,6 @@
 // tooltips, drag icons — are the exception: they place themselves, are never
 // announced, and are drawn where they say.
 
-use smithay::backend::input::InputTime;
 use smithay::desktop::Window;
 use smithay::input::pointer::Focus;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -34,8 +33,6 @@ use smithay::wayland::seat::WaylandFocus as _;
 use smithay::wayland::selection::SelectionTarget;
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
-
-use viewport_ipc::Event;
 
 use crate::state::ViewportState;
 
@@ -168,64 +165,8 @@ impl XwmHandler for ViewportState {
             }
             return;
         };
-        let (id, element, announced) = (view.id, view.window.clone(), view.mapped);
-        if let Some(foreign) = view.foreign.as_ref() {
-            foreign.send_closed();
-        }
-        self.foreign_management_state.remove(view.id);
-
-        if self.pointer_drag.as_ref().is_some_and(|drag| drag.id == id) {
-            if self
-                .pointer_drag
-                .as_ref()
-                .is_some_and(|drag| drag.client_requested)
-            {
-                if let Some(pointer) = self.seat.get_pointer() {
-                    pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
-                }
-            } else {
-                self.finish_pointer_drag();
-            }
-        }
-
-        self.release_capture_of(id);
-
-        // A close worth fading keeps its place for the render pass to
-        // photograph; the unmap and removal happen there. See `crate::ghost`.
-        if !self.defer_close_for_fade(id) {
-            self.space.unmap_elem(&element);
-            self.views.remove(id);
-        }
-        // A closed window cannot be the fullscreen HDR one any more.
-        self.auto_hdr_pending = true;
-
-        // The seat keeps a dead surface as its keyboard focus unless it is
-        // told otherwise, and keystrokes then go nowhere until something is
-        // clicked — which reads as the keyboard being dead.
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            let was_focused = keyboard
-                .current_focus()
-                .zip(crate::keyboard_focus::KeyboardFocus::for_window(&element))
-                .map(|(current, target)| current == target)
-                .unwrap_or(false);
-            if was_focused {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(
-                    self,
-                    Option::<crate::keyboard_focus::KeyboardFocus>::None,
-                    serial,
-                );
-            }
-        }
-
-        if announced {
-            self.notify(&Event::ViewRemoved { id });
-        }
-        if self.focused == id {
-            self.notify_focus(crate::views::NO_VIEW);
-        }
-        self.needs_render = true;
-        let _ = self.refresh_pointer_focus();
+        let id = view.id;
+        self.close_managed_view(id);
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {

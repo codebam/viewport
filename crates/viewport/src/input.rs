@@ -2007,18 +2007,8 @@ impl ViewportState {
             Bound::Exec(command) => spawn_with_env(&command, &self.child_display_env()),
             Bound::Exit => self.shutdown(),
             Bound::Close => {
-                // An X11 window has no xdg toplevel, so `toplevel()` alone
-                // drops every XWayland client — close goes to the x11 surface
-                // instead, politely when it asked for it, force above that.
-                let Some(view) = self.views.get(self.focused) else {
-                    return;
-                };
-                if let Some(toplevel) = view.window.toplevel() {
-                    toplevel.send_close();
-                } else if let Some(x11) = view.window.x11_surface() {
-                    if let Err(e) = x11.close() {
-                        tracing::error!("could not close the focused X11 window: {e}");
-                    }
+                if let Some(view) = self.views.get(self.focused) {
+                    view.request_close();
                 }
             }
             Bound::Background => self.toggle_background_focus(),

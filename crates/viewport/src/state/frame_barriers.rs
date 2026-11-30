@@ -823,17 +823,22 @@ mod live_lock_walk_tests {
             }
         }
 
-        // The two winit walks (presentation feedback and frame callbacks) do
-        // not touch the map at all any more: they go through the helper, which
-        // is the one place the filter lives.
+        // The winit presentation-feedback walk does not touch the map directly;
+        // its frame-callback walk delegates to `send_unthrottled_output_frames`
+        // in `state/frame_clock.rs`, which also uses `live_lock_surfaces()`.
         let winit = include_str!("../winit.rs");
         assert!(
             !winit.contains(".lock_surfaces"),
             "winit.rs must enumerate lock screens through live_lock_surfaces()"
         );
         assert!(
-            winit.matches("live_lock_surfaces()").count() >= 2,
-            "winit's two lock-screen walks must both use live_lock_surfaces()"
+            winit.matches("live_lock_surfaces()").count() >= 1,
+            "winit's lock-screen walk must use live_lock_surfaces()"
+        );
+        let frame_clock = include_str!("frame_clock.rs");
+        assert!(
+            frame_clock.contains("self.live_lock_surfaces()"),
+            "frame_clock.rs must enumerate lock screens through live_lock_surfaces()"
         );
     }
 
@@ -860,6 +865,7 @@ mod live_lock_walk_tests {
             ("state/frame_clock.rs", include_str!("frame_clock.rs")),
             ("udev.rs", include_str!("../udev.rs")),
             ("winit.rs", include_str!("../winit.rs")),
+            ("headless.rs", include_str!("../headless.rs")),
         ] {
             let source = whole.split("#[cfg(test)]").next().unwrap_or(whole);
             for (at, line) in source.lines().enumerate() {
