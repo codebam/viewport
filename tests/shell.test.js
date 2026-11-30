@@ -620,6 +620,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' clockTextForTest: clockText,'
   + ' applyClockForTest: applyClock,'
   + ' calendarFirstDayForTest: calendarFirstDay,'
+  + ' calendarGridForTest: calendarGrid,'
   + ' get lockEl() { return lockEl; },'
   + ' applySessionLock: typeof applySessionLock !== "undefined" ? applySessionLock : undefined,'
   + ' applySessionUnlock: typeof applySessionUnlock !== "undefined" ? applySessionUnlock : undefined,'
@@ -1661,6 +1662,14 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('the next arrow steps the month', title() !== thisMonth);
   check('and nothing is marked on a month that does not hold today',
     dayCells().filter((el) => el._classes.has('today')).length === 0);
+  /* Pin a month-end date (30 Nov 2026, a Monday) that appears as a leading
+     adjacent day in December 2026's six-week grid, so the spillover case is
+     exercised every day of the year rather than only at month boundaries. */
+  const decGrid = shell.calendarGridForTest({ year: 2026, month: 11 }, new Date(2026, 10, 30));
+  const decDays = decGrid.children.filter((el) => el._classes.has('calendar-day'));
+  check('a month-end day shown in the next month\'s leading week is adjacent, never today',
+    decDays.some((el) => el._classes.has('adjacent') && el.textContent === '30')
+    && decDays.filter((el) => el._classes.has('today')).length === 0);
   check('with the panel still where it was: paging must not move it',
     calendar().style.top === '32px' && calendar().style.left === '1641px');
 

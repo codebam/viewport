@@ -691,11 +691,14 @@ function calendarGrid(view, now) {
     const date = new Date(view.year, view.month, 1 - lead + i);
     const cell = document.createElement('span');
     cell.className = 'calendar-day';
-    if (date.getMonth() !== view.month) cell.classList.add('adjacent');
+    const adjacent = date.getMonth() !== view.month;
+    if (adjacent) cell.classList.add('adjacent');
     /* Marked by a class *and* readable as a class-free difference: `.today`
        draws a filled pill, which is the only state in this grid and the one
-       thing a glance is looking for. */
-    if (calendarDayKey(date) === today) cell.classList.add('today');
+       thing a glance is looking for. Only on the viewed month itself, so a
+       leading or trailing spillover day in a neighbouring month does not carry
+       the highlight. */
+    if (!adjacent && calendarDayKey(date) === today) cell.classList.add('today');
     cell.textContent = String(date.getDate());
     grid.append(cell);
   }
