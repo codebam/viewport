@@ -490,9 +490,25 @@ impl ViewportState {
         &self,
         from: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) -> (bool, Option<Confinement>) {
-        let Some((_surface, origin, region)) = self.remembered_confinement.as_ref() else {
+        use smithay::reexports::wayland_server::Resource as _;
+
+        let Some((surface, origin, region)) = self.remembered_confinement.as_ref() else {
             return (false, None);
         };
+        if !surface.is_alive() {
+            return (false, None);
+        }
+        let Some(view) = self.views.find_by_surface(surface) else {
+            return (false, None);
+        };
+        if !view.mapped
+            || !view.visible
+            || view.minimized
+            || self.space.element_location(&view.window).is_none()
+            || !self.may_capture(view.id)
+        {
+            return (false, None);
+        }
         if !crate::pointer::region_contains(region, *origin, from) {
             return (false, None);
         }

@@ -43,11 +43,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
-    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -67,9 +68,9 @@ struct Paint {
 }
 
 struct Window {
-    _surface: wl_surface::WlSurface,
-    _xdg: xdg_surface::XdgSurface,
-    _toplevel: xdg_toplevel::XdgToplevel,
+    surface: wl_surface::WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
     _paint: Paint,
 }
 
@@ -81,8 +82,11 @@ struct Client {
     pointer: Option<wl_pointer::WlPointer>,
     constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     lock: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    confine: Option<zwp_confined_pointer_v1::ZwpConfinedPointerV1>,
+    auto_lock: bool,
     windows: Vec<Window>,
     configured: Vec<bool>,
+    destroyed_toplevel: Vec<bool>,
     closed: bool,
     entered: bool,
     /// The surface the pointer is over, so the lock names the right one.
@@ -90,6 +94,8 @@ struct Client {
     pointer_pos: Option<(f64, f64)>,
     locked: bool,
     unlocked: bool,
+    confined: bool,
+    unconfined: bool,
     motions_while_locked: u32,
 }
 
@@ -131,8 +137,32 @@ delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+delegate_noop!(Client: ignore wl_region::WlRegion);
 delegate_noop!(Client: ignore wl_seat::WlSeat);
 delegate_noop!(Client: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_confined_pointer_v1::Event::Confined => {
+                state.confined = true;
+                state.unconfined = false;
+            }
+            zwp_confined_pointer_v1::Event::Unconfined => {
+                state.unconfined = true;
+                state.confined = false;
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for Client {
     fn event(
@@ -179,24 +209,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
                 // A game asks for the lock when it has the pointer, which is
                 // this moment. Persistent: `unlocked` is a release the
                 // compositor may take back, not the end of the request.
-                if let (Some(constraints), Some(pointer), None) = (
-                    state.constraints.as_ref(),
-                    state.pointer.as_ref(),
-                    state.lock.as_ref(),
-                ) {
-                    let _ = serial;
-                    state.lock = Some(constraints.lock_pointer(
-                        &surface,
-                        pointer,
-                        None,
-                        zwp_pointer_constraints_v1::Lifetime::Persistent,
-                        qh,
-                        (),
-                    ));
+                if state.auto_lock {
+                    if let (Some(constraints), Some(pointer), None) = (
+                        state.constraints.as_ref(),
+                        state.pointer.as_ref(),
+                        state.lock.as_ref(),
+                    ) {
+                        let _ = serial;
+                        state.lock = Some(constraints.lock_pointer(
+                            &surface,
+                            pointer,
+                            None,
+                            zwp_pointer_constraints_v1::Lifetime::Persistent,
+                            qh,
+                            (),
+                        ));
+                    }
                 }
             }
-            wl_pointer::Event::Motion { .. } => {
-                state.pointer_pos = Some((0.0, 0.0));
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_pos = Some((surface_x, surface_y));
                 if state.locked {
                     state.motions_while_locked += 1;
                 }
@@ -235,7 +271,14 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            surface.ack_configure(serial);
+            if !state
+                .destroyed_toplevel
+                .get(*index)
+                .copied()
+                .unwrap_or(false)
+            {
+                surface.ack_configure(serial);
+            }
             if let Some(configured) = state.configured.get_mut(*index) {
                 *configured = true;
             }
@@ -315,6 +358,7 @@ fn make_window(client: &mut Client, queue: &mut EventQueue<Client>, app_id: &str
     let paint = paint(client.shm.as_ref().expect("wl_shm"), w, h, 0xff30a050, &qh);
     surface.commit();
     client.configured.push(false);
+    client.destroyed_toplevel.push(false);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !client.configured[index] && Instant::now() < deadline {
         queue.roundtrip(client).expect("initial configure");
@@ -324,9 +368,9 @@ fn make_window(client: &mut Client, queue: &mut EventQueue<Client>, app_id: &str
     surface.commit();
     queue.roundtrip(client).expect("post-configure commit");
     client.windows.push(Window {
-        _surface: surface,
-        _xdg: xdg,
-        _toplevel: toplevel,
+        surface,
+        xdg,
+        toplevel,
         _paint: paint,
     });
 }
@@ -434,7 +478,10 @@ fn test_mode() {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let mut client = Client::default();
+    let mut client = Client {
+        auto_lock: true,
+        ..Client::default()
+    };
     queue.roundtrip(&mut client).expect("globals");
     assert!(client.pointer.is_some(), "the seat never offered a pointer");
     assert!(
@@ -569,4 +616,303 @@ fn test_mode() {
         compositor.log()
     );
     println!("ok: focusing another window releases the previous capture");
+
+    // Clean up the lock before testing pointer confinement (`zwp_confined_pointer_v1`).
+    client.auto_lock = false;
+    if let Some(lock) = client.lock.take() {
+        lock.destroy();
+    }
+    queue.roundtrip(&mut client).expect("destroy lock");
+    let _ = ipc.drain(Duration::from_millis(200));
+
+    // Create a dedicated window for confinement at (100, 500) sized 400x300,
+    // confined to the sub-region (0, 0, 200, 200) -> global (100..300, 500..700).
+    let other_surface = client.windows[1].surface.clone();
+    make_window(&mut client, &mut queue, "pointer-confine-window", 400, 300);
+    let confine_id = view_id_for(&mut ipc, "pointer-confine-window");
+    let confine_idx = client.windows.len() - 1;
+    let confine_surface = client.windows[confine_idx].surface.clone();
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{confine_id},"x":100,"y":500,"width":400,"height":300}}"#
+    ));
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{confine_id}}}"#));
+    assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(confine_id));
+
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 200.0, 600.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.entered_surface.as_ref() == Some(&confine_surface)
+        ),
+        "pointer never entered the confined window"
+    );
+
+    let region = client
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_region(&qh, ());
+    region.add(0, 0, 200, 200);
+    client.confine = Some(
+        client
+            .constraints
+            .as_ref()
+            .expect("zwp_pointer_constraints_v1")
+            .confine_pointer(
+                &confine_surface,
+                client.pointer.as_ref().expect("wl_pointer"),
+                Some(&region),
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            ),
+    );
+    region.destroy();
+    queue.roundtrip(&mut client).expect("confine_pointer");
+
+    // Move inside the confined region so it activates and populates `remembered_confinement`.
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 210.0, 610.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.confined
+        ),
+        "the compositor never granted pointer confinement:\n{}",
+        compositor.log()
+    );
+    // Attempting to move outside to `other` at (700, 250) must stay clamped inside (0..200, 0..200).
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 700.0, 250.0);
+    assert!(
+        client.confined && client.entered_surface.as_ref() == Some(&confine_surface),
+        "active confinement failed to keep the pointer inside the window"
+    );
+    assert!(
+        client
+            .pointer_pos
+            .is_some_and(|(x, y)| x <= 200.0 && y <= 200.0),
+        "active confinement let pointer escape region: {:?}",
+        client.pointer_pos
+    );
+    println!("ok: active confinement clamps pointer inside the confined region");
+
+    // 1. Minimize + hide a confined window -> sends `unconfined` and clears remembered confinement.
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 210.0, 610.0);
+    ipc.send(&format!(
+        r#"{{"type":"view.minimized","id":{confine_id},"minimized":true}}"#
+    ));
+    ipc.send(&format!(
+        r#"{{"type":"view.visible","id":{confine_id},"visible":false}}"#
+    ));
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.unconfined
+        ),
+        "minimizing a confined window did not send unconfined:\n{}",
+        compositor.log()
+    );
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| !c.entered
+        ),
+        "minimizing a confined window did not leave the pointer"
+    );
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 700.0, 250.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.entered_surface.as_ref() == Some(&other_surface)
+        ),
+        "pointer stayed trapped in old confined region after minimize:\n{}",
+        compositor.log()
+    );
+    println!("ok: minimizing a confined window sends unconfined and frees the pointer");
+
+    let _ = ipc.drain(Duration::from_millis(200));
+
+    // 2. Hide only (`view.visible: false`) -> sends `unconfined` and frees the pointer.
+    ipc.send(&format!(
+        r#"{{"type":"view.minimized","id":{confine_id},"minimized":false}}"#
+    ));
+    ipc.send(&format!(
+        r#"{{"type":"view.visible","id":{confine_id},"visible":true}}"#
+    ));
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{confine_id}}}"#));
+    assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(confine_id));
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 200.0, 600.0);
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 210.0, 610.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.confined
+        ),
+        "confinement did not re-activate after restoring window:\n{}",
+        compositor.log()
+    );
+    ipc.send(&format!(
+        r#"{{"type":"view.visible","id":{confine_id},"visible":false}}"#
+    ));
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.unconfined && !c.entered
+        ),
+        "hiding a confined window did not release confinement:\n{}",
+        compositor.log()
+    );
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 700.0, 250.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.entered_surface.as_ref() == Some(&other_surface)
+        ),
+        "pointer stayed trapped in old confined region after hide:\n{}",
+        compositor.log()
+    );
+    println!("ok: hiding a confined window sends unconfined and frees the pointer");
+
+    let _ = ipc.drain(Duration::from_millis(200));
+
+    // 3. Switch focus to `other` -> sends `unconfined` and allows moving outside the old region.
+    ipc.send(&format!(
+        r#"{{"type":"view.visible","id":{confine_id},"visible":true}}"#
+    ));
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{confine_id}}}"#));
+    assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(confine_id));
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 200.0, 600.0);
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 210.0, 610.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.confined
+        ),
+        "confinement did not re-activate before focus switch:\n{}",
+        compositor.log()
+    );
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{other}}}"#));
+    assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(other));
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.unconfined
+        ),
+        "focusing another window did not send unconfined:\n{}",
+        compositor.log()
+    );
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 450.0, 750.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| {
+                c.entered_surface.as_ref() == Some(&confine_surface)
+                    && c.pointer_pos.is_some_and(|(x, y)| x > 250.0 && y > 210.0)
+            }
+        ),
+        "pointer snapped back to old confined region after focus switch: {:?}",
+        client.pointer_pos
+    );
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 700.0, 250.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.entered_surface.as_ref() == Some(&other_surface)
+        ),
+        "pointer could not leave to other window after focus switch:\n{}",
+        compositor.log()
+    );
+    println!("ok: switching focus off a confined window sends unconfined and frees the pointer");
+
+    let _ = ipc.drain(Duration::from_millis(200));
+
+    // 4. Close/destroy the confined window -> sends `unconfined` while alive and frees pointer.
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{confine_id}}}"#));
+    assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(confine_id));
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 200.0, 600.0);
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 210.0, 610.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.confined
+        ),
+        "confinement did not re-activate before close:\n{}",
+        compositor.log()
+    );
+
+    queue.roundtrip(&mut client).expect("settle before destroy");
+    client.destroyed_toplevel[confine_idx] = true;
+    client.windows[confine_idx].toplevel.destroy();
+    queue.roundtrip(&mut client).expect("destroy toplevel");
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.unconfined
+        ),
+        "closing a confined window did not send unconfined:\n{}",
+        compositor.log()
+    );
+
+    if let Some(confine) = client.confine.take() {
+        confine.destroy();
+    }
+    let closed_win = client.windows.remove(confine_idx);
+    closed_win.xdg.destroy();
+    closed_win.surface.destroy();
+    queue.roundtrip(&mut client).expect("destroy surface");
+
+    move_pointer(&mut ipc, &connection, &mut queue, &mut client, 700.0, 250.0);
+    assert!(
+        until(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_secs(5),
+            |c| c.entered_surface.as_ref() == Some(&other_surface)
+        ),
+        "pointer stayed trapped in closed window's old confined region:\n{}",
+        compositor.log()
+    );
+    println!("ok: closing a confined window sends unconfined and frees the pointer");
 }

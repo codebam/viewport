@@ -3236,7 +3236,7 @@ impl ViewportState {
     /// afterwards: ending the lock does not send the leave, it only makes it
     /// allowed again.
     fn end_pointer_capture(&mut self, done: impl FnOnce(u32) -> bool) -> bool {
-        use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
+        use smithay::wayland::pointer_constraints::with_pointer_constraint;
 
         let Some(pointer) = self.seat.get_pointer() else {
             return false;
@@ -3254,7 +3254,7 @@ impl ViewportState {
             let Some(constraint) = constraint else {
                 return false;
             };
-            if !constraint.is_active() || !matches!(&*constraint, PointerConstraint::Locked(_)) {
+            if !constraint.is_active() {
                 return false;
             }
             constraint.deactivate();
@@ -3264,6 +3264,21 @@ impl ViewportState {
             tracing::info!("pointer: a capture ended; view {held} is no longer the one in use");
         }
         ended
+    }
+
+    fn clear_remembered_confinement_if(&mut self, mut pred: impl FnMut(Option<u32>) -> bool) {
+        use smithay::reexports::wayland_server::Resource as _;
+
+        let clear = self
+            .remembered_confinement
+            .as_ref()
+            .is_some_and(|(surface, _, _)| {
+                let id = self.views.find_by_surface(surface).map(|v| v.id);
+                !surface.is_alive() || pred(id)
+            });
+        if clear {
+            self.remembered_confinement = None;
+        }
     }
 
     /// Where the keyboard is, as a capture policy needs it.
@@ -3297,10 +3312,14 @@ impl ViewportState {
     /// this desk no longer has a use for.
     fn end_capture_if_keyboard_left(&mut self) {
         let keep = match self.keyboard_holder() {
-            KeyboardHolder::Nothing => return,
+            KeyboardHolder::Nothing => {
+                self.clear_remembered_confinement_if(|id| id.is_none());
+                return;
+            }
             KeyboardHolder::View(focused) => Some(focused),
             KeyboardHolder::Elsewhere => None,
         };
+        self.clear_remembered_confinement_if(|id| id.is_none() || id != keep);
         self.end_pointer_capture(|held| Some(held) != keep);
     }
 
@@ -3314,6 +3333,7 @@ impl ViewportState {
     /// itself: the hide is the event, and nothing else would recompute it
     /// until the person moved a mouse they cannot see.
     pub(crate) fn release_capture_of(&mut self, id: u32) {
+        self.clear_remembered_confinement_if(|rem| rem.is_none() || rem == Some(id));
         if self.end_pointer_capture(|held| held == id) {
             let _ = self.refresh_pointer_focus();
         }
@@ -3325,6 +3345,7 @@ impl ViewportState {
     /// launcher — where no window is the one being used, whichever view the
     /// capture names.
     pub(crate) fn release_any_capture(&mut self) {
+        self.remembered_confinement = None;
         if self.end_pointer_capture(|_held| true) {
             let _ = self.refresh_pointer_focus();
         }

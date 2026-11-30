@@ -194,6 +194,8 @@ impl XdgShellHandler for ViewportState {
         // gone and clicking it does nothing.
         self.foreign_management_state.remove(id);
 
+        self.release_capture_of(id);
+
         // A close worth fading keeps its place in the stack for one frame so
         // the render pass can photograph it into a ghost; the unmap and
         // removal happen there. Every other close removes now, as before.
@@ -257,6 +259,7 @@ impl XdgShellHandler for ViewportState {
         if self.focused == id {
             self.notify_focus(NO_VIEW);
         }
+        let _ = self.refresh_pointer_focus();
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {

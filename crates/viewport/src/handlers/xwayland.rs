@@ -164,6 +164,7 @@ impl XwmHandler for ViewportState {
             if let Some(element) = element {
                 self.space.unmap_elem(&element);
                 self.needs_render = true;
+                let _ = self.refresh_pointer_focus();
             }
             return;
         };
@@ -186,6 +187,8 @@ impl XwmHandler for ViewportState {
                 self.finish_pointer_drag();
             }
         }
+
+        self.release_capture_of(id);
 
         // A close worth fading keeps its place for the render pass to
         // photograph; the unmap and removal happen there. See `crate::ghost`.
@@ -222,6 +225,7 @@ impl XwmHandler for ViewportState {
             self.notify_focus(crate::views::NO_VIEW);
         }
         self.needs_render = true;
+        let _ = self.refresh_pointer_focus();
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {
