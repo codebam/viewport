@@ -760,6 +760,196 @@ fn saving_refuses_to_overwrite_symlinked_settings_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Saving after unplugging a confirmed monitor — or after restarting with a
+/// disconnected monitor already in `settings.json` — must preserve that
+/// monitor's entry in `settings.json`.
+#[test]
+fn saving_preserves_unplugged_confirmed_outputs_and_prior_startup_outputs() {
+    let dir = std::env::temp_dir().join("viewport-settings-unplugged-outputs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("viewport");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir viewport");
+    std::fs::write(cfg_dir.join("config.json"), "{}").expect("write config.json");
+    let overlay_path = cfg_dir.join("settings.json");
+
+    {
+        let compositor = Compositor::builder("settings-unplugged-s1")
+            .env("XDG_CONFIG_HOME", &dir)
+            .start();
+        let mut client = compositor.connect();
+
+        client.send(r#"{"type":"output.test_add"}"#);
+        let added = client.wait_for("output.layout");
+        assert_eq!(added["outputs"].as_array().map(Vec::len), Some(2));
+
+        client.send(r#"{"type":"output.configure","name":"HEADLESS-2","scale":2.0}"#);
+        client.send(r#"{"type":"output.confirm"}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let _ = client.wait_for("config.saved");
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 1"))
+                .expect("valid JSON");
+        assert_eq!(written["outputs"]["HEADLESS-2"]["scale"], 2.0);
+
+        client.send(r#"{"type":"output.test_remove","name":"HEADLESS-2"}"#);
+        let removed = client.wait_for("output.layout");
+        assert_eq!(removed["outputs"].as_array().map(Vec::len), Some(1));
+
+        client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let _ = client.wait_for("config.saved");
+    }
+
+    let mut written_after_unplug: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 2"))
+            .expect("valid JSON");
+    assert_eq!(written_after_unplug["dark_mode"], false);
+    assert_eq!(
+        written_after_unplug["outputs"]["HEADLESS-2"]["scale"], 2.0,
+        "saving after unplugging HEADLESS-2 must preserve its confirmed entry"
+    );
+
+    // Also verify across restart when settings.json starts with an unplugged
+    // external monitor like HDMI-A-9.
+    written_after_unplug["outputs"]["HDMI-A-9"] = serde_json::json!({
+        "enabled": true,
+        "scale": 1.5
+    });
+    std::fs::write(
+        &overlay_path,
+        serde_json::to_string_pretty(&written_after_unplug).expect("serialize overlay"),
+    )
+    .expect("write overlay with HDMI-A-9");
+
+    {
+        let compositor = Compositor::builder("settings-unplugged-s2")
+            .env("XDG_CONFIG_HOME", &dir)
+            .start();
+        let mut client = compositor.connect();
+
+        client.send(r#"{"type":"config.gaps","inner":12}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let _ = client.wait_for("config.saved");
+    }
+
+    let written_after_restart: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 3"))
+            .expect("valid JSON");
+    assert_eq!(written_after_restart["gaps"]["inner"], 12);
+    assert_eq!(written_after_restart["dark_mode"], false);
+    assert_eq!(
+        written_after_restart["outputs"]["HEADLESS-2"]["scale"], 2.0,
+        "restart save must preserve HEADLESS-2"
+    );
+    assert_eq!(
+        written_after_restart["outputs"]["HDMI-A-9"]["scale"], 1.5,
+        "restart save must preserve disconnected HDMI-A-9"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reverting an unconfirmed change on a previously untouched monitor must not
+/// leave it marked as touched, and saving during a new unconfirmed change on
+/// an already-confirmed monitor must preserve the prior confirmed entry.
+#[test]
+fn saving_during_unconfirmed_or_reverted_output_change_does_not_leak_or_wipe() {
+    let dir = std::env::temp_dir().join("viewport-settings-revert-outputs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("viewport");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir viewport");
+    std::fs::write(cfg_dir.join("config.json"), "{}").expect("write config.json");
+    let overlay_path = cfg_dir.join("settings.json");
+
+    let compositor = Compositor::builder("settings-revert-outputs")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+
+    // 1. Untouched monitor -> risky change -> output.revert -> config.save
+    // must NOT write HEADLESS-1 into settings.json.
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-1","scale":2.0}"#);
+    client.send(r#"{"type":"output.query"}"#);
+    let mut applied = client.wait_for("output.layout");
+    while applied["outputs"][0]["scale"].as_f64() != Some(2.0) {
+        applied = client.wait_for("output.layout");
+    }
+
+    client.send(r#"{"type":"output.revert"}"#);
+    client.send(r#"{"type":"output.query"}"#);
+    let mut reverted = client.wait_for("output.layout");
+    while reverted["outputs"][0]["scale"].as_f64() != Some(1.0) {
+        reverted = client.wait_for("output.layout");
+    }
+
+    client.send(r#"{"type":"config.gaps","inner":14}"#);
+    client.send(r#"{"type":"config.save"}"#);
+    let _ = client.wait_for("config.saved");
+
+    let written1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 1"))
+            .expect("valid JSON");
+    assert_eq!(written1["gaps"]["inner"], 14);
+    assert!(
+        written1.get("outputs").is_none(),
+        "reverted untouched monitor must not be written to settings.json: {written1}"
+    );
+
+    // 2. Confirmed monitor -> new unconfirmed change -> config.save during
+    // countdown must preserve the prior confirmed value (1.5), neither wiping
+    // it nor saving the unconfirmed value (2.0).
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-1","scale":1.5}"#);
+    client.send(r#"{"type":"output.confirm"}"#);
+    client.send(r#"{"type":"config.save"}"#);
+    let _ = client.wait_for("config.saved");
+
+    let written2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 2"))
+            .expect("valid JSON");
+    assert_eq!(written2["outputs"]["HEADLESS-1"]["scale"], 1.5);
+
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-1","scale":2.0}"#);
+    client.send(r#"{"type":"output.query"}"#);
+    let mut unconfirmed = client.wait_for("output.layout");
+    while unconfirmed["outputs"][0]["scale"].as_f64() != Some(2.0) {
+        unconfirmed = client.wait_for("output.layout");
+    }
+
+    client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
+    client.send(r#"{"type":"config.save"}"#);
+    let _ = client.wait_for("config.saved");
+
+    let written3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 3"))
+            .expect("valid JSON");
+    assert_eq!(written3["dark_mode"], false);
+    assert_eq!(
+        written3["outputs"]["HEADLESS-1"]["scale"], 1.5,
+        "saving during unconfirmed change must keep prior confirmed scale 1.5"
+    );
+
+    client.send(r#"{"type":"output.revert"}"#);
+    client.send(r#"{"type":"output.query"}"#);
+    let mut back_to_confirmed = client.wait_for("output.layout");
+    while back_to_confirmed["outputs"][0]["scale"].as_f64() != Some(1.5) {
+        back_to_confirmed = client.wait_for("output.layout");
+    }
+
+    client.send(r#"{"type":"config.save"}"#);
+    let _ = client.wait_for("config.saved");
+
+    let written4: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 4"))
+            .expect("valid JSON");
+    assert_eq!(
+        written4["outputs"]["HEADLESS-1"]["scale"], 1.5,
+        "reverting back to confirmed monitor state must keep scale 1.5"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A monitor change is provisional until somebody says they can see it.
 ///
 /// `docs/ipc.md` has described this countdown since before anything armed one:

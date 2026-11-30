@@ -288,10 +288,10 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         || config.transform.is_some()
         || config.enabled.is_some();
     if !state.output_config_replay {
-        state.output_settings_touched.insert(config.name.clone());
         if risky {
             state.arm_output_revert();
         }
+        state.output_settings_touched.insert(config.name.clone());
     }
 
     // Turning a screen off, which this request has documented since it was
@@ -421,6 +421,17 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     state.advertise_outputs();
     state.needs_render = true;
     state.output_configure_applied.insert(config.name.clone());
+    if !risky
+        && !state.output_config_replay
+        && state
+            .output_revert
+            .as_deref()
+            .is_none_or(|changes| !changes.iter().any(|c| c.name == config.name))
+    {
+        state
+            .saved_output_overlays
+            .insert(config.name.clone(), state.output_overlay_for(&output));
+    }
 }
 
 /// What the shell is told an output is turned to.

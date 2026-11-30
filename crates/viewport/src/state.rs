@@ -1469,6 +1469,10 @@ pub struct ViewportState {
     /// restates it. A monitor is in here because somebody asked for something
     /// about it.
     pub output_settings_touched: std::collections::HashSet<String>,
+    /// Last confirmed `OutputOverlay` for each monitor in
+    /// `output_settings_touched`, kept so `config.save` preserves entries for
+    /// unplugged heads and heads currently inside an unconfirmed revert window.
+    pub saved_output_overlays: std::collections::BTreeMap<String, crate::settings::OutputOverlay>,
     /// Whether the configuration being applied is the config file's own,
     /// replayed.
     ///
@@ -1489,6 +1493,10 @@ pub struct ViewportState {
     /// [`ViewportState::arm_output_revert`] for why a monitor change is
     /// provisional at all.
     pub output_revert: Option<Vec<crate::output_management::HeadChange>>,
+    /// The `output_settings_touched` set captured before the provisional change
+    /// so reverting an unconfirmed change does not leave a previously untouched
+    /// monitor marked as touched.
+    pub output_revert_prior_touched: Option<std::collections::HashSet<String>>,
     /// The timer that undoes it. A timerfd for the reason every other deadline
     /// here is one: this one has to fire on a desktop where nothing is
     /// happening, and on a desktop whose screen has just gone black nothing is
@@ -2305,8 +2313,10 @@ impl ViewportState {
             settings_touched: std::collections::HashSet::new(),
             input_settings_touched: std::collections::HashSet::new(),
             output_settings_touched: std::collections::HashSet::new(),
+            saved_output_overlays: std::collections::BTreeMap::new(),
             output_config_replay: false,
             output_revert: None,
+            output_revert_prior_touched: None,
             output_revert_timer: None,
             output_revert_generation: 0,
             lock_delay_timer: None,
@@ -2352,6 +2362,8 @@ impl ViewportState {
         self.input_settings_touched.extend(overlay.touched_inputs());
         self.output_settings_touched
             .extend(overlay.touched_outputs());
+        self.saved_output_overlays
+            .extend(overlay.outputs.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
     /// Replace the touched sets with what a freshly reloaded `settings.json`
@@ -2367,6 +2379,57 @@ impl ViewportState {
         self.settings_touched.clear();
         self.input_settings_touched.clear();
         self.output_settings_touched.clear();
+        self.saved_output_overlays.clear();
+    }
+
+    /// Build the [`crate::settings::OutputOverlay`] snapshot for a live output.
+    pub fn output_overlay_for(&self, output: &Output) -> crate::settings::OutputOverlay {
+        let name = output.name();
+        let mode = output.current_mode().map(|mode| {
+            // Hertz, because that is what `config::parse_mode` reads and what
+            // a person writes; the kernel counts in millihertz and the third
+            // decimal is load-bearing — 143.998 is a real refresh rate and
+            // rounding it to 144 is a mode the connector does not have.
+            format!(
+                "{}x{}@{}",
+                mode.size.w,
+                mode.size.h,
+                f64::from(mode.refresh) / 1000.0
+            )
+        });
+        // Through serde rather than a match of its own: the strings are
+        // `Transform`'s `#[serde(rename)]`s, the shell compares against them
+        // literally, and a second table here is a second thing to keep in
+        // step with the first.
+        let transform = serde_json::to_value(crate::apply::from_smithay_transform(
+            output.current_transform(),
+        ))
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned));
+        let position = self
+            .space
+            .output_geometry(&self.mirror_source(output))
+            .map(|geometry| geometry.loc)
+            .or_else(|| {
+                self.output_memory
+                    .get(&name)
+                    .map(|saved| (saved.x, saved.y).into())
+            })
+            .unwrap_or_default();
+        crate::settings::OutputOverlay {
+            enabled: Some(self.output_is_enabled(output)),
+            mode,
+            scale: Some(output.current_scale().fractional_scale()),
+            transform,
+            x: Some(position.x),
+            y: Some(position.y),
+            // Some("") rather than None: absent means "leave what the
+            // file said", so a mirror the panel detached would come back
+            // on the next start. The empty string is how the request and
+            // the config file spell "not mirrored".
+            mirror: Some(self.output_mirrors.get(&name).cloned().unwrap_or_default()),
+            vrr: Some(self.configured_vrr(&name)),
+        }
     }
 
     /// Bind the Wayland socket and start listening on it.
@@ -3587,6 +3650,7 @@ impl ViewportState {
                     }
                 })
                 .collect();
+            self.output_revert_prior_touched = Some(self.output_settings_touched.clone());
             self.output_revert = Some(before);
         }
 
@@ -3627,6 +3691,9 @@ impl ViewportState {
         let Some(before) = self.output_revert.take() else {
             return;
         };
+        if let Some(prior) = self.output_revert_prior_touched.take() {
+            self.output_settings_touched = prior;
+        }
         tracing::warn!(
             "no output.confirm within {OUTPUT_REVERT_AFTER:?}; \
              putting the monitors back where they were"
@@ -3650,7 +3717,16 @@ impl ViewportState {
     /// and does nothing, which is one branch rather than two syscalls and two
     /// ways for the two to disagree.
     pub fn confirm_output_revert(&mut self) {
-        if self.output_revert.take().is_some() {
+        self.output_revert_prior_touched = None;
+        if let Some(confirmed) = self.output_revert.take() {
+            for change in confirmed {
+                if self.output_settings_touched.contains(&change.name) {
+                    if let Some(output) = self.any_output_by_name(&change.name) {
+                        let overlay = self.output_overlay_for(&output);
+                        self.saved_output_overlays.insert(change.name, overlay);
+                    }
+                }
+            }
             tracing::info!("the output configuration was confirmed");
         }
     }

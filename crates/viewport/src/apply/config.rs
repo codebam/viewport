@@ -8,7 +8,7 @@ use viewport_ipc::{Event, Request};
 use crate::settings::SettingKey;
 use crate::state::ViewportState;
 
-use super::{from_smithay_transform, reject};
+use super::reject;
 
 /// Write `val` into `slot` when present and record that a field changed.
 fn set_opt<T>(slot: &mut Option<T>, val: Option<T>, changed: &mut bool) {
@@ -1556,6 +1556,14 @@ fn config_save(state: &mut ViewportState) {
     // A monitor arrives here because a message named it — see
     // `ViewportState::output_settings_touched`.
     let touched = state.output_settings_touched.clone();
+    // Seed from the last confirmed snapshots so disconnected monitors and heads
+    // currently inside an unconfirmed revert window keep their prior saved
+    // entry rather than being wiped from settings.json.
+    for (name, saved) in &state.saved_output_overlays {
+        if touched.contains(name) {
+            overlay.outputs.insert(name.clone(), saved.clone());
+        }
+    }
     for output in state.physical_outputs() {
         let name = output.name();
         if !touched.contains(&name) {
@@ -1568,63 +1576,14 @@ fn config_save(state: &mut ViewportState) {
             tracing::info!("{name}: not saving an unconfirmed output configuration");
             continue;
         }
-        let mode = output.current_mode().map(|mode| {
-            // Hertz, because that is what `config::parse_mode` reads and what
-            // a person writes; the kernel counts in millihertz and the third
-            // decimal is load-bearing — 143.998 is a real refresh rate and
-            // rounding it to 144 is a mode the connector does not have.
-            format!(
-                "{}x{}@{}",
-                mode.size.w,
-                mode.size.h,
-                f64::from(mode.refresh) / 1000.0
-            )
-        });
-        // Through serde rather than a match of its own: the strings are
-        // `Transform`'s `#[serde(rename)]`s, the shell compares against them
-        // literally, and a second table here is a second thing to keep in
-        // step with the first.
-        let transform = serde_json::to_value(from_smithay_transform(output.current_transform()))
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned));
-        let position = state
-            .space
-            .output_geometry(&state.mirror_source(&output))
-            .map(|geometry| geometry.loc)
-            .or_else(|| {
-                state
-                    .output_memory
-                    .get(&name)
-                    .map(|saved| (saved.x, saved.y).into())
-            })
-            .unwrap_or_default();
-        overlay.outputs.insert(
-            name,
-            crate::settings::OutputOverlay {
-                enabled: Some(state.output_is_enabled(&output)),
-                mode,
-                scale: Some(output.current_scale().fractional_scale()),
-                transform,
-                x: Some(position.x),
-                y: Some(position.y),
-                // Some("") rather than None: absent means "leave what the
-                // file said", so a mirror the panel detached would come back
-                // on the next start. The empty string is how the request and
-                // the config file spell "not mirrored".
-                mirror: Some(
-                    state
-                        .output_mirrors
-                        .get(&output.name())
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                vrr: Some(state.configured_vrr(&output.name())),
-            },
-        );
+        overlay
+            .outputs
+            .insert(name, state.output_overlay_for(&output));
     }
 
     match crate::settings::save(&path, &overlay) {
         Ok(()) => {
+            state.saved_output_overlays = overlay.outputs;
             tracing::info!("saved the runtime settings to {}", path.display());
             let event = Event::ConfigSaved {
                 path: path.to_string_lossy().into_owned(),
