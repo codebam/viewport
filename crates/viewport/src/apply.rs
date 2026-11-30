@@ -1480,26 +1480,10 @@ mod tests {
     /// from the enum rather than a list here, so a new variant cannot be added
     /// without the walk below seeing it.
     fn request_variants() -> Vec<&'static str> {
-        const SOURCE: &str = include_str!("../../viewport-ipc/src/request.rs");
-        let mut names = Vec::new();
-        let mut lines = SOURCE.lines().peekable();
-        while let Some(line) = lines.next() {
-            if !line.trim().starts_with("#[serde(rename = \"") {
-                continue;
-            }
-            let follows = lines.peek().map(|line| line.trim()).unwrap_or_default();
-            if !follows.starts_with(|c: char| c.is_ascii_uppercase()) {
-                continue;
-            }
-            let ident = follows
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or_default();
-            if !ident.is_empty() {
-                names.push(ident);
-            }
-        }
-        names
+        viewport_ipc::schema::request_variants()
+            .into_iter()
+            .map(|variant| variant.ident)
+            .collect()
     }
 
     /// The variants the two locked gates refuse, read off their own source.

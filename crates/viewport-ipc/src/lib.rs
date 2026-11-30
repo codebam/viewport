@@ -13,6 +13,7 @@ pub mod event;
 pub mod geometry;
 pub mod js;
 pub mod request;
+pub mod schema;
 
 pub use event::{CastSource, Event, ExtensionSlot, GestureKind, ShellExtension, ShortcutRow};
 pub use geometry::{Box, PartialBox, Transform};
@@ -252,214 +253,6 @@ fn is_known_type(name: &str) -> bool {
     )
 }
 
-/// Every type `Request` accepts, read off the enum itself.
-///
-/// Only the tests use it: `is_known_type` is a `matches!` because it is on the
-/// path every message takes, and a list written twice is a list that drifts —
-/// `config.border` and `config.wallpaper` were both missing from it, which
-/// costs nothing until a malformed one of those arrives and is reported as a
-/// type nobody has heard of rather than as the bad body it is.
-#[cfg(test)]
-fn declared_types() -> Vec<String> {
-    let source = include_str!("request.rs");
-    let mut names = Vec::new();
-    let mut lines = source.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line.trim().strip_prefix("#[serde(rename = \"") else {
-            continue;
-        };
-        let Some(name) = rest.split('"').next() else {
-            continue;
-        };
-        // A variant follows its rename, and a variant is capitalised where a
-        // field is not — which is the whole difference between a message type
-        // and a renamed field inside one.
-        let follows = lines.peek().map(|l| l.trim()).unwrap_or_default();
-        let is_variant = follows.starts_with(|c: char| c.is_ascii_uppercase());
-        if is_variant {
-            names.push(name.to_owned());
-        }
-    }
-    names
-}
-
-/// The serde fields of one struct, read off the source.
-///
-/// `#[serde(flatten)]` splices the flattened struct's fields in: its own name
-/// never reaches the wire, `ViewLayout`'s `box_` is the one here.
-#[cfg(test)]
-fn struct_field_names(sources: &[&str], name: &str) -> Vec<String> {
-    let header = format!("pub struct {name} {{");
-    for source in sources {
-        let mut lines = source.lines();
-        while let Some(line) = lines.next() {
-            if line.trim() != header {
-                continue;
-            }
-            let mut fields = Vec::new();
-            let mut flatten = false;
-            for line in lines.by_ref() {
-                let line = line.trim();
-                if line == "}" {
-                    break;
-                }
-                if line == "#[serde(flatten)]" {
-                    flatten = true;
-                    continue;
-                }
-                if line.is_empty() || line.starts_with("///") || line.starts_with("#[") {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("pub ") else {
-                    continue;
-                };
-                let Some((field, ty)) = rest.split_once(':') else {
-                    continue;
-                };
-                let ty = ty.trim().trim_end_matches(',');
-                if flatten {
-                    fields.extend(struct_field_names(sources, ty));
-                    flatten = false;
-                } else {
-                    fields.push(field.trim().to_owned());
-                }
-            }
-            return fields;
-        }
-    }
-    Vec::new()
-}
-
-/// Every variant of one internally-tagged enum, with the serde fields it
-/// deserialises.
-///
-/// `struct_sources` are searched for the struct behind a newtype variant and
-/// for a flattened field; `event.rs` splits its payloads across
-/// `event/config.rs` and `event/snapshots.rs`, while `request.rs` needs
-/// `geometry.rs` for `PartialBox`.
-#[cfg(test)]
-fn enum_variant_fields(
-    source: &str,
-    enum_name: &str,
-    struct_sources: &[&str],
-) -> Vec<(String, Vec<String>)> {
-    let header = format!("pub enum {enum_name} {{");
-    let mut variants = Vec::new();
-    let mut lines = source.lines().peekable();
-    let mut inside = false;
-    while let Some(line) = lines.next() {
-        let line = line.trim();
-        if !inside {
-            inside = line == header;
-            continue;
-        }
-        if line == "}" {
-            break;
-        }
-        let Some(rest) = line.strip_prefix("#[serde(rename = \"") else {
-            continue;
-        };
-        let Some(name) = rest.split('"').next() else {
-            continue;
-        };
-        // The declaration follows the doc comment and attributes.
-        let mut decl = String::new();
-        for next in lines.by_ref() {
-            let next = next.trim();
-            if next.is_empty()
-                || next.starts_with("///")
-                || next.starts_with("//")
-                || next.starts_with("#[")
-            {
-                continue;
-            }
-            decl = next.to_owned();
-            break;
-        }
-        let fields = declaration_field_names(&decl, struct_sources, &mut lines);
-        variants.push((name.to_owned(), fields));
-    }
-    variants
-}
-
-/// The fields of one variant declaration, consuming its body when it is
-/// written across lines.
-#[cfg(test)]
-fn declaration_field_names<'a>(
-    decl: &str,
-    struct_sources: &[&str],
-    lines: &mut impl Iterator<Item = &'a str>,
-) -> Vec<String> {
-    let Some(open) = decl.find(['{', '(', ',']) else {
-        return Vec::new();
-    };
-    let rest = &decl[open..];
-    if let Some(inner) = rest.strip_prefix('(') {
-        let name = inner.split(')').next().unwrap_or_default().trim();
-        let name = name
-            .strip_prefix("Box<")
-            .and_then(|name| name.strip_suffix('>'))
-            .unwrap_or(name);
-        return struct_field_names(struct_sources, name);
-    }
-    if rest.starts_with(',') {
-        return Vec::new();
-    }
-    let mut text = rest.trim_start_matches('{').to_owned();
-    let mut done = false;
-    if let Some(end) = text.find('}') {
-        text.truncate(end);
-        done = true;
-    }
-    let mut fields = Vec::new();
-    let mut flatten = false;
-    loop {
-        // An attribute is a whole line: splitting one on its own commas would
-        // read the `::` in `Option::is_none` as a field boundary.
-        let whole = text.trim();
-        if whole == "#[serde(flatten)]" {
-            flatten = true;
-        } else if !(whole.starts_with("///") || whole.starts_with("//") || whole.starts_with("#["))
-        {
-            for part in text.split(',') {
-                let part = part.trim();
-                if part.is_empty() || part.starts_with("///") || part.starts_with("//") {
-                    continue;
-                }
-                if part == "#[serde(flatten)]" {
-                    flatten = true;
-                    continue;
-                }
-                if part.starts_with("#[") {
-                    continue;
-                }
-                let Some((field, ty)) = part.split_once(':') else {
-                    continue;
-                };
-                let ty = ty.trim();
-                if flatten {
-                    fields.extend(struct_field_names(struct_sources, ty));
-                    flatten = false;
-                } else {
-                    fields.push(field.trim().to_owned());
-                }
-            }
-        }
-        if done {
-            break;
-        }
-        let Some(next) = lines.next() else {
-            break;
-        };
-        let next = next.trim();
-        if next == "}" || next == "}," {
-            break;
-        }
-        text = next.to_owned();
-    }
-    fields
-}
-
 /// Serialise one message to the shell.
 pub fn to_string(event: &Event) -> Result<String, serde_json::Error> {
     serde_json::to_string(event)
@@ -509,13 +302,17 @@ mod tests {
     /// useful error into a wrong one. Two were missing when this was written.
     #[test]
     fn every_request_type_is_known() {
-        let declared = declared_types();
+        let declared = crate::schema::request_variants();
         assert!(
             declared.len() >= 35,
             "the enum was not read properly: {declared:?}"
         );
-        for name in declared {
-            assert!(is_known_type(&name), "{name} is not in is_known_type");
+        for variant in declared {
+            assert!(
+                is_known_type(variant.wire_name),
+                "{} is not in is_known_type",
+                variant.wire_name
+            );
         }
     }
 
@@ -683,45 +480,33 @@ mod tests {
         let rows = documented_rows(doc);
         let mut checked = 0;
         let mut missing = Vec::new();
-        for (source, enum_name, structs) in [
-            (
-                include_str!("event.rs"),
-                "Event",
-                vec![
-                    include_str!("event.rs"),
-                    include_str!("event/config.rs"),
-                    include_str!("event/snapshots.rs"),
-                ],
-            ),
-            (
-                include_str!("request.rs"),
-                "Request",
-                vec![include_str!("request.rs"), include_str!("geometry.rs")],
-            ),
-        ] {
-            for (message, fields) in enum_variant_fields(source, enum_name, &structs) {
-                if SUMMARY_ROWS.contains(&message.as_str()) {
-                    continue;
+        for variant in crate::schema::event_variants()
+            .into_iter()
+            .chain(crate::schema::request_variants())
+        {
+            let message = variant.wire_name;
+            let fields = variant.fields;
+            if SUMMARY_ROWS.contains(&message) {
+                continue;
+            }
+            let Some(rows) = rows.get(message) else {
+                continue;
+            };
+            checked += 1;
+            if rows
+                .iter()
+                .any(|row| fields.iter().all(|field| mentions(row, &field.name)))
+            {
+                continue;
+            }
+            let before = missing.len();
+            for field in fields {
+                if !rows.iter().any(|row| mentions(row, &field.name)) {
+                    missing.push(format!("{message}: {}", field.name));
                 }
-                let Some(rows) = rows.get(&message) else {
-                    continue;
-                };
-                checked += 1;
-                if rows
-                    .iter()
-                    .any(|row| fields.iter().all(|field| mentions(row, field)))
-                {
-                    continue;
-                }
-                let before = missing.len();
-                for field in fields {
-                    if !rows.iter().any(|row| mentions(row, &field)) {
-                        missing.push(format!("{message}: {field}"));
-                    }
-                }
-                if missing.len() == before {
-                    missing.push(format!("{message}: no single row names them all"));
-                }
+            }
+            if missing.len() == before {
+                missing.push(format!("{message}: no single row names them all"));
             }
         }
         assert!(
