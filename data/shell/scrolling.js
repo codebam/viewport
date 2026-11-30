@@ -152,8 +152,9 @@ function renderStrip(root, output, area = null) {
      — the windows visibly shift when switching between two halves that ought
      to sit still. Taking (N-1) gaps and spreading them across N columns makes
      fractions that sum to 1 fill the width exactly. */
+  const innerGap = gapPx(output.workspace);
   const share = columns.length > 1
-    ? gapPx() * (columns.length - 1) / columns.length : 0;
+    ? innerGap * (columns.length - 1) / columns.length : 0;
 
   columns.forEach((column, i) => {
     const width = Math.max(1,
@@ -170,7 +171,7 @@ function renderStrip(root, output, area = null) {
       strip.append(divider);
       /* Counted, or the scroll offset drifts by one gap per column and the
          focused column stops lining up with the edge of the screen. */
-      offset += gapPx();
+      offset += innerGap;
     }
 
     const el = document.createElement('div');
@@ -258,7 +259,11 @@ function normaliseForLayout(workspace = null) {
       for (const column of root.children) delete column.width;
     }
   }
-  scrollOffsets.clear();
+  if (workspace !== null) {
+    scrollOffsets.delete(workspace);
+  } else {
+    scrollOffsets.clear();
+  }
 }
 
 /* Every workspace at once, laid out as a grid of miniature desktops.
@@ -394,12 +399,19 @@ function renderOverview(output, list) {
     inner.style.transform = `scale(${scale})`;
 
     const root = workspaces.get(n);
-    const rendered = root
-      ? (layoutModeOf(n) === 'scrolling'
-        ? renderStrip(root, { ...output, workspace: n },
-          { width: area.width, height: area.height })
-        : renderTree(root))
-      : null;
+    const prevRendering = renderingWorkspace;
+    renderingWorkspace = n;
+    let rendered = null;
+    try {
+      rendered = root
+        ? (layoutModeOf(n) === 'scrolling'
+          ? renderStrip(root, { ...output, workspace: n },
+            { width: area.width, height: area.height })
+          : renderTree(root))
+        : null;
+    } finally {
+      renderingWorkspace = prevRendering;
+    }
     if (rendered) inner.append(rendered);
 
     /* Floating windows belong to the thumbnail of their own workspace too. */

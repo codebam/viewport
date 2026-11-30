@@ -621,6 +621,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' applyClockForTest: applyClock,'
   + ' calendarFirstDayForTest: calendarFirstDay,'
   + ' calendarGridForTest: calendarGrid,'
+  + ' scrollOffsetsForTest: scrollOffsets,'
   + ' get lockEl() { return lockEl; },'
   + ' applySessionLock: typeof applySessionLock !== "undefined" ? applySessionLock : undefined,'
   + ' applySessionUnlock: typeof applySessionUnlock !== "undefined" ? applySessionUnlock : undefined,'
@@ -11545,6 +11546,64 @@ if (mode === 'tiling') {
       && rightSlot.children.length === 0
       && extensionsOverlayEl.hidden === true
       && headEl.children.filter((el) => el.dataset?.shellExtId).length === 0);
+}
+
+if (mode === 'scrolling') {
+  /* Three half-width columns on a scrolling workspace place the divider gap
+     between column 0 and column 1 dead-centre at scroll=0; settling a swipe at
+     scroll=0 must land on a visible column rather than falling off the loop to
+     the last column in the strip. */
+  emit({ type: 'shell.command', command: 'workspace.switch', args: ['7'] });
+  for (const id of [901, 902, 903]) {
+    emit({
+      type: 'view.added', id, title: `s${id}`, app_id: 'strip-settle',
+      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 800, height: 600,
+    });
+  }
+  emit({ type: 'view.focused', id: 901 });
+  globalThis.__shell.scrollOffsetsForTest.set(7, 0);
+  const beforeSwipe = sent.length;
+  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
+  emit({ type: 'gesture.update', kind: 'swipe', fingers: 3, dx: 0, dy: 0 });
+  emit({ type: 'gesture.end', kind: 'swipe', fingers: 3, cancelled: false });
+  const settledFocus = sent.slice(beforeSwipe).find((m) => m.type === 'view.focus');
+  check('settling a swipe on the central divider gap does not jump to the last column',
+    settledFocus?.id === 901 || settledFocus?.id === 902);
+
+  /* Changing layout.model on another workspace must not wipe workspace 7's
+     saved scroll offset. */
+  globalThis.__shell.scrollOffsetsForTest.set(7, 320);
+  emit({ type: 'shell.command', command: 'workspace.switch', args: ['9'] });
+  emit({ type: 'shell.command', command: 'layout.model', args: ['tiling'] });
+  check('normalising one workspace layout preserves other workspaces\' scroll offsets',
+    globalThis.__shell.scrollOffsetsForTest.get(7) === 320);
+
+  /* Per-workspace inner gap rules apply to off-active scrolling thumbnails in
+     the overview rather than inheriting the active workspace's gap. */
+  emit({
+    type: 'config',
+    layout: mode,
+    rules: HARNESS_RULES,
+    gaps: { inner: 4, outer: 0 },
+    workspaces: [{ workspace: 7, gaps: { inner: 40 } }],
+  });
+  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+  const outEl = globalThis.__shell.outputs.get('DP-1')?.windowsEl;
+  const areaWidth = outEl?.getBoundingClientRect().width ?? 1920;
+  const thumb7 = outEl?.children[0]?.children.find(
+    (c) => c.children[0]?.textContent === '7',
+  );
+  const strip7 = thumb7?.querySelector('.strip') || thumb7?.children[1]?.children[0];
+  const col7Count = strip7?.children?.filter((c) => c.className === 'column').length ?? 3;
+  const col7Width = parseInt(strip7?.children[0]?.style?.width ?? '0', 10);
+  check('overview strip thumbnail uses its own workspace inner gap rule',
+    col7Width === Math.round(areaWidth * 0.5 - (40 * (col7Count - 1)) / col7Count));
+  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+
+  for (const id of [901, 902, 903]) emit({ type: 'view.removed', id });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
 emit({ type: 'view.removed', id: 1 });
