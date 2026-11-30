@@ -213,43 +213,16 @@ impl ViewportState {
             return;
         }
 
-        let fd = match inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
-        {
-            Ok(fd) => fd,
-            Err(e) => {
-                tracing::warn!("--watch-shell: no inotify ({e}), so the shell is not watched");
-                return;
-            }
+        let Some(fd) = init_inotify("--watch-shell") else {
+            return;
         };
 
-        // What a save looks like from here. `CLOSE_WRITE` is a file written in
-        // place; `MOVED_TO` is the rename an editor does instead, and is the
-        // one that matters most — most editors write a temporary file and move
-        // it over the target, so the target itself is never written to and
-        // `MODIFY` never fires for it. `CREATE` and `DELETE` catch a file
-        // appearing or going away, which is `git checkout` and `npm run
-        // vendor`.
-        let watching = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::MOVED_FROM
-            | inotify::WatchFlags::CREATE
-            | inotify::WatchFlags::DELETE;
-
-        let mut directories: Vec<PathBuf> = Vec::new();
-        for root in &roots {
-            tree(root, DEPTH, &mut directories);
-        }
         // Kept by descriptor rather than counted, because a directory that
         // appears later has to be watched too and the event that says so names
         // it relative to the directory it appeared in. See the closure.
         let mut watches: std::collections::HashMap<i32, PathBuf> = std::collections::HashMap::new();
-        for directory in &directories {
-            match inotify::add_watch(&fd, directory, watching) {
-                Ok(wd) => {
-                    watches.insert(wd, directory.clone());
-                }
-                Err(e) => tracing::warn!("--watch-shell: {}: {e}", directory.display()),
-            }
+        for root in &roots {
+            add_tree_watches(&fd, root, "--watch-shell", &mut watches, |_| {});
         }
         let watched = watches.len();
         if watched == 0 {
@@ -257,20 +230,9 @@ impl ViewportState {
             return;
         }
 
-        // The debounce, on a timerfd for the reason every other clock here is
-        // on one: under the web engine GLib owns the blocking poll and calloop's
-        // own timer wheel is invisible to it, so a wheel entry would not fire
-        // until something else woke the loop — which on a desktop nobody is
-        // touching is exactly never. See [`ViewportState::create_tick`].
-        self.shell_reload_timer = self.create_tick("shell watch", Self::shell_assets_settled);
-
         if let Err(e) = self.loop_handle.insert_source(
             Generic::new(fd, Interest::READ, Mode::Level),
             move |_, fd, state: &mut Self| {
-                // Drained to the end, or a level-triggered source reports the
-                // same events for ever and the loop never sleeps again.
-                let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-                let mut reader = inotify::Reader::new(&*fd, &mut buffer);
                 let mut interesting = false;
                 // Directories that have just appeared, and descriptors that
                 // have just stopped meaning anything. Collected here and acted
@@ -278,64 +240,31 @@ impl ViewportState {
                 // finish.
                 let mut appeared: Vec<PathBuf> = Vec::new();
                 let mut gone: Vec<i32> = Vec::new();
-                loop {
-                    match reader.next() {
-                        Ok(event) => {
-                            let name = event
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            let flags = event.events();
-                            // A watch is one directory, and the set was walked
-                            // once at startup. `npm run vendor` removes
-                            // `vendor/` and makes it again, which leaves the
-                            // watch on an inode nothing writes to ever again —
-                            // so nothing under `vendor/` reloads for the rest
-                            // of the session, which is the one directory the
-                            // command exists to rewrite.
-                            if flags.contains(inotify::ReadFlags::ISDIR)
-                                && flags.intersects(
-                                    inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO,
-                                )
-                            {
-                                if let Some(parent) = watches.get(&event.wd()) {
-                                    appeared.push(parent.join(&name));
-                                }
-                            }
-                            // The kernel says a watch is spent when what it
-                            // watched went away. Dropping it keeps the map the
-                            // size of the tree rather than of the session.
-                            if flags.contains(inotify::ReadFlags::IGNORED) {
-                                gone.push(event.wd());
-                            }
-                            if is_asset(&name) {
-                                interesting = true;
-                            }
-                        }
-                        // Everything pending has been read.
-                        Err(smithay::reexports::rustix::io::Errno::WOULDBLOCK) => break,
-                        Err(e) => {
-                            tracing::warn!("shell watch: {e}");
-                            break;
+                drain_inotify(fd, "shell watch", |name, flags, wd| {
+                    // `npm run vendor` removes `vendor/` and recreates it, so
+                    // newly created/moved directories get added recursively.
+                    if flags.contains(inotify::ReadFlags::ISDIR)
+                        && flags
+                            .intersects(inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO)
+                    {
+                        if let Some(parent) = watches.get(&wd) {
+                            appeared.push(parent.join(name));
                         }
                     }
-                }
+                    if flags.contains(inotify::ReadFlags::IGNORED) {
+                        gone.push(wd);
+                    }
+                    if is_asset(name) {
+                        interesting = true;
+                    }
+                });
                 for wd in gone {
                     watches.remove(&wd);
                 }
-                // Walked rather than added on its own: a directory that arrived
-                // as a whole tree — a rename over the top, which is how a
-                // vendor step lands — has everything under it appear without a
-                // further event, and nothing beneath the top level would be
-                // watched.
                 for directory in appeared {
-                    let mut fresh = Vec::new();
-                    tree(&directory, DEPTH, &mut fresh);
-                    for directory in fresh {
-                        // Anything the page loads that is already inside it
-                        // arrived before there was a watch to see it arrive.
+                    add_tree_watches(fd, &directory, "shell watch", &mut watches, |dir| {
                         if !interesting {
-                            interesting = std::fs::read_dir(&directory)
+                            interesting = std::fs::read_dir(dir)
                                 .map(|entries| {
                                     entries
                                         .flatten()
@@ -343,22 +272,10 @@ impl ViewportState {
                                 })
                                 .unwrap_or(false);
                         }
-                        match inotify::add_watch(&*fd, &directory, watching) {
-                            // Re-adding an existing watch returns the
-                            // descriptor it already had, so a directory that
-                            // was somehow watched twice is one entry either
-                            // way.
-                            Ok(wd) => {
-                                watches.insert(wd, directory);
-                            }
-                            Err(e) => {
-                                tracing::warn!("shell watch: {}: {e}", directory.display())
-                            }
-                        }
-                    }
+                    });
                 }
                 if interesting {
-                    state.shell_assets_changed();
+                    state.shell_reload_timer.arm(&state.loop_handle, SETTLE);
                 }
                 Ok(PostAction::Continue)
             },
@@ -373,40 +290,8 @@ impl ViewportState {
         );
     }
 
-    /// Something under the shell's directory changed: reload once it stops.
-    ///
-    /// Re-arming an armed timer replaces it rather than adding to it, so this
-    /// is the whole of the debounce — the reload happens `SETTLE` after the
-    /// *last* change, however many arrived.
-    fn shell_assets_changed(&mut self) {
-        if Self::arm_tick("shell watch", self.shell_reload_timer.as_ref(), SETTLE) {
-            return;
-        }
-
-        // No timerfd. calloop's own timer still works whenever calloop is the
-        // one waiting, which is every backend except the web engine's, and a
-        // late reload is a better outcome than none. The flag is what keeps a
-        // burst of events from queueing a timer per file.
-        if self.shell_reload_pending {
-            return;
-        }
-        self.shell_reload_pending = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(SETTLE);
-        if let Err(e) = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut Self| {
-                state.shell_assets_settled();
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            })
-        {
-            tracing::warn!("shell watch: {e}");
-            self.shell_reload_pending = false;
-        }
-    }
-
     /// The files have stopped changing. Reload.
-    fn shell_assets_settled(&mut self) {
-        self.shell_reload_pending = false;
+    pub(crate) fn shell_assets_settled(&mut self) {
         tracing::info!("the shell's files changed: reloading");
         self.reload_shells();
     }
@@ -427,60 +312,32 @@ impl ViewportState {
             return;
         }
 
-        let fd = match inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
-        {
-            Ok(fd) => fd,
-            Err(e) => {
-                tracing::warn!("watch config: no inotify ({e})");
-                return;
-            }
+        let Some(fd) = init_inotify("watch config") else {
+            return;
         };
-
-        let watching = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::MOVED_FROM
-            | inotify::WatchFlags::CREATE
-            | inotify::WatchFlags::DELETE;
 
         let config_name = config_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        if let Err(e) = inotify::add_watch(&fd, &directory, watching) {
+        if let Err(e) = inotify::add_watch(&fd, &directory, watch_flags()) {
             tracing::warn!("watch config: {}: {e}", directory.display());
             return;
         }
-
-        self.config_reload_timer = self.create_tick("config watch", Self::config_file_settled);
 
         let target_name = config_name.clone();
         if let Err(e) = self.loop_handle.insert_source(
             Generic::new(fd, Interest::READ, Mode::Level),
             move |_, fd, state: &mut Self| {
-                let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-                let mut reader = inotify::Reader::new(&*fd, &mut buffer);
                 let mut interesting = false;
-                loop {
-                    match reader.next() {
-                        Ok(event) => {
-                            let name = event
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            if name == target_name {
-                                interesting = true;
-                            }
-                        }
-                        Err(smithay::reexports::rustix::io::Errno::WOULDBLOCK) => break,
-                        Err(e) => {
-                            tracing::warn!("config watch: {e}");
-                            break;
-                        }
+                drain_inotify(fd, "config watch", |name, _, _| {
+                    if name == target_name {
+                        interesting = true;
                     }
-                }
+                });
                 if interesting {
-                    state.config_file_changed();
+                    state.config_reload_timer.arm(&state.loop_handle, SETTLE);
                 }
                 Ok(PostAction::Continue)
             },
@@ -495,31 +352,8 @@ impl ViewportState {
         );
     }
 
-    /// The config file changed: reload once it settles.
-    fn config_file_changed(&mut self) {
-        if Self::arm_tick("config watch", self.config_reload_timer.as_ref(), SETTLE) {
-            return;
-        }
-        if self.config_reload_pending {
-            return;
-        }
-        self.config_reload_pending = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(SETTLE);
-        if let Err(e) = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut Self| {
-                state.config_file_settled();
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            })
-        {
-            tracing::warn!("config watch: {e}");
-            self.config_reload_pending = false;
-        }
-    }
-
     /// The config file has stopped changing. Re-read and apply.
-    fn config_file_settled(&mut self) {
-        self.config_reload_pending = false;
+    pub(crate) fn config_file_settled(&mut self) {
         let Some(path) = self.config_file_path.clone() else {
             return;
         };
@@ -581,20 +415,9 @@ impl ViewportState {
             return;
         }
 
-        let fd = match inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
-        {
-            Ok(fd) => fd,
-            Err(e) => {
-                tracing::warn!("extensions watch: no inotify ({e}); live hot-reload disabled");
-                return;
-            }
+        let Some(fd) = init_inotify("extensions watch") else {
+            return;
         };
-
-        let watching = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::MOVED_FROM
-            | inotify::WatchFlags::CREATE
-            | inotify::WatchFlags::DELETE;
 
         let mut watches: std::collections::HashMap<i32, PathBuf> = std::collections::HashMap::new();
         // Parent directories watched solely to detect creation of a missing
@@ -604,23 +427,12 @@ impl ViewportState {
 
         for root in &roots {
             if root.is_dir() {
-                let mut dirs = Vec::new();
-                tree(root, DEPTH, &mut dirs);
-                for directory in dirs {
-                    match inotify::add_watch(&fd, &directory, watching) {
-                        Ok(wd) => {
-                            watches.insert(wd, directory);
-                        }
-                        Err(e) => {
-                            tracing::warn!("extensions watch: {}: {e}", directory.display());
-                        }
-                    }
-                }
+                add_tree_watches(&fd, root, "extensions watch", &mut watches, |_| {});
             } else if let (Some(parent), Some(child_name)) = (
                 root.parent().filter(|p| p.is_dir()),
                 root.file_name().map(|n| n.to_string_lossy().into_owned()),
             ) {
-                match inotify::add_watch(&fd, parent, watching) {
+                match inotify::add_watch(&fd, parent, watch_flags()) {
                     Ok(wd) => {
                         pending_roots
                             .entry(wd)
@@ -638,103 +450,70 @@ impl ViewportState {
             return;
         }
 
-        if self.extensions_reload_timer.is_none() {
-            self.extensions_reload_timer =
-                self.create_tick("extensions watch", Self::extensions_settled);
-        }
-
         let watched_count = watches.len();
         match self.loop_handle.insert_source(
             Generic::new(fd, Interest::READ, Mode::Level),
             move |_, fd, state: &mut Self| {
-                let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-                let mut reader = inotify::Reader::new(&*fd, &mut buffer);
                 let mut interesting = false;
                 let mut appeared: Vec<PathBuf> = Vec::new();
                 let mut gone: Vec<i32> = Vec::new();
-                loop {
-                    match reader.next() {
-                        Ok(event) => {
-                            let name = event
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            let flags = event.events();
-                            let wd = event.wd();
+                drain_inotify(fd, "extensions watch", |name, flags, wd| {
+                    if flags.contains(inotify::ReadFlags::IGNORED) {
+                        gone.push(wd);
+                    }
 
-                            if flags.contains(inotify::ReadFlags::IGNORED) {
-                                gone.push(wd);
-                            }
-
-                            if let Some(expected) = pending_roots.get(&wd) {
-                                for (target_name, full_root) in expected {
-                                    if &name == target_name
-                                        && flags.intersects(
-                                            inotify::ReadFlags::CREATE
-                                                | inotify::ReadFlags::MOVED_TO,
-                                        )
-                                        && full_root.is_dir()
-                                    {
-                                        appeared.push(full_root.clone());
-                                        interesting = true;
-                                    }
-                                }
-                                // Events in a parent directory for unrelated files
-                                // do not trigger extension rescans.
-                                if !watches.contains_key(&wd) {
-                                    continue;
-                                }
-                            }
-
-                            if flags.contains(inotify::ReadFlags::ISDIR) {
-                                if flags.intersects(
+                    if let Some(expected) = pending_roots.get(&wd) {
+                        for (target_name, full_root) in expected {
+                            if name == target_name
+                                && flags.intersects(
                                     inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO,
-                                ) {
-                                    if let Some(parent) = watches.get(&wd) {
-                                        if !name.starts_with('.') {
-                                            appeared.push(parent.join(&name));
-                                        }
-                                    }
-                                    interesting = true;
-                                } else if flags.intersects(
-                                    inotify::ReadFlags::DELETE | inotify::ReadFlags::MOVED_FROM,
-                                ) && !name.starts_with('.')
-                                {
-                                    // Removing or moving an extension directory away
-                                    // must trigger a rescan so the shell unmounts it.
-                                    interesting = true;
-                                }
-                            } else if is_asset(&name) {
+                                )
+                                && full_root.is_dir()
+                            {
+                                appeared.push(full_root.clone());
                                 interesting = true;
                             }
                         }
-                        Err(smithay::reexports::rustix::io::Errno::WOULDBLOCK) => break,
-                        Err(e) => {
-                            tracing::warn!("extensions watch: {e}");
-                            break;
+                        // Events in a parent directory for unrelated files
+                        // do not trigger extension rescans.
+                        if !watches.contains_key(&wd) {
+                            return;
                         }
                     }
-                }
+
+                    if flags.contains(inotify::ReadFlags::ISDIR) {
+                        if flags
+                            .intersects(inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO)
+                        {
+                            if let Some(parent) = watches.get(&wd) {
+                                if !name.starts_with('.') {
+                                    appeared.push(parent.join(name));
+                                }
+                            }
+                            interesting = true;
+                        } else if flags
+                            .intersects(inotify::ReadFlags::DELETE | inotify::ReadFlags::MOVED_FROM)
+                            && !name.starts_with('.')
+                        {
+                            // Removing or moving an extension directory away
+                            // must trigger a rescan so the shell unmounts it.
+                            interesting = true;
+                        }
+                    } else if is_asset(name) {
+                        interesting = true;
+                    }
+                });
                 for wd in gone {
                     watches.remove(&wd);
                     pending_roots.remove(&wd);
                 }
                 for directory in appeared {
-                    let mut fresh = Vec::new();
-                    tree(&directory, DEPTH, &mut fresh);
-                    for directory in fresh {
-                        match inotify::add_watch(&*fd, &directory, watching) {
-                            Ok(wd) => {
-                                watches.insert(wd, directory);
-                            }
-                            Err(e) => {
-                                tracing::warn!("extensions watch: {}: {e}", directory.display());
-                            }
-                        }
-                    }
+                    add_tree_watches(fd, &directory, "extensions watch", &mut watches, |_| {});
                 }
                 if interesting && state.extensions_hot_reload {
-                    state.extensions_changed();
+                    state
+                        .extensions_reload_timer
+                        .arm(&state.loop_handle, SETTLE);
                 }
                 Ok(PostAction::Continue)
             },
@@ -752,39 +531,82 @@ impl ViewportState {
         }
     }
 
-    /// Files inside an extension directory changed: rescan once changes settle.
-    fn extensions_changed(&mut self) {
-        if Self::arm_tick(
-            "extensions watch",
-            self.extensions_reload_timer.as_ref(),
-            SETTLE,
-        ) {
-            return;
-        }
-        if self.extensions_reload_pending {
-            return;
-        }
-        self.extensions_reload_pending = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(SETTLE);
-        if let Err(e) = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut Self| {
-                state.extensions_settled();
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            })
-        {
-            tracing::warn!("extensions watch: {e}");
-            self.extensions_reload_pending = false;
-        }
-    }
-
     /// Extension directory edits have settled. Re-discover and push delta.
-    fn extensions_settled(&mut self) {
-        self.extensions_reload_pending = false;
+    pub(crate) fn extensions_settled(&mut self) {
         if !self.extensions_hot_reload {
             return;
         }
         self.sync_shell_extensions(None, false);
+    }
+}
+
+fn watch_flags() -> smithay::reexports::rustix::fs::inotify::WatchFlags {
+    use smithay::reexports::rustix::fs::inotify::WatchFlags;
+    WatchFlags::CLOSE_WRITE
+        | WatchFlags::MOVED_TO
+        | WatchFlags::MOVED_FROM
+        | WatchFlags::CREATE
+        | WatchFlags::DELETE
+}
+
+fn init_inotify(what: &str) -> Option<std::os::fd::OwnedFd> {
+    use smithay::reexports::rustix::fs::inotify;
+    match inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC) {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            tracing::warn!("{what}: no inotify ({e})");
+            None
+        }
+    }
+}
+
+fn add_tree_watches(
+    fd: &std::os::fd::OwnedFd,
+    root: &Path,
+    what: &str,
+    watches: &mut std::collections::HashMap<i32, PathBuf>,
+    mut on_dir: impl FnMut(&Path),
+) -> usize {
+    let mut dirs = Vec::new();
+    tree(root, DEPTH, &mut dirs);
+    let flags = watch_flags();
+    let mut added = 0;
+    for directory in dirs {
+        on_dir(&directory);
+        match smithay::reexports::rustix::fs::inotify::add_watch(fd, &directory, flags) {
+            Ok(wd) => {
+                watches.insert(wd, directory);
+                added += 1;
+            }
+            Err(e) => tracing::warn!("{what}: {}: {e}", directory.display()),
+        }
+    }
+    added
+}
+
+fn drain_inotify(
+    fd: &std::os::fd::OwnedFd,
+    what: &str,
+    mut on_event: impl FnMut(&str, smithay::reexports::rustix::fs::inotify::ReadFlags, i32),
+) {
+    use smithay::reexports::rustix::fs::inotify;
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let mut reader = inotify::Reader::new(fd, &mut buffer);
+    loop {
+        match reader.next() {
+            Ok(event) => {
+                let name = event
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                on_event(&name, event.events(), event.wd());
+            }
+            Err(smithay::reexports::rustix::io::Errno::WOULDBLOCK) => break,
+            Err(e) => {
+                tracing::warn!("{what}: {e}");
+                break;
+            }
+        }
     }
 }
 

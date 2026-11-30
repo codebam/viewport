@@ -767,11 +767,8 @@ pub struct ViewportState {
     /// Whether that deadline is already armed, so a thousand motion events do
     /// not arm a thousand timers.
     pub cursor_hide_armed: bool,
-    /// The timer it is armed on. A timerfd for the reason `frame_timer` gives,
-    /// and here the reason is the whole feature: the deadline is reached
-    /// precisely when nothing is happening, so a tick that needs the loop to
-    /// wake for other reasons is a tick that never comes.
-    pub cursor_hide_timer: Option<std::os::fd::OwnedFd>,
+    /// One-shot deadline timer for hiding the pointer when idle.
+    pub cursor_hide_timer: crate::timer::DeadlineTimer<Self>,
     /// The position the pointer was at when focus last changed via
     /// `follow_mouse`. Used to enforce the distance threshold so small
     /// tremors do not cause focus churn.
@@ -1385,31 +1382,14 @@ pub struct ViewportState {
     /// difference between thirty composites a second and two hundred and
     /// forty — see [`ViewportState::pace_casts`].
     pub cast_due: Option<std::time::Instant>,
-    /// The timer the frame clock is armed on, once it has been created.
-    ///
-    /// A timerfd rather than one of calloop's own timers. calloop keeps those
-    /// in a wheel it consults while it is doing the waiting, and under the web
-    /// engine it is not doing the waiting: GLib owns the blocking poll and
-    /// watches calloop's epoll fd as a single source, so a wheel entry is
-    /// invisible to it. An expiring timerfd makes that epoll fd readable like
-    /// any other event would, which is the whole difference between a tick
-    /// that arrives on a still desktop and one that waits for the mouse to
-    /// move.
-    pub frame_timer: Option<std::os::fd::OwnedFd>,
-    /// The timer the barrier tick is armed on. Same reasoning, and the same
-    /// consequence for getting it wrong: see [`ViewportState::arm_barrier_tick`].
-    pub barrier_timer: Option<std::os::fd::OwnedFd>,
-    /// The timer the screen-share tick is armed on, and the same reasoning
-    /// once more. A share has to keep delivering frames on a desktop nothing
-    /// is happening on, and this is the only thing that will wake it: damage
-    /// does not arrive, so neither does a vblank, and the frame clock belongs
-    /// to clients waiting to be invited. See [`ViewportState::pace_casts`].
-    pub cast_timer: Option<std::os::fd::OwnedFd>,
-    /// The timer the GPU watchdog is armed on. Same reasoning again, and here
-    /// it matters most: this tick is the fallback for a desktop where the
-    /// vblank chain and the frame clock have both stopped, which is exactly the
-    /// state in which nothing else will wake the loop. See [`crate::recovery`].
-    pub gpu_timer: Option<std::os::fd::OwnedFd>,
+    /// The timer the frame clock is armed on.
+    pub frame_timer: crate::timer::DeadlineTimer<Self>,
+    /// The timer the barrier tick is armed on.
+    pub barrier_timer: crate::timer::DeadlineTimer<Self>,
+    /// The timer the screen-share tick is armed on.
+    pub cast_timer: crate::timer::DeadlineTimer<Self>,
+    /// The timer the GPU watchdog is armed on.
+    pub gpu_timer: crate::timer::DeadlineTimer<Self>,
     /// Whether that watchdog is already armed, so a flip on every output does
     /// not arm a timer per output.
     pub gpu_watch: bool,
@@ -1463,22 +1443,10 @@ pub struct ViewportState {
     /// so reverting an unconfirmed change does not leave a previously untouched
     /// monitor marked as touched.
     pub output_revert_prior_touched: Option<std::collections::HashSet<String>>,
-    /// The timer that undoes it. A timerfd for the reason every other deadline
-    /// here is one: this one has to fire on a desktop where nothing is
-    /// happening, and on a desktop whose screen has just gone black nothing is
-    /// happening by definition.
-    pub output_revert_timer: Option<std::os::fd::OwnedFd>,
-    /// Which arming the pending tick belongs to, so the fallback loop timer —
-    /// which cannot be re-armed, only added to — does not fire a deadline that
-    /// was superseded by a second configuration.
-    pub output_revert_generation: u64,
-    /// The timer for the lock delay's black phase.
-    ///
-    /// Same reasoning as the revert timer above: this one has to fire when
-    /// nothing is happening — the outputs are off by definition.
-    pub lock_delay_timer: Option<std::os::fd::OwnedFd>,
-    /// Which arming the pending tick belongs to, like the revert's.
-    pub lock_delay_generation: u64,
+    /// One-shot deadline timer for reverting unconfirmed output changes.
+    pub output_revert_timer: crate::timer::DeadlineTimer<Self>,
+    /// One-shot deadline timer for the lock delay's black phase.
+    pub lock_delay_timer: crate::timer::DeadlineTimer<Self>,
     /// Set by the idle deadline just before it asks for a lock, and by the
     /// `lock+blank` binding: that lock should leave the outputs blanked when
     /// the delay runs out, rather than turning them back on to show the
@@ -1489,16 +1457,10 @@ pub struct ViewportState {
     /// Whether the pending lock delay should leave the outputs blanked when it
     /// fires. Captured from `lock_next_stays_blanked` when the delay is armed.
     pub lock_delay_keep_blanked: bool,
-    /// The timer the config's live reload settles on, when watched.
-    pub config_reload_timer: Option<std::os::fd::OwnedFd>,
-    /// Whether a config reload is already waiting on the timer.
-    pub config_reload_pending: bool,
-    /// The timer the shell's live reload settles on, when `--watch-shell` set
-    /// one up. Same reasoning again — see [`crate::shell_watch`].
-    pub shell_reload_timer: Option<std::os::fd::OwnedFd>,
-    /// Whether a reload is already waiting on the fallback loop timer, so a
-    /// save touching twenty files queues one rather than twenty.
-    pub shell_reload_pending: bool,
+    /// Debounce deadline timer for config file hot-reload.
+    pub config_reload_timer: crate::timer::DeadlineTimer<Self>,
+    /// Debounce deadline timer for shell asset hot-reload (`--watch-shell`).
+    pub shell_reload_timer: crate::timer::DeadlineTimer<Self>,
     /// Policy governing auto-discovered user shell extensions.
     pub extensions_policy: crate::extensions::Policy,
     /// Root directories scanned for `<id>/extension.json` shell extensions.
@@ -1510,10 +1472,8 @@ pub struct ViewportState {
     /// Monotonic counter bumped by explicit `extensions.reload` requests so a
     /// manual reload always issues a fresh cache-busting revision.
     pub extensions_reload_gen: u64,
-    /// Debounce timerfd for user shell extension hot-reload.
-    pub extensions_reload_timer: Option<std::os::fd::OwnedFd>,
-    /// Fallback loop-timer guard when timerfd is unavailable.
-    pub extensions_reload_pending: bool,
+    /// Debounce deadline timer for user shell extension hot-reload.
+    pub extensions_reload_timer: crate::timer::DeadlineTimer<Self>,
     /// Calloop registration token for the active extensions inotify source so
     /// changing `extensions.dirs` on config reload can replace the watch cleanly.
     pub extensions_watch_token: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -2135,7 +2095,10 @@ impl ViewportState {
             cursor_hide: crate::cursor::Hide::default(),
             magnifier: crate::magnify::Magnifier::default(),
             cursor_hide_armed: false,
-            cursor_hide_timer: None,
+            cursor_hide_timer: crate::timer::DeadlineTimer::new(
+                "cursor hide",
+                Self::cursor_hide_tick,
+            ),
             follow_mouse_pos: None,
             follow_mouse: false,
             follow_mouse_threshold: 0.0,
@@ -2264,10 +2227,10 @@ impl ViewportState {
             frame_clock_at: None,
             frame_pending: false,
             cast_due: None,
-            frame_timer: None,
-            barrier_timer: None,
-            cast_timer: None,
-            gpu_timer: None,
+            frame_timer: crate::timer::DeadlineTimer::new("frame clock", Self::frame_tick),
+            barrier_timer: crate::timer::DeadlineTimer::new("barrier tick", Self::release_barriers),
+            cast_timer: crate::timer::DeadlineTimer::new("screen share", Self::cast_tick),
+            gpu_timer: crate::timer::DeadlineTimer::new("gpu watchdog", Self::gpu_tick),
             gpu_watch: false,
             config_file_path: None,
             settings_touched: std::collections::HashSet::new(),
@@ -2277,23 +2240,30 @@ impl ViewportState {
             output_config_replay: false,
             output_revert: None,
             output_revert_prior_touched: None,
-            output_revert_timer: None,
-            output_revert_generation: 0,
-            lock_delay_timer: None,
-            lock_delay_generation: 0,
+            output_revert_timer: crate::timer::DeadlineTimer::new(
+                "output revert",
+                Self::output_revert_tick,
+            ),
+            lock_delay_timer: crate::timer::DeadlineTimer::new("lock delay", Self::lock_delay_tick),
             lock_next_stays_blanked: false,
             lock_delay_keep_blanked: false,
-            config_reload_timer: None,
-            config_reload_pending: false,
-            shell_reload_timer: None,
-            shell_reload_pending: false,
+            config_reload_timer: crate::timer::DeadlineTimer::new(
+                "config watch",
+                Self::config_file_settled,
+            ),
+            shell_reload_timer: crate::timer::DeadlineTimer::new(
+                "shell watch",
+                Self::shell_assets_settled,
+            ),
             extensions_policy: crate::extensions::Policy::default(),
             extensions_dirs: crate::extensions::default_dirs(),
             extensions_hot_reload: true,
             shell_extensions: Vec::new(),
             extensions_reload_gen: 0,
-            extensions_reload_timer: None,
-            extensions_reload_pending: false,
+            extensions_reload_timer: crate::timer::DeadlineTimer::new(
+                "extensions watch",
+                Self::extensions_settled,
+            ),
             extensions_watch_token: None,
             barrier_quiet: 0,
             barrier_ever_armed: std::cell::Cell::new(false),
@@ -3524,25 +3494,7 @@ impl ViewportState {
     /// Arm it for a particular stretch: the whole deadline, or what a tick
     /// that came around early found was left of it.
     fn arm_cursor_hide_in(&mut self, after: std::time::Duration) {
-        if self.cursor_hide_timer.is_none() {
-            self.cursor_hide_timer = self.create_tick("cursor hide", Self::cursor_hide_tick);
-        }
-        if Self::arm_tick("cursor hide", self.cursor_hide_timer.as_ref(), after) {
-            self.cursor_hide_armed = true;
-            return;
-        }
-
-        // No timerfd. calloop's own timer still works whenever calloop is the
-        // one waiting, which is every backend except the web engine's.
-        self.cursor_hide_armed = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(after);
-        if let Err(e) = self.loop_handle.insert_source(timer, move |_, _, state| {
-            state.cursor_hide_tick();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            tracing::warn!("cursor hide: {e}");
-            self.cursor_hide_armed = false;
-        }
+        self.cursor_hide_armed = self.cursor_hide_timer.arm(&self.loop_handle, after);
     }
 
     /// One turn of the hide deadline: take the pointer away, or wait out what
@@ -3619,36 +3571,8 @@ impl ViewportState {
             self.output_revert = Some(before);
         }
 
-        self.output_revert_generation = self.output_revert_generation.wrapping_add(1);
-        let generation = self.output_revert_generation;
-
-        if self.output_revert_timer.is_none() {
-            self.output_revert_timer = self.create_tick("output revert", Self::output_revert_tick);
-        }
-        if Self::arm_tick(
-            "output revert",
-            self.output_revert_timer.as_ref(),
-            OUTPUT_REVERT_AFTER,
-        ) {
-            return;
-        }
-
-        // No timerfd. A loop timer still fires wherever calloop is the one
-        // waiting, which is every backend but the web engine's — and a
-        // countdown that does not run is only ever a countdown that does not
-        // save you, so it is worth having the weaker version of.
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(OUTPUT_REVERT_AFTER);
-        if let Err(e) = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut Self| {
-                if state.output_revert_generation == generation {
-                    state.output_revert_tick();
-                }
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            })
-        {
-            tracing::warn!("output revert: {e}");
-        }
+        self.output_revert_timer
+            .arm(&self.loop_handle, OUTPUT_REVERT_AFTER);
     }
 
     /// Nobody said they could see it. Put the monitors back.

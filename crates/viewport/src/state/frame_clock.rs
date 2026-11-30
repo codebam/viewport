@@ -216,122 +216,14 @@ impl ViewportState {
             return;
         }
         let interval = self.frame_interval();
-
-        if self.frame_timer.is_none() {
-            self.frame_timer = self.create_tick("frame clock", Self::frame_tick);
-        }
-        if Self::arm_tick("frame clock", self.frame_timer.as_ref(), interval) {
-            self.frame_clock = true;
-            self.frame_clock_at = Some(std::time::Instant::now() + interval);
-            return;
-        }
-
-        // No timerfd. calloop's own timer still works whenever calloop is the
-        // one waiting, which is every backend except the web engine's, so it
-        // is worth having rather than dropping the tick entirely.
-        self.frame_clock = true;
-        self.frame_clock_at = Some(std::time::Instant::now() + interval);
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(interval);
-        if let Err(e) = self.loop_handle.insert_source(timer, move |_, _, state| {
-            state.frame_tick();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            tracing::warn!("frame clock: {e}");
-            self.frame_clock = false;
-            self.frame_clock_at = None;
-        }
-    }
-
-    /// Create a timerfd, put it in the loop, and say what a tick does.
-    ///
-    /// Returns a second handle on the same timer: the source owns the fd it
-    /// watches, and arming happens from outside the source.
-    ///
-    /// A plain `fn` rather than a closure so that the tick body stays a named
-    /// method — these run a frame apart from everything else and are easier to
-    /// find when they are not anonymous.
-    pub(crate) fn create_tick(
-        &mut self,
-        what: &'static str,
-        run: fn(&mut Self),
-    ) -> Option<std::os::fd::OwnedFd> {
-        use smithay::reexports::rustix::time::{timerfd_create, TimerfdClockId, TimerfdFlags};
-
-        let fd = match timerfd_create(
-            TimerfdClockId::Monotonic,
-            TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
-        ) {
-            Ok(fd) => fd,
-            Err(e) => {
-                tracing::warn!("{what}: no timerfd ({e}), falling back to a loop timer");
-                return None;
-            }
-        };
-        let watched = match fd.try_clone() {
-            Ok(watched) => watched,
-            Err(e) => {
-                tracing::warn!("{what}: could not dup the timer ({e})");
-                return None;
-            }
-        };
-
-        if let Err(e) = self.loop_handle.insert_source(
-            Generic::new(watched, Interest::READ, Mode::Level),
-            move |_, fd, state: &mut Self| {
-                // Drained, or a level-triggered source reports the same
-                // expiry for ever and the loop never sleeps again.
-                let mut buf = [0u8; 8];
-                let _ = smithay::reexports::rustix::io::read(&*fd, &mut buf[..]);
-                run(state);
-                Ok(PostAction::Continue)
-            },
-        ) {
-            tracing::warn!("{what}: could not watch the timer ({e})");
-            return None;
-        }
-
-        Some(fd)
-    }
-
-    /// Set a one-shot timerfd `interval` from now. False if there was none to
-    /// set, or the kernel refused it.
-    ///
-    /// One shot rather than repeating: a repeating timer would keep waking a
-    /// desktop that has settled, which is the cost these clocks exist to
-    /// avoid. Each tick arms the next itself for as long as there is a reason.
-    pub(crate) fn arm_tick(
-        what: &'static str,
-        fd: Option<&std::os::fd::OwnedFd>,
-        interval: std::time::Duration,
-    ) -> bool {
-        use smithay::reexports::rustix::time::{
-            timerfd_settime, Itimerspec, TimerfdTimerFlags, Timespec,
-        };
-
-        let Some(fd) = fd else {
-            return false;
-        };
-        let spec = Itimerspec {
-            it_interval: Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            it_value: Timespec {
-                tv_sec: interval.as_secs() as _,
-                tv_nsec: interval.subsec_nanos() as _,
-            },
-        };
-        match timerfd_settime(fd, TimerfdTimerFlags::empty(), &spec) {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!("{what}: could not arm the timer: {e}");
-                false
-            }
-        }
+        self.frame_clock = self.frame_timer.arm(&self.loop_handle, interval);
+        self.frame_clock_at = self
+            .frame_clock
+            .then(|| std::time::Instant::now() + interval);
     }
 
     /// One turn of the frame clock: invite, draw, send.
-    fn frame_tick(&mut self) {
+    pub(super) fn frame_tick(&mut self) {
         self.frame_clock = false;
         self.frame_clock_at = None;
         let asked = std::mem::take(&mut self.frame_pending);

@@ -80,6 +80,7 @@ mod state;
 mod status;
 mod tearing;
 mod text;
+mod timer;
 mod tray;
 mod udev;
 mod views;

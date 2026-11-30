@@ -160,35 +160,13 @@ impl ViewportState {
         self.idle.arm_lock();
         self.blank_screens();
 
-        self.lock_delay_generation = self.lock_delay_generation.wrapping_add(1);
-        let generation = self.lock_delay_generation;
-        if self.lock_delay_timer.is_none() {
-            self.lock_delay_timer = self.create_tick("lock delay", Self::lock_delay_tick);
-        }
-        if Self::arm_tick("lock delay", self.lock_delay_timer.as_ref(), delay) {
-            return;
-        }
-
-        // No timerfd. A loop timer still fires wherever calloop is the one
-        // waiting, which is every backend but the web engine's.
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
-        if let Err(e) = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut Self| {
-                if state.lock_delay_generation == generation {
-                    state.lock_delay_tick();
-                }
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            })
-        {
-            tracing::warn!("lock delay: {e}");
-        }
+        self.lock_delay_timer.arm(&self.loop_handle, delay);
     }
 
     /// The black window ran out: lock for real. A cancelled delay is
     /// orphaned rather than disarmed, so this finds nothing pending and
     /// stays out of the way.
-    fn lock_delay_tick(&mut self) {
+    pub(super) fn lock_delay_tick(&mut self) {
         if !self.idle.lock_pending() {
             return;
         }

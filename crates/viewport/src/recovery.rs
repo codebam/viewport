@@ -305,25 +305,7 @@ impl ViewportState {
         if self.gpu_watch {
             return;
         }
-        if self.gpu_timer.is_none() {
-            self.gpu_timer = self.create_tick("gpu watchdog", Self::gpu_tick);
-        }
-        if Self::arm_tick("gpu watchdog", self.gpu_timer.as_ref(), delay) {
-            self.gpu_watch = true;
-            return;
-        }
-
-        // No timerfd. calloop's timer still works whenever calloop is the one
-        // waiting, which is every backend but the web engine's.
-        self.gpu_watch = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
-        if let Err(e) = self.loop_handle.insert_source(timer, move |_, _, state| {
-            state.gpu_tick();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            tracing::warn!("gpu watchdog: {e}");
-            self.gpu_watch = false;
-        }
+        self.gpu_watch = self.gpu_timer.arm(&self.loop_handle, delay);
     }
 
     /// A commit or a render on this device failed.
@@ -343,7 +325,7 @@ impl ViewportState {
     }
 
     /// One turn of the watchdog: look at every GPU, and act on the stuck ones.
-    fn gpu_tick(&mut self) {
+    pub(crate) fn gpu_tick(&mut self) {
         self.gpu_watch = false;
 
         let count = self

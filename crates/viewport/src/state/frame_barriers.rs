@@ -406,27 +406,11 @@ impl ViewportState {
         // nothing of what is typed into it: rio paints through Mesa, Mesa
         // paces itself with `wp_fifo_v1`, and every one of its commits waits
         // on a barrier this tick was supposed to lift.
-        if self.barrier_timer.is_none() {
-            self.barrier_timer = self.create_tick("barrier tick", Self::release_barriers);
-        }
-        if Self::arm_tick("barrier tick", self.barrier_timer.as_ref(), interval) {
-            self.barrier_tick = true;
-            return;
-        }
-
-        self.barrier_tick = true;
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(interval);
-        if let Err(e) = self.loop_handle.insert_source(timer, move |_, _, state| {
-            state.release_barriers();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            tracing::warn!("arming the barrier tick: {e}");
-            self.barrier_tick = false;
-        }
+        self.barrier_tick = self.barrier_timer.arm(&self.loop_handle, interval);
     }
 
     /// One turn of the barrier tick: let go of whatever is due.
-    fn release_barriers(&mut self) {
+    pub(super) fn release_barriers(&mut self) {
         self.barrier_tick = false;
         if let Some(log) = self.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
             log.barrier_ticks += 1;

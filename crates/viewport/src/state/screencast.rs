@@ -298,14 +298,10 @@ impl ViewportState {
     /// behind the share until the deadline passed. Neither clock has to know
     /// about the other this way.
     fn arm_cast_tick(&mut self, interval: std::time::Duration) {
-        // A one-shot timerfd armed for zero is a timerfd *disarmed* — a zero
-        // `it_value` is how the kernel is told to stop it — so a deadline that
-        // has already arrived would be a share that never ticks again.
-        let interval = interval.max(std::time::Duration::from_millis(1));
-        if self.cast_timer.is_none() {
-            self.cast_timer = self.create_tick("screen share", Self::cast_tick);
-        }
-        if Self::arm_tick("screen share", self.cast_timer.as_ref(), interval) {
+        if self
+            .cast_timer
+            .arm_timerfd_only(&self.loop_handle, interval)
+        {
             return;
         }
         // No timerfd. Fall back on asking for a frame the way this used to,
@@ -317,7 +313,7 @@ impl ViewportState {
     }
 
     /// The screen-share clock's tick: draw whatever a share is served from.
-    fn cast_tick(&mut self) {
+    pub(super) fn cast_tick(&mut self) {
         // Cleared first, so that the render below — which reaches `feed_casts`,
         // which reaches `pace_casts` — is free to schedule the next one.
         self.cast_due = None;
