@@ -549,12 +549,10 @@ pub struct ViewportState {
     /// Windows the shell has been told are not responding, by view id, until
     /// they pong again or the dialog is answered.
     pub anr_flagged: std::collections::HashSet<u32>,
-    /// Per-window opacity fades in flight (fadeDim), by view id. See
-    /// `crate::fade`.
-    pub dim_anims: std::collections::HashMap<u32, crate::fade::Fade>,
-    /// When each popup was first seen drawn (fadePopups), by surface id, so
-    /// its fade-in can be timed. See `crate::fade`.
-    pub popup_fades: std::collections::HashMap<u32, std::time::Instant>,
+    /// Per-window opacity fades (fadeDim) and popup arrival fades (fadePopups).
+    pub fades: crate::fade::FadeTracker,
+    /// Per-compositor-instance input suppression, web-key, and scroll cache bookkeeping.
+    pub(crate) input_bookkeeping: crate::input::InputBookkeeping,
 
     /// `long_press+` bindings waiting out their hold, by keysym.
     ///
@@ -734,55 +732,9 @@ pub struct ViewportState {
     /// gate above before it reads a clock — and what fills it is
     /// `crate::shell_pacing`, which also says what a hitch and a stall are.
     pub shell_pacing: ShellPacing,
-    /// The ids for the copies of the shell drawn *over* the windows.
-    ///
-    /// Their own, because the damage tracker keys on the id and one element
-    /// appearing twice under a single id is a frame it cannot describe.
-    /// One id per overlay rectangle, stable by position for as long as the
-    /// list is that long: a render element whose id changes every frame tells
-    /// the damage tracker everything is new.
-    pub shell_overlay_ids: Vec<smithay::backend::renderer::element::Id>,
-    /// The ids for the blur elements behind the glass overlays.
-    ///
-    /// Separate from `shell_overlay_ids`, and it has to be: the damage tracker
-    /// keys `needs_capture` on the id, so an effect and the shell texture drawn
-    /// over it sharing one id makes the tracker ask the *texture* to capture
-    /// the framebuffer. A texture element has no `capture_framebuffer` of its
-    /// own, so that is the `unimplemented!()` in Smithay's default — a panic on
-    /// the first frame the floating bar is up. Same stability rule as the
-    /// overlay ids: one per rectangle, kept by position.
-    pub shell_overlay_blur_ids: Vec<smithay::backend::renderer::element::Id>,
-    /// Where the shell drew something that has to be above the windows, in the
-    /// layout's own coordinates.
-    ///
-    /// Only the screen-share chooser so far. The shell is one buffer at the
-    /// bottom of everything — the windows are painted into holes in it — so
-    /// anything it draws is behind them by construction, which for a dialog
-    /// asking a question is the one place that will not do.
-    pub shell_overlays: Vec<smithay::utils::Rectangle<i32, Logical>>,
-    /// The ones of those that also take the pointer, which is all of them
-    /// except the bar under `auto`. See `OverlayRect::passthrough`: that bar is
-    /// revealed by the same modifier every window gesture is on, so a strip of
-    /// screen it floats over would otherwise stop answering clicks.
-    pub shell_overlay_hits: Vec<smithay::utils::Rectangle<i32, Logical>>,
-    /// The ones that asked to be glass: the windows behind them are blurred
-    /// before the shell's own pixels are drawn over. The shell is not a client
-    /// and cannot request `ext-background-effect-v1`, so this is where its
-    /// blur regions live — see `OverlayRect::blur`.
-    pub shell_overlay_blur: Vec<smithay::utils::Rectangle<i32, Logical>>,
-    /// The ones that take the pointer and leave the keyboard's focus alone
-    /// when pressed — see `OverlayRect::keep_focus`.
-    ///
-    /// The on-screen keyboard is the whole reason the set exists: its keys
-    /// are typed into whatever holds the keyboard at the moment, so a press
-    /// on its panel must leave every focus where it was. Checked by position
-    /// in `input.rs`, in front of the focus every other press moves.
-    pub shell_overlay_keep_focus: Vec<smithay::utils::Rectangle<i32, Logical>>,
-    /// Bumped whenever the overlay list changes, so a blur element's damage
-    /// tracker sees a new commit and repaints what moved. One counter for all
-    /// of them: a change to any rectangle damages the blur behind every one,
-    /// which is a frame the desktop was redrawing anyway.
-    pub shell_overlay_commit: smithay::backend::renderer::utils::CommitCounter,
+    /// Shell rectangles lifted above windows (`shell.overlay`) along with
+    /// their stable element/blur ids, pointer hit regions, and commit counter.
+    pub shell_overlays: frame_barriers::ShellOverlays,
 
     /// The pointer image: the client's own surface where one is set, the
     /// theme's otherwise. Nothing draws a cursor unless this says what.
@@ -2124,8 +2076,8 @@ impl ViewportState {
             anr_enabled: true,
             anr_pending: std::collections::HashMap::new(),
             anr_flagged: std::collections::HashSet::new(),
-            dim_anims: std::collections::HashMap::new(),
-            popup_fades: std::collections::HashMap::new(),
+            fades: crate::fade::FadeTracker::default(),
+            input_bookkeeping: crate::input::InputBookkeeping::default(),
             long_press_pending: std::collections::HashMap::new(),
             repeating_held: std::collections::HashMap::new(),
             pending_click: std::collections::HashMap::new(),
@@ -2174,13 +2126,7 @@ impl ViewportState {
             shell_rate_mark: None,
             shell_rate_verbose: std::env::var_os("VIEWPORT_SHELL_RATE").is_some(),
             shell_pacing: ShellPacing::default(),
-            shell_overlay_ids: Vec::new(),
-            shell_overlay_blur_ids: Vec::new(),
-            shell_overlays: Vec::new(),
-            shell_overlay_hits: Vec::new(),
-            shell_overlay_keep_focus: Vec::new(),
-            shell_overlay_blur: Vec::new(),
-            shell_overlay_commit: smithay::backend::renderer::utils::CommitCounter::default(),
+            shell_overlays: frame_barriers::ShellOverlays::default(),
 
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             tablet_cursor_status: None,

@@ -8,9 +8,7 @@ use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::SERIAL_COUNTER;
 
-use super::{
-    drain_web_keys, finish_key_hold, release_web_key, shortcut, take_suppressed, web_key, Action,
-};
+use super::{finish_key_hold, shortcut, take_suppressed, web_key, Action};
 use crate::state::ViewportState;
 
 /// The protocol slot a scripted touch names.
@@ -152,7 +150,7 @@ impl ViewportState {
                 // or the page has one held down for ever. The record of the
                 // press says whether it was the page's; where focus is now
                 // does not.
-                if release_web_key(unmodified_sym) {
+                if state.input_bookkeeping.release_web_key(unmodified_sym) {
                     FilterResult::Intercept(Some(Action::Web(web_key(
                         handle.raw_code().raw(),
                         keysym.raw(),
@@ -244,7 +242,7 @@ impl ViewportState {
         let modifiers_now = self.shell_modifiers();
         #[cfg(not(feature = "wpe"))]
         let modifiers_now = 0;
-        for (sym, keycode) in drain_web_keys() {
+        for (sym, keycode) in self.input_bookkeeping.drain_web_keys() {
             self.handle_action(Action::Web(web_key(
                 keycode,
                 sym,

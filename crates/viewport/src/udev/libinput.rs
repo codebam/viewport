@@ -252,6 +252,7 @@ impl ViewportState {
     }
 
     pub fn apply_libinput_config(&mut self) {
+        self.input_bookkeeping.invalidate_config();
         let configs = self.input_config.clone();
         let Some(udev) = self.udev.as_mut() else {
             return;

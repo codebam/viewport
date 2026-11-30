@@ -245,7 +245,7 @@ impl ViewportState {
             && !self.locked
             && !pointer.is_grabbed()
             && !self.overview
-            && !crate::pointer::over_overlay(&self.shell_overlay_hits, pos)
+            && !crate::pointer::over_overlay(&self.shell_overlays.hits, pos)
             && self.layer_hit_at(pos, true).is_none()
         {
             let threshold = self.follow_mouse_threshold;
@@ -336,15 +336,18 @@ impl ViewportState {
         }
         // Cloned before marking: `mark_output_dirty` needs the state mutably
         // and `output_under` borrows the `Space`.
-        let outputs: Vec<_> = [from, to]
-            .into_iter()
-            .flat_map(|at| self.space.output_under(at).cloned())
-            .collect();
-        if outputs.is_empty() {
+        let from_out = self.space.output_under(from).next().cloned();
+        let to_out = self.space.output_under(to).next().cloned();
+        if from_out.is_none() && to_out.is_none() {
             return false;
         }
-        for output in &outputs {
+        if let Some(output) = &from_out {
             self.mark_output_dirty(output);
+        }
+        if let Some(output) = &to_out {
+            if Some(output) != from_out.as_ref() {
+                self.mark_output_dirty(output);
+            }
         }
         true
     }

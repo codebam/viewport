@@ -601,44 +601,12 @@ impl ViewportState {
             });
             return;
         }
-        if self.shell_overlays == rects
-            && self.shell_overlay_hits == hits
-            && self.shell_overlay_blur == blur
-            && self.shell_overlay_keep_focus == keep_focus
-        {
+        if !self.shell_overlays.update(rects, hits, blur, keep_focus) {
             return;
         }
-        self.shell_overlay_hits = hits;
-        self.shell_overlay_blur = blur;
-        self.shell_overlay_keep_focus = keep_focus;
-        // The blur elements key their damage on this; a moved rectangle is a
-        // new commit so what was under the old one is repainted.
-        self.shell_overlay_commit.increment();
         // What is under the pointer just changed without the pointer moving,
         // and the pointer's focus is only worked out when it moves.
-        //
-        // This is what made notifications unclickable. One appears over a
-        // window, under a pointer that is sitting still; the compositor knows
-        // the click belongs to the shell — `surface_under` checks the overlays
-        // first — but the *pointer* still has the window underneath as its
-        // focus, and a button event goes to the focus rather than to a fresh
-        // hit test. The click landed on whatever the notification was covering.
-        //
-        // The in-process backend never showed this: there, a click over an
-        // overlay was routed by re-running the hit test at button time, since
-        // the shell was not a surface and could not be a pointer focus. Moving
-        // the shell into a client is what turned "checked on every click" into
-        // "checked on every motion", and this is the half that went missing.
         let _ = self.refresh_pointer_focus();
-        // Ids kept by position, both lists, so an overlay that stays put keeps
-        // its element identity — and the blur element never shares one with the
-        // texture it sits under. See `shell_overlay_blur_ids`.
-        fit_overlay_ids(
-            &mut self.shell_overlay_ids,
-            &mut self.shell_overlay_blur_ids,
-            rects.len(),
-        );
-        self.shell_overlays = rects;
         // The stack changed without anything committing, and a desktop nobody
         // is touching produces no damage of its own — so without this the
         // notification appears on the next frame something else happens to
@@ -694,19 +662,21 @@ impl ViewportState {
         }
         // A mirror sink is not in `Space`, so `outputs_for_element` cannot
         // discover it. It still needs every frame its source receives.
-        let sinks: Vec<Output> = self
-            .output_mirrors
-            .iter()
-            .filter(|(_, source)| source.as_str() == output.name())
-            .filter_map(|(sink, _)| self.any_output_by_name(sink))
-            .collect();
-        for sink in sinks {
-            if let Some(id) = self.udev.as_ref().and_then(|udev| {
-                udev.outputs()
-                    .find(|(_, surface)| surface.output == sink)
-                    .map(|(id, _)| id)
-            }) {
-                self.dirty_outputs.insert(id);
+        if !self.output_mirrors.is_empty() {
+            let sinks: Vec<Output> = self
+                .output_mirrors
+                .iter()
+                .filter(|(_, source)| source.as_str() == output.name())
+                .filter_map(|(sink, _)| self.any_output_by_name(sink))
+                .collect();
+            for sink in sinks {
+                if let Some(id) = self.udev.as_ref().and_then(|udev| {
+                    udev.outputs()
+                        .find(|(_, surface)| surface.output == sink)
+                        .map(|(id, _)| id)
+                }) {
+                    self.dirty_outputs.insert(id);
+                }
             }
         }
     }
@@ -727,6 +697,71 @@ impl ViewportState {
     }
 }
 
+/// One shell overlay rectangle paired with its stable element and optional blur ids.
+pub struct OverlaySlot {
+    pub rect: smithay::utils::Rectangle<i32, Logical>,
+    pub id: smithay::backend::renderer::element::Id,
+    pub blur_id: Option<smithay::backend::renderer::element::Id>,
+}
+
+/// Shell rectangles lifted above windows (`shell.overlay`), keeping stable ids,
+/// precomputed blur membership, hit regions, keep-focus regions, and commit counter
+/// in lockstep.
+#[derive(Default)]
+pub struct ShellOverlays {
+    slots: Vec<OverlaySlot>,
+    ids: Vec<smithay::backend::renderer::element::Id>,
+    blur_ids: Vec<smithay::backend::renderer::element::Id>,
+    rects: Vec<smithay::utils::Rectangle<i32, Logical>>,
+    pub hits: Vec<smithay::utils::Rectangle<i32, Logical>>,
+    blur: Vec<smithay::utils::Rectangle<i32, Logical>>,
+    pub keep_focus: Vec<smithay::utils::Rectangle<i32, Logical>>,
+    commit: smithay::backend::renderer::utils::CommitCounter,
+}
+
+impl ShellOverlays {
+    /// Update the overlay geometry and hit regions. Returns `false` when the
+    /// payload is identical to the previous update so callers skip redundant
+    /// focus refreshes and frame damage.
+    pub(crate) fn update(
+        &mut self,
+        rects: Vec<smithay::utils::Rectangle<i32, Logical>>,
+        hits: Vec<smithay::utils::Rectangle<i32, Logical>>,
+        blur: Vec<smithay::utils::Rectangle<i32, Logical>>,
+        keep_focus: Vec<smithay::utils::Rectangle<i32, Logical>>,
+    ) -> bool {
+        if self.rects == rects
+            && self.hits == hits
+            && self.blur == blur
+            && self.keep_focus == keep_focus
+        {
+            return false;
+        }
+        self.hits = hits;
+        self.blur = blur;
+        self.keep_focus = keep_focus;
+        self.commit.increment();
+        fit_overlay_ids(&mut self.ids, &mut self.blur_ids, rects.len());
+        self.slots.clear();
+        self.slots
+            .extend(rects.iter().enumerate().map(|(at, &rect)| OverlaySlot {
+                rect,
+                id: self.ids[at].clone(),
+                blur_id: self.blur.contains(&rect).then(|| self.blur_ids[at].clone()),
+            }));
+        self.rects = rects;
+        true
+    }
+
+    pub(crate) fn slots(&self) -> &[OverlaySlot] {
+        &self.slots
+    }
+
+    pub(crate) fn commit(&self) -> smithay::backend::renderer::utils::CommitCounter {
+        self.commit
+    }
+}
+
 /// Keep two id lists the same length as a rectangle list, by position.
 ///
 /// Growing mints only the ids that are missing, and shrinking drops the ones
@@ -734,8 +769,7 @@ impl ViewportState {
 /// length would otherwise churn new element ids — and new full-frame damage —
 /// every time it dips. The overlay ids and the blur ids are fitted together so
 /// they cannot drift out of step, but they are separate lists because an effect
-/// and the texture drawn over it must never share an id. See
-/// [`ViewportState::shell_overlay_blur_ids`].
+/// and the texture drawn over it must never share an id.
 fn fit_overlay_ids(
     overlay: &mut Vec<smithay::backend::renderer::element::Id>,
     blur: &mut Vec<smithay::backend::renderer::element::Id>,
@@ -780,6 +814,33 @@ mod overlay_id_tests {
         assert_eq!(overlay[0], first);
         assert_eq!(blur[0], first_blur);
         assert!(!overlay.contains(&first_blur));
+    }
+
+    #[test]
+    fn shell_overlays_update_keeps_ids_and_tracks_commit_and_blur() {
+        use super::ShellOverlays;
+        use smithay::utils::{Logical, Rectangle};
+
+        let mut overlays = ShellOverlays::default();
+        let rect = Rectangle::<i32, Logical>::from_size((100, 40).into());
+        assert!(overlays.update(vec![rect], vec![rect], vec![rect], Vec::new(),));
+        let commit_1 = overlays.commit();
+        let slot_id = overlays.slots()[0].id.clone();
+        let blur_id = overlays.slots()[0]
+            .blur_id
+            .clone()
+            .expect("blurred rect has blur_id");
+        assert_ne!(slot_id, blur_id);
+
+        // Identical update is a no-op and does not advance commit.
+        assert!(!overlays.update(vec![rect], vec![rect], vec![rect], Vec::new(),));
+        assert_eq!(overlays.commit(), commit_1);
+
+        // Removing blur keeps position id stable and drops blur_id.
+        assert!(overlays.update(vec![rect], vec![rect], Vec::new(), Vec::new()));
+        assert_ne!(overlays.commit(), commit_1);
+        assert_eq!(overlays.slots()[0].id, slot_id);
+        assert!(overlays.slots()[0].blur_id.is_none());
     }
 }
 

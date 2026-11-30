@@ -349,7 +349,7 @@ impl ViewportState {
         // focused client), so taking the focus for the page would type into
         // the page and cancel the text-input the keyboard is raised for. See
         // `OverlayRect::keep_focus`.
-        if crate::pointer::over_overlay(&self.shell_overlay_keep_focus, at) {
+        if crate::pointer::over_overlay(&self.shell_overlays.keep_focus, at) {
             return;
         }
         let Some((surface, _)) = under else {

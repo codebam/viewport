@@ -323,26 +323,31 @@ impl ViewportState {
         // here before the window walk below — that walk borrows the state
         // immutably and so cannot advance a fade (which mutates it) inside
         // itself. The walk reads the result back by view id.
-        let dim_targets: Vec<(u32, f32)> = self
-            .views
-            .iter()
-            .map(|v| {
-                (
-                    v.id,
-                    effective_opacity(
+        let dim_opacities: std::collections::HashMap<u32, f32> = {
+            let motion = self.config.motion.as_ref();
+            let opacity_policy = self.config.opacity.as_ref();
+            let focused = self.focused;
+            let fades = &mut self.fades;
+            let needs_render = &mut self.needs_render;
+            self.views
+                .iter()
+                .map(|v| {
+                    let target = effective_opacity(
                         v.opacity,
                         v.rule_opacity,
-                        v.id == self.focused,
+                        v.id == focused,
                         v.wants_fullscreen(),
-                        self.config.opacity.as_ref(),
-                    ),
-                )
-            })
-            .collect();
-        let dim_opacities: std::collections::HashMap<u32, f32> = dim_targets
-            .into_iter()
-            .map(|(id, target)| (id, self.animated_dim_opacity(id, target)))
-            .collect();
+                        opacity_policy,
+                    );
+                    let (opacity, anim_needs_render) =
+                        fades.animated_dim_opacity(v.id, target, motion);
+                    if anim_needs_render {
+                        *needs_render = true;
+                    }
+                    (v.id, opacity)
+                })
+                .collect()
+        };
         let windows: Vec<_> = self
             .space
             .elements()
@@ -754,35 +759,34 @@ impl ViewportState {
         let visible = smithay::utils::Rectangle::<i32, Logical>::from_size(
             (output_geometry.size.w, output_geometry.size.h).into(),
         );
+        let commit = self.shell_overlays.commit();
         let overlay: Vec<_> = self
             .shell_overlays
+            .slots()
             .iter()
-            .enumerate()
-            .filter_map(|(at, rect)| {
+            .filter_map(|slot| {
                 let local = smithay::utils::Rectangle::<i32, Logical>::new(
                     (
-                        rect.loc.x - output_geometry.loc.x,
-                        rect.loc.y - output_geometry.loc.y,
+                        slot.rect.loc.x - output_geometry.loc.x,
+                        slot.rect.loc.y - output_geometry.loc.y,
                     )
                         .into(),
-                    rect.size,
+                    slot.rect.size,
                 );
                 // Nothing of it on this monitor: a notification is drawn on one
                 // of them and the others carry on as they were.
                 local.intersection(visible)?;
-                let id = self.shell_overlay_ids.get(at)?.clone();
                 // The blur gets its own id, not the overlay's. The damage
                 // tracker keys `needs_capture` on the id, and an effect sharing
                 // one with the texture drawn over it makes the tracker ask the
                 // texture to capture the framebuffer — which a texture element
-                // cannot do. See `shell_overlay_blur_ids`.
-                let blur = if self.shell_overlay_blur.contains(rect) {
-                    let blur_id = self.shell_overlay_blur_ids.get(at)?.clone();
-                    Some((blur_id, self.shell_overlay_commit))
-                } else {
-                    None
-                };
-                Some((id, local.to_f64().to_physical(scale).to_i32_round(), blur))
+                // cannot do. See `ShellOverlays`.
+                let blur = slot.blur_id.clone().map(|blur_id| (blur_id, commit));
+                Some((
+                    slot.id.clone(),
+                    local.to_f64().to_physical(scale).to_i32_round(),
+                    blur,
+                ))
             })
             .collect();
 
@@ -802,26 +806,31 @@ impl ViewportState {
             // Pruning against this output alone threw away the other monitors'
             // popup fades every frame, restarting each fade at alpha 0 forever
             // — a menu that never appears on a multi-monitor desk.
-            let live_popups: Vec<u32> = self
+            let live_popups: std::collections::HashSet<u32> = self
                 .views
                 .iter()
                 .filter_map(|view| view.window.wl_surface())
                 .flat_map(|surface| PopupManager::popups_for_surface(&surface))
                 .map(|(popup, _)| popup.wl_surface().id().protocol_id())
                 .collect();
+            let motion = self.config.motion.as_ref();
             for frame in &windows {
                 if let Some(surface) = frame.window.wl_surface() {
                     for (popup, _) in PopupManager::popups_for_surface(&surface) {
                         let id = popup.wl_surface().id().protocol_id();
-                        let alpha = self.popup_fade_alpha(id);
+                        let (alpha, needs_render) = self.fades.popup_fade_alpha(id, motion);
+                        if needs_render {
+                            self.needs_render = true;
+                        }
                         if alpha < 1.0 {
                             popup_alphas.insert(id, alpha);
                         }
                     }
                 }
             }
-            let live_views: Vec<u32> = self.views.iter().map(|v| v.id).collect();
-            self.prune_fades(&live_views, &live_popups);
+            let views = &self.views;
+            self.fades
+                .prune(|id| views.get(id).is_some(), |id| live_popups.contains(&id));
         }
 
         crate::render::Frame {

@@ -402,8 +402,15 @@ pub struct PendingAdd {
 
 /// Which device index the default points at: the first card that is online,
 /// or `0` when none is — the default still names a real slot.
-fn primary_index(online: &[bool]) -> usize {
-    online.iter().position(|online| *online).unwrap_or(0)
+fn primary_index<I>(online: I) -> usize
+where
+    I: IntoIterator,
+    I::Item: std::borrow::Borrow<bool>,
+{
+    online
+        .into_iter()
+        .position(|online| *std::borrow::Borrow::borrow(&online))
+        .unwrap_or(0)
 }
 
 /// Where a monitor is put when its connector comes up.
@@ -433,16 +440,11 @@ impl Udev {
     /// `devices[0]` itself when none of them do, so a single-GPU machine that
     /// is down reads back what it was built for rather than nothing.
     pub fn primary(&self) -> &Device {
-        let online: Vec<bool> = self.devices.iter().map(|device| device.online).collect();
-        &self.devices[primary_index(&online)]
+        &self.devices[primary_index(self.devices.iter().map(|device| device.online))]
     }
 
     pub fn primary_mut(&mut self) -> &mut Device {
-        let index = self
-            .devices
-            .iter()
-            .position(|device| device.online)
-            .unwrap_or(0);
+        let index = primary_index(self.devices.iter().map(|device| device.online));
         &mut self.devices[index]
     }
 
@@ -3362,14 +3364,14 @@ mod tests {
         // shell's copy formats and the capture targets were read from a
         // renderer whose GPU was mid-reset. The default is the first card
         // that is online.
-        assert_eq!(primary_index(&[true]), 0);
-        assert_eq!(primary_index(&[false, true]), 1);
-        assert_eq!(primary_index(&[false, true, true]), 1);
-        assert_eq!(primary_index(&[true, true]), 0);
+        assert_eq!(primary_index([true]), 0);
+        assert_eq!(primary_index([false, true]), 1);
+        assert_eq!(primary_index([false, true, true]), 1);
+        assert_eq!(primary_index([true, true]), 0);
         // None online: the default still names `devices[0]`, which a live
         // session always has — this keeps the answer a real slot.
-        assert_eq!(primary_index(&[false, false]), 0);
-        assert_eq!(primary_index(&[]), 0);
+        assert_eq!(primary_index([false, false]), 0);
+        assert_eq!(primary_index([false; 0]), 0);
     }
 
     #[test]

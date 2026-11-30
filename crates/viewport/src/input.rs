@@ -185,122 +185,94 @@ fn discard_button_records(
         (crate::binding::Action, Point<f64, Logical>, bool),
     >,
     shell_grabbed_buttons: &mut Vec<u32>,
+    bookkeeping: &mut InputBookkeeping,
     button: u32,
 ) {
     pending_click.remove(&button);
     shell_grabbed_buttons.retain(|held| *held != button);
-    release_suppressed(button);
+    bookkeeping.release_suppressed(button);
 }
 
-// Buttons whose press a binding took, so the matching release can be taken
-// too — `suppressed_keys` for the mouse.
-//
-// A press that fires a binding is not forwarded, and a release that is
-// forwarded on its own is a client told a button came up that it never saw go
-// down: a browser that starts a text selection on the release, a canvas that
-// ends a stroke it never began. Matching the release against the bindings
-// again would not do, because the modifier is usually released before the
-// button and the chord no longer matches by then.
-//
-// A thread local rather than a field on the state: input is dispatched on the
-// compositor's own thread and nowhere else, and this is the button handler's
-// private bookkeeping.
-thread_local! {
-    static SUPPRESSED_BUTTONS: std::cell::RefCell<Vec<u32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Per-instance compositor input bookkeeping (button suppression, web-key
+/// release pairing, and cached per-device scroll settings) stored directly on
+/// [`ViewportState`] rather than process-global thread locals.
+#[derive(Default)]
+pub(crate) struct InputBookkeeping {
+    suppressed_buttons: Vec<u32>,
+    web_keys: Vec<(u32, u32)>,
+    scroll_settings: std::collections::HashMap<String, CachedScrollSettings>,
+    scroll_config_hash: Option<u64>,
 }
 
-/// Remember that this button's press was consumed by a binding.
-fn suppress_button(button: u32) {
-    SUPPRESSED_BUTTONS.with(|buttons| {
-        let mut buttons = buttons.borrow_mut();
-        if !buttons.contains(&button) {
-            buttons.push(button);
+impl InputBookkeeping {
+    /// Remember that this button's press was consumed by a binding.
+    fn suppress_button(&mut self, button: u32) {
+        if !self.suppressed_buttons.contains(&button) {
+            self.suppressed_buttons.push(button);
         }
-    });
-}
+    }
 
-/// Whether this release belongs to a press a binding consumed, forgetting it if
-/// so — one release per press, as a second one is a button that went down again
-/// somewhere this did not see.
-fn release_suppressed(button: u32) -> bool {
-    SUPPRESSED_BUTTONS.with(|buttons| {
-        let mut buttons = buttons.borrow_mut();
-        match buttons.iter().position(|b| *b == button) {
+    /// Whether this release belongs to a press a binding consumed, forgetting it
+    /// if so — one release per press, as a second one is a button that went
+    /// down again somewhere this did not see.
+    fn release_suppressed(&mut self, button: u32) -> bool {
+        match self
+            .suppressed_buttons
+            .iter()
+            .position(|held| *held == button)
+        {
             Some(at) => {
-                buttons.remove(at);
+                self.suppressed_buttons.remove(at);
                 true
             }
             None => false,
         }
-    })
-}
+    }
 
-/// Forget every press a binding took, for a pointer that vanished before its
-/// release.
-///
-/// The records are opened by the press and closed by the release
-/// (`discard_button_records`), and a device that is unplugged mid-click never
-/// sends one: left behind, an entry swallows the release of some later,
-/// unrelated press of the same button, which is a client told a button came up
-/// that never went down.
-fn clear_suppressed_buttons() {
-    SUPPRESSED_BUTTONS.with(|buttons| buttons.borrow_mut().clear());
-}
+    /// Forget every press a binding took, for a pointer that vanished before its
+    /// release.
+    fn clear_suppressed_buttons(&mut self) {
+        self.suppressed_buttons.clear();
+    }
 
-// Keys whose press was handed to the shell page, so the matching release goes
-// there even if a click moved focus to a window in between.
-//
-// `suppressed_keys` says a press was taken, not who took it: a binding's
-// release must be swallowed, and the page's must be delivered, and the focus
-// at release time cannot tell the two apart. This is the page's half of that
-// record.
-//
-// Each entry is the unmodified symbol the press and its release are paired
-// by, and the keycode the press carried: a device that vanishes mid-chord
-// never sends the release that would name it (`release_held_keys`), and the
-// page's own pairing is by keycode.
-//
-// A thread local for the same reason `SUPPRESSED_BUTTONS` is: input is
-// dispatched on the compositor's own thread and nowhere else, and this is the
-// key handler's private bookkeeping.
-thread_local! {
-    static WEB_KEYS: std::cell::RefCell<Vec<(u32, u32)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Remember that this key's press went to the page. The unmodified symbol is
-/// the one the press and its release are paired by; `keycode` is the one the
-/// press sent, verbatim, so a release can name it later.
-fn remember_web_key(sym: Keysym, keycode: u32) {
-    WEB_KEYS.with(|keys| {
-        let mut keys = keys.borrow_mut();
-        if !keys.iter().any(|(held, _)| *held == sym.raw()) {
-            keys.push((sym.raw(), keycode));
+    /// Remember that this key's press went to the page. The unmodified symbol
+    /// is paired by press/release; `keycode` is sent verbatim on disconnect.
+    fn remember_web_key(&mut self, sym: Keysym, keycode: u32) {
+        if !self.web_keys.iter().any(|(held, _)| *held == sym.raw()) {
+            self.web_keys.push((sym.raw(), keycode));
         }
-    });
-}
+    }
 
-/// Whether this key's press went to the page, forgetting it if so.
-fn release_web_key(sym: Keysym) -> bool {
-    WEB_KEYS.with(|keys| {
-        let mut keys = keys.borrow_mut();
-        match keys.iter().position(|(held, _)| *held == sym.raw()) {
+    /// Whether this key's press went to the page, forgetting it if so.
+    pub(super) fn release_web_key(&mut self, sym: Keysym) -> bool {
+        match self
+            .web_keys
+            .iter()
+            .position(|(held, _)| *held == sym.raw())
+        {
             Some(at) => {
-                keys.remove(at);
+                self.web_keys.remove(at);
                 true
             }
             None => false,
         }
-    })
-}
+    }
 
-/// Every key the page is still holding, taken out of the record.
-///
-/// For a sweep that cannot name keys by their handle — a keyboard that is
-/// gone — and must pair by what was recorded at the press instead.
-fn drain_web_keys() -> Vec<(u32, u32)> {
-    WEB_KEYS.with(|keys| std::mem::take(&mut *keys.borrow_mut()))
+    /// Every key the page is still holding, taken out of the record for a
+    /// vanished-keyboard sweep.
+    pub(super) fn drain_web_keys(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.web_keys)
+    }
+
+    /// Drop the cached scroll config fingerprint so the next axis event hashes
+    /// updated config values.
+    pub(crate) fn invalidate_config(&mut self) {
+        self.scroll_config_hash = None;
+    }
+
+    fn remove_scroll_device(&mut self, id: &str) {
+        self.scroll_settings.remove(id);
+    }
 }
 
 /// Whether a press starts one of the compositor's own pointer gestures —
@@ -492,17 +464,16 @@ struct CachedScrollSettings {
     settings: ScrollSettings,
 }
 
-// One entry per device, keyed by `Device::id`, built on first sight (and on
-// `DeviceAdded`, so the first tick after a hotplug is not the one paying for
-// it) and dropped when the device goes.
-//
-// A thread local for the same reason `SUPPRESSED_BUTTONS` is: input is
-// dispatched on the compositor's own thread and nowhere else, and this is the
-// axis handler's private bookkeeping.
-thread_local! {
-    static SCROLL_SETTINGS: std::cell::RefCell<
-        std::collections::HashMap<String, CachedScrollSettings>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+/// The merged config's axis fields for one device identifier.
+fn scroll_settings_for(
+    configs: &std::collections::HashMap<String, crate::config::InputConfig>,
+    identifier: &str,
+) -> ScrollSettings {
+    let merged = crate::udev::merged_input_config(configs, identifier);
+    ScrollSettings {
+        scroll_factor: merged.scroll_factor,
+        emulate_discrete_scroll: merged.emulate_discrete_scroll,
+    }
 }
 
 /// The config identifier a device is known by.
@@ -586,45 +557,40 @@ impl ViewportState {
     /// is the device's to build once and keep; the merge is the config's to
     /// redo only when the config actually changes, which the fingerprint of
     /// the fields these settings come from says.
-    fn scroll_settings<D: smithay::backend::input::Device>(&self, device: &D) -> ScrollSettings {
+    fn scroll_settings<D: smithay::backend::input::Device>(
+        &mut self,
+        device: &D,
+    ) -> ScrollSettings {
         let id = device.id();
-        let hash = input_config_hash(&self.input_config);
-        SCROLL_SETTINGS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(entry) = cache.get_mut(&id) {
-                if entry.config_hash == hash {
-                    return entry.settings;
-                }
-                // The config changed under this device: the identifier is the
-                // device's to keep for its life, only the resolution is the
-                // config's to redo.
-                let settings = self.merged_scroll_settings(&entry.identifier);
-                entry.settings = settings;
-                entry.config_hash = hash;
-                return settings;
+        let input_config = &self.input_config;
+        let bookkeeping = &mut self.input_bookkeeping;
+        let hash = *bookkeeping
+            .scroll_config_hash
+            .get_or_insert_with(|| input_config_hash(input_config));
+        if let Some(entry) = bookkeeping.scroll_settings.get_mut(&id) {
+            if entry.config_hash == hash {
+                return entry.settings;
             }
-            // First sight of the device.
-            let identifier = device_identifier(device);
-            let settings = self.merged_scroll_settings(&identifier);
-            cache.insert(
-                id,
-                CachedScrollSettings {
-                    config_hash: hash,
-                    identifier,
-                    settings,
-                },
-            );
-            settings
-        })
-    }
-
-    /// The merged config's axis fields, for one identifier.
-    fn merged_scroll_settings(&self, identifier: &str) -> ScrollSettings {
-        let merged = self.input_config_for(identifier);
-        ScrollSettings {
-            scroll_factor: merged.scroll_factor,
-            emulate_discrete_scroll: merged.emulate_discrete_scroll,
+            // The config changed under this device: the identifier is the
+            // device's to keep for its life, only the resolution is the
+            // config's to redo.
+            let settings = scroll_settings_for(input_config, &entry.identifier);
+            entry.settings = settings;
+            entry.config_hash = hash;
+            return settings;
         }
+        // First sight of the device.
+        let identifier = device_identifier(device);
+        let settings = scroll_settings_for(input_config, &identifier);
+        bookkeeping.scroll_settings.insert(
+            id,
+            CachedScrollSettings {
+                config_hash: hash,
+                identifier,
+                settings,
+            },
+        );
+        settings
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -982,7 +948,9 @@ impl ViewportState {
                             // focus to a window before it comes up —
                             // with the keycode the press sent, for the
                             // release no device will ever send.
-                            remember_web_key(unmodified_sym, handle.raw_code().raw());
+                            state
+                                .input_bookkeeping
+                                .remember_web_key(unmodified_sym, handle.raw_code().raw());
                             FilterResult::Intercept(Some(Action::Web(web_key(
                                 handle.raw_code().raw(),
                                 keysym.raw(),
@@ -1015,7 +983,7 @@ impl ViewportState {
                     // not by where focus is now: a page-bound key that
                     // was held while a click focused a window still
                     // belongs to the page, or the page latches it.
-                    let web = release_web_key(unmodified_sym);
+                    let web = state.input_bookkeeping.release_web_key(unmodified_sym);
                     if take_suppressed(&mut state.suppressed_keys, unmodified_sym) {
                         result = if web {
                             FilterResult::Intercept(Some(Action::Web(web_key(
@@ -1301,6 +1269,7 @@ impl ViewportState {
                     discard_button_records(
                         &mut self.pending_click,
                         &mut self.shell_grabbed_buttons,
+                        &mut self.input_bookkeeping,
                         event.button_code(),
                     );
                 }
@@ -1340,7 +1309,7 @@ impl ViewportState {
                         event.button_code(),
                         (action, pointer.current_location(), click),
                     );
-                    suppress_button(event.button_code());
+                    self.input_bookkeeping.suppress_button(event.button_code());
                     return;
                 }
                 self.handle_action(Action::Bound(action));
@@ -1348,7 +1317,7 @@ impl ViewportState {
                     // Not forwarded: the button was bound, and handing
                     // a press it did not ask for to a client would
                     // leave it thinking the button is still down.
-                    suppress_button(event.button_code());
+                    self.input_bookkeeping.suppress_button(event.button_code());
                     return;
                 }
                 // `non_consuming+`: the action has run, and the button
@@ -1378,7 +1347,9 @@ impl ViewportState {
             // *next* ordinary release of the same button was swallowed
             // by the branch below — a client told a button came up that
             // never went down.
-            let suppressed = release_suppressed(event.button_code());
+            let suppressed = self
+                .input_bookkeeping
+                .release_suppressed(event.button_code());
             // A `release+` binding fires now, exactly as
             // `find_binding(.., true)` does for a key. It is matched
             // even when the press was consumed, because the two halves
@@ -1431,7 +1402,7 @@ impl ViewportState {
         // nothing at all.
         let pos = pointer.current_location();
         let top_layer = self.layer_hit_at(pos, true);
-        let on_overlay = crate::pointer::over_overlay(&self.shell_overlay_hits, pos);
+        let on_overlay = crate::pointer::over_overlay(&self.shell_overlays.hits, pos);
 
         // Nothing is dragged, moved, resized or panned behind a lock
         // screen. `window_under` answers by geometry alone — unlike
@@ -1524,7 +1495,7 @@ impl ViewportState {
         if state == ButtonState::Pressed
             && !pointer.is_grabbed()
             && !self.locked
-            && !crate::pointer::over_overlay(&self.shell_overlay_keep_focus, pos)
+            && !crate::pointer::over_overlay(&self.shell_overlays.keep_focus, pos)
         {
             let hit = self.window_under(pos);
             let bottom_layer =
@@ -1822,9 +1793,7 @@ impl ViewportState {
         // next device is handed may be one this one had: dropped now,
         // so a future device resolves by its own name rather than
         // inheriting this one's scroll factor.
-        SCROLL_SETTINGS.with(|cache| {
-            cache.borrow_mut().remove(&device.id());
-        });
+        self.input_bookkeeping.remove_scroll_device(&device.id());
         // A keyboard that dies mid-chord sends no releases, and no
         // other path ends a hold: the repeat timer would run its
         // binding for ever and a held push-to-talk shortcut would
@@ -1844,7 +1813,7 @@ impl ViewportState {
         if device.has_capability(smithay::backend::input::DeviceCapability::Pointer) {
             self.pending_click.clear();
             self.shell_grabbed_buttons.clear();
-            clear_suppressed_buttons();
+            self.input_bookkeeping.clear_suppressed_buttons();
         }
         if device.has_capability(smithay::backend::input::DeviceCapability::TabletTool) {
             let seat = self.seat.tablet_seat();
@@ -2861,22 +2830,28 @@ mod tests {
             (crate::binding::Action::Exit, Point::from((0.0, 0.0)), false),
         );
         let mut shell_grabbed_buttons = vec![other, button];
-        suppress_button(button);
-        suppress_button(other);
+        let mut bookkeeping = InputBookkeeping::default();
+        bookkeeping.suppress_button(button);
+        bookkeeping.suppress_button(other);
 
-        discard_button_records(&mut pending_click, &mut shell_grabbed_buttons, button);
+        discard_button_records(
+            &mut pending_click,
+            &mut shell_grabbed_buttons,
+            &mut bookkeeping,
+            button,
+        );
 
         assert!(!pending_click.contains_key(&button));
         assert!(!shell_grabbed_buttons.contains(&button));
         assert!(
-            !release_suppressed(button),
+            !bookkeeping.release_suppressed(button),
             "the press suppression is consumed, exactly once"
         );
         // Another button's records are somebody else's to close.
         assert!(pending_click.contains_key(&other));
         assert!(shell_grabbed_buttons.contains(&other));
         assert!(
-            release_suppressed(other),
+            bookkeeping.release_suppressed(other),
             "and its suppression is left alone"
         );
     }
@@ -2940,17 +2915,21 @@ mod tests {
     /// swallowed the key-up and left the page's own key state latched.
     #[test]
     fn a_page_key_releases_to_the_page_after_focus_moves() {
+        let mut bookkeeping = InputBookkeeping::default();
         let sym = Keysym::new(keysyms::KEY_a);
-        assert!(!release_web_key(sym), "nothing was handed to the page yet");
-
-        remember_web_key(sym, 38);
-        // A duplicate record must not make one release count for two.
-        remember_web_key(sym, 38);
         assert!(
-            release_web_key(sym),
+            !bookkeeping.release_web_key(sym),
+            "nothing was handed to the page yet"
+        );
+
+        bookkeeping.remember_web_key(sym, 38);
+        // A duplicate record must not make one release count for two.
+        bookkeeping.remember_web_key(sym, 38);
+        assert!(
+            bookkeeping.release_web_key(sym),
             "the release must go to the page that saw the press"
         );
-        assert!(!release_web_key(sym), "one release per press");
+        assert!(!bookkeeping.release_web_key(sym), "one release per press");
     }
 
     /// The record a vanished keyboard's sweep pairs by.
@@ -2961,12 +2940,13 @@ mod tests {
     /// to swallow somebody else's release later.
     #[test]
     fn a_page_keys_record_names_the_keycode_the_press_sent() {
-        remember_web_key(Keysym::new(keysyms::KEY_a), 38);
-        remember_web_key(Keysym::new(keysyms::KEY_b), 56);
-        let held = drain_web_keys();
+        let mut bookkeeping = InputBookkeeping::default();
+        bookkeeping.remember_web_key(Keysym::new(keysyms::KEY_a), 38);
+        bookkeeping.remember_web_key(Keysym::new(keysyms::KEY_b), 56);
+        let held = bookkeeping.drain_web_keys();
         assert_eq!(held, vec![(keysyms::KEY_a, 38), (keysyms::KEY_b, 56)]);
         assert!(
-            drain_web_keys().is_empty(),
+            bookkeeping.drain_web_keys().is_empty(),
             "the sweep leaves nothing behind"
         );
     }

@@ -336,7 +336,7 @@ impl ViewportState {
         {
             return Some(above);
         }
-        if crate::pointer::over_overlay(&self.shell_overlay_hits, pos) {
+        if crate::pointer::over_overlay(&self.shell_overlays.hits, pos) {
             // Shell overlays paint below top/overlay layer surfaces and above
             // windows. Hit testing follows that same stack.
             return self.shell_under(pos);

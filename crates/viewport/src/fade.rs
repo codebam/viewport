@@ -10,10 +10,12 @@
 // The arithmetic is `crate::ghost`'s — the same curve and spring the close
 // fade uses — over a from/to pair rather than a kept frame.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use viewport_ipc::event::Motion;
+
 use crate::ghost::{fade_progress, resolve_fade, Curve};
-use crate::state::ViewportState;
 
 /// One value easing from `from` to `to` since `start`.
 #[derive(Debug, Clone, Copy)]
@@ -30,19 +32,27 @@ impl Fade {
     }
 }
 
-impl ViewportState {
+/// Per-window opacity fades (`fadeDim`) and popup arrival fades (`fadePopups`).
+#[derive(Debug, Default)]
+pub struct FadeTracker {
+    dim_anims: HashMap<u32, Fade>,
+    popup_fades: HashMap<u32, Instant>,
+}
+
+impl FadeTracker {
     /// fadeDim: a window's opacity eased toward its target rather than snapped.
-    /// The target is what `effective_opacity` composes — the dimming multiplier
-    /// among it — so focus moving dims a window over the leaf's duration instead
-    /// of in one frame. A target that has not changed since the last frame keeps
-    /// its fade; a new one starts from wherever the current value is, so a
-    /// window caught mid-fade reverses smoothly rather than jumping.
-    pub(crate) fn animated_dim_opacity(&mut self, view_id: u32, target: f32) -> f32 {
-        let motion = self.config.motion.as_ref();
+    /// Returns `(opacity, needs_render)` so callers can build frames without a
+    /// whole-state mutable borrow during window enumeration.
+    pub(crate) fn animated_dim_opacity(
+        &mut self,
+        view_id: u32,
+        target: f32,
+        motion: Option<&Motion>,
+    ) -> (f32, bool) {
         let (duration, curve) = resolve_fade(motion, motion.and_then(|m| m.fade_dim.as_ref()));
         if duration.is_zero() {
             self.dim_anims.remove(&view_id);
-            return target;
+            return (target, false);
         }
         let now = Instant::now();
         let (from, to, start) = match self.dim_anims.get(&view_id).copied() {
@@ -56,29 +66,31 @@ impl ViewportState {
         };
         if (to - from).abs() <= f32::EPSILON {
             self.dim_anims.remove(&view_id);
-            return to;
+            return (to, false);
         }
         self.dim_anims.insert(view_id, Fade { from, to, start });
         let elapsed = now.duration_since(start);
         if elapsed >= duration {
             self.dim_anims.remove(&view_id);
-            return to;
+            return (to, false);
         }
-        self.needs_render = true;
-        from + (to - from) * fade_progress(duration, curve, elapsed)
+        (
+            from + (to - from) * fade_progress(duration, curve, elapsed),
+            true,
+        )
     }
 
-    /// fadePopups: how opaque a popup first seen at `start` is now. A popup
-    /// with no recorded arrival (fade off) is fully drawn. The arrival is
-    /// recorded the first time the popup is seen drawn, and kept once the fade
-    /// is spent so it does not fade in again; `prune_fades` forgets it when the
-    /// popup is destroyed.
-    pub(crate) fn popup_fade_alpha(&mut self, popup_id: u32) -> f32 {
-        let motion = self.config.motion.as_ref();
+    /// fadePopups: how opaque a popup first seen at `start` is now, plus
+    /// whether the fade is still active and needs another frame.
+    pub(crate) fn popup_fade_alpha(
+        &mut self,
+        popup_id: u32,
+        motion: Option<&Motion>,
+    ) -> (f32, bool) {
         let (duration, curve) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
         if duration.is_zero() {
             self.popup_fades.remove(&popup_id);
-            return 1.0;
+            return (1.0, false);
         }
         let now = Instant::now();
         let start = *self.popup_fades.entry(popup_id).or_insert(now);
@@ -87,17 +99,20 @@ impl ViewportState {
             // Settled: fully drawn, and the entry stays. Removing it here made
             // the next frame record a fresh arrival and fade in again — a menu
             // blinking in and out on every fade period.
-            return 1.0;
+            return (1.0, false);
         }
-        self.needs_render = true;
-        fade_progress(duration, curve, elapsed)
+        (fade_progress(duration, curve, elapsed), true)
     }
 
     /// Forget the fades of windows and popups that are gone, so the maps do
     /// not grow with every window ever opened. Called from the frame builder.
-    pub(crate) fn prune_fades(&mut self, live_views: &[u32], live_popups: &[u32]) {
-        self.dim_anims.retain(|id, _| live_views.contains(id));
-        self.popup_fades.retain(|id, _| live_popups.contains(id));
+    pub(crate) fn prune(
+        &mut self,
+        mut is_live_view: impl FnMut(u32) -> bool,
+        mut is_live_popup: impl FnMut(u32) -> bool,
+    ) {
+        self.dim_anims.retain(|id, _| is_live_view(*id));
+        self.popup_fades.retain(|id, _| is_live_popup(*id));
     }
 }
 
@@ -142,5 +157,58 @@ mod tests {
 
         // Zero duration snaps immediately to the target.
         assert!((dim.value(start, Duration::ZERO, curve) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tracker_starts_reverses_and_prunes_fades() {
+        let mut tracker = FadeTracker::default();
+        let motion = Motion {
+            enabled: Some(true),
+            fade_dim: Some(viewport_ipc::event::MotionCategory {
+                enabled: Some(true),
+                duration: Some(150.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            fade_popups: Some(viewport_ipc::event::MotionCategory {
+                enabled: Some(true),
+                duration: Some(150.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // First sight swaps directly without starting a fade; reversing an
+        // in-flight fade smoothly restarts from its interpolated value.
+        assert_eq!(
+            tracker.animated_dim_opacity(1, 1.0, Some(&motion)),
+            (1.0, false)
+        );
+        tracker.dim_anims.insert(
+            1,
+            Fade {
+                from: 1.0,
+                to: 0.2,
+                start: Instant::now(),
+            },
+        );
+        let (_, needs_render) = tracker.animated_dim_opacity(1, 0.5, Some(&motion));
+        assert!(needs_render);
+
+        let (alpha, popup_needs_render) = tracker.popup_fade_alpha(10, Some(&motion));
+        assert!(alpha <= 1.0);
+        assert!(popup_needs_render);
+        tracker.popup_fade_alpha(11, Some(&motion));
+
+        // Pruning keeps only live views and popups.
+        tracker.prune(|id| id == 1, |id| id == 10);
+        assert!(tracker.dim_anims.contains_key(&1));
+        assert!(tracker.popup_fades.contains_key(&10));
+        assert!(!tracker.popup_fades.contains_key(&11));
+
+        tracker.prune(|_| false, |_| false);
+        assert!(tracker.dim_anims.is_empty());
+        assert!(tracker.popup_fades.is_empty());
     }
 }
