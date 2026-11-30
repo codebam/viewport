@@ -48,10 +48,60 @@
 // second path, because the overlay is a config file with fewer keys in it and
 // giving it a parser of its own would be a second schema to keep in step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// Which top-level keys of [`Overlay`] have been set at runtime or loaded from
+/// an existing overlay file.
+///
+/// [`crate::apply::config`] records a key here only when a runtime request (or
+/// keybinding) mutates it, and startup/reload seeds the set from whatever keys
+/// were already in `settings.json`. `config.save` then writes only the keys in
+/// this set (plus per-device `input` and per-monitor `outputs` touched sets),
+/// so untouched keys in a hand-written or Nix/Home-Manager-managed
+/// `config.json` — including resolved `/nix/store/...` asset paths — are never
+/// frozen into `settings.json` or shadowed across reloads and restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingKey {
+    DarkMode,
+    Wallpaper,
+    WallpaperMode,
+    WallpaperOptions,
+    GameMode,
+    Gaps,
+    Border,
+    Cursor,
+    Motion,
+    Group,
+    Clock,
+    Bar,
+    BarBlur,
+    BarWidgets,
+    BarItems,
+    Logo,
+    Tutorial,
+    TilingMode,
+    Layout,
+    LayoutExtensions,
+    FocusCrossesOutputs,
+    Osk,
+    Tray,
+    ClipboardHistory,
+    IconTheme,
+    Theme,
+    Rules,
+    LayerRules,
+    Decorations,
+    Workspaces,
+    Opacity,
+    Idle,
+    Lid,
+    Keyboard,
+    Notifications,
+    Magnify,
+}
 
 /// The overlay file that goes beside a config file.
 ///
@@ -234,6 +284,179 @@ pub struct Overlay {
     pub outputs: BTreeMap<String, OutputOverlay>,
 }
 
+impl Overlay {
+    /// Every top-level [`SettingKey`] populated in this overlay.
+    ///
+    /// Destructures every field of [`Overlay`] exhaustively so adding a new
+    /// persisted setting requires updating this mapping too.
+    pub fn touched_keys(&self) -> HashSet<SettingKey> {
+        let Self {
+            dark_mode,
+            wallpaper,
+            wallpaper_mode,
+            wallpaper_options,
+            game_mode,
+            gaps,
+            border,
+            cursor,
+            motion,
+            group,
+            clock,
+            bar,
+            bar_blur,
+            bar_widgets,
+            bar_items,
+            logo,
+            tutorial,
+            tiling_mode,
+            layout,
+            layout_extensions,
+            focus_crosses_outputs,
+            osk,
+            tray,
+            clipboard_history,
+            icon_theme,
+            theme,
+            rules,
+            layer_rules,
+            decorations,
+            workspaces,
+            opacity,
+            idle,
+            lid,
+            keyboard,
+            input: _,
+            notifications,
+            magnify,
+            outputs: _,
+        } = self;
+
+        let mut keys = HashSet::new();
+        if dark_mode.is_some() {
+            keys.insert(SettingKey::DarkMode);
+        }
+        if wallpaper.is_some() {
+            keys.insert(SettingKey::Wallpaper);
+        }
+        if wallpaper_mode.is_some() {
+            keys.insert(SettingKey::WallpaperMode);
+        }
+        if wallpaper_options.is_some() {
+            keys.insert(SettingKey::WallpaperOptions);
+        }
+        if game_mode.is_some() {
+            keys.insert(SettingKey::GameMode);
+        }
+        if gaps.is_some() {
+            keys.insert(SettingKey::Gaps);
+        }
+        if border.is_some() {
+            keys.insert(SettingKey::Border);
+        }
+        if cursor.is_some() {
+            keys.insert(SettingKey::Cursor);
+        }
+        if motion.is_some() {
+            keys.insert(SettingKey::Motion);
+        }
+        if group.is_some() {
+            keys.insert(SettingKey::Group);
+        }
+        if clock.is_some() {
+            keys.insert(SettingKey::Clock);
+        }
+        if bar.is_some() {
+            keys.insert(SettingKey::Bar);
+        }
+        if bar_blur.is_some() {
+            keys.insert(SettingKey::BarBlur);
+        }
+        if bar_widgets.is_some() {
+            keys.insert(SettingKey::BarWidgets);
+        }
+        if bar_items.is_some() {
+            keys.insert(SettingKey::BarItems);
+        }
+        if logo.is_some() {
+            keys.insert(SettingKey::Logo);
+        }
+        if tutorial.is_some() {
+            keys.insert(SettingKey::Tutorial);
+        }
+        if tiling_mode.is_some() {
+            keys.insert(SettingKey::TilingMode);
+        }
+        if layout.is_some() {
+            keys.insert(SettingKey::Layout);
+        }
+        if layout_extensions.is_some() {
+            keys.insert(SettingKey::LayoutExtensions);
+        }
+        if focus_crosses_outputs.is_some() {
+            keys.insert(SettingKey::FocusCrossesOutputs);
+        }
+        if osk.is_some() {
+            keys.insert(SettingKey::Osk);
+        }
+        if tray.is_some() {
+            keys.insert(SettingKey::Tray);
+        }
+        if clipboard_history.is_some() {
+            keys.insert(SettingKey::ClipboardHistory);
+        }
+        if icon_theme.is_some() {
+            keys.insert(SettingKey::IconTheme);
+        }
+        if theme.is_some() {
+            keys.insert(SettingKey::Theme);
+        }
+        if rules.is_some() {
+            keys.insert(SettingKey::Rules);
+        }
+        if layer_rules.is_some() {
+            keys.insert(SettingKey::LayerRules);
+        }
+        if decorations.is_some() {
+            keys.insert(SettingKey::Decorations);
+        }
+        if workspaces.is_some() {
+            keys.insert(SettingKey::Workspaces);
+        }
+        if opacity.is_some() {
+            keys.insert(SettingKey::Opacity);
+        }
+        if idle.is_some() {
+            keys.insert(SettingKey::Idle);
+        }
+        if lid.is_some() {
+            keys.insert(SettingKey::Lid);
+        }
+        if keyboard.is_some() {
+            keys.insert(SettingKey::Keyboard);
+        }
+        if notifications.is_some() {
+            keys.insert(SettingKey::Notifications);
+        }
+        if magnify.is_some() {
+            keys.insert(SettingKey::Magnify);
+        }
+        keys
+    }
+
+    /// Input device names populated in this overlay.
+    pub fn touched_inputs(&self) -> HashSet<String> {
+        self.input
+            .as_ref()
+            .map(|devices| devices.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Output connector names populated in this overlay.
+    pub fn touched_outputs(&self) -> HashSet<String> {
+        self.outputs.keys().cloned().collect()
+    }
+}
+
 /// One monitor's arrangement, spelled the way the `outputs` block spells it.
 ///
 /// A mirror of the fields of [`crate::config::OutputConfig`] that a panel can
@@ -284,7 +507,30 @@ pub struct OutputOverlay {
 /// is how "the panel was used to put everything back to the config file's
 /// values" is recorded, and an overlay that layers nothing is exactly what
 /// that means.
+///
+/// Refuses to overwrite a symbolic link (or any non-regular file) at `path`:
+/// `rename(2)` would silently replace a declarative symlink managed by
+/// Home Manager, Nix, or a dotfile manager, and [`load`] already refuses to
+/// follow a symlink at `path` via `O_NOFOLLOW`.
 pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(anyhow::anyhow!(
+                "{}: refusing to overwrite a symbolic link",
+                path.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(anyhow::anyhow!(
+                "{}: refusing to overwrite a non-regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+    }
+
     if let Some(dir) = path.parent() {
         // A single-component relative path has no parent to create.
         if !dir.as_os_str().is_empty() {
@@ -1588,5 +1834,85 @@ mod tests {
         keys.sort_unstable();
 
         assert_eq!(keys, listed, "a save and the documented list differ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_to_overwrite_a_symlink_or_non_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("viewport-settings-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("store");
+        let cfg = dir.join("viewport");
+        std::fs::create_dir_all(&store).expect("store dir");
+        std::fs::create_dir_all(&cfg).expect("cfg dir");
+
+        let target = store.join("settings.json");
+        std::fs::write(&target, "{\"dark_mode\":true}\n").expect("store file");
+        let link = cfg.join("settings.json");
+        symlink(&target, &link).expect("symlink");
+
+        let err = save(&link, &full()).expect_err("must refuse symlink target");
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link still exists")
+                .file_type()
+                .is_symlink(),
+            "symlink must remain intact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target intact"),
+            "{\"dark_mode\":true}\n"
+        );
+
+        // Dangling symlink must also be refused, not replaced.
+        let dangling = cfg.join("dangling-settings.json");
+        symlink(store.join("missing.json"), &dangling).expect("dangling symlink");
+        let err = save(&dangling, &full()).expect_err("must refuse dangling symlink");
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "unexpected error: {err}"
+        );
+        assert!(std::fs::symlink_metadata(&dangling)
+            .expect("dangling link still exists")
+            .file_type()
+            .is_symlink());
+
+        // Non-regular file (directory) must also be refused before writing a temp file.
+        let as_dir = cfg.join("dir-settings.json");
+        std::fs::create_dir(&as_dir).expect("dir");
+        let err = save(&as_dir, &full()).expect_err("must refuse directory");
+        assert!(
+            err.to_string().contains("non-regular file"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touched_keys_tracks_every_populated_field() {
+        let empty = Overlay::default();
+        assert!(empty.touched_keys().is_empty());
+        assert!(empty.touched_inputs().is_empty());
+        assert!(empty.touched_outputs().is_empty());
+
+        let all = full();
+        // Every top-level field of Overlay except `input` and `outputs` is a SettingKey.
+        let serialised = serde_json::to_value(&all).expect("serialise");
+        let top_level_count = serialised.as_object().expect("object").len();
+        assert_eq!(
+            all.touched_keys().len() + 2,
+            top_level_count,
+            "touched_keys must cover every non-map field in Overlay"
+        );
+        assert!(!all.touched_inputs().is_empty());
+        assert!(all.touched_outputs().contains("DP-1"));
     }
 }

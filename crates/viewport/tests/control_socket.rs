@@ -596,6 +596,170 @@ fn saved_settings_come_back_after_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Saving writes only the settings touched at runtime (plus any keys carried
+/// over from a prior `settings.json`), never untouched keys from `config.json`.
+///
+/// On declarative setups (such as NixOS / Home Manager where `config.json` is a
+/// symlink into `/nix/store`), dumping every field from `config.json` into
+/// `settings.json` froze resolved `/nix/store/...` paths and shadowed every
+/// future rebuild of `config.json`.
+#[cfg(unix)]
+#[test]
+fn saving_only_writes_touched_settings_and_preserves_prior_overlay() {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join("viewport-settings-minimal-diff");
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = dir.join("store");
+    let cfg_dir = dir.join("viewport");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir viewport");
+
+    let store_config = store.join("config.json");
+    let config_link = cfg_dir.join("config.json");
+    let overlay = cfg_dir.join("settings.json");
+
+    let initial_config =
+        r#"{"gaps":{"inner":3},"border":{"width":2},"layout":"scrolling","dark_mode":true}"#;
+    std::fs::write(&store_config, initial_config).expect("write store config");
+    symlink(&store_config, &config_link).expect("symlink config.json");
+
+    // Session 1: change ONLY gaps and save.
+    {
+        let compositor = Compositor::builder("settings-minimal-s1")
+            .env("XDG_CONFIG_HOME", &dir)
+            .start();
+        let mut client = compositor.connect();
+
+        client.send(r#"{"type":"config.gaps","inner":21}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let saved = client.wait_for("config.saved");
+        assert_eq!(saved["path"], overlay.to_string_lossy().as_ref());
+    }
+
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read overlay"))
+            .expect("valid JSON");
+    assert_eq!(written["gaps"]["inner"], 21);
+    let keys: Vec<&str> = written
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["gaps"],
+        "only the touched setting may be written to settings.json"
+    );
+    // Symlinked config.json and its target are untouched.
+    assert!(std::fs::symlink_metadata(&config_link)
+        .expect("config link")
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&store_config).expect("store config"),
+        initial_config
+    );
+
+    // Simulate rebuilding declarative config.json: change untouched border.width 2 -> 5.
+    let updated_config =
+        r#"{"gaps":{"inner":3},"border":{"width":5},"layout":"scrolling","dark_mode":true}"#;
+    std::fs::write(&store_config, updated_config).expect("update store config");
+
+    // Session 2: updated border.width shines through, saved gaps stay, and
+    // saving a second setting (dark_mode) preserves gaps without copying border.
+    {
+        let compositor = Compositor::builder("settings-minimal-s2")
+            .env("XDG_CONFIG_HOME", &dir)
+            .start();
+        let mut client = compositor.connect();
+        client.send(r#"{"type":"view.query"}"#);
+        let config_event = client.wait_for("config");
+        assert_eq!(config_event["gaps"]["inner"], 21);
+        assert_eq!(
+            config_event["border"]["width"], 5,
+            "untouched config.json changes must not be shadowed by settings.json"
+        );
+
+        client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let _ = client.wait_for("config.saved");
+    }
+
+    let written2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read overlay 2"))
+            .expect("valid JSON");
+    let mut keys2: Vec<&str> = written2
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys2.sort_unstable();
+    assert_eq!(
+        keys2,
+        vec!["dark_mode", "gaps"],
+        "second save must preserve prior overlay keys and omit untouched config keys"
+    );
+    assert_eq!(written2["gaps"]["inner"], 21);
+    assert_eq!(written2["dark_mode"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Saving must refuse to replace a symlinked `settings.json`.
+#[cfg(unix)]
+#[test]
+fn saving_refuses_to_overwrite_symlinked_settings_json() {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join("viewport-settings-symlink-refuse");
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = dir.join("store");
+    let cfg_dir = dir.join("viewport");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir viewport");
+
+    std::fs::write(cfg_dir.join("config.json"), r#"{"gaps":{"inner":3}}"#).expect("config");
+    let store_settings = store.join("settings.json");
+    std::fs::write(&store_settings, "{}\n").expect("store settings");
+    let settings_link = cfg_dir.join("settings.json");
+    symlink(&store_settings, &settings_link).expect("symlink settings.json");
+
+    {
+        let compositor = Compositor::builder("settings-symlink-refuse")
+            .env("XDG_CONFIG_HOME", &dir)
+            .start();
+        let mut client = compositor.connect();
+
+        client.send(r#"{"type":"config.gaps","inner":21}"#);
+        client.send(r#"{"type":"config.save"}"#);
+        let err = client.wait_for("error");
+        assert_eq!(err["context"], "config.save");
+        assert!(
+            err["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("symbolic link")),
+            "expected symbolic link refusal, got {err}"
+        );
+    }
+
+    assert!(
+        std::fs::symlink_metadata(&settings_link)
+            .expect("settings link")
+            .file_type()
+            .is_symlink(),
+        "settings.json symlink must not be replaced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_settings).expect("store settings intact"),
+        "{}\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A monitor change is provisional until somebody says they can see it.
 ///
 /// `docs/ipc.md` has described this countdown since before anything armed one:

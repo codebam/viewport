@@ -2042,6 +2042,8 @@ impl ViewportState {
                 // while somebody presses Mod4+Shift+D would otherwise go on
                 // showing the scheme the desk was in when it opened.
                 self.config.dark_mode = self.dark_mode;
+                self.settings_touched
+                    .insert(crate::settings::SettingKey::DarkMode);
                 self.notify_config();
             }
             Bound::Lock => {
@@ -2071,6 +2073,8 @@ impl ViewportState {
                 let want = !self.config.game_mode;
                 tracing::info!("game mode {}", if want { "on" } else { "off" });
                 self.config.game_mode = want;
+                self.settings_touched
+                    .insert(crate::settings::SettingKey::GameMode);
                 self.notify_config();
             }
             Bound::Magnify(step) => {

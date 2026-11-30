@@ -1449,6 +1449,17 @@ pub struct ViewportState {
     pub gpu_watch: bool,
     /// The path to the active configuration file, if any.
     pub config_file_path: Option<std::path::PathBuf>,
+    /// Which top-level settings have been changed at runtime or loaded from
+    /// `settings.json`.
+    ///
+    /// What `config.save` writes down, and nothing else. Saving every field of
+    /// `state.config` would copy untouched entries from `config.json` (including
+    /// resolved `/nix/store/...` paths) into `settings.json` and permanently
+    /// shadow later edits or Home-Manager rebuilds of `config.json`.
+    pub settings_touched: std::collections::HashSet<crate::settings::SettingKey>,
+    /// Which `input` device entries have been configured at runtime or loaded
+    /// from `settings.json`.
+    pub input_settings_touched: std::collections::HashSet<String>,
     /// Which monitors have been configured by a message this session.
     ///
     /// What `config.save` writes down, and nothing else. Saving every head
@@ -2291,6 +2302,8 @@ impl ViewportState {
             gpu_timer: None,
             gpu_watch: false,
             config_file_path: None,
+            settings_touched: std::collections::HashSet::new(),
+            input_settings_touched: std::collections::HashSet::new(),
             output_settings_touched: std::collections::HashSet::new(),
             output_config_replay: false,
             output_revert: None,
@@ -2329,6 +2342,31 @@ impl ViewportState {
             data_device_state,
             seat,
         })
+    }
+
+    /// Remember the keys already persisted in `settings.json` so a later
+    /// `config.save` keeps them alongside new runtime changes without copying
+    /// untouched keys from `config.json`.
+    pub fn seed_settings_touched(&mut self, overlay: &crate::settings::Overlay) {
+        self.settings_touched.extend(overlay.touched_keys());
+        self.input_settings_touched.extend(overlay.touched_inputs());
+        self.output_settings_touched
+            .extend(overlay.touched_outputs());
+    }
+
+    /// Replace the touched sets with what a freshly reloaded `settings.json`
+    /// contains.
+    pub fn reset_settings_touched(&mut self, overlay: &crate::settings::Overlay) {
+        self.clear_settings_touched();
+        self.seed_settings_touched(overlay);
+    }
+
+    /// Clear all touched-setting sets (used when `config.json` reloads with no
+    /// `settings.json` overlay present).
+    pub fn clear_settings_touched(&mut self) {
+        self.settings_touched.clear();
+        self.input_settings_touched.clear();
+        self.output_settings_touched.clear();
     }
 
     /// Bind the Wayland socket and start listening on it.

@@ -401,6 +401,7 @@ fn run() -> Result<()> {
         match settings::load(&path) {
             Ok(Some(overlay)) => {
                 tracing::info!("loaded the saved settings from {}", path.display());
+                state.seed_settings_touched(&overlay);
                 settings::apply(&mut config, &overlay);
             }
             Ok(None) => {}

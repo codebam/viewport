@@ -545,8 +545,13 @@ impl ViewportState {
         // name.
         let overlay_path = crate::settings::path(&path);
         match crate::settings::load(&overlay_path) {
-            Ok(Some(overlay)) => crate::settings::apply(&mut file, &overlay),
-            Ok(None) => {}
+            Ok(Some(overlay)) => {
+                self.reset_settings_touched(&overlay);
+                crate::settings::apply(&mut file, &overlay);
+            }
+            Ok(None) => {
+                self.clear_settings_touched();
+            }
             Err(e) => tracing::warn!("{e}; keeping the settings already in effect"),
         }
         self.apply_config(file);

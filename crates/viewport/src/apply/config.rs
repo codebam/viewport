@@ -5,6 +5,7 @@
 
 use viewport_ipc::{Event, Request};
 
+use crate::settings::SettingKey;
 use crate::state::ViewportState;
 
 use super::{from_smithay_transform, reject};
@@ -62,6 +63,7 @@ pub(super) fn apply_config(
                 // a matter of updating the compositor's copy and re-announcing
                 // it — the same path a config-file reload takes, without the
                 // disk write.
+                state.settings_touched.insert(SettingKey::Gaps);
                 state.needs_render = true;
                 state.notify_config();
             }
@@ -102,6 +104,7 @@ pub(super) fn apply_config(
                 // crops the client to the same corner out of `state.config`.
                 // So a redraw is not a courtesy here — without it the windows
                 // keep the corners they were last cropped to.
+                state.settings_touched.insert(SettingKey::Border);
                 state.needs_render = true;
                 state.notify_config();
             }
@@ -146,9 +149,14 @@ pub(super) fn apply_config(
             let mut changed = false;
             if let Some(url) = url {
                 state.config.wallpaper = url;
+                state.settings_touched.insert(SettingKey::Wallpaper);
                 changed = true;
             }
-            set_opt(&mut state.config.wallpaper_mode, mode, &mut changed);
+            if let Some(mode) = mode {
+                state.config.wallpaper_mode = Some(mode);
+                state.settings_touched.insert(SettingKey::WallpaperMode);
+                changed = true;
+            }
             if changed {
                 // The shell paints the desktop background, so the picture
                 // arrives the same way the gaps do: the compositor's copy of
@@ -165,6 +173,7 @@ pub(super) fn apply_config(
             // option schema and writes the values back here, the same path the
             // picture uses; the shell re-applies the extension with them.
             state.config.wallpaper_options = options;
+            state.settings_touched.insert(SettingKey::WallpaperOptions);
             state.notify_config();
         }
 
@@ -187,6 +196,7 @@ pub(super) fn apply_config(
             // already had is a panel waiting for an answer, and silence is
             // indistinguishable from a message that was dropped.
             state.config.dark_mode = want;
+            state.settings_touched.insert(SettingKey::DarkMode);
             state.notify_config();
         }
 
@@ -197,6 +207,7 @@ pub(super) fn apply_config(
             // flag, so there is nothing to render here.
             let want = enabled.unwrap_or(!state.config.game_mode);
             state.config.game_mode = want;
+            state.settings_touched.insert(SettingKey::GameMode);
             state.notify_config();
         }
 
@@ -382,6 +393,7 @@ pub(super) fn apply_config(
                 // what is on screen. Arming starts a countdown that was off;
                 // turning it off leaves an armed timer that fires once into
                 // nothing, which is what the reload path already does.
+                state.settings_touched.insert(SettingKey::Cursor);
                 if needs_render {
                     state.needs_render = true;
                 }
@@ -420,6 +432,7 @@ pub(super) fn apply_config(
                 // `--anim`, `--anim-slow` and `--ease`; the page repaints
                 // itself, so there is no damage of the compositor's own to
                 // paint.
+                state.settings_touched.insert(SettingKey::Motion);
                 state.notify_config();
             }
         }
@@ -433,6 +446,7 @@ pub(super) fn apply_config(
                     .group
                     .get_or_insert_with(viewport_ipc::event::Group::default);
                 current.auto_group = auto_group;
+                state.settings_touched.insert(SettingKey::Group);
                 state.notify_config();
             }
         }
@@ -461,6 +475,7 @@ pub(super) fn apply_config(
                 if let Some(v) = format {
                     current.format = Some(v);
                 }
+                state.settings_touched.insert(SettingKey::Clock);
                 state.notify_config();
             }
         }
@@ -468,6 +483,7 @@ pub(super) fn apply_config(
         Request::ConfigBar { mode } => {
             if let Some(mode) = mode {
                 state.config.bar = Some(mode);
+                state.settings_touched.insert(SettingKey::Bar);
                 state.notify_config();
             }
         }
@@ -477,6 +493,7 @@ pub(super) fn apply_config(
             let want = enabled.unwrap_or(!state.config.bar_blur);
             if want != state.config.bar_blur {
                 state.config.bar_blur = want;
+                state.settings_touched.insert(SettingKey::BarBlur);
                 // The blur is a compositor framebuffer effect under the
                 // floating bar: without a new frame it keeps drawing for a
                 // bar that asked to be flat.
@@ -502,6 +519,7 @@ pub(super) fn apply_config(
                     };
                 let items = state.bar_items_config.clone();
                 state.apply_bar_config(&widgets, items.as_deref());
+                state.settings_touched.insert(SettingKey::BarWidgets);
                 state.notify_config();
             }
         }
@@ -518,6 +536,7 @@ pub(super) fn apply_config(
                 // The widgets are superseded — the override draws exactly
                 // what it lists.
                 state.apply_bar_config(&[], Some(&items));
+                state.settings_touched.insert(SettingKey::BarItems);
                 state.notify_config();
             }
         }
@@ -527,6 +546,7 @@ pub(super) fn apply_config(
             let want = enabled.unwrap_or(!state.config.logo);
             if want != state.config.logo {
                 state.config.logo = want;
+                state.settings_touched.insert(SettingKey::Logo);
                 state.notify_config();
             }
         }
@@ -536,6 +556,7 @@ pub(super) fn apply_config(
             let want = enabled.unwrap_or(!state.config.tutorial);
             if want != state.config.tutorial {
                 state.config.tutorial = want;
+                state.settings_touched.insert(SettingKey::Tutorial);
                 state.notify_config();
             }
         }
@@ -556,6 +577,7 @@ pub(super) fn apply_config(
                     return Ok(());
                 }
                 state.config.tiling_mode = Some(mode);
+                state.settings_touched.insert(SettingKey::TilingMode);
                 state.notify_config();
             }
         }
@@ -579,6 +601,7 @@ pub(super) fn apply_config(
                     return Ok(());
                 }
                 state.config.layout = layout;
+                state.settings_touched.insert(SettingKey::Layout);
                 state.notify_config();
             }
         }
@@ -656,8 +679,10 @@ pub(super) fn apply_config(
                         state.config.layout
                     );
                     state.config.layout = "tiling".to_owned();
+                    state.settings_touched.insert(SettingKey::Layout);
                 }
                 state.config.layout_extensions = extensions;
+                state.settings_touched.insert(SettingKey::LayoutExtensions);
                 state.notify_config();
             }
         }
@@ -667,6 +692,9 @@ pub(super) fn apply_config(
             let want = enabled.unwrap_or(!state.config.focus_crosses_outputs);
             if want != state.config.focus_crosses_outputs {
                 state.config.focus_crosses_outputs = want;
+                state
+                    .settings_touched
+                    .insert(SettingKey::FocusCrossesOutputs);
                 state.notify_config();
             }
         }
@@ -677,6 +705,7 @@ pub(super) fn apply_config(
                     Ok(mode) => {
                         state.osk_mode = mode;
                         state.config.osk = mode.as_str().to_owned();
+                        state.settings_touched.insert(SettingKey::Osk);
                         // Recomputed right away, for the reason the reload
                         // path gives: a text-input still enabled under a
                         // turned-off keyboard is exactly what this has to
@@ -703,6 +732,7 @@ pub(super) fn apply_config(
                 // had exited.
                 state.tray.set_enabled(want);
                 state.config.tray = Some(want);
+                state.settings_touched.insert(SettingKey::Tray);
                 state.notify_config();
             }
         }
@@ -715,6 +745,7 @@ pub(super) fn apply_config(
                 // a setting that says it keeps nothing.
                 state.clipboard.set_limit(limit);
                 state.config.clipboard_history = Some(limit);
+                state.settings_touched.insert(SettingKey::ClipboardHistory);
                 state.notify_config();
             }
         }
@@ -729,6 +760,7 @@ pub(super) fn apply_config(
                 // caches are the scanner's, so the emptying is a message.
                 state.launcher_scan.clear_icons();
                 state.config.icon_theme = Some(theme);
+                state.settings_touched.insert(SettingKey::IconTheme);
                 state.notify_config();
             }
         }
@@ -737,6 +769,7 @@ pub(super) fn apply_config(
             if let Some(value) = value {
                 // Taken whole, the way the file's `theme` is.
                 state.config.theme = Some(value);
+                state.settings_touched.insert(SettingKey::Theme);
                 state.notify_config();
             }
         }
@@ -744,6 +777,7 @@ pub(super) fn apply_config(
         Request::ConfigRules { value } => {
             if let Some(value) = value {
                 state.config.rules = Some(value);
+                state.settings_touched.insert(SettingKey::Rules);
                 // The same tightening a reload does: a window still awaiting
                 // its resolved capture answer loses the capture the new
                 // rules deny, and one that already carries an explicit
@@ -783,6 +817,7 @@ pub(super) fn apply_config(
                     Ok(compiled) => {
                         state.layer_rules = compiled;
                         state.config.layer_rules = Some(rules);
+                        state.settings_touched.insert(SettingKey::LayerRules);
                         state.refresh_layer_policies();
                         state.needs_render = true;
                         state.notify_config();
@@ -813,6 +848,7 @@ pub(super) fn apply_config(
                     state.needs_render = true;
                 }
                 state.config.decorations = Some(mode);
+                state.settings_touched.insert(SettingKey::Decorations);
                 state.notify_config();
             }
         }
@@ -831,6 +867,7 @@ pub(super) fn apply_config(
                 // degrades to the global inheritance, not the whole
                 // message.
                 state.config.workspaces = state.convert_workspace_rules(rules);
+                state.settings_touched.insert(SettingKey::Workspaces);
                 state.notify_config();
             }
         }
@@ -875,6 +912,7 @@ pub(super) fn apply_config(
             if changed {
                 // Multiplied by the shell's per-window opacity at render
                 // time, so the new policy is not painted until a frame.
+                state.settings_touched.insert(SettingKey::Opacity);
                 state.needs_render = true;
                 state.notify_config();
             }
@@ -951,6 +989,7 @@ pub(super) fn apply_config(
                 set_opt(&mut current.lock_command, lock_command, &mut ignored);
                 set_opt(&mut current.dim_after, dim_after, &mut ignored);
                 set_opt(&mut current.dim_floor, dim_floor, &mut ignored);
+                state.settings_touched.insert(SettingKey::Idle);
                 state.notify_config();
             }
         }
@@ -961,6 +1000,7 @@ pub(super) fn apply_config(
                     Some(parsed) => {
                         state.apply_lid(parsed);
                         state.config.lid = Some(action);
+                        state.settings_touched.insert(SettingKey::Lid);
                         state.notify_config();
                     }
                     None => {
@@ -1029,6 +1069,7 @@ pub(super) fn apply_config(
                         repeat_rate: keyboard.repeat_rate,
                         repeat_delay: keyboard.repeat_delay,
                     });
+                    state.settings_touched.insert(SettingKey::Keyboard);
                     state.notify_config();
                 }
                 Err(e) => {
@@ -1144,6 +1185,7 @@ pub(super) fn apply_config(
             }
             // The devices already connected are reconfigured at once, as a
             // reload does; a device that arrives later reads the same map.
+            state.input_settings_touched.insert(device);
             state.apply_libinput_config();
             state.config.input = Some(crate::state::input_event_map(&state.input_config));
             state.notify_config();
@@ -1174,6 +1216,7 @@ pub(super) fn apply_config(
                     current.sound_name.as_deref(),
                     current.history,
                 );
+                state.settings_touched.insert(SettingKey::Notifications);
                 state.notify_config();
             }
         }
@@ -1203,6 +1246,7 @@ pub(super) fn apply_config(
                     step: state.magnifier.step(),
                     max: state.magnifier.max(),
                 });
+                state.settings_touched.insert(SettingKey::Magnify);
                 state.notify_config();
             }
         }
@@ -1383,47 +1427,123 @@ fn config_save(state: &mut ViewportState) {
     };
     let path = crate::settings::path(&config_path);
 
+    let has = |key| state.settings_touched.contains(&key);
+    // Only the input devices somebody actually configured (or loaded from an
+    // existing overlay), matching `settings::apply`'s per-device merge.
+    let saved_input = state.config.input.as_ref().and_then(|devices| {
+        let filtered: std::collections::BTreeMap<_, _> = devices
+            .iter()
+            .filter(|(device, _)| state.input_settings_touched.contains(device.as_str()))
+            .map(|(device, settings)| (device.clone(), settings.clone()))
+            .collect();
+        (!filtered.is_empty()).then_some(filtered)
+    });
+
+    // Only the settings somebody actually changed at runtime (or loaded from
+    // an existing `settings.json`). Untouched keys stay `None` so a hand-edited
+    // or Nix/Home-Manager-managed `config.json` stays in charge of them and
+    // resolved `/nix/store/...` paths are never frozen into the overlay.
     let mut overlay = crate::settings::Overlay {
-        dark_mode: Some(state.dark_mode),
-        // Some("") rather than None: absent means "leave what the file
-        // said", so a picture the panel cleared would come back on the next
-        // start. The empty string is the config file's "no wallpaper".
-        wallpaper: Some(state.config.wallpaper.clone().unwrap_or_default()),
-        wallpaper_mode: state.config.wallpaper_mode.clone(),
-        wallpaper_options: state.config.wallpaper_options.clone(),
-        game_mode: Some(state.config.game_mode),
-        gaps: state.config.gaps.clone(),
-        border: state.config.border.clone(),
-        cursor: state.config.cursor.clone(),
-        motion: state.config.motion.clone(),
-        group: state.config.group.clone(),
-        clock: state.config.clock.clone(),
-        bar: state.config.bar.clone(),
-        bar_blur: Some(state.config.bar_blur),
-        bar_widgets: state.config.bar_widgets.clone(),
-        bar_items: state.config.bar_items.clone(),
-        logo: Some(state.config.logo),
-        tutorial: Some(state.config.tutorial),
-        tiling_mode: state.config.tiling_mode.clone(),
-        layout: Some(state.config.layout.clone()),
-        layout_extensions: saved_layout_extensions(&state.config.layout_extensions),
-        focus_crosses_outputs: Some(state.config.focus_crosses_outputs),
-        osk: Some(state.config.osk.clone()),
-        tray: state.config.tray,
-        clipboard_history: state.config.clipboard_history,
-        icon_theme: state.config.icon_theme.clone(),
-        theme: state.config.theme.clone(),
-        rules: state.config.rules.clone(),
-        layer_rules: state.config.layer_rules.clone(),
-        decorations: state.config.decorations.clone(),
-        workspaces: saved_workspaces(&state.config.workspaces),
-        opacity: state.config.opacity.clone(),
-        idle: state.config.idle.clone(),
-        lid: state.config.lid.clone(),
-        keyboard: state.config.keyboard.clone(),
-        input: state.config.input.clone(),
-        notifications: state.config.notifications.clone(),
-        magnify: state.config.magnify.clone(),
+        dark_mode: has(SettingKey::DarkMode).then_some(state.dark_mode),
+        // Some("") rather than None when touched: absent means "leave what the
+        // file said", so a picture the panel cleared would come back on the
+        // next start. The empty string is the config file's "no wallpaper".
+        wallpaper: has(SettingKey::Wallpaper)
+            .then(|| state.config.wallpaper.clone().unwrap_or_default()),
+        wallpaper_mode: has(SettingKey::WallpaperMode)
+            .then(|| state.config.wallpaper_mode.clone())
+            .flatten(),
+        // Some({}) when touched and cleared so a cleared extension-options
+        // object still overrides `config.json` on the next start.
+        wallpaper_options: has(SettingKey::WallpaperOptions).then(|| {
+            state
+                .config
+                .wallpaper_options
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}))
+        }),
+        game_mode: has(SettingKey::GameMode).then_some(state.config.game_mode),
+        gaps: has(SettingKey::Gaps)
+            .then(|| state.config.gaps.clone())
+            .flatten(),
+        border: has(SettingKey::Border)
+            .then(|| state.config.border.clone())
+            .flatten(),
+        cursor: has(SettingKey::Cursor)
+            .then(|| state.config.cursor.clone())
+            .flatten(),
+        motion: has(SettingKey::Motion)
+            .then(|| state.config.motion.clone())
+            .flatten(),
+        group: has(SettingKey::Group)
+            .then(|| state.config.group.clone())
+            .flatten(),
+        clock: has(SettingKey::Clock)
+            .then(|| state.config.clock.clone())
+            .flatten(),
+        bar: has(SettingKey::Bar)
+            .then(|| state.config.bar.clone())
+            .flatten(),
+        bar_blur: has(SettingKey::BarBlur).then_some(state.config.bar_blur),
+        bar_widgets: has(SettingKey::BarWidgets)
+            .then(|| state.config.bar_widgets.clone())
+            .flatten(),
+        bar_items: has(SettingKey::BarItems)
+            .then(|| state.config.bar_items.clone())
+            .flatten(),
+        logo: has(SettingKey::Logo).then_some(state.config.logo),
+        tutorial: has(SettingKey::Tutorial).then_some(state.config.tutorial),
+        tiling_mode: has(SettingKey::TilingMode)
+            .then(|| state.config.tiling_mode.clone())
+            .flatten(),
+        layout: has(SettingKey::Layout).then(|| state.config.layout.clone()),
+        layout_extensions: has(SettingKey::LayoutExtensions)
+            .then(|| saved_layout_extensions(&state.config.layout_extensions))
+            .flatten(),
+        focus_crosses_outputs: has(SettingKey::FocusCrossesOutputs)
+            .then_some(state.config.focus_crosses_outputs),
+        osk: has(SettingKey::Osk).then(|| state.config.osk.clone()),
+        tray: has(SettingKey::Tray).then_some(state.config.tray).flatten(),
+        clipboard_history: has(SettingKey::ClipboardHistory)
+            .then_some(state.config.clipboard_history)
+            .flatten(),
+        icon_theme: has(SettingKey::IconTheme)
+            .then(|| state.config.icon_theme.clone())
+            .flatten(),
+        theme: has(SettingKey::Theme)
+            .then(|| state.config.theme.clone())
+            .flatten(),
+        rules: has(SettingKey::Rules)
+            .then(|| state.config.rules.clone())
+            .flatten(),
+        layer_rules: has(SettingKey::LayerRules)
+            .then(|| state.config.layer_rules.clone())
+            .flatten(),
+        decorations: has(SettingKey::Decorations)
+            .then(|| state.config.decorations.clone())
+            .flatten(),
+        workspaces: has(SettingKey::Workspaces)
+            .then(|| saved_workspaces(&state.config.workspaces))
+            .flatten(),
+        opacity: has(SettingKey::Opacity)
+            .then(|| state.config.opacity.clone())
+            .flatten(),
+        idle: has(SettingKey::Idle)
+            .then(|| state.config.idle.clone())
+            .flatten(),
+        lid: has(SettingKey::Lid)
+            .then(|| state.config.lid.clone())
+            .flatten(),
+        keyboard: has(SettingKey::Keyboard)
+            .then(|| state.config.keyboard.clone())
+            .flatten(),
+        input: saved_input,
+        notifications: has(SettingKey::Notifications)
+            .then(|| state.config.notifications.clone())
+            .flatten(),
+        magnify: has(SettingKey::Magnify)
+            .then(|| state.config.magnify.clone())
+            .flatten(),
         outputs: Default::default(),
     };
 
