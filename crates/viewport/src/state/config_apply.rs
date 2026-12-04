@@ -407,7 +407,10 @@ impl ViewportState {
                 ("duration", &mut motion.duration, prior.duration),
                 ("slow", &mut motion.slow, prior.slow),
             ] {
-                if value.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
+                if value.is_some_and(|v| {
+                    !(v.is_finite() && v >= 0.0)
+                        || std::time::Duration::try_from_secs_f64(v / 1000.0).is_err()
+                }) {
                     tracing::warn!(
                         "config.motion.{name} is not a finite non-negative number; \
                          keeping the current value"
@@ -440,11 +443,11 @@ impl ViewportState {
                 ),
             ] {
                 if let Some(value) = value {
-                    if value.is_finite() && value >= 0.0 {
+                    if value.is_finite() && value >= 0.0 && (value as f32).is_finite() {
                         *target = value;
                     } else {
                         tracing::warn!(
-                            "config.opacity.{name} {value} is not a non-negative number; keeping the current value"
+                            "config.opacity.{name} {value} is not a finite non-negative f32-representable number; keeping the current value"
                         );
                     }
                 }
@@ -832,13 +835,21 @@ impl ViewportState {
             self.follow_mouse = file.cursor.follow_mouse.unwrap_or(false);
             self.follow_mouse_pos = None;
         }
-        self.follow_mouse_threshold = file.cursor.follow_mouse_threshold.unwrap_or(0.0);
+        self.follow_mouse_threshold = file
+            .cursor
+            .follow_mouse_threshold
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         // The shrink rides the threshold's treatment: read straight, with no
         // reset of its own. It only makes the hover test stricter, so the
         // worst a mid-session change does is move the boundary of where the
         // next hover lands — `follow_mouse_pos` already records wherever the
         // pointer was the last time the test accepted it.
-        self.follow_mouse_shrink = file.cursor.follow_mouse_shrink.unwrap_or(0.0);
+        self.follow_mouse_shrink = file
+            .cursor
+            .follow_mouse_shrink
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         // The warp policy reads straight like the shrink, with the one guard
         // the carry above also keeps: a value outside 0..=2 names no
         // behaviour, so it leaves the live policy where it was rather than
@@ -1538,7 +1549,9 @@ pub(super) fn motion_category(
         valid
     });
     let duration = category.duration.filter(|value| {
-        let valid = value.is_finite() && *value >= 0.0;
+        let valid = value.is_finite()
+            && *value >= 0.0
+            && std::time::Duration::try_from_secs_f64(*value / 1000.0).is_ok();
         if !valid {
             tracing::warn!(
                 "{what}.duration {value} is not a finite non-negative number; inheriting"

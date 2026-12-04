@@ -574,18 +574,32 @@ impl<E: Element> RoundedRenderElement<E> {
         }
         let sx = f64::from(dst.size.w) / f64::from(self.geometry.size.w.max(1));
         let sy = f64::from(dst.size.h) / f64::from(self.geometry.size.h.max(1));
-        let left = f64::from(part.loc.x - self.geometry.loc.x) * sx;
-        let top = f64::from(part.loc.y - self.geometry.loc.y) * sy;
+        let left = (f64::from(part.loc.x) - f64::from(self.geometry.loc.x)) * sx;
+        let top = (f64::from(part.loc.y) - f64::from(self.geometry.loc.y)) * sy;
         let right = left + f64::from(part.size.w) * sx;
         let bottom = top + f64::from(part.size.h) * sy;
         // Rounded as edges rather than as an origin and a size, so two bands
         // that touched before the scale still touch after it and no seam of
         // wallpaper opens up between them.
-        let (left, top) = (left.round() as i32, top.round() as i32);
-        let (right, bottom) = (right.round() as i32, bottom.round() as i32);
+        let left = left.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
+        let top = top.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
+        let right = right
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
+        let bottom = bottom
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
         Rectangle::new(
-            (dst.loc.x + left, dst.loc.y + top).into(),
-            (right - left, bottom - top).into(),
+            (
+                clamp_i32(i64::from(dst.loc.x) + left),
+                clamp_i32(i64::from(dst.loc.y) + top),
+            )
+                .into(),
+            (
+                clamp_i32((right - left).max(0)),
+                clamp_i32((bottom - top).max(0)),
+            )
+                .into(),
         )
     }
 }
@@ -637,7 +651,8 @@ impl<E: Element> Element for RoundedRenderElement<E> {
             .flat_map(|rect| {
                 self.solid.iter().filter_map(move |solid| {
                     let mut solid = *solid;
-                    solid.loc -= origin;
+                    solid.loc.x = solid.loc.x.saturating_sub(origin.x);
+                    solid.loc.y = solid.loc.y.saturating_sub(origin.y);
                     rect.intersection(solid)
                 })
             })
@@ -877,6 +892,9 @@ impl<E: Element> RoundedRenderElement<E> {
         opaque_regions: &[Rectangle<i32, Physical>],
     ) {
         pieces.clear();
+        if dst.is_empty() {
+            return;
+        }
         let transform = self.element.transform();
         // Damage and opaque regions arrive relative to `dst`; the bands are
         // absolute. One of the two has to move, and moving the two lists once
@@ -886,9 +904,11 @@ impl<E: Element> RoundedRenderElement<E> {
                 .iter()
                 .filter_map(|rect| {
                     let mut rect = *rect;
-                    rect.loc += dst.loc;
+                    rect.loc.x = rect.loc.x.saturating_add(dst.loc.x);
+                    rect.loc.y = rect.loc.y.saturating_add(dst.loc.y);
                     rect.intersection(band).map(|mut hit| {
-                        hit.loc -= band.loc;
+                        hit.loc.x = hit.loc.x.saturating_sub(band.loc.x);
+                        hit.loc.y = hit.loc.y.saturating_sub(band.loc.y);
                         hit
                     })
                 })
@@ -933,11 +953,16 @@ fn sub_src(
     let mut relative = part;
     relative.loc -= dst.loc;
 
-    let physical_to_buffer = src.size / transform.invert().transform_size(dst.size).to_f64();
+    let transformed_dst = transform.invert().transform_size(dst.size);
+    let safe_dst = smithay::utils::Size::<f64, Physical>::from((
+        f64::from(transformed_dst.w.max(1)),
+        f64::from(transformed_dst.h.max(1)),
+    ));
+    let physical_to_buffer = src.size / safe_dst;
     let mut sub = relative.to_f64().to_logical(1.0).to_buffer(
         physical_to_buffer,
         transform,
-        &dst.size.to_f64().to_logical(1.0),
+        &safe_dst.to_logical(1.0),
     );
     sub.loc += src.loc;
     sub
@@ -1559,5 +1584,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn degenerate_dst_and_extreme_coords_stay_finite_and_in_bounds() {
+        let geometry = rect(0, 0, 100, 80);
+        let fake = Fake::new(geometry);
+        let rounded = RoundedRenderElement::from_element(fake, 1.5, geometry, 12).expect("rounded");
+        let full_src = Rectangle::<f64, BufferCoord>::from_size((100.0, 80.0).into());
+
+        // Degenerate zero-sized dst must yield 0 pieces without panic/NaN.
+        let zero_pieces = rounded.pieces(
+            full_src,
+            rect(0, 0, 0, 0),
+            &[rect(0, 0, 100, 80)],
+            &[rect(0, 0, 100, 80)],
+        );
+        assert!(zero_pieces.is_empty());
+
+        // `sub_src` with degenerate dst stays finite.
+        let sub = sub_src(
+            full_src,
+            rect(0, 0, 0, 0),
+            Transform::Normal,
+            rect(0, 0, 10, 10),
+        );
+        assert!(sub.loc.x.is_finite() && sub.loc.y.is_finite());
+        assert!(sub.size.w.is_finite() && sub.size.h.is_finite());
+
+        // Extreme dst location never wraps or panics in pieces_into / opaque_regions.
+        let extreme_dst = rect(i32::MAX - 20, i32::MIN + 20, 50, 40);
+        let pieces = rounded.pieces(
+            full_src,
+            extreme_dst,
+            &[rect(0, 0, 50, 40)],
+            &[rect(0, 0, 50, 40)],
+        );
+        for piece in pieces {
+            assert!(piece.src.loc.x.is_finite() && piece.src.size.w.is_finite());
+            assert!(piece.dst.size.w > 0 && piece.dst.size.h > 0);
+        }
+        let _ = rounded.opaque_regions(Scale::from(1.5));
     }
 }

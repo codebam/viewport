@@ -508,12 +508,20 @@ where
     let max_x = i64::from(origin.loc.x).saturating_add(i64::from(origin.size.w)) as f64 - 1.0;
     let max_y = i64::from(origin.loc.y).saturating_add(i64::from(origin.size.h)) as f64 - 1.0;
     let x = if max_x >= min_x {
-        to.x.clamp(min_x, max_x)
+        if to.x.is_nan() {
+            min_x
+        } else {
+            to.x.clamp(min_x, max_x)
+        }
     } else {
         min_x
     };
     let y = if max_y >= min_y {
-        to.y.clamp(min_y, max_y)
+        if to.y.is_nan() {
+            min_y
+        } else {
+            to.y.clamp(min_y, max_y)
+        }
     } else {
         min_y
     };
@@ -1035,5 +1043,17 @@ mod tests {
         // whatever it happens to be.
         let pointer = CursorImageStatus::Hidden;
         assert_eq!(active_image(None, &pointer), CursorImageStatus::Hidden);
+    }
+
+    #[test]
+    fn non_finite_pointer_clamp_never_propagates_nan() {
+        let outputs = [Rectangle::new((100, 200).into(), (1920, 1080).into())];
+        let clamped = clamp(
+            outputs.into_iter(),
+            Point::from((150.0, 250.0)),
+            Point::from((f64::NAN, f64::INFINITY)),
+        );
+        assert!(clamped.x.is_finite() && clamped.y.is_finite());
+        assert_eq!(clamped, Point::from((100.0, 1279.0)));
     }
 }

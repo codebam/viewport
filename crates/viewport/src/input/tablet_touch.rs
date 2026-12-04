@@ -392,10 +392,14 @@ fn tablet_to_layout(extent: Rectangle<i32, Logical>, x: f64, y: f64) -> Point<f6
     if size.w <= 0.0 || size.h <= 0.0 {
         return origin;
     }
-    Point::new(
-        origin.x + x.clamp(0.0, 1.0) * size.w,
-        origin.y + y.clamp(0.0, 1.0) * size.h,
-    )
+    let unit = |v: f64| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, 1.0)
+        }
+    };
+    Point::new(origin.x + unit(x) * size.w, origin.y + unit(y) * size.h)
 }
 
 /// What a tablet event says about the pen, for the axes that changed.
@@ -483,5 +487,9 @@ mod tests {
         // caller's following arithmetic whole rather than an infinity.
         let empty = Rectangle::from_extremities((100, 100), (100, 100));
         assert_eq!(tablet_to_layout(empty, 0.5, 0.5), Point::new(100.0, 100.0));
+
+        let nan_point = tablet_to_layout(two_outputs(), f64::NAN, f64::INFINITY);
+        assert!(nan_point.x.is_finite() && nan_point.y.is_finite());
+        assert_eq!(nan_point, Point::new(0.0, 1080.0));
     }
 }

@@ -209,6 +209,9 @@ pub fn init(
         .handle()
         .insert_source(winit, move |event, _, state| match event {
             WinitEvent::Resized { size, .. } => {
+                if size.w <= 0 || size.h <= 0 {
+                    return;
+                }
                 output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
                 output.set_preferred(Mode { size, refresh: 60_000 });
                 state.space.map_output(&output, (0, 0));
@@ -236,6 +239,9 @@ pub fn init(
 
             WinitEvent::Redraw => {
                 let size = backend.window_size();
+                if size.w <= 0 || size.h <= 0 {
+                    return;
+                }
                 let damage = Rectangle::from_size(size);
                 // What the frame ended up containing, filled in by the render
                 // below and read by the presentation feedback after the submit.

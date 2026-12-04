@@ -247,7 +247,7 @@ pub(super) fn apply_config(
                 return Ok(());
             }
             if let Some(v) = follow_mouse_threshold {
-                if v < 0.0 {
+                if !(v.is_finite() && v >= 0.0) {
                     reject(
                         state,
                         "config.cursor",
@@ -256,11 +256,11 @@ pub(super) fn apply_config(
                     return Ok(());
                 }
             }
-            // The shrink refuses a negative for the same reason: an inset
-            // measured inwards cannot be negative, and one that is would
-            // hand the hover test a box bigger than the window itself.
+            // The shrink refuses a negative or non-finite value for the same
+            // reason: an inset measured inwards cannot be negative, and NaN
+            // would bypass `< 0.0` and poison later hover bounds checks.
             if let Some(v) = follow_mouse_shrink {
-                if v < 0.0 {
+                if !(v.is_finite() && v >= 0.0) {
                     reject(state, "config.cursor", &format!("follow_mouse_shrink {v}"));
                     return Ok(());
                 }
@@ -412,7 +412,9 @@ pub(super) fn apply_config(
             // a negative or non-finite pace takes the whole message with it.
             for (name, value) in [("duration", duration), ("slow", slow)] {
                 if let Some(v) = value {
-                    if !(v.is_finite() && v >= 0.0) {
+                    if !(v.is_finite() && v >= 0.0)
+                        || std::time::Duration::try_from_secs_f64(v / 1000.0).is_err()
+                    {
                         reject(state, "config.motion", &format!("{name} {v}"));
                         return Ok(());
                     }
@@ -886,7 +888,7 @@ pub(super) fn apply_config(
                 ("fullscreen", fullscreen),
             ] {
                 if let Some(v) = value {
-                    if !(v.is_finite() && v >= 0.0) {
+                    if !(v.is_finite() && v >= 0.0 && (v as f32).is_finite()) {
                         reject(state, "config.opacity", &format!("{name} {v}"));
                         return Ok(());
                     }
@@ -1129,7 +1131,7 @@ pub(super) fn apply_config(
                 }
             }
             if let Some(v) = scroll_factor {
-                if !(v.is_finite() && v != 0.0) {
+                if !(v.is_finite() && v != 0.0 && (v as f32).is_finite()) {
                     reject(state, "config.input", &format!("scroll_factor {v}"));
                     return Ok(());
                 }
@@ -1669,5 +1671,92 @@ mod tests {
             file.workspaces.as_ref().is_some_and(|set| set.is_empty()),
             "the cleared rule set did not survive apply"
         );
+    }
+
+    #[test]
+    fn non_finite_and_f32_overflow_float_configs_are_rejected() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+
+        // ConfigOpacity: 1e40 overflows f32 to INFINITY -> must be rejected without mutating state.
+        let _ = apply_config(
+            &mut state,
+            viewport_ipc::Request::ConfigOpacity {
+                active: Some(1e40),
+                inactive: Some(0.8),
+                fullscreen: None,
+            },
+        );
+        assert!(state.config.opacity.is_none());
+
+        // ConfigCursor: NaN and +Infinity must be rejected (NaN < 0.0 is false!).
+        state.follow_mouse_threshold = 2.0;
+        state.follow_mouse_shrink = 3.0;
+        for bad in [f64::NAN, f64::INFINITY, -0.1] {
+            let _ = apply_config(
+                &mut state,
+                viewport_ipc::Request::ConfigCursor {
+                    hide_after_ms: None,
+                    hide_on_key_press: None,
+                    hide_on_touch: None,
+                    theme: None,
+                    size: None,
+                    follow_mouse: None,
+                    follow_mouse_threshold: Some(bad),
+                    follow_mouse_shrink: Some(bad),
+                    no_warps: None,
+                    warp_on_change_workspace: None,
+                },
+            );
+        }
+        assert_eq!(state.follow_mouse_threshold, 2.0);
+        assert_eq!(state.follow_mouse_shrink, 3.0);
+
+        // ConfigMotion: duration/slow overflowing std::time::Duration must be rejected.
+        for bad in [1e30, f64::NAN, -1.0] {
+            let _ = apply_config(
+                &mut state,
+                viewport_ipc::Request::ConfigMotion {
+                    enabled: None,
+                    duration: Some(bad),
+                    slow: Some(250.0),
+                    ease: None,
+                },
+            );
+        }
+        assert!(state.config.motion.is_none());
+
+        // ConfigInput: overflowing or non-finite scroll_factor must be rejected.
+        for bad in [1e308, f64::INFINITY, f64::NAN, 0.0] {
+            let _ = apply_config(
+                &mut state,
+                viewport_ipc::Request::ConfigInput {
+                    device: Some("*".to_string()),
+                    tap: None,
+                    tap_drag: None,
+                    natural_scroll: None,
+                    left_handed: None,
+                    middle_emulation: None,
+                    disable_while_typing: None,
+                    accel_speed: None,
+                    accel_profile: None,
+                    click_method: None,
+                    scroll_method: None,
+                    scroll_factor: Some(bad),
+                    emulate_discrete_scroll: None,
+                    scroll_button: None,
+                    scroll_button_lock: None,
+                    drag_3fg: None,
+                },
+            );
+        }
+        assert!(state
+            .input_config
+            .get("*")
+            .and_then(|c| c.scroll_factor)
+            .is_none());
     }
 }

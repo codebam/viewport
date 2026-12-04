@@ -109,18 +109,33 @@ fn effective_opacity(
     fullscreen: bool,
     policy: Option<&viewport_ipc::event::Opacity>,
 ) -> f32 {
+    let finite_nonneg = |v: f32, fallback: f32| {
+        if v.is_finite() && v >= 0.0 {
+            v
+        } else {
+            fallback
+        }
+    };
     let global = policy
         .map(|policy| {
-            if fullscreen {
+            let v = if fullscreen {
                 policy.fullscreen
             } else if active {
                 policy.active
             } else {
                 policy.inactive
-            }
+            };
+            finite_nonneg(v.min(f64::from(f32::MAX)) as f32, 1.0)
         })
-        .unwrap_or(1.0) as f32;
-    (base * rule * global).clamp(0.0, 1.0)
+        .unwrap_or(1.0);
+    let base = finite_nonneg(base, 1.0).min(1.0);
+    let rule = finite_nonneg(rule, 1.0);
+    let product = base * rule * global;
+    if product.is_finite() {
+        product.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 /// Compute output-local physical redaction bounds for a `!capture_allowed`
@@ -181,6 +196,17 @@ fn redaction_bounds(
         return Rectangle::default();
     }
 
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let window_scale = if window_scale.is_finite() && window_scale > 0.0 {
+        window_scale
+    } else {
+        1.0
+    };
+
     // Translate into output-local coordinates in f64 (avoiding `i32` overflow
     // when a subsurface sits at `i32::MIN` on an offset monitor), apply
     // output scale and optional overview thumbnail scaling, then clip to the
@@ -199,12 +225,35 @@ fn redaction_bounds(
         py2 = oy + (py2 - oy) * window_scale;
     }
 
-    let out_w = (f64::from(output_geometry.size.w) * scale).round().max(0.0);
-    let out_h = (f64::from(output_geometry.size.h) * scale).round().max(0.0);
-    let rx1 = px1.round().clamp(0.0, out_w) as i32;
-    let ry1 = py1.round().clamp(0.0, out_h) as i32;
-    let rx2 = px2.round().clamp(0.0, out_w) as i32;
-    let ry2 = py2.round().clamp(0.0, out_h) as i32;
+    let raw_out_w = (f64::from(output_geometry.size.w.max(0)) * scale).round();
+    let raw_out_h = (f64::from(output_geometry.size.h.max(0)) * scale).round();
+    let max_w = if raw_out_w.is_finite() {
+        crate::render::clamp_f64_i32(raw_out_w).max(0)
+    } else {
+        i32::MAX
+    };
+    let max_h = if raw_out_h.is_finite() {
+        crate::render::clamp_f64_i32(raw_out_h).max(0)
+    } else {
+        i32::MAX
+    };
+    let clamp_coord = |v: f64, limit: i32| -> i32 {
+        if v.is_nan() {
+            0
+        } else if v.is_infinite() {
+            if v.is_sign_positive() {
+                limit
+            } else {
+                0
+            }
+        } else {
+            crate::render::clamp_f64_i32(v.round()).clamp(0, limit)
+        }
+    };
+    let rx1 = clamp_coord(px1, max_w);
+    let ry1 = clamp_coord(py1, max_h);
+    let rx2 = clamp_coord(px2, max_w);
+    let ry2 = clamp_coord(py2, max_h);
     if rx2 <= rx1 || ry2 <= ry1 {
         return Rectangle::default();
     }
@@ -222,22 +271,24 @@ fn placed_layer_bounds(
     // Popup placement and its surface size round separately. Their combined
     // edge can be one pixel beyond a once-scaled logical bbox, so cover that
     // rounding margin on every side rather than risking one private pixel.
-    let x1 = ((f64::from(tree.loc.x) * scale)
+    let x1 = (f64::from(tree.loc.x) * scale)
         .floor()
-        .max(f64::from(i32::MIN)) as i32)
-        .saturating_sub(1);
-    let y1 = ((f64::from(tree.loc.y) * scale)
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let x1 = x1.saturating_sub(1);
+    let y1 = (f64::from(tree.loc.y) * scale)
         .floor()
-        .max(f64::from(i32::MIN)) as i32)
-        .saturating_sub(1);
-    let x2 = ((f64::from(tree.loc.x.saturating_add(tree.size.w)) * scale)
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let y1 = y1.saturating_sub(1);
+    let right = (i64::from(tree.loc.x) + i64::from(tree.size.w.max(0))) as f64;
+    let bottom = (i64::from(tree.loc.y) + i64::from(tree.size.h.max(0))) as f64;
+    let x2 = (right * scale)
         .ceil()
-        .min(f64::from(i32::MAX)) as i32)
-        .saturating_add(1);
-    let y2 = ((f64::from(tree.loc.y.saturating_add(tree.size.h)) * scale)
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let x2 = x2.saturating_add(1);
+    let y2 = (bottom * scale)
         .ceil()
-        .min(f64::from(i32::MAX)) as i32)
-        .saturating_add(1);
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let y2 = y2.saturating_add(1);
     Rectangle::new(
         (location.x.saturating_add(x1), location.y.saturating_add(y1)).into(),
         (x2.saturating_sub(x1).max(0), y2.saturating_sub(y1).max(0)).into(),
@@ -252,7 +303,12 @@ impl ViewportState {
         let Some(output_geometry) = self.space.output_geometry(output) else {
             return crate::render::Frame::default();
         };
-        let scale = output.current_scale().fractional_scale();
+        let raw_scale = output.current_scale().fractional_scale();
+        let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
+        } else {
+            1.0
+        };
 
         // Layer surfaces in front-to-back protocol order. z_index only orders
         // peers in the same protocol layer; map position breaks ties exactly as
@@ -410,7 +466,14 @@ impl ViewportState {
                                 // Held to this output: see `overlay_side` for
                                 // what happens to a border that is not.
                                 let local = crate::render::overlay_side(side, output_geometry)?;
-                                Some((id, local.to_f64().to_physical(scale).to_i32_round()))
+                                Some((
+                                    id,
+                                    crate::render::rect_to_physical_edges(
+                                        local,
+                                        (0, 0).into(),
+                                        scale,
+                                    ),
+                                ))
                             })
                             .collect()
                     })
@@ -420,10 +483,8 @@ impl ViewportState {
                 // surface starts: the difference is the shadow a client draws
                 // outside its geometry, and it is what a thumbnail has to be
                 // scaled about.
-                let origin = (layout.loc - output_geometry.loc)
-                    .to_f64()
-                    .to_physical(scale)
-                    .to_i32_round();
+                let origin =
+                    crate::render::point_to_physical_i64(layout.loc, output_geometry.loc, scale);
 
                 // Capture redaction follows the complete rendered footprint,
                 // including client shadows and native popups. Merge the shell
@@ -487,7 +548,14 @@ impl ViewportState {
                 });
                 let privacy = view
                     .filter(|view| !view.capture_allowed)
-                    .map(|view| (view.capture_redaction_id.clone(), view.scale, view.frame))
+                    .map(|view| {
+                        let window_scale = if view.scale.is_finite() && view.scale > 0.0 {
+                            view.scale
+                        } else {
+                            1.0
+                        };
+                        (view.capture_redaction_id.clone(), window_scale, view.frame)
+                    })
                     .or_else(|| private_x11_popup.map(|id| (id, 1.0, None)));
                 let redaction = privacy.map(|(id, window_scale, frame)| {
                     let bbox = self.space.element_bbox(window).unwrap_or(layout);
@@ -535,14 +603,14 @@ impl ViewportState {
                 let width = border
                     .and_then(|border| border.width)
                     .unwrap_or(crate::config::DEFAULT_BORDER_WIDTH);
-                let physical = |logical: i32| (f64::from(logical) * scale).round() as i32;
+                let physical = |logical: i32| {
+                    crate::render::clamp_f64_i32((f64::from(logical) * scale).round())
+                };
                 // The box the shell drew, before any thumbnail scale: the
                 // element rounding it is wrapped by the one that shrinks it,
                 // so a corner is described once at full size.
-                let box_ = smithay::utils::Rectangle::<i32, Physical>::new(
-                    origin,
-                    layout.size.to_f64().to_physical(scale).to_i32_round(),
-                );
+                let box_ =
+                    crate::render::rect_to_physical_edges(layout, output_geometry.loc, scale);
                 let rounded = (radius > width).then(|| (box_, physical(radius - width)));
 
                 // The corners of that border, which the sides above do not
@@ -564,9 +632,11 @@ impl ViewportState {
                     .and_then(|(frame, hole, drawn_at, corner_id)| {
                         let hole = crate::render::drawn_hole_of(hole, drawn_at);
                         let hole = crate::render::overlay_side(hole, output_geometry)?;
-                        let hole = hole.to_f64().to_physical(scale).to_i32_round();
+                        let hole =
+                            crate::render::rect_to_physical_edges(hole, (0, 0).into(), scale);
                         let frame = crate::render::overlay_side(frame, output_geometry)?;
-                        let frame = frame.to_f64().to_physical(scale).to_i32_round();
+                        let frame =
+                            crate::render::rect_to_physical_edges(frame, (0, 0).into(), scale);
                         // Once per distinct geometry, not per frame: the
                         // inputs are constant for a window nobody is dragging,
                         // and this runs per floating rounded window per output
@@ -586,16 +656,16 @@ impl ViewportState {
                 let overlay_rounded = (radius > 0 && !overlay.is_empty())
                     .then(|| {
                         view.and_then(|view| view.frame).map(|frame| {
-                            let frame = smithay::utils::Rectangle::<i32, Logical>::new(
-                                (
-                                    frame.x - output_geometry.loc.x,
-                                    frame.y - output_geometry.loc.y,
-                                )
-                                    .into(),
+                            let frame_rect = smithay::utils::Rectangle::<i32, Logical>::new(
+                                (frame.x, frame.y).into(),
                                 (frame.width, frame.height).into(),
                             );
                             (
-                                frame.to_f64().to_physical(scale).to_i32_round(),
+                                crate::render::rect_to_physical_edges(
+                                    frame_rect,
+                                    output_geometry.loc,
+                                    scale,
+                                ),
                                 physical(radius),
                             )
                         })
@@ -613,7 +683,10 @@ impl ViewportState {
                     // overview drew its thumbnails and the compositor painted
                     // full-size windows into them, and a window faded out by
                     // the shell stayed solid.
-                    scale: view.map(|view| view.scale).unwrap_or(1.0),
+                    scale: view
+                        .map(|view| view.scale)
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .unwrap_or(1.0),
                     // fadeDim eased it toward the target above; a window the
                     // fade map does not know is drawn at full opacity.
                     opacity: view
@@ -673,8 +746,8 @@ impl ViewportState {
             crate::render::Shell {
                 buffer: buffer.clone(),
                 location: (
-                    (region.loc.x - output_geometry.loc.x) as f64 * scale,
-                    (region.loc.y - output_geometry.loc.y) as f64 * scale,
+                    (i64::from(region.loc.x) - i64::from(output_geometry.loc.x)) as f64 * scale,
+                    (i64::from(region.loc.y) - i64::from(output_geometry.loc.y)) as f64 * scale,
                 )
                     .into(),
                 damage,
@@ -770,15 +843,19 @@ impl ViewportState {
             .filter_map(|slot| {
                 let local = smithay::utils::Rectangle::<i32, Logical>::new(
                     (
-                        slot.rect.loc.x - output_geometry.loc.x,
-                        slot.rect.loc.y - output_geometry.loc.y,
+                        crate::render::clamp_i32(
+                            i64::from(slot.rect.loc.x) - i64::from(output_geometry.loc.x),
+                        ),
+                        crate::render::clamp_i32(
+                            i64::from(slot.rect.loc.y) - i64::from(output_geometry.loc.y),
+                        ),
                     )
                         .into(),
                     slot.rect.size,
                 );
                 // Nothing of it on this monitor: a notification is drawn on one
                 // of them and the others carry on as they were.
-                local.intersection(visible)?;
+                let clipped = local.intersection(visible)?;
                 // The blur gets its own id, not the overlay's. The damage
                 // tracker keys `needs_capture` on the id, and an effect sharing
                 // one with the texture drawn over it makes the tracker ask the
@@ -787,7 +864,7 @@ impl ViewportState {
                 let blur = slot.blur_id.clone().map(|blur_id| (blur_id, commit));
                 Some((
                     slot.id.clone(),
-                    local.to_f64().to_physical(scale).to_i32_round(),
+                    crate::render::rect_to_physical_edges(clipped, (0, 0).into(), scale),
                     blur,
                 ))
             })
@@ -931,12 +1008,17 @@ impl ViewportState {
             }
             CursorImageStatus::Named(shape) => {
                 let millis = self.start_time.elapsed().as_millis() as u32;
-                match self
-                    .cursor_theme
-                    .image(shape.name(), scale.ceil() as i32, millis)
-                {
+                match self.cursor_theme.image(
+                    shape.name(),
+                    scale.ceil().clamp(1.0, f64::from(i32::MAX)) as i32,
+                    millis,
+                ) {
                     Some(image) => {
-                        let at = local.to_i32_round() - image.hotspot;
+                        let at: Point<i32, Physical> = local.to_i32_round();
+                        let at = Point::from((
+                            at.x.saturating_sub(image.hotspot.x),
+                            at.y.saturating_sub(image.hotspot.y),
+                        ));
                         crate::render::Cursor::Image(image, at)
                     }
                     None => {
@@ -1117,5 +1199,45 @@ mod frame_tests {
         // not produce a padded 2x2 redaction rectangle.
         let empty = placed_layer_bounds((50, 50).into(), Rectangle::default(), 2.0);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn effective_opacity_rejects_nan_infinity_and_f32_overflow() {
+        let huge_policy = viewport_ipc::event::Opacity {
+            active: 1e40,
+            inactive: f64::NAN,
+            fullscreen: f64::INFINITY,
+        };
+        let zero_times_huge = effective_opacity(0.0, 1.0, true, false, Some(&huge_policy));
+        assert_eq!(zero_times_huge, 0.0);
+        assert!(zero_times_huge.is_finite());
+
+        let nan_base = effective_opacity(f32::NAN, f32::INFINITY, false, false, Some(&huge_policy));
+        assert!(nan_base.is_finite() && (0.0..=1.0).contains(&nan_base));
+
+        let fs_inf = effective_opacity(0.5, 2.0, false, true, Some(&huge_policy));
+        assert_eq!(fs_inf, 1.0);
+    }
+
+    #[test]
+    fn redaction_bounds_rejects_non_finite_or_non_positive_scale() {
+        let output = Rectangle::<i32, Logical>::new((0, 0).into(), (1920, 1080).into());
+        let bbox = Rectangle::<i32, Logical>::new((100, 150).into(), (400, 200).into());
+        for bad_scale in [f64::INFINITY, f64::NAN, -1.0, 0.0] {
+            let bounds =
+                redaction_bounds(bbox, None, None, output, (100, 150).into(), 1.0, bad_scale);
+            assert_eq!(
+                bounds,
+                Rectangle::<i32, Physical>::new((100, 150).into(), (400, 200).into()),
+                "non-finite or non-positive window_scale ({bad_scale}) must never drop redaction"
+            );
+        }
+
+        // Huge finite window_scale must expand to output bounds without wrapping or emptying.
+        let blown_up = redaction_bounds(bbox, None, None, output, (200, 200).into(), 1.0, 1e308);
+        assert_eq!(
+            blown_up,
+            Rectangle::<i32, Physical>::new((0, 0).into(), (1920, 1080).into())
+        );
     }
 }

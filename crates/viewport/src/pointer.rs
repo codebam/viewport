@@ -122,9 +122,16 @@ fn nearest(rect: Rectangle<i32, Logical>, at: Point<f64, Logical>) -> Point<f64,
     // first for the same reason `contains` is.
     let max_x = (i64::from(rect.loc.x) + i64::from(rect.size.w)) as f64 - 1.0;
     let max_y = (i64::from(rect.loc.y) + i64::from(rect.size.h)) as f64 - 1.0;
+    let clamp_axis = |v: f64, min: f64, max: f64| {
+        if v.is_nan() {
+            min
+        } else {
+            v.clamp(min, max.max(min))
+        }
+    };
     Point::from((
-        at.x.clamp(rect.loc.x as f64, max_x.max(rect.loc.x as f64)),
-        at.y.clamp(rect.loc.y as f64, max_y.max(rect.loc.y as f64)),
+        clamp_axis(at.x, rect.loc.x as f64, max_x),
+        clamp_axis(at.y, rect.loc.y as f64, max_y),
     ))
 }
 
@@ -278,5 +285,13 @@ mod tests {
             !over_overlay(&overlays, (600.0, 600.0).into()),
             "between them"
         );
+    }
+
+    #[test]
+    fn non_finite_point_confine_never_returns_nan() {
+        let region = [rect(10, 20, 100, 100)];
+        let snapped = confine(&region, Point::from((f64::NAN, f64::INFINITY))).expect("clamped");
+        assert!(snapped.x.is_finite() && snapped.y.is_finite());
+        assert_eq!(snapped, Point::from((10.0, 119.0)));
     }
 }

@@ -222,20 +222,34 @@ impl View {
     /// show pixels that are not on any monitor, and the honest answer at an
     /// edge is that there is nothing further that way.
     pub fn new(output: Rectangle<i32, Logical>, zoom: f64, pointer: Point<f64, Logical>) -> Self {
-        let zoom = zoom.max(1.0);
-        let width = f64::from(output.size.w) / zoom;
-        let height = f64::from(output.size.h) / zoom;
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(1.0, ZOOM_CEILING)
+        } else {
+            1.0
+        };
+        let width = f64::from(output.size.w.max(0)) / zoom;
+        let height = f64::from(output.size.h.max(0)) / zoom;
         let left = f64::from(output.loc.x);
         let top = f64::from(output.loc.y);
+        let px = if pointer.x.is_finite() {
+            pointer.x
+        } else {
+            left
+        };
+        let py = if pointer.y.is_finite() {
+            pointer.y
+        } else {
+            top
+        };
         // `max(left)` after the min, so an output narrower than the region —
         // which cannot happen for zoom >= 1 but can for a zero-sized output
         // during a mode set — clamps to the corner instead of producing a
         // negative range and an origin outside the screen.
-        let x = (pointer.x - width / 2.0)
-            .min(left + f64::from(output.size.w) - width)
+        let x = (px - width / 2.0)
+            .min(left + f64::from(output.size.w.max(0)) - width)
             .max(left);
-        let y = (pointer.y - height / 2.0)
-            .min(top + f64::from(output.size.h) - height)
+        let y = (py - height / 2.0)
+            .min(top + f64::from(output.size.h.max(0)) - height)
             .max(top);
         Self {
             output,
@@ -299,8 +313,8 @@ impl View {
     pub fn offset_physical(&self, scale: f64) -> Point<i32, Physical> {
         let origin = self.origin_physical(scale);
         Point::from((
-            -(f64::from(origin.x) * self.zoom).round() as i32,
-            -(f64::from(origin.y) * self.zoom).round() as i32,
+            crate::render::clamp_f64_i32(-(f64::from(origin.x) * self.zoom).round()),
+            crate::render::clamp_f64_i32(-(f64::from(origin.y) * self.zoom).round()),
         ))
     }
 }
@@ -510,5 +524,10 @@ mod tests {
         m.configure(Some(1000.0), Some(1000.0));
         m.apply(Step::In);
         assert!(m.zoom() <= ZOOM_CEILING);
+
+        let view = View::new(output(), f64::NAN, Point::from((f64::NAN, f64::INFINITY)));
+        assert!(view.zoom.is_finite() && view.origin.x.is_finite() && view.origin.y.is_finite());
+        let off = view.offset_physical(1.5);
+        assert_eq!(off, Point::from((0, 0)));
     }
 }

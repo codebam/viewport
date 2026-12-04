@@ -120,7 +120,7 @@ pub fn resolve_motion(motion: Option<&viewport_ipc::event::Motion>) -> GhostMoti
         .and_then(|l| l.duration)
         .or_else(|| umbrella.and_then(|l| l.duration))
         .or(motion.duration)
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0 && Duration::try_from_secs_f64(*v / 1000.0).is_ok())
         .unwrap_or(200.0);
 
     // A spring named on the leaf (or the umbrella) wins over the curve, as it
@@ -131,7 +131,13 @@ pub fn resolve_motion(motion: Option<&viewport_ipc::event::Motion>) -> GhostMoti
         .and_then(|l| l.spring)
         .or_else(|| umbrella.and_then(|l| l.spring));
     let curve = if let Some(s) = spring {
-        if s.mass > 0.0 && s.stiffness > 0.0 && s.damping >= 0.0 {
+        if s.mass.is_finite()
+            && s.stiffness.is_finite()
+            && s.damping.is_finite()
+            && s.mass > 0.0
+            && s.stiffness > 0.0
+            && s.damping >= 0.0
+        {
             Curve::Spring {
                 mass: s.mass,
                 stiffness: s.stiffness,
@@ -145,7 +151,8 @@ pub fn resolve_motion(motion: Option<&viewport_ipc::event::Motion>) -> GhostMoti
     };
 
     GhostMotion {
-        duration: Duration::from_secs_f64(duration_ms / 1000.0),
+        duration: Duration::try_from_secs_f64(duration_ms / 1000.0)
+            .unwrap_or_else(|_| Duration::from_millis(200)),
         style,
         curve,
     }
@@ -180,7 +187,7 @@ pub fn resolve_fade(
     let duration_ms = leaf
         .and_then(|l| l.duration)
         .or(motion.duration)
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0 && Duration::try_from_secs_f64(*v / 1000.0).is_ok())
         .unwrap_or(200.0);
     let bezier = leaf
         .and_then(|l| l.bezier)
@@ -188,14 +195,27 @@ pub fn resolve_fade(
         .map(Curve::Bezier)
         .unwrap_or(Curve::Linear);
     let curve = match leaf.and_then(|l| l.spring) {
-        Some(s) if s.mass > 0.0 && s.stiffness > 0.0 && s.damping >= 0.0 => Curve::Spring {
-            mass: s.mass,
-            stiffness: s.stiffness,
-            damping: s.damping,
-        },
+        Some(s)
+            if s.mass.is_finite()
+                && s.stiffness.is_finite()
+                && s.damping.is_finite()
+                && s.mass > 0.0
+                && s.stiffness > 0.0
+                && s.damping >= 0.0 =>
+        {
+            Curve::Spring {
+                mass: s.mass,
+                stiffness: s.stiffness,
+                damping: s.damping,
+            }
+        }
         _ => bezier,
     };
-    (Duration::from_secs_f64(duration_ms / 1000.0), curve)
+    (
+        Duration::try_from_secs_f64(duration_ms / 1000.0)
+            .unwrap_or_else(|_| Duration::from_millis(200)),
+        curve,
+    )
 }
 
 /// How far a fade has run, 0 at the start to 1 at the duration. A zero
@@ -214,7 +234,12 @@ pub fn fade_progress(duration: Duration, curve: Curve, elapsed: Duration) -> f32
             damping,
         } => spring_progress(mass, stiffness, damping, elapsed.as_secs_f64()),
     };
-    p.clamp(0.0, 1.0) as f32
+    let p = if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    p as f32
 }
 
 /// One closing window's kept frame, and where and how it fades.
@@ -298,7 +323,11 @@ impl Ghost {
                 damping,
             } => spring_progress(mass, stiffness, damping, secs),
         };
-        let p = p.clamp(0.0, 1.0);
+        let p = if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let alpha = if self.motion.style.fades() {
             (1.0 - p) as f32
         } else {
@@ -309,7 +338,7 @@ impl Ghost {
         } else {
             1.0
         };
-        let dx = if self.motion.style.slides() {
+        let dx = if self.motion.style.slides() && self.slide_dx.is_finite() {
             self.slide_dx * p
         } else {
             0.0
@@ -559,5 +588,53 @@ mod tests {
         // An ease-out curve is past half at the midpoint.
         let ease_out = Curve::Bezier([0.0, 0.0, 0.58, 1.0]);
         assert!(fade_progress(d, ease_out, Duration::from_millis(100)) > 0.5);
+    }
+
+    #[test]
+    fn overflowing_motion_duration_and_extreme_curves_do_not_panic_or_leak_nan() {
+        let motion = viewport_ipc::event::Motion {
+            duration: Some(1e30),
+            ..Default::default()
+        };
+        let resolved = resolve_motion(Some(&motion));
+        assert_eq!(resolved.duration, Duration::from_millis(200));
+        let (fade_dur, _) = resolve_fade(Some(&motion), None);
+        assert_eq!(fade_dur, Duration::from_millis(200));
+
+        // Extreme bezier control points that yield `inf - inf = NaN` and extreme
+        // underdamped spring parameters must clamp to finite progress.
+        let bad_bezier = Curve::Bezier([0.5, 1e308, 0.5, -1e308]);
+        let bad_spring = Curve::Spring {
+            mass: 1e-300,
+            stiffness: 1e300,
+            damping: 1.0,
+        };
+        for curve in [bad_bezier, bad_spring] {
+            let p = fade_progress(
+                Duration::from_millis(200),
+                curve,
+                Duration::from_millis(100),
+            );
+            assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+
+            let ghost = Ghost::new(
+                &[0; 4],
+                (1, 1).into(),
+                (0.0, 0.0).into(),
+                (1, 1).into(),
+                GhostMotion {
+                    duration: Duration::from_millis(200),
+                    style: OutStyle::Slidefade,
+                    curve,
+                },
+                50.0,
+            );
+            let sample = ghost
+                .sample(Duration::from_millis(100))
+                .expect("midway sample");
+            assert!(sample.alpha.is_finite() && (0.0..=1.0).contains(&sample.alpha));
+            assert!(sample.scale.is_finite());
+            assert!(sample.dx.is_finite());
+        }
     }
 }

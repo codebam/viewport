@@ -270,6 +270,9 @@ impl ViewportState {
     /// meant a remote-control tool could move the cursor a client had locked
     /// and hand it an absolute position the lock exists to withhold.
     pub fn inject_pointer(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.pointer_absolute_to((x, y).into(), InputTime::now());
         self.needs_render = true;
         self.cursor_activity();
@@ -342,6 +345,9 @@ impl ViewportState {
     /// first. Coordinates are the layout's, not a fraction of the output —
     /// a script already thinks in those.
     pub fn inject_touch_down(&mut self, slot: u32, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -363,6 +369,9 @@ impl ViewportState {
     }
 
     pub fn inject_touch_motion(&mut self, slot: u32, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -420,6 +429,9 @@ impl ViewportState {
     /// Clamped to the monitors, and held inside a confinement region if the
     /// client under the cursor nominated one, exactly as a real mouse is.
     pub fn inject_pointer_relative(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -477,6 +489,9 @@ impl ViewportState {
         v120: Option<(i32, i32)>,
         finish: bool,
     ) {
+        if !horizontal.is_finite() || !vertical.is_finite() {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };

@@ -256,7 +256,11 @@ pub fn apply(state: &mut ViewportState, request: Request) {
 
         Request::ViewOpacity { id, opacity } => {
             if let Some(view) = state.views.get_mut(id) {
-                let opacity = opacity.clamp(0.0, 1.0) as f32;
+                let opacity = if opacity.is_finite() {
+                    opacity.clamp(0.0, 1.0) as f32
+                } else {
+                    1.0
+                };
                 if view.opacity != opacity {
                     view.opacity = opacity;
                     // A fade to zero is a debt: the shell must raise it again.
@@ -276,8 +280,10 @@ pub fn apply(state: &mut ViewportState, request: Request) {
 
         Request::ViewOpacityRule { id, opacity } => {
             if let Some(view) = state.views.get_mut(id) {
-                let opacity = if opacity.is_finite() {
-                    opacity.max(0.0) as f32
+                let opacity = if opacity.is_finite() && opacity >= 0.0 {
+                    opacity.min(f64::from(f32::MAX)) as f32
+                } else if opacity.is_finite() {
+                    0.0
                 } else {
                     1.0
                 };

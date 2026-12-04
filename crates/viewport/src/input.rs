@@ -1638,19 +1638,20 @@ impl ViewportState {
         // `scroll_settings`.
         let device = event.device();
         let settings = self.scroll_settings(&device);
-        let factor = settings
-            .scroll_factor
-            .filter(|factor| factor.is_finite() && *factor != 0.0)
-            .unwrap_or(1.0);
+        let factor = sanitize_scroll_factor(settings.scroll_factor);
         let emulate = settings.emulate_discrete_scroll.unwrap_or(false);
-        let horizontal = event
-            .amount(Axis::Horizontal)
-            .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0)
-            * factor;
-        let vertical = event
-            .amount(Axis::Vertical)
-            .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0)
-            * factor;
+        let horizontal = scale_axis_amount(
+            event.amount(Axis::Horizontal).unwrap_or_else(|| {
+                event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0
+            }),
+            factor,
+        );
+        let vertical = scale_axis_amount(
+            event
+                .amount(Axis::Vertical)
+                .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0),
+            factor,
+        );
 
         // A scroll binding — `Mod4+WheelUp=shell workspace.next`. Only a
         // physical wheel, not a touchpad: two-finger scroll is the
@@ -1689,11 +1690,12 @@ impl ViewportState {
         // continuous amount, one notch per fifteen pixels — the same
         // ratio the continuous fallback above uses.
         let discrete = |axis: Axis, amount: f64| -> Option<i32> {
-            if let Some(value) = event.amount_v120(axis) {
-                return Some((value * factor).round() as i32);
-            }
-            (emulate && source == AxisSource::Finger)
-                .then(|| (amount * 120.0 / 15.0).round() as i32)
+            scale_discrete_steps(
+                event.amount_v120(axis),
+                amount,
+                factor,
+                emulate && source == AxisSource::Finger,
+            )
         };
 
         let mut frame = AxisFrame::new(event.time()).source(source);
@@ -2516,11 +2518,51 @@ fn should_suppress_repeating_press(non_consuming: bool) -> bool {
     !non_consuming
 }
 
+fn sanitize_scroll_factor(factor: Option<f64>) -> f64 {
+    factor
+        .filter(|factor| factor.is_finite() && *factor != 0.0 && (*factor as f32).is_finite())
+        .unwrap_or(1.0)
+}
+
+fn scale_axis_amount(raw: f64, factor: f64) -> f64 {
+    let scaled = raw * factor;
+    if scaled.is_finite() {
+        scaled
+    } else {
+        0.0
+    }
+}
+
+fn scale_discrete_steps(
+    amount_v120: Option<f64>,
+    scaled_amount: f64,
+    factor: f64,
+    emulate_finger: bool,
+) -> Option<i32> {
+    if let Some(value) = amount_v120 {
+        let scaled = value * factor;
+        return scaled
+            .is_finite()
+            .then(|| crate::render::clamp_f64_i32(scaled.round()));
+    }
+    emulate_finger
+        .then(|| {
+            let scaled = scaled_amount * 120.0 / 15.0;
+            scaled
+                .is_finite()
+                .then(|| crate::render::clamp_f64_i32(scaled.round()))
+        })
+        .flatten()
+}
+
 /// Map a Wayland/libinput vertical axis delta to a scroll-wheel binding direction.
 ///
 /// In Wayland (`wl_pointer.axis`) and libinput, negative vertical values scroll
 /// up (away from the hand) and positive values scroll down (toward the hand).
 fn wheel_direction(vertical: f64) -> Option<crate::binding::Wheel> {
+    if !vertical.is_finite() {
+        return None;
+    }
     if vertical < 0.0 {
         Some(crate::binding::Wheel::Up)
     } else if vertical > 0.0 {
@@ -3199,5 +3241,19 @@ mod tests {
         assert_eq!(wheel_direction(15.0), Some(crate::binding::Wheel::Down));
         assert_eq!(wheel_direction(0.0), None);
         assert_eq!(wheel_direction(f64::NAN), None);
+        assert_eq!(wheel_direction(f64::INFINITY), None);
+        assert_eq!(wheel_direction(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn extreme_scroll_factor_never_overflows_axis_or_discrete_steps() {
+        let factor = sanitize_scroll_factor(Some(1e308));
+        assert_eq!(factor, 1.0);
+
+        // Even with a valid huge factor, an overflowing raw*factor product stays finite (0.0)
+        // and discrete steps are safely clamped or dropped rather than overflowing.
+        assert_eq!(scale_axis_amount(15.0, 1e308), 0.0);
+        assert_eq!(scale_discrete_steps(Some(120.0), 15.0, 1e308, false), None);
+        assert_eq!(scale_discrete_steps(None, 1e300, 1.0, true), Some(i32::MAX));
     }
 }

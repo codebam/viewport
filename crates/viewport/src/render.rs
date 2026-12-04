@@ -1067,20 +1067,35 @@ where
     for ghost in &frame.ghosts {
         let mut location = ghost.location;
         let mut size = ghost.size;
-        if (ghost.scale - 1.0).abs() > f64::EPSILON {
+        if (ghost.scale - 1.0).abs() > f64::EPSILON
+            && ghost.scale.is_finite()
+            && ghost.scale > 0.0
+            && scale.is_finite()
+            && scale > 0.0
+        {
             let cx = location.x + size.w as f64 * scale / 2.0;
             let cy = location.y + size.h as f64 * scale / 2.0;
-            let w = ((size.w as f64 * ghost.scale).round() as i32).max(1);
-            let h = ((size.h as f64 * ghost.scale).round() as i32).max(1);
+            let w = clamp_f64_i32((size.w as f64 * ghost.scale).round()).max(1);
+            let h = clamp_f64_i32((size.h as f64 * ghost.scale).round()).max(1);
             size = (w, h).into();
             location = Point::from((cx - w as f64 * scale / 2.0, cy - h as f64 * scale / 2.0));
         }
-        location.x += ghost.dx;
+        if ghost.dx.is_finite() {
+            location.x += ghost.dx;
+        }
+        if !location.x.is_finite() || !location.y.is_finite() {
+            continue;
+        }
+        let alpha = if ghost.alpha.is_finite() {
+            ghost.alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             location,
             &ghost.buffer,
-            Some(ghost.alpha),
+            Some(alpha),
             Some(ghost.src),
             Some(size),
             Kind::Unspecified,
@@ -1276,8 +1291,66 @@ pub fn frame_on_output(
 /// A rectangle from the shell is four `i32`s, but the sums and differences the
 /// renderer builds from them are not, and a debug build must not abort on the
 /// ones at the edge.
-fn clamp_i32(value: i64) -> i32 {
+pub(crate) fn clamp_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+pub(crate) fn clamp_f64_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Convert a logical rectangle relative to `output_origin` into output-local
+/// physical pixels by rounding all four edges in `i64`/`f64`, preventing 1px
+/// seams between adjacent rectangles at fractional scales and `i32` overflow.
+pub(crate) fn rect_to_physical_edges(
+    rect: Rectangle<i32, Logical>,
+    output_origin: Point<i32, Logical>,
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let x1 = i64::from(rect.loc.x) - i64::from(output_origin.x);
+    let y1 = i64::from(rect.loc.y) - i64::from(output_origin.y);
+    let x2 = x1 + i64::from(rect.size.w.max(0));
+    let y2 = y1 + i64::from(rect.size.h.max(0));
+    let px1 = clamp_f64_i32((x1 as f64 * scale).round());
+    let py1 = clamp_f64_i32((y1 as f64 * scale).round());
+    let px2 = clamp_f64_i32((x2 as f64 * scale).round());
+    let py2 = clamp_f64_i32((y2 as f64 * scale).round());
+    Rectangle::new(
+        (px1, py1).into(),
+        (
+            clamp_i32((i64::from(px2) - i64::from(px1)).max(0)),
+            clamp_i32((i64::from(py2) - i64::from(py1)).max(0)),
+        )
+            .into(),
+    )
+}
+
+/// Translate a logical point relative to `output_origin` into output-local
+/// physical pixels using `i64` arithmetic so extreme coordinates never wrap.
+pub(crate) fn point_to_physical_i64(
+    point: Point<i32, Logical>,
+    output_origin: Point<i32, Logical>,
+    scale: f64,
+) -> Point<i32, Physical> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let dx = (i64::from(point.x) - i64::from(output_origin.x)) as f64;
+    let dy = (i64::from(point.y) - i64::from(output_origin.y)) as f64;
+    Point::from((
+        clamp_f64_i32((dx * scale).round()),
+        clamp_f64_i32((dy * scale).round()),
+    ))
 }
 
 /// The four sides of a border, given the frame the shell drew and the hole
@@ -1380,8 +1453,8 @@ fn drawn_hole(hole: viewport_ipc::geometry::Box, scale: f64) -> viewport_ipc::ge
         Box::new(
             hole.x,
             hole.y,
-            (f64::from(hole.width) * scale).round() as i32,
-            (f64::from(hole.height) * scale).round() as i32,
+            clamp_f64_i32((f64::from(hole.width.max(0)) * scale).round()).max(0),
+            clamp_f64_i32((f64::from(hole.height.max(0)) * scale).round()).max(0),
         )
     } else {
         hole
@@ -1464,17 +1537,7 @@ fn clip_in_output(
     output: Rectangle<i32, Logical>,
     scale: f64,
 ) -> Rectangle<i32, Physical> {
-    Rectangle::<i32, Logical>::new(
-        (
-            clamp_i32(i64::from(clip.loc.x) - i64::from(output.loc.x)),
-            clamp_i32(i64::from(clip.loc.y) - i64::from(output.loc.y)),
-        )
-            .into(),
-        clip.size,
-    )
-    .to_f64()
-    .to_physical(scale)
-    .to_i32_round()
+    rect_to_physical_edges(clip, output.loc, scale)
 }
 
 /// Where a window sits relative to an output, and what it is cropped to.
@@ -1840,5 +1903,75 @@ mod tests {
             !rest[..branch_at].contains("if capture {"),
             "an unlocked capture must still carry the desktop"
         );
+    }
+
+    #[test]
+    fn fractional_scale_edge_rounding_prevents_1px_seams_and_i32_overflow() {
+        for scale in [1.25, 1.3333333, 1.5, 1.75, 2.25] {
+            for x in [0, 1, 7, 13, 639, 641] {
+                for (w1, w2) in [(1, 1), (13, 17), (640, 640), (319, 321)] {
+                    let left_tile = Rectangle::<i32, Logical>::new((x, 0).into(), (w1, 100).into());
+                    let right_tile =
+                        Rectangle::<i32, Logical>::new((x + w1, 0).into(), (w2, 100).into());
+                    let p_left = rect_to_physical_edges(left_tile, (0, 0).into(), scale);
+                    let p_right = rect_to_physical_edges(right_tile, (0, 0).into(), scale);
+                    assert_eq!(
+                        p_left.loc.x + p_left.size.w,
+                        p_right.loc.x,
+                        "scale={scale} x={x} w1={w1}: adjacent edge seam {p_left:?} vs {p_right:?}"
+                    );
+                }
+            }
+        }
+
+        // Border sides around a floating hole at fractional scale share edges cleanly.
+        let hole = Box::new(101, 51, 301, 201);
+        let frame = Box::new(97, 47, 309, 209);
+        let p_hole = rect_to_physical_edges(
+            Rectangle::new((hole.x, hole.y).into(), (hole.width, hole.height).into()),
+            (0, 0).into(),
+            1.5,
+        );
+        let [top, bottom, left, right] = border_sides(frame, hole, 1.0);
+        let p_top = rect_to_physical_edges(
+            Rectangle::new((top.x, top.y).into(), (top.width, top.height).into()),
+            (0, 0).into(),
+            1.5,
+        );
+        let p_bottom = rect_to_physical_edges(
+            Rectangle::new(
+                (bottom.x, bottom.y).into(),
+                (bottom.width, bottom.height).into(),
+            ),
+            (0, 0).into(),
+            1.5,
+        );
+        let p_left = rect_to_physical_edges(
+            Rectangle::new((left.x, left.y).into(), (left.width, left.height).into()),
+            (0, 0).into(),
+            1.5,
+        );
+        let p_right = rect_to_physical_edges(
+            Rectangle::new(
+                (right.x, right.y).into(),
+                (right.width, right.height).into(),
+            ),
+            (0, 0).into(),
+            1.5,
+        );
+        assert_eq!(p_top.loc.y + p_top.size.h, p_hole.loc.y);
+        assert_eq!(p_hole.loc.y + p_hole.size.h, p_bottom.loc.y);
+        assert_eq!(p_left.loc.x + p_left.size.w, p_hole.loc.x);
+        assert_eq!(p_hole.loc.x + p_hole.size.w, p_right.loc.x);
+
+        // Extreme coordinates saturate without i32 panic/wrap.
+        let extreme = rect_to_physical_edges(
+            Rectangle::new((i32::MAX - 10, i32::MIN + 10).into(), (100, 100).into()),
+            (-1000, 1000).into(),
+            1.5,
+        );
+        assert!(extreme.size.w >= 0 && extreme.size.h >= 0);
+        let pt = point_to_physical_i64((i32::MIN, i32::MAX).into(), (500, -500).into(), 2.0);
+        assert_eq!(pt, Point::from((i32::MIN, i32::MAX)));
     }
 }
