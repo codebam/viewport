@@ -6,6 +6,19 @@
 
 use super::*;
 
+/// Detached snapshot metadata for a closed view awaiting its `windowsOut`
+/// photograph. Keeping the handle here rather than in `views` and `space`
+/// guarantees a closed window is unreachable by IPC, hit-testing, and frame
+/// building as soon as it closes.
+#[derive(Clone)]
+pub struct ClosingView {
+    pub id: u32,
+    pub window: smithay::desktop::Window,
+    pub box_: viewport_ipc::geometry::Box,
+    pub capture_allowed: bool,
+    pub queued_at: std::time::Instant,
+}
+
 impl ViewportState {
     /// The close motion the config asks for, resolved through the windowsOut
     /// leaf's inheritance.
@@ -33,28 +46,39 @@ impl ViewportState {
             && view.window.wl_surface().is_some()
     }
 
-    /// Mark a closed view for a windowsOut fade. Returns true when the caller
-    /// should leave the view mapped and in the stack — the render pass
-    /// photographs it on the next frame and removes it then, so the window
-    /// shows for that one frame and its ghost takes over at full opacity the
-    /// frame after, with no blink between. False means remove it now, as
-    /// before.
+    /// Mark a closed view for a windowsOut fade. Returns true when a snapshot
+    /// was queued in `closing_views`; the view itself is already removed from
+    /// `views` and `space` so nothing can observe a closed window as live.
     pub(crate) fn defer_close_for_fade(&mut self, id: u32) -> bool {
         if !self.close_fade_eligible(id) {
             return false;
         }
-        if !self.closing_views.contains(&id) {
-            self.closing_views.push(id);
+        let Some(view) = self.views.get(id) else {
+            return false;
+        };
+        if view.box_.width <= 0 || view.box_.height <= 0 {
+            return false;
+        }
+        let entry = ClosingView {
+            id,
+            window: view.window.clone(),
+            box_: view.box_,
+            capture_allowed: view.capture_allowed,
+            queued_at: std::time::Instant::now(),
+        };
+        if let Some(existing) = self.closing_views.iter_mut().find(|c| c.id == id) {
+            *existing = entry;
+        } else {
+            self.closing_views.push(entry);
         }
         self.needs_render = true;
         true
     }
 
-    /// Photograph every view owed a snapshot, turn each into a ghost, and
-    /// remove it. Called from the render pass — the one place a renderer
-    /// lives — before the frame is built, so a ghost is ready to draw on the
-    /// frame after the window's last.
-    pub(crate) fn snapshot_closing_views<R, B>(&mut self, renderer: &mut R)
+    /// Photograph every closing view owed a snapshot and turn each into a
+    /// ghost. Returns true when at least one ghost was produced so backends that
+    /// already built `Frame` can refresh `frame.ghosts` for the current pass.
+    pub(crate) fn snapshot_closing_views<R, B>(&mut self, renderer: &mut R) -> bool
     where
         R: smithay::backend::renderer::Renderer
             + smithay::backend::renderer::Bind<B>
@@ -68,30 +92,38 @@ impl ViewportState {
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
-        let ids = std::mem::take(&mut self.closing_views);
-        if ids.is_empty() {
-            return;
+        let pending = std::mem::take(&mut self.closing_views);
+        if pending.is_empty() {
+            return false;
         }
         let motion = self.ghost_motion();
-        for id in ids {
-            self.snapshot_one_ghost::<R, B>(id, motion, renderer);
+        if self.locked || motion.duration.is_zero() {
+            return false;
         }
-        if !self.ghosts.is_empty() {
+        let mut added = false;
+        for closing in pending {
+            if closing.queued_at.elapsed() >= motion.duration {
+                continue;
+            }
+            if self.snapshot_one_ghost::<R, B>(closing, motion, renderer) {
+                added = true;
+            }
+        }
+        if added || !self.ghosts.is_empty() {
             self.needs_render = true;
         }
+        added
     }
 
-    /// One closing window: read its pixels back, keep them as a ghost, and
-    /// remove the view whether or not the picture came out. A surface that
-    /// died before the photograph — the client tore down faster than the
-    /// frame — leaves no ghost, which is the instant removal this feature
-    /// replaces, and no worse.
+    /// One closing window: read its pixels back and keep them as a ghost. A
+    /// surface that died or had empty geometry leaves no ghost.
     fn snapshot_one_ghost<R, B>(
         &mut self,
-        id: u32,
+        closing: ClosingView,
         motion: crate::ghost::GhostMotion,
         renderer: &mut R,
-    ) where
+    ) -> bool
+    where
         R: smithay::backend::renderer::Renderer
             + smithay::backend::renderer::Bind<B>
             + smithay::backend::renderer::Offscreen<B>
@@ -106,53 +138,47 @@ impl ViewportState {
     {
         use smithay::utils::Physical;
 
-        // The geometry comes from the shell's box, not the space's bbox: the
-        // client destroying its toplevel unmaps the surface, and an unmapped
-        // element has no bbox — but the box the shell drew is still the size
-        // and place the window showed at, which is what the ghost fades from.
-        let bbox = self.views.get(id).map(|view| {
-            let b = view.box_;
-            smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
-                (b.x, b.y).into(),
-                (b.width, b.height).into(),
-            )
-        });
-        let Some(bbox) = bbox.filter(|b| b.size.w > 0 && b.size.h > 0) else {
-            self.remove_closed_view(id);
-            return;
-        };
-        if self.locked {
-            self.remove_closed_view(id);
-            return;
+        let bbox = smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
+            (closing.box_.x, closing.box_.y).into(),
+            (closing.box_.width, closing.box_.height).into(),
+        );
+        if bbox.size.w <= 0 || bbox.size.h <= 0 || self.locked {
+            return false;
         }
         let location = bbox.loc.to_f64();
         let drawn = bbox.size;
         let slide_dx = self.close_slide_distance(&bbox, motion.style);
 
         let mut captured: Option<(Vec<u8>, smithay::utils::Size<i32, Physical>)> = None;
-        let result = self.read_window_pixels::<R, B, _>(id, renderer, |pixels, size| {
-            captured = Some((pixels.to_vec(), size));
-            Ok(())
-        });
-        self.remove_closed_view(id);
+        let result = self.read_window_pixels_for::<R, B, _>(
+            &closing.window,
+            closing.capture_allowed,
+            renderer,
+            |pixels, size| {
+                captured = Some((pixels.to_vec(), size));
+                Ok(())
+            },
+        );
         if let Err(e) = result {
-            tracing::debug!("windowsOut: no snapshot of view {id}: {e}");
-            return;
+            tracing::debug!("windowsOut: no snapshot of view {}: {e}", closing.id);
+            return false;
         }
         let Some((pixels, size)) = captured else {
-            return;
+            return false;
         };
         if size.w <= 0 || size.h <= 0 {
-            return;
+            return false;
         }
         tracing::debug!(
-            "windowsOut: view {id} fades over {}ms ({:?})",
+            "windowsOut: view {} fades over {}ms ({:?})",
+            closing.id,
             motion.duration.as_millis(),
             motion.style
         );
         self.ghosts.push(crate::ghost::Ghost::new(
             &pixels, size, location, drawn, motion, slide_dx,
         ));
+        true
     }
 
     /// How far a slide carries a closing window: off the nearer horizontal
@@ -190,50 +216,95 @@ impl ViewportState {
         }
     }
 
-    /// The removal the close handler deferred: unmap and forget. The window's
-    /// other teardown — foreign-toplevel closed, keyboard focus, the shell's
-    /// `view.removed` — already happened when it closed; only its place in the
-    /// stack and the view list waited for the photograph.
-    fn remove_closed_view(&mut self, id: u32) {
-        if let Some(view) = self.views.get(id) {
-            let window = view.window.clone();
-            self.space.unmap_elem(&window);
+    /// Dismiss child XDG popups attached to `root`, release any active popup
+    /// pointer/keyboard grabs targeting `root` or its popups, and clear
+    /// keyboard focus if it landed on `root` or one of its popups.
+    pub(crate) fn dismiss_surface_popups_and_focus(
+        &mut self,
+        root: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        let popups: Vec<_> = smithay::desktop::PopupManager::popups_for_surface(root)
+            .map(|(popup, _)| popup)
+            .collect();
+        let popup_surfaces: Vec<_> = popups
+            .iter()
+            .map(|popup| popup.wl_surface().clone())
+            .collect();
+        let matches_tree =
+            |surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface| {
+                surface == root || popup_surfaces.iter().any(|p| p == surface)
+            };
+
+        let keyboard_on_popup = self.seat.get_keyboard().is_some_and(|keyboard| {
+            keyboard
+                .current_focus()
+                .as_ref()
+                .is_some_and(|focus| popup_surfaces.iter().any(|p| focus.is_surface(p)))
+        });
+
+        if !popups.is_empty() {
+            if let Some(pointer) = self.seat.get_pointer() {
+                let pointer_on_tree = pointer.current_focus().as_ref().is_some_and(matches_tree);
+                if pointer.is_grabbed() && (pointer_on_tree || keyboard_on_popup) {
+                    pointer.unset_grab(
+                        self,
+                        smithay::utils::SERIAL_COUNTER.next_serial(),
+                        smithay::backend::input::InputTime::now(),
+                    );
+                }
+            }
+            for popup in popups {
+                let _ = smithay::desktop::PopupManager::dismiss_popup(root, &popup);
+            }
+            self.popups.cleanup();
         }
-        self.views.remove(id);
-        self.needs_render = true;
+
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            if keyboard
+                .current_focus()
+                .as_ref()
+                .is_some_and(|focus| matches_tree(focus.surface()))
+            {
+                if keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(
+                    self,
+                    Option::<crate::keyboard_focus::KeyboardFocus>::None,
+                    serial,
+                );
+            }
+        }
     }
 
-    /// Tear down a managed XDG or XWayland view once its window is destroyed or
-    /// unmapped: notify foreign-toplevel lists, release pointer captures and
-    /// active drags, defer or remove the view, clear dead keyboard focus, and
-    /// announce `view.removed`.
-    pub(crate) fn close_managed_view(&mut self, id: u32) {
-        let Some(view) = self.views.get(id) else {
-            return;
-        };
-        let window = view.window.clone();
-        let announced = view.mapped;
-
-        if let Some(foreign) = view.foreign.as_ref() {
+    /// Shared teardown for closing or unmapping a live managed view: clear ANR
+    /// tracking, notify foreign-toplevel lists, dismiss child popups/grabs,
+    /// release pointer captures and active drags, clear keyboard focus if held
+    /// by `window`, and announce `view.removed`.
+    fn detach_live_view(
+        &mut self,
+        id: u32,
+        window: &smithay::desktop::Window,
+        foreign: Option<&smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
+        announced: bool,
+    ) {
+        self.anr_pending.remove(&id);
+        if self.anr_flagged.remove(&id) {
+            self.notify(&Event::ViewAnrResolved { id });
+        }
+        if let Some(foreign) = foreign {
             foreign.send_closed();
         }
         self.foreign_management_state.remove(id);
         self.release_capture_of(id);
-
-        // A close worth fading keeps its place in the stack for one frame so
-        // the render pass can photograph it into a ghost; the unmap and
-        // removal happen there. Every other close removes now, as before.
-        if !self.defer_close_for_fade(id) {
-            self.space.unmap_elem(&window);
-            self.views.remove(id);
-        }
-        // A closed window cannot be the fullscreen HDR one any more.
+        // A closed or unmapped window cannot be the fullscreen HDR one any more.
         self.auto_hdr_pending = true;
 
         // A resize or move in progress belongs to a surface that is going
         // away. The grab is discarded by Smithay on the next pointer event
         // because its focus is dead, but the compositor's own record has to go
-        // too or it names a view that no longer exists.
+        // too or it names a view that is no longer mapped.
         if self.pointer_drag.as_ref().is_some_and(|drag| drag.id == id) {
             if self
                 .pointer_drag
@@ -252,13 +323,18 @@ impl ViewportState {
             }
         }
 
-        // The seat keeps a dead surface as its keyboard focus unless it is
-        // told otherwise, and keystrokes then go nowhere until something is
-        // clicked — which reads as the keyboard being dead.
+        // Dismiss open popups + grabs and clear dead keyboard focus.
+        {
+            use smithay::wayland::seat::WaylandFocus as _;
+            if let Some(surface) = window.wl_surface() {
+                let root = surface.into_owned();
+                self.dismiss_surface_popups_and_focus(&root);
+            }
+        }
         if let Some(keyboard) = self.seat.get_keyboard() {
             let was_focused = keyboard
                 .current_focus()
-                .zip(crate::keyboard_focus::KeyboardFocus::for_window(&window))
+                .zip(crate::keyboard_focus::KeyboardFocus::for_window(window))
                 .is_some_and(|(current, target)| current == target);
             if was_focused {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -280,11 +356,59 @@ impl ViewportState {
         let _ = self.refresh_pointer_focus();
     }
 
-    /// Drop ghosts whose fade is spent. Called by the frame builder, which
-    /// also asks for another frame while any remain.
+    /// Tear down a managed XDG view that committed a null buffer to unmap while
+    /// keeping its `WlSurface` and role alive so a later buffer commit re-maps.
+    pub(crate) fn unmap_managed_view(&mut self, id: u32) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        if !view.mapped {
+            return;
+        }
+        let window = view.window.clone();
+        let foreign = view.foreign.clone();
+
+        self.space.unmap_elem(&window);
+        if let Some(view) = self.views.get_mut(id) {
+            view.reset_for_unmap();
+        }
+        self.closing_views.retain(|closing| closing.id != id);
+        self.detach_live_view(id, &window, foreign.as_ref(), true);
+    }
+
+    /// Tear down a managed XDG or XWayland view once its window is destroyed or
+    /// unmapped: queue any `windowsOut` snapshot, unmap and remove from
+    /// `views`/`space` immediately, notify foreign-toplevel lists, release
+    /// pointer captures and active drags, clear dead keyboard focus, and
+    /// announce `view.removed`.
+    pub(crate) fn close_managed_view(&mut self, id: u32) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        let window = view.window.clone();
+        let announced = view.mapped;
+        let foreign = view.foreign.clone();
+
+        let _ = self.defer_close_for_fade(id);
+        self.space.unmap_elem(&window);
+        self.views.remove(id);
+        self.detach_live_view(id, &window, foreign.as_ref(), announced);
+    }
+
+    /// Drop ghosts whose fade is spent and expire un-snapshotted closing views
+    /// that can no longer fade (e.g. while locked or blanked).
     pub(crate) fn expire_ghosts(&mut self) {
         self.ghosts
             .retain(|ghost| ghost.sample(ghost.started.elapsed()).is_some());
+        if !self.closing_views.is_empty() {
+            let motion = self.ghost_motion();
+            if self.locked || motion.duration.is_zero() {
+                self.closing_views.clear();
+            } else {
+                self.closing_views
+                    .retain(|closing| closing.queued_at.elapsed() < motion.duration);
+            }
+        }
         if !self.ghosts.is_empty() {
             self.needs_render = true;
         }
@@ -327,5 +451,790 @@ impl ViewportState {
             });
         }
         draws
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::utils::Transform;
+    use wayland_client::backend::WaylandError;
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+    use wayland_protocols::xdg::decoration::zv1::client::{
+        zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    };
+    use wayland_protocols::xdg::shell::client::{
+        xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    };
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TestClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+        layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+        last_serial: Option<u32>,
+        last_popup_serial: Option<u32>,
+        last_layer_serial: Option<u32>,
+        popup_done_count: usize,
+        last_decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+        last_toplevel_states: Vec<xdg_toplevel::State>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => state.shm = Some(registry.bind(name, version.min(1), qh, ())),
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "zxdg_decoration_manager_v1" => {
+                        state.decoration_manager =
+                            Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    "zwlr_layer_shell_v1" => {
+                        state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                state.last_serial = Some(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, bool> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &bool,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                state.last_popup_serial = Some(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::Configure { states, .. } = event {
+                state.last_toplevel_states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&chunk| {
+                        let raw = u32::from_ne_bytes(chunk);
+                        xdg_toplevel::State::try_from(raw).ok()
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_popup::Event::PopupDone = event {
+                state.popup_done_count += 1;
+            }
+        }
+    }
+
+    impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            event: zxdg_toplevel_decoration_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zxdg_toplevel_decoration_v1::Event::Configure {
+                mode: WEnum::Value(mode),
+            } = event
+            {
+                state.last_decoration_mode = Some(mode);
+            }
+        }
+    }
+
+    impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+            event: zwlr_layer_surface_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+                state.last_layer_serial = Some(serial);
+                let _ = layer_surface;
+            }
+        }
+    }
+
+    delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(TestClient: ignore wl_shm::WlShm);
+    delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(TestClient: ignore wl_surface::WlSurface);
+    delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
+    delegate_noop!(TestClient: ignore xdg_positioner::XdgPositioner);
+    delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+    delegate_noop!(TestClient: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+
+    fn pump(
+        event_loop: &mut EventLoop<'static, ViewportState>,
+        state: &mut ViewportState,
+        connection: &Connection,
+        queue: &mut EventQueue<TestClient>,
+        client: &mut TestClient,
+    ) {
+        for _ in 0..8 {
+            let _ = connection.flush();
+            let _ = event_loop.dispatch(Duration::from_millis(1), state);
+            let _ = state.display_handle.flush_clients();
+            if let Some(guard) = connection.prepare_read() {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("client read failed: {err}"),
+                }
+            }
+            let _ = queue.dispatch_pending(client);
+        }
+    }
+
+    fn make_shm_buffer(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<TestClient>,
+        width: i32,
+        height: i32,
+        tag: &str,
+    ) -> wl_buffer::WlBuffer {
+        let stride = width * 4;
+        let len = (stride * height) as usize;
+        let path = std::env::temp_dir().join(format!(
+            "viewport-ghost-unit-{}-{tag}.shm",
+            std::process::id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open shm backing file");
+        let _ = std::fs::remove_file(&path);
+        file.write_all(&vec![0xffu8; len]).expect("write shm");
+        file.rewind().expect("rewind shm");
+        let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        buffer
+    }
+
+    struct Harness {
+        event_loop: EventLoop<'static, ViewportState>,
+        state: ViewportState,
+        output: Output,
+        connection: Connection,
+        queue: EventQueue<TestClient>,
+        client: TestClient,
+        ipc_socket: std::path::PathBuf,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.ipc_socket);
+            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let wayland = std::path::PathBuf::from(runtime).join(&self.state.socket_name);
+                let _ = std::fs::remove_file(&wayland);
+                let lock = wayland.with_extension("lock");
+                let _ = std::fs::remove_file(lock);
+            }
+        }
+    }
+
+    impl Harness {
+        fn new(tag: &str) -> Self {
+            let mut event_loop = EventLoop::<ViewportState>::try_new().expect("event loop");
+            let display = Display::<ViewportState>::new().expect("display");
+            let mut dh = display.handle();
+            let ipc_socket = std::env::temp_dir().join(format!(
+                "viewport-ghost-unit-{}-{tag}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&ipc_socket);
+            let mut state =
+                ViewportState::new(&mut event_loop, display, Some(ipc_socket.clone()), false)
+                    .expect("state");
+
+            let output = Output::new(
+                "UNIT-1".to_owned(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Viewport".to_owned(),
+                    model: "Unit".to_owned(),
+                    serial_number: String::new(),
+                },
+            );
+            let mode = Mode {
+                size: (1920, 1080).into(),
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                None,
+                Some((0, 0).into()),
+            );
+            output.set_preferred(mode);
+            state.map_output_at(&output, (0, 0));
+
+            let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+            dh.insert_client(
+                server_stream,
+                Arc::new(crate::state::ClientState::default()),
+            )
+            .expect("insert client");
+
+            let connection = Connection::from_socket(client_stream).expect("client connection");
+            let mut queue = connection.new_event_queue();
+            let qh = queue.handle();
+            connection.display().get_registry(&qh, ());
+            let mut client = TestClient::default();
+            pump(
+                &mut event_loop,
+                &mut state,
+                &connection,
+                &mut queue,
+                &mut client,
+            );
+
+            Self {
+                event_loop,
+                state,
+                output,
+                connection,
+                queue,
+                client,
+                ipc_socket,
+            }
+        }
+
+        fn pump(&mut self) {
+            pump(
+                &mut self.event_loop,
+                &mut self.state,
+                &self.connection,
+                &mut self.queue,
+                &mut self.client,
+            );
+        }
+
+        fn create_and_map(
+            &mut self,
+            width: i32,
+            height: i32,
+            tag: &str,
+        ) -> (
+            u32,
+            wl_surface::WlSurface,
+            xdg_surface::XdgSurface,
+            xdg_toplevel::XdgToplevel,
+            wl_buffer::WlBuffer,
+        ) {
+            let qh = self.queue.handle();
+            let compositor = self.client.compositor.as_ref().expect("compositor").clone();
+            let wm_base = self.client.wm_base.as_ref().expect("wm_base").clone();
+            let shm = self.client.shm.as_ref().expect("shm").clone();
+
+            let surface = compositor.create_surface(&qh, ());
+            let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg_surface.get_toplevel(&qh, ());
+            toplevel.set_app_id(format!("unit-{tag}"));
+            surface.commit();
+            self.pump();
+
+            let serial = self.client.last_serial.take().expect("initial configure");
+            xdg_surface.ack_configure(serial);
+            let buffer = make_shm_buffer(&shm, &qh, width, height, tag);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            self.pump();
+
+            let id = self
+                .state
+                .views
+                .iter()
+                .find(|v| v.mapped && v.app_id() == format!("unit-{tag}"))
+                .expect("mapped view")
+                .id;
+            self.state.handle_request(viewport_ipc::Request::ViewLayout(
+                viewport_ipc::request::ViewLayout {
+                    id,
+                    box_: viewport_ipc::geometry::PartialBox {
+                        x: Some(10),
+                        y: Some(20),
+                        width: Some(width),
+                        height: Some(height),
+                    },
+                    scale: None,
+                    clip: None,
+                    frame: None,
+                    floating: false,
+                    square: false,
+                },
+            ));
+            self.pump();
+            (id, surface, xdg_surface, toplevel, buffer)
+        }
+    }
+
+    #[test]
+    fn unmap_managed_view_detaches_and_resets_until_remapped() {
+        let mut h = Harness::new("unmap");
+        let (id, surface, xdg_surface, toplevel, buffer1) = h.create_and_map(100, 80, "unmap");
+        assert_eq!(
+            h.state.window_capture_geometry(id).map(|g| g.size),
+            Some((100, 80).into())
+        );
+
+        // Request xdg_decoration so we verify decoration_mode survives remap.
+        let decoration = {
+            let qh = h.queue.handle();
+            h.client
+                .decoration_manager
+                .as_ref()
+                .expect("decoration manager")
+                .get_toplevel_decoration(&toplevel, &qh, ())
+        };
+        h.pump();
+        let dec_serial = h.client.last_serial.take().expect("decoration configure");
+        xdg_surface.ack_configure(dec_serial);
+        surface.commit();
+        h.pump();
+        assert_eq!(
+            h.client.last_decoration_mode,
+            Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+        );
+
+        // Attach a child popup and simulate active ANR state before unmap.
+        let (popup_surface, popup_xdg, popup) = {
+            let qh = h.queue.handle();
+            let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+            let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+            let positioner = wm_base.create_positioner(&qh, ());
+            positioner.set_size(40, 40);
+            positioner.set_anchor_rect(10, 10, 1, 1);
+            let ps = compositor.create_surface(&qh, ());
+            let px = wm_base.get_xdg_surface(&ps, &qh, true);
+            let p = px.get_popup(Some(&xdg_surface), &positioner, &qh, ());
+            positioner.destroy();
+            ps.commit();
+            (ps, px, p)
+        };
+        h.pump();
+        let p_serial = h.client.last_popup_serial.take().expect("popup configure");
+        popup_xdg.ack_configure(p_serial);
+        let popup_buf = {
+            let qh = h.queue.handle();
+            let shm = h.client.shm.as_ref().expect("shm").clone();
+            make_shm_buffer(&shm, &qh, 40, 40, "popup")
+        };
+        popup_surface.attach(Some(&popup_buf), 0, 0);
+        popup_surface.commit();
+        h.pump();
+
+        h.state.anr_pending.insert(id, std::time::Instant::now());
+        h.state.anr_flagged.insert(id);
+        h.state
+            .handle_request(viewport_ipc::Request::ViewFocus { id });
+        assert_eq!(h.state.focused, id);
+        h.pump();
+
+        // Commit a null buffer to unmap while preserving the surface & role.
+        // No configure may be emitted on the null-buffer unmap commit itself.
+        h.client.last_serial = None;
+        h.client.last_decoration_mode = None;
+        surface.attach(None, 0, 0);
+        surface.commit();
+        h.pump();
+
+        assert!(
+            h.client.last_serial.is_none(),
+            "null-buffer unmap commit must not prematurely fire initial configure"
+        );
+        let view = h.state.views.get(id).expect("view slot kept for remap");
+        assert!(!view.mapped, "null buffer must clear mapped");
+        assert!(!view.placed, "null buffer must clear placed");
+        assert!(
+            view.foreign.is_none(),
+            "null buffer must drop foreign handle"
+        );
+        assert_eq!(h.state.space.elements().count(), 0);
+        assert!(h.state.window_capture_geometry(id).is_none());
+        assert!(!h.state.anr_pending.contains_key(&id));
+        assert!(!h.state.anr_flagged.contains(&id));
+        assert!(h.client.popup_done_count >= 1, "unmap must dismiss popups");
+
+        // Stale ViewLayout and ViewFocus while unmapped must not map or focus.
+        h.state.handle_request(viewport_ipc::Request::ViewLayout(
+            viewport_ipc::request::ViewLayout {
+                id,
+                box_: viewport_ipc::geometry::PartialBox {
+                    x: Some(0),
+                    y: Some(0),
+                    width: Some(100),
+                    height: Some(80),
+                },
+                scale: None,
+                clip: None,
+                frame: None,
+                floating: false,
+                square: false,
+            },
+        ));
+        h.state
+            .handle_request(viewport_ipc::Request::ViewFocus { id });
+        assert_eq!(h.state.space.elements().count(), 0);
+        assert_eq!(h.state.focused, NO_VIEW);
+
+        // Re-map via compliant unbuffered initial commit -> receives configure
+        // with preserved ServerSide decoration mode -> attach new buffer.
+        surface.commit();
+        h.pump();
+        let serial = h.client.last_serial.take().expect("remap configure");
+        assert_eq!(
+            h.client.last_decoration_mode,
+            Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+            "remap configure must re-seed server decoration mode"
+        );
+        toplevel.set_app_id("unit-unmap".to_owned());
+        xdg_surface.ack_configure(serial);
+        let qh = h.queue.handle();
+        let shm = h.client.shm.as_ref().expect("shm");
+        let buffer2 = make_shm_buffer(shm, &qh, 120, 90, "remap");
+        surface.attach(Some(&buffer2), 0, 0);
+        surface.commit();
+        h.pump();
+
+        assert!(h.state.views.get(id).expect("view").mapped);
+        h.state.handle_request(viewport_ipc::Request::ViewLayout(
+            viewport_ipc::request::ViewLayout {
+                id,
+                box_: viewport_ipc::geometry::PartialBox {
+                    x: Some(20),
+                    y: Some(30),
+                    width: Some(120),
+                    height: Some(90),
+                },
+                scale: None,
+                clip: None,
+                frame: None,
+                floating: false,
+                square: false,
+            },
+        ));
+        assert_eq!(
+            h.state.window_capture_geometry(id).map(|g| g.size),
+            Some((120, 90).into())
+        );
+
+        drop((
+            popup_buf,
+            popup,
+            popup_xdg,
+            popup_surface,
+            decoration,
+            buffer1,
+            buffer2,
+            toplevel,
+            xdg_surface,
+            surface,
+        ));
+        let _ = &h.output;
+    }
+
+    #[test]
+    fn view_layout_sets_and_unsets_xdg_tiled_states() {
+        let mut h = Harness::new("tiled-states");
+        let (id, surface, xdg_surface, toplevel, buffer) = h.create_and_map(200, 150, "tiled");
+        assert!(
+            h.client
+                .last_toplevel_states
+                .contains(&xdg_toplevel::State::TiledLeft)
+                && h.client
+                    .last_toplevel_states
+                    .contains(&xdg_toplevel::State::TiledRight)
+                && h.client
+                    .last_toplevel_states
+                    .contains(&xdg_toplevel::State::TiledTop)
+                && h.client
+                    .last_toplevel_states
+                    .contains(&xdg_toplevel::State::TiledBottom),
+            "tiled view_layout must advertise all Tiled* states: {:?}",
+            h.client.last_toplevel_states
+        );
+
+        // Switching to floating at the same dimensions must still configure to
+        // clear Tiled* states.
+        h.state.handle_request(viewport_ipc::Request::ViewLayout(
+            viewport_ipc::request::ViewLayout {
+                id,
+                box_: viewport_ipc::geometry::PartialBox {
+                    x: Some(10),
+                    y: Some(20),
+                    width: Some(200),
+                    height: Some(150),
+                },
+                scale: None,
+                clip: None,
+                frame: None,
+                floating: true,
+                square: false,
+            },
+        ));
+        h.pump();
+        assert!(
+            !h.client
+                .last_toplevel_states
+                .contains(&xdg_toplevel::State::TiledLeft),
+            "floating view_layout must unset Tiled* states: {:?}",
+            h.client.last_toplevel_states
+        );
+
+        drop((buffer, toplevel, xdg_surface, surface));
+    }
+
+    #[test]
+    fn layer_surface_null_buffer_unmap_clears_focus_and_allows_remap() {
+        let mut h = Harness::new("layer-unmap");
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+        let layer_shell = h.client.layer_shell.as_ref().expect("layer_shell").clone();
+        let shm = h.client.shm.as_ref().expect("shm").clone();
+
+        let surface = compositor.create_surface(&qh, ());
+        let layer = layer_shell.get_layer_surface(
+            &surface,
+            None,
+            wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer::Overlay,
+            "unit-layer".to_owned(),
+            &qh,
+            (),
+        );
+        layer.set_size(200, 100);
+        layer.set_keyboard_interactivity(
+            wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+        );
+        surface.commit();
+        h.pump();
+
+        let serial = h.client.last_layer_serial.take().expect("layer configure");
+        layer.ack_configure(serial);
+        let buf1 = make_shm_buffer(&shm, &qh, 200, 100, "layer1");
+        surface.attach(Some(&buf1), 0, 0);
+        surface.commit();
+        h.pump();
+
+        assert!(
+            h.state
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_some(),
+            "exclusive layer surface took keyboard focus"
+        );
+
+        // Null-buffer unmap must NOT emit configure on the unmap commit itself,
+        // and must clear stale keyboard focus from the unmapped layer surface.
+        h.client.last_layer_serial = None;
+        surface.attach(None, 0, 0);
+        surface.commit();
+        h.pump();
+        assert!(
+            h.client.last_layer_serial.is_none(),
+            "layer null-buffer unmap must not fire premature configure"
+        );
+        assert!(
+            h.state
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_none(),
+            "unmapped layer surface must release keyboard focus"
+        );
+
+        // Re-map with an unbuffered initial commit (re-applying double-buffered
+        // layer state cleared by unmap) -> gets configure -> attaches new buffer.
+        layer.set_size(200, 100);
+        layer.set_keyboard_interactivity(
+            wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+        );
+        surface.commit();
+        h.pump();
+        let serial2 = h
+            .client
+            .last_layer_serial
+            .take()
+            .expect("layer remap configure");
+        layer.ack_configure(serial2);
+        let buf2 = make_shm_buffer(&shm, &qh, 200, 100, "layer2");
+        surface.attach(Some(&buf2), 0, 0);
+        surface.commit();
+        h.pump();
+        assert!(
+            h.state
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_some(),
+            "re-mapped exclusive layer surface must regain focus"
+        );
+
+        drop((buf1, buf2, layer, surface));
+    }
+
+    #[test]
+    fn close_managed_view_isolates_closing_view_from_views_and_space() {
+        let mut h = Harness::new("close");
+        h.state.config.motion = Some(viewport_ipc::event::Motion {
+            enabled: Some(true),
+            windows_out: Some(viewport_ipc::event::MotionCategory {
+                style: Some("fade".to_owned()),
+                duration: Some(300.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (id, surface, xdg_surface, toplevel, buffer) = h.create_and_map(100, 80, "close");
+        assert!(h.state.views.get(id).is_some());
+        assert_eq!(h.state.space.elements().count(), 1);
+
+        toplevel.destroy();
+        h.pump();
+
+        assert!(
+            h.state.views.get(id).is_none(),
+            "closing view must leave views immediately"
+        );
+        assert_eq!(
+            h.state.space.elements().count(),
+            0,
+            "closing view must leave space immediately"
+        );
+        assert!(h.state.window_capture_geometry(id).is_none());
+        assert_eq!(h.state.closing_views.len(), 1);
+        assert_eq!(h.state.closing_views[0].id, id);
+
+        h.state.locked = true;
+        h.state.expire_ghosts();
+        assert!(
+            h.state.closing_views.is_empty(),
+            "locked expire_ghosts must drop un-snapshotted closing views"
+        );
+
+        drop((buffer, xdg_surface, surface));
+    }
+
+    #[test]
+    fn window_capture_geometry_rejects_minimized_view() {
+        let mut h = Harness::new("capture");
+        let (id, surface, xdg_surface, toplevel, buffer) = h.create_and_map(100, 80, "capture");
+        assert_eq!(
+            h.state.window_capture_geometry(id).map(|g| g.size),
+            Some((100, 80).into())
+        );
+        assert!(h
+            .state
+            .capture_target_servable(&crate::state::CaptureTarget::Window(id)));
+
+        assert!(crate::apply::set_view_minimized(&mut h.state, id, true));
+        assert!(h.state.window_capture_geometry(id).is_none());
+        assert!(!h
+            .state
+            .capture_target_servable(&crate::state::CaptureTarget::Window(id)));
+
+        drop((buffer, toplevel, xdg_surface, surface));
     }
 }

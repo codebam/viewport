@@ -985,23 +985,36 @@ impl ViewportState {
         }
     }
 
+    /// Live logical bounds for window capture when `id` is mapped, visible in
+    /// the space, not minimized, and non-empty.
+    pub(crate) fn window_capture_geometry(
+        &self,
+        id: u32,
+    ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+        let view = self.views.get(id)?;
+        if !view.mapped || view.minimized {
+            return None;
+        }
+        let geometry = self.space.element_geometry(&view.window)?;
+        (geometry.size.w > 0 && geometry.size.h > 0).then_some(geometry)
+    }
+
     /// Whether a render pass can still serve a queued image-copy frame.
     ///
     /// [`Self::service_image_capture`] runs once per output being drawn and
     /// serves a frame only on a pass for a screen its target is on. A window
-    /// that is minimized, has closed, or has no space geometry waits on no
-    /// such pass; a powered-off output is skipped by the backend before its
-    /// pass. Either way the frame has nowhere left to run.
-    fn capture_target_servable(&self, target: &CaptureTarget) -> bool {
+    /// that is minimized, unmapped, has closed, or has no non-empty space
+    /// geometry waits on no such pass; a powered-off output is skipped by the
+    /// backend before its pass. Either way the frame has nowhere left to run.
+    pub(super) fn capture_target_servable(&self, target: &CaptureTarget) -> bool {
         match target {
-            CaptureTarget::Window(id) => self.views.get(*id).is_some_and(|view| {
-                !view.minimized
-                    && self.space.element_geometry(&view.window).is_some()
+            CaptureTarget::Window(id) => {
+                self.window_capture_geometry(*id).is_some()
                     && self
                         .space
                         .outputs()
                         .any(|output| self.output_powered(output) && self.window_is_on(*id, output))
-            }),
+            }
             CaptureTarget::Output(output) => {
                 self.space.outputs().any(|other| other == output) && self.output_powered(output)
             }
@@ -1809,23 +1822,44 @@ impl ViewportState {
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
-        use smithay::backend::renderer::element::Kind;
-        use smithay::desktop::PopupManager;
-        use smithay::wayland::seat::WaylandFocus as _;
-
+        let _ = self
+            .window_capture_geometry(id)
+            .ok_or(CaptureError::Stopped("window is not capturable"))?;
         let view = self
             .views
             .get(id)
             .ok_or(CaptureError::Stopped("no such window"))?;
         let window = view.window.clone();
+        let capture_allowed = view.capture_allowed;
+        self.window_elements_for(&window, capture_allowed, renderer)
+    }
+
+    fn window_elements_for<R>(
+        &self,
+        window: &smithay::desktop::Window,
+        capture_allowed: bool,
+        renderer: &mut R,
+    ) -> Result<WindowElements<R>, CaptureError>
+    where
+        R: CaptureRenderer,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        use smithay::backend::renderer::element::Kind;
+        use smithay::desktop::PopupManager;
+        use smithay::wayland::seat::WaylandFocus as _;
+
         let geometry = window.geometry();
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            return Err(CaptureError::Stopped("that window has empty geometry"));
+        }
         let size: smithay::utils::Size<i32, smithay::utils::Physical> =
-            (geometry.size.w.max(1), geometry.size.h.max(1)).into();
+            (geometry.size.w, geometry.size.h).into();
         let surface = window
             .wl_surface()
             .ok_or(CaptureError::Stopped("that window has no surface"))?
             .into_owned();
-        if self.locked || !view.capture_allowed {
+        if self.locked || !capture_allowed {
             return Ok((Vec::new(), size));
         }
 
@@ -1890,12 +1924,55 @@ impl ViewportState {
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
         let (elements, size) = self.window_elements(id, renderer)?;
+        self.read_window_elements_pixels(&elements, size, renderer, sink)
+    }
+
+    /// Composite a detached window handle (used for `windowsOut` ghosts after
+    /// the view has already left `views` and `space`) and read it back.
+    pub(super) fn read_window_pixels_for<R, B, F>(
+        &mut self,
+        window: &smithay::desktop::Window,
+        capture_allowed: bool,
+        renderer: &mut R,
+        sink: F,
+    ) -> Result<(), CaptureError>
+    where
+        R: OffscreenCaptureRenderer<B>,
+        B: 'static,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
+        let (elements, size) = self.window_elements_for(window, capture_allowed, renderer)?;
+        self.read_window_elements_pixels(&elements, size, renderer, sink)
+    }
+
+    fn read_window_elements_pixels<R, B, F>(
+        &mut self,
+        elements: &[crate::render::SurfaceElement<R>],
+        size: smithay::utils::Size<i32, smithay::utils::Physical>,
+        renderer: &mut R,
+        sink: F,
+    ) -> Result<(), CaptureError>
+    where
+        R: OffscreenCaptureRenderer<B>,
+        B: 'static,
+        F: FnOnce(
+            &[u8],
+            smithay::utils::Size<i32, smithay::utils::Physical>,
+        ) -> Result<(), CaptureError>,
+        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
+    {
         let read_rect = smithay::utils::Rectangle::from_size((size.w, size.h).into());
         // A window, not an output: its own size, upright. A window is not
         // rotated by the screen it happens to be on — what a client asked
         // to capture is the window.
         self.read_elements_pixels_with(
-            &elements,
+            elements,
             ReadSpec {
                 render_size: size,
                 read_rect,

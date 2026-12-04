@@ -565,13 +565,15 @@ where
     {
         if capture {
             if let Some((id, geometry)) = redaction {
-                elements.push(OutputElement::from(SolidColorRenderElement::new(
-                    id.clone(),
-                    *geometry,
-                    smithay::backend::renderer::utils::CommitCounter::default(),
-                    smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
-                    Kind::Unspecified,
-                )));
+                if !geometry.is_empty() {
+                    elements.push(OutputElement::from(SolidColorRenderElement::new(
+                        id.clone(),
+                        *geometry,
+                        smithay::backend::renderer::utils::CommitCounter::default(),
+                        smithay::backend::renderer::Color32F::from([0.0, 0.0, 0.0, 1.0]),
+                        Kind::Unspecified,
+                    )));
+                }
                 continue;
             }
         }

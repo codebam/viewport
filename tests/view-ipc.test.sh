@@ -54,6 +54,7 @@ WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
+UNMAP_PID=
 FOOT_PID=
 WATCH_PID=
 
@@ -62,6 +63,7 @@ WATCH_PID=
 cleanup() {
 	[ -n "$FOOT_PID" ] && kill "$FOOT_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
+	[ -n "$UNMAP_PID" ] && kill "$UNMAP_PID" 2>/dev/null
 	[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
@@ -521,7 +523,7 @@ check "and a fresh view.query agrees" yes \
 # a failure, because CI is the only place this check is otherwise unasserted
 # and `nix develop .#rust` never has foot (see `strict_tests` above).
 if command -v foot >/dev/null 2>&1; then
-	foot -e sleep 30 >"$WORK/foot.log" 2>&1 &
+	foot -c /dev/null -e sleep 30 >"$WORK/foot.log" 2>&1 &
 	FOOT_PID=$!
 	for _ in $(seq 1 100); do
 		if msg -t view.query 2>/dev/null | grep -q '"app_id":"foot"'; then
@@ -532,6 +534,8 @@ if command -v foot >/dev/null 2>&1; then
 	done
 	FOOT_VID=$(view_id_for "foot")
 	if [ -n "$FOOT_VID" ]; then
+		FOOT_MIN_W=$(added_field "$FOOT_VID" min_width)
+		FOOT_MIN_H=$(added_field "$FOOT_VID" min_height)
 		SUB_MARK=$(wc -l <"$SUB_OUT")
 		if msg -t view.layout --id "$FOOT_VID" --x 0 --y 0 --width 1 --height 1 >/dev/null 2>&1; then
 			echo "ok: a below-minimum layout was accepted (clamped)"
@@ -543,7 +547,7 @@ if command -v foot >/dev/null 2>&1; then
 			echo "ok: and it arrived as view.configured for that window"
 			CONF=$(grep '"type":"view.configured"' "$SUB_OUT" | tail -1)
 			check "with the raised minimum, not the requested size" yes \
-				"$(printf '%s' "$CONF" | grep -q '"width":6' && printf '%s' "$CONF" | grep -q '"height":13' && echo yes || echo no)"
+				"$([ -n "$FOOT_MIN_W" ] && [ -n "$FOOT_MIN_H" ] && [ "$FOOT_MIN_W" -gt 1 ] && [ "$FOOT_MIN_H" -gt 1 ] && printf '%s' "$CONF" | grep -q "\"width\":$FOOT_MIN_W" && printf '%s' "$CONF" | grep -q "\"height\":$FOOT_MIN_H" && echo yes || echo no)"
 		else
 			echo "FAIL: no view.configured for a below-minimum layout" >&2
 			failures=$((failures + 1))
@@ -647,6 +651,70 @@ check "an unknown type over -t is a usage error" yes \
 	"$(err -t view.teleport --id 1 | grep -q "^2 .*unknown message type" && echo yes || echo no)"
 check "an unknown type over --raw is checked before it is sent" yes \
 	"$(msg --raw '{"type":"view.teleport"}' >/dev/null 2>&1; [ $? -eq 2 ] && echo yes || echo no)"
+
+# --- null-buffer unmap and re-map ------------------------------------------
+# An xdg_toplevel that commits a null buffer unmaps cleanly: the compositor
+# emits view.removed, drops it from view.query, ignores stale view.layout/focus
+# while unmapped, and re-announces + re-places it when a buffer is attached again.
+"$PAINT_CLIENT" viewport-unmap-test 320 240 24 ffff0000 ff0000ff unmap \
+	>"$WORK/unmap-paint.log" 2>&1 &
+UNMAP_PID=$!
+UVID=
+for _ in $(seq 1 100); do
+	UVID=$(view_id_for "viewport-unmap-test")
+	[ -n "$UVID" ] && break
+	kill -0 "$UNMAP_PID" 2>/dev/null || break
+	sleep 0.1
+done
+if [ -n "$UVID" ]; then
+	echo "ok: unmap-remap test window mapped as view $UVID"
+	msg -t view.layout --id "$UVID" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1
+	msg -t view.focus --id "$UVID" >/dev/null 2>&1
+	kill -USR2 "$UNMAP_PID"
+	if wait_for "$WORK/unmap-paint.log" '^unmapped$' 50 &&
+		wait_for_both "$SUB_OUT" '"type":"view.removed"' "\"id\":$UVID" 50; then
+		echo "ok: null-buffer commit unmapped view $UVID and emitted view.removed"
+	else
+		echo "FAIL: null-buffer commit did not unmap view $UVID" >&2
+		failures=$((failures + 1))
+	fi
+	check "unmapped view is omitted from view.query" "" "$(view_id_for "viewport-unmap-test")"
+	# Stale layout/focus while unmapped must not resurrect it into the space.
+	msg -t view.layout --id "$UVID" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1
+	msg -t view.focus --id "$UVID" >/dev/null 2>&1
+	check "stale layout/focus does not resurrect unmapped view" "" "$(view_id_for "viewport-unmap-test")"
+	kill -USR2 "$UNMAP_PID"
+	UVID_REMAP=
+	for _ in $(seq 1 100); do
+		UVID_REMAP=$(view_id_for "viewport-unmap-test")
+		[ -n "$UVID_REMAP" ] && break
+		kill -0 "$UNMAP_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	if [ -n "$UVID_REMAP" ]; then
+		echo "ok: re-committing a buffer re-announced view $UVID_REMAP"
+		if msg -t view.layout --id "$UVID_REMAP" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1 &&
+			msg -t view.focus --id "$UVID_REMAP" >/dev/null 2>&1; then
+			echo "ok: re-mapped view accepted view.layout and view.focus"
+		else
+			echo "FAIL: re-mapped view rejected layout or focus" >&2
+			failures=$((failures + 1))
+		fi
+		msg -t view.close --id "$UVID_REMAP" >/dev/null 2>&1
+		for _ in $(seq 1 50); do
+			kill -0 "$UNMAP_PID" 2>/dev/null || break
+			sleep 0.1
+		done
+	else
+		echo "FAIL: re-committing a buffer never re-announced the view" >&2
+		failures=$((failures + 1))
+	fi
+else
+	echo "FAIL: unmap-remap test window never mapped" >&2
+	failures=$((failures + 1))
+fi
+[ -n "$UNMAP_PID" ] && kill "$UNMAP_PID" 2>/dev/null
+UNMAP_PID=
 
 # --- view.close ------------------------------------------------------------
 # Last of this window's messages: after this there is no view to drive.

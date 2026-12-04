@@ -802,10 +802,10 @@ pub struct ViewportState {
     /// to. Taking it on the first focus rather than holding it means a later,
     /// unrelated focus cannot inherit a warp nobody asked for.
     pub pending_workspace_warp: bool,
-    /// Views owed a windowsOut snapshot: closed by their client, but kept
-    /// mapped for the one frame it takes the render pass to photograph them
-    /// before they are removed. See `crate::ghost` and `state/ghost.rs`.
-    pub closing_views: Vec<u32>,
+    /// Snapshots owed for windowsOut: detached immediately when a view closes
+    /// so it leaves `views` and `space` at once, then turned into a `Ghost` on
+    /// the next render pass. See `crate::ghost` and `state/ghost.rs`.
+    pub closing_views: Vec<crate::state::ghost::ClosingView>,
     /// The kept frames of closed windows, fading out under the windowsOut
     /// motion. Drawn by `render::build`, expired by the frame builder.
     pub ghosts: Vec<crate::ghost::Ghost>,
@@ -4791,7 +4791,11 @@ impl ViewportState {
     /// move, no resize, nothing else to send — so it took the keys and stayed
     /// drawn as though it had not: focused and grey.
     pub fn activate_view(&mut self, id: u32) {
-        let focused = self.views.get(id).map(|view| view.window.clone());
+        let focused = self
+            .views
+            .get(id)
+            .filter(|view| view.mapped)
+            .map(|view| view.window.clone());
         // Every window, not only the two that changed. Anything else leaves a
         // window that was activated by some other path still believing it.
         let mut in_space = false;
@@ -5189,8 +5193,8 @@ impl ViewportState {
     /// foreign-toplevel state is the close path's job, not this one's.
     fn sync_foreign_outputs_for(&mut self, ids: &[u32]) {
         for &id in ids {
-            let Some(view) = self.views.get(id) else {
-                // It closed before this ran; its output list went with it.
+            let Some(view) = self.views.get(id).filter(|view| view.mapped) else {
+                // It closed or unmapped before this ran; its output list went with it.
                 continue;
             };
             let window = view.window.clone();

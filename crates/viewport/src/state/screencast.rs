@@ -968,10 +968,12 @@ impl ViewportState {
                             .and_then(|view| self.space.element_geometry(&view.window));
                         let on_this_output = geometry
                             .is_some_and(|geometry| self.window_cast_served_by(geometry, output));
-                        let Some(geometry) = geometry.filter(|_| on_this_output) else {
+                        let Some(geometry) =
+                            geometry.filter(|g| on_this_output && g.size.w > 0 && g.size.h > 0)
+                        else {
                             continue;
                         };
-                        let size = (geometry.size.w.max(1), geometry.size.h.max(1)).into();
+                        let size = (geometry.size.w, geometry.size.h).into();
                         cast.stream
                             .with_target(size, &pipewire.thread_loop, |target| {
                                 self.render_window_into(id, target.clone(), renderer)

@@ -339,6 +339,17 @@ fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
         Some(id),
         "the close never reached the shell"
     );
+    // Even while windowsOut still holds a ClosingView snapshot, the closed view
+    // must immediately vanish from `views` and `space` (`view.query`).
+    ipc.send(r#"{"type":"view.query"}"#);
+    let immediate = ipc.drain(Duration::from_millis(150));
+    let still_listed = immediate
+        .iter()
+        .any(|m| m["type"] == "view.added" && m["id"].as_u64() == Some(id));
+    assert!(
+        !still_listed,
+        "a closing view must leave view.query immediately upon view.removed"
+    );
 
     if expect_ghost {
         assert!(

@@ -247,7 +247,7 @@ pub fn init(
                 // windows on a flat colour is what that drift looked like.
                 #[cfg(feature = "wpe")]
                 state.import_shell_frame();
-                let frame = state.frame_for(&output);
+                let mut frame = state.frame_for(&output);
                 // Not an unwrap. This is the development backend, and the thing
                 // that takes the context away — a driver reset, a mesa crash,
                 // the host compositor going out from under the window — is the
@@ -270,12 +270,16 @@ pub fn init(
                             unbound = false;
                         }
                         // windowsOut, the same as the real backend: photograph
-                        // a closing view while the renderer is in hand, its
-                        // ghost taking over next frame. See `crate::ghost`.
-                        state.snapshot_closing_views::<
+                        // a closing view while the renderer is in hand, and
+                        // refresh this frame's ghosts so there is no blink.
+                        if state.snapshot_closing_views::<
                             _,
                             smithay::backend::renderer::gles::GlesRenderbuffer,
-                        >(renderer);
+                        >(renderer) {
+                            if let Some(geometry) = state.space.output_geometry(&output) {
+                                frame.ghosts = state.ghosts_for(geometry, frame.scale);
+                            }
+                        }
                         let elements = crate::render::build(&frame, renderer);
 
                         // The same capture the real backend has. Nested is where

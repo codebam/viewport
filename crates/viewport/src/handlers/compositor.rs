@@ -299,7 +299,8 @@ impl ViewportState {
             return;
         }
 
-        xdg_shell::handle_commit(self, surface);
+        let unmapped_toplevel = self.unmap_if_buffer_removed(surface);
+        xdg_shell::handle_commit(self, surface, unmapped_toplevel);
         // `wp_content_type_v1` changes on a commit rather than through a
         // request, so this is where a window that starts playing a video is
         // noticed. Only the change is sent on.
@@ -392,6 +393,39 @@ impl ViewportState {
 
     /// Tell the shell about a window the moment its client first paints.
     ///
+    /// Unmap a previously mapped XDG toplevel when its root surface commits a
+    /// null buffer, keeping its `View` slot intact so a subsequent unbuffered
+    /// initial commit gets a fresh configure and re-maps cleanly. Returns true
+    /// when a mapped toplevel unmapped on this commit so `xdg_shell` does not
+    /// fire a premature initial configure during the unmap commit itself.
+    pub(crate) fn unmap_if_buffer_removed(&mut self, surface: &WlSurface) -> bool {
+        let has_buffer =
+            with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
+        if has_buffer {
+            return false;
+        }
+
+        if let Some(view) = self.views.find_by_surface(surface) {
+            if view.mapped && view.window.toplevel().is_some() {
+                let id = view.id;
+                self.unmap_managed_view(id);
+                return true;
+            }
+            return false;
+        }
+
+        let pointer_on_surface = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+            .as_ref()
+            == Some(surface);
+        if pointer_on_surface {
+            let _ = self.refresh_pointer_focus();
+        }
+        false
+    }
+
     /// Announcing at `new_toplevel` would be too early: the window has no
     /// title, no app_id and no size yet, and the shell would place an empty
     /// rectangle and then have to be told all three again.

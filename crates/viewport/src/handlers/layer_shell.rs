@@ -213,6 +213,12 @@ impl ViewportState {
                     .unwrap_or(true)
             });
 
+        let has_buffer =
+            with_renderer_surface_state(layer.wl_surface(), |state| state.buffer().is_some())
+                .unwrap_or(false);
+        let drawable_changed = crate::layer::set_drawable(&layer, has_buffer, &self.layer_rules);
+        let just_unmapped = is_root && drawable_changed && !has_buffer;
+
         let mut map = layer_map_for_output(&output);
         // Arrange first, so the size the client asked for is respected before
         // it is told what it got.
@@ -221,19 +227,25 @@ impl ViewportState {
         // will not paint before it has one. wmenu asks for width 0 — meaning
         // "the compositor decides" — so without this it allocates a
         // zero-width buffer and the connection dies on an invalid shm pool.
-        if is_root && !sent {
+        // Skip the null-buffer unmap commit itself: Smithay's pre-commit hook
+        // just reset `initial_configure_sent = false` for the client's next
+        // unbuffered initial commit to re-map.
+        if is_root && !sent && !just_unmapped {
             layer.layer_surface().send_configure();
         }
-        let has_buffer =
-            with_renderer_surface_state(layer.wl_surface(), |state| state.buffer().is_some())
-                .unwrap_or(false);
-        let drawable_changed = crate::layer::set_drawable(&layer, has_buffer, &self.layer_rules);
         let protocol_layer_changed = crate::layer::update_protocol_layer(&layer, &self.layer_rules);
         let surface_hit_state_changed =
             crate::layer::hit_test_state_changed(surface, crate::layer::popup_geometry(surface));
         let pointer_stack_changed =
             drawable_changed || protocol_layer_changed || surface_hit_state_changed;
         drop(map);
+
+        if just_unmapped {
+            self.dismiss_surface_popups_and_focus(layer.wl_surface());
+            if layer.layer() == Layer::Background && !self.wallpaper_layer_on(&output) {
+                self.background_reclaim_wallpaper(&output);
+            }
+        }
 
         // A wallpaper program — swaybg, hyprpaper — asks for the background
         // layer, which is drawn over the terminal this compositor can draw as

@@ -1097,6 +1097,8 @@ fn an_unanswered_window_is_laid_out_anyway() {
     let mut client = compositor.connect();
     let mut child = match Command::new("foot")
         .env("WAYLAND_DISPLAY", &display)
+        .arg("-c")
+        .arg("/dev/null")
         .arg("-e")
         .arg("sleep")
         .arg("30")

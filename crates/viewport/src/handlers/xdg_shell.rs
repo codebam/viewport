@@ -972,27 +972,35 @@ impl PointerGrab<ViewportState> for ClientDragGrab {
 }
 
 /// Send the initial configure a client is waiting on before it will paint.
-pub fn handle_commit(state: &mut ViewportState, surface: &WlSurface) {
-    if let Some(view) = state.views.find_by_surface(surface) {
-        if let Some(toplevel) = view.window.toplevel() {
-            let sent = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    // Read, not obeyed: a panic in whichever thread held this
-                    // last says nothing about the configure, and this runs on
-                    // every commit — a poisoned lock here would leave a client
-                    // unpainted, not hand anybody a diagnosis. The same
-                    // pattern `render_frame` uses for the same kind of lock.
-                    .map(|data| {
-                        data.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .initial_configure_sent
-                    })
-                    .unwrap_or(true)
-            });
-            if !sent {
-                toplevel.send_configure();
+pub fn handle_commit(state: &mut ViewportState, surface: &WlSurface, skip_initial_configure: bool) {
+    if !skip_initial_configure {
+        if let Some(view) = state.views.find_by_surface(surface) {
+            if let Some(toplevel) = view.window.toplevel() {
+                let sent = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        // Read, not obeyed: a panic in whichever thread held this
+                        // last says nothing about the configure, and this runs on
+                        // every commit — a poisoned lock here would leave a client
+                        // unpainted, not hand anybody a diagnosis. The same
+                        // pattern `render_frame` uses for the same kind of lock.
+                        .map(|data| {
+                            data.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .initial_configure_sent
+                        })
+                        .unwrap_or(true)
+                });
+                if !sent {
+                    let mode = state.decoration_mode_for(surface);
+                    toplevel.with_pending_state(|pending| {
+                        if pending.decoration_mode.is_none() {
+                            pending.decoration_mode = Some(mode);
+                        }
+                    });
+                    toplevel.send_configure();
+                }
             }
         }
     }

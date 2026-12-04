@@ -64,6 +64,10 @@ struct paint_client {
 	bool split;
 	int pulse_phase;
 
+	bool unmap;
+	bool unmapped;
+	struct wl_callback *frame_callback;
+
 	/* Change the title when sent SIGUSR1. The harness drives the timing, so
 	 * the identity change can be made after an explicit capture grant and the
 	 * grant proved to survive it. */
@@ -227,7 +231,12 @@ static void handle_frame_done(void *data, struct wl_callback *callback,
 {
 	struct paint_client *client = data;
 	wl_callback_destroy(callback);
-	draw(client);
+	if (client->frame_callback == callback) {
+		client->frame_callback = NULL;
+	}
+	if (!client->unmapped) {
+		draw(client);
+	}
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -320,8 +329,13 @@ static void draw(struct paint_client *client)
 		return;
 	}
 
+	if (client->frame_callback != NULL) {
+		wl_callback_destroy(client->frame_callback);
+		client->frame_callback = NULL;
+	}
 	struct wl_callback *callback = wl_surface_frame(client->surface);
 	wl_callback_add_listener(callback, &frame_listener, client);
+	client->frame_callback = callback;
 
 	wl_surface_attach(client->surface, buffer, 0, 0);
 	wl_surface_damage_buffer(client->surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -332,6 +346,11 @@ static void handle_xdg_surface_configure(void *data,
 	struct xdg_surface *xdg_surface, uint32_t serial)
 {
 	struct paint_client *client = data;
+	if (client->unmapped) {
+		fprintf(stderr, "unexpected configure while unmapped (serial %u)\n", serial);
+		client->closed = true;
+		return;
+	}
 	xdg_surface_ack_configure(xdg_surface, serial);
 
 	/* Only the first configure starts the draw loop. Starting a second one
@@ -342,6 +361,10 @@ static void handle_xdg_surface_configure(void *data,
 		draw(client);
 		if (client->popup) {
 			create_popup(client);
+		}
+		if (client->unmap) {
+			puts("mapped");
+			fflush(stdout);
 		}
 	}
 }
@@ -372,11 +395,18 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener = {
  * looks like from the compositor's side. A flag rather than work in the
  * handler: the display is woken by the signal and the loop below does it. */
 static volatile sig_atomic_t retitle_requested = 0;
+static volatile sig_atomic_t unmap_toggle_requested = 0;
 
 static void handle_sigusr1(int sig)
 {
 	(void)sig;
 	retitle_requested = 1;
+}
+
+static void handle_sigusr2(int sig)
+{
+	(void)sig;
+	unmap_toggle_requested = 1;
 }
 
 int main(int argc, char *argv[])
@@ -405,7 +435,7 @@ int main(int argc, char *argv[])
 
 	/* Each mode is a separate flag, so a caller may ask for more than one
 	 * (a private run whose window both draws a popup and retitles). */
-	bool pulse = false, popup = false, retitle = false, split = false;
+	bool pulse = false, popup = false, retitle = false, split = false, unmap = false;
 	for (int i = 7; i < argc; i++) {
 		if (strcmp(argv[i], "pulse") == 0) {
 			pulse = true;
@@ -415,6 +445,8 @@ int main(int argc, char *argv[])
 			split = true;
 		} else if (strcmp(argv[i], "retitle") == 0) {
 			retitle = true;
+		} else if (strcmp(argv[i], "unmap") == 0) {
+			unmap = true;
 		} else {
 			fprintf(stderr, "unknown mode %s\n", argv[i]);
 			return 2;
@@ -431,6 +463,7 @@ int main(int argc, char *argv[])
 		.pulse = pulse,
 		.popup = popup,
 		.split = split,
+		.unmap = unmap,
 		.retitle = retitle,
 		.retitle_to = "viewport-capture-retitled",
 	};
@@ -450,6 +483,11 @@ int main(int argc, char *argv[])
 		struct sigaction action = { .sa_handler = handle_sigusr1 };
 		sigemptyset(&action.sa_mask);
 		sigaction(SIGUSR1, &action, NULL);
+	}
+	if (client.unmap) {
+		struct sigaction action = { .sa_handler = handle_sigusr2 };
+		sigemptyset(&action.sa_mask);
+		sigaction(SIGUSR2, &action, NULL);
 	}
 
 	struct wl_registry *registry = wl_display_get_registry(display);
@@ -493,6 +531,28 @@ int main(int argc, char *argv[])
 			wl_surface_commit(client.surface);
 			puts("retitled");
 			fflush(stdout);
+		}
+		if (unmap_toggle_requested) {
+			unmap_toggle_requested = 0;
+			if (!client.unmapped) {
+				client.unmapped = true;
+				client.drawing = false;
+				if (client.frame_callback != NULL) {
+					wl_callback_destroy(client.frame_callback);
+					client.frame_callback = NULL;
+				}
+				wl_surface_attach(client.surface, NULL, 0, 0);
+				wl_surface_commit(client.surface);
+				puts("unmapped");
+				fflush(stdout);
+			} else {
+				client.unmapped = false;
+				xdg_toplevel_set_app_id(client.xdg_toplevel, client.app_id);
+				xdg_toplevel_set_title(client.xdg_toplevel, client.app_id);
+				xdg_surface_set_window_geometry(client.xdg_surface,
+					client.margin, client.margin, client.width, client.height);
+				wl_surface_commit(client.surface);
+			}
 		}
 		/* Wait with a timeout rather than blocking inside
 		 * `wl_display_dispatch`: libwayland retries a signal-interrupted poll

@@ -632,6 +632,40 @@ impl View {
             }
         }
     }
+
+    /// Clear live mapping/placement state after an XDG toplevel unmaps via a
+    /// null-buffer commit, keeping its slot and root `Window` intact so a
+    /// later buffer commit re-maps cleanly.
+    pub fn reset_for_unmap(&mut self) {
+        self.mapped = false;
+        self.placed = false;
+        self.placed_at = None;
+        self.drawn_at = None;
+        self.redraw_asks = 0;
+        self.clip_mismatch_warned = false;
+        self.zero_opacity_at = None;
+        self.box_ = Box::new(0, 0, 0, 0);
+        self.visible = true;
+        self.minimized = false;
+        self.capture_allowed = true;
+        self.capture_resolved = false;
+        self.scale = 1.0;
+        self.clip = None;
+        self.content.clear();
+        self.frame = None;
+        self.floating = false;
+        self.square = false;
+        self.opacity = 1.0;
+        self.rule_opacity = 1.0;
+        self.rule_tearing = false;
+        self.rule_blur = false;
+        self.rule_idle_inhibit = false;
+        self.rule_confine_pointer = false;
+        self.rule_decorate = None;
+        self.last_mismatch = None;
+        self.foreign = None;
+        self.configured = None;
+    }
 }
 
 /// Where a key was last found in a list, remembered so the next lookup does

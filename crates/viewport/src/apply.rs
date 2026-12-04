@@ -199,8 +199,9 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             state.auto_hdr_pending = true;
             let window = view.window.clone();
             let placed = view.placed;
+            let mapped = view.mapped;
             if visible {
-                if placed {
+                if placed && mapped {
                     let location = (view.box_.x, view.box_.y);
                     state.space.map_element(window, location, false);
                     // Mapping stacks on top, which is wrong for a tiled window

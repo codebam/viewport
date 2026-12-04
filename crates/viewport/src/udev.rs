@@ -2544,7 +2544,7 @@ impl ViewportState {
         renderer: &mut R,
         id: OutputId,
         output: &smithay::output::Output,
-        frame: crate::render::Frame,
+        mut frame: crate::render::Frame,
         wants_tearing: bool,
         settled_for: Option<std::time::Duration>,
         start: std::time::Duration,
@@ -2670,10 +2670,14 @@ impl ViewportState {
         // bug gets written.
 
         // windowsOut: photograph any view that closed since the last frame and
-        // is owed a fade, now that a renderer is in hand. The window was drawn
-        // this frame still in the stack; its ghost takes over next frame at
-        // full opacity, so the close has no blink. See `crate::ghost`.
-        self.snapshot_closing_views::<R, <R as Captures>::Buffer>(renderer);
+        // is owed a fade, now that a renderer is in hand, then update this
+        // frame's ghost list so the ghost starts immediately with no blink.
+        if self.snapshot_closing_views::<R, <R as Captures>::Buffer>(renderer) {
+            let source = self.mirror_source(output);
+            if let Some(geometry) = self.space.output_geometry(&source) {
+                frame.ghosts = self.ghosts_for(geometry, frame.scale);
+            }
+        }
         let elements = crate::render::build(&frame, renderer);
 
         // Which views this pass carries. A submitted frame is the only proof a

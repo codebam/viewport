@@ -344,6 +344,9 @@ pub(super) fn view_layout(
     let Some(view) = state.views.get(layout.id) else {
         return;
     };
+    if !view.mapped {
+        return;
+    }
     let Some(mut resolved) = layout.resolve(view.box_) else {
         // A degenerate box is dropped without an error, as in the C build.
         return;
@@ -500,14 +503,37 @@ pub(super) fn view_layout(
         state.notify(&viewport_ipc::Event::ViewConfigured { id, width, height });
     }
 
-    // Only when the size actually changed. Every configure is a round trip and
-    // the shell resends the rectangle on every frame of an animation, so
-    // configuring each time would make a move as expensive as a resize.
-    if resize {
+    // Sync tiled states so clients (e.g. terminals with cell snapping or CSD)
+    // know whether the shell tiled or floated them, and configure on resize or
+    // tiled state transition while still skipping steady animation moves.
+    let tiled = !layout.floating;
+    let tiled_changed = toplevel.as_ref().is_some_and(|toplevel| {
+        toplevel.with_pending_state(|pending| {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+            let mut changed = false;
+            for state in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                changed |= if tiled {
+                    pending.states.set(state)
+                } else {
+                    pending.states.unset(state)
+                };
+            }
+            changed
+        })
+    });
+
+    if resize || tiled_changed {
         if let Some(toplevel) = toplevel {
-            toplevel.with_pending_state(|pending| {
-                pending.size = Some((width, height).into());
-            });
+            if resize {
+                toplevel.with_pending_state(|pending| {
+                    pending.size = Some((width, height).into());
+                });
+            }
             toplevel.send_pending_configure();
         }
     }
@@ -677,7 +703,11 @@ pub fn focus_view(state: &mut ViewportState, id: u32) {
     // Activation is also restore. This covers shell taskbars, foreign
     // toplevels, and direct IPC with one rule rather than leaving a focused
     // surface omitted from layout.
-    if state.view_is_minimized(id) {
+    if state
+        .views
+        .get(id)
+        .is_some_and(|view| view.mapped && view.minimized)
+    {
         if !set_view_minimized(state, id, false) {
             return;
         }
@@ -689,6 +719,7 @@ pub fn focus_view(state: &mut ViewportState, id: u32) {
     let Some(focus) = state
         .views
         .get(id)
+        .filter(|view| view.mapped)
         .and_then(|view| crate::keyboard_focus::KeyboardFocus::for_window(&view.window))
     else {
         return;

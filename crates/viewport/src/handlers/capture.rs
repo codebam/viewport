@@ -183,11 +183,10 @@ impl smithay::wayland::image_copy_capture::ImageCopyCaptureHandler for ViewportS
             // composited at. Not the screen's, and not turned by the screen's
             // transform: a window is not rotated by the monitor it is on.
             crate::state::CaptureTarget::Window(id) => {
-                let view = self.views.get(id)?;
-                let geometry = self.space.element_geometry(&view.window)?;
+                let geometry = self.window_capture_geometry(id)?;
                 (
                     format!("view {id}"),
-                    (geometry.size.w.max(1), geometry.size.h.max(1)).into(),
+                    (geometry.size.w, geometry.size.h).into(),
                 )
             }
         };

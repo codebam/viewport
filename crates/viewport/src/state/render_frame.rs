@@ -363,6 +363,9 @@ impl ViewportState {
                     .wl_surface()
                     .as_deref()
                     .and_then(|surface| self.views.find_by_surface(surface));
+                if layout.is_empty() || view.is_some_and(|v| !v.mapped) {
+                    return None;
+                }
                 let logical_clip = view.and_then(|view| view.clip).map(|clip| {
                     Rectangle::<i32, Logical>::new(
                         (clip.x, clip.y).into(),
@@ -1109,5 +1112,10 @@ mod frame_tests {
             scaled,
             Rectangle::<i32, Physical>::new((100, 100).into(), (200, 100).into())
         );
+
+        // An unmapped or zero-size layer surface has an empty tree and must
+        // not produce a padded 2x2 redaction rectangle.
+        let empty = placed_layer_bounds((50, 50).into(), Rectangle::default(), 2.0);
+        assert!(empty.is_empty());
     }
 }
