@@ -322,6 +322,25 @@ check('and nothing above threw', true);
   check('valid hole restores view.layout after retraction',
     sent.filter((m) => m.type === 'view.layout' && m.id === 3).length === 1);
 
+  /* Fractional DPR edge-snapping and -0 / i32 clamping. */
+  activeHole.getBoundingClientRect = () => ({ left: 0.4, top: -0.3, width: 100.4, height: 100.2 });
+  sent.length = 0;
+  fireResize();
+  const snappedKiosk = lastOf('view.layout', 3);
+  check('fractional kiosk hole edge-snaps width without -0',
+    snappedKiosk && snappedKiosk.x === 0 && snappedKiosk.y === 0
+    && !Object.is(snappedKiosk.y, -0)
+    && snappedKiosk.width === 101 && snappedKiosk.height === 100);
+
+  activeHole.getBoundingClientRect = () => ({ left: 2147483600, top: 0, width: 200, height: 100 });
+  sent.length = 0;
+  fireResize();
+  const clampedKiosk = lastOf('view.layout', 3);
+  check('near-i32::MAX kiosk hole clamps right edge inside i32 bounds',
+    clampedKiosk && clampedKiosk.x === 2147483600
+    && clampedKiosk.x + clampedKiosk.width <= 2147483647 && clampedKiosk.width === 47);
+
+  activeHole.getBoundingClientRect = origRect;
   emit({ type: 'view.removed', id: 3 });
   emit({ type: 'view.removed', id: 5 });
   sent.length = 0;

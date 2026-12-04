@@ -652,6 +652,9 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      Exported so a test can hand it a rect off the pixel grid — the browser
      produces those constantly and this harness's stubs never would. */
   + ' reportGeometryForTest: reportGeometry,'
+  + ' sendForTest: send,'
+  + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
+  + ' liftedFrameRectForTest: typeof liftedFrameRect !== "undefined" ? liftedFrameRect : undefined,'
   + ' overlayRectForTest: typeof overlayRect !== "undefined" ? overlayRect : undefined,'
   /* What the weather widget draws for a forecast, which is the one part of
      that widget reachable without a network: the fetch is stubbed nowhere and
@@ -12188,6 +12191,180 @@ emit({ type: 'view.removed', id: 4 });
     emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
     emit({ type: 'view.removed', id: 1967 });
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+  }
+
+  {
+    /* Unit 3 hardening: subpixel edge-snapping, -0 normalization, NaN/Infinity/i32
+     * coordinate guards across layouts/overlays/canvas/tray/calendar, and floating
+     * keepAspectRatio bounds. */
+    const sh = globalThis.__shell;
+
+    /* 3a. Edge-snapped overlayRect and intersectClipRect avoid 1px overlap/gap
+     * and normalize -0 -> +0 across fractional DPR measurements. */
+    const ov1 = { hidden: false, isConnected: true, getBoundingClientRect: () => ({ left: 0.4, top: -0.4, width: 100.4, height: 50.2 }) };
+    const ov2 = { hidden: false, isConnected: true, getBoundingClientRect: () => ({ left: 100.8, top: 0, width: 100.4, height: 50.2 }) };
+    const r1 = sh.overlayRectForTest(ov1);
+    const r2 = sh.overlayRectForTest(ov2);
+    check('overlayRect edge-snaps adjacent fractional rects with zero overlap/gap and no -0',
+      r1 && r2 && r1.x + r1.width === r2.x && !Object.is(r1.y, -0) && r1.y === 0);
+
+    const scaledClip = sh.intersectClipRectForTest(
+      { left: 10, top: 20, right: 210, bottom: 220 },
+      { x: 10, y: 20, width: 400, height: 400 },
+      0.5,
+      { left: 10.2, top: 20.2, right: 160.4, bottom: 170.4 },
+    );
+    check('intersectClipRect edge-snaps scaled bounds cleanly with no -0',
+      scaledClip && scaledClip.x === 12 && scaledClip.y === 22
+      && scaledClip.width === 298 && scaledClip.height === 298
+      && !Object.is(scaledClip.x, -0));
+
+    /* 3b. Extreme i32 overflow values clamp cleanly in overlayRect and canvasDragBy. */
+    const ovHuge = { hidden: false, isConnected: true, getBoundingClientRect: () => ({ left: 1e12, top: -1e12, width: 100, height: 40 }) };
+    const rHuge = sh.overlayRectForTest(ovHuge);
+    check('overlayRect rejects overflowing i32 zero-span edge clamp cleanly',
+      rHuge === null || (Number.isInteger(rHuge.x) && rHuge.x <= 2147483647 && rHuge.y >= -2147483648));
+
+    const ovSpan = { hidden: false, isConnected: true, getBoundingClientRect: () => ({ left: 2147483600, top: -0.2, width: 100, height: 40 }) };
+    const rSpan = sh.overlayRectForTest(ovSpan);
+    check('overlayRect clamps near i32::MAX without overflowing i32 or emitting -0',
+      rSpan && rSpan.x === 2147483600 && rSpan.x + rSpan.width <= 2147483647 && !Object.is(rSpan.y, -0));
+
+    /* 3c. Matrix & solar kernels reject NaN/negative bounds and normalize -0 / fractional screens. */
+    const mRes = sh.matrixForTest.calculate(
+      [1, 2, 3],
+      { x: -0, y: 0.4, width: 1000.4, height: 600.4 },
+      { gap: Number.NaN, minSlotHeight: -5 },
+    );
+    check('matrix calculate guards NaN/negative options, normalizes -0, and aligns column edge',
+      mRes.length === 3 && !Object.is(mRes[0].x, -0)
+      && mRes[1].x + mRes[1].width === 1000
+      && Number.isInteger(mRes[2].height) && mRes[2].height >= 1);
+
+    const sInvalid = sh.solarForTest.placements({
+      ids: [1, 2], sun: 1, area: { x: 0, y: 0, width: Number.NaN, height: 500 },
+    });
+    const sFrac = sh.solarForTest.placements({
+      ids: [1, 2], sun: 1, area: { x: -0, y: 0.4, width: 1000.4, height: 600.4 },
+    });
+    check('solar placements reject NaN areas and produce finite positive integer rects',
+      sInvalid.here.length === 0 && sFrac.here.length === 2
+      && sFrac.here.every((p) => Number.isInteger(p.x) && Number.isInteger(p.y)
+        && p.width >= 1 && p.height >= 1 && !Object.is(p.x, -0)));
+
+    /* 3d. Floating keep_aspect_ratio preserves both minWidth and minHeight and integer dims,
+     * and zero outputs cleanly close open tray menus / reject non-finite tray coords. */
+    emit({
+      type: 'config',
+      layout: 'tiling',
+      rules: [...HARNESS_RULES, { app_id: 'aspect-box', floating: true, keep_aspect_ratio: true, min_width: 200, min_height: 150 }],
+    });
+    emit({
+      type: 'view.added', id: 1970, title: 'aspect-box', app_id: 'aspect-box',
+      tag: null, output: 'DP-1', min_width: 200, min_height: 150,
+      floating: true, minimized: false, width: 400, height: 300,
+    });
+    emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1970', '-500', '0', 'right'] });
+    const flAspect = sh.floatingForTest(1970);
+    check('floating keep_aspect_ratio honors both minWidth/minHeight and integer dimensions',
+      flAspect && Number.isInteger(flAspect.width) && Number.isInteger(flAspect.height)
+      && flAspect.width >= 200 && flAspect.height >= 150);
+    emit({ type: 'view.removed', id: 1970 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+    emit({ type: 'tray.menu', id: 'bad-tray', x: Number.NaN, y: 30, items: [{ id: 'a', label: 'A' }] });
+    check('tray.menu with NaN coordinates does not open trayMenuEl',
+      sh.trayMenuEl.hidden === true);
+
+    emit({ type: 'tray.menu', id: 'good-tray', x: 100, y: 30, items: [{ id: 'a', label: 'A' }] });
+    const trayWasOpen = sh.trayMenuEl.hidden === false;
+    emit({ type: 'output.layout', outputs: [] });
+    check('losing all outputs closes open trayMenuEl cleanly',
+      trayWasOpen && sh.trayMenuEl.hidden === true);
+    emit({
+      type: 'output.layout',
+      outputs: [{
+        name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true,
+      }],
+    });
+
+    /* 3e. send() allows zero-size screencast.rect clear messages, rejects bad scale,
+     * and clamps/normalizes view.opacity and view.opacity_rule. */
+    const atWire = sent.length;
+    sh.sendForTest({ type: 'screencast.rect', x: -0, y: 0, width: 0, height: 0 });
+    sh.sendForTest({ type: 'view.layout', id: 1, x: 0, y: 0, width: 100, height: 100, scale: 0 });
+    sh.sendForTest({ type: 'view.layout', id: 1, x: 0, y: 0, width: 100, height: 100, scale: Number.NaN });
+    sh.sendForTest({ type: 'view.opacity', id: 1, opacity: -0 });
+    sh.sendForTest({ type: 'view.opacity', id: 1, opacity: 1.5 });
+    sh.sendForTest({ type: 'view.opacity_rule', id: 1, opacity: -0.2 });
+    const wireSent = sent.slice(atWire);
+    const scClear = wireSent.find((m) => m.type === 'screencast.rect');
+    const opMsgs = wireSent.filter((m) => m.type === 'view.opacity');
+    check('send preserves zero screencast.rect clear, drops bad scale, and normalizes opacities',
+      scClear && scClear.width === 0 && scClear.height === 0 && !Object.is(scClear.x, -0)
+      && !wireSent.some((m) => m.type === 'view.layout')
+      && opMsgs.length === 2 && !Object.is(opMsgs[0].opacity, -0) && opMsgs[1].opacity === 1
+      && !wireSent.some((m) => m.type === 'view.opacity_rule'));
+
+    /* 3f. Floating window in overview must not emit lifted frame or floating=true. */
+    emit({
+      type: 'view.added', id: 1971, title: 'ov-float', app_id: 'ov-float',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: true, minimized: false, width: 400, height: 300,
+    });
+    const atOv = sent.length;
+    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    const ovLayout = [...sent.slice(atOv)].reverse()
+      .find((m) => m.type === 'view.layout' && m.id === 1971);
+    check('overview suppresses lifted frame and floating=true for scaled floating views',
+      Boolean(ovLayout) && ovLayout.frame === undefined && ovLayout.floating !== true);
+    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    emit({ type: 'view.removed', id: 1971 });
+
+    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; 0 outputs closes calendar cleanly. */
+    emit({
+      type: 'output.layout',
+      outputs: [
+        {
+          name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+          usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+          scale: 1, transform: 'normal', modes: [], enabled: true,
+        },
+        {
+          name: 'DP-2', x: 1920, y: 0, width: 1280, height: 720,
+          usable_x: 1920, usable_y: 30, usable_width: 1280, usable_height: 690,
+          scale: 1, transform: 'normal', modes: [], enabled: true,
+        },
+      ],
+    });
+    emit({ type: 'tray.menu', id: 'dp2-tray', x: 2050, y: 30, items: [{ id: 'x', label: 'X' }] });
+    const trayOnDp2 = sh.trayMenuEl.hidden === false;
+    emit({
+      type: 'output.layout',
+      outputs: [{
+        name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true,
+      }],
+    });
+    check('unplugging the monitor trayMenuEl opened on closes trayMenuEl cleanly',
+      trayOnDp2 && sh.trayMenuEl.hidden === true);
+
+    emit({ type: 'shell.command', command: 'calendar', args: [] });
+    const calOpened = sh.calendarEl.hidden === false;
+    emit({ type: 'output.layout', outputs: [] });
+    check('zero outputs closes open calendar via closeCalendar cleanly',
+      calOpened && sh.calendarEl.hidden === true && sh.calendarEl.children.length === 0);
+    emit({
+      type: 'output.layout',
+      outputs: [{
+        name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true,
+      }],
+    });
   }
 
   check('teardown clean', process.exitCode !== 1);

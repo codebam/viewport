@@ -53,6 +53,10 @@ function windowsAreaOf(workspace) {
   if (!output) return null;
 
   const rect = measureOf(output.windowsEl);
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return null;
+  }
   return {
     left: rect.left, top: rect.top,
     right: rect.left + rect.width, bottom: rect.top + rect.height,
@@ -69,10 +73,15 @@ function windowsAreaOf(workspace) {
 function windowsContentAreaOf(workspace) {
   const area = windowsAreaOf(workspace);
   if (!area) return null;
-  const pad = edgeGapPx(workspace);
+  const rawPad = edgeGapPx(workspace);
+  const pad = Number.isFinite(rawPad) ? Math.max(0, rawPad) : 0;
+  const left = area.left + pad;
+  const top = area.top + pad;
   return {
-    left: area.left + pad, top: area.top + pad,
-    right: area.right - pad, bottom: area.bottom - pad,
+    left,
+    top,
+    right: Math.max(left, area.right - pad),
+    bottom: Math.max(top, area.bottom - pad),
   };
 }
 
@@ -136,17 +145,28 @@ function clipAreaFor(id, view) {
  * anything to the client's buffer. Measured against the inset rect and
  * inwards again at the output edge so a clip never hands back overhang. */
 function intersectClipRect(inset, box, scale, area) {
-  if (!area) return null;
+  if (!area || !Number.isFinite(area.left) || !Number.isFinite(area.top)
+      || !Number.isFinite(area.right) || !Number.isFinite(area.bottom)
+      || !Number.isFinite(scale) || scale <= 0) {
+    return null;
+  }
   const left = Math.max(inset.left, Math.ceil(area.left));
   const top = Math.max(inset.top, Math.ceil(area.top));
   const right = Math.min(inset.right, Math.floor(area.right));
   const bottom = Math.min(inset.bottom, Math.floor(area.bottom));
+  const x = snapI32(box.x + (left - inset.left) / scale);
+  const y = snapI32(box.y + (top - inset.top) / scale);
+  const clipRight = snapI32(box.x + (right - inset.left) / scale);
+  const clipBottom = snapI32(box.y + (bottom - inset.top) / scale);
+  if (x === null || y === null || clipRight === null || clipBottom === null) {
+    return null;
+  }
 
   return {
-    x: Math.round(box.x + (left - inset.left) / scale),
-    y: Math.round(box.y + (top - inset.top) / scale),
-    width: Math.max(0, Math.round((right - left) / scale)),
-    height: Math.max(0, Math.round((bottom - top) / scale)),
+    x,
+    y,
+    width: Math.max(0, clipRight - x),
+    height: Math.max(0, clipBottom - y),
   };
 }
 
@@ -161,18 +181,24 @@ function intersectClipRect(inset, box, scale, area) {
  * would lift that monitor's desktop pixels above its own windows. */
 function liftedFrameRect(view, area) {
   const frameEl = view.el ? measureOf(view.el) : null;
-  if (!frameEl) return null;
-  const frame = {
-    x: Math.round(frameEl.left),
-    y: Math.round(frameEl.top),
-    width: Math.round(frameEl.width),
-    height: Math.round(frameEl.height),
-  };
+  if (!frameEl || !Number.isFinite(frameEl.left) || !Number.isFinite(frameEl.top)
+      || !Number.isFinite(frameEl.width) || !Number.isFinite(frameEl.height)) {
+    return null;
+  }
+  const frame = edgeSnapRect(frameEl.left, frameEl.top, frameEl.width, frameEl.height);
+  if (!frame) return null;
   if (!area) return frame;
-  const left = Math.max(frame.x, Math.round(area.left));
-  const top = Math.max(frame.y, Math.round(area.top));
-  const right = Math.min(frame.x + frame.width, Math.round(area.right));
-  const bottom = Math.min(frame.y + frame.height, Math.round(area.bottom));
+  const areaLeft = snapI32(area.left);
+  const areaTop = snapI32(area.top);
+  const areaRight = snapI32(area.right);
+  const areaBottom = snapI32(area.bottom);
+  if (areaLeft === null || areaTop === null || areaRight === null || areaBottom === null) {
+    return frame;
+  }
+  const left = Math.max(frame.x, areaLeft);
+  const top = Math.max(frame.y, areaTop);
+  const right = Math.min(frame.x + frame.width, areaRight);
+  const bottom = Math.min(frame.y + frame.height, areaBottom);
   return right > left && bottom > top
     ? { x: left, y: top, width: right - left, height: bottom - top }
     : null;
@@ -249,20 +275,23 @@ function reportGeometry(id) {
   /* Whole device pixels *inside* the measured rect (rounding inwards so the
      client never covers a 1px frame border); sizes stay divided by scale. */
   const inset = {
-    left: Math.ceil(rect.left),
-    top: Math.ceil(rect.top),
-    right: Math.floor(rect.left + rect.width),
-    bottom: Math.floor(rect.top + rect.height),
+    left: snapI32(Math.ceil(rect.left)),
+    top: snapI32(Math.ceil(rect.top)),
+    right: snapI32(Math.floor(rect.left + rect.width)),
+    bottom: snapI32(Math.floor(rect.top + rect.height)),
   };
+  if (inset.left === null || inset.top === null
+      || inset.right === null || inset.bottom === null) {
+    return retractVisibleOnce(id, view, 'overflow-rect');
+  }
   const box = {
     x: inset.left,
     y: inset.top,
-    width: Math.round((inset.right - inset.left) / scale),
-    height: Math.round((inset.bottom - inset.top) / scale),
+    width: snapI32((inset.right - inset.left) / scale),
+    height: snapI32((inset.bottom - inset.top) / scale),
   };
 
-  if (!Number.isFinite(box.x) || !Number.isFinite(box.y)
-      || !Number.isFinite(box.width) || !Number.isFinite(box.height)
+  if (box.width === null || box.height === null
       || box.width <= 0 || box.height <= 0) {
     return retractVisibleOnce(id, view, 'zero-rect');
   }
@@ -273,8 +302,8 @@ function reportGeometry(id) {
      fullscreen tiled game is not left behind floating windows). A fullscreen
      window paints no border, so it never lifts a shell frame. */
   const fullscreen = !overviewActive && isFullscreen(id);
-  const lifted = isFloating(id) || view.solar?.lift === true
-    || view.canvas?.lift === true;
+  const lifted = !overviewActive && (isFloating(id) || view.solar?.lift === true
+    || view.canvas?.lift === true);
   const area = clipAreaFor(id, view);
   const clip = intersectClipRect(inset, box, scale, area);
   const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;

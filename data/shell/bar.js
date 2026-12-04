@@ -392,9 +392,27 @@ function syncTray(output) {
  * that rectangle would be drawn behind the window it is meant to be over. An
  * accordion has one rectangle by construction.
  */
+let trayMenuCoords = null;
+
+function positionTrayMenuAt(x, y, bounds) {
+  const width = 240;
+  const left = snapI32(Math.max(bounds.left, Math.min(x, bounds.right - width))) ?? 0;
+  const top = snapI32(y) ?? 0;
+  const maxHeight = Math.max(120, Math.round(bounds.bottom - top - 8));
+  trayMenuEl.style.left = `${left}px`;
+  trayMenuEl.style.top = `${top}px`;
+  trayMenuEl.style.width = `${width}px`;
+  trayMenuEl.style.maxHeight = `${maxHeight}px`;
+}
+
 function showTrayMenu(message) {
+  if (!message || !Number.isFinite(message.x) || !Number.isFinite(message.y)
+      || outputs.size === 0) {
+    return;
+  }
   const reopening = trayMenuOpen === message.id;
   trayMenuOpen = message.id;
+  trayMenuCoords = { x: message.x, y: message.y };
   trayMenuEl.replaceChildren();
   trayMenuEl.hidden = false;
 
@@ -410,13 +428,8 @@ function showTrayMenu(message) {
      the rightmost icon on the bar would otherwise run off the edge, and the
      compositor draws exactly the rectangle it is given — including the part
      that is not on any monitor. */
-  const width = 240;
   const bounds = outputBoundsAt(message.x, message.y);
-  const left = Math.max(bounds.left, Math.min(message.x, bounds.right - width));
-  trayMenuEl.style.left = `${Math.round(left)}px`;
-  trayMenuEl.style.top = `${Math.round(message.y)}px`;
-  trayMenuEl.style.width = `${width}px`;
-  trayMenuEl.style.maxHeight = `${Math.max(120, bounds.bottom - message.y - 8)}px`;
+  positionTrayMenuAt(message.x, message.y, bounds);
 
   /* The keyboard, and the arrows to steer with it. A menu is the one surface
      here that is nothing but rows, and it was the one with no way to choose
@@ -435,17 +448,35 @@ function showTrayMenu(message) {
 /* The output the click landed on, in layout coordinates, so a menu can be
  * kept on the monitor it was opened from. Falls back to the whole page, which
  * is what a click at a position no output claims would have got anyway. */
-function outputBoundsAt(x, y) {
+function liveOutputBoundsAt(x, y) {
   for (const [, output] of outputs) {
     const rect = output.el?.getBoundingClientRect?.();
-    if (!rect) continue;
+    if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
+        || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+      continue;
+    }
     const right = rect.left + rect.width;
     const bottom = rect.top + rect.height;
     if (x >= rect.left && x < right && y >= rect.top && y < bottom) {
       return { left: rect.left, top: rect.top, right, bottom };
     }
   }
-  return { left: 0, top: 0, right: 1e6, bottom: 1e6 };
+  return null;
+}
+
+function outputBoundsAt(x, y) {
+  return liveOutputBoundsAt(x, y) ?? { left: 0, top: 0, right: 1e6, bottom: 1e6 };
+}
+
+function redockTrayMenu() {
+  if (trayMenuOpen === null || trayMenuEl.hidden || !trayMenuCoords) return;
+  const bounds = liveOutputBoundsAt(trayMenuCoords.x, trayMenuCoords.y);
+  if (!bounds) {
+    closeTrayMenu();
+    return;
+  }
+  positionTrayMenuAt(trayMenuCoords.x, trayMenuCoords.y, bounds);
+  setOverlay('tray-menu', trayMenuEl);
 }
 
 /* One level of rows, and everything under it, indented.
@@ -550,6 +581,7 @@ function closeTrayMenu(notify = true) {
   if (trayMenuOpen === null) return;
   if (notify) send({ type: 'tray.menu.closed', id: trayMenuOpen });
   trayMenuOpen = null;
+  trayMenuCoords = null;
   keyNavClose('tray-menu');
   trayMenuEl.replaceChildren();
   trayMenuEl.hidden = true;
@@ -569,16 +601,19 @@ function wireTrayItem(el) {
     const item = el._tray;
     if (!item) return;
     const rect = el.getBoundingClientRect();
+    const x = snapI32(rect?.left);
+    const y = snapI32((rect?.top ?? NaN) + (rect?.height ?? NaN));
+    if (x === null || y === null) return;
     send({
       type: 'tray.activate',
       id: item.id,
       button,
-      x: Math.round(rect.left),
+      x,
       /* The bottom edge, added rather than read: `bottom` is a live rect's
          own field and every measurement in this shell goes through top and
          height, which is what the geometry the compositor is sent is made
          of. */
-      y: Math.round(rect.top + rect.height),
+      y,
     });
   };
 

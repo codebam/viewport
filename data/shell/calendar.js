@@ -607,9 +607,13 @@ function renderCalendar() {
  * being flipped above the bar, because the height is not known until the grid
  * has been laid out and a rectangle has to be reported now. */
 function positionCalendar() {
-  const rect = calendarAnchor?.getBoundingClientRect?.();
+  const rawRect = calendarAnchor?.isConnected !== false
+    ? calendarAnchor?.getBoundingClientRect?.() : null;
+  const rect = rawRect && Number.isFinite(rawRect.left) && Number.isFinite(rawRect.top)
+      && Number.isFinite(rawRect.width) && Number.isFinite(rawRect.height)
+    ? rawRect : null;
   const output = outputs.get(activeOutputName());
-  const fallback = output?.rect
+  const fallback = output?.rect && Number.isFinite(output.rect.x) && Number.isFinite(output.rect.y)
     ? { left: output.rect.x, top: output.rect.y, width: 0, height: 28 }
     : { left: 0, top: 0, width: 0, height: 28 };
   const at = rect ?? fallback;
@@ -619,14 +623,14 @@ function positionCalendar() {
      narrow thing at the end of the bar, and a panel four times its width
      hanging off one of its corners looks like it belongs to something else. */
   const wanted = at.left + at.width / 2 - CALENDAR_WIDTH / 2;
-  const left = Math.max(bounds.left + 4,
-    Math.min(wanted, bounds.right - CALENDAR_WIDTH - 4));
-  const top = at.top + at.height + 4;
+  const left = snapI32(Math.max(bounds.left + 4,
+    Math.min(wanted, bounds.right - CALENDAR_WIDTH - 4))) ?? 0;
+  const top = snapI32(at.top + at.height + 4) ?? 0;
 
-  calendarEl.style.left = `${Math.round(left)}px`;
-  calendarEl.style.top = `${Math.round(top)}px`;
+  calendarEl.style.left = `${left}px`;
+  calendarEl.style.top = `${top}px`;
   calendarEl.style.width = `${CALENDAR_WIDTH}px`;
-  calendarEl.style.maxHeight = `${Math.max(160, bounds.bottom - top - 8)}px`;
+  calendarEl.style.maxHeight = `${Math.max(160, Math.round(bounds.bottom - top - 8))}px`;
 }
 
 /* The month being looked at, with an arrow either side of it. */

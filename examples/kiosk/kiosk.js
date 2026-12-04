@@ -173,6 +173,15 @@ function retractViewOnce(id) {
   }
 }
 
+const KIOSK_I32_MIN = -2147483648;
+const KIOSK_I32_MAX = 2147483647;
+
+function snapKioskI32(value) {
+  if (!Number.isFinite(value)) return null;
+  const clamped = Math.max(KIOSK_I32_MIN, Math.min(KIOSK_I32_MAX, Math.round(value)));
+  return clamped === 0 ? 0 : clamped;
+}
+
 function reportHole(id, holeEl) {
   if (id == null || (id !== appView && !dialogs.has(id))) return;
   if (!holeEl || holeEl.hidden || holeEl.isConnected === false) {
@@ -185,11 +194,19 @@ function reportHole(id, holeEl) {
     retractViewOnce(id);
     return;
   }
+  const x = snapKioskI32(rect.left);
+  const y = snapKioskI32(rect.top);
+  const right = snapKioskI32(rect.left + rect.width);
+  const bottom = snapKioskI32(rect.top + rect.height);
+  if (x === null || y === null || right === null || bottom === null) {
+    retractViewOnce(id);
+    return;
+  }
   const box = {
-    x: Math.round(rect.left),
-    y: Math.round(rect.top),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height),
+    x,
+    y,
+    width: snapKioskI32(right - x) ?? 0,
+    height: snapKioskI32(bottom - y) ?? 0,
   };
 
   if (box.width <= 0 || box.height <= 0) {

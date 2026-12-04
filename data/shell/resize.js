@@ -353,12 +353,22 @@ function resizeByDelta(id, dx, dy, edge) {
       const ratio = floating.width / floating.height;
       if (Math.abs(width - floating.width) >= Math.abs(height - floating.height)) {
         height = width / ratio;
+        if (height < minHeight) {
+          height = minHeight;
+          width = height * ratio;
+        }
       } else {
         width = height * ratio;
+        if (width < minWidth) {
+          width = minWidth;
+          height = width / ratio;
+        }
       }
     }
-    if (west) floating.x += floating.width - width;
-    if (north) floating.y += floating.height - height;
+    width = Math.max(1, snapI32(width) ?? floating.width);
+    height = Math.max(1, snapI32(height) ?? floating.height);
+    if (west) floating.x = snapI32(floating.x + (floating.width - width)) ?? floating.x;
+    if (north) floating.y = snapI32(floating.y + (floating.height - height)) ?? floating.y;
     floating.width = width;
     floating.height = height;
     gestureRelayout();

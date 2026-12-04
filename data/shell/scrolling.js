@@ -116,8 +116,8 @@ function singleWindowOn(workspace) {
    the outer gap, so a lone window does not sit far from its own screen edge. */
 function edgeGapPx(workspace) {
   const smart = workspaceRule(workspace).gaps?.smart ?? gapsSmart;
-  if (smart && singleWindowOn(workspace)) return gapOuterPx(workspace);
-  return gapPx(workspace) + gapOuterPx(workspace);
+  if (smart && singleWindowOn(workspace)) return Math.max(0, gapOuterPx(workspace));
+  return Math.max(0, gapPx(workspace) + gapOuterPx(workspace));
 }
 
 const COLUMN_HEIGHTS = [1 / 3, 1 / 2, 2 / 3, 1];
@@ -137,8 +137,14 @@ function renderStrip(root, output, area = null) {
        — it overflowed the right edge and never sat centred. The strip lives
        inside the padding, so that is what it has to be measured against. */
     const rect = output.windowsEl.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+      return strip;
+    }
     const pad = edgeGapPx(output.workspace);
     area = { width: rect.width - pad * 2, height: rect.height - pad * 2 };
+  }
+  if (!Number.isFinite(area.width) || !Number.isFinite(area.height)) {
+    return strip;
   }
   const columns = root.children.filter(hasLayoutView);
 
@@ -152,13 +158,15 @@ function renderStrip(root, output, area = null) {
      — the windows visibly shift when switching between two halves that ought
      to sit still. Taking (N-1) gaps and spreading them across N columns makes
      fractions that sum to 1 fill the width exactly. */
-  const innerGap = gapPx(output.workspace);
+  const innerGap = Math.max(0, gapPx(output.workspace));
   const share = columns.length > 1
     ? innerGap * (columns.length - 1) / columns.length : 0;
 
   columns.forEach((column, i) => {
+    const colWeight = Number.isFinite(column.width) && column.width > 0
+      ? column.width : 1 / 2;
     const width = Math.max(1,
-      Math.round(area.width * (column.width ?? 1 / 2) - share));
+      Math.round(area.width * colWeight - share));
 
     if (i > 0) {
       /* Grabbable edge, same as between tiled windows. It drags the column to

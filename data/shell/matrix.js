@@ -160,14 +160,18 @@ function matrixOrderOf(workspace) {
  * to put the second window somewhere, and a slot smaller than the bound is a
  * better answer than a window that vanishes. */
 function matrixCapacity(height, gap = MATRIX.gap, minimum = MATRIX.minSlotHeight) {
+  if (!Number.isFinite(height) || height <= 0) return 1;
+  const safeGap = Number.isFinite(gap) ? Math.max(0, gap) : MATRIX.gap;
+  const safeMin = Number.isFinite(minimum) && minimum >= 1
+    ? minimum : Math.max(1, MATRIX.minSlotHeight);
   let capacity = 0;
   let remaining = height;
-  while (remaining >= minimum) {
+  while (remaining >= safeMin) {
     capacity++;
     /* What this slot would keep if it split rather than taking the rest. */
-    const half = Math.round((remaining - gap) / 2);
-    if (half < minimum) break;
-    remaining -= half + gap;
+    const half = Math.round((remaining - safeGap) / 2);
+    if (half < safeMin || half >= remaining) break;
+    remaining -= half + safeGap;
   }
   return Math.max(1, capacity);
 }
@@ -188,14 +192,18 @@ function matrixCapacity(height, gap = MATRIX.gap, minimum = MATRIX.minSlotHeight
  * zeroing it is what lets it animate out from under the stack when it is
  * focused again instead of appearing from the origin. */
 function matrixGeometry(id, tier, slot, rect, hidden = false) {
+  const x = snapI32(rect.x) ?? 0;
+  const y = snapI32(rect.y) ?? 0;
+  const width = Math.max(1, snapI32(rect.width) ?? 1);
+  const height = Math.max(1, snapI32(rect.height) ?? 1);
   return {
     id,
     tier,
     slot,
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    width: Math.max(1, Math.round(rect.width)),
-    height: Math.max(1, Math.round(rect.height)),
+    x,
+    y,
+    width,
+    height,
     hidden,
   };
 }
@@ -213,21 +221,38 @@ function matrixGeometry(id, tier, slot, rect, hidden = false) {
 function calculateLayout(windows, screen, options = {}) {
   const out = [];
   if (!Array.isArray(windows) || windows.length === 0) return out;
-  if (!screen || !(screen.width > 0) || !(screen.height > 0)) return out;
+  if (!screen || !Number.isFinite(screen.width) || !Number.isFinite(screen.height)
+      || screen.width <= 0 || screen.height <= 0) {
+    return out;
+  }
+  const rawX = screen.x === undefined ? 0 : screen.x;
+  const rawY = screen.y === undefined ? 0 : screen.y;
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return out;
 
   const ids = windows.map((w) => (w !== null && typeof w === 'object' ? w.id : w));
-  const ratio = options.primaryRatio ?? MATRIX.primaryRatio;
-  const gap = options.gap ?? MATRIX.gap;
-  const minimum = options.minSlotHeight ?? MATRIX.minSlotHeight;
+  const rawRatio = options.primaryRatio ?? MATRIX.primaryRatio;
+  const ratio = Number.isFinite(rawRatio) && rawRatio > 0 && rawRatio < 1
+    ? rawRatio : MATRIX.primaryRatio;
+  const rawGap = options.gap ?? MATRIX.gap;
+  const gap = Number.isFinite(rawGap) ? Math.max(0, Math.round(rawGap)) : MATRIX.gap;
+  const rawMinimum = options.minSlotHeight ?? MATRIX.minSlotHeight;
+  const minimum = Number.isFinite(rawMinimum) && rawMinimum >= 1
+    ? rawMinimum : Math.max(1, MATRIX.minSlotHeight);
 
-  const x = screen.x ?? 0;
-  const y = screen.y ?? 0;
+  const snappedScreen = edgeSnapRect(rawX, rawY, screen.width, screen.height);
+  if (!snappedScreen || snappedScreen.width <= 0 || snappedScreen.height <= 0) {
+    return out;
+  }
+  const x = snappedScreen.x;
+  const y = snappedScreen.y;
+  const totalWidth = snappedScreen.width;
+  const totalHeight = snappedScreen.height;
 
   /* One window is the whole screen. Sixty per cent of it with nothing beside
      it would be a window with a hole next to it, and no model wants that. */
   if (ids.length === 1) {
     out.push(matrixGeometry(ids[0], 'primary', -1,
-      { x, y, width: screen.width, height: screen.height }));
+      { x, y, width: totalWidth, height: totalHeight }));
     return out;
   }
 
@@ -235,18 +260,18 @@ function calculateLayout(windows, screen, options = {}) {
      Clamped so that a screen too narrow for both still gives each of them a
      pixel to be in rather than a negative width. */
   const primaryWidth = Math.max(1,
-    Math.min(screen.width - 1, Math.round((screen.width - gap) * ratio)));
+    Math.min(totalWidth - 1, Math.round((totalWidth - gap) * ratio)));
   const columnX = x + primaryWidth + gap;
-  const columnWidth = Math.max(1, screen.width - primaryWidth - gap);
+  const columnWidth = Math.max(1, totalWidth - primaryWidth - gap);
 
   out.push(matrixGeometry(ids[0], 'primary', -1,
-    { x, y, width: primaryWidth, height: screen.height }));
+    { x, y, width: primaryWidth, height: totalHeight }));
 
-  const capacity = matrixCapacity(screen.height, gap, minimum);
+  const capacity = matrixCapacity(totalHeight, gap, minimum);
   const secondaries = ids.length - 1;
 
   let top = y;
-  let remaining = screen.height;
+  let remaining = totalHeight;
 
   for (let slot = 0; slot < Math.min(capacity, secondaries); slot++) {
     /* The last slot placed takes everything left rather than half of it —
@@ -302,8 +327,8 @@ function calculateLayout(windows, screen, options = {}) {
  * scrolling strip subtracts the same padding for the same reason. */
 function matrixAreaOf(output) {
   const rect = output?.windowsEl?.getBoundingClientRect();
-  if (!rect) return null;
-  const edge = edgeGapPx(output?.workspace);
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
+  const edge = Math.max(0, edgeGapPx(output?.workspace));
   const width = rect.width - edge * 2;
   const height = rect.height - edge * 2;
   if (width <= 0 || height <= 0) return null;

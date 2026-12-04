@@ -126,6 +126,14 @@ const CANVAS = {
  * *client's* size and never the drawn one: zoom scales what is painted, not
  * what the window is, and mixing the two here is what would make zooming out
  * resize every client on the workspace. */
+const MAX_CANVAS_COORD = I32_MAX;
+
+function clampCanvasCoord(value) {
+  if (!Number.isFinite(value)) return 0;
+  const clamped = Math.max(-MAX_CANVAS_COORD, Math.min(MAX_CANVAS_COORD, value));
+  return clamped === 0 ? 0 : clamped;
+}
+
 const canvasPlaces = new Map();
 
 /* workspace -> { x, y, zoom }. x and y are the world coordinate at the top
@@ -358,8 +366,8 @@ function canvasCarry(id, from, to) {
   const source = canvasViewportOf(from);
   const target = canvasViewportOf(to);
   if (!(source.zoom > 0) || !(target.zoom > 0)) return;
-  place.x = target.x + (place.x - source.x) * source.zoom / target.zoom;
-  place.y = target.y + (place.y - source.y) * source.zoom / target.zoom;
+  place.x = clampCanvasCoord(target.x + (place.x - source.x) * source.zoom / target.zoom);
+  place.y = clampCanvasCoord(target.y + (place.y - source.y) * source.zoom / target.zoom);
 }
 
 /* Drop a closed window's place. Called from removeView beside solarForget and
@@ -885,8 +893,8 @@ function canvasPan(dx, dy, byHand = false) {
   if (!target) return;
   const viewport = canvasViewportOf(target.workspace);
   if (!(viewport.zoom > 0)) return;
-  viewport.x += dx / viewport.zoom;
-  viewport.y += dy / viewport.zoom;
+  viewport.x = clampCanvasCoord(viewport.x + dx / viewport.zoom);
+  viewport.y = clampCanvasCoord(viewport.y + dy / viewport.zoom);
   /* A pan key is one step and animates; a pan drag is a stream of deltas and
      must not. See gestureRelayout in geometry.js. */
   if (byHand) gestureRelayout();
@@ -1068,8 +1076,8 @@ function canvasDragBy(id, dx, dy) {
 
   const zoom = canvasViewportOf(ws).zoom;
   if (!(zoom > 0)) return false;
-  rect.x += dx / zoom;
-  rect.y += dy / zoom;
+  rect.x = clampCanvasCoord(rect.x + dx / zoom);
+  rect.y = clampCanvasCoord(rect.y + dy / zoom);
   /* Put here by a person, so a late message from a client does not get to
      move it again. See canvasReparented. */
   markCanvasMoved(id);
@@ -1126,10 +1134,10 @@ function canvasResizeBy(id, dx, dy, west, north) {
      else. */
   const zoom = canvasViewportOf(ws).zoom;
   if (!(zoom > 0)) return false;
-  const width = Math.max(floorWidth, rect.width + (west ? -dx : dx) / zoom);
-  const height = Math.max(floorHeight, rect.height + (north ? -dy : dy) / zoom);
-  if (west) rect.x += rect.width - width;
-  if (north) rect.y += rect.height - height;
+  const width = Math.min(MAX_CANVAS_COORD, Math.max(floorWidth, rect.width + (west ? -dx : dx) / zoom));
+  const height = Math.min(MAX_CANVAS_COORD, Math.max(floorHeight, rect.height + (north ? -dy : dy) / zoom));
+  if (west) rect.x = clampCanvasCoord(rect.x + rect.width - width);
+  if (north) rect.y = clampCanvasCoord(rect.y + rect.height - height);
   rect.width = width;
   rect.height = height;
   markCanvasMoved(id);
@@ -1159,8 +1167,8 @@ function canvasMoveFocused(direction) {
   if (!rect) return false;
 
   const step = CANVAS.moveStep;
-  rect.x += direction === 'left' ? -step : direction === 'right' ? step : 0;
-  rect.y += direction === 'up' ? -step : direction === 'down' ? step : 0;
+  rect.x = clampCanvasCoord(rect.x + (direction === 'left' ? -step : direction === 'right' ? step : 0));
+  rect.y = clampCanvasCoord(rect.y + (direction === 'up' ? -step : direction === 'down' ? step : 0));
   markCanvasMoved(focusedId);
 
   /* Follow it, or moving a window towards the edge walks it off the screen and

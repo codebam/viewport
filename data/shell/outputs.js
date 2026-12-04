@@ -74,6 +74,39 @@ function setActiveOutput(name) {
 /* Re-dock page-level singleton overlays (and the calendar) onto the surviving
  * active output or updated output coordinates after an output layout change. */
 function redockOpenOverlays() {
+  if (outputs.size === 0) {
+    if (typeof closeTrayMenu === 'function' && typeof trayMenuOpen !== 'undefined'
+        && trayMenuOpen !== null) {
+      closeTrayMenu();
+    }
+    if (typeof calendarOpen !== 'undefined' && calendarOpen
+        && typeof closeCalendar === 'function') {
+      closeCalendar();
+    }
+    if (typeof closeClipboard === 'function') closeClipboard();
+    if (typeof closeLauncher === 'function') closeLauncher();
+    if (typeof closeNotificationCentre === 'function') closeNotificationCentre();
+    if (typeof closePowerPicker === 'function') closePowerPicker();
+    if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
+    if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
+    if (typeof closeSettings === 'function') closeSettings();
+    if (typeof hideOsk === 'function') hideOsk();
+    if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
+        && screencastPick) {
+      hideScreencastPicker();
+    }
+    if (typeof hideShortcutsPicker === 'function' && typeof shortcutsPick !== 'undefined'
+        && shortcutsPick) {
+      hideShortcutsPicker();
+    }
+    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined' && anrId !== 0) {
+      hideAnrDialog();
+    }
+    return;
+  }
+  if (typeof redockTrayMenu === 'function') {
+    redockTrayMenu();
+  }
   if (typeof calendarOpen !== 'undefined' && calendarOpen
       && typeof positionCalendar === 'function') {
     positionCalendar();

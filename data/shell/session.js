@@ -115,9 +115,6 @@ let saveTimer = null;
 const MAX_SESSION_DEPTH = 64;
 const MAX_SESSION_NODES = 10000;
 const MAX_SESSION_WEIGHT = 1000000;
-/* Canvas coordinates are world units. A finite 1e308 is still absurd enough
-   that x + width becomes Infinity and a fitted viewport leaves the plane. */
-const MAX_CANVAS_COORD = 2 ** 31;
 
 /* A saved number only becomes layout state if it is a finite number; NaN and
  * Infinity parse (1e400 parses to Infinity) and reach the DOM style as a

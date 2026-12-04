@@ -134,12 +134,13 @@ function solarProject(degrees, rx, ry) {
  * ratio. Taking the square root of the fraction on each axis is what keeps the
  * product exactly `fraction` of the whole. */
 function solarSunRect(area, fraction) {
-  const k = Math.sqrt(Math.max(0, Math.min(1, fraction)));
-  const width = Math.round(area.width * k);
-  const height = Math.round(area.height * k);
+  const safeFraction = Number.isFinite(fraction) ? fraction : SOLAR.sunArea;
+  const k = Math.sqrt(Math.max(0, Math.min(1, safeFraction)));
+  const width = Math.max(1, snapI32(area.width * k) ?? 1);
+  const height = Math.max(1, snapI32(area.height * k) ?? 1);
   return {
-    x: Math.round(area.x + (area.width - width) / 2),
-    y: Math.round(area.y + (area.height - height) / 2),
+    x: snapI32(area.x + (area.width - width) / 2) ?? 0,
+    y: snapI32(area.y + (area.height - height) / 2) ?? 0,
     width,
     height,
   };
@@ -171,18 +172,23 @@ function solarSunRect(area, fraction) {
  * only the sun is lifted, which is the rule the model exists to enforce.
  */
 function solarPlacement(id, tier, rect, scale, opacity, lift) {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const x = snapI32(rect.x) ?? 0;
+  const y = snapI32(rect.y) ?? 0;
+  const width = Math.max(1, snapI32(rect.width) ?? 1);
+  const height = Math.max(1, snapI32(rect.height) ?? 1);
   return {
     id,
     tier,
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    width: Math.max(1, Math.round(rect.width)),
-    height: Math.max(1, Math.round(rect.height)),
+    x,
+    y,
+    width,
+    height,
     /* Where it is drawn, for ray-cast focus. The centre of what is on screen,
        which for a scaled window is not the centre of its rectangle. */
-    cx: Math.round(rect.x + (rect.width * scale) / 2),
-    cy: Math.round(rect.y + (rect.height * scale) / 2),
-    scale,
+    cx: snapI32(x + (width * safeScale) / 2) ?? x,
+    cy: snapI32(y + (height * safeScale) / 2) ?? y,
+    scale: safeScale,
     opacity,
     lift,
   };
@@ -199,7 +205,9 @@ function solarPlacements({ ids, sun, area, hot = true, spin = 0,
     holdOuter = false }) {
   const here = [];
   const spilled = [];
-  if (!area || area.width <= 0 || area.height <= 0 || ids.length === 0) {
+  if (!area || !Number.isFinite(area.x) || !Number.isFinite(area.y)
+      || !Number.isFinite(area.width) || !Number.isFinite(area.height)
+      || area.width <= 0 || area.height <= 0 || !Array.isArray(ids) || ids.length === 0) {
     return { here, spilled };
   }
 
@@ -281,7 +289,11 @@ function solarPlacements({ ids, sun, area, hot = true, spin = 0,
  * why a window that spills over and back does not jump about. */
 function solarLagrangePlacements(ids, area) {
   const placed = [];
-  if (!area || area.width <= 0 || area.height <= 0) return placed;
+  if (!area || !Number.isFinite(area.x) || !Number.isFinite(area.y)
+      || !Number.isFinite(area.width) || !Number.isFinite(area.height)
+      || area.width <= 0 || area.height <= 0 || !Array.isArray(ids)) {
+    return placed;
+  }
 
   const sunRect = solarSunRect(area, SOLAR.sunArea);
   const width = Math.round(SOLAR.innerRatio * sunRect.width);
@@ -364,14 +376,14 @@ function solarSunOf(workspace, ids = solarIdsOf(workspace)) {
  * — nothing here depends on the origin being zero. */
 function solarAreaOf(output) {
   const rect = output?.windowsEl?.getBoundingClientRect();
-  if (!rect) return null;
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
   // The border box includes `.windows`'s padding, so the edge gap (inner +
   // outer) has to come off by hand, exactly as matrix and scrolling do.
   // The origin moves in with it: the field is inset:0 inside `.windows`, whose
   // padding is that gap, so an orbit placed from 0,0 sits `edge` px up and left
   // of centre with twice the margin at the bottom right. matrixAreaOf and
   // canvasAreaOf return the same corner for the same reason.
-  const edge = edgeGapPx(output?.workspace);
+  const edge = Math.max(0, edgeGapPx(output?.workspace));
   const width = rect.width - edge * 2;
   const height = rect.height - edge * 2;
   if (width <= 0 || height <= 0) return null;

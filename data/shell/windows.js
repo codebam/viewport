@@ -266,12 +266,16 @@ function moveByDelta(id, dx, dy) {
        element, borders and all. */
     const rect = view.el.getBoundingClientRect();
     const area = windowsAreaOf(workspace);
-    setFloating(id, true, area
+    const snapped = area && Number.isFinite(rect?.left) && Number.isFinite(rect?.top)
+      && Number.isFinite(rect?.width) && Number.isFinite(rect?.height)
+      ? edgeSnapRect(rect.left - area.left, rect.top - area.top, rect.width, rect.height)
+      : null;
+    setFloating(id, true, snapped
       ? {
-        x: Math.round(rect.left - area.left),
-        y: Math.round(rect.top - area.top),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
+        x: snapped.x,
+        y: snapped.y,
+        width: Math.max(1, snapped.width),
+        height: Math.max(1, snapped.height),
       }
       : null);
   }
@@ -301,13 +305,16 @@ function moveByDelta(id, dx, dy) {
      far edges stop at the workspace's floating gaps, so a drag cannot take a
      window into the space the rule set aside — the same work area it was
      centred in. */
-  if (area) {
+  if (area && Number.isFinite(area.width) && Number.isFinite(area.height)) {
     const gaps = floatGapsOf(floating.workspace);
     const margin = 40;
-    floating.x = Math.max(margin - floating.width,
-      Math.min(floating.x, area.width - gaps.right - margin));
-    floating.y = Math.max(0,
-      Math.min(floating.y, area.height - gaps.bottom - margin));
+    floating.x = snapI32(Math.max(margin - floating.width,
+      Math.min(floating.x, area.width - gaps.right - margin))) ?? 0;
+    floating.y = snapI32(Math.max(0,
+      Math.min(floating.y, area.height - gaps.bottom - margin))) ?? 0;
+  } else {
+    floating.x = snapI32(floating.x) ?? 0;
+    floating.y = snapI32(floating.y) ?? 0;
   }
 
   gestureRelayout();

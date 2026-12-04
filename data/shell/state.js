@@ -12,12 +12,110 @@
  */
 const bridge = window.webkit?.messageHandlers?.viewport;
 
+const I32_MIN = -2147483648;
+const I32_MAX = 2147483647;
+
+function snapI32(value) {
+  if (!Number.isFinite(value)) return null;
+  const clamped = Math.max(I32_MIN, Math.min(I32_MAX, Math.round(value)));
+  return clamped === 0 ? 0 : clamped;
+}
+
+function edgeSnapRect(left, top, width, height) {
+  const x = snapI32(left);
+  const y = snapI32(top);
+  const right = snapI32(left + width);
+  const bottom = snapI32(top + height);
+  if (x === null || y === null || right === null || bottom === null) return null;
+  const w = snapI32(right - x);
+  const h = snapI32(bottom - y);
+  if (w === null || h === null) return null;
+  return { x, y, width: w, height: h };
+}
+
+function sanitizeWireRect(rect, minSize = 1) {
+  if (!rect || typeof rect !== 'object') return null;
+  const x = snapI32(rect.x);
+  const y = snapI32(rect.y);
+  const width = snapI32(rect.width);
+  const height = snapI32(rect.height);
+  if (x === null || y === null || width === null || height === null
+      || width < minSize || height < minSize) {
+    return null;
+  }
+  return { ...rect, x, y, width, height };
+}
+
+function sanitizePartialWireRect(rect, minSize = 0) {
+  if (!rect || typeof rect !== 'object') return null;
+  const out = { ...rect };
+  for (const field of ['x', 'y', 'width', 'height']) {
+    if (out[field] === undefined) continue;
+    const snapped = snapI32(out[field]);
+    if (snapped === null) return null;
+    if ((field === 'width' || field === 'height') && snapped < minSize) return null;
+    out[field] = snapped;
+  }
+  return out;
+}
+
+function sanitizeOutboundMessage(message) {
+  if (!message || typeof message !== 'object') return message;
+  if (message.type === 'screencast.rect') {
+    return sanitizeWireRect(message, 0);
+  }
+  if (message.type === 'view.layout') {
+    const clean = sanitizeWireRect(message, 1);
+    if (!clean) return null;
+    if (clean.scale !== undefined && (!Number.isFinite(clean.scale) || clean.scale <= 0)) {
+      return null;
+    }
+    if (clean.clip) {
+      const clip = sanitizePartialWireRect(clean.clip, 0);
+      if (clip) clean.clip = clip;
+      else delete clean.clip;
+    }
+    if (clean.frame) {
+      const frame = sanitizePartialWireRect(clean.frame, 1);
+      if (frame) clean.frame = frame;
+      else delete clean.frame;
+    }
+    return clean;
+  }
+  if (message.type === 'view.opacity') {
+    const opacity = Number(message.opacity);
+    if (!Number.isFinite(opacity)) return null;
+    const clamped = Math.max(0, Math.min(1, opacity));
+    return { ...message, opacity: clamped === 0 ? 0 : clamped };
+  }
+  if (message.type === 'view.opacity_rule') {
+    const opacity = Number(message.opacity);
+    if (!Number.isFinite(opacity) || opacity < 0) return null;
+    return { ...message, opacity: opacity === 0 ? 0 : opacity };
+  }
+  if (message.type === 'shell.overlay' && Array.isArray(message.rects)) {
+    return {
+      ...message,
+      rects: message.rects.map((r) => sanitizeWireRect(r, 1)).filter(Boolean),
+    };
+  }
+  if (message.type === 'tray.activate') {
+    const x = snapI32(message.x);
+    const y = snapI32(message.y);
+    if (x === null || y === null) return null;
+    return { ...message, x, y };
+  }
+  return message;
+}
+
 function send(message) {
+  const safe = sanitizeOutboundMessage(message);
+  if (!safe) return;
   if (!bridge) {
-    console.warn('not running under viewport:', message);
+    console.warn('not running under viewport:', safe);
     return;
   }
-  bridge.postMessage(JSON.stringify(message));
+  bridge.postMessage(JSON.stringify(safe));
 }
 
 /* ------------------------------------------------------------------------
@@ -671,12 +769,13 @@ function overlayRect(el, { passthrough = false, blur = false, keepFocus = false 
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
     return null;
   }
-  if (rect.width < 1 || rect.height < 1) return null;
+  const snapped = edgeSnapRect(rect.left, rect.top, rect.width, rect.height);
+  if (!snapped || snapped.width < 1 || snapped.height < 1) return null;
   return {
-    x: Math.round(rect.left),
-    y: Math.round(rect.top),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height),
+    x: snapped.x,
+    y: snapped.y,
+    width: snapped.width,
+    height: snapped.height,
     passthrough,
     keep_focus: keepFocus,
     /* The compositor blurs the windows behind this rectangle before drawing
