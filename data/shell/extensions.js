@@ -172,7 +172,22 @@ function syncExtensionOverlays() {
   const overlayRoot = document.getElementById('extensions-overlay');
   const locked = typeof lockIsUp === 'function' && lockIsUp();
 
+  /* Reveal the overlay root before measuring so setOverlay reads non-zero
+   * bounding boxes on the first frame after unlocking or mounting. */
   let anyVisible = false;
+  if (!locked) {
+    for (const [id, scopes] of shellExtensionInstances) {
+      const manifest = shellExtensionManifests.get(id);
+      if (manifest?.slot === 'overlay' && scopes.get('overlay')) {
+        anyVisible = true;
+        break;
+      }
+    }
+  }
+  if (overlayRoot) {
+    overlayRoot.hidden = locked || !anyVisible;
+  }
+
   for (const [id, scopes] of shellExtensionInstances) {
     const manifest = shellExtensionManifests.get(id);
     if (!manifest || manifest.slot !== 'overlay') continue;
@@ -181,12 +196,7 @@ function syncExtensionOverlays() {
       setOverlay(`ext-overlay:${id}`, null);
       continue;
     }
-    anyVisible = true;
     setOverlay(`ext-overlay:${id}`, instance.container, instance.overlayOpts);
-  }
-
-  if (overlayRoot) {
-    overlayRoot.hidden = locked || !anyVisible;
   }
 }
 

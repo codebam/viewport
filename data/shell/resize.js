@@ -28,7 +28,7 @@ let treeGeneration = 0;
  * — an unclaimed session slot, an empty split — renders nothing, so the two
  * sides of a gap can have anything in between them in the tree. */
 function shiftWeightBetween(a, b, fraction) {
-  if (!a || !b) return false;
+  if (!a || !b || !Number.isFinite(fraction)) return false;
 
   const total = (a.weight ?? 1) + (b.weight ?? 1);
   /* With a tiny total the ordinary MIN_WEIGHT clamp has an inverted range and
@@ -186,7 +186,7 @@ function resizeFocused(direction) {
      reads — the same branch `window.move` has, and for the same reason.
      Before the floating check, because on the plane a floating window is on
      the plane like every other one. */
-  if (layoutModeOf() === 'canvas') {
+  if (layoutModeOf(workspaceOf(focusedId)) === 'canvas') {
     const step = (direction === 'left' || direction === 'up')
       ? -FLOAT_RESIZE_STEP : FLOAT_RESIZE_STEP;
     const horizontal = direction === 'left' || direction === 'right';
@@ -295,6 +295,7 @@ function resizeAxis(id, axis, delta, fromStart) {
  * happens elsewhere — so there is nothing here that resizes an adjacent
  * window, unlike a tiling split. */
 function resizeColumn(workspace, id, dx, west) {
+  if (!Number.isFinite(dx)) return false;
   const root = workspaceRoot(workspace);
   const column = root.children[columnIndexOf(workspace, id)];
   if (!column) return false;
@@ -313,6 +314,7 @@ function resizeColumn(workspace, id, dx, west) {
 }
 
 function resizeByDelta(id, dx, dy, edge) {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
   const { west, north, horizontal, vertical } = edgesOf(edge);
   if (!horizontal) dx = 0;
   if (!vertical) dy = 0;
@@ -367,11 +369,11 @@ function resizeByDelta(id, dx, dy, edge) {
      nothing there, because columns are laid out at a fixed size rather than
      flexed. Vertical is still a share of the column, so it goes through the
      ordinary path. */
-  if (layoutModeOf() === 'scrolling') {
-    const workspace = workspaceOf(id);
-    if (workspace === null) return;
+  const ws = workspaceOf(id);
+  if (layoutModeOf(ws) === 'scrolling') {
+    if (ws === null) return;
     let changed = false;
-    if (dx !== 0) changed = resizeColumn(workspace, id, dx, west) || changed;
+    if (dx !== 0) changed = resizeColumn(ws, id, dx, west) || changed;
     if (dy !== 0) changed = resizeAxis(id, 'vertical', dy, north) || changed;
     if (changed) gestureRelayout();
     return;

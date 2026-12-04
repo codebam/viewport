@@ -266,7 +266,8 @@ function markCanvasMoved(id) {
  * One round trip and it settles: the next relayout asks for the size the client
  * already has, the compositor's clamp does nothing, and nothing more is sent. */
 function canvasConfigured(id, width, height) {
-  if (layoutModeOf() !== 'canvas') return false;
+  const ws = id != null ? workspaceOf(id) : null;
+  if (ws === null || layoutModeOf(ws) !== 'canvas') return false;
   if (!(width > 0) || !(height > 0)) return false;
   const rect = canvasPlaces.get(id);
   if (!rect) return false;
@@ -289,8 +290,8 @@ function canvasConfigured(id, width, height) {
      are back out of step. */
   const view = views.get(id);
   if (view) {
-    if (raisedWidth) view.minWidth = width;
-    if (raisedHeight) view.minHeight = height;
+    if (raisedWidth) view.minWidth = Math.max(view.minWidth, width);
+    if (raisedHeight) view.minHeight = Math.max(view.minHeight, height);
   }
   return true;
 }
@@ -313,7 +314,8 @@ function canvasConfigured(id, width, height) {
  * The relayout is the caller's — this runs from the message handler, which ends
  * in one anyway. */
 function canvasReparented(id) {
-  if (layoutModeOf() !== 'canvas' || id == null) return false;
+  const ws = id != null ? workspaceOf(id) : null;
+  if (ws === null || layoutModeOf(ws) !== 'canvas') return false;
   const view = views.get(id);
   if (!view || view.parent == null) return false;
   if (view.canvasMoved) return false;
@@ -347,14 +349,15 @@ function canvasReparented(id) {
  * same distance: the offset that is preserved is the one in screen pixels, not
  * the one in world units. */
 function canvasCarry(id, from, to) {
-  if (layoutModeOf() !== 'canvas') return;
   if (from === null || to === null || from === to) return;
+  if (layoutModeOf(from) !== 'canvas' && layoutModeOf(to) !== 'canvas') return;
 
   const place = canvasPlaces.get(id);
   if (!place) return;
 
   const source = canvasViewportOf(from);
   const target = canvasViewportOf(to);
+  if (!(source.zoom > 0) || !(target.zoom > 0)) return;
   place.x = target.x + (place.x - source.x) * source.zoom / target.zoom;
   place.y = target.y + (place.y - source.y) * source.zoom / target.zoom;
 }
@@ -877,9 +880,11 @@ function canvasTarget() {
 /* Pan by a screen distance. The step is divided by the zoom so that a key
  * moves the view the same visible amount however far out it is. */
 function canvasPan(dx, dy, byHand = false) {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
   const target = canvasTarget();
   if (!target) return;
   const viewport = canvasViewportOf(target.workspace);
+  if (!(viewport.zoom > 0)) return;
   viewport.x += dx / viewport.zoom;
   viewport.y += dy / viewport.zoom;
   /* A pan key is one step and animates; a pan drag is a stream of deltas and
@@ -1052,7 +1057,8 @@ function canvasFillFocused() {
  * Returns whether it did anything, so moveByDelta can fall through to the
  * floating path in every other layout. */
 function canvasDragBy(id, dx, dy) {
-  if (layoutModeOf() !== 'canvas' || id == null) return false;
+  const ws = id != null ? workspaceOf(id) : null;
+  if (ws === null || layoutModeOf(ws) !== 'canvas') return false;
   /* A place is kept for the session, so one malformed delta is not a bad
      frame — it is a NaN written into the plane, and everything read off it
      afterwards, bounds and fit included, is NaN too. */
@@ -1060,7 +1066,8 @@ function canvasDragBy(id, dx, dy) {
   const rect = canvasPlaces.get(id);
   if (!rect) return false;
 
-  const zoom = canvasViewportOf(workspaceOf(id)).zoom;
+  const zoom = canvasViewportOf(ws).zoom;
+  if (!(zoom > 0)) return false;
   rect.x += dx / zoom;
   rect.y += dy / zoom;
   /* Put here by a person, so a late message from a client does not get to
@@ -1094,7 +1101,8 @@ function canvasDragBy(id, dx, dy) {
  * Clamped to a minimum, so a drag cannot shrink a window to nothing and leave
  * a rectangle too small to take hold of again. */
 function canvasResizeBy(id, dx, dy, west, north) {
-  if (layoutModeOf() !== 'canvas' || id == null) return false;
+  const ws = id != null ? workspaceOf(id) : null;
+  if (ws === null || layoutModeOf(ws) !== 'canvas') return false;
   /* As in canvasDragBy: a place outlives the gesture that wrote it. */
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
   const rect = canvasPlaces.get(id);
@@ -1116,7 +1124,8 @@ function canvasResizeBy(id, dx, dy, west, north) {
      sliding. In world units on both counts: the place is on the plane and the
      delta came off the screen, so the zoom divides the delta and nothing
      else. */
-  const zoom = canvasViewportOf(workspaceOf(id)).zoom;
+  const zoom = canvasViewportOf(ws).zoom;
+  if (!(zoom > 0)) return false;
   const width = Math.max(floorWidth, rect.width + (west ? -dx : dx) / zoom);
   const height = Math.max(floorHeight, rect.height + (north ? -dy : dy) / zoom);
   if (west) rect.x += rect.width - width;
@@ -1135,7 +1144,7 @@ function canvasResizeBy(id, dx, dy, west, north) {
  * direction every canvas has moved since the first one. Panning the view right
  * instead would have the plane sliding out from under the hand. */
 function canvasPanBy(dx, dy) {
-  if (layoutModeOf() !== 'canvas') return false;
+  if (layoutModeOf(activeWorkspace()) !== 'canvas') return false;
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
   canvasPan(-dx, -dy, true);
   return true;
@@ -1204,9 +1213,8 @@ function canvasFocusStep(forward) {
  * every other layout. Minimal, per canvasFollow: focusing something already on
  * screen moves nothing at all. */
 function canvasFocused(id) {
-  if (layoutModeOf() !== 'canvas' || id == null) return;
-  const workspace = workspaceOf(id);
-  if (workspace === null) return;
+  const workspace = id != null ? workspaceOf(id) : null;
+  if (workspace === null || layoutModeOf(workspace) !== 'canvas') return;
   const output = outputs.get(hostOfWorkspace(workspace));
   const area = canvasAreaOf(output);
   if (!area) return;

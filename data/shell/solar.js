@@ -511,7 +511,7 @@ function clearSolarState() {
  * and a half — it would fade in bright and stay bright until something else
  * caused a relayout. */
 function solarRestingOpacity(id) {
-  if (layoutModeOf() !== 'solar') return 1;
+  if (layoutModeOf(workspaceOf(id)) !== 'solar') return 1;
   return views.get(id)?.solar?.opacity ?? 1;
 }
 

@@ -406,7 +406,7 @@ function insertLeaf(workspace, id) {
   /* In the scrolling layout a new window is a new column, placed just right of
      the one in focus. Nothing already open changes size — that is the whole
      point of the model — so the strip simply gets longer. */
-  if (layoutModeOf() === 'scrolling') {
+  if (layoutModeOf(workspace) === 'scrolling') {
     root.dir = 'horizontal';
     leaf.width = COLUMN_WIDTHS[1];
     const index = root.children.findIndex(containsFocus);
@@ -643,7 +643,8 @@ function renderTree(node) {
     renderedIds.add(node.id);
     const pseudo = view.pseudotile;
     const active = pseudo && !isFullscreen(node.id)
-      && (layoutModeOf() === 'tiling' || layoutModeOf() === 'scrolling');
+      && (layoutModeOf(renderingWorkspace ?? workspaceOf(node.id)) === 'tiling'
+        || layoutModeOf(renderingWorkspace ?? workspaceOf(node.id)) === 'scrolling');
     view.el.classList.toggle('pseudotiled', Boolean(active));
     if (!active) {
       view.el.style.flexGrow = String(node.weight ?? 1);

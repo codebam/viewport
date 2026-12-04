@@ -43,11 +43,61 @@ function preferredPseudoDimensions(view, rule = null) {
   });
 }
 
+/* Reconcile client-raised minimums reported via `view.configured` for floating
+ * and pseudotiled windows so DOM measurement and compositor configure settle in
+ * one pass instead of oscillating against stale size floors. */
+function handleViewConfigured(id, width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height)
+      || width <= 0 || height <= 0) return false;
+  const view = views.get(id);
+  if (!view || isFullscreen(id) || isMaximized(id)) return false;
+
+  let changed = false;
+  const floating = floatingOf(id);
+  if (floating) {
+    if (width > floating.width) {
+      view.minWidth = Math.max(view.minWidth, width);
+      floating.width = width;
+      changed = true;
+    }
+    if (height > floating.height) {
+      view.minHeight = Math.max(view.minHeight, height);
+      floating.height = height;
+      changed = true;
+    }
+    if (changed) {
+      if (view.minWidth > 0) view.el.style.minWidth = `${view.minWidth}px`;
+      if (view.minHeight > 0) view.el.style.minHeight = `${view.minHeight}px`;
+    }
+    return changed;
+  }
+
+  if (view.pseudotile) {
+    if (width > view.pseudotile.width) {
+      view.minWidth = Math.max(view.minWidth, width);
+      view.pseudotile.width = width;
+      changed = true;
+    }
+    if (height > view.pseudotile.height) {
+      view.minHeight = Math.max(view.minHeight, height);
+      view.pseudotile.height = height;
+      changed = true;
+    }
+    if (changed) {
+      if (view.minWidth > 0) view.el.style.minWidth = `${view.minWidth}px`;
+      if (view.minHeight > 0) view.el.style.minHeight = `${view.minHeight}px`;
+    }
+  }
+  return changed;
+}
+
 function togglePseudotile(id) {
   const view = views.get(id);
+  const ws = workspaceOf(id);
+  const wsMode = layoutModeOf(ws);
   if (!view || isFloating(id) || view.special || isFullscreen(id)
       || view.parent != null
-      || (layoutModeOf() !== 'tiling' && layoutModeOf() !== 'scrolling')) return;
+      || (wsMode !== 'tiling' && wsMode !== 'scrolling')) return;
   view.pseudotile = view.pseudotile ? null : preferredPseudoDimensions(view);
   relayoutAll();
   saveSession();
@@ -91,12 +141,13 @@ function dissolveSwallow(id) {
   }
 }
 
-function trySwallow(id, ancestors, rule, compositorFloating) {
+function trySwallow(id, ancestors, rule, compositorFloating, target = activeWorkspace()) {
   const child = views.get(id);
+  const wsMode = layoutModeOf(target);
   if (!child || compositorFloating || child.parent != null || rule?.swallow === false
       || rule?.floating === true || specialName(rule) !== null
       || rule?.pinned === true || Number.isFinite(rule?.workspace)
-      || (layoutModeOf() !== 'tiling' && layoutModeOf() !== 'scrolling')) return false;
+      || (wsMode !== 'tiling' && wsMode !== 'scrolling')) return false;
 
   for (const parentId of Array.isArray(ancestors) ? ancestors : []) {
     const parent = views.get(parentId);
@@ -198,6 +249,7 @@ function toggleFloating(id) {
  * only reading of the gesture that does anything: the alternative was to
  * ignore the drag entirely, which is what happened before. */
 function moveByDelta(id, dx, dy) {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
   /* On the canvas the window already has a rectangle of its own — every window
      there does — so the drag edits that rather than floating anything. Floating
      it instead would write a rect the canvas does not read, which is a window
@@ -398,14 +450,18 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   send({ type: 'view.capture', id, capture: view.ruleCapture });
   /* Hyprland's `tearing`, `blur` and `idle_inhibit` rule effects. All are
      current policy, resolved whenever a rule matches, the same as capture. */
-  send({ type: 'view.tearing', id, tearing: rule?.tearing === true });
-  send({ type: 'view.blur', id, blur: rule?.blur === true });
-  send({ type: 'view.idle_inhibit', id, inhibit: rule?.idle_inhibit === true });
-  send({ type: 'view.confine_pointer', id, confine: rule?.confine_pointer === true });
+  view.ruleTearing = rule?.tearing === true;
+  view.ruleBlur = rule?.blur === true;
+  view.ruleIdleInhibit = rule?.idle_inhibit === true;
+  view.ruleConfinePointer = rule?.confine_pointer === true;
+  view.ruleDecorate = typeof rule?.decorate === 'boolean' ? rule.decorate : null;
+  send({ type: 'view.tearing', id, tearing: view.ruleTearing });
+  send({ type: 'view.blur', id, blur: view.ruleBlur });
+  send({ type: 'view.idle_inhibit', id, inhibit: view.ruleIdleInhibit });
+  send({ type: 'view.confine_pointer', id, confine: view.ruleConfinePointer });
   /* And `decorate`: null hands the decision back to the global policy, so a
      rule that stopped matching takes its override with it. */
-  send({ type: 'view.decorations', id,
-    decorate: typeof rule?.decorate === 'boolean' ? rule.decorate : null });
+  send({ type: 'view.decorations', id, decorate: view.ruleDecorate });
   const ruleOpacity = Number.isFinite(rule?.opacity) && rule.opacity >= 0
     ? rule.opacity : 1;
   view.ruleOpacity = ruleOpacity;
@@ -508,7 +564,7 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   }
 
 
-  if (trySwallow(id, ancestors, rule, floating)) {
+  if (trySwallow(id, ancestors, rule, floating, target)) {
     treeGeneration++;
     focusIt();
     relayoutAll();
@@ -572,14 +628,33 @@ function reapplyWindowRule(id) {
     view.ruleOpacity = opacity;
     send({ type: 'view.opacity_rule', id, opacity });
   }
-  /* Unconditional, like capture: the compositor keeps the last value, and a
-     rule that stopped matching has to be able to turn it back off. */
-  send({ type: 'view.tearing', id, tearing: rule?.tearing === true });
-  send({ type: 'view.blur', id, blur: rule?.blur === true });
-  send({ type: 'view.idle_inhibit', id, inhibit: rule?.idle_inhibit === true });
-  send({ type: 'view.confine_pointer', id, confine: rule?.confine_pointer === true });
-  send({ type: 'view.decorations', id,
-    decorate: typeof rule?.decorate === 'boolean' ? rule.decorate : null });
+  /* Deduplicate compositor-side boolean/decorate effects across no-op
+     title/tag reapplications so a title churn storm stays quiet. */
+  const tearing = rule?.tearing === true;
+  if (view.ruleTearing !== tearing) {
+    view.ruleTearing = tearing;
+    send({ type: 'view.tearing', id, tearing });
+  }
+  const blur = rule?.blur === true;
+  if (view.ruleBlur !== blur) {
+    view.ruleBlur = blur;
+    send({ type: 'view.blur', id, blur });
+  }
+  const idleInhibit = rule?.idle_inhibit === true;
+  if (view.ruleIdleInhibit !== idleInhibit) {
+    view.ruleIdleInhibit = idleInhibit;
+    send({ type: 'view.idle_inhibit', id, inhibit: idleInhibit });
+  }
+  const confinePointer = rule?.confine_pointer === true;
+  if (view.ruleConfinePointer !== confinePointer) {
+    view.ruleConfinePointer = confinePointer;
+    send({ type: 'view.confine_pointer', id, confine: confinePointer });
+  }
+  const decorate = typeof rule?.decorate === 'boolean' ? rule.decorate : null;
+  if (view.ruleDecorate !== decorate) {
+    view.ruleDecorate = decorate;
+    send({ type: 'view.decorations', id, decorate });
+  }
 
   const signature = JSON.stringify(rule ?? null);
   if (signature === view.ruleSignature) return;
@@ -874,9 +949,7 @@ function removeView(id) {
      stale key keeps them hidden for a window that is gone. Sweep maximized
      entries by value on the same basis. */
   forgetFullscreen(id);
-  for (const [ws, maxId] of maximized) {
-    if (maxId === id) maximized.delete(ws);
-  }
+  forgetMaximized(id);
 
   relayoutAll();
   /* A closed window means one fewer slot to restore next time. */
@@ -935,16 +1008,38 @@ function toggleFullscreen() {
   setFullscreen(focusedId, !isFullscreen(focusedId));
 }
 
+function forgetMaximized(id) {
+  let cleared = false;
+  for (const [ws, maxId] of maximized) {
+    if (maxId === id) {
+      maximized.delete(ws);
+      cleared = true;
+    }
+  }
+  return cleared;
+}
+
 function setMaximized(id, on, notifyClient = true) {
-  dissolveSwallow(id);
+  if (!views.has(id)) return;
   const workspace = workspaceOf(id);
-  if (workspace === null) return;
+  if (workspace === null) {
+    if (!on && forgetMaximized(id)) relayoutAll();
+    return;
+  }
 
   const previous = maximized.get(workspace) ?? null;
+  const hasStale = !on && [...maximized.entries()]
+    .some(([ws, maxId]) => ws !== workspace && maxId === id);
+  if ((on && previous === id) || (!on && previous !== id && !hasStale)) {
+    return;
+  }
+
+  dissolveSwallow(id);
   if (on) {
+    forgetMaximized(id);
     maximized.set(workspace, id);
-  } else if (previous === id) {
-    maximized.delete(workspace);
+  } else {
+    forgetMaximized(id);
   }
   const current = maximized.get(workspace) ?? null;
 

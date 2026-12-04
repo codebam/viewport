@@ -268,12 +268,17 @@ function handleShellCommand(command, args) {
       /* A client asked to go fullscreen itself, e.g. a video player. */
       const id = Number(args[0]);
       const on = args[1] === '1';
-      if (Number.isFinite(id)) {
+      if (Number.isFinite(id) && views.has(id)) {
+        if (isFullscreen(id) === on) break;
         /* The client asked for this itself, so it already knows — just lay it
          * out, without echoing the state back and starting a loop. */
         const workspace = workspaceOf(id);
         if (on) {
+          const previous = workspace !== null ? (fullscreens.get(workspace) ?? null) : null;
           if (workspace !== null) fullscreens.set(workspace, id);
+          if (previous !== null && previous !== id) {
+            send({ type: 'view.fullscreen', id: previous, fullscreen: false });
+          }
           /* The window may still be mid-flip — a moment-old window sliding to
            * its place. Its transform would keep the pump feeding the client a
            * moving rectangle while the fullscreen handshake is in progress,
@@ -1015,12 +1020,15 @@ function dispatchViewport(message) {
        a rectangle that *is* the client's size, so it has to take the correction
        — otherwise everything measured against that rectangle, a dialog centred
        on it most visibly, is out by the difference. */
-    case 'view.configured':
-      if (canvasConfigured(message.id, Number(message.width),
-        Number(message.height))) {
-        relayoutAll();
-      }
+    case 'view.configured': {
+      const configuredWidth = Number(message.width);
+      const configuredHeight = Number(message.height);
+      const canvasChanged = canvasConfigured(message.id, configuredWidth, configuredHeight);
+      const viewChanged = typeof handleViewConfigured === 'function'
+        && handleViewConfigured(message.id, configuredWidth, configuredHeight);
+      if (canvasChanged || viewChanged) relayoutAll();
       break;
+    }
 
     case 'view.removed':
       selectedIds.delete(message.id);

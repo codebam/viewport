@@ -616,6 +616,8 @@ function setOverview(active) {
 /* Move the strip under the fingers. Live input supplies a cumulative screen
  * distance and the legacy command supplies one delta; the shell owns limits. */
 function gestureScroll(dx, capturedWorkspace = null, startOffset = null) {
+  if (!Number.isFinite(dx)) return;
+  if (startOffset !== null && !Number.isFinite(startOffset)) return;
   const output = capturedWorkspace === null
     ? outputs.get(activeOutputName())
     : outputs.get(hostOfWorkspace(capturedWorkspace));

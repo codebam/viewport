@@ -11964,6 +11964,232 @@ emit({ type: 'view.removed', id: 4 });
     emit({ type: 'view.removed', id: 1955 });
   }
 
+  {
+    /* Unit 2 hardening: overlay root visibility before measurement, rule
+     * emission deduplication on view.props churn, window.fullscreen.set
+     * idempotency/displacement, non-canvas view.configured minimum reconciliation,
+     * mixed per-workspace layout dispatch, and non-finite input guards. */
+    const sh = globalThis.__shell;
+
+    /* 2a. syncExtensionOverlays unhides #extensions-overlay BEFORE measuring
+     * overlay rects so freshly mounted overlay extensions emit non-empty
+     * shell.overlay rects on the first sync. */
+    emit({ type: 'session.unlock' });
+    const realOrigRect = extensionsOverlayEl.getBoundingClientRect;
+    extensionsOverlayEl.hidden = true;
+    emit({
+      type: 'extensions.list',
+      extensions: [{
+        id: 'u2-overlay',
+        slot: 'overlay',
+        script: 'file:///ext/u2-overlay/index.js?v=1',
+        revision: '1',
+      }],
+    });
+    const extScript = [...headEl.children].reverse().find(
+      (el) => el.tagName === 'script' && el.dataset?.shellExtId === 'u2-overlay',
+    );
+    document.currentScript = extScript;
+    try {
+      sh.viewportExtensions.register('u2-overlay', {
+        mount(container) {
+          container.getBoundingClientRect = () => (
+            extensionsOverlayEl.hidden
+              ? { left: 0, top: 0, width: 0, height: 0 }
+              : { left: 50, top: 60, width: 180, height: 90 }
+          );
+        },
+      });
+    } finally {
+      document.currentScript = null;
+    }
+    const atOverlay = sent.length;
+    extScript?.onload?.();
+    const overlayMsgs = sent.slice(atOverlay).filter((m) => m.type === 'shell.overlay');
+    const lastOverlay = overlayMsgs[overlayMsgs.length - 1];
+    check('syncExtensionOverlays unhides overlayRoot before setOverlay measures bounds',
+      !extensionsOverlayEl.hidden && Boolean(lastOverlay)
+      && lastOverlay.rects.some((r) => r.x === 50 && r.y === 60 && r.width === 180 && r.height === 90));
+    emit({ type: 'extensions.list', extensions: [] });
+    extensionsOverlayEl.getBoundingClientRect = realOrigRect;
+
+    /* 2b. reapplyWindowRule deduplicates boolean/decorate rule emissions across
+     * title churn, yet updates compositor when matching rule flips. */
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: [
+        ...HARNESS_RULES,
+        { title: 'churn-match', tearing: true, blur: true, idle_inhibit: true, confine_pointer: true, decorate: false },
+      ],
+    });
+    emit({
+      type: 'view.added', id: 1960, title: 'churn-match-1', app_id: 'churn-app',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400,
+    });
+    const atChurn = sent.length;
+    emit({ type: 'view.props', id: 1960, title: 'churn-match-2' });
+    emit({ type: 'view.props', id: 1960, title: 'churn-match-3' });
+    const ruleTypes = new Set(['view.tearing', 'view.blur', 'view.idle_inhibit', 'view.confine_pointer', 'view.decorations']);
+    check('reapplyWindowRule deduplicates unchanged boolean/decorate effects on title churn',
+      sent.slice(atChurn).filter((m) => m.id === 1960 && ruleTypes.has(m.type)).length === 0);
+
+    const atDrop = sent.length;
+    emit({ type: 'view.props', id: 1960, title: 'no-longer-matching' });
+    const droppedTypes = new Set(sent.slice(atDrop).filter((m) => m.id === 1960).map((m) => m.type));
+    check('reapplyWindowRule emits updates when rule stops matching',
+      ruleTypes.size === [...ruleTypes].filter((t) => droppedTypes.has(t)).length);
+    emit({ type: 'view.removed', id: 1960 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+    /* 2c. window.fullscreen.set ignores missing views, deduplicates repeats, and
+     * notifies the displaced previous fullscreen window on the same workspace. */
+    emit({
+      type: 'view.added', id: 1961, title: 'fs1', app_id: 'fs1',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400,
+    });
+    emit({
+      type: 'view.added', id: 1962, title: 'fs2', app_id: 'fs2',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400,
+    });
+    const atUnknown = sent.length;
+    emit({ type: 'shell.command', command: 'window.fullscreen.set', args: ['999999', '1'] });
+    check('window.fullscreen.set ignores unknown view ID',
+      sent.slice(atUnknown).length === 0);
+
+    emit({ type: 'shell.command', command: 'window.fullscreen.set', args: ['1961', '1'] });
+    const atDupFs = sent.length;
+    emit({ type: 'shell.command', command: 'window.fullscreen.set', args: ['1961', '1'] });
+    check('window.fullscreen.set deduplicates repeated active fullscreen state',
+      sent.slice(atDupFs).length === 0);
+
+    const atReplaceFs = sent.length;
+    emit({ type: 'shell.command', command: 'window.fullscreen.set', args: ['1962', '1'] });
+    check('window.fullscreen.set emits view.fullscreen=false for displaced fullscreen window',
+      sent.slice(atReplaceFs).some((m) => m.type === 'view.fullscreen' && m.id === 1961 && m.fullscreen === false));
+    emit({ type: 'shell.command', command: 'window.fullscreen.set', args: ['1962', '0'] });
+    emit({ type: 'view.removed', id: 1961 });
+    emit({ type: 'view.removed', id: 1962 });
+
+    /* 2d. view.configured reconciles raised minimums for floating windows too. */
+    emit({
+      type: 'view.added', id: 1963, title: 'cfg-float', app_id: 'cfg-float',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: true, minimized: false, width: 300, height: 200,
+    });
+    emit({ type: 'view.configured', id: 1963, width: 520, height: 200 });
+    const fl1963 = sh.floatingForTest(1963);
+    const place1963 = sh.canvasForTest.places.get(1963);
+    const v1963 = sh.views.get(1963);
+    const configuredRect = mode === 'canvas' ? place1963 : fl1963;
+    check('view.configured raises floating/canvas width and minWidth without changing height',
+      configuredRect?.width === 520 && configuredRect?.height === 200 && v1963?.minWidth === 520);
+    emit({ type: 'view.removed', id: 1963 });
+
+    /* 2e. Mixed per-workspace layout modes resolve against target workspace
+     * even when active output shows another workspace. */
+    emit({
+      type: 'config',
+      layout: 'tiling',
+      workspaces: [{ workspace: 1, layout: 'tiling' }, { workspace: 42, layout: 'canvas' }],
+      rules: [...HARNESS_RULES, { app_id: 'ws42', workspace: 42 }],
+    });
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['42'] });
+    emit({
+      type: 'view.added', id: 1964, title: 'ws42', app_id: 'ws42',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 500, height: 350,
+    });
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
+    emit({ type: 'view.configured', id: 1964, width: 640, height: 350 });
+    check('canvasConfigured updates workspace-42 view while output displays tiling workspace 1',
+      sh.canvasForTest.places.get(1964)?.width === 640);
+    emit({ type: 'view.removed', id: 1964 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+
+    /* 2f. Non-finite resize/drag/scroll deltas leave weights, rects, and
+     * scrollOffsets finite and clean. */
+    const nA = { weight: 1 };
+    const nB = { weight: 1 };
+    const weightRes = sh.resizeForTest.shift(nA, nB, Number.NaN);
+    emit({
+      type: 'view.added', id: 1965, title: 'nan-delta', app_id: 'nan-delta',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: true, minimized: false, width: 400, height: 300,
+    });
+    const beforeFl = { ...sh.floatingForTest(1965) };
+    emit({ type: 'shell.command', command: 'layout.move.delta', args: ['1965', 'NaN', '10'] });
+    emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1965', 'Infinity', '10', 'right'] });
+    emit({ type: 'shell.command', command: 'gesture.scroll', args: ['NaN'] });
+    const afterFl = sh.floatingForTest(1965);
+    const allFiniteScrolls = [...sh.scrollOffsetsForTest.values()].every((v) => Number.isFinite(v));
+    check('non-finite weight, move, resize, and scroll deltas are rejected cleanly',
+      weightRes === false && nA.weight === 1 && nB.weight === 1
+      && afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
+      && allFiniteScrolls);
+    emit({ type: 'view.removed', id: 1965 });
+
+    /* 2g. window.maximized.set guards missing views, deduplicates no-op echoes
+     * (without dissolving swallows), and sweeps cross-workspace claims on unmaximize. */
+    emit({
+      type: 'view.added', id: 1966, title: 'max-guard', app_id: 'max-guard',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400,
+    });
+    const atUnknownMax = sent.length;
+    emit({ type: 'shell.command', command: 'window.maximized.set', args: ['999999', '1'] });
+    check('window.maximized.set ignores unknown view ID',
+      sent.slice(atUnknownMax).length === 0);
+
+    emit({ type: 'shell.command', command: 'window.maximized.set', args: ['1966', '1'] });
+    const maxWs = sh.workspaceOfForTest(1966);
+    const v1966 = sh.views.get(1966);
+    v1966.swallowParent = 999998;
+    const atDupMax = sent.length;
+    emit({ type: 'shell.command', command: 'window.maximized.set', args: ['1966', '1'] });
+    check('window.maximized.set deduplicates repeated active maximize without dissolving swallows',
+      sent.slice(atDupMax).length === 0 && v1966.swallowParent === 999998);
+    v1966.swallowParent = null;
+
+    sh.maximizedForTest.set(998, 1966);
+    emit({ type: 'shell.command', command: 'window.maximized.set', args: ['1966', '0'] });
+    check('window.maximized.set false sweeps cross-workspace maximized claims for the view',
+      !sh.maximizedForTest.has(maxWs) && !sh.maximizedForTest.has(998));
+    emit({ type: 'view.removed', id: 1966 });
+
+    /* 2h. view.configured updates both canvasPlaces and view.floating when a
+     * floating view lives on a canvas workspace, and preserves higher minWidth. */
+    emit({
+      type: 'config',
+      layout: 'tiling',
+      workspaces: [{ workspace: 1, layout: 'tiling' }, { workspace: 43, layout: 'canvas' }],
+      rules: [...HARNESS_RULES, { app_id: 'ws43float', workspace: 43, floating: true, min_width: 650 }],
+    });
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['43'] });
+    emit({
+      type: 'view.added', id: 1967, title: 'ws43float', app_id: 'ws43float',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: true, minimized: false, width: 400, height: 300,
+    });
+    const fl1967Before = sh.floatingForTest(1967);
+    const canvas1967Before = sh.canvasForTest.places.get(1967);
+    const smallW = Math.min(fl1967Before.width, canvas1967Before.width) + 20;
+    const largerW = Math.max(fl1967Before.width, canvas1967Before.width) + 120;
+    emit({ type: 'view.configured', id: 1967, width: smallW, height: 300 });
+    check('canvasConfigured preserves higher rule minWidth when width < minWidth',
+      sh.views.get(1967)?.minWidth >= 650);
+    emit({ type: 'view.configured', id: 1967, width: largerW, height: 300 });
+    check('view.configured updates both canvasPlaces and view.floating without short-circuiting',
+      sh.canvasForTest.places.get(1967)?.width === largerW
+      && sh.floatingForTest(1967)?.width === largerW);
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
+    emit({ type: 'view.removed', id: 1967 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without
