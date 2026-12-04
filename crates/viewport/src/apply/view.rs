@@ -98,17 +98,19 @@ pub(crate) fn set_view_fullscreen(state: &mut ViewportState, id: u32, fullscreen
     if let Some(toplevel) = window.toplevel() {
         set_toplevel_state(toplevel, xdg_toplevel::State::Fullscreen, fullscreen);
         if fullscreen {
-            if let Some(view) = state.views.get(id) {
-                if let Some(geometry) = fullscreen_output_geometry(state, &view.window, None) {
-                    let (w, h) =
-                        configure_size((geometry.size.w, geometry.size.h), view.min_size());
-                    toplevel.with_pending_state(|pending| {
-                        pending.size = Some((w, h).into());
-                    });
-                }
+            let configured = state.views.get(id).and_then(|view| {
+                fullscreen_output_geometry(state, &view.window, None).map(|geometry| {
+                    configure_size((geometry.size.w, geometry.size.h), view.min_size())
+                })
+            });
+            if let Some((w, h)) = configured {
+                toplevel.with_pending_state(|pending| {
+                    pending.size = Some((w, h).into());
+                });
+                state.sync_configured_size(id, w, h);
             }
         }
-        toplevel.send_pending_configure();
+        state.queue_view_configure(id);
     } else if let Some(x11) = window.x11_surface() {
         if let Err(e) = x11.set_fullscreen(fullscreen) {
             tracing::warn!("could not set fullscreen on an X11 window: {e}");
@@ -149,7 +151,7 @@ pub(crate) fn set_view_maximized(state: &mut ViewportState, id: u32, maximized: 
     };
     if let Some(toplevel) = window.toplevel() {
         set_toplevel_state(toplevel, xdg_toplevel::State::Maximized, maximized);
-        toplevel.send_pending_configure();
+        state.queue_view_configure(id);
     } else if let Some(x11) = window.x11_surface() {
         if let Err(e) = x11.set_maximized(maximized) {
             tracing::warn!("could not set maximized on an X11 window: {e}");
@@ -465,7 +467,11 @@ pub(super) fn view_layout(
     // it is and would otherwise draw its menus at the old place. The record
     // updates either way; it is what the next layout is compared against.
     let rect = Configured(width, height, resolved.box_.x, resolved.box_.y);
-    let resize = view.configured.map(Configured::size) != Some((width, height));
+    let pending_size_differs = toplevel
+        .as_ref()
+        .is_some_and(|t| t.with_pending_state(|p| p.size != Some((width, height).into())));
+    let resize =
+        view.configured.map(Configured::size) != Some((width, height)) || pending_size_differs;
     let relaid = view.configured != Some(rect);
     view.configured = Some(rect);
     // Whether anything the renderer draws from just moved, spent at the end
@@ -534,7 +540,7 @@ pub(super) fn view_layout(
                     pending.size = Some((width, height).into());
                 });
             }
-            toplevel.send_pending_configure();
+            state.queue_view_configure(id);
         }
     }
 
@@ -576,9 +582,10 @@ pub(super) fn view_layout(
         );
         if !x11.is_fullscreen() {
             if relaid || x11.last_configure() != x11_rect {
-                if let Err(e) = x11.configure(x11_rect) {
-                    tracing::warn!("could not configure an X11 window: {e}");
+                if let Some(view) = state.views.get_mut(id) {
+                    view.pending_x11_configure = Some(x11_rect);
                 }
+                state.queue_view_configure(id);
             }
         } else {
             // The one rectangle a fullscreen window may be configured with is
@@ -606,9 +613,10 @@ pub(super) fn view_layout(
                     .any(|output| state.space.output_geometry(output) == Some(resolved_rect))
             };
             if settled && x11.last_configure() != x11_rect {
-                if let Err(e) = x11.configure(x11_rect) {
-                    tracing::warn!("could not configure an X11 window: {e}");
+                if let Some(view) = state.views.get_mut(id) {
+                    view.pending_x11_configure = Some(x11_rect);
                 }
+                state.queue_view_configure(id);
             }
         }
     }

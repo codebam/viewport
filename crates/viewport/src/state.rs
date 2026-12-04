@@ -873,6 +873,10 @@ pub struct ViewportState {
     /// up again when the work is done; one that no longer names a view is
     /// skipped — a window can close between its last layout and the settle.
     pub foreign_outputs_dirty: Vec<u32>,
+    /// Nesting depth of an active IPC / shell-drain batch that coalesces
+    /// configure events per view until [`Self::end_configure_batch`].
+    pub configure_batch_depth: usize,
+    pub pending_configure_views: Vec<u32>,
 
     /// wp_color_management_v1. Smithay has no handler for it, so the
     /// implementation is in crate::color_management.
@@ -2116,6 +2120,8 @@ impl ViewportState {
             needs_restack: false,
             needs_colour_notify: false,
             foreign_outputs_dirty: Vec::new(),
+            configure_batch_depth: 0,
+            pending_configure_views: Vec::new(),
 
             color_management,
             color_representation,
@@ -4818,6 +4824,72 @@ impl ViewportState {
             }
         }
         self.send_pending_configures();
+    }
+
+    /// Start coalescing per-view configures across an IPC / shell-drain batch.
+    pub fn begin_configure_batch(&mut self) {
+        self.configure_batch_depth += 1;
+    }
+
+    /// End a configure batch and emit at most one configure per touched view.
+    pub fn end_configure_batch(&mut self) {
+        self.configure_batch_depth = self.configure_batch_depth.saturating_sub(1);
+        if self.configure_batch_depth == 0 {
+            let pending = std::mem::take(&mut self.pending_configure_views);
+            for id in pending {
+                self.flush_view_configure(id);
+            }
+        }
+    }
+
+    /// Queue a view configure during a batch, or flush immediately outside one.
+    pub(crate) fn queue_view_configure(&mut self, id: u32) {
+        if self.configure_batch_depth > 0 {
+            if !self.pending_configure_views.contains(&id) {
+                self.pending_configure_views.push(id);
+            }
+        } else {
+            self.flush_view_configure(id);
+        }
+    }
+
+    /// Keep `view.configured`'s size aligned when a fullscreen configure updates
+    /// `pending.size` outside `view_layout`, so a later exit back to the old
+    /// layout size does not skip re-configuring.
+    pub(crate) fn sync_configured_size(&mut self, id: u32, width: i32, height: i32) {
+        if let Some(view) = self.views.get_mut(id) {
+            if let Some(configured) = view.configured.as_mut() {
+                configured.0 = width;
+                configured.1 = height;
+            }
+        }
+    }
+
+    /// Emit pending Wayland / X11 configures for `id` if it is ready.
+    fn flush_view_configure(&mut self, id: u32) {
+        let Some(view) = self.views.get_mut(id) else {
+            return;
+        };
+        if !view.mapped {
+            view.pending_x11_configure = None;
+            return;
+        }
+        let pending_x11 = view.pending_x11_configure.take();
+        let window = view.window.clone();
+        if let Some(toplevel) = window.toplevel() {
+            if crate::shell_client::initial_configure_sent(toplevel) {
+                toplevel.send_pending_configure();
+            }
+        }
+        if let Some(rect) = pending_x11 {
+            if let Some(x11) = window.x11_surface() {
+                if x11.last_configure() != rect {
+                    if let Err(e) = x11.configure(rect) {
+                        tracing::warn!("could not configure an X11 window: {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Put the stack back the way the desktop is meant to look: floating

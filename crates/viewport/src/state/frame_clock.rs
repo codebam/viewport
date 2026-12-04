@@ -393,10 +393,24 @@ impl ViewportState {
     ///
     /// Cheap to call on all of them: `send_pending_configure` is a no-op for a
     /// window whose pending state matches what it was last told.
-    pub(crate) fn send_pending_configures(&self) {
+    pub(crate) fn send_pending_configures(&mut self) {
+        if self.configure_batch_depth > 0 {
+            let ids: Vec<u32> = self
+                .views
+                .iter()
+                .filter(|view| view.mapped && view.placed)
+                .map(|view| view.id)
+                .collect();
+            for id in ids {
+                self.queue_view_configure(id);
+            }
+            return;
+        }
         for window in self.space.elements() {
             if let Some(toplevel) = window.toplevel() {
-                toplevel.send_pending_configure();
+                if crate::shell_client::initial_configure_sent(toplevel) {
+                    toplevel.send_pending_configure();
+                }
             }
         }
     }

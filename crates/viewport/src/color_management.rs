@@ -290,16 +290,26 @@ pub struct CreatorParams {
 // for the object, so a client using one twice is a use-after-destroy that
 // wayland-server rejects before this code is reached.
 
-/// The colour state a client has set but whose commit has not landed yet.
-///
-/// Double-buffered like any other surface state: the set/unset requests write
-/// here, and a post-commit hook moves the value into [`SurfaceColor`], so a
-/// description applies with the commit that carried it rather than a frame
-/// early. A client that sets a description and never commits keeps drawing in
-/// whatever it drew in before — which is what "pending" means everywhere else
-/// in the protocol, and what this did not do before.
+/// The colour state a client has set, tracked inside Smithay's per-surface
+/// `cached_state` so blocked/synchronized surface transactions keep their own
+/// commit snapshot instead of reading newer uncommitted requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CachedSurfaceColor {
+    pub description: Option<Description>,
+}
+
+impl smithay::wayland::compositor::Cacheable for CachedSurfaceColor {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct PendingSurfaceColor(pub std::sync::Mutex<Option<Description>>);
+struct ColorHookRegistered;
 
 /// Park "no image description" for the next commit.
 ///
@@ -308,31 +318,26 @@ pub struct PendingSurfaceColor(pub std::sync::Mutex<Option<Description>>);
 /// description it has until the client commits the state that drops it.
 fn park_unset_colour(surface: &WlSurface) {
     with_states(surface, |states| {
-        if let Some(pending) = states.data_map.get::<PendingSurfaceColor>() {
-            if let Ok(mut slot) = pending.0.lock() {
-                *slot = None;
-            }
-        }
+        states
+            .cached_state
+            .get::<CachedSurfaceColor>()
+            .pending()
+            .description = None;
     });
 }
 
-/// Move a surface's pending colour into its live colour, if any is parked.
+/// Move a surface's committed cached colour into its live colour.
 ///
-/// Runs from the post-commit hook; the value stays parked rather than being
-/// taken, so a commit that carries nothing still re-applies the last request,
-/// which is what double-buffered state does when it is committed again.
-///
-/// Answers whether the live description changed, which is what tells the loop
-/// to look at automatic HDR again: a client changing what its buffers are is
-/// the moment it can start saying "this is HDR", and waiting for a fullscreen
-/// transition to notice would leave a game that enables HDR from its options
-/// screen — fullscreen already — on an SDR output.
+/// Runs from the post-commit hook when the surface's transaction lands, so
+/// blocked or synchronized commits see the snapshot from their own commit
+/// rather than later uncommitted requests.
 fn apply_pending_colour(surface: &WlSurface) -> bool {
     with_states(surface, |states| {
-        let pending = states
-            .data_map
-            .get::<PendingSurfaceColor>()
-            .and_then(|pending| pending.0.lock().ok().and_then(|slot| *slot));
+        let committed = states
+            .cached_state
+            .get::<CachedSurfaceColor>()
+            .current()
+            .description;
         states
             .data_map
             .insert_if_missing_threadsafe(SurfaceColor::default);
@@ -342,10 +347,10 @@ fn apply_pending_colour(surface: &WlSurface) -> bool {
         let Ok(mut slot) = color.0.lock() else {
             return false;
         };
-        let changed = *slot != pending;
-        *slot = pending;
+        let changed = *slot != committed;
+        *slot = committed;
         if changed {
-            tracing::debug!("surface colour description is now {pending:?}");
+            tracing::debug!("surface colour description is now {committed:?}");
         }
         changed
     })
@@ -510,7 +515,7 @@ impl Dispatch<WpColorManagerV1, ()> for ViewportState {
                 let first = with_states(&surface, |states| {
                     states
                         .data_map
-                        .insert_if_missing_threadsafe(PendingSurfaceColor::default)
+                        .insert_if_missing_threadsafe(ColorHookRegistered::default)
                 });
                 if first {
                     smithay::wayland::compositor::add_post_commit_hook::<ViewportState, _>(
@@ -863,13 +868,10 @@ impl Dispatch<WpColorManagementSurfaceV1, WlSurface> for ViewportState {
                         // previous frame's colours.
                         with_states(surface, |states| {
                             states
-                                .data_map
-                                .insert_if_missing_threadsafe(PendingSurfaceColor::default);
-                            if let Some(pending) = states.data_map.get::<PendingSurfaceColor>() {
-                                if let Ok(mut slot) = pending.0.lock() {
-                                    *slot = held;
-                                }
-                            }
+                                .cached_state
+                                .get::<CachedSurfaceColor>()
+                                .pending()
+                                .description = held;
                         });
                     }
 

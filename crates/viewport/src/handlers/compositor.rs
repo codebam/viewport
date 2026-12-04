@@ -301,10 +301,10 @@ impl ViewportState {
 
         let unmapped_toplevel = self.unmap_if_buffer_removed(surface);
         xdg_shell::handle_commit(self, surface, unmapped_toplevel);
-        // `wp_content_type_v1` changes on a commit rather than through a
-        // request, so this is where a window that starts playing a video is
-        // noticed. Only the change is sent on.
+        // `wp_content_type_v1` and `xdg_toplevel_icon_v1` change on a commit
+        // rather than immediately on request dispatch.
         self.notify_content_change(surface);
+        self.sync_committed_icon(surface);
         // A layer surface has no size until it is arranged, and will not
         // paint until it has been configured. `layer_commit` answers whether
         // the surface is the layer root: a layer map's TOPLEVEL lookup can
@@ -389,6 +389,34 @@ impl ViewportState {
             configured.0,
             configured.1
         );
+    }
+
+    /// Sync `xdg_toplevel_icon_v1` only once the client commits it.
+    fn sync_committed_icon(&mut self, surface: &WlSurface) {
+        let icon = with_states(surface, |states| {
+            if !states
+                .cached_state
+                .has::<smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState>()
+            {
+                return None;
+            }
+            states
+                .cached_state
+                .get::<smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState>()
+                .current()
+                .icon_name()
+                .map(str::to_owned)
+        });
+        let Some(view) = self.views.find_by_surface_mut(surface) else {
+            return;
+        };
+        if view.icon == icon {
+            return;
+        }
+        let id = view.id;
+        view.icon = icon.clone();
+        tracing::debug!("view {id}: icon {icon:?}");
+        self.notify_props(surface);
     }
 
     /// Tell the shell about a window the moment its client first paints.

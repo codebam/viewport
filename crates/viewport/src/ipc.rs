@@ -850,6 +850,7 @@ impl ViewportState {
         let token = match self
             .loop_handle
             .insert_source(source, move |readiness, shared, state| {
+                state.begin_configure_batch();
                 if readiness.readable {
                     state.ipc_read(id, &shared.0);
                 }
@@ -864,6 +865,7 @@ impl ViewportState {
                 // outside this callback can ever observe a stack that is owed a
                 // restack, whatever order calloop happens to run the rest in.
                 state.settle();
+                state.end_configure_batch();
                 state.ipc.reap(&state.loop_handle.clone());
                 Ok(PostAction::Continue)
             }) {
@@ -1017,11 +1019,13 @@ impl ViewportState {
         else {
             return;
         };
+        self.begin_configure_batch();
         self.ipc_read(id, &stream);
         // The same promise the read source's own callback makes: nothing
         // outside this turn may observe a stack that is owed a restack,
         // whichever turn of the loop the messages were dispatched in.
         self.settle();
+        self.end_configure_batch();
         self.ipc.reap(&self.loop_handle.clone());
     }
 
@@ -1041,6 +1045,7 @@ impl ViewportState {
             return;
         }
 
+        self.begin_configure_batch();
         // By index, and every page: each engine has a mailbox of its own, so
         // which one a message came from is which one it was taken out of.
         for page in 0..self.shells.len() {
@@ -1075,6 +1080,8 @@ impl ViewportState {
                 self.ipc_dispatch_at(0, origin, message.as_bytes());
             }
         }
+        self.settle();
+        self.end_configure_batch();
 
         // A new frame is a reason to draw, and nothing else will ask: the
         // vblank loop stops when there is nothing left to submit, and the

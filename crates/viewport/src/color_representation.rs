@@ -27,8 +27,6 @@
 // full row away from anything Vulkan can name. A client asking for one is
 // refused at the request rather than accepted and quietly ignored.
 
-use std::sync::Mutex;
-
 use smithay::reexports::wayland_protocols::wp::color_representation::v1::server::{
     wp_color_representation_manager_v1::{self, WpColorRepresentationManagerV1},
     wp_color_representation_surface_v1::{
@@ -41,7 +39,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
-use smithay::wayland::compositor::{with_states, BufferAssignment, SurfaceAttributes};
+use smithay::wayland::compositor::{with_states, BufferAssignment, Cacheable, SurfaceAttributes};
 
 pub use viewport_vulkan::color::{
     ChromaLocation, ChromaSiting, Coefficients, Range, Representation, SurfaceRepresentation,
@@ -163,39 +161,43 @@ pub fn siting_from_wire(wire: WireChromaLocation) -> Option<ChromaSiting> {
     })
 }
 
-/// The colour representation a client has set but whose commit has not
-/// landed yet.
-///
-/// Double-buffered like every other surface state in the protocol, and
-/// parked here for the same reason `PendingSurfaceColor` is: a declaration
-/// applies with the commit that carries it, not a frame early. It also
-/// carries the compatibility check against the buffer that commit attached.
-#[derive(Debug, Default)]
-pub struct PendingRepresentation(pub Mutex<Option<Representation>>);
+/// The colour representation a client has set, stored inside Smithay's
+/// per-surface `cached_state` so blocked/synchronized transactions keep their
+/// own commit snapshot instead of reading newer uncommitted requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CachedRepresentation(pub Option<Representation>);
 
-/// Swap the parked representation into the live one, and hold the commit to
-/// it.
-///
-/// Runs from the post-commit hook registered by `get_surface`. The value
-/// stays parked rather than being taken, so a later commit that carries no
-/// new request keeps the last declaration — which is what double-buffered
-/// state does when it is committed again, and what makes the declaration
-/// survive a client that only ever says it once.
+impl Cacheable for CachedRepresentation {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+#[derive(Debug, Default)]
+struct RepresentationHookRegistered;
+
+/// Swap the committed representation from the surface transaction into
+/// [`SurfaceRepresentation`], and hold the commit to it.
 fn apply_pending_representation(
     surface: &WlSurface,
     object: Option<&WpColorRepresentationSurfaceV1>,
 ) {
     with_states(surface, |states| {
-        let pending = states
-            .data_map
-            .get::<PendingRepresentation>()
-            .and_then(|pending| pending.0.lock().ok().and_then(|slot| *slot));
+        let committed = states
+            .cached_state
+            .get::<CachedRepresentation>()
+            .current()
+            .0;
         states
             .data_map
             .insert_if_missing_threadsafe(SurfaceRepresentation::default);
         if let Some(held) = states.data_map.get::<SurfaceRepresentation>() {
             if let Ok(mut slot) = held.0.lock() {
-                *slot = pending;
+                *slot = committed;
             }
         }
 
@@ -205,7 +207,7 @@ fn apply_pending_representation(
         // that committed one has said something contradictory — which is its
         // error to raise, its connection to lose, and the only way a wrong
         // declaration stops being a quiet one.
-        let Some(_declaration) = pending.filter(|declaration| !declaration.is_empty()) else {
+        let Some(_declaration) = committed.filter(|declaration| !declaration.is_empty()) else {
             return;
         };
         let Some(object) = object else {
@@ -313,7 +315,7 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for ViewportState {
                 let first = with_states(&surface, |states| {
                     states
                         .data_map
-                        .insert_if_missing_threadsafe(PendingRepresentation::default)
+                        .insert_if_missing_threadsafe(RepresentationHookRegistered::default)
                 });
                 if first {
                     smithay::wayland::compositor::add_post_commit_hook::<ViewportState, _>(
@@ -456,26 +458,18 @@ impl Dispatch<WpColorRepresentationSurfaceV1, WlSurface> for ViewportState {
     }
 }
 
-/// The declaration a surface is currently heading towards: what is parked
-/// for the next commit if anything is, and otherwise what the commit before
-/// it settled on.
-///
-/// The requests write single fields of this, so it has to be readable before
-/// the commit that applies it — a client that sets the siting twice in a
-/// row, or the siting and then the matrix, amends one running declaration
-/// rather than starting a second.
+/// The declaration a surface is currently heading towards in its pending
+/// `CachedRepresentation`. Because `Destroy` sets pending directly to `None`
+/// and `Cacheable::commit` preserves the last committed value in pending until
+/// overwritten, reading `.pending()` never resurrects an unset declaration from
+/// `SurfaceRepresentation`.
 fn current_declaration(surface: &WlSurface) -> Option<Representation> {
     with_states(surface, |states| {
         states
-            .data_map
-            .get::<PendingRepresentation>()
-            .and_then(|pending| pending.0.lock().ok().and_then(|held| *held))
-            .or_else(|| {
-                states
-                    .data_map
-                    .get::<SurfaceRepresentation>()
-                    .and_then(|held| held.0.lock().ok().and_then(|value| *value))
-            })
+            .cached_state
+            .get::<CachedRepresentation>()
+            .pending()
+            .0
     })
 }
 
@@ -483,13 +477,10 @@ fn current_declaration(surface: &WlSurface) -> Option<Representation> {
 fn park(surface: &WlSurface, representation: Option<Representation>) {
     with_states(surface, |states| {
         states
-            .data_map
-            .insert_if_missing_threadsafe(PendingRepresentation::default);
-        if let Some(pending) = states.data_map.get::<PendingRepresentation>() {
-            if let Ok(mut slot) = pending.0.lock() {
-                *slot = representation;
-            }
-        }
+            .cached_state
+            .get::<CachedRepresentation>()
+            .pending()
+            .0 = representation;
     });
 }
 

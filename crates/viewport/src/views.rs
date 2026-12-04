@@ -293,6 +293,8 @@ pub struct View {
     /// is told its whole rectangle, when the rectangle does — and then only
     /// when it does not already hold it. See the two gates in `view_layout`.
     pub configured: Option<Configured>,
+    /// Coalesced X11 configure rectangle waiting for the end of an IPC batch.
+    pub pending_x11_configure: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
 }
 
 impl View {
@@ -638,6 +640,7 @@ impl View {
     /// later buffer commit re-maps cleanly.
     pub fn reset_for_unmap(&mut self) {
         self.mapped = false;
+        self.icon = None;
         self.placed = false;
         self.placed_at = None;
         self.drawn_at = None;
@@ -665,6 +668,7 @@ impl View {
         self.last_mismatch = None;
         self.foreign = None;
         self.configured = None;
+        self.pending_x11_configure = None;
     }
 }
 
@@ -793,6 +797,7 @@ impl Views {
             rule_confine_pointer: false,
             rule_decorate: None,
             configured: None,
+            pending_x11_configure: None,
             foreign: None,
         });
         id

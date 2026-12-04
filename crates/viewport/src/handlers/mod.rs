@@ -579,35 +579,11 @@ impl smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler for ViewportSta
     fn set_icon(
         &mut self,
         _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel,
-        wl_surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        _wl_surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
-        // The icon is in the surface's *pending* state when this request
-        // arrives: Smithay promotes it into the current state on the icon
-        // surface's commit, which is after this returns. Reading `current()`
-        // here saw only what an earlier icon had left behind — so a window's
-        // first icon was read as none and never looked at again. The request
-        // is applied on that commit either way, so reading it early costs
-        // nothing and gets the fresh name.
-        let icon = smithay::wayland::compositor::with_states(&wl_surface, |states| {
-            states
-                .cached_state
-                .get::<smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState>()
-                .pending()
-                .icon_name()
-                .map(|name| name.to_owned())
-        });
-
-        let Some(view) = self.views.find_by_surface_mut(&wl_surface) else {
-            return;
-        };
-        if view.icon == icon {
-            return;
-        }
-        view.icon = icon.clone();
-        tracing::debug!("view {}: icon {icon:?}", view.id);
-        // The same path a title change takes, so the icon reaches the outside
-        // window list along with everything else that describes the window.
-        self.notify_props(&wl_surface);
+        // Double-buffered: Smithay writes `ToplevelIconCachedState::pending()`
+        // and promotes it on `wl_surface.commit`, where `sync_committed_icon`
+        // reads `.current()` and emits `view.props`.
     }
 }
 
@@ -797,6 +773,9 @@ impl crate::workspace::WorkspaceOutputs for ViewportState {
         self.space.outputs().cloned().collect()
     }
 }
+
+#[cfg(test)]
+mod configure_commit_tests;
 
 #[cfg(test)]
 mod grab_focus_tests {

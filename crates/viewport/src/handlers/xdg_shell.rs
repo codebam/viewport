@@ -159,13 +159,17 @@ impl XdgShellHandler for ViewportState {
             .find_by_surface(surface.wl_surface())
             .map(|view| view.id)
         else {
-            surface.send_configure();
+            if crate::shell_client::initial_configure_sent(&surface) {
+                surface.send_configure();
+            }
             return;
         };
         let mapped = self.views.get(id).is_some_and(|view| view.mapped);
         crate::apply::set_view_minimized(self, id, true);
         // xdg-shell has no minimized state enum, but still requires an answer.
-        surface.send_configure();
+        if crate::shell_client::initial_configure_sent(&surface) {
+            surface.send_configure();
+        }
         if mapped {
             self.notify_minimized(id, true);
         }
@@ -345,7 +349,12 @@ impl XdgDecorationHandler for ViewportState {
         // keeps the pending state the policy's, and the mode lands again if
         // the client creates a fresh object.
         let mode = self.decoration_mode_for(toplevel.wl_surface());
-        answer_decoration(&toplevel, mode);
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(mode);
+        });
+        if crate::shell_client::initial_configure_sent(&toplevel) {
+            toplevel.send_pending_configure();
+        }
     }
 }
 
@@ -353,7 +362,9 @@ fn answer_decoration(toplevel: &ToplevelSurface, mode: DecorationMode) {
     toplevel.with_pending_state(|state| {
         state.decoration_mode = Some(mode);
     });
-    toplevel.send_configure();
+    if crate::shell_client::initial_configure_sent(toplevel) {
+        toplevel.send_configure();
+    }
 }
 
 /// KDE's older server-decoration protocol, what Plasma clients spoke before
@@ -472,7 +483,17 @@ impl ViewportState {
         let server = self
             .views
             .find_by_surface(surface)
-            .and_then(|view| view.rule_decorate)
+            .and_then(|view| {
+                view.rule_decorate.or_else(|| {
+                    crate::config::rule_flag(
+                        self.config.rules.as_ref(),
+                        "decorate",
+                        &view.app_id(),
+                        &view.title(),
+                        view.tag.as_deref(),
+                    )
+                })
+            })
             .unwrap_or(self.server_decorations);
         if server {
             DecorationMode::ServerSide
@@ -492,7 +513,12 @@ impl ViewportState {
             return;
         };
         let mode = self.decoration_mode_for(toplevel.wl_surface());
-        answer_decoration(toplevel, mode);
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(mode);
+        });
+        if crate::shell_client::initial_configure_sent(toplevel) {
+            toplevel.send_pending_configure();
+        }
     }
 
     /// Tell the shell who this window belongs to now.
@@ -593,6 +619,7 @@ impl ViewportState {
         output: Option<&smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
         crate::apply::set_toplevel_state(surface, xdg_toplevel::State::Fullscreen, fullscreen);
+        let mut fullscreen_size = None;
         if fullscreen {
             if let Some(view) = self.views.find_by_surface(surface.wl_surface()) {
                 if let Some(geometry) =
@@ -605,10 +632,16 @@ impl ViewportState {
                     surface.with_pending_state(|pending| {
                         pending.size = Some((w, h).into());
                     });
+                    fullscreen_size = Some((view.id, w, h));
                 }
             }
         }
-        surface.send_configure();
+        if crate::shell_client::initial_configure_sent(surface) {
+            surface.send_configure();
+        }
+        if let Some((id, w, h)) = fullscreen_size {
+            self.sync_configured_size(id, w, h);
+        }
 
         let Some(view) = self.views.find_by_surface(surface.wl_surface()) else {
             return;
@@ -637,7 +670,9 @@ impl ViewportState {
 
     fn answer_maximized(&mut self, surface: &ToplevelSurface, maximized: bool) {
         crate::apply::set_toplevel_state(surface, xdg_toplevel::State::Maximized, maximized);
-        surface.send_configure();
+        if crate::shell_client::initial_configure_sent(surface) {
+            surface.send_configure();
+        }
 
         let Some(view) = self.views.find_by_surface(surface.wl_surface()) else {
             return;
@@ -995,9 +1030,7 @@ pub fn handle_commit(state: &mut ViewportState, surface: &WlSurface, skip_initia
                 if !sent {
                     let mode = state.decoration_mode_for(surface);
                     toplevel.with_pending_state(|pending| {
-                        if pending.decoration_mode.is_none() {
-                            pending.decoration_mode = Some(mode);
-                        }
+                        pending.decoration_mode = Some(mode);
                     });
                     toplevel.send_configure();
                 }

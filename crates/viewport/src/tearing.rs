@@ -27,6 +27,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
+use smithay::wayland::compositor::{add_post_commit_hook, with_states, Cacheable};
 
 /// The global, and which surfaces have asked.
 #[derive(Debug, Default)]
@@ -137,6 +138,57 @@ pub struct ControlData {
     pub surface: WlSurface,
 }
 
+#[derive(Debug, Default)]
+struct TearingHookRegistered;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TearingCachedState {
+    wants: bool,
+}
+
+impl Cacheable for TearingCachedState {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+fn ensure_tearing_commit_hook<D>(surface: &WlSurface)
+where
+    D: TearingControlHandler + 'static,
+{
+    let register = with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(TearingHookRegistered::default)
+    });
+    if register {
+        add_post_commit_hook::<D, _>(surface, |state, _, surface| {
+            let wants = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<TearingCachedState>()
+                    .current()
+                    .wants
+            });
+            state.tearing_control_state().set(surface, wants);
+        });
+    }
+}
+
+fn set_pending_tearing_hint(surface: &WlSurface, wants: bool) {
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<TearingCachedState>()
+            .pending()
+            .wants = wants;
+    });
+}
+
 impl<D> GlobalDispatch<WpTearingControlManagerV1, (), D> for TearingControlState
 where
     D: GlobalDispatch<WpTearingControlManagerV1, ()>
@@ -197,6 +249,7 @@ where
             return;
         }
         state.tearing_control_state().bind(&surface);
+        ensure_tearing_commit_hook::<D>(&surface);
 
         data_init.init(id, ControlData { surface });
     }
@@ -207,7 +260,7 @@ where
     D: Dispatch<WpTearingControlV1, ControlData> + TearingControlHandler + 'static,
 {
     fn request(
-        state: &mut D,
+        _state: &mut D,
         _client: &Client,
         _control: &WpTearingControlV1,
         request: wp_tearing_control_v1::Request,
@@ -222,13 +275,10 @@ where
             return;
         };
 
-        // Applied now rather than on the next commit. The protocol makes it
-        // double-buffered surface state; treating it as immediate is visible
-        // only as one frame that tears a frame early or late, and keeping a
-        // second copy of it in the surface tree to be exact costs more than
-        // that frame is worth.
+        // Double-buffered per wp-tearing-control-v1: stage the hint on the
+        // surface until the client commits it.
         let wants = hint == PresentationHint::Async;
-        state.tearing_control_state().set(&data.surface, wants);
+        set_pending_tearing_hint(&data.surface, wants);
     }
 
     fn destroyed(
@@ -239,12 +289,13 @@ where
     ) {
         let tearing = state.tearing_control_state();
         tearing.unbind(&data.surface);
-        // Back to whole frames — but only once nothing is left speaking for
-        // the surface. The object going away says this control no longer
-        // wants anything; if another control for the same surface is somehow
-        // still alive, destroying this one must not clear the hint *it* set.
+        // Back to whole frames — staged as double-buffered state if the surface
+        // is still alive, or pruned right away once the surface is gone.
         if !tearing.bound(&data.surface) {
-            tearing.set(&data.surface, false);
+            set_pending_tearing_hint(&data.surface, false);
+            if !smithay::utils::IsAlive::alive(&data.surface) {
+                tearing.set(&data.surface, false);
+            }
         }
         // Either way the record of this object is gone, and when the surface
         // itself dies its remaining controls are destroyed through here too,
