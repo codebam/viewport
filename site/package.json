@@ -1,0 +1,19 @@
+{
+  "name": "viewport-docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Documentation site for Viewport (viewport.codebam.ca)",
+  "license": "MIT",
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "dev": "npm run sync && vitepress dev src",
+    "build": "npm run sync && vitepress build src",
+    "preview": "vitepress preview src",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3",
+    "wrangler": "^4.170.0"
+  }
+}
