@@ -549,6 +549,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' entranceTransformForTest: entranceTransform,'
   + ' fullscreenOnForTest: fullscreenOn,'
   + ' maximizedOnForTest: maximizedOn,'
+  + ' selectedIdsForTest: selectedIds,'
+  + ' maximizedForTest: maximized,'
   + ' dynamicOrderForTest: dynamicOrder,'
   + ' visibleLeavesForTest: visibleLeaves, containsNodeForTest: containsNode,'
   + ' collapseForTest: collapse, newSplitForTest: newSplit,'
@@ -650,6 +652,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      Exported so a test can hand it a rect off the pixel grid — the browser
      produces those constantly and this harness's stubs never would. */
   + ' reportGeometryForTest: reportGeometry,'
+  + ' overlayRectForTest: typeof overlayRect !== "undefined" ? overlayRect : undefined,'
   /* What the weather widget draws for a forecast, which is the one part of
      that widget reachable without a network: the fetch is stubbed nowhere and
      the line it composes is what the bar shows. */
@@ -907,6 +910,26 @@ if (sessionTest) {
   check('a normal switch to a new ruled workspace runs it once',
     sent.slice(switchMark).filter((m) => m.type === 'shell.exec'
       && m.command === 'echo switched').length === 1);
+
+  {
+    /* Session-specific degenerate/stale-slot check: restoring a session with
+     * invalid floating bounds or non-positive/stale slot IDs must not throw or
+     * pollute restored workspace state. */
+    let threw = false;
+    try {
+      emit({ type: 'session.restore', state: JSON.stringify({
+        version: 1, layout: mode,
+        workspace_catalog: [{ id: 406, name: '' }],
+        workspaces: { 406: { mode: 'tiling', tree: { type: 'leaf', id: -9, weight: 0 } } },
+        floating: { 99999: { x: null, y: -10, width: 0, height: -5, workspace: 406 } },
+        outputs: { 'MISSING-OUT': { workspace: 406 } },
+      }) });
+    } catch {
+      threw = true;
+    }
+    check('session restore with degenerate floating/stale slots ignores invalid geometry cleanly',
+      !threw && globalThis.__shell.floatingForTest(99999) === null);
+  }
 
   check('teardown clean', process.exitCode !== 1);
   process.exit(process.exitCode ?? 0);
@@ -9088,6 +9111,7 @@ if (mode === 'scrolling') {
 
   fire('click');
   emit({ type: 'view.removed', id: 90 });
+
   check('teardown clean', process.exitCode !== 1);
 }
 
@@ -11722,6 +11746,222 @@ emit({ type: 'view.removed', id: 4 });
       emit({ type: 'session.unlocked' });
       emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
     }
+  }
+
+  {
+    /* Unit 1 hardening: destroyed views mid-motion, hidden/detached/NaN/zero
+     * geometry & overlays, degenerate overview area, degenerate floating/rule
+     * dimensions, and invalid output layouts. */
+    const sh = globalThis.__shell;
+
+    /* 1a. Destroying a view mid-fadeIn must cancel stale rAF sample/done
+     * emission (zero view.opacity/view.layout/view.visible after removal). */
+    const realRaf = global.requestAnimationFrame;
+    const rafQueue = [];
+    global.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    try {
+      emit({
+        type: 'config',
+        layout: mode,
+        rules: HARNESS_RULES,
+        motion: { enabled: true, duration: 200, windows_in: { enabled: true, duration: 200, style: 'popin' } },
+      });
+      emit({
+        type: 'view.added',
+        id: 1951,
+        title: 'fade-race',
+        app_id: 'fade-race',
+        tag: null,
+        output: 'DP-1',
+        min_width: 0,
+        min_height: 0,
+        floating: false,
+        minimized: false,
+        width: 800,
+        height: 600,
+      });
+      const v1951 = sh.views.get(1951);
+      sh.fadeInForTest(1951, 'windows_in');
+      check('fadeIn schedules animation frame on motion-enabled arrival',
+        Boolean(v1951) && rafQueue.length > 0);
+
+      emit({ type: 'view.removed', id: 1951 });
+      const afterRemove = sent.length;
+      for (const t of [0, 100, 300]) {
+        const pending = rafQueue.splice(0, rafQueue.length);
+        for (const cb of pending) cb(t);
+      }
+      check('removed view emits no view.opacity/layout/visible from stale fadeIn frames',
+        sent.slice(afterRemove).every((m) => m.id !== 1951));
+    } finally {
+      global.requestAnimationFrame = realRaf;
+      emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+    }
+
+    /* 1b. Hidden, detached, NaN, or zero-extent reportGeometry never emits
+     * view.layout, retracts once when previously visible, and restores cleanly. */
+    emit({
+      type: 'view.added',
+      id: 1952,
+      title: 'geo-guard',
+      app_id: 'geo-guard',
+      tag: null,
+      output: 'DP-1',
+      min_width: 0,
+      min_height: 0,
+      floating: false,
+      minimized: false,
+      width: 600,
+      height: 400,
+    });
+    const v1952 = sh.views.get(1952);
+    const origRect = v1952.viewport.getBoundingClientRect;
+    sh.reportGeometryForTest(1952);
+    let at = sent.length;
+    v1952.el.hidden = true;
+    sh.reportGeometryForTest(1952);
+    sh.reportGeometryForTest(1952);
+    check('hidden view retracts visibility once and emits no view.layout',
+      sent.slice(at).filter((m) => m.type === 'view.visible' && m.id === 1952 && m.visible === false).length === 1 &&
+      sent.slice(at).filter((m) => m.type === 'view.layout' && m.id === 1952).length === 0);
+
+    v1952.el.hidden = false;
+    sh.reportGeometryForTest(1952);
+    at = sent.length;
+    v1952.el.isConnected = false;
+    sh.reportGeometryForTest(1952);
+    check('detached view retracts visibility and emits no view.layout',
+      sent.slice(at).filter((m) => m.type === 'view.visible' && m.id === 1952 && m.visible === false).length === 1 &&
+      sent.slice(at).filter((m) => m.type === 'view.layout' && m.id === 1952).length === 0);
+
+    delete v1952.el.isConnected;
+    sh.reportGeometryForTest(1952);
+    at = sent.length;
+    v1952.viewport.getBoundingClientRect = () => ({ left: 10, top: 20, width: Number.NaN, height: 300 });
+    sh.reportGeometryForTest(1952);
+    check('NaN measured rect retracts visibility and emits no view.layout',
+      sent.slice(at).filter((m) => m.type === 'view.visible' && m.id === 1952 && m.visible === false).length === 1 &&
+      sent.slice(at).filter((m) => m.type === 'view.layout' && m.id === 1952).length === 0);
+    v1952.viewport.getBoundingClientRect = origRect;
+    sh.reportGeometryForTest(1952);
+
+    /* 1c. renderOverview with 0x0 windowsEl never emits non-positive scale or NaN. */
+    const dp1 = sh.outputs.get('DP-1');
+    const origWindowsRect = dp1.windowsEl.getBoundingClientRect;
+    at = sent.length;
+    dp1.windowsEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    const badOverviewLayouts = sent.slice(at).filter((m) => m.type === 'view.layout'
+      && (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !(m.width > 0) || !(m.height > 0)
+        || (m.scale !== undefined && !(m.scale > 0))));
+    check('overview over 0x0 area emits no degenerate scale or view.layout',
+      badOverviewLayouts.length === 0);
+    dp1.windowsEl.getBoundingClientRect = origWindowsRect;
+    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    emit({ type: 'view.removed', id: 1952 });
+
+    /* 1d. Degenerate naturalWidth / rule floating sizes clamp to positive finite rects. */
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: [
+        ...HARNESS_RULES,
+        { app_id: '^bad-float$', floating: true, width: 0, height: -50, x: Number.NaN, y: 40 },
+      ],
+    });
+    emit({
+      type: 'view.added',
+      id: 1953,
+      title: 'bad-float',
+      app_id: 'bad-float',
+      tag: null,
+      output: 'DP-1',
+      min_width: -10,
+      min_height: Number.NaN,
+      floating: true,
+      minimized: false,
+      width: 0,
+      height: 0,
+    });
+    const fl = sh.floatingForTest(1953);
+    check('degenerate floating and rule dimensions produce positive finite rect',
+      Boolean(fl) && Number.isFinite(fl.x) && Number.isFinite(fl.y)
+      && fl.width >= 1 && fl.height >= 1);
+    emit({ type: 'view.removed', id: 1953 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+    /* 1e. overlayRect guards hidden, detached, and non-finite rects. */
+    const ovHidden = { hidden: true, isConnected: true, getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 40 }) };
+    const ovDetached = { hidden: false, isConnected: false, getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 40 }) };
+    const ovNan = { hidden: false, isConnected: true, getBoundingClientRect: () => ({ left: 10, top: 10, width: Number.NaN, height: 40 }) };
+    check('overlayRect rejects hidden, detached, and NaN elements',
+      sh.overlayRectForTest(ovHidden) === null &&
+      sh.overlayRectForTest(ovDetached) === null &&
+      sh.overlayRectForTest(ovNan) === null);
+
+    /* 1f. syncOutputs ignores malformed arrays and zero/NaN output dimensions. */
+    const beforeOutputCount = sh.outputs.size;
+    emit({ type: 'output.layout', outputs: undefined });
+    emit({
+      type: 'output.layout',
+      outputs: [
+        {
+          name: 'DP-1',
+          enabled: true,
+          x: 0,
+          y: 0,
+          width: 1920,
+          height: 1080,
+          usable_x: 0,
+          usable_y: 0,
+          usable_width: 1920,
+          usable_height: 1080,
+        },
+        {
+          name: 'BOGUS-ZERO',
+          enabled: true,
+          x: 1920,
+          y: 0,
+          width: 0,
+          height: 1080,
+          usable_x: 1920,
+          usable_y: 0,
+          usable_width: 0,
+          usable_height: 1080,
+        },
+        {
+          name: 'BOGUS-NAN',
+          enabled: true,
+          x: 1920,
+          y: 0,
+          width: Number.NaN,
+          height: 720,
+        },
+      ],
+    });
+    check('syncOutputs ignores undefined lists and zero/NaN output layouts',
+      sh.outputs.size === beforeOutputCount && !sh.outputs.has('BOGUS-ZERO') && !sh.outputs.has('BOGUS-NAN'));
+
+    /* 1g. removeView clears selectedIds, stale maximized entries across all
+     * workspaces, and child parent pointers pointing at the removed view. */
+    emit({
+      type: 'view.added', id: 1954, title: 'parent', app_id: 'parent',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400,
+    });
+    emit({
+      type: 'view.added', id: 1955, title: 'child', app_id: 'child',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 400, height: 300,
+      parent: 1954,
+    });
+    sh.selectedIdsForTest.add(1954);
+    sh.maximizedForTest.set(999, 1954);
+    emit({ type: 'view.removed', id: 1954 });
+    check('removeView clears selectedIds, stale maximized workspaces, and child.parent',
+      !sh.selectedIdsForTest.has(1954) && !sh.maximizedForTest.has(999)
+      && sh.views.get(1955)?.parent === null);
+    emit({ type: 'view.removed', id: 1955 });
   }
 
   check('teardown clean', process.exitCode !== 1);

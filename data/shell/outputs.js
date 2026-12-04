@@ -114,9 +114,18 @@ function redockOpenOverlays() {
 }
 
 function syncOutputs(list) {
+  const rawList = Array.isArray(list) ? list : [];
   physicalOutputs.clear();
-  for (const info of list) physicalOutputs.set(info.name, { name: info.name, info });
-  list = list.filter((info) => info.enabled !== false && info.role !== 'mirror-sink');
+  for (const info of rawList) {
+    if (info && typeof info.name === 'string' && info.name !== '') {
+      physicalOutputs.set(info.name, { name: info.name, info });
+    }
+  }
+  list = rawList.filter((info) => info && typeof info.name === 'string' && info.name !== ''
+    && info.enabled !== false && info.role !== 'mirror-sink'
+    && Number.isFinite(info.x) && Number.isFinite(info.y)
+    && Number.isFinite(info.width) && Number.isFinite(info.height)
+    && info.width > 0 && info.height > 0);
   const seen = new Set();
 
   for (const info of list) {
@@ -254,17 +263,19 @@ function syncOutputs(list) {
        before. Older compositor builds omit the fields — treat that as nothing
        reserved rather than collapsing the desktop to zero. */
     const usable = {
-      x: info.usable_x ?? info.x,
-      y: info.usable_y ?? info.y,
-      width: info.usable_width ?? info.width,
-      height: info.usable_height ?? info.height,
+      x: Number.isFinite(info.usable_x) ? info.usable_x : info.x,
+      y: Number.isFinite(info.usable_y) ? info.usable_y : info.y,
+      width: Number.isFinite(info.usable_width) && info.usable_width >= 0
+        ? info.usable_width : info.width,
+      height: Number.isFinite(info.usable_height) && info.usable_height >= 0
+        ? info.usable_height : info.height,
     };
-    output.el.style.setProperty('--rsv-left', `${usable.x - info.x}px`);
-    output.el.style.setProperty('--rsv-top', `${usable.y - info.y}px`);
+    output.el.style.setProperty('--rsv-left', `${Math.max(0, usable.x - info.x)}px`);
+    output.el.style.setProperty('--rsv-top', `${Math.max(0, usable.y - info.y)}px`);
     output.el.style.setProperty('--rsv-right',
-      `${(info.x + info.width) - (usable.x + usable.width)}px`);
+      `${Math.max(0, (info.x + info.width) - (usable.x + usable.width))}px`);
     output.el.style.setProperty('--rsv-bottom',
-      `${(info.y + info.height) - (usable.y + usable.height)}px`);
+      `${Math.max(0, (info.y + info.height) - (usable.y + usable.height))}px`);
   }
 
   for (const [name, output] of outputs) {

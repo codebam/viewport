@@ -208,6 +208,19 @@ function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
     && view.reportedSquare === square;
 }
 
+function retractVisibleOnce(id, view, why) {
+  /* Only on the visible-to-invisible edge, matching the hide path in
+     syncViewsState: `view.box` is the last state reported to the compositor,
+     so a zero-rect or hidden view emits the retraction once instead of every
+     frame. */
+  if (view.box !== null) {
+    view.box = null;
+    send({ type: 'view.visible', id, visible: false });
+    vpdbg('visible', { id, visible: false, why });
+  }
+  return false;
+}
+
 /* Returns whether a view.layout was sent, which is what pumpGeometry() reads
    to decide the layout is still moving. Every path answers that one question:
    a window that vanished, one measured at zero size and one that has not moved
@@ -215,14 +228,24 @@ function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
 function reportGeometry(id) {
   const view = views.get(id);
   if (!view) return false;
+  if (view.el?.hidden || view.el?.isConnected === false) {
+    return retractVisibleOnce(id, view, 'hidden');
+  }
 
   const rect = measureOf(view.viewport);
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return retractVisibleOnce(id, view, 'non-finite-rect');
+  }
   /* A layout may scale the window (overview thumbnails, solar's outer orbits,
      the canvas plane); an entrance scales on top of that, so the two multiply.
      The compositor is told the real client size and the product scale. */
   const layoutScale = view.overview?.scale ?? view.solar?.scale
     ?? view.canvas?.scale ?? 1;
   const scale = layoutScale * (view.entrance?.scale ?? 1);
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return retractVisibleOnce(id, view, 'invalid-scale');
+  }
   /* Whole device pixels *inside* the measured rect (rounding inwards so the
      client never covers a 1px frame border); sizes stay divided by scale. */
   const inset = {
@@ -238,16 +261,10 @@ function reportGeometry(id) {
     height: Math.round((inset.bottom - inset.top) / scale),
   };
 
-  if (box.width <= 0 || box.height <= 0) {
-    /* Only on the visible-to-invisible edge, matching the hide path in
-       syncViewsState: `view.box` is the last state reported to the compositor,
-       so a zero-rect view emits the retraction once instead of every frame. */
-    if (view.box !== null) {
-      view.box = null;
-      send({ type: 'view.visible', id, visible: false });
-      vpdbg('visible', { id, visible: false, why: 'zero-rect' });
-    }
-    return false;
+  if (!Number.isFinite(box.x) || !Number.isFinite(box.y)
+      || !Number.isFinite(box.width) || !Number.isFinite(box.height)
+      || box.width <= 0 || box.height <= 0) {
+    return retractVisibleOnce(id, view, 'zero-rect');
   }
 
   /* Lifted: floating windows, solar's sun, the canvas's focused window, or a
@@ -407,7 +424,7 @@ function flipFrom(before) {
     const dy = from.top - to.top;
     if (dx === 0 && dy === 0) continue;
 
-    offsets.push([view.el, dx, dy]);
+    offsets.push([id, view.el, dx, dy]);
   }
 
   vpdbg('flip', { windows: offsets.length, strips: strips.length });
@@ -418,7 +435,7 @@ function flipFrom(before) {
   const moveLeaf = typeof motionLeaf === 'function' ? motionLeaf('windows_move') : null;
   if (moveLeaf?.spring) {
     if (offsets.length === 0 && strips.length === 0) return;
-    for (const [el, dx, dy] of offsets) {
+    for (const [, el, dx, dy] of offsets) {
       el.classList.add('flipping');
       el.style.transform = `translate(${dx}px, ${dy}px)`;
     }
@@ -428,25 +445,28 @@ function flipFrom(before) {
     releaseStrips();
     runMotion(moveLeaf, (progress) => {
       const remaining = 1 - progress;
-      for (const [el, dx, dy] of offsets) {
+      for (const [id, el, dx, dy] of offsets) {
+        if (!views.has(id) || el.isConnected === false) continue;
         el.style.transform = remaining <= 0
           ? ''
           : `translate(${dx * remaining}px, ${dy * remaining}px)`;
       }
     }, () => {
-      for (const [el] of offsets) {
+      let anyLive = false;
+      for (const [id, el] of offsets) {
+        if (views.has(id) && el.isConnected !== false) anyLive = true;
         el.style.transform = '';
         el.classList.remove('flipping');
       }
       /* One more sampling bout, so the compositor is handed the settled
          rectangle rather than the last frame of the spring. */
-      pumpGeometry();
+      if (anyLive) pumpGeometry();
     });
     return;
   }
 
   const moved = [];
-  for (const [el, dx, dy] of offsets) {
+  for (const [, el, dx, dy] of offsets) {
     el.classList.add('flipping');
     el.style.transform = `translate(${dx}px, ${dy}px)`;
     moved.push(el);
@@ -741,12 +761,15 @@ function reducedMotion() {
  * it. */
 function fadeIn(id, category = 'windows_in') {
   const view = views.get(id);
+  if (!view) return false;
   /* Where the fade stops. Usually opaque, but the solar layout rests its cold
      windows well below that — and a fade that always ended at 1 would bring
      every one of them up bright and leave it bright until something else
      caused a relayout, which is a window that looks focused and is not. */
-  const resting = typeof solarRestingOpacity === 'function'
+  const rawResting = typeof solarRestingOpacity === 'function'
     ? solarRestingOpacity(id) : 1;
+  const resting = Number.isFinite(rawResting)
+    ? Math.max(0, Math.min(1, rawResting)) : 1;
   /* A `workspaces` entrance is a switch's animation, and a relayout that is
      not a switch — coming back from the overview, showing a special — arrives
      the same way but has no direction and no workspace to slide. Those keep
@@ -764,7 +787,7 @@ function fadeIn(id, category = 'windows_in') {
   /* One entrance per window at a time: a switch asks twice — once from the
      visibility pass and once from the arrival pass that knows what a switch
      is — and two tweens fighting over one opacity is a fade that stutters. */
-  if (view?.entranceTween) {
+  if (view.entranceTween) {
     vpdbg('fade-busy', { id, category });
     return false;
   }
@@ -773,15 +796,16 @@ function fadeIn(id, category = 'windows_in') {
      effect — and it gets the reduced-motion answer: no journey, but it still
      arrives. So does a category configured off. */
   const snap = () => {
+    if (views.get(id) !== view) return;
     if (resting !== 1) send({ type: 'view.opacity', id, opacity: resting });
-    if (view?.entrance) {
+    if (view.entrance) {
       view.entrance = null;
       view.el.style.transform = '';
       reportGeometry(id);
     }
   };
-  if (reducedMotion() || view?.noAnimation || leaf?.enabled === false) {
-    if (view) view.entranceTween = false;
+  if (reducedMotion() || view.noAnimation || leaf?.enabled === false) {
+    view.entranceTween = false;
     snap();
     return false;
   }
@@ -795,9 +819,16 @@ function fadeIn(id, category = 'windows_in') {
   const move = isFullscreen(id) ? null : entranceTransform(view, style, category);
   if (move) view.entrance = { x: move.x, y: move.y, scale: move.scale };
 
-  if (view) view.entranceTween = true;
+  const token = (view.entranceToken ?? 0) + 1;
+  view.entranceToken = token;
+  view.entranceTween = true;
   const started = runMotion(leaf, (progress) => {
-    if (fades) send({ type: 'view.opacity', id, opacity: resting * progress });
+    /* A view destroyed or re-started mid-tween must never emit stale IPC. */
+    if (views.get(id) !== view || view.entranceToken !== token) return;
+    if (fades) {
+      const opacity = Math.max(0, Math.min(1, resting * progress));
+      if (Number.isFinite(opacity)) send({ type: 'view.opacity', id, opacity });
+    }
     if (!move) return;
     if (isFullscreen(id)) {
       if (view.entrance) {
@@ -813,7 +844,8 @@ function fadeIn(id, category = 'windows_in') {
     view.el.style.transform = transformOf(left, top, scale);
     reportGeometry(id);
   }, () => {
-    if (view) view.entranceTween = false;
+    if (views.get(id) !== view || view.entranceToken !== token) return;
+    view.entranceTween = false;
     if (fades) send({ type: 'view.opacity', id, opacity: resting });
     if (!move) return;
     view.entrance = null;
@@ -827,7 +859,10 @@ function fadeIn(id, category = 'windows_in') {
      back up — a shell whose tween engine did not load is the way that happens
      — this has to, or the fade that never started is a window that never
      appears. */
-  if (!started) snap();
+  if (!started) {
+    view.entranceTween = false;
+    snap();
+  }
   return started;
 }
 
@@ -944,9 +979,14 @@ function sameBox(a, b) {
 }
 
 const resizeObserver = new ResizeObserver((entries) => {
-  for (const entry of entries) {
-    const id = Number(entry.target.dataset.viewId);
-    if (Number.isFinite(id)) reportGeometry(id);
+  beginMeasurePass();
+  try {
+    for (const entry of entries) {
+      const id = Number(entry?.target?.dataset?.viewId);
+      if (Number.isFinite(id) && views.has(id)) reportGeometry(id);
+    }
+  } finally {
+    endMeasurePass();
   }
 });
 

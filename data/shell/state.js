@@ -662,11 +662,16 @@ function setOverlay(name, target, { passthrough = false, blur = false, keepFocus
   sendOverlays();
 }
 
-/* One element's rectangle, or nothing when it is not there or has collapsed to
-   no size — the two cases that mean it draws nothing. */
+/* One element's rectangle, or nothing when it is not there, is hidden, or has
+   collapsed to no size — the cases that mean it draws nothing. */
 function overlayRect(el, { passthrough = false, blur = false, keepFocus = false } = {}) {
-  const rect = el?.getBoundingClientRect?.();
-  if (!rect || rect.width < 1 || rect.height < 1) return null;
+  if (!el || el.hidden || el.isConnected === false) return null;
+  const rect = el.getBoundingClientRect?.();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return null;
+  }
+  if (rect.width < 1 || rect.height < 1) return null;
   return {
     x: Math.round(rect.left),
     y: Math.round(rect.top),

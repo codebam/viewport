@@ -69,6 +69,9 @@ const screens = new Map();
 /* The window that owns the screen, or null. */
 let appView = null;
 
+/* Last reported geometry per active view ID, or null when retracted/unreported. */
+const reportedBoxes = new Map(); // id -> { x, y, width, height } | null
+
 /* Windows the application opened on top of itself — a print dialog, a file
  * chooser, an authentication prompt. A kiosk that cannot show these is a kiosk
  * where printing silently does nothing, so they are drawn rather than refused,
@@ -95,8 +98,19 @@ function primaryScreen() {
 function syncOutputs(list) {
   const seen = new Set();
 
-  for (const output of list ?? []) {
-    if (!output.enabled) continue;
+  for (const output of Array.isArray(list) ? list : []) {
+    if (!output || output.enabled === false || typeof output.name !== 'string'
+        || output.name === '') continue;
+    const x = Number.isFinite(output.usable_x) ? output.usable_x : output.x;
+    const y = Number.isFinite(output.usable_y) ? output.usable_y : output.y;
+    const width = Number.isFinite(output.usable_width)
+      ? output.usable_width : output.width;
+    const height = Number.isFinite(output.usable_height)
+      ? output.usable_height : output.height;
+    if (!Number.isFinite(x) || !Number.isFinite(y)
+        || !Number.isFinite(width) || !Number.isFinite(height)
+        || width <= 0 || height <= 0) continue;
+
     seen.add(output.name);
 
     let screen = screens.get(output.name);
@@ -118,10 +132,10 @@ function syncOutputs(list) {
      * no panels, but taking the full box would quietly break the moment
      * someone added one. */
     Object.assign(screen.el.style, {
-      left: `${output.usable_x}px`,
-      top: `${output.usable_y}px`,
-      width: `${output.usable_width}px`,
-      height: `${output.usable_height}px`,
+      left: `${x}px`,
+      top: `${y}px`,
+      width: `${width}px`,
+      height: `${height}px`,
     });
   }
 
@@ -132,7 +146,11 @@ function syncOutputs(list) {
     screens.delete(name);
   }
 
-  /* A monitor appearing or disappearing can move the application's screen. */
+  /* A monitor appearing or disappearing can move the application's screen;
+   * clear cached reported boxes when screens remain so active placements
+   * re-confirm, while keeping prior records when zero screens remain so
+   * report() retracts view.visible once. */
+  if (screens.size > 0) reportedBoxes.clear();
   render();
 }
 
@@ -147,8 +165,26 @@ function syncOutputs(list) {
 
 const observer = new ResizeObserver(() => report());
 
+function retractViewOnce(id) {
+  const prev = reportedBoxes.get(id);
+  if (prev) {
+    reportedBoxes.set(id, null);
+    send({ type: 'view.visible', id, visible: false });
+  }
+}
+
 function reportHole(id, holeEl) {
-  const rect = holeEl.getBoundingClientRect();
+  if (id == null || (id !== appView && !dialogs.has(id))) return;
+  if (!holeEl || holeEl.hidden || holeEl.isConnected === false) {
+    retractViewOnce(id);
+    return;
+  }
+  const rect = holeEl.getBoundingClientRect?.();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    retractViewOnce(id);
+    return;
+  }
   const box = {
     x: Math.round(rect.left),
     y: Math.round(rect.top),
@@ -157,19 +193,27 @@ function reportHole(id, holeEl) {
   };
 
   if (box.width <= 0 || box.height <= 0) {
-    send({ type: 'view.visible', id, visible: false });
+    retractViewOnce(id);
     return;
   }
+  const prev = reportedBoxes.get(id);
+  if (prev && prev.x === box.x && prev.y === box.y
+      && prev.width === box.width && prev.height === box.height) {
+    return;
+  }
+  reportedBoxes.set(id, box);
   send({ type: 'view.layout', id, ...box });
 }
 
 function report() {
   const screen = primaryScreen();
-  if (appView !== null && screen) {
-    reportHole(appView, screen.holeEl);
+  if (appView !== null) {
+    if (screen) reportHole(appView, screen.holeEl);
+    else retractViewOnce(appView);
   }
   for (const [id, dialog] of dialogs) {
-    reportHole(id, dialog.holeEl);
+    if (screen) reportHole(id, dialog.holeEl);
+    else retractViewOnce(id);
   }
 }
 
@@ -191,18 +235,23 @@ function render() {
   }
 
   /* Dialogs are centred on the primary screen, at the size they asked for and
-   * no larger than the screen itself. */
+   * no larger than the screen itself. When no screen exists, hide them in DOM. */
+  for (const [, dialog] of dialogs) dialog.el.hidden = !screen;
   if (screen) {
     const bounds = screen.el.getBoundingClientRect();
-    for (const [, dialog] of dialogs) {
-      const width = Math.min(dialog.width, bounds.width);
-      const height = Math.min(dialog.height, bounds.height);
-      Object.assign(dialog.el.style, {
-        left: `${Math.round(bounds.left + (bounds.width - width) / 2)}px`,
-        top: `${Math.round(bounds.top + (bounds.height - height) / 2)}px`,
-        width: `${width}px`,
-        height: `${height}px`,
-      });
+    if (bounds && Number.isFinite(bounds.left) && Number.isFinite(bounds.top)
+        && Number.isFinite(bounds.width) && Number.isFinite(bounds.height)
+        && bounds.width > 0 && bounds.height > 0) {
+      for (const [, dialog] of dialogs) {
+        const width = Math.max(1, Math.min(dialog.width, bounds.width));
+        const height = Math.max(1, Math.min(dialog.height, bounds.height));
+        Object.assign(dialog.el.style, {
+          left: `${Math.round(bounds.left + (bounds.width - width) / 2)}px`,
+          top: `${Math.round(bounds.top + (bounds.height - height) / 2)}px`,
+          width: `${width}px`,
+          height: `${height}px`,
+        });
+      }
     }
   }
 
@@ -225,7 +274,11 @@ function isTheApplication(message) {
 }
 
 function addView(message) {
+  if (!message || !Number.isInteger(message.id) || message.id <= 0) return;
   const { id } = message;
+  /* view.added is replayed on output.layout (view.query), so an already
+   * tracked appView or dialog must not be duplicated as a second dialog. */
+  if (id === appView || dialogs.has(id)) return;
 
   if (isTheApplication(message)) {
     appView = id;
@@ -240,13 +293,19 @@ function addView(message) {
   const el = dialogTemplate.content.cloneNode(true).querySelector('.dialog');
   const holeEl = el.querySelector('.viewport');
   screensEl.append(el);
+  const rawW = Number.isFinite(message.width) && message.width > 0 ? message.width : 0;
+  const rawMinW = Number.isFinite(message.min_width) && message.min_width > 0
+    ? message.min_width : 0;
+  const rawH = Number.isFinite(message.height) && message.height > 0 ? message.height : 0;
+  const rawMinH = Number.isFinite(message.min_height) && message.min_height > 0
+    ? message.min_height : 0;
   dialogs.set(id, {
     el,
     holeEl,
     /* What the client asked for, with a floor so a client reporting nothing
      * does not end up at zero by zero and invisible. */
-    width: Math.max(message.width || 0, message.min_width || 0, 320),
-    height: Math.max(message.height || 0, message.min_height || 0, 200),
+    width: Math.max(rawW, rawMinW, 320),
+    height: Math.max(rawH, rawMinH, 200),
   });
   observer.observe(holeEl);
   render();
@@ -256,6 +315,7 @@ function addView(message) {
 function removeView(id) {
   if (id === appView) {
     appView = null;
+    reportedBoxes.delete(id);
     /* Every dialog belonged to the window that just went away. */
     for (const [dialogId] of dialogs) {
       dropDialog(dialogId);
@@ -277,6 +337,7 @@ function dropDialog(id) {
   observer.unobserve(dialog.holeEl);
   dialog.el.remove();
   dialogs.delete(id);
+  reportedBoxes.delete(id);
 }
 
 /* ------------------------------------------------------------------------
@@ -284,7 +345,8 @@ function dropDialog(id) {
  * --------------------------------------------------------------------- */
 
 window.addEventListener('viewport', (event) => {
-  const message = event.detail;
+  const message = event?.detail;
+  if (!message || typeof message.type !== 'string') return;
 
   switch (message.type) {
     case 'output.layout':

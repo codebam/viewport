@@ -131,8 +131,10 @@ function setFloating(id, floating, rect = null) {
 
     const output = outputs.get(hostOfWorkspace(workspace) ?? activeOutputName());
     const gaps = floatGapsOf(workspace);
-    const outer = output
-      ? output.windowsEl.getBoundingClientRect()
+    const measured = output?.windowsEl?.getBoundingClientRect?.();
+    const outer = measured && Number.isFinite(measured.width)
+        && Number.isFinite(measured.height) && measured.width > 0 && measured.height > 0
+      ? measured
       : { width: 800, height: 600 };
     /* The work area floating windows are placed in: the reserved area — the
        output less its bars, which is what `.windows` already is — inset by the
@@ -150,16 +152,21 @@ function setFloating(id, floating, rect = null) {
        the element a floating window is absolutely positioned inside — not the
        page. Using page coordinates here would offset every dialog on the second
        monitor by the width of the first. */
-    const width = Math.min(rect?.width ?? view.naturalWidth ?? 640, area.width);
-    const height = Math.min(rect?.height ?? view.naturalHeight ?? 480,
-      area.height);
+    const rawWidth = Number.isFinite(rect?.width) && rect.width > 0
+      ? rect.width
+      : (Number.isFinite(view.naturalWidth) && view.naturalWidth > 0 ? view.naturalWidth : 640);
+    const rawHeight = Number.isFinite(rect?.height) && rect.height > 0
+      ? rect.height
+      : (Number.isFinite(view.naturalHeight) && view.naturalHeight > 0 ? view.naturalHeight : 480);
+    const width = Math.max(1, Math.min(rawWidth, area.width));
+    const height = Math.max(1, Math.min(rawHeight, area.height));
 
     view.floating = {
       workspace,
       /* Centred in that work area. A dialog that opens in a corner reads as a
          glitch, and the client never says where it wants to be. */
-      x: rect?.x ?? Math.round(area.left + (area.width - width) / 2),
-      y: rect?.y ?? Math.round(area.top + (area.height - height) / 2),
+      x: Number.isFinite(rect?.x) ? rect.x : Math.round(area.left + (area.width - width) / 2),
+      y: Number.isFinite(rect?.y) ? rect.y : Math.round(area.top + (area.height - height) / 2),
       width: Math.round(width),
       height: Math.round(height),
     };
@@ -290,8 +297,10 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* A client's own minimum, enforced by flexbox. Without it a divider drag
    * happily shrinks the hole past what the client accepts: the client keeps
    * its real size, the frame does not, and the window overflows its slot. */
-  if (min_width > 0) el.style.minWidth = `${min_width}px`;
-  if (min_height > 0) el.style.minHeight = `${min_height}px`;
+  const safeMinWidth = Number.isFinite(min_width) && min_width > 0 ? min_width : 0;
+  const safeMinHeight = Number.isFinite(min_height) && min_height > 0 ? min_height : 0;
+  if (safeMinWidth > 0) el.style.minWidth = `${safeMinWidth}px`;
+  if (safeMinHeight > 0) el.style.minHeight = `${safeMinHeight}px`;
 
   const openingWorkspace = replay ? null : output.workspace;
   views.set(id, {
@@ -300,15 +309,16 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
        can read either; see ruleFor. */
     xwayland: Boolean(xwayland),
     content: content || 'none',
-    naturalWidth: width, naturalHeight: height,
+    naturalWidth: Number.isFinite(width) && width > 0 ? width : 0,
+    naturalHeight: Number.isFinite(height) && height > 0 ? height : 0,
     /* What the client says it will not go below, kept as numbers as well as on
        the element. The element carries them so flexbox enforces them, which is
        right where the layout is CSS — and useless where it is arithmetic: a
        layout that draws a window *scaled* needs the minimum scaled with it, and
        one that computes a rectangle needs to clamp before it writes it rather
        than discover afterwards that the browser refused. See canvas.js. */
-    minWidth: min_width > 0 ? min_width : 0,
-    minHeight: min_height > 0 ? min_height : 0,
+    minWidth: safeMinWidth,
+    minHeight: safeMinHeight,
     /* The window this one is a dialog *of*, when the compositor could name it.
        Only a layout that places windows by hand has any use for it — a dialog
        belongs beside the window it came from, and the middle of the screen is
@@ -449,9 +459,16 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
        exception, which is the whole of what pinned means. */
     view.specialHidden = special !== null && special !== 'pinned';
     insertLeaf(target, id);
-    setFloating(id, true, Number.isFinite(rule.width) && Number.isFinite(rule.height)
-      ? { x: rule.x ?? 0, y: rule.y ?? 0, width: rule.width, height: rule.height }
-      : null);
+    setFloating(id, true,
+      Number.isFinite(rule.width) && rule.width > 0
+        && Number.isFinite(rule.height) && rule.height > 0
+        ? {
+          x: Number.isFinite(rule.x) ? rule.x : 0,
+          y: Number.isFinite(rule.y) ? rule.y : 0,
+          width: rule.width,
+          height: rule.height,
+        }
+        : null);
     fadeIn(id);
     focusIt();
     saveSession();
@@ -590,9 +607,16 @@ function reapplyWindowRule(id) {
     if (!isFloating(id)) setFloating(id, true);
     changed = true;
   } else if (rule.floating === true && !isFloating(id)) {
-    setFloating(id, true, Number.isFinite(rule.width) && Number.isFinite(rule.height)
-      ? { x: rule.x ?? 0, y: rule.y ?? 0, width: rule.width, height: rule.height }
-      : null);
+    setFloating(id, true,
+      Number.isFinite(rule.width) && rule.width > 0
+        && Number.isFinite(rule.height) && rule.height > 0
+        ? {
+          x: Number.isFinite(rule.x) ? rule.x : 0,
+          y: Number.isFinite(rule.y) ? rule.y : 0,
+          width: rule.width,
+          height: rule.height,
+        }
+        : null);
     changed = true;
   }
 
@@ -620,7 +644,8 @@ function reapplyWindowRule(id) {
     }
   }
 
-  if (isFloating(id) && Number.isFinite(rule.width) && Number.isFinite(rule.height)) {
+  if (isFloating(id) && Number.isFinite(rule.width) && rule.width > 0
+      && Number.isFinite(rule.height) && rule.height > 0) {
     const floating = floatingOf(id);
     floating.x = Number.isFinite(rule.x) ? rule.x : floating.x;
     floating.y = Number.isFinite(rule.y) ? rule.y : floating.y;
@@ -810,11 +835,25 @@ function removeView(id) {
     if (wasFocused && child) successor = childId;
   }
 
+  if (view.dragTimer !== undefined && view.dragTimer !== null) {
+    clearTimeout(view.dragTimer);
+    view.dragTimer = null;
+  }
+  if (draggedWindowId === id) draggedWindowId = null;
+  selectedIds.delete(id);
+  view.entranceTween = false;
+  view.entrance = null;
+  view.entranceToken = (view.entranceToken ?? 0) + 1;
+
   resizeObserver.unobserve(view.viewport);
   view.el.remove();
   /* The floating rect and the overview state live on the record, so they go
-     with it — there is no second structure left to forget. */
+     with it — there is no second structure left to forget. Clear any stale
+     parent references pointing at the removed view. */
   views.delete(id);
+  for (const other of views.values()) {
+    if (other.parent === id) other.parent = null;
+  }
   if (!restoredSwallow) removeLeaf(id);
   /* Which window is a workspace's sun is one of the few things kept outside
      the record, because it is a property of the workspace rather than of the
@@ -832,9 +871,12 @@ function removeView(id) {
   treeGeneration++;
   /* By id, not by the workspace this window was on a moment ago: the claim is
      what the bar and the notification popups read, and one left behind under a
-     stale key keeps them hidden for a window that is gone. */
+     stale key keeps them hidden for a window that is gone. Sweep maximized
+     entries by value on the same basis. */
   forgetFullscreen(id);
-  if (workspace !== null && maximized.get(workspace) === id) maximized.delete(workspace);
+  for (const [ws, maxId] of maximized) {
+    if (maxId === id) maximized.delete(ws);
+  }
 
   relayoutAll();
   /* A closed window means one fewer slot to restore next time. */

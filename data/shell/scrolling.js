@@ -322,6 +322,10 @@ function renderOverview(output, list) {
 
   if (list.length === 0) return grid;
   const area = output.windowsEl.getBoundingClientRect();
+  if (!area || !Number.isFinite(area.width) || !Number.isFinite(area.height)
+      || area.width <= 0 || area.height <= 0) {
+    return grid;
+  }
 
   /* Squarish grid: enough columns that the thumbnails stay wide rather than
      tall, since an output is wider than it is high. */
@@ -343,12 +347,13 @@ function renderOverview(output, list) {
   const spacing = gapPx() * 2;
   const trackWidth = (area.width - spacing * (columns + 1)) / columns;
   const trackHeight = (area.height - spacing * (rows + 1)) / rows;
-  const ratio = area.height > 0 ? area.width / area.height : 16 / 9;
+  const ratio = area.width / area.height;
   /* Whichever of the two runs out first, so the box fits its track in both
      directions and keeps the ratio. */
   const thumbWidth = Math.max(0, Math.min(trackWidth, trackHeight * ratio));
   const thumbHeight = ratio > 0 ? thumbWidth / ratio : 0;
-  const scale = area.width > 0 ? thumbWidth / area.width : 0;
+  const scale = thumbWidth / area.width;
+  if (!Number.isFinite(scale) || scale <= 0) return grid;
 
   grid.style.gridTemplateColumns = `repeat(${columns}, 1fr)`;
   /* Explicit rows as well, so the tracks are even and the last row is the

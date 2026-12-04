@@ -130,7 +130,12 @@ global.window = {
   } } },
   addEventListener: (type, fn) => { (windowListeners[type] ??= []).push(fn); },
 };
-global.ResizeObserver = class { observe() {} unobserve() {} };
+const resizeObservers = [];
+global.ResizeObserver = class {
+  constructor(cb) { resizeObservers.push(cb); }
+  observe() {}
+  unobserve() {}
+};
 
 const dir = process.argv[2];
 (0, eval)(fs.readFileSync(`${dir}/kiosk.js`, 'utf8'));
@@ -246,6 +251,84 @@ emit({ type: 'view.removed', id: 999 });
 emit({ type: 'output.layout', outputs: undefined });
 emit({ type: 'view.added', id: 4 });
 check('and nothing above threw', true);
+
+/* view.added replay on an existing application or dialog must not duplicate
+ * DOM nodes or re-emit view.floating, and ResizeObserver on an unchanged hole
+ * deduplicates redundant view.layout sends. */
+{
+  emit({ type: 'view.removed', id: 4 });
+  emit({ type: 'output.layout', outputs: [OUTPUT] });
+  const appHole = screensEl.children[0].querySelector('viewport');
+  const fireResize = () => { for (const cb of resizeObservers) cb(); };
+
+  sent.length = 0;
+  fireResize();
+  check('ResizeObserver on unchanged hole deduplicates view.layout',
+    sent.filter((m) => m.type === 'view.layout' && m.id === 3).length === 0);
+
+  emit({ type: 'view.added', id: 3, app_id: 'the-app', title: 'App',
+         output: 'HEADLESS-1', width: 800, height: 600 });
+  emit({ type: 'view.added', id: 5, app_id: 'dlg', title: 'Dlg',
+         output: 'HEADLESS-1', width: 400, height: 300 });
+  const beforeDialogs = screensEl.children.filter((el) => el._classes.has('dialog')).length;
+  sent.length = 0;
+  emit({ type: 'view.added', id: 5, app_id: 'dlg', title: 'Dlg',
+         output: 'HEADLESS-1', width: 400, height: 300 });
+  const afterDialogs = screensEl.children.filter((el) => el._classes.has('dialog')).length;
+  check('view.added replay does not duplicate an existing dialog or emit extra IPC',
+    beforeDialogs === afterDialogs &&
+    sent.filter((m) => m.id === 5).length === 0);
+
+  /* Losing all outputs retracts visibility once for both appView and open
+   * dialogs, hides dialogs in DOM, and restores layouts when an output returns. */
+  const dlgEl = screensEl.children.find((el) => el._classes.has('dialog'));
+  sent.length = 0;
+  emit({ type: 'output.layout', outputs: [] });
+  emit({ type: 'output.layout', outputs: [] });
+  check('zero outputs retracts appView and dialog visibility once and hides dialog',
+    sent.filter((m) => m.type === 'view.visible' && m.id === 3 && m.visible === false).length === 1 &&
+    sent.filter((m) => m.type === 'view.visible' && m.id === 5 && m.visible === false).length === 1 &&
+    dlgEl?.hidden === true);
+
+  sent.length = 0;
+  emit({ type: 'output.layout', outputs: [OUTPUT] });
+  check('restoring an output un-hides dialog and emits view.layout for both views',
+    dlgEl?.hidden === false &&
+    sent.filter((m) => m.type === 'view.layout' && m.id === 3).length === 1 &&
+    sent.filter((m) => m.type === 'view.layout' && m.id === 5).length === 1);
+
+  /* Degenerate hole extents retract visibility once and never emit invalid
+   * view.layout rects across observer storms. */
+  const activeHole = screensEl.children.find((el) => el._classes.has('screen')).querySelector('viewport');
+  const origRect = activeHole.getBoundingClientRect;
+  activeHole.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 100 });
+  sent.length = 0;
+  fireResize();
+  fireResize();
+  const hidesOnZero = sent.filter((m) => m.type === 'view.visible' && m.id === 3 && m.visible === false);
+  const layoutsOnZero = sent.filter((m) => m.type === 'view.layout' && m.id === 3);
+  check('zero hole retracts view.visible once and emits no view.layout',
+    hidesOnZero.length === 1 && layoutsOnZero.length === 0);
+
+  activeHole.getBoundingClientRect = () => ({ left: Number.NaN, top: 0, width: 800, height: 600 });
+  sent.length = 0;
+  fireResize();
+  check('NaN hole emits neither view.layout nor duplicate hide',
+    sent.filter((m) => m.id === 3).length === 0);
+
+  activeHole.getBoundingClientRect = origRect;
+  sent.length = 0;
+  fireResize();
+  check('valid hole restores view.layout after retraction',
+    sent.filter((m) => m.type === 'view.layout' && m.id === 3).length === 1);
+
+  emit({ type: 'view.removed', id: 3 });
+  emit({ type: 'view.removed', id: 5 });
+  sent.length = 0;
+  fireResize();
+  check('removed views emit nothing when ResizeObserver fires afterwards',
+    sent.filter((m) => m.id === 3 || m.id === 5).length === 0);
+}
 
 console.log(`${failures === 0 ? 'ok   ' : 'not ok'} ${failures} failure(s)`);
 process.exit(failures === 0 ? 0 : 1);
