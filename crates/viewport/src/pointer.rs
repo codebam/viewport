@@ -62,11 +62,14 @@ pub fn confine(
         return None;
     }
 
-    // The nearest point on the nearest rectangle. With several, the closest
-    // wins — snapping to the first would jump the cursor across the surface
-    // when a region is drawn as two boxes.
+    // The nearest point on the nearest non-empty rectangle. With several, the
+    // closest wins — snapping to the first would jump the cursor across the
+    // surface when a region is drawn as two boxes.
     let mut best: Option<(f64, Point<f64, Logical>)> = None;
     for rect in region {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            continue;
+        }
         let snapped = nearest(*rect, at);
         let distance = (snapped.x - at.x).powi(2) + (snapped.y - at.y).powi(2);
         if best.is_none_or(|(d, _)| distance < d) {
@@ -76,18 +79,23 @@ pub fn confine(
     best.map(|(_, point)| point)
 }
 
-/// Whether a layout position sits inside a surface-local region.
+/// Whether a layout position sits inside a surface-local region when the
+/// surface is drawn at `scale` from `origin` in layout coordinates.
 ///
-/// The region is surface-local and the position is not, so the surface's
-/// origin in layout coordinates is needed as well: the local point is the
-/// position minus the origin. Half-open like [`confine`] — a point on the
-/// far edge is outside, because that is where escape starts.
+/// Half-open like [`confine`] — a point on the far edge is outside, because
+/// that is where escape starts.
 pub fn region_contains(
     region: &[Rectangle<i32, Logical>],
-    origin: Point<i32, Logical>,
+    origin: Point<f64, Logical>,
+    scale: f64,
     at: Point<f64, Logical>,
 ) -> bool {
-    let local = at - origin.to_f64();
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let local = Point::from(((at.x - origin.x) / scale, (at.y - origin.y) / scale));
     region.iter().any(|rect| contains(*rect, local))
 }
 
@@ -181,14 +189,19 @@ mod tests {
         // one treats as inside and the other as outside — and escape starts
         // at exactly that column.
         let region = [rect(0, 0, 100, 100)];
-        let origin: Point<i32, Logical> = (0, 0).into();
-        assert!(region_contains(&region, origin, (99.0, 50.0).into()));
-        assert!(!region_contains(&region, origin, (100.0, 50.0).into()));
+        let origin: Point<f64, Logical> = (0.0, 0.0).into();
+        assert!(region_contains(&region, origin, 1.0, (99.0, 50.0).into()));
+        assert!(!region_contains(&region, origin, 1.0, (100.0, 50.0).into()));
         // With an offset origin: layout right-edge 1100 is local 100.
-        let origin: Point<i32, Logical> = (1000, 0).into();
-        assert!(region_contains(&region, origin, (1099.0, 50.0).into()));
-        assert!(!region_contains(&region, origin, (1100.0, 50.0).into()));
-        assert!(!region_contains(&[], origin, (1050.0, 50.0).into()));
+        let origin: Point<f64, Logical> = (1000.0, 0.0).into();
+        assert!(region_contains(&region, origin, 1.0, (1099.0, 50.0).into()));
+        assert!(!region_contains(
+            &region,
+            origin,
+            1.0,
+            (1100.0, 50.0).into()
+        ));
+        assert!(!region_contains(&[], origin, 1.0, (1050.0, 50.0).into()));
     }
 
     #[test]
@@ -293,5 +306,32 @@ mod tests {
         let snapped = confine(&region, Point::from((f64::NAN, f64::INFINITY))).expect("clamped");
         assert!(snapped.x.is_finite() && snapped.y.is_finite());
         assert_eq!(snapped, Point::from((10.0, 119.0)));
+    }
+
+    #[test]
+    fn empty_rects_are_skipped_and_scaled_region_contains_aligns() {
+        let region = [rect(0, 0, 0, 10), rect(100, 100, 50, 50)];
+        // Empty rect at (0,0) must not trap a point nearer to (0,0) than (100,100).
+        assert_eq!(
+            confine(&region, (5.0, 5.0).into()),
+            Some(Point::from((100.0, 100.0)))
+        );
+        assert_eq!(confine(&[rect(0, 0, 0, 0)], (5.0, 5.0).into()), None);
+
+        // At scale 0.5 from origin (100, 100), region [0..200, 0..100) covers
+        // [100..200, 100..150) on screen.
+        let scaled = [rect(0, 0, 200, 100)];
+        assert!(region_contains(
+            &scaled,
+            (100.0, 100.0).into(),
+            0.5,
+            (199.5, 149.5).into()
+        ));
+        assert!(!region_contains(
+            &scaled,
+            (100.0, 100.0).into(),
+            0.5,
+            (200.0, 125.0).into()
+        ));
     }
 }

@@ -3166,7 +3166,8 @@ impl ViewportState {
         let Some(surface) = pointer.current_focus() else {
             return false;
         };
-        let Some(held) = self.views.find_by_surface(&surface).map(|view| view.id) else {
+        let owning_root = crate::handlers::compositor::owning_root_surface(&surface);
+        let Some(held) = self.views.find_by_surface(&owning_root).map(|view| view.id) else {
             return false;
         };
         if !done(held) {
@@ -3191,13 +3192,11 @@ impl ViewportState {
     fn clear_remembered_confinement_if(&mut self, mut pred: impl FnMut(Option<u32>) -> bool) {
         use smithay::reexports::wayland_server::Resource as _;
 
-        let clear = self
-            .remembered_confinement
-            .as_ref()
-            .is_some_and(|(surface, _, _)| {
-                let id = self.views.find_by_surface(surface).map(|v| v.id);
-                !surface.is_alive() || pred(id)
-            });
+        let clear = self.remembered_confinement.as_ref().is_some_and(|rem| {
+            let root = crate::handlers::compositor::owning_root_surface(&rem.surface);
+            let id = self.views.find_by_surface(&root).map(|v| v.id);
+            !rem.surface.is_alive() || pred(id)
+        });
         if clear {
             self.remembered_confinement = None;
         }

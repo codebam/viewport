@@ -923,7 +923,11 @@ where
             let mut location = *location;
             let data = states.data_map.get::<RendererSurfaceStateUserData>();
             if let Some(data) = data {
-                if let Some(view) = data.lock().unwrap_or_else(|e| e.into_inner()).view() {
+                let guard = data.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(view) = guard
+                    .view()
+                    .filter(|view| crate::handlers::compositor::surface_view_is_valid(&guard, view))
+                {
                     location += view.offset.to_f64().to_physical(scale);
                     TraversalAction::DoChildren(location)
                 } else {
@@ -937,7 +941,10 @@ where
             let mut location = *location;
             let data = states.data_map.get::<RendererSurfaceStateUserData>();
             let has_view = data.is_some_and(|data| {
-                let Some(view) = data.lock().unwrap_or_else(|e| e.into_inner()).view() else {
+                let guard = data.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(view) = guard.view().filter(|view| {
+                    crate::handlers::compositor::surface_view_is_valid(&guard, view)
+                }) else {
                     return false;
                 };
                 location += view.offset.to_f64().to_physical(scale);

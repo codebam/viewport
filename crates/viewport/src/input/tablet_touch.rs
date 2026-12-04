@@ -362,9 +362,10 @@ impl ViewportState {
         // an X11 window focused as a bare surface gets `wl_keyboard.enter`
         // and no `SetInputFocus`, so the X server stays at `PointerRoot` and
         // the window is never told it has the keyboard.
+        let root = crate::handlers::compositor::root_surface(surface);
         let focus = self
             .views
-            .find_by_surface(surface)
+            .find_by_surface(&root)
             .and_then(|view| crate::keyboard_focus::KeyboardFocus::for_window(&view.window))
             .unwrap_or_else(|| surface.clone().into());
         keyboard.set_focus(self, Some(focus), serial);

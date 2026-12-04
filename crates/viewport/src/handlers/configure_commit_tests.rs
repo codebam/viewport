@@ -6,14 +6,16 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::Transform;
+use smithay::utils::{Point, Transform};
 use smithay::wayland::compositor::{add_blocker, with_states, Barrier};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols::wp::color_management::v1::client::{
@@ -22,6 +24,10 @@ use wayland_protocols::wp::color_management::v1::client::{
 use wayland_protocols::wp::color_representation::v1::client::{
     wp_color_representation_manager_v1, wp_color_representation_surface_v1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1;
 use wayland_protocols::wp::tearing_control::v1::client::{
     wp_tearing_control_manager_v1, wp_tearing_control_v1,
 };
@@ -29,7 +35,9 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 use wayland_protocols::xdg::toplevel_icon::v1::client::{
     xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
 };
@@ -40,11 +48,16 @@ use crate::state::ViewportState;
 #[derive(Default)]
 struct TestClient {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
+    constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pointer_warp: Option<wp_pointer_warp_v1::WpPointerWarpV1>,
     tearing_manager: Option<wp_tearing_control_manager_v1::WpTearingControlManagerV1>,
     icon_manager: Option<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1>,
     color_manager: Option<wp_color_manager_v1::WpColorManagerV1>,
@@ -55,6 +68,8 @@ struct TestClient {
     last_toplevel_states: Vec<xdg_toplevel::State>,
     layer_configure_serials: Vec<u32>,
     layer_sizes: Vec<(u32, u32)>,
+    pointer_pos: Option<(f64, f64)>,
+    pointer_enter_serial: Option<u32>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
@@ -76,7 +91,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 "wl_shm" => state.shm = Some(registry.bind(name, version.min(1), qh, ())),
+                "wl_seat" => {
+                    let seat: wl_seat::WlSeat = registry.bind(name, version.min(7), qh, ());
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                    state.seat = Some(seat);
+                }
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -86,6 +109,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                 }
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_pointer_constraints_v1" => {
+                    state.constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_pointer_warp_v1" => {
+                    state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_tearing_control_manager_v1" => {
                     state.tearing_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -262,14 +291,67 @@ impl Dispatch<wp_color_representation_manager_v1::WpColorRepresentationManagerV1
     }
 }
 
+impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_enter_serial = Some(serial);
+                state.pointer_pos = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_pos = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_pos = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for TestClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+delegate_noop!(TestClient: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(TestClient: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(TestClient: ignore wl_region::WlRegion);
 delegate_noop!(TestClient: ignore wl_shm::WlShm);
 delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
+delegate_noop!(TestClient: ignore xdg_popup::XdgPopup);
+delegate_noop!(TestClient: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(TestClient: ignore wp_viewporter::WpViewporter);
 delegate_noop!(TestClient: ignore wp_viewport::WpViewport);
+delegate_noop!(TestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(TestClient: ignore zwp_confined_pointer_v1::ZwpConfinedPointerV1);
+delegate_noop!(TestClient: ignore wp_pointer_warp_v1::WpPointerWarpV1);
 delegate_noop!(TestClient: ignore wp_tearing_control_manager_v1::WpTearingControlManagerV1);
 delegate_noop!(TestClient: ignore wp_tearing_control_v1::WpTearingControlV1);
 delegate_noop!(TestClient: ignore wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1);
@@ -1003,4 +1085,564 @@ fn blocked_commit_isolates_double_buffered_tearing_color_and_representation() {
     drop((
         buffer1, buffer2, rep_surf2, desc_scrgb, color_surf, tearing, surface,
     ));
+}
+
+#[test]
+fn wp_viewport_transformed_crop_unset_destroy_and_unmap_remap() {
+    let mut h = Harness::new("vp-transform");
+    let (id, surface, xdg_surface, _toplevel, buffer1) = h.create_and_map(200, 100, "vp-tf-1");
+    let qh = h.queue.handle();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let viewporter = h.client.viewporter.as_ref().expect("viewporter").clone();
+    let viewport = viewporter.get_viewport(&surface, &qh, ());
+    let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
+
+    // 200x100 buffer with scale=2 and 90deg transform => 50x100 logical buffer bounds.
+    let buffer2 = make_shm_buffer(&shm, &qh, 200, 100, "vp-tf-2");
+    surface.attach(Some(&buffer2), 0, 0);
+    surface.set_buffer_scale(2);
+    surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90);
+    viewport.set_source(10.0, 20.0, 30.0, 40.0);
+    viewport.set_destination(60, 80);
+    surface.commit();
+    h.pump();
+
+    let view_after_tf = with_renderer_surface_state(&wl_root, |s| s.view()).flatten();
+    let sv = view_after_tf.expect("valid transformed SurfaceView");
+    assert_eq!(sv.src.loc, Point::from((10.0, 20.0)));
+    assert_eq!(sv.src.size, (30.0, 40.0).into());
+    assert_eq!(sv.dst, (60, 80).into());
+
+    // Unset source + destination via -1 restores rotated 50x100 logical buffer bounds.
+    viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+    viewport.set_destination(-1, -1);
+    surface.commit();
+    h.pump();
+    let sv_unset = with_renderer_surface_state(&wl_root, |s| s.view())
+        .flatten()
+        .expect("unset SurfaceView");
+    assert_eq!(sv_unset.src.size, (50.0, 100.0).into());
+    assert_eq!(sv_unset.dst, (50, 100).into());
+
+    // Null-buffer unmap clears SurfaceView and unmaps view; destroy + remap restores cleanly.
+    viewport.destroy();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    h.pump();
+    assert!(!h.state.views.get(id).unwrap().mapped);
+    assert!(with_renderer_surface_state(&wl_root, |s| s.view())
+        .flatten()
+        .is_none());
+
+    // Re-map after null-buffer unmap (fresh unbuffered commit -> initial configure -> ack + buffer).
+    surface.set_buffer_scale(1);
+    surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::Normal);
+    surface.commit();
+    h.pump();
+    let serial = h
+        .client
+        .configure_serials
+        .pop()
+        .expect("reconfigure after unmap");
+    xdg_surface.ack_configure(serial);
+    surface.attach(Some(&buffer1), 0, 0);
+    surface.commit();
+    h.pump();
+    assert!(h.state.views.get(id).unwrap().mapped);
+    let sv_remapped = with_renderer_surface_state(&wl_root, |s| s.view())
+        .flatten()
+        .expect("remapped SurfaceView");
+    assert_eq!(sv_remapped.dst, (200, 100).into());
+}
+
+#[test]
+fn wp_viewport_invalid_commits_clear_surface_view_and_raise_errors() {
+    // Case A: Out-of-buffer source rect must raise OutOfBuffer and leave SurfaceView = None.
+    {
+        let mut h = Harness::new("vp-oob");
+        let (id, surface, _xdg, _top, _buf) = h.create_and_map(100, 100, "vp-oob");
+        let qh = h.queue.handle();
+        let vp = h
+            .client
+            .viewporter
+            .as_ref()
+            .expect("viewporter")
+            .get_viewport(&surface, &qh, ());
+        let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
+
+        vp.set_source(50.0, 50.0, 100.0, 100.0);
+        surface.commit();
+        let _ = h.connection.flush();
+        let _ = h
+            .event_loop
+            .dispatch(Duration::from_millis(1), &mut h.state);
+        assert!(
+            with_renderer_surface_state(&wl_root, |s| s.view())
+                .flatten()
+                .is_none(),
+            "invalid OutOfBuffer commit must clear SurfaceView immediately at commit"
+        );
+        assert!(
+            h.state.views.get(id).is_none_or(|v| !v.mapped),
+            "invalid OutOfBuffer commit must unmap or tear down the view"
+        );
+        assert!(h.try_pump().is_err(), "OutOfBuffer must fail client");
+    }
+
+    // Case B: Non-integer source size without destination size (BadSize) must fail client
+    // and must not install a truncated SurfaceView.
+    {
+        let mut h = Harness::new("vp-badsize");
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+        let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+        let shm = h.client.shm.as_ref().expect("shm").clone();
+        let surface = compositor.create_surface(&qh, ());
+        let vp = h
+            .client
+            .viewporter
+            .as_ref()
+            .expect("viewporter")
+            .get_viewport(&surface, &qh, ());
+        let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+        let top = xdg.get_toplevel(&qh, ());
+        top.set_app_id("cfg-vp-badsize".to_owned());
+        surface.commit();
+        h.pump();
+
+        let serial = h.client.configure_serials.pop().expect("initial configure");
+        xdg.ack_configure(serial);
+        let buf = make_shm_buffer(&shm, &qh, 100, 100, "vp-badsize");
+        surface.attach(Some(&buf), 0, 0);
+        vp.set_source(0.0, 0.0, 10.5, 10.5);
+        surface.commit();
+        let _ = h.connection.flush();
+        let _ = h
+            .event_loop
+            .dispatch(Duration::from_millis(1), &mut h.state);
+        assert!(
+            h.state
+                .views
+                .iter()
+                .find(|v| v.app_id() == "cfg-vp-badsize")
+                .and_then(|v| v.surface())
+                .and_then(|s| with_renderer_surface_state(&s, |rs| rs.view()).flatten())
+                .is_none(),
+            "BadSize commit must not leave a truncated SurfaceView"
+        );
+        assert!(h.try_pump().is_err(), "BadSize must fail client");
+    }
+
+    // Case C: Transform::_90 rotates 200x100 -> 100x200; source width 150 must trigger OutOfBuffer & clear SurfaceView.
+    {
+        let mut h = Harness::new("vp-rot-oob");
+        let (id, surface, _xdg, _top, buf) = h.create_and_map(200, 100, "vp-rot-oob");
+        let qh = h.queue.handle();
+        let vp = h
+            .client
+            .viewporter
+            .as_ref()
+            .expect("viewporter")
+            .get_viewport(&surface, &qh, ());
+        let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
+
+        surface.attach(Some(&buf), 0, 0);
+        surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90);
+        vp.set_source(0.0, 0.0, 150.0, 100.0);
+        surface.commit();
+        let _ = h.connection.flush();
+        let _ = h
+            .event_loop
+            .dispatch(Duration::from_millis(1), &mut h.state);
+        assert!(
+            with_renderer_surface_state(&wl_root, |s| s.view())
+                .flatten()
+                .is_none(),
+            "OutOfBuffer on rotated buffer must clear SurfaceView immediately at commit"
+        );
+        assert!(
+            h.try_pump().is_err(),
+            "source width exceeding rotated buffer must raise OutOfBuffer"
+        );
+    }
+}
+
+#[test]
+fn clipped_popup_and_scaled_subsurface_hit_testing_align() {
+    let mut h = Harness::new("clip-sub-popup");
+    let (id, root_surface, root_xdg, _toplevel, _root_buf) = h.create_and_map(200, 200, "csp-root");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let subcomp = h
+        .client
+        .subcompositor
+        .as_ref()
+        .expect("subcompositor")
+        .clone();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    let viewporter = h.client.viewporter.as_ref().expect("viewporter").clone();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+
+    // Child subsurface at (-20, -10) with wp_viewport scaling 40x40 -> 60x60.
+    let sub_surface = compositor.create_surface(&qh, ());
+    let sub = subcomp.get_subsurface(&sub_surface, &root_surface, &qh, ());
+    sub.set_position(-20, -10);
+    sub.set_desync();
+    let sub_vp = viewporter.get_viewport(&sub_surface, &qh, ());
+    sub_vp.set_source(0.0, 0.0, 40.0, 40.0);
+    sub_vp.set_destination(60, 60);
+    let sub_buf = make_shm_buffer(&shm, &qh, 80, 80, "csp-sub");
+    sub_surface.attach(Some(&sub_buf), 0, 0);
+    sub_surface.commit();
+    root_xdg.set_window_geometry(0, 0, 200, 200);
+    root_surface.commit();
+    h.pump();
+
+    // Place window at (100, 100) scaled by 0.5 with unscaled clip covering x in [100..150).
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(200),
+                height: Some(200),
+            },
+            scale: Some(0.5),
+            clip: Some(viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(50),
+                height: Some(200),
+            }),
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    // Attach an xdg_popup anchored outside the clip (anchor_rect x=150..200, popup size 80x40 -> window-local x=150..230).
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(80, 40);
+    pos.set_anchor_rect(150, 20, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let popup_surface = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let _popup = popup_xdg.get_popup(Some(&root_xdg), &pos, &qh, ());
+    popup_surface.commit();
+    h.pump();
+    let popup_serial = h.client.configure_serials.pop().expect("popup configure");
+    popup_xdg.ack_configure(popup_serial);
+    let popup_buf = make_shm_buffer(&shm, &qh, 80, 40, "csp-popup");
+    popup_surface.attach(Some(&popup_buf), 0, 0);
+    popup_surface.commit();
+    h.pump();
+
+    // Screen pos (110, 110) maps under scale 0.5 about (100, 100) to unscaled (120, 120):
+    // inside clip [100..150), over subsurface at (-20, -10) => subsurface-local (40, 30).
+    let screen_sub = Point::from((110.0, 110.0));
+    let (hit_sub, origin_sub) = h
+        .state
+        .surface_under(screen_sub)
+        .expect("hit scaled subsurface inside clip");
+    let wl_sub = h.state.views.get(id).unwrap().surface().unwrap();
+    assert_ne!(hit_sub, wl_sub, "subsurface should win over root");
+    let local_sub = screen_sub - origin_sub;
+    assert!((local_sub.x - 40.0).abs() < 1e-6 && (local_sub.y - 30.0).abs() < 1e-6);
+
+    // Screen pos (140, 150) maps to unscaled (180, 200), outside clip [100..150) and away from popup => None.
+    assert!(
+        h.state.surface_under(Point::from((140.0, 150.0))).is_none(),
+        "clipped-out toplevel must not receive hit"
+    );
+
+    // Screen pos (190, 120) maps to unscaled (280, 140), outside clip x=[100..150) BUT inside popup (x=160..240, y=30..70) => hits popup!
+    // Wait: popup anchor (150,20) size (10,10) BottomRight => popup top-left at window-local (160, 30) -> layout (260, 130).
+    // At scale 0.5 about (100,100), popup layout (280, 140) sits at screen (190, 120), popup-local (20, 10).
+    let screen_popup = Point::from((190.0, 120.0));
+    let (hit_popup, origin_popup) = h
+        .state
+        .surface_under(screen_popup)
+        .expect("popup overflowing non-empty clip must still be hit");
+    assert_ne!(hit_popup, hit_sub);
+    assert_ne!(hit_popup, wl_sub);
+    let local_popup = screen_popup - origin_popup;
+    assert!(
+        (local_popup.x - 20.0).abs() < 1e-6 && (local_popup.y - 10.0).abs() < 1e-6,
+        "popup-local {local_popup:?} mismatch"
+    );
+}
+
+#[test]
+fn scaled_window_pointer_confinement_respects_view_scale() {
+    let mut h = Harness::new("scaled-confine");
+    let (id, surface, _xdg, _top, _buf) = h.create_and_map(400, 300, "sc-conf");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, 200, 100);
+    let _confined = constraints.confine_pointer(
+        &surface,
+        &pointer,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    surface.commit();
+    h.pump();
+
+    // Place window at (100, 100) with scale=0.5 (visual region is [100..200, 100..150)).
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(400),
+                height: Some(300),
+            },
+            scale: Some(0.5),
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    // Focus window so `may_capture` activates the pointer constraint.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id });
+    // Park pointer inside the scaled region at screen (150, 125) -> surface-local (100, 50).
+    h.state.inject_pointer(150.0, 125.0);
+    h.pump();
+    assert_eq!(h.client.pointer_pos, Some((100.0, 50.0)));
+
+    // Move by large relative delta: confinement must hold cursor at screen (199.5, 149.5)
+    // => surface-local (199.0, 99.0), without escaping to unscaled (299, 199).
+    h.state.inject_pointer_relative(500.0, 500.0);
+    h.pump();
+    let seat_ptr = h.state.seat.get_pointer().expect("seat pointer");
+    let loc = seat_ptr.current_location();
+    assert!(
+        (loc.x - 199.5).abs() < 1e-6 && (loc.y - 149.5).abs() < 1e-6,
+        "confined screen location {loc:?} drifted from (199.5, 149.5)"
+    );
+    let client_pos = h.client.pointer_pos.expect("client pointer pos");
+    assert!(
+        (client_pos.0 - 199.0).abs() < 1e-4 && (client_pos.1 - 99.0).abs() < 1e-4,
+        "client received {client_pos:?}, expected (199.0, 99.0)"
+    );
+}
+
+#[test]
+fn csd_and_clipped_warp_pointer_do_not_drift_or_escape() {
+    let mut h = Harness::new("csd-warp");
+    let (id, surface, xdg, _top, _buf) = h.create_and_map(840, 640, "csd-warp");
+    // 20px CSD shadow margin around 800x600 content.
+    xdg.set_window_geometry(20, 20, 800, 600);
+    surface.commit();
+    h.pump();
+
+    // Place window at (100, 100), scale=0.5, clip unscaled x in [100..850)
+    // (screen x in [100..475)), leaving right 50px [850..900) clipped out.
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(800),
+                height: Some(600),
+            },
+            scale: Some(0.5),
+            clip: Some(viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(750),
+                height: Some(600),
+            }),
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    // Park pointer inside content at screen (150, 150):
+    // unscaled = (200, 200), render_location = (80, 80) -> surface-local (120, 120).
+    h.state.inject_pointer(150.0, 150.0);
+    h.pump();
+    assert_eq!(h.client.pointer_pos, Some((120.0, 120.0)));
+    let enter_serial = h.client.pointer_enter_serial.expect("enter serial");
+    let warp = h
+        .client
+        .pointer_warp
+        .as_ref()
+        .expect("pointer warp")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+
+    // Valid warp into bottom-right content inside clip: surface-local (740, 610)
+    // (note: >600 height, so valid in 840x640 CSD surface, and inside 800x600 content!)
+    // -> unscaled (820, 690) -> screen (460, 395).
+    warp.warp_pointer(&surface, &pointer, 740.0, 610.0, enter_serial);
+    h.pump();
+    let loc = h.state.seat.get_pointer().unwrap().current_location();
+    assert!(
+        (loc.x - 460.0).abs() < 1e-4 && (loc.y - 395.0).abs() < 1e-4,
+        "CSD scaled warp landed at {loc:?}, expected (460, 395)"
+    );
+    let client_pos = h.client.pointer_pos.expect("warped pointer pos");
+    assert!(
+        (client_pos.0 - 740.0).abs() < 1e-4 && (client_pos.1 - 610.0).abs() < 1e-4,
+        "client received {client_pos:?} after warp, expected (740.0, 610.0)"
+    );
+
+    // Warp into surface-local (810, 610) -> unscaled x = 890 >= 850 (clipped out!):
+    // must be refused rather than leaving the surface.
+    warp.warp_pointer(&surface, &pointer, 810.0, 610.0, enter_serial);
+    h.pump();
+    let loc_after_refusal = h.state.seat.get_pointer().unwrap().current_location();
+    assert!(
+        (loc_after_refusal.x - 460.0).abs() < 1e-4 && (loc_after_refusal.y - 395.0).abs() < 1e-4,
+        "clipped warp escaped to {loc_after_refusal:?}"
+    );
+}
+
+#[test]
+fn scaled_popup_confinement_respects_parent_view_scale_and_focus() {
+    let mut h = Harness::new("scaled-popup-confine");
+    let (id, root_surface, root_xdg, _top, _buf) = h.create_and_map(400, 300, "spc-root");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+
+    root_xdg.set_window_geometry(0, 0, 400, 300);
+    root_surface.commit();
+    h.pump();
+
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(100),
+                width: Some(400),
+                height: Some(300),
+            },
+            scale: Some(0.5),
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    // Create popup at window-local (100, 100) -> layout (200, 200) -> screen (150, 150).
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(200, 100);
+    pos.set_anchor_rect(90, 90, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let popup_surface = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let _popup = popup_xdg.get_popup(Some(&root_xdg), &pos, &qh, ());
+    popup_surface.commit();
+    h.pump();
+    let popup_serial = h.client.configure_serials.pop().expect("popup configure");
+    popup_xdg.ack_configure(popup_serial);
+    let popup_buf = make_shm_buffer(&shm, &qh, 200, 100, "spc-popup");
+    popup_surface.attach(Some(&popup_buf), 0, 0);
+
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, 100, 60);
+    let _confined = constraints.confine_pointer(
+        &popup_surface,
+        &pointer,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    popup_surface.commit();
+    h.pump();
+
+    let (id_other, _other_s, _other_x, _other_t, _other_b) =
+        h.create_and_map(200, 200, "spc-other");
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id: id_other,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(700),
+                y: Some(100),
+                width: Some(200),
+                height: Some(200),
+            },
+            scale: None,
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    // While another window holds keyboard focus, the popup's parent view is unfocused,
+    // so popup confinement must NOT activate or clamp.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id: id_other });
+    h.state.inject_pointer(175.0, 165.0);
+    h.pump();
+    h.state.inject_pointer_relative(500.0, 500.0);
+    h.pump();
+    assert!(
+        h.state.remembered_confinement.is_none(),
+        "unfocused popup must not activate confinement"
+    );
+
+    // Focus parent view -> park inside popup at screen (175, 165) (popup-local (50, 30)) ->
+    // relative move clamps to screen (199.5, 179.5) (popup-local (99.0, 59.0)).
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id });
+    h.state.inject_pointer(175.0, 165.0);
+    h.pump();
+    assert_eq!(h.client.pointer_pos, Some((50.0, 30.0)));
+    h.state.inject_pointer_relative(500.0, 500.0);
+    h.pump();
+    let loc = h.state.seat.get_pointer().unwrap().current_location();
+    assert!(
+        (loc.x - 199.5).abs() < 1e-6 && (loc.y - 179.5).abs() < 1e-6,
+        "scaled popup confinement drifted to {loc:?}"
+    );
+    assert!(h.state.remembered_confinement.is_some());
+
+    // Moving focus to another view clears both remembered confinement and the
+    // active popup constraint held on the owning view's popup.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id: id_other });
+    assert!(
+        h.state.remembered_confinement.is_none(),
+        "unfocusing owning view must clear popup's remembered_confinement"
+    );
 }

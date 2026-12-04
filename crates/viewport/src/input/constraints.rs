@@ -83,24 +83,43 @@ impl std::ops::Deref for ConfineRects {
     }
 }
 
-/// The region a confined pointer is held inside, and the surface's origin in
-/// layout coordinates.
+/// The region a confined pointer is held inside, the surface's screen origin in
+/// layout coordinates, and the view's thumbnail/canvas scale.
 ///
-/// Both are needed together because the region is surface-local and the
-/// pointer is not.
-pub(super) type Confinement = (
-    ConfineRects,
-    smithay::utils::Point<i32, smithay::utils::Logical>,
-);
+/// All three are needed together because the region is in the client's
+/// unscaled surface-local coordinates while `move_pointer` steps in layout
+/// coordinates.
+pub(super) type Confinement = (ConfineRects, Point<f64, Logical>, f64);
 
-/// The last confinement a motion resolved: its surface, its origin in layout
-/// coordinates, and its surface-local region. The fallback for the window
-/// where a constraint is being rebuilt; see `ViewportState::pointer_constraint`.
-pub type RememberedConfinement = (
-    WlSurface,
-    smithay::utils::Point<i32, smithay::utils::Logical>,
-    Vec<Rectangle<i32, Logical>>,
-);
+/// The last confinement a motion resolved: its surface, its screen origin in
+/// layout coordinates, the view scale it was built against, and its
+/// surface-local region. The fallback for the window where a constraint is
+/// being rebuilt; see `ViewportState::pointer_constraint`.
+pub struct RememberedConfinement {
+    pub surface: WlSurface,
+    pub origin: Point<f64, Logical>,
+    pub scale: f64,
+    pub region: Vec<Rectangle<i32, Logical>>,
+}
+
+fn sanitize_view_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn scale_about(
+    origin: Point<f64, Logical>,
+    point: Point<f64, Logical>,
+    scale: f64,
+) -> Point<f64, Logical> {
+    Point::from((
+        origin.x + (point.x - origin.x) * scale,
+        origin.y + (point.y - origin.y) * scale,
+    ))
+}
 
 impl ViewportState {
     /// Note a pointer motion in the capture narration, whatever moved it.
@@ -156,7 +175,7 @@ impl ViewportState {
                 "the shell"
             };
             match confine_to.as_ref().filter(|_| !locked) {
-                Some((region, _)) => tracing::info!(
+                Some((region, _, _)) => tracing::info!(
                     "pointer: delta {delta:?} at {from:?}, confined to {} rect(s), over {over}",
                     region.len()
                 ),
@@ -207,10 +226,10 @@ impl ViewportState {
 
         // Confinement: still moves, but may not leave the region the client
         // nominated — a windowed game, or a map widget.
-        if let Some((region, origin)) = confine_to {
-            let local = pos - origin.to_f64();
+        if let Some((region, origin, scale)) = confine_to {
+            let local = Point::from(((pos.x - origin.x) / *scale, (pos.y - origin.y) / *scale));
             if let Some(snapped) = crate::pointer::confine(region, local) {
-                pos = snapped + origin.to_f64();
+                pos = *origin + Point::from((snapped.x * *scale, snapped.y * *scale));
             }
         }
 
@@ -372,7 +391,11 @@ impl ViewportState {
         let Some((surface, origin)) = under else {
             return self.remembered_constraint(from);
         };
-        let origin = origin.to_i32_round();
+        let root = crate::handlers::compositor::root_surface(surface);
+        let owning_root = crate::handlers::compositor::owning_root_surface(surface);
+        let root_view = self.views.find_by_surface(&owning_root);
+        let scale = sanitize_view_scale(root_view.map_or(1.0, |v| v.scale));
+        let in_popup = root != owning_root;
 
         // A rule that confines the pointer to this window holds it inside the
         // window's box while the window is focused — Hyprland's confine_pointer,
@@ -381,19 +404,28 @@ impl ViewportState {
         // window's origin, the same shape a regionless client confine resolves
         // to below. A client's own lock still wins: confining the cursor by
         // rule is not leave to override a lock the client negotiated.
-        if let Some(view) = self.views.find_by_surface(surface) {
-            if view.rule_confine_pointer && self.focused == view.id {
-                let client_locked = with_pointer_constraint(surface, pointer, |constraint| {
-                    constraint.is_some_and(|c| {
-                        c.is_active() && matches!(&*c, PointerConstraint::Locked(_))
-                    })
-                });
-                if !client_locked {
-                    if let Some(bbox) = self.space.element_bbox(&view.window) {
-                        if bbox.size.w > 0 && bbox.size.h > 0 {
-                            let mut rects = ConfineRects::new();
-                            rects.push(Rectangle::from_size(bbox.size));
-                            return (false, Some((rects, bbox.loc)));
+        if !in_popup {
+            if let Some(view) = root_view {
+                if view.rule_confine_pointer && self.focused == view.id {
+                    let client_locked = with_pointer_constraint(surface, pointer, |constraint| {
+                        constraint.is_some_and(|c| {
+                            c.is_active() && matches!(&*c, PointerConstraint::Locked(_))
+                        })
+                    });
+                    if !client_locked {
+                        if let Some(bbox) = self.space.element_bbox(&view.window) {
+                            if bbox.size.w > 0 && bbox.size.h > 0 {
+                                let window_origin = self
+                                    .space
+                                    .element_geometry(&view.window)
+                                    .map(|g| g.loc.to_f64())
+                                    .unwrap_or_else(|| bbox.loc.to_f64());
+                                let screen_origin =
+                                    scale_about(window_origin, bbox.loc.to_f64(), scale);
+                                let mut rects = ConfineRects::new();
+                                rects.push(Rectangle::from_size(bbox.size));
+                                return (false, Some((rects, screen_origin, scale)));
+                            }
                         }
                     }
                 }
@@ -404,6 +436,8 @@ impl ViewportState {
         // `None`: no active confinement. `Some(None)`: confined to the whole
         // surface. `Some(Some(rects))`: confined to those rectangles.
         let mut confined: Option<Option<ConfineRects>> = None;
+        let held = root_view.map(|view| view.id);
+        let may_capture = held.is_none_or(|held| self.may_capture(held));
         with_pointer_constraint(surface, pointer, |constraint| {
             let Some(constraint) = constraint else {
                 return;
@@ -411,8 +445,6 @@ impl ViewportState {
             // A constraint that exists but has not been activated does not
             // apply: activation is what the client is told about, and acting
             // before it would capture a pointer the client is not expecting.
-            let held = self.views.find_by_surface(surface).map(|view| view.id);
-            let may_capture = held.is_none_or(|held| self.may_capture(held));
             let (activate, apply) =
                 resolve_constraint_activation(constraint.is_active(), may_capture);
             if activate {
@@ -436,6 +468,12 @@ impl ViewportState {
             }
         });
 
+        // Recover the surface's true screen-space origin (constant across
+        // motion inside `surface`) by undoing the fictive offset `surface_under`
+        // returned for `view.scale != 1.0`.
+        let local_at = from - *origin;
+        let screen_origin = from - Point::from((local_at.x * scale, local_at.y * scale));
+
         // The whole-surface bounding box is computed here, outside the
         // `with_pointer_constraint` call, and must stay here: that closure
         // runs while holding the surface's data lock, and
@@ -457,22 +495,29 @@ impl ViewportState {
                 }
                 rects
             });
-            (region, origin)
+            (region, screen_origin, scale)
         });
 
-        if let Some((region, origin)) = confine.as_ref().filter(|(region, _)| !region.is_empty()) {
+        if let Some((region, screen_origin, scale)) =
+            confine.as_ref().filter(|(region, _, _)| !region.is_empty())
+        {
             // Remember the last good confinement. Xwayland's grab mirror is
             // destroyed and rebuilt mid-capture, and a motion landing in the
             // rebuild window resolves to no confinement at all — which used
             // to hand a confined cursor a free move and let it cross onto
             // the next monitor at the output edge.
-            let remembered = self.remembered_confinement.as_ref().is_some_and(
-                |(remembered_surface, remembered_origin, _)| {
-                    remembered_surface == surface && *remembered_origin == *origin
-                },
-            );
+            let remembered = self.remembered_confinement.as_ref().is_some_and(|rem| {
+                rem.surface == *surface
+                    && rem.origin == *screen_origin
+                    && (rem.scale - *scale).abs() < f64::EPSILON
+            });
             if !remembered {
-                self.remembered_confinement = Some((surface.clone(), *origin, region.to_vec()));
+                self.remembered_confinement = Some(RememberedConfinement {
+                    surface: surface.clone(),
+                    origin: *screen_origin,
+                    scale: *scale,
+                    region: region.to_vec(),
+                });
             }
             (locked, confine)
         } else {
@@ -495,13 +540,14 @@ impl ViewportState {
     ) -> (bool, Option<Confinement>) {
         use smithay::reexports::wayland_server::Resource as _;
 
-        let Some((surface, origin, region)) = self.remembered_confinement.as_ref() else {
+        let Some(rem) = self.remembered_confinement.as_ref() else {
             return (false, None);
         };
-        if !surface.is_alive() {
+        if !rem.surface.is_alive() {
             return (false, None);
         }
-        let Some(view) = self.views.find_by_surface(surface) else {
+        let root = crate::handlers::compositor::owning_root_surface(&rem.surface);
+        let Some(view) = self.views.find_by_surface(&root) else {
             return (false, None);
         };
         if !view.mapped
@@ -509,10 +555,11 @@ impl ViewportState {
             || view.minimized
             || self.space.element_location(&view.window).is_none()
             || !self.may_capture(view.id)
+            || (sanitize_view_scale(view.scale) - rem.scale).abs() > 1e-6
         {
             return (false, None);
         }
-        if !crate::pointer::region_contains(region, *origin, from) {
+        if !crate::pointer::region_contains(&rem.region, rem.origin, rem.scale, from) {
             return (false, None);
         }
         // The memory is the answer the client last agreed to. A locked
@@ -521,10 +568,10 @@ impl ViewportState {
         // call — so reporting confinement here cannot turn a lock into a
         // move.
         let mut rects = ConfineRects::new();
-        for rect in region {
+        for rect in &rem.region {
             rects.push(*rect);
         }
-        (false, Some((rects, *origin)))
+        (false, Some((rects, rem.origin, rem.scale)))
     }
 }
 
@@ -622,5 +669,27 @@ mod tests {
         assert_eq!(resolve_constraint_activation(false, true), (true, true));
         assert_eq!(resolve_constraint_activation(true, false), (false, true));
         assert_eq!(resolve_constraint_activation(true, true), (false, true));
+    }
+
+    #[test]
+    fn scaled_confinement_snaps_without_coordinate_drift() {
+        let screen_origin = Point::from((100.0, 200.0));
+        let scale = 0.5;
+        let region = [rect(0, 0, 200, 100)];
+        // Attempt move past far edge in screen space: covers [100..200, 200..250).
+        let candidate: Point<f64, Logical> = Point::from((400.0, 400.0));
+        let local = Point::from((
+            (candidate.x - screen_origin.x) / scale,
+            (candidate.y - screen_origin.y) / scale,
+        ));
+        let snapped = crate::pointer::confine(&region, local).expect("clamped");
+        let landed = screen_origin + Point::from((snapped.x * scale, snapped.y * scale));
+        assert_eq!(landed, Point::from((199.5, 249.5)));
+        assert!(crate::pointer::region_contains(
+            &region,
+            screen_origin,
+            scale,
+            landed
+        ));
     }
 }

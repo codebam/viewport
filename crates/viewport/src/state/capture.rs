@@ -365,8 +365,9 @@ impl ViewportState {
             // them, and resolving each separately was three index lookups per
             // window per pointer motion.
             let (scale, clip) = self.view_scale_clip(window);
-            // Not the part of it that is cropped away. See `clipped_out`.
-            if self.clipped_out_with(window, pos, scale, clip) {
+            // Completely empty clip (e.g. a column scrolled fully off-screen)
+            // hides the window and its surface tree from hits.
+            if clip.is_some_and(|c| c.width <= 0 || c.height <= 0) {
                 continue;
             }
             // Where the surface is drawn, not where the window is mapped.
@@ -386,8 +387,18 @@ impl ViewportState {
             // across it you go.
             let unscaled = self.unscaled_with(window, pos, scale);
             let render_location = location - window.geometry().loc;
+            // Popups are drawn unclipped over the window's hole (`render.rs`),
+            // so a menu extending past `view.clip` remains clickable via
+            // `POPUP | SUBSURFACE` even where the toplevel itself is cropped.
+            let clipped =
+                clip.is_some_and(|c| !crate::views::clip_covers(c, unscaled.x, unscaled.y));
+            let surface_type = if clipped {
+                WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE
+            } else {
+                WindowSurfaceType::ALL
+            };
             if let Some((surface, at)) =
-                window.surface_under(unscaled - render_location.to_f64(), WindowSurfaceType::ALL)
+                window.surface_under(unscaled - render_location.to_f64(), surface_type)
             {
                 // What comes back is not the surface's origin, it is whatever
                 // makes the *subtraction* right.

@@ -6,7 +6,7 @@
 // is GPL-3.0-or-later, which MIT permits.
 
 mod capture;
-mod compositor;
+pub(crate) mod compositor;
 mod dmabuf;
 mod drm_lease;
 mod pointer;

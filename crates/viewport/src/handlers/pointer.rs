@@ -143,16 +143,54 @@ impl ViewportState {
     ) -> Option<smithay::utils::Point<f64, smithay::utils::Logical>> {
         use smithay::wayland::seat::WaylandFocus as _;
 
-        let origin = self
+        if !hint.x.is_finite() || !hint.y.is_finite() {
+            return None;
+        }
+        let mut sub_offset = smithay::utils::Point::<i32, smithay::utils::Logical>::default();
+        let mut cur = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&cur) {
+            let offset = smithay::wayland::compositor::with_states(&cur, |states| {
+                states
+                    .cached_state
+                    .get::<smithay::wayland::compositor::SubsurfaceCachedState>()
+                    .current()
+                    .location
+            });
+            sub_offset += offset;
+            cur = parent;
+        }
+        let owning_root = crate::handlers::compositor::owning_root_surface(&cur);
+        let window = self.space.elements().find(|window| {
+            window
+                .wl_surface()
+                .map(|s| *s == owning_root)
+                .unwrap_or(false)
+        })?;
+        let location = self.space.element_location(window)?;
+        let render_location = (location - window.geometry().loc).to_f64();
+        let popup_offset = if cur != owning_root {
+            smithay::desktop::PopupManager::popups_for_surface(&owning_root).find_map(
+                |(popup, offset)| {
+                    (popup.wl_surface() == &cur)
+                        .then_some(window.geometry().loc + offset - popup.geometry().loc)
+                },
+            )?
+        } else {
+            smithay::utils::Point::default()
+        };
+        let window_origin = self
             .space
-            .elements()
-            .find(|window| window.wl_surface().map(|s| &*s == surface).unwrap_or(false))
-            .and_then(|window| {
-                self.space
-                    .element_location(window)
-                    .map(|location| (location - window.geometry().loc).to_f64())
-            })?;
-        Some(hint + origin)
+            .element_geometry(window)
+            .map(|geometry| geometry.loc.to_f64())
+            .unwrap_or_else(|| location.to_f64());
+        let scale = self
+            .views
+            .find_by_surface(&owning_root)
+            .map(|view| view.scale)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        let layout_pos = render_location + popup_offset.to_f64() + sub_offset.to_f64() + hint;
+        Some(scale_hint_about(window_origin, layout_pos, scale))
     }
 
     /// Re-pin the compositor's cursor to a surface's hint, silently.
@@ -258,25 +296,37 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
             return;
         }
 
-        // The client's position is a point in its own surface, at `origin` in
-        // the layout. Root toplevels use the layout box they are cropped to;
-        // subsurfaces, popups, and layer surfaces fall back to their committed
-        // logical surface size so warps on them are still bounds-checked.
-        let size = self
+        // The client's position is a point in its own surface, at `screen_origin`
+        // (scaled by the owning view's `scale`) in the layout. All surfaces —
+        // including CSD root toplevels whose `window.geometry().loc` shifts the
+        // surface relative to the window box — check bounds against their own
+        // committed `surface_size`, and targets that land outside `clip` or are
+        // occluded by another surface/overlay are refused rather than teleporting
+        // onto whatever sits underneath.
+        let owning_root = crate::handlers::compositor::owning_root_surface(&surface);
+        let scale = self
             .views
-            .find_by_surface(&surface)
-            .map(|view| smithay::utils::Size::from((view.box_.width, view.box_.height)))
-            .or_else(|| {
-                smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |state| {
-                    state.surface_size()
-                })
-                .flatten()
-            });
-        let Some(to) = warp_target(origin, position, size) else {
+            .find_by_surface(&owning_root)
+            .map(|view| view.scale)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        let local_at = at - origin;
+        let screen_origin =
+            at - smithay::utils::Point::from((local_at.x * scale, local_at.y * scale));
+        let size =
+            smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |state| {
+                state.surface_size()
+            })
+            .flatten();
+        let Some(to) = warp_target(screen_origin, position, size, scale) else {
             tracing::debug!("a pointer warp outside its surface is refused");
             return;
         };
         let under = self.surface_under(to);
+        if !under.as_ref().is_some_and(|(hit, _)| hit == &surface) {
+            tracing::debug!("a pointer warp onto clipped or occluded target is refused");
+            return;
+        }
         pointer.motion(
             self,
             under,
@@ -291,22 +341,38 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
     }
 }
 
+fn scale_hint_about(
+    origin: smithay::utils::Point<f64, smithay::utils::Logical>,
+    point: smithay::utils::Point<f64, smithay::utils::Logical>,
+    scale: f64,
+) -> smithay::utils::Point<f64, smithay::utils::Logical> {
+    smithay::utils::Point::from((
+        origin.x + (point.x - origin.x) * scale,
+        origin.y + (point.y - origin.y) * scale,
+    ))
+}
+
 /// Where a `wp_pointer_warp_v1.warp_pointer` lands.
 ///
 /// The client's `position` is a point *in its own surface*, and the surface
-/// sits at `origin` in the layout — the same arithmetic
-/// [`ViewportState::hint_target`] does for a lock hint. `None` for a position
+/// sits at `origin` in the layout drawn at `scale`. `None` for a position
 /// that is not inside the surface: the protocol has the compositor reject
 /// those rather than teleport the pointer wherever the arithmetic lands.
 fn warp_target(
     origin: smithay::utils::Point<f64, smithay::utils::Logical>,
     position: smithay::utils::Point<f64, smithay::utils::Logical>,
     surface_size: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+    scale: f64,
 ) -> Option<smithay::utils::Point<f64, smithay::utils::Logical>> {
     let size = surface_size?;
     if size.w <= 0 || size.h <= 0 {
         return None;
     }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let inside = position.x >= 0.0
         && position.y >= 0.0
         && position.x < f64::from(size.w)
@@ -314,7 +380,7 @@ fn warp_target(
     if !inside {
         return None;
     }
-    Some(origin + position)
+    Some(origin + smithay::utils::Point::from((position.x * scale, position.y * scale)))
 }
 
 #[cfg(test)]
@@ -336,9 +402,20 @@ mod warp_tests {
             warp_target(
                 origin,
                 Point::from((400.0, 300.0)),
-                Some(Size::from((800, 600)))
+                Some(Size::from((800, 600))),
+                1.0,
             ),
             Some(Point::from((2320.0, 300.0)))
+        );
+        // Scaled window (0.5): surface-local (400, 300) lands at origin + (200, 150).
+        assert_eq!(
+            warp_target(
+                origin,
+                Point::from((400.0, 300.0)),
+                Some(Size::from((800, 600))),
+                0.5,
+            ),
+            Some(Point::from((2120.0, 150.0)))
         );
         // And the trivial case: a window at the origin still names global
         // coordinates through its own surface.
@@ -346,7 +423,8 @@ mod warp_tests {
             warp_target(
                 Point::from((0.0, 0.0)),
                 Point::from((50.0, 50.0)),
-                Some(Size::from((100, 100)))
+                Some(Size::from((100, 100))),
+                1.0,
             ),
             Some(Point::from((50.0, 50.0)))
         );
@@ -360,24 +438,29 @@ mod warp_tests {
         let origin = Point::from((1920.0, 0.0));
         let size = Size::from((800, 600));
         assert_eq!(
-            warp_target(origin, Point::from((850.0, 300.0)), Some(size)),
+            warp_target(origin, Point::from((850.0, 300.0)), Some(size), 1.0),
             None,
             "past the right edge"
         );
         assert_eq!(
-            warp_target(origin, Point::from((-10.0, 0.0)), Some(size)),
+            warp_target(origin, Point::from((-10.0, 0.0)), Some(size), 1.0),
             None,
             "before the left edge"
         );
         // Without valid committed surface bounds, fail closed so a client
         // cannot warp the pointer arbitrarily across the desktop.
         assert_eq!(
-            warp_target(origin, Point::from((400.0, 300.0)), None),
+            warp_target(origin, Point::from((400.0, 300.0)), None, 1.0),
             None,
             "unknown surface bounds must refuse warp"
         );
         assert_eq!(
-            warp_target(origin, Point::from((0.0, 0.0)), Some(Size::from((0, 0)))),
+            warp_target(
+                origin,
+                Point::from((0.0, 0.0)),
+                Some(Size::from((0, 0))),
+                1.0
+            ),
             None,
             "degenerate surface bounds must refuse warp"
         );

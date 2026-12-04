@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
+use smithay::backend::renderer::utils::{
+    on_commit_buffer_handler, with_renderer_surface_state, RendererSurfaceState, SurfaceView,
+};
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{Client, Resource as _};
 use smithay::wayland::buffer::BufferHandler;
@@ -36,6 +38,152 @@ pub(crate) fn surface_has_committed_buffer(surface: &WlSurface) -> bool {
             .get::<CommittedBuffer>()
             .is_some_and(|committed| committed.0.load(Ordering::Acquire))
     })
+}
+
+/// Walk `wl_subsurface` parents to the root `WlSurface` (`wl_surface` itself if not a subsurface).
+pub(crate) fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
+/// Walk both `wl_subsurface` and `xdg_popup` parents to the owning root `WlSurface`.
+pub(crate) fn owning_root_surface(surface: &WlSurface) -> WlSurface {
+    let mut cur = surface.clone();
+    for _ in 0..64 {
+        if let Some(parent) = get_parent(&cur) {
+            cur = parent;
+            continue;
+        }
+        if smithay::wayland::compositor::get_role(&cur)
+            == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE)
+        {
+            let parent = with_states(&cur, |states| {
+                states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgPopupSurfaceData>()
+                    .and_then(|data| data.lock().ok().and_then(|d| d.parent.clone()))
+            });
+            if let Some(parent) = parent {
+                cur = parent;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+/// Whether `view` has positive finite dimensions and its source rect sits
+/// inside `state`'s post-transform/post-scale logical buffer bounds.
+pub(crate) fn surface_view_is_valid(state: &RendererSurfaceState, view: &SurfaceView) -> bool {
+    if view.dst.w <= 0 || view.dst.h <= 0 {
+        return false;
+    }
+    if !(view.src.loc.x.is_finite()
+        && view.src.loc.y.is_finite()
+        && view.src.size.w.is_finite()
+        && view.src.size.h.is_finite())
+    {
+        return false;
+    }
+    if view.src.loc.x < 0.0
+        || view.src.loc.y < 0.0
+        || view.src.size.w <= 0.0
+        || view.src.size.h <= 0.0
+    {
+        return false;
+    }
+    state.buffer_size().is_some_and(|buffer_size| {
+        buffer_size.w > 0
+            && buffer_size.h > 0
+            && smithay::utils::Rectangle::from_size(buffer_size.to_f64()).contains_rect(view.src)
+    })
+}
+
+/// Validate committed `wp_viewport` geometry across the surface tree before
+/// `on_commit_buffer_handler` populates `RendererSurfaceState`.
+///
+/// Smithay ignores the `bool` returned by `ensure_viewport_valid`, so an
+/// `OutOfBuffer` or `BadSize` commit otherwise installs a live `SurfaceView`
+/// until the client disconnects. When a viewport violates protocol bounds,
+/// stage `BufferAssignment::Removed` so `on_commit_buffer_handler` resets
+/// `RendererSurfaceState` cleanly (`surface_view = None`).
+fn sanitize_viewports_before_commit(surface: &WlSurface) {
+    if is_sync_subsurface(surface) {
+        return;
+    }
+    smithay::wayland::compositor::with_surface_tree_upward(
+        surface,
+        (),
+        |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let mut buffer_removed = false;
+            let pending_surface_size = {
+                let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                let attrs = guard.current();
+                match attrs.buffer.as_ref() {
+                    Some(BufferAssignment::Removed) => {
+                        buffer_removed = true;
+                        None
+                    }
+                    Some(BufferAssignment::NewBuffer(buffer)) => {
+                        smithay::backend::renderer::buffer_dimensions(buffer).map(|dims| {
+                            dims.to_logical(
+                                attrs.buffer_scale,
+                                smithay::utils::Transform::from(attrs.buffer_transform),
+                            )
+                        })
+                    }
+                    None => states
+                        .data_map
+                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                        .and_then(|data| {
+                            data.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()
+                        }),
+                }
+            };
+            if buffer_removed {
+                return;
+            }
+            let Some(surface_size) = pending_surface_size else {
+                return;
+            };
+            let mut valid = surface_size.w > 0 && surface_size.h > 0;
+            if valid {
+                valid = smithay::wayland::viewporter::ensure_viewport_valid(states, surface_size);
+            }
+            if valid {
+                let mut vp_guard = states
+                    .cached_state
+                    .get::<smithay::wayland::viewporter::ViewportCachedState>();
+                let vp = vp_guard.current();
+                if let Some(src) = vp.src {
+                    valid &= src.loc.x.is_finite()
+                        && src.loc.y.is_finite()
+                        && src.size.w.is_finite()
+                        && src.size.h.is_finite()
+                        && src.loc.x >= 0.0
+                        && src.loc.y >= 0.0
+                        && src.size.w > 0.0
+                        && src.size.h > 0.0;
+                    if vp.dst.is_none() {
+                        valid &= src.size.w.fract() == 0.0 && src.size.h.fract() == 0.0;
+                    }
+                }
+                if let Some(dst) = vp.dst {
+                    valid &= dst.w > 0 && dst.h > 0;
+                }
+            }
+            if !valid {
+                let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                guard.current().buffer = Some(BufferAssignment::Removed);
+            }
+        },
+        |_, _, _| true,
+    );
 }
 
 impl CompositorHandler for ViewportState {
@@ -262,6 +410,7 @@ impl ViewportState {
     /// The body of [`CompositorHandler::commit`], split out only so the whole
     /// of it can be timed from one place.
     fn commit_inner(&mut self, surface: &WlSurface) {
+        sanitize_viewports_before_commit(surface);
         on_commit_buffer_handler::<Self>(surface);
 
         // Every commit rather than only this surface's: a text-input's
@@ -272,10 +421,7 @@ impl ViewportState {
         self.sync_osk_wanted();
 
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
+            let root = root_surface(surface);
             if let Some(view) = self.views.find_by_surface(&root) {
                 view.window.on_commit();
             }
