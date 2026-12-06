@@ -122,6 +122,49 @@ wpe_check() {
         bash -lc 'cargo check -p viewport --features wpe'
 }
 
+# The hook's own target directory grows without bound.
+#
+# `cargo test --workspace` links a `viewport` binary close to 500 MB, and every
+# commit that touches a crate leaves another generation of it under deps/, plus
+# the incremental-compilation scratch under incremental/. Measured on one
+# machine after five days of commits: 50 GB, of which 34 GB was incremental/
+# alone across 663 chunks, and 16 GB was deps/ holding 62 generations of the
+# same binary.
+#
+# None of that is a build input. incremental/ is scratch cargo throws away on a
+# cold start, and the stale deps/ generations are unreachable once a fingerprint
+# has moved on. So the directory stays — reuse between commits is the whole
+# reason it exists — but the scratch inside it gets bounded.
+#
+# Threshold is on total size and is checked once per commit, so the common case
+# is one `du`. Override with PRECOMMIT_TARGET_MB.
+precommit_target_prune() {
+    local dir=$root/target/pre-commit
+    local limit_mb=${PRECOMMIT_TARGET_MB:-20480}
+    local keep_days=${PRECOMMIT_TARGET_KEEP_DAYS:-14}
+    [ -d "$dir" ] || return 0
+
+    local kb
+    kb=$(du -sk "$dir" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] || return 0
+    [ "$kb" -le $((limit_mb * 1024)) ] && return 0
+
+    echo "pre-commit: $dir is $((kb / 1024)) MB, over ${limit_mb} MB; dropping stale scratch" >&2
+
+    # Scratch first. Pure cache, no correctness cost, and the bulk of it.
+    rm -rf "$dir/debug/incremental" 2>/dev/null
+
+    # Then generations nothing has asked for in a while. Recent ones stay, so
+    # the next commit still gets its reuse.
+    for sub in deps examples build; do
+        [ -d "$dir/debug/$sub" ] || continue
+        find "$dir/debug/$sub" -type f -mtime +"$keep_days" -delete 2>/dev/null
+    done
+
+    kb=$(du -sk "$dir" 2>/dev/null | cut -f1)
+    echo "pre-commit: $dir is now $(( ${kb:-0} / 1024 )) MB" >&2
+}
+
 failed=0
 step() {
     local what=$1
@@ -168,6 +211,8 @@ if $rust; then
     # build that comes up grey and says nothing about why. Keeping a separate
     # one costs disk and one slow first run, and nothing after that.
     export CARGO_TARGET_DIR=$root/target/pre-commit
+
+    precommit_target_prune
 
     # The dev shell, because none of this builds without it: the crates link
     # Smithay, DRM, libinput and libseat, and `nix develop` is what puts them
