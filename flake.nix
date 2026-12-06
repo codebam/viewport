@@ -310,46 +310,46 @@
         # does not build without `CEF_PATH` — so it has its own lock file and
         # cannot be a `-p` of the compositor's build.
         #
-        # It goes through the same builder as the compositor, but with
-        # `cargoArtifacts = null` rather than a cached dependency layer, and
-        # that is not an oversight: its lock file covers two sibling path
-        # dependencies and a handful of crates.io entries, so there is no
-        # graph worth caching, and the slow thing here is CMake compiling
-        # libcef_dll_wrapper from this crate's own build.rs against the
-        # 1.3 GB distribution — which runs in the package phase whatever
-        # the dep cache holds. A layer would only ever pay for itself on
-        # machines that rebuild this derivation, which is to say whenever
-        # the CEF archive changes, which is whenever it is built at all.
-        viewport-shell-cef =
-          assert pkgs.lib.assertMsg
-            (cefLineMatches cefCrateLine pkgs.cef-binary.version)
-            "viewport-shell-cef pins cef ${cefCrateLine}, but nixpkgs' cef-binary is ${pkgs.cef-binary.version}: the crate's CEF_API_VERSION_LAST (its major line times 100) would be refused at run time. Move the crate and the engine together.";
-          craneLib.buildPackage ({
+        # `libcef_dll_wrapper` is compiled by `cef-dll-sys` (a crates.io
+        # dependency of `cef`), not by a build.rs in `viewport-shell-cef`
+        # itself — so `buildDepsOnly` caches the CMake/Ninja wrapper build
+        # across edits to `viewport-shell-cef`, `viewport-ipc` and
+        # `viewport-shell-bridge`.
+        cefSrc = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./crates/viewport-shell-cef/Cargo.lock
+            (craneLib.fileset.commonCargoSources ./crates/viewport-ipc)
+            (craneLib.fileset.commonCargoSources ./crates/viewport-shell-bridge)
+            (craneLib.fileset.commonCargoSources ./crates/viewport-shell-cef)
+          ];
+        };
+
+        cefCommonArgs = {
           pname = "viewport-shell-cef";
           version = "0.12.0";
-
-          cargoArtifacts = null;
 
           # What nixpkgs' buildRustPackage gave by default, and what the
           # compositor packages are pinned to: an optimized binary.
           CARGO_PROFILE = "release";
 
-          # The whole tree, built from inside the crate.
-          #
           # `sourceRoot` rather than a subdirectory build, because the lock
           # file that names the vendored dependencies is this crate's own,
-          # being outside the workspace — and the rest of the tree still has
-          # to be here: `viewport-ipc` and `viewport-shell-bridge` inherit
-          # their version and dependencies from the root manifest above them.
-          src = self;
+          # being outside the workspace — and `viewport-ipc` and
+          # `viewport-shell-bridge` inherit their version and dependencies
+          # from the root manifest above them.
+          src = cefSrc;
           sourceRoot = "source/crates/viewport-shell-cef";
           cargoLock = ./crates/viewport-shell-cef/Cargo.lock;
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            cargoLock = ./crates/viewport-shell-cef/Cargo.lock;
+          };
 
           CEF_PATH = cefDistribution;
 
           nativeBuildInputs = with pkgs; [
             pkg-config
-            makeWrapper
             # `libcef_dll_wrapper` is C++ built from the distribution's own
             # source. The engine beside it is a prebuilt blob and is not
             # compiled by anything here.
@@ -369,15 +369,29 @@
           dontUseNinjaCheck = true;
 
           buildInputs = with pkgs; [ nss nspr at-spi2-atk cups libdrm libxkbcommon mesa ];
+        };
+
+        viewport-shell-cef-deps =
+          assert pkgs.lib.assertMsg
+            (cefLineMatches cefCrateLine pkgs.cef-binary.version)
+            "viewport-shell-cef pins cef ${cefCrateLine}, but nixpkgs' cef-binary is ${pkgs.cef-binary.version}: the crate's CEF_API_VERSION_LAST (its major line times 100) would be refused at run time. Move the crate and the engine together.";
+          craneLib.buildDepsOnly (cefCommonArgs // {
+            # `doCheck = false` avoids building test-only artifacts during the
+            # dep layer; the package build below runs the crate's 7 unit tests.
+            doCheck = false;
+          });
+
+        viewport-shell-cef = craneLib.buildPackage (cefCommonArgs // {
+          cargoArtifacts = viewport-shell-cef-deps;
+
+          nativeBuildInputs = cefCommonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
 
           # The seven unit tests in this crate's `tests` module need no engine
           # and no display: they exercise `bookkeeping_event` and
           # `DocumentGuard` only, which is plain bookkeeping over JSON. Nothing
           # else in the tree runs them — the root workspace excludes this crate
           # — and they link against `libcef` rather than starting it, so the
-          # sandbox that built the package above can run them. The dev-shell
-          # rationale for `doCheck = false` (see the compositor below) does
-          # not apply: there is no `cargoArtifacts` layer here to cache.
+          # sandbox that built the package above can run them.
           doCheck = true;
 
           # The build script copies the engine and its resources next to the
@@ -403,7 +417,8 @@
           };
         });
 
-        # The vendoring both halves of the compositor build share.
+        # ------------------------------------------------------------------
+        # Workspace vendoring, source filtering, and split Crane layers.
         #
         # Two git dependencies — a fork of smithay for the tearing-control
         # patch, and the Vulkan renderer, which is a repository of its own
@@ -419,12 +434,237 @@
         # fetchGit and emits only an evaluation warning, which is how this
         # pairing went dead during the crane migration and vendored smithay
         # contents that no hash stood behind.
-        cargoVendoring = {
+        #
+        # Computed once and shared across every workspace derivation below.
+        # ------------------------------------------------------------------
+        workspaceVersion =
+          (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+
+        cargoVendorDir = craneLib.vendorCargoDeps {
           cargoLock = ./Cargo.lock;
           outputHashes = {
             "git+https://github.com/codebam/smithay.git?rev=e61b7f7a62c33131a75c4f26f09d347a0a704ed4#e61b7f7a62c33131a75c4f26f09d347a0a704ed4" = "sha256-lM86Vg4Yps11vrmKxb7vOHV1/bSA5p/HZZy33KSA56E=";
             "git+https://github.com/codebam/viewport-vulkan.git?rev=a66ca885b6023974b80fad0bda89f3c31ff73b8a#a66ca885b6023974b80fad0bda89f3c31ff73b8a" = "sha256-nDfpS5XsMh0TAmdEtl5w+ZHKc4QMlt4fc60oAKZwAy8=";
           };
+        };
+
+        # Only the workspace manifests and lockfile: edits to `.rs`, `data/`,
+        # `docs/`, `tests/`, or `nix/` never invalidate `dummyWorkspace` or
+        # any `buildDepsOnly` layer built from it.
+        workspaceManifests = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./crates/viewport/Cargo.toml
+            ./crates/viewport-ipc/Cargo.toml
+            ./crates/viewport-shell-bridge/Cargo.toml
+            ./crates/viewport-shell-chromium/Cargo.toml
+            ./crates/viewport-shell-gtk/Cargo.toml
+            ./crates/viewport-shell-servoshell/Cargo.toml
+            ./crates/viewport-web/Cargo.toml
+          ];
+        };
+
+        dummyWorkspace = craneLib.mkDummySrc {
+          src = workspaceManifests;
+        };
+
+        # Overlay only the real sources of `crates` (plus any `extraFiles`)
+        # onto `dummyWorkspace`. Cargo still sees a valid workspace manifest,
+        # while editing an unrelated crate (or `data/shell`, `docs/`, etc.)
+        # never invalidates this derivation.
+        mkCrateSrc = name: crates: extraFiles:
+          let
+            rootPrefix = "${toString ./.}/";
+            relPaths = map (p: pkgs.lib.removePrefix rootPrefix (toString p)) (crates ++ extraFiles);
+            realSrc = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions (
+                [ ./Cargo.toml ./Cargo.lock ]
+                ++ map (c: craneLib.fileset.commonCargoSources c) crates
+                ++ extraFiles
+              );
+            };
+          in
+          pkgs.runCommand "viewport-src-${name}" { } ''
+            cp -r ${dummyWorkspace} $out
+            chmod -R u+w $out
+            for rel in ${pkgs.lib.concatStringsSep " " relPaths}; do
+              rm -rf "$out/$rel"
+              mkdir -p "$(dirname "$out/$rel")"
+              cp -r "${realSrc}/$rel" "$out/$rel"
+            done
+          '';
+
+        # Tier 1: pure-Rust workspace base (`viewport-ipc` +
+        # `viewport-shell-bridge`) with zero native dependencies. Shared by
+        # the pure-Rust out-of-process shells so `serde`, `serde_json`,
+        # `thiserror`, `anyhow`, and `tracing` compile once.
+        baseDeps = craneLib.buildDepsOnly {
+          pname = "viewport-base";
+          version = workspaceVersion;
+          dummySrc = dummyWorkspace;
+          inherit cargoVendorDir;
+          strictDeps = true;
+          CARGO_PROFILE = "release";
+          cargoCheckExtraArgs = "-p viewport-ipc -p viewport-shell-bridge";
+          cargoBuildExtraArgs = "-p viewport-ipc -p viewport-shell-bridge";
+          doCheck = false;
+        };
+
+        # Out-of-process shells: each built as its own Crane derivation with
+        # only the native libraries that crate actually links. When
+        # `baseArtifacts` is provided, we layer on top of it via `cargoBuild`
+        # (since `buildDepsOnly` forces `cargoArtifacts = null`) so shared
+        # pure-Rust deps (`serde`, `tracing`, `anyhow`, `thiserror`) are never
+        # compiled twice.
+        mkShellCrate = { name, nativeBuildInputs ? [ ], buildInputs ? [ ], baseArtifacts ? null }:
+          let
+            targetArgs = "-p ${name}";
+            deps =
+              if baseArtifacts != null then
+                craneLib.cargoBuild {
+                  pname = "${name}-deps";
+                  version = workspaceVersion;
+                  src = dummyWorkspace;
+                  cargoArtifacts = baseArtifacts;
+                  inherit cargoVendorDir nativeBuildInputs buildInputs;
+                  strictDeps = true;
+                  CARGO_PROFILE = "release";
+                  cargoExtraArgs = targetArgs;
+                  doInstallCargoArtifacts = true;
+                  doCheck = false;
+                }
+              else
+                craneLib.buildDepsOnly {
+                  pname = name;
+                  version = workspaceVersion;
+                  dummySrc = dummyWorkspace;
+                  inherit cargoVendorDir nativeBuildInputs buildInputs;
+                  strictDeps = true;
+                  CARGO_PROFILE = "release";
+                  cargoCheckExtraArgs = targetArgs;
+                  cargoBuildExtraArgs = targetArgs;
+                  doCheck = false;
+                };
+          in
+          craneLib.buildPackage {
+            pname = name;
+            version = workspaceVersion;
+            src = mkCrateSrc name [
+              ./crates/viewport-ipc
+              ./crates/viewport-shell-bridge
+              ./crates/${name}
+            ] [ ];
+            inherit cargoVendorDir nativeBuildInputs buildInputs;
+            cargoArtifacts = deps;
+            strictDeps = true;
+            CARGO_PROFILE = "release";
+            cargoBuildExtraArgs = targetArgs;
+            doCheck = false;
+          };
+
+        viewport-shell-chromium = mkShellCrate {
+          name = "viewport-shell-chromium";
+          baseArtifacts = baseDeps;
+        };
+
+        viewport-shell-servoshell = mkShellCrate {
+          name = "viewport-shell-servoshell";
+          baseArtifacts = baseDeps;
+        };
+
+        viewport-shell-gtk = mkShellCrate {
+          name = "viewport-shell-gtk";
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = with pkgs; [ gtk4 webkitgtk_6_0 ];
+        };
+
+        # Compositor compile-time dependencies ONLY — no runtime-only tools
+        # (`xwayland`), no wrapper hooks (`makeWrapper`, `wrapGAppsHook4`),
+        # and no GTK/WebKitGTK/WPE libraries on the non-WPE build.
+        compositorNativeBuildInputs = with pkgs; [
+          pkg-config
+          rustPlatform.bindgenHook
+          wayland-scanner
+        ];
+
+        compositorBuildInputs = with pkgs; [
+          wayland
+          wayland-protocols
+          libxkbcommon
+          libdrm
+          mesa
+          libglvnd
+          udev
+          libinput
+          seatd
+          pipewire
+          vulkan-loader
+          vulkan-headers
+          libgbm
+        ];
+
+        # The compositor binary, built ONCE for all out-of-process backends
+        # (`chromium`, `webkitgtk`, `cef`, `servoshell`) and separately only
+        # when `--features wpe` links the in-process WPE WebKit shim.
+        mkCompositorBin = { withWpe ? false }:
+          let
+            suffix = pkgs.lib.optionalString withWpe "-wpe";
+            targetArgs = "-p viewport" + pkgs.lib.optionalString withWpe " --features wpe";
+            buildInputs = compositorBuildInputs
+              ++ pkgs.lib.optionals withWpe [ pkgs.glib wpewebkit ];
+            deps = craneLib.buildDepsOnly {
+              pname = "viewport-bin${suffix}";
+              version = workspaceVersion;
+              dummySrc = dummyWorkspace;
+              inherit cargoVendorDir buildInputs;
+              nativeBuildInputs = compositorNativeBuildInputs;
+              strictDeps = true;
+              CARGO_PROFILE = "release";
+              cargoCheckExtraArgs = targetArgs;
+              cargoBuildExtraArgs = targetArgs;
+              doCheck = false;
+            };
+          in
+          craneLib.buildPackage {
+            pname = "viewport-bin${suffix}";
+            version = workspaceVersion;
+            src = mkCrateSrc "viewport${suffix}" [
+              ./crates/viewport-ipc
+              ./crates/viewport-web
+              ./crates/viewport
+            ] (pkgs.lib.optionals withWpe [ ./crates/viewport-web/shim ]);
+            inherit cargoVendorDir buildInputs;
+            nativeBuildInputs = compositorNativeBuildInputs;
+            cargoArtifacts = deps;
+            strictDeps = true;
+            CARGO_PROFILE = "release";
+            cargoBuildExtraArgs = targetArgs;
+            # The suite needs a GPU for the renderer tests and a socket for the
+            # compositor ones; the sandbox has neither. The `rust` job in
+            # .github/workflows/ci.yml runs `cargo test --workspace` outside the
+            # sandbox, which is what covers this.
+            doCheck = false;
+          };
+
+        viewport-bin = mkCompositorBin { withWpe = false; };
+        viewport-bin-wpe = mkCompositorBin { withWpe = true; };
+
+        # Pure-data assets shared by every packaged backend; editing JS/CSS,
+        # portal metadata, systemd units, or manpages only re-runs the tiny
+        # assembly derivation below and never recompiles Rust.
+        viewportAssets = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./data/shell
+            ./data/portal-share/xdg-desktop-portal/portals/viewport.portal
+            ./data/systemd/user/viewport-session.target
+            ./data/fallback.html
+            ./data/config.example.json
+            ./docs/viewport.1
+          ];
         };
 
         # The compositor, as a function of which engine draws its shell.
@@ -462,123 +702,42 @@
         # the package names by default. That backend links no engine, so any
         # Chromium-family browser answers — Google Chrome is the same Blink
         # and the same DevTools protocol. Every other backend ignores it.
+        #
+        # This derivation is pure assembly/wrapping over the prebuilt
+        # `viewport-bin` and `viewport-shell-*` binaries: changing `chromiumBin`,
+        # `data/shell`, or wrapper flags never recompiles any Rust crate.
         mkViewport = pkgs.lib.makeOverridable ({ shellBackend, chromiumBin ? null }:
           let
-            # The crate that provides the shell process, where there is one.
-            shellCrate = {
-              webkitgtk = "viewport-shell-gtk";
-              chromium = "viewport-shell-chromium";
-              servoshell = "viewport-shell-servoshell";
-            }.${shellBackend} or null;
-
-            # Which crates this backend compiles and which feature it
-            # compiles them with, as cargo takes them. The shared
-            # dependency artifact is deliberately built as the superset
-            # of every answer, so this string appears exactly once here —
-            # in the package build, where the difference between the
-            # backends actually lives.
-            cargoTargetArgs = "-p viewport"
-              + pkgs.lib.optionalString (shellCrate != null) " -p ${shellCrate}"
-              + pkgs.lib.optionalString (shellBackend == "wpe") " --features wpe";
-
-            # The environment, named once because the two derivations below
-            # have to agree on it byte for byte. Cargo fingerprints the
-            # compiler's context, so a dependency built against a different
-            # selection, feature set or PKG_CONFIG_PATH than the package
-            # build uses is not a cache hit with a near miss — it is a
-            # crate compiled twice. That is also why the dependency layer is
-            # per backend and not one artifact shared by all five: the
-            # shared superset was tried first, and the narrower `-p` feature
-            # resolution of every package missed 57 of its fingerprints.
-            # Nix still shares the store paths where the derivations really
-            # are identical.
-            nativeBuildInputs = with pkgs; [
-              pkg-config
-              rustPlatform.bindgenHook
-              makeWrapper
-              wayland-scanner
-            ] ++ pkgs.lib.optionals (shellBackend == "webkitgtk") [
-              # A GTK program needs its GSettings schemas and GIO modules named
-              # in the environment or it aborts at startup rather than starting
-              # without them.
-              wrapGAppsHook4
-            ];
-
-            buildInputs =
-              (if shellBackend == "wpe"
-               then runtimeDeps
-               else builtins.filter (dep: dep != wpewebkit) runtimeDeps)
-              ++ (with pkgs; [
-                vulkan-loader
-                vulkan-headers
-                libgbm
-              ])
-              ++ pkgs.lib.optionals (shellBackend == "webkitgtk") (with pkgs; [
-                gtk4
-                webkitgtk_6_0
-                # WebKit refuses a `file://` page whose type it cannot work out,
-                # and it works it out from the shared MIME database. Without this
-                # the shell loads "successfully" and the desktop is empty.
-                shared-mime-info
-                gsettings-desktop-schemas
-              ]);
-
-            # The dependency graph of this backend, compiled once.
-            #
-            # This is the whole reason for the shape of the build: crane
-            # feeds `buildDepsOnly` a source tree built from only the lock
-            # file and the trimmed manifests, so editing a `.rs` file cannot
-            # invalidate this derivation — smithay, the renderer and the
-            # rest stay in the store from one build to the next, and a
-            # source change costs the workspace crates and the link. Only
-            # `Cargo.lock`, a `Cargo.toml` or a native input moving
-            # rebuilds dependencies, which is precisely when they should
-            # be.
-            #
-            # The release profile is pinned on both sides of the split.
-            # nixpkgs' buildRustPackage built release by default; a
-            # dev-profile dependency build would share nothing with a
-            # release package build, and the shipped binary would quietly
-            # stop being optimized besides.
-            #
-            # `doCheck = false` because a check with test targets would
-            # cache dev-dependencies for a package build that runs no
-            # tests (see below) — a slower first build paying for an
-            # artifact nothing here consumes.
-            cargoArtifacts = craneLib.buildDepsOnly ({
-              pname = "viewport-${shellBackend}";
-              src = self;
-              strictDeps = true;
-              inherit nativeBuildInputs buildInputs;
-              CARGO_PROFILE = "release";
-              cargoCheckExtraArgs = cargoTargetArgs;
-              cargoBuildExtraArgs = cargoTargetArgs;
-              doCheck = false;
-            } // cargoVendoring);
+            compositorBin = if shellBackend == "wpe" then viewport-bin-wpe else viewport-bin;
           in
-          craneLib.buildPackage ({
+          pkgs.stdenvNoCC.mkDerivation {
           # Named for the engine, like the attribute is. Both produce a binary
           # called `viewport`; the store path is the only thing that says which
           # of them a running compositor came from.
           pname = "viewport-${shellBackend}";
           version = "0.12.0";
-          src = self;
-          strictDeps = true;
 
-          # The same release profile the shared artifact was built against —
-          # a dev-profile package build would share nothing with it, and the
-          # substituted closure would rebuild the world on first run.
-          CARGO_PROFILE = "release";
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
 
-          # Everything from smithay down, compiled once, above.
-          inherit cargoArtifacts;
+          nativeBuildInputs = [ pkgs.makeWrapper ]
+            ++ pkgs.lib.optionals (shellBackend == "webkitgtk") [
+              # A GTK program needs its GSettings schemas and GIO modules named
+              # in the environment or it aborts at startup rather than starting
+              # without them.
+              pkgs.wrapGAppsHook4
+            ];
 
-          # From the workspace root rather than a subdirectory, because the
-          # out-of-process backend is two binaries out of one tree; the
-          # binaries are collected from the build log cargo emits.
-          cargoBuildExtraArgs = cargoTargetArgs;
-
-          inherit nativeBuildInputs buildInputs;
+          buildInputs = pkgs.lib.optionals (shellBackend == "webkitgtk") (with pkgs; [
+            gtk4
+            webkitgtk_6_0
+            # WebKit refuses a `file://` page whose type it cannot work out,
+            # and it works it out from the shared MIME database. Without this
+            # the shell loads "successfully" and the desktop is empty.
+            shared-mime-info
+            gsettings-desktop-schemas
+          ]);
 
           # This package wraps `viewport` itself, and two wrappers around one
           # binary is one too many. The hook's arguments are applied by hand
@@ -597,29 +756,38 @@
           # installed compositor has nothing to load: the default URL resolves
           # beside the binary, and a session started from a login shell has no
           # source tree under it.
-          postInstall = ''
+          installPhase = ''
+            runHook preInstall
+
+            mkdir -p $out/bin
+            # Copy rather than symlink `viewport` before wrapping: the
+            # compositor resolves sibling shell binaries and `../share/viewport`
+            # relative to `std::env::current_exe()` (`/proc/self/exe`), which
+            # must live in `$out/bin/`.
+            cp ${compositorBin}/bin/viewport $out/bin/viewport
+
             mkdir -p $out/share/viewport
-            cp -r ${self}/data/shell $out/share/viewport/shell
+            cp -r ${viewportAssets}/data/shell $out/share/viewport/shell
 
             # How xdg-desktop-portal learns this backend exists. Without the
             # file the frontend does not know the name "viewport" refers to
             # anything, so a config naming it matches nothing and the request
             # goes to whichever backend is left.
             mkdir -p $out/share/xdg-desktop-portal/portals
-            cp ${self}/data/portal-share/xdg-desktop-portal/portals/viewport.portal \
+            cp ${viewportAssets}/data/portal-share/xdg-desktop-portal/portals/viewport.portal \
               $out/share/xdg-desktop-portal/portals/viewport.portal
             # The session target the compositor starts, so that the portal
             # frontend's Requisite=graphical-session.target is satisfied. Under
             # NixOS the module declares this itself; the copy here is for a
             # system installing the package on its own.
             mkdir -p $out/lib/systemd/user
-            cp ${self}/data/systemd/user/viewport-session.target \
+            cp ${viewportAssets}/data/systemd/user/viewport-session.target \
               $out/lib/systemd/user/viewport-session.target
 
-            cp ${self}/data/fallback.html $out/share/viewport/fallback.html
-            cp ${self}/data/config.example.json $out/share/viewport/config.example.json
+            cp ${viewportAssets}/data/fallback.html $out/share/viewport/fallback.html
+            cp ${viewportAssets}/data/config.example.json $out/share/viewport/config.example.json
             mkdir -p $out/share/man/man1
-            cp ${self}/docs/viewport.1 $out/share/man/man1/viewport.1
+            cp ${viewportAssets}/docs/viewport.1 $out/share/man/man1/viewport.1
 
             # Which engine this package was built to use.
             #
@@ -655,18 +823,12 @@
                 udev
                 pam
               ])}
-
-            # The data above is copied out of the store, write bits and all,
-            # and crane's fixup passes `sed -i` over every regular file in
-            # $out to rewrite toolchain references — which dies mid-tree
-            # with sed's "Permission denied" and not one word about why.
-            # BuildRustPackage never walked $out with sed; this does.
-            chmod -R u+w $out
           '' + pkgs.lib.optionalString (shellBackend == "webkitgtk") ''
             # The shell process, which the compositor starts by looking beside
             # itself in bin/. This is where the GTK hook's environment goes:
             # the schemas, the GIO modules and the MIME database.
-            wrapProgram $out/bin/viewport-shell-gtk "''${gappsWrapperArgs[@]}"
+            makeWrapper ${viewport-shell-gtk}/bin/viewport-shell-gtk \
+              $out/bin/viewport-shell-gtk "''${gappsWrapperArgs[@]}"
           '' + pkgs.lib.optionalString (shellBackend == "cef") ''
             # The shell process, from its own derivation: the crate is outside
             # the workspace, so it cannot be built as a `-p` of this one.
@@ -678,7 +840,8 @@
             # `chromiumBin` names a different one — Google Chrome is the same
             # Blink and the same DevTools protocol — and `--set-default`
             # still lets VIEWPORT_CHROMIUM_BIN win at runtime.
-            wrapProgram $out/bin/viewport-shell-chromium \
+            makeWrapper ${viewport-shell-chromium}/bin/viewport-shell-chromium \
+              $out/bin/viewport-shell-chromium \
               --set-default VIEWPORT_CHROMIUM_BIN ${
                 if chromiumBin != null
                 then pkgs.lib.escapeShellArg chromiumBin
@@ -688,15 +851,12 @@
             # The engine, named rather than looked for, for the reason above:
             # a desktop should not change engine because a user installed a
             # browser. nixpkgs' `servo` attribute installs `servoshell`.
-            wrapProgram $out/bin/viewport-shell-servoshell \
+            makeWrapper ${viewport-shell-servoshell}/bin/viewport-shell-servoshell \
+              $out/bin/viewport-shell-servoshell \
               --set-default VIEWPORT_SERVOSHELL_BIN ${pkgs.servo}/bin/servoshell
+          '' + ''
+            runHook postInstall
           '';
-
-          # The suite needs a GPU for the renderer tests and a socket for the
-          # compositor ones; the sandbox has neither. The `rust` job in
-          # .github/workflows/ci.yml runs `cargo test --workspace` outside the
-          # sandbox, which is what covers this.
-          doCheck = false;
 
           meta = with pkgs.lib; {
             description =
@@ -704,7 +864,7 @@
             platforms = platforms.linux;
             mainProgram = "viewport";
           };
-        } // cargoVendoring));
+        });
 
         # The engine in-process: what this project has always built.
         wpe = mkViewport { shellBackend = "wpe"; };
@@ -1049,7 +1209,7 @@
           # pattern — and `servo`, the embedded one, is absent because it is
           # built by hand rather than packaged. See `mkViewport` above.
           inherit wpe webkitgtk chromium cef servoshell wpewebkit;
-          inherit viewport-shell-cef;
+          inherit viewport-bin viewport-shell-cef viewport-shell-chromium viewport-shell-gtk viewport-shell-servoshell;
 
           # The old name, from before these were named for the engine. It
           # follows the default rather than staying pinned to the backend that
