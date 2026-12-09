@@ -193,6 +193,24 @@ impl KeyboardTarget<ViewportState> for KeyboardFocus {
         }
     }
 
+    fn key_repeat(
+        &self,
+        seat: &Seat<ViewportState>,
+        data: &mut ViewportState,
+        key: KeysymHandle<'_>,
+        serial: Serial,
+        time: smithay::backend::input::InputTime,
+    ) {
+        match self {
+            KeyboardFocus::Wayland(surface) => {
+                KeyboardTarget::key_repeat(surface, seat, data, key, serial, time)
+            }
+            KeyboardFocus::X11(x11) => {
+                KeyboardTarget::key_repeat(&x11.window, seat, data, key, serial, time)
+            }
+        }
+    }
+
     fn modifiers(
         &self,
         seat: &Seat<ViewportState>,

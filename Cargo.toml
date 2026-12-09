@@ -62,7 +62,7 @@ viewport-web = { path = "crates/viewport-web" }
 # there, one bumping the revision here — and `cargo test --workspace` no longer
 # runs its tests, which run in its own CI instead. See the `[patch]` at the
 # bottom of this file for the other half of the arrangement.
-viewport-vulkan = { git = "https://github.com/codebam/viewport-vulkan.git", rev = "a66ca885b6023974b80fad0bda89f3c31ff73b8a" }
+viewport-vulkan = { git = "https://github.com/codebam/viewport-vulkan.git", rev = "f3a9ae007b5f4656f56eada444e2ee1b80d46620" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -80,7 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # dozen — and Cargo unions them.
 [workspace.dependencies.smithay]
 # A fork: codebam/smithay, branch atomic-exit-restore, which is upstream
-# master with five patches on top. Rebased onto master rather than left to
+# master with seven patches on top. Rebased onto master rather than left to
 # drift, so the delta stays reviewable and the day one of these lands upstream
 # it drops out of the rebase instead of having to be untangled.
 #
@@ -110,8 +110,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 #   the commit instead of failing it. The gamma LUT a night light leaves
 #   behind is part of the restore now.
 #
-# The last patch was added on top of a1193cb8 rather than through a rebase —
-# same base, so the rebase history below is untouched.
+# - drm: a compositor can run the exit restore itself.
+# - fix(virtual-keyboard): bound and snapshot client keymaps.
 #
 # It was five before that. The drm_lease patch — treat EACCES from DROP_MASTER
 # like EINVAL, without which the lease global was never created on 7.1 with
@@ -121,17 +121,22 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # lost. The two virtual_keyboard patches went the same way in this pass: see
 # below.
 #
-# The previous tip is tagged pre-rebase-545f816e over there, because a revision
+# The previous tip is tagged pre-rebase-e61b7f7a over there, because a revision
 # no ref reaches is one GitHub may collect, and older checkouts of this
-# compositor pin it. (pre-rebase-d44f753b, pre-rebase-fdb4a860,
-# pre-rebase-9d0e3650, pre-rebase-d64a9abe, pre-rebase-b2cc4c51,
-# pre-rebase-b98f667e, pre-rebase-09de0d99, pre-rebase-b6e5bf02 and
-# pre-rebase-a8f1c00 are the ones before that.)
+# compositor pin it. (pre-rebase-545f816e, pre-rebase-d44f753b,
+# pre-rebase-fdb4a860, pre-rebase-9d0e3650, pre-rebase-d64a9abe,
+# pre-rebase-b2cc4c51, pre-rebase-b98f667e, pre-rebase-09de0d99,
+# pre-rebase-b6e5bf02 and pre-rebase-a8f1c00 are the ones before that.)
 #
-# This pass rebased onto upstream a38bb709, 2 commits on from the last base
-# (7ff0ede4), with `git range-diff` showing `=` for all four patches. The
-# renderer followed to the same commit in its own repository, so the two pins
-# agree again.
+# This pass rebased onto upstream 18f064c3, 16 commits on from the last base
+# (a38bb709), with `git range-diff` showing `=` for all seven patches. The
+# renderer followed to the same commit in its own repository (f3a9ae0), so the
+# two pins agree again.
+#
+# The pass before that rebased onto upstream a38bb709, 2 commits on from the
+# last base (7ff0ede4), with `git range-diff` showing `=` for all four patches.
+# The renderer followed to the same commit in its own repository, so the two
+# pins agree again.
 #
 # The pass before that rebased onto upstream 7ff0ede4, 9 commits on from
 # 8fd9fe0, with `=` for all four patches; the renderer followed there too.
@@ -152,7 +157,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "e61b7f7a62c33131a75c4f26f09d347a0a704ed4"
+rev = "7ef1e52958daa075c7225f3d1e4080a9cbab6a06"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -177,7 +182,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "e61b7f7a62c33131a75c4f26f09d347a0a704ed4" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "7ef1e52958daa075c7225f3d1e4080a9cbab6a06" }
 
 [profile.release]
 debug = 1

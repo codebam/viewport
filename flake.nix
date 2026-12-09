@@ -443,8 +443,8 @@
         cargoVendorDir = craneLib.vendorCargoDeps {
           cargoLock = ./Cargo.lock;
           outputHashes = {
-            "git+https://github.com/codebam/smithay.git?rev=e61b7f7a62c33131a75c4f26f09d347a0a704ed4#e61b7f7a62c33131a75c4f26f09d347a0a704ed4" = "sha256-lM86Vg4Yps11vrmKxb7vOHV1/bSA5p/HZZy33KSA56E=";
-            "git+https://github.com/codebam/viewport-vulkan.git?rev=a66ca885b6023974b80fad0bda89f3c31ff73b8a#a66ca885b6023974b80fad0bda89f3c31ff73b8a" = "sha256-nDfpS5XsMh0TAmdEtl5w+ZHKc4QMlt4fc60oAKZwAy8=";
+            "git+https://github.com/codebam/smithay.git?rev=7ef1e52958daa075c7225f3d1e4080a9cbab6a06#7ef1e52958daa075c7225f3d1e4080a9cbab6a06" = "sha256-X30DPheIFNjk7GF05Puc7CwAyoof4S/FGnL+h7dGSWU=";
+            "git+https://github.com/codebam/viewport-vulkan.git?rev=f3a9ae007b5f4656f56eada444e2ee1b80d46620#f3a9ae007b5f4656f56eada444e2ee1b80d46620" = "sha256-74G7wEKVXOo5JGEx2l+Yv3h5yOURTIDrFW3gonXedyU=";
           };
         };
 
