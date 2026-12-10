@@ -31,7 +31,7 @@ use cef::{args::Args, rc::*, *};
 use serde_json::{json, Value};
 
 use viewport_shell_bridge::{
-    extra_args_env, init_tracing, private_dir, DocumentGuard, Line, Options,
+    extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir,
 };
 
 /// The compositor, for the DevTools observer to hand messages to.
@@ -146,9 +146,9 @@ fn main() -> Result<()> {
     // and this could not.
     //
     // Made the shared way — 0700 at a random name, `create` rather than
-    // `create_dir_all` (`viewport_shell_bridge::private_dir`) — because this
-    // directory holds the renderer's profile and lock.
-    let cache = private_dir("viewport-shell-cef")?;
+    // `create_dir_all` (`viewport_shell_bridge::PrivateDir`) — so early startup
+    // failures clean up the profile directory via RAII drop too.
+    let cache = PrivateDir::new("viewport-shell-cef")?;
 
     let settings = Settings {
         // No sandbox: the helper is a setuid binary and a nix store path
@@ -163,8 +163,8 @@ fn main() -> Result<()> {
         // open web is not loaded by default, so the unsandboxed renderer does
         // not get one.
         no_sandbox: 1,
-        root_cache_path: CefString::from(cache.to_string_lossy().as_ref()),
-        cache_path: CefString::from(cache.to_string_lossy().as_ref()),
+        root_cache_path: CefString::from(cache.path().to_string_lossy().as_ref()),
+        cache_path: CefString::from(cache.path().to_string_lossy().as_ref()),
         ..Default::default()
     };
 
@@ -257,9 +257,8 @@ fn main() -> Result<()> {
     tracing::info!("CEF is up on {}", options.url);
     run_message_loop();
     shutdown();
-    // Thrown away with the process, like the chromium backend's profile: what
-    // is in it is a cache for a page this compositor ships.
-    let _ = std::fs::remove_dir_all(&cache);
+    // `cache` removes the temporary profile directory on drop.
+    drop(cache);
     Ok(())
 }
 
@@ -739,7 +738,7 @@ wrap_dev_tools_message_observer! {
         /// reload drained its queue into a page that was going away.
         fn on_dev_tools_method_result(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _message_id: ::std::os::raw::c_int,
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
@@ -753,8 +752,41 @@ wrap_dev_tools_message_observer! {
             let Some(wrapped) = frame_tree_result(result) else {
                 return;
             };
-            if let Ok(mut doc) = DOCUMENT.lock() {
-                doc.note(&wrapped);
+            let (ready, url_known) = DOCUMENT
+                .lock()
+                .map(|mut doc| {
+                    doc.note(&wrapped);
+                    (doc.gate.ready(), doc.guard.main_url.is_some())
+                })
+                .unwrap_or((false, false));
+            let present = BROWSER.with(|slot| slot.borrow().is_some());
+            // If `Page.loadEventFired` beat `Page.getFrameTree`, the gate opens
+            // right here; drain queued events now so later Deliver tasks cannot
+            // overtake them (matching Chromium's `sync_ready_and_drain`).
+            if present && ready {
+                let waiting: Vec<String> = QUEUE
+                    .lock()
+                    .map(|mut queue| queue.drain(..).collect())
+                    .unwrap_or_default();
+                if let Some(browser) = browser {
+                    for json in waiting {
+                        evaluate(browser, &viewport_ipc::js::dispatch(&json));
+                    }
+                }
+            } else if url_known {
+                let dropped = QUEUE
+                    .lock()
+                    .map(|mut queue| {
+                        let dropped = queue.len();
+                        queue.clear();
+                        dropped
+                    })
+                    .unwrap_or(0);
+                if dropped > 0 {
+                    tracing::warn!(
+                        "dropping queued compositor events: the shell left the allowed origin"
+                    );
+                }
             }
         }
     }

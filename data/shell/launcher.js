@@ -198,9 +198,10 @@ function renderLauncherList() {
 
       const icon = document.createElement('span');
       icon.className = 'launcher-icon';
-      if (app.icon) {
+      const iconUrl = typeof safeImageUrl === 'function' ? safeImageUrl(app.icon) : '';
+      if (iconUrl) {
         const img = document.createElement('img');
-        img.src = app.icon;
+        img.src = iconUrl;
         img.alt = '';
         icon.append(img);
       } else {

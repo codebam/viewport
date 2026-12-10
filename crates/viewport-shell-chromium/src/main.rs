@@ -273,8 +273,10 @@ impl Browser {
         std::thread::Builder::new()
             .name("devtools".into())
             .spawn(move || {
+                const MAX_CDP_MESSAGE: usize = 64 << 20;
                 let mut file = std::fs::File::from(read);
                 let mut pending = Vec::new();
+                let mut discarding = false;
                 let mut buffer = [0u8; 16 * 1024];
                 loop {
                     let read = match file.read(&mut buffer) {
@@ -285,7 +287,31 @@ impl Browser {
                             break;
                         }
                     };
-                    pending.extend_from_slice(&buffer[..read]);
+                    let mut slice = &buffer[..read];
+                    if discarding {
+                        if let Some(end) = slice.iter().position(|byte| *byte == 0) {
+                            discarding = false;
+                            slice = &slice[end + 1..];
+                        } else {
+                            continue;
+                        }
+                    }
+                    if pending.len().saturating_add(slice.len()) > MAX_CDP_MESSAGE {
+                        pending.clear();
+                        if !guard_stale.swap(true, Ordering::AcqRel) {
+                            tracing::warn!(
+                                "devtools message exceeded {MAX_CDP_MESSAGE} bytes; \
+                                 discarding until next NUL and waiting for a fresh frame tree"
+                            );
+                        }
+                        if let Some(end) = slice.iter().position(|byte| *byte == 0) {
+                            slice = &slice[end + 1..];
+                        } else {
+                            discarding = true;
+                            continue;
+                        }
+                    }
+                    pending.extend_from_slice(slice);
                     // Messages are NUL-terminated rather than newline
                     // delimited: the protocol carries JSON that may contain a
                     // newline inside a string, and does not escape it.

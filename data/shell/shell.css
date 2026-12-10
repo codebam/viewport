@@ -2877,7 +2877,8 @@ html.no-tutorial .empty .tutorial { display: none; }
 :root.locked.lock-transparent #network-picker,
 :root.locked.lock-transparent #bluetooth-picker,
 :root.locked.lock-transparent #calendar,
-:root.locked.lock-transparent #settings {
+:root.locked.lock-transparent #settings,
+:root.locked.lock-transparent #anr {
   display: none !important;
 }
 /* Keep `.windows` in layout while hiding it under the translucent lock scrim:
