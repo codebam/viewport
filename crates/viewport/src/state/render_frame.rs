@@ -27,6 +27,9 @@ struct ViewStamp {
     newest: u32,
     views: usize,
     private: usize,
+    /// Order-independent fingerprint of the private view ids so flipping two
+    /// views in opposite directions still invalidates cached popup relations.
+    private_fingerprint: u64,
 }
 
 impl ViewStamp {
@@ -37,12 +40,21 @@ impl ViewStamp {
             newest: 0,
             views: 0,
             private: 0,
+            private_fingerprint: 0,
         };
         for (id, capture_allowed) in views {
             stamp.newest = stamp.newest.max(id);
             stamp.views += 1;
             if !capture_allowed {
                 stamp.private += 1;
+                // SplitMix64 mixing step summed wrappingly: associative and
+                // commutative, so set membership changes move the stamp even
+                // when `private` count stays constant.
+                let mut z = u64::from(id).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                stamp.private_fingerprint = stamp.private_fingerprint.wrapping_add(z);
             }
         }
         stamp
@@ -1161,6 +1173,11 @@ mod frame_tests {
             before,
             ViewStamp::of([(1, true), (2, false)].into_iter()),
             "a capture-policy flip moves the private count"
+        );
+        assert_ne!(
+            ViewStamp::of([(1, false), (2, true)].into_iter()),
+            ViewStamp::of([(1, true), (2, false)].into_iter()),
+            "swapping which view is private moves the private fingerprint even at constant count"
         );
         assert_ne!(
             before,

@@ -276,7 +276,11 @@ where
         };
 
         // Double-buffered per wp-tearing-control-v1: stage the hint on the
-        // surface until the client commits it.
+        // surface until the client commits it. Skip dead surfaces so
+        // `with_states` never reaches removed private surface state.
+        if !smithay::utils::IsAlive::alive(&data.surface) {
+            return;
+        }
         let wants = hint == PresentationHint::Async;
         set_pending_tearing_hint(&data.surface, wants);
     }
@@ -292,8 +296,9 @@ where
         // Back to whole frames — staged as double-buffered state if the surface
         // is still alive, or pruned right away once the surface is gone.
         if !tearing.bound(&data.surface) {
-            set_pending_tearing_hint(&data.surface, false);
-            if !smithay::utils::IsAlive::alive(&data.surface) {
+            if smithay::utils::IsAlive::alive(&data.surface) {
+                set_pending_tearing_hint(&data.surface, false);
+            } else {
                 tearing.set(&data.surface, false);
             }
         }

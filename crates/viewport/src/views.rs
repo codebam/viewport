@@ -650,8 +650,12 @@ impl View {
         self.box_ = Box::new(0, 0, 0, 0);
         self.visible = true;
         self.minimized = false;
-        self.capture_allowed = true;
-        self.capture_resolved = false;
+        // Preserve an explicit capture policy across null-buffer unmap/remap so
+        // a window revoked via `view.capture false` cannot leak into captures
+        // on remap before the shell re-asserts its rule.
+        if !self.capture_resolved {
+            self.capture_allowed = true;
+        }
         self.scale = 1.0;
         self.clip = None;
         self.content.clear();

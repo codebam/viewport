@@ -673,7 +673,9 @@ impl ViewportState {
             return;
         };
         view.mapped = true;
-        view.capture_allowed = capture_allowed;
+        if !view.capture_resolved {
+            view.capture_allowed = capture_allowed;
+        }
         // The tone-mapping rule rides on the surface, not the view: the
         // renderer is what applies it, and the renderer only ever sees
         // surfaces — it reads this at import and stamps it on the texture,

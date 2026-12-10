@@ -207,12 +207,16 @@ impl ViewportState {
         let Some(g) = self.space.output_geometry(output) else {
             return 0.0;
         };
-        let centre = bbox.loc.x + bbox.size.w / 2;
-        let out_centre = g.loc.x + g.size.w / 2;
+        let bx = i64::from(bbox.loc.x);
+        let bw = i64::from(bbox.size.w);
+        let gx = i64::from(g.loc.x);
+        let gw = i64::from(g.size.w);
+        let centre = bx + bw / 2;
+        let out_centre = gx + gw / 2;
         if centre < out_centre {
-            -((bbox.loc.x + bbox.size.w - g.loc.x) as f64)
+            -((bx + bw - gx) as f64)
         } else {
-            (g.loc.x + g.size.w - bbox.loc.x) as f64
+            (gx + gw - bx) as f64
         }
     }
 

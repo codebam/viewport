@@ -353,6 +353,25 @@ pub(super) fn view_layout(
         // A degenerate box is dropped without an error, as in the C build.
         return;
     };
+    // Keep the window's own rectangle inside the same ±2^20 layout bound that
+    // outputs, frames, and overlays already enforce, so extreme coordinates
+    // cannot propagate into Space placement, X11 configure, or slide math.
+    if !crate::output_management::layout_rect_ok(
+        resolved.box_.x,
+        resolved.box_.y,
+        resolved.box_.width,
+        resolved.box_.height,
+    ) {
+        tracing::warn!(
+            "view {}: the shell named a box outside the accepted layout ({}x{} at {:+}{:+}); ignoring",
+            layout.id,
+            resolved.box_.width,
+            resolved.box_.height,
+            resolved.box_.x,
+            resolved.box_.y
+        );
+        return;
+    }
     // A clip with no area in it cuts every surface the window has away. Its
     // frame is the shell's and stays drawn, so what is left is exactly the
     // reported see-through window: a frame with the desktop showing through it.

@@ -232,12 +232,20 @@ impl crate::foreign_toplevel::ForeignToplevelHandler for ViewportState {
     }
 
     fn close_toplevel(&mut self, id: u32) {
+        if self.locked {
+            tracing::debug!("ignoring foreign-toplevel close {id} while locked");
+            return;
+        }
         if let Some(view) = self.views.get(id) {
             view.request_close();
         }
     }
 
     fn fullscreen_toplevel(&mut self, id: u32, fullscreen: bool) {
+        if self.locked {
+            tracing::debug!("ignoring foreign-toplevel fullscreen {id} while locked");
+            return;
+        }
         // Apply the client state here: the shell command below suppresses its
         // echo because the request normally came from that client. A foreign
         // requester is different and otherwise changed only the DOM frame.
@@ -248,6 +256,10 @@ impl crate::foreign_toplevel::ForeignToplevelHandler for ViewportState {
     }
 
     fn maximize_toplevel(&mut self, id: u32, maximized: bool) {
+        if self.locked {
+            tracing::debug!("ignoring foreign-toplevel maximize {id} while locked");
+            return;
+        }
         if !crate::apply::set_view_maximized(self, id, maximized) {
             return;
         }
@@ -255,6 +267,10 @@ impl crate::foreign_toplevel::ForeignToplevelHandler for ViewportState {
     }
 
     fn minimize_toplevel(&mut self, id: u32, minimized: bool) {
+        if self.locked {
+            tracing::debug!("ignoring foreign-toplevel minimize {id} while locked");
+            return;
+        }
         if !crate::apply::set_view_minimized(self, id, minimized) {
             return;
         }
