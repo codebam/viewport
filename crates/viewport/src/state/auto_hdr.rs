@@ -66,9 +66,16 @@ impl ViewportState {
             .cloned()
             .collect();
         for name in release {
-            self.auto_hdr.remove(&name);
-            if let Err(e) = self.set_hdr(&name, false) {
-                tracing::warn!("{name}: could not leave HDR: {e:#}");
+            match self.set_hdr(&name, false) {
+                Ok(()) => {
+                    self.auto_hdr.remove(&name);
+                }
+                Err(e) => {
+                    // Keep the tracking entry on failure so the next sync
+                    // retries restoring SDR instead of leaving the panel stuck
+                    // in HDR indefinitely.
+                    tracing::warn!("{name}: could not leave HDR: {e:#}");
+                }
             }
         }
 

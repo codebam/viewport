@@ -327,6 +327,8 @@ impl ViewportState {
         // takes the name over starts clean.
         self.output_power_state.output_gone(name);
         self.gamma_state.output_gone(name);
+        self.gamma_ramps.remove(name);
+        self.auto_hdr.remove(name);
         self.output_vrr_wanted.remove(name);
         self.output_vrr_effective.remove(name);
         self.output_mirrors.remove(name);
@@ -1003,9 +1005,9 @@ impl ViewportState {
     }
 
     /// Re-apply the effective gamma to every output, so a change to the idle
-    /// dim reaches all the panels at once.
+    /// dim reaches all the panels at once (including mirror sinks outside `Space`).
     pub fn refresh_gamma_all(&mut self) {
-        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        let outputs: Vec<Output> = self.physical_outputs();
         for output in outputs {
             self.apply_effective_gamma(&output);
         }
