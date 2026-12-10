@@ -359,11 +359,18 @@ static struct wl_buffer *make_buffer(struct state *state, uint32_t width,
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(state->shm, fd,
 		(int32_t)size);
+	if (!pool) {
+		close(fd);
+		return NULL;
+	}
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0,
 		(int32_t)width, (int32_t)height, stride, WL_SHM_FORMAT_ARGB8888);
-	wl_buffer_add_listener(buffer, &buffer_listener, NULL);
 	wl_shm_pool_destroy(pool);
 	close(fd);
+	if (!buffer) {
+		return NULL;
+	}
+	wl_buffer_add_listener(buffer, &buffer_listener, NULL);
 	return buffer;
 }
 

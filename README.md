@@ -332,7 +332,7 @@ guest and boots the desktop in it.
 
 The `cef` backend is not packaged for Arch. CEF is a prebuilt binary bundle,
 the only Arch package of it is `cef-minimal` in the AUR, and that is CEF 121
-against the 149 this tree needs. `chromium` gives Arch the same engine with
+against the 151 this tree needs. `chromium` gives Arch the same engine with
 nothing outside the repositories.
 
 An installed copy needs no arguments: it ships its own shell and defaults to

@@ -152,6 +152,16 @@ run output-order "$root/tests/output-order.test.sh" "$VIEWPORT"
 # The screencast frontend is Rust — it speaks D-Bus rather than Wayland, so it
 # is a cargo example beside the compositor's own crate rather than one more
 # client compiled by hand up there. Skipped rather than failed where there is
+strict_skip() {
+	local name=$1 reason=$2
+	if [ "${VIEWPORT_STRICT_TESTS:-0}" = "1" ]; then
+		echo "=== $name: FAIL ($reason under VIEWPORT_STRICT_TESTS=1)" >&2
+		failed=1
+	else
+		echo "=== $name: skipped, $reason"
+	fi
+}
+
 # no toolchain: this suite also runs against a binary built by nix on a machine
 # that has no cargo at all.
 frontend="$root/target/debug/examples/portal-frontend"
@@ -162,7 +172,7 @@ if [ -x "$frontend" ]; then
 	run screencast-restore "$root/tests/screencast-restore.test.sh" \
 		"$VIEWPORT" "$frontend" "$work/paint-client"
 else
-	echo "=== screencast-restore: skipped, no portal-frontend to run it with"
+	strict_skip screencast-restore "no portal-frontend to run it with"
 fi
 # The tray item is a cargo example for the same reason the frontend is: it
 # speaks D-Bus rather than Wayland. Same skip, for a run against a binary built
@@ -174,7 +184,7 @@ fi
 if [ -x "$tray_item" ]; then
 	run tray "$root/tests/tray.test.sh" "$VIEWPORT" "$tray_item"
 else
-	echo "=== tray: skipped, no tray-item to run it with"
+	strict_skip tray "no tray-item to run it with"
 fi
 
 # The media player is a cargo example for the same reason again.
@@ -185,7 +195,7 @@ fi
 if [ -x "$mpris_player" ]; then
 	run mpris "$root/tests/mpris.test.sh" "$VIEWPORT" "$mpris_player"
 else
-	echo "=== mpris: skipped, no mpris-player to run it with"
+	strict_skip mpris "no mpris-player to run it with"
 fi
 
 # Needs dbus-monitor and a private bus, and skips (77) without either.
@@ -220,7 +230,7 @@ if [ -x "$notification_sender" ]; then
 	run notification-centre "$root/tests/notification-centre.test.sh" \
 		"$VIEWPORT" "$notification_sender"
 else
-	echo "=== notification-centre: skipped, no notification-sender to run it with"
+	strict_skip notification-centre "no notification-sender to run it with"
 fi
 
 run session-lock-crash "$root/tests/lock.test.sh" \

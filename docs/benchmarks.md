@@ -203,7 +203,7 @@ does not arrive after three runs have already had the machine.
 All four come from this flake. Three of them are packaged for Arch as well —
 `packaging/aur/viewport-{wpe,webkitgtk,chromium}` — and `cef` is not: CEF ships as a
 prebuilt binary bundle, the only Arch package of it is `cef-minimal` in the AUR,
-and that is CEF 121 against the 149 this tree is built against. So a comparison
+and that is CEF 121 against the 151 this tree is built against. So a comparison
 run on Arch is three engines wide and one on nix is four.
 
 ### What one run said

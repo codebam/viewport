@@ -57,10 +57,12 @@ PAINT_PID=
 UNMAP_PID=
 FOOT_PID=
 WATCH_PID=
+SUB_PID=
 
 # By PID only. Pattern matching on "viewport" has killed a live session more
 # than once and this runs on the same machine as one.
 cleanup() {
+	[ -n "$SUB_PID" ] && kill "$SUB_PID" 2>/dev/null
 	[ -n "$FOOT_PID" ] && kill "$FOOT_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
 	[ -n "$UNMAP_PID" ] && kill "$UNMAP_PID" 2>/dev/null
