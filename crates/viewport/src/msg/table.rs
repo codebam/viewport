@@ -11,6 +11,7 @@ pub(super) const ARRAY_FIELDS: &[&str] = &[
     "gestures",
     "enable",
     "disable",
+    "extensions",
 ];
 
 /// The fields the protocol types as a string, which are therefore never read

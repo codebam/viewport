@@ -340,14 +340,24 @@ fn find(roots: &[PathBuf], name: &str) -> Option<Theme> {
     None
 }
 
-/// Read `manifest.hl` or, failing that, `manifest.toml` beside a base path.
+/// Read `manifest.hl` or, failing that, `manifest.toml` beside a base path,
+/// capped at [`MAX_META_BYTES`] to match archive reads.
 fn read_sidecar(base: &Path, stem: &str) -> Option<(String, bool)> {
+    fn read_capped(path: &Path) -> Option<String> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut text = String::new();
+        std::io::Read::take(file, MAX_META_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    }
+
     let hl = base.join(format!("{stem}.hl"));
-    if let Ok(text) = std::fs::read_to_string(&hl) {
+    if let Some(text) = read_capped(&hl) {
         return Some((text, true));
     }
     let toml = base.join(format!("{stem}.toml"));
-    if let Ok(text) = std::fs::read_to_string(&toml) {
+    if let Some(text) = read_capped(&toml) {
         return Some((text, false));
     }
     None

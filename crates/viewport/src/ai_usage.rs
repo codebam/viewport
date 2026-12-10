@@ -318,11 +318,20 @@ fn fetch_with(
     let mut response = request
         .call()
         .map_err(|error| FetchError::Http(Box::new(error)))?;
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| FetchError::Body(error.to_string()))?;
+    let body = read_bounded_body(response.body_mut()).map_err(FetchError::Body)?;
     parse(account.provider, &body).map_err(FetchError::Body)
+}
+
+/// Cap HTTP response bodies read from usage and OAuth endpoints (usage JSON is
+/// a few kilobytes; 1 MiB leaves generous headroom without allowing unbounded
+/// allocation before the global timeout fires).
+const MAX_HTTP_BODY: u64 = 1024 * 1024;
+
+fn read_bounded_body(body: &mut ureq::Body) -> Result<String, String> {
+    body.with_config()
+        .limit(MAX_HTTP_BODY)
+        .read_to_string()
+        .map_err(|error| error.to_string())
 }
 
 fn credentials(
@@ -551,9 +560,7 @@ fn refresh_openai_auth(agent: &ureq::Agent, prior: &OpenAiAuth) -> Result<OpenAi
         ])
         .map_err(|error| format!("refreshing OpenAI OAuth: {error}"))?;
     let value: Value = serde_json::from_str(
-        &response
-            .body_mut()
-            .read_to_string()
+        &read_bounded_body(response.body_mut())
             .map_err(|error| format!("refreshing OpenAI OAuth: {error}"))?,
     )
     .map_err(|error| format!("refreshing OpenAI OAuth: {error}"))?;
@@ -587,9 +594,7 @@ fn openai_login(
         .send(format!(r#"{{"client_id":"{OPENAI_CLIENT_ID}"}}"#))
         .map_err(|error| format!("starting OpenAI OAuth: {error}"))?;
     let value: Value = serde_json::from_str(
-        &response
-            .body_mut()
-            .read_to_string()
+        &read_bounded_body(response.body_mut())
             .map_err(|error| format!("starting OpenAI OAuth: {error}"))?,
     )
     .map_err(|error| format!("starting OpenAI OAuth: {error}"))?;
@@ -632,10 +637,7 @@ fn openai_login(
             ));
         match response {
             Ok(mut response) => {
-                let body = response
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|error| error.to_string())?;
+                let body = read_bounded_body(response.body_mut())?;
                 break serde_json::from_str::<Value>(&body)
                     .map_err(|error| format!("finishing OpenAI OAuth: {error}"))?;
             }
@@ -662,9 +664,7 @@ fn openai_login(
         ])
         .map_err(|error| format!("exchanging OpenAI OAuth code: {error}"))?;
     let tokens: Value = serde_json::from_str(
-        &response
-            .body_mut()
-            .read_to_string()
+        &read_bounded_body(response.body_mut())
             .map_err(|error| format!("exchanging OpenAI OAuth code: {error}"))?,
     )
     .map_err(|error| format!("exchanging OpenAI OAuth code: {error}"))?;

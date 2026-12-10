@@ -483,13 +483,28 @@ impl Server {
 
         // Same story as `notify`: a close request that vanishes into a dead
         // channel leaves the sender believing its notification is gone when
-        // it is still on screen.
-        self.sender.send(Message::Close(id)).map_err(|e| {
-            tracing::error!("close of notification {id} could not be delivered: {e}");
-            zbus::fdo::Error::Failed(format!(
-                "the close request could not be delivered to the compositor: {e}"
-            ))
-        })
+        // it is still on screen, and blocking `send` would stall zbus dispatch
+        // when the queue is full.
+        match self.sender.try_send(Message::Close(id)) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    "close of notification {id} refused: {MAX_PENDING_NOTIFICATIONS} messages \
+                     are already waiting for the desktop"
+                );
+                Err(zbus::fdo::Error::Failed(
+                    "too many notifications are waiting for the desktop".to_owned(),
+                ))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                tracing::error!(
+                    "close of notification {id} could not be delivered: the compositor side is gone"
+                );
+                Err(zbus::fdo::Error::Failed(
+                    "the close request could not be delivered to the compositor".to_owned(),
+                ))
+            }
+        }
     }
 
     /// What this implementation supports. A sender checks these before using

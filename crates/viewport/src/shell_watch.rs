@@ -386,7 +386,10 @@ impl ViewportState {
             Ok(None) => {
                 self.clear_settings_touched();
             }
-            Err(e) => tracing::warn!("{e}; keeping the settings already in effect"),
+            Err(e) => {
+                tracing::warn!("{e}; keeping the settings already in effect");
+                return;
+            }
         }
         self.apply_config(file);
         self.notify_config();

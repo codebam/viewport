@@ -495,11 +495,26 @@ const OVERSAMPLE: u32 = 4;
 /// shell died with it. So anything above [`OVERSAMPLE`] times the size wanted
 /// is scaled down first, and the picture the shell is sent is bounded by what
 /// the bar can draw rather than by what the application felt like sending.
+/// Upper bounds for D-Bus tray pixmaps so a peer cannot force multi-hundred-MB
+/// allocations or synchronous downscale stalls on the tray worker.
+const MAX_PIXMAP_DIM: i32 = 2048;
+const MAX_PIXMAP_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn pixmap_url(pixmaps: &[Pixmap], want: u32) -> Option<String> {
     let best = pixmaps
         .iter()
-        .filter(|p| p.width > 0 && p.height > 0)
-        .filter(|p| p.argb.len() >= (p.width as usize) * (p.height as usize) * 4)
+        .filter(|p| {
+            p.width > 0 && p.height > 0 && p.width <= MAX_PIXMAP_DIM && p.height <= MAX_PIXMAP_DIM
+        })
+        .filter(|p| {
+            let Some(bytes) = (p.width as usize)
+                .checked_mul(p.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+            else {
+                return false;
+            };
+            bytes <= MAX_PIXMAP_BYTES && p.argb.len() >= bytes
+        })
         .min_by_key(|p| (p.width as u32).abs_diff(want))?;
     let width = best.width as usize;
     let height = best.height as usize;
@@ -1102,5 +1117,23 @@ mod tests {
         assert_eq!(data_url(&over_cap), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_tray_pixmaps_are_refused() {
+        let too_wide = Pixmap {
+            width: MAX_PIXMAP_DIM + 1,
+            height: 1,
+            argb: vec![0; ((MAX_PIXMAP_DIM + 1) as usize) * 4],
+        };
+        assert_eq!(pixmap_url(&[too_wide], 22), None);
+
+        // Overflowing dimensions must be rejected without panicking.
+        let overflow = Pixmap {
+            width: i32::MAX,
+            height: i32::MAX,
+            argb: Vec::new(),
+        };
+        assert_eq!(pixmap_url(&[overflow], 22), None);
     }
 }
