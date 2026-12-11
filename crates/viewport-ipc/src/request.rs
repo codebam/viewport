@@ -267,8 +267,6 @@ pub enum Request {
     #[serde(rename = "shell.focus")]
     ShellFocus,
 
-    /// Enter or leave the overview. While it is up the shell draws miniatures
-    /// of every window and input is routed to the shell.
     /// Where the shell drew something that belongs above the windows, in the
     /// layout's own coordinates.
     ///
@@ -283,6 +281,8 @@ pub enum Request {
         height: i32,
     },
 
+    /// Enter or leave the overview. While it is up the shell draws miniatures
+    /// of every window and input is routed to the shell.
     #[serde(rename = "shell.overview")]
     ShellOverview {
         #[serde(default)]
@@ -365,7 +365,9 @@ pub enum Request {
     /// `id` absent is "forget everything", which is the button at the bottom
     /// of the centre — the same shape as `clipboard.forget`, and for the same
     /// reason: one verb, because a list and a row are the same act at
-    /// different scales.
+    /// different scales. An explicit `"id": null` is refused rather than
+    /// read as absent: null is not a missing field, and reading it as
+    /// "forget everything" would make a malformed message destructive.
     ///
     /// Forgetting is not closing. A notification the sender still considers
     /// open is not reported closed by this: the sender was already told when
@@ -374,6 +376,7 @@ pub enum Request {
     #[serde(rename = "notification.forget")]
     NotificationForget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "id_not_null")]
         id: Option<u32>,
     },
 
@@ -417,10 +420,12 @@ pub enum Request {
     ClipboardPaste { id: u32 },
 
     /// Forget one entry, or — with no id — all of them, which is what somebody
-    /// asks for after copying a password.
+    /// asks for after copying a password. An explicit `"id": null` is refused
+    /// rather than read as absent, for the same reason as `notification.forget`.
     #[serde(rename = "clipboard.forget")]
     ClipboardForget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "id_not_null")]
         id: Option<u32>,
     },
 
@@ -731,9 +736,12 @@ pub enum Request {
 
     /// Replace the live gestures captured for the shell. Ownership is decided
     /// at begin, so replacing this does not alter a sequence already underway.
+    /// Bounded to [`MAX_GESTURE_CAPTURES`] like `workspace.list`: the handler
+    /// sorts/dedups/copies the whole list into retained state, while the shell
+    /// sends at most a couple of entries — only two gesture kinds exist.
     #[serde(rename = "gesture.capture")]
     GestureCapture {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "gesture_captures")]
         gestures: Vec<GestureCaptureSpec>,
     },
 
@@ -779,7 +787,7 @@ pub enum Request {
     #[serde(rename = "shell.command")]
     ShellCommand {
         command: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "shell_command_args")]
         args: Vec<String>,
     },
 
@@ -1276,6 +1284,7 @@ pub enum Request {
     ConfigLayoutExtensions {
         /// The complete new registry, in name order.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "layout_extensions_opt")]
         extensions: Option<Vec<crate::event::LayoutExtension>>,
     },
 
@@ -1435,23 +1444,10 @@ pub enum Request {
         fullscreen: Option<f64>,
     },
 
-    /// Write the runtime settings out, so they survive the next start.
-    ///
-    /// Everything above this deliberately does not touch the disk, which is
-    /// right for a wallpaper cycler and wrong for a settings panel: a panel
-    /// whose every change is lost at the next restart is not a settings panel.
-    /// So the durability is one explicit request rather than a side effect of
-    /// each setter, and it writes an overlay of its own —
-    /// `settings.json` beside the config file — rather than editing the
-    /// config file. See `crate::settings` in the compositor for why that
-    /// choice and not the obvious one.
-    ///
-    /// Answered with `config.saved` naming the file, or with an `error` if it
-    /// could not be written.
     /// Set when the session locks and when the outputs go dark at runtime, as
     /// the `idle` block in the config file.
     ///
-    /// The same path as `config.gaps` — the compositor's copy is updated and
+    /// The same path as `config.gaps`: the compositor's copy is updated and
     /// re-announced in the `config` event — except the deadlines are not the
     /// shell's to keep: changing one re-arms the idle timers, so a deadline
     /// turned on while the desk has been quiet for an hour gives a full
@@ -1667,6 +1663,19 @@ pub enum Request {
         max: Option<f64>,
     },
 
+    /// Write the runtime settings out, so they survive the next start.
+    ///
+    /// Everything above this deliberately does not touch the disk, which is
+    /// right for a wallpaper cycler and wrong for a settings panel: a panel
+    /// whose every change is lost at the next restart is not a settings panel.
+    /// So the durability is one explicit request rather than a side effect of
+    /// each setter, and it writes an overlay of its own —
+    /// `settings.json` beside the config file — rather than editing the
+    /// config file. See `crate::settings` in the compositor for why that
+    /// choice and not the obvious one.
+    ///
+    /// Answered with `config.saved` naming the file, or with an `error` if it
+    /// could not be written.
     #[serde(rename = "config.save")]
     ConfigSave,
 
@@ -1676,10 +1685,12 @@ pub enum Request {
 
     /// Re-scan user shell extensions on disk and trigger live hot-reload.
     /// When `id` is set, forces a revision bump for that extension; when absent,
-    /// forces a reload of every active extension.
+    /// forces a reload of every active extension. An explicit `"id": null` is
+    /// refused rather than read as absent, as on the forget messages.
     #[serde(rename = "extensions.reload")]
     ExtensionsReload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "id_not_null")]
         id: Option<String>,
     },
 
@@ -1692,8 +1703,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hot_reload: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "extension_names_opt")]
         enable: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "extension_names_opt")]
         disable: Option<Vec<String>>,
     },
 }
@@ -1987,6 +2000,91 @@ where
 /// being parsed whole before anyone looks at it. Over the cap is a parse
 /// error, which comes back to the sender as an `error` against
 /// `workspace.list` — the same answer any other bad body earns.
+/// How many gesture capture specs one `gesture.capture` may carry.
+pub const MAX_GESTURE_CAPTURES: usize = 64;
+
+/// How many arguments one `shell.command` may carry.
+pub const MAX_SHELL_COMMAND_ARGS: usize = 256;
+
+/// How many layout extensions one `config.layout_extensions` may carry.
+pub const MAX_LAYOUT_EXTENSIONS: usize = 256;
+
+/// How many extension names one `config.extensions` enable/disable list may carry.
+pub const MAX_EXTENSION_NAMES: usize = 256;
+
+/// Deserialize an optional identifier where an explicit JSON `null` is refused
+/// rather than treated as absent (absent is handled by `#[serde(default)]`).
+fn id_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn gesture_captures<'de, D>(deserializer: D) -> Result<Vec<GestureCaptureSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_seq::<D, GestureCaptureSpec, MAX_GESTURE_CAPTURES>(deserializer, "gesture captures")
+}
+
+fn shell_command_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_seq::<D, String, MAX_SHELL_COMMAND_ARGS>(deserializer, "arguments")
+}
+
+fn bounded_opt_seq<'de, D, T, const MAX: usize>(
+    deserializer: D,
+    noun: &'static str,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct OptBounded<T, const MAX: usize>(&'static str, std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for OptBounded<T, MAX> {
+        type Value = Option<Vec<T>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "null or at most {MAX} {}", self.0)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            bounded_seq::<D2, T, MAX>(deserializer, self.0).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptBounded::<T, MAX>(noun, std::marker::PhantomData))
+}
+
+fn layout_extensions_opt<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::event::LayoutExtension>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_opt_seq::<D, crate::event::LayoutExtension, MAX_LAYOUT_EXTENSIONS>(
+        deserializer,
+        "layout extensions",
+    )
+}
+
+fn extension_names_opt<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_opt_seq::<D, String, MAX_EXTENSION_NAMES>(deserializer, "extension names")
+}
+
 fn workspaces<'de, D>(deserializer: D) -> Result<Vec<Workspace>, D::Error>
 where
     D: serde::Deserializer<'de>,

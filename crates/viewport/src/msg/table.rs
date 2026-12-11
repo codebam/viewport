@@ -468,8 +468,11 @@ pub(super) const TYPES: &[Type] = &[
         ],
         // `mirror` names an output, and outputs called `1` and `true` exist:
         // read as JSON those become a number and a boolean, and the compositor
-        // answers "no such output" for a name it was actually given.
-        strings: &["mirror"],
+        // answers "no such output" for a name it was actually given. `vrr`
+        // is the same shape: a mode word (`game-or-video`) that must stay a
+        // string, so `--vrr 1` is refused as an unknown mode rather than
+        // arriving as a JSON number the parser rejects without naming it.
+        strings: &["mirror", "vrr"],
         hint: "--name NAME [--enabled BOOL] [--mode.width N --mode.height N --mode.refresh N] [--scale F] [--transform T] [--vrr MODE] [--mirror NAME] [--x N --y N]",
     },
     Type {

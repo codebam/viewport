@@ -2,6 +2,7 @@
 //
 // Control socket discovery, permission checks, and peer authentication.
 
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -57,10 +58,25 @@ pub(super) fn discover() -> Result<Discovered, String> {
     };
     let runtime = PathBuf::from(runtime);
 
+    // Wayland display: $XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock.
+    // A display socket that exists but does not validate is not silently
+    // skipped for the newest-socket fallback: falling through named a
+    // different compositor while the error said nothing valid was found,
+    // which hid why the session's own socket was refused. Remember the
+    // refusal and keep it for the final error; a merely absent display
+    // socket is not a refusal and still falls through.
+    let mut display_refusal: Option<String> = None;
     if let Ok(display) = std::env::var("WAYLAND_DISPLAY") {
         let path = runtime.join(format!("viewport-{display}.sock"));
-        if validate_socket(&path).is_ok() {
-            return Ok(Discovered::Named(path));
+        match validate_socket(&path) {
+            Ok(()) => return Ok(Discovered::Named(path)),
+            Err(detail)
+                if std::fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.file_type().is_socket()) =>
+            {
+                display_refusal = Some(format!("{} unusable: {detail}", path.display()));
+            }
+            Err(_) => {}
         }
     }
 
@@ -68,11 +84,20 @@ pub(super) fn discover() -> Result<Discovered, String> {
         return Ok(Discovered::Newest(path));
     }
 
-    Err(format!(
-        "no compositor found: nothing valid set $VIEWPORT_SOCKET and there is no \
-         private 0600 viewport-*.sock in {}. Name one with --socket",
-        runtime.display()
-    ))
+    Err(match display_refusal {
+        Some(refusal) => format!(
+            "no compositor found: nothing valid set $VIEWPORT_SOCKET and \
+             there is no private 0600 viewport-*.sock in {}; {}. \
+             Name one with --socket",
+            runtime.display(),
+            refusal
+        ),
+        None => format!(
+            "no compositor found: nothing valid set $VIEWPORT_SOCKET and there is no \
+             private 0600 viewport-*.sock in {}. Name one with --socket",
+            runtime.display()
+        ),
+    })
 }
 
 /// Whether `meta` is a socket owned by this user and closed to everyone else.
@@ -196,6 +221,20 @@ pub(super) fn authenticate_peer(stream: &UnixStream) -> Result<(), String> {
     if !known || cred.pid <= 0 {
         return Err(unidentified_peer());
     }
+    // Defence in depth on top of the same-uid 0600 socket the caller already
+    // validated: the peer's effective uid must be this process's. A socket
+    // only the owner can connect to should never have another user's process
+    // behind it, and a root-owned peer that borrowed the name must not be
+    // handed the payload either. The exe proof below still decides.
+    let euid = unsafe { libc::geteuid() };
+    if cred.uid != euid {
+        return Err(format!(
+            "refusing to send to it: the process on the other end runs as \
+             uid {}, not uid {euid}, so it cannot be proved to be this \
+             compositor. {NAMED_ON_PURPOSE}",
+            cred.uid
+        ));
+    }
     peer_is_this_executable(cred.pid)
 }
 
@@ -211,6 +250,24 @@ pub(super) fn peer_is_this_executable(pid: libc::pid_t) -> Result<(), String> {
     let mine = std::fs::read_link("/proc/self/exe").ok();
     match (theirs, mine) {
         (Some(theirs), Some(mine)) if theirs == mine => Ok(()),
+        // Same path, but the "(deleted)" suffix means the peer is still
+        // running an inode this process replaced by upgrading: a different
+        // build, not the same one. Fail closed, and say which it is rather
+        // than leaving the user to guess why a path that reads identically
+        // was refused.
+        (Some(theirs), Some(mine))
+            if theirs
+                .to_string_lossy()
+                .strip_suffix(" (deleted)")
+                .is_some_and(|live| Path::new(live) == mine.as_path()) =>
+        {
+            Err(format!(
+                "refusing to send to it: the process on the other end is {}, \
+                 a deleted binary this process has since replaced, so it is \
+                 not this build. {NAMED_ON_PURPOSE}",
+                theirs.display()
+            ))
+        }
         (Some(theirs), _) => Err(format!(
             "refusing to send to it: the process on the other end is {}, not \
              this executable, and the newest socket is only newest by mtime. \
