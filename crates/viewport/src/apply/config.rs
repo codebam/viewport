@@ -38,13 +38,18 @@ pub(super) fn apply_config(
             // valid half applied whenever a later field was refused, and the
             // shell and the compositor diverged from that point on.
             if let Some(v) = inner {
-                if v < 0 {
+                // `-1` is refused; so is a gap wider than the layout bound
+                // outputs and frames are held to — `1 << 20`, the same
+                // ceiling `layout_coord_ok` enforces. Stored unbounded, a
+                // gap near `i32::MAX` reaches every sum built on the
+                // usable area.
+                if !(0..=1 << 20).contains(&v) {
                     reject(state, "config.gaps", &format!("inner {v}"));
                     return Ok(());
                 }
             }
             if let Some(v) = outer {
-                if v < 0 {
+                if !(0..=1 << 20).contains(&v) {
                     reject(state, "config.gaps", &format!("outer {v}"));
                     return Ok(());
                 }
@@ -78,13 +83,13 @@ pub(super) fn apply_config(
             // Validated as a whole before anything changes, like ConfigGaps
             // above: a refused message must not leave its valid half applied.
             if let Some(v) = radius {
-                if v < 0 {
+                if !(0..=1 << 20).contains(&v) {
                     reject(state, "config.border", &format!("radius {v}"));
                     return Ok(());
                 }
             }
             if let Some(v) = width {
-                if v < 0 {
+                if !(0..=1 << 20).contains(&v) {
                     reject(state, "config.border", &format!("width {v}"));
                     return Ok(());
                 }
@@ -242,9 +247,16 @@ pub(super) fn apply_config(
                     return Ok(());
                 }
             }
-            if size == Some(0) {
-                reject(state, "config.cursor", "size 0");
-                return Ok(());
+            // `size == 0` alone let `u32::MAX` through: stored, persisted by
+            // `config.save`, and later cast `size as i32` at the portal,
+            // wrapping negative — besides driving an unbounded icon load.
+            // A cursor is never larger than a legible glyph, so the range
+            // is closed at 1024.
+            if let Some(v) = size {
+                if v == 0 || v > 1024 {
+                    reject(state, "config.cursor", &format!("size {v}"));
+                    return Ok(());
+                }
             }
             if let Some(v) = follow_mouse_threshold {
                 if !(v.is_finite() && v >= 0.0) {
@@ -741,6 +753,14 @@ pub(super) fn apply_config(
 
         Request::ConfigClipboardHistory { limit } => {
             if let Some(limit) = limit {
+                // `usize::MAX` disabled trimming for the session; a
+                // history is a list a person scrolls, so 10_000 is already
+                // far past anyone's. Refused whole, like every other
+                // unbounded integer here.
+                if limit > 10_000 {
+                    reject(state, "config.clipboard_history", &format!("limit {limit}"));
+                    return Ok(());
+                }
                 // Applied right away, for the reason the reload path gives:
                 // lowering it drops the oldest entries there and then, and
                 // zero empties the history rather than leaving them behind
@@ -1205,8 +1225,17 @@ pub(super) fn apply_config(
             sound_name,
             history,
         } => {
-            // Nothing to validate beyond the type: a sound that resolves to
-            // nothing is silence, which is what absence already means.
+            // Nothing to validate beyond the type — sound that resolves to
+            // nothing is silence, which is what absence already means —
+            // except the history limit, which is a `usize` with no ceiling:
+            // `set_limit(usize::MAX)` disabled trimming for the session.
+            // Capped like `config.clipboard_history`.
+            if let Some(v) = history {
+                if v > 10_000 {
+                    reject(state, "config.notifications", &format!("history {v}"));
+                    return Ok(());
+                }
+            }
             let current = state
                 .config
                 .notifications

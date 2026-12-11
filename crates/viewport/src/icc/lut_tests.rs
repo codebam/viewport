@@ -1705,7 +1705,7 @@ fn non_invertible_a2b_stages_and_non_rgb_device_spaces_are_refused() {
 //
 // The budget each case is held to is relative, not a fixed wall-clock
 // number: a known-good 33³ bake is timed once per test binary and a case
-// may cost up to a hundred of those, bounded by a floor and a ceiling.
+// may cost up to two hundred of those, bounded by a floor and a ceiling.
 // ASan and slow runners execute the same code several times slower, and
 // a fixed budget measures that, not the hostile profile.
 
@@ -1721,7 +1721,7 @@ mod fuzz_tests {
     /// machine no tighter than the old fixed 5 s budget; the factor is
     /// how many reference bakes one case may cost — a healthy hostile
     /// bake runs at roughly 50x a normal bake in debug, and the legal
-    /// hostile worst measured ~47x, so 100 leaves 2x headroom — and the
+    /// hostile worst measured ~47x, so 200 leaves ~4x headroom — and the
     /// ceiling still fails one pathological case on an arbitrarily slow
     /// runner instead of hanging the job.
     const CASE_BUDGET_FLOOR: Duration = Duration::from_secs(5);
@@ -2022,6 +2022,22 @@ mod fuzz_tests {
         ]
     }
 
+    /// Whether `profile` is long enough to hold the directory it claims,
+    /// and how many entries that directory really has. `None` when the
+    /// claimed count cannot fit the bytes behind it — the guard
+    /// `lookup_tag` applies (`binary.rs`), so directory surgery on a lying
+    /// or short profile refuses instead of slicing past the end.
+    fn directory_count(profile: &[u8]) -> Option<usize> {
+        if profile.len() < 132 {
+            return None;
+        }
+        let count = be_u32(&profile[128..132]) as usize;
+        if count > (profile.len() - 132) / 12 {
+            return None;
+        }
+        Some(count)
+    }
+
     /// Rewrite a directory entry of `signature` in a profile built by
     /// [`profile_with_tags`] — the `occurrence`th one, counting from
     /// zero — so its offset and size become the given pair, whatever
@@ -2033,7 +2049,9 @@ mod fuzz_tests {
         offset: u32,
         size: u32,
     ) {
-        let count = be_u32(&profile[128..132]) as usize;
+        let Some(count) = directory_count(profile) else {
+            panic!("profile is too short or its tag count lies past its end");
+        };
         let mut seen = 0usize;
         for at in (132..132 + count * 12).step_by(12) {
             if &profile[at..at + 4] == signature {
@@ -2050,7 +2068,9 @@ mod fuzz_tests {
 
     /// Where a tag's data starts, for surgery that keeps a slice honest.
     fn find_tag_offset(profile: &[u8], signature: &[u8; 4]) -> u32 {
-        let count = be_u32(&profile[128..132]) as usize;
+        let Some(count) = directory_count(profile) else {
+            panic!("profile is too short or its tag count lies past its end");
+        };
         for at in (132..132 + count * 12).step_by(12) {
             if &profile[at..at + 4] == signature {
                 return u32::from_be_bytes([
@@ -2066,7 +2086,9 @@ mod fuzz_tests {
 
     /// Whether the directory carries `signature` at all.
     fn has_tag(profile: &[u8], signature: &[u8; 4]) -> bool {
-        let count = be_u32(&profile[128..132]) as usize;
+        let Some(count) = directory_count(profile) else {
+            return false;
+        };
         (132..132 + count * 12)
             .step_by(12)
             .any(|at| &profile[at..at + 4] == signature)
@@ -2609,8 +2631,9 @@ mod fuzz_tests {
 
     /// Mutations of the honest fixtures: whatever a flipped bit or a
     /// duplicated node does to a profile, the reader either refuses it
-    /// or bakes a cube in contract. Two hundred and fifty mutants per
-    /// fixture, from a fixed seed: a failure replays.
+    /// or bakes a cube in contract. Forty mutants per forward fixture
+    /// and fifteen per inverted one (260 over the nine fixtures, from a
+    /// fixed seed): a failure replays.
     #[test]
     fn mutated_fixtures_are_refused_or_stay_in_contract() {
         let mut rng = Rng::new(0x1CC_F17F_2026);
@@ -2620,7 +2643,7 @@ mod fuzz_tests {
             // The inverted flavours solve at bake time, so a mutant of
             // one costs an order of magnitude more than a mutant of a
             // forward flavour; the counts keep the sweep seconds-scale
-            // while every flavour still meets hundreds of mutations.
+            // while every flavour still meets its mutants.
             let mutants = if name.contains("A2B") || name.contains("D2B") {
                 15
             } else {

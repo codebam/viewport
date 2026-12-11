@@ -156,6 +156,22 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             );
             return;
         }
+        // `custom_mode_size_ok` bounds only the dimensions. A negative
+        // refresh matches no advertised mode and fails the `refresh > 0`
+        // custom fallback in `resolve_output_mode`, yet the request still
+        // armed the 12 s revert and marked the head touched below — a
+        // silent no-op reported as success. `i32::MAX` passed symmetrically
+        // into a custom modeline with no ceiling. Refuse both here, whole
+        // message, like the size check beside it. Zero is "any rate at this
+        // size" and stays legal.
+        if mode.refresh < 0 || mode.refresh > 10_000_000 {
+            reject(
+                state,
+                "output.configure",
+                &format!("refresh {} is outside the accepted range", mode.refresh),
+            );
+            return;
+        }
     }
     {
         use crate::output_management::layout_coord_ok;

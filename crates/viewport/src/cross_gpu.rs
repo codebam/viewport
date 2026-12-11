@@ -69,9 +69,10 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator as _, Buffer as _, Fourcc};
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::Texture as _;
 use smithay::backend::renderer::{
     Bind, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportDmaWl, ImportMem,
-    ImportMemWl, Offscreen, Renderer, RendererSuper, TextureFilter,
+    ImportMemWl, Offscreen, Renderer, RendererSuper, TextureFilter, TextureMapping,
 };
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform};
@@ -89,6 +90,32 @@ use crate::udev::{Captures, ColourSettings, Gpu};
 /// entry is a full-surface allocation on the scanout card, so the cap is a
 /// memory bound, not a politeness. The least recently used goes first.
 pub const MAX_COPIED_BUFFERS: usize = 32;
+
+/// The most bytes one cross-GPU copy may move through the CPU path.
+///
+/// The size and format are the client's, so they are not trusted: with no
+/// bound, a buffer the scanout card refuses but a helper accepts forces a
+/// fresh allocation of `w * h * 4` on every commit, on every helper. 256 MiB
+/// is the same ceiling the debug-dump path keeps (`dump::MAX_DUMP_BYTES`):
+/// past any real surface, so a larger number is a broken size rather than a
+/// bigger window.
+const MAX_COPIED_BYTES: usize = 256 << 20;
+
+/// Whether a client buffer of this size may be copied at all.
+///
+/// Checked before anything allocates: positive dimensions, and a byte
+/// count computed with checked arithmetic under [`MAX_COPIED_BYTES`]. Four
+/// bytes a pixel is the ARGB8888 the CPU path reads back into, and an
+/// upper bound for every shadow format the GPU path allocates.
+fn valid_copy_size(size: Size<i32, BufferCoord>) -> bool {
+    if size.w <= 0 || size.h <= 0 {
+        return false;
+    }
+    (size.w as u32 as usize)
+        .checked_mul(size.h as u32 as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .is_some_and(|bytes| bytes <= MAX_COPIED_BYTES)
+}
 
 /// The identity of a client buffer, for the cache key.
 ///
@@ -120,14 +147,18 @@ impl BufferKey {
 /// system. `fstat` rather than anything on the path: a dmabuf fd has no
 /// path, and the numbers are what the kernel keys the buffer by.
 fn fd_identity(fd: std::os::unix::io::BorrowedFd<'_>) -> Option<(u64, u64)> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // Zeroed, not uninitialised: fstat does not write the struct's padding,
+    // so `assume_init` on an `uninit` value would copy indeterminate bytes
+    // even though only `st_dev`/`st_ino` are read below.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: fstat writes a full `struct stat` on success and nothing on
     // failure; the fd is borrowed and valid for the call.
     let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
     if rc != 0 {
         return None;
     }
-    // SAFETY: rc == 0 means fstat initialised the whole struct.
+    // SAFETY: a zeroed `stat`, overwritten by fstat on success, is a valid
+    // `libc::stat` either way.
     let stat = unsafe { stat.assume_init() };
     Some((stat.st_dev, stat.st_ino))
 }
@@ -138,10 +169,17 @@ fn fd_identity(fd: std::os::unix::io::BorrowedFd<'_>) -> Option<(u64, u64)> {
 struct CopyEntry {
     shadow: Dmabuf,
     source: WeakDmabuf,
+    /// The scanout card the shadow was allocated on. A shadow is a GBM
+    /// buffer of one card and the scanout renderer of another cannot
+    /// import it, so an entry is only ever reused for its own device —
+    /// keying the cache by buffer alone handed each card the other's
+    /// shadow in turn and reallocated on every frame.
+    device: usize,
     used: Instant,
 }
 
-/// The shadows a session has made, keyed by the buffer they copy.
+/// The shadows a session has made, keyed by the buffer they copy and
+/// stamped with the scanout card each was allocated for.
 ///
 /// Lives in `Udev` and is moved out for each render pass, the way the
 /// renderers are: the wrapper borrows it while `render_pass` holds the rest
@@ -156,15 +194,19 @@ pub struct CopyCache {
 }
 
 impl CopyCache {
-    /// The shadow for this buffer, if one is cached and its source is alive.
-    fn lookup(&mut self, key: &BufferKey) -> Option<&Dmabuf> {
+    /// The shadow for this buffer on this scanout card, if one is cached
+    /// and its source is alive.
+    fn lookup(&mut self, key: &BufferKey, device: usize) -> Option<&Dmabuf> {
         self.prune();
         let entry = self.entries.get_mut(key)?;
+        if entry.device != device {
+            return None;
+        }
         entry.used = Instant::now();
         Some(&entry.shadow)
     }
 
-    fn insert(&mut self, key: BufferKey, shadow: Dmabuf, source: WeakDmabuf) {
+    fn insert(&mut self, key: BufferKey, shadow: Dmabuf, source: WeakDmabuf, device: usize) {
         evict_oldest(&mut self.entries, MAX_COPIED_BUFFERS - 1, |entry| {
             entry.used
         });
@@ -173,13 +215,24 @@ impl CopyCache {
             CopyEntry {
                 shadow,
                 source,
+                device,
                 used: Instant::now(),
             },
         );
     }
 
-    fn remove(&mut self, key: &BufferKey) {
-        self.entries.remove(key);
+    /// Forget this buffer's shadow on this device. Another device's entry
+    /// for the same buffer is left alone: it is that card's shadow, and
+    /// removing it would only force the reallocation this cache exists to
+    /// avoid.
+    fn remove_for(&mut self, key: &BufferKey, device: usize) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.device == device)
+        {
+            self.entries.remove(key);
+        }
     }
 
     /// Drop the entries whose client buffer is gone. The shadow would be
@@ -621,11 +674,22 @@ where
 {
     let size = dmabuf.size();
     let format = dmabuf.format();
+    // The size is the client's and every path below allocates from it — a
+    // GBM shadow, an offscreen, a full `to_vec()` readback. A zero,
+    // negative or oversized buffer is refused before anything allocates,
+    // so a client cannot make the compositor allocate on every commit by
+    // naming a size no real surface has.
+    if !valid_copy_size(size) {
+        tracing::warn!(
+            "a client buffer of {size:?} cannot be copied between GPUs; it stays missing"
+        );
+        return None;
+    }
     let key = BufferKey::of(dmabuf);
 
     let mut cached_shadow = key
         .as_ref()
-        .and_then(|key| cache.lookup(key).cloned())
+        .and_then(|key| cache.lookup(key, device).cloned())
         .filter(|shadow| shadow.size() == size);
 
     // The client's acquire point, if it named one: its GPU may not have
@@ -650,6 +714,13 @@ where
     // compiles it for both helper renderers and an early `return` would
     // leave the whole function, not just this helper's attempt.
     for (helper_index, gpu) in helpers.iter_mut() {
+        // `with_gpu!` panics on a `Placeholder` — the state every renderer
+        // is in while some other thing has it moved out. A helper left in
+        // that state by a hotplug or a recovery must be skipped, not
+        // taken for a renderer: a client import is not a reason to panic.
+        if matches!(gpu, Gpu::Placeholder) {
+            continue;
+        }
         let copied: Option<R::TextureId> = crate::with_gpu!(gpu, |helper| (|| {
             use smithay::backend::allocator::dmabuf::AsDmabuf as _;
             if let Some(acquire) = acquire.as_ref() {
@@ -668,7 +739,7 @@ where
                     }
                 }
                 if let Some(key) = key.as_ref() {
-                    cache.remove(key);
+                    cache.remove_for(key, device);
                 }
             }
             let format = shadow_format?;
@@ -685,7 +756,7 @@ where
             crate::dump::copy_texture(helper, &texture, &mut shadow, physical).ok()?;
             let texture = scanout.import_dmabuf(&shadow, None).ok()?;
             if let Some(key) = key.clone() {
-                cache.insert(key, shadow, dmabuf.weak());
+                cache.insert(key, shadow, dmabuf.weak(), device);
             }
             tracing::debug!(
                 "cross-GPU copy: gpu {helper_index} drew a ({:?}, modifier {:#x}) buffer for gpu {device}",
@@ -704,6 +775,12 @@ where
     // smithay's per-surface import cache keeps it to once per commit, the
     // same rhythm every other import keeps.
     for (helper_index, gpu) in helpers.iter_mut() {
+        // As on the GPU path: a helper still in `Placeholder` has no
+        // renderer to read back through, and must be passed over rather
+        // than panicking the compositor on a client import.
+        if matches!(gpu, Gpu::Placeholder) {
+            continue;
+        }
         let copied: Option<R::TextureId> = crate::with_gpu!(gpu, |helper| (|| {
             if let Some(acquire) = acquire.as_ref() {
                 if let Err(e) = helper.wait(&SyncPoint::from(acquire.clone())) {
@@ -714,9 +791,13 @@ where
                 }
             }
             let texture = helper.import_dma_buffer(buffer, surface, &[]).ok()?;
-            let bytes = read_back(helper, &texture, size)?;
+            // The readback's flip is the helper's, not a constant: a GLES
+            // mapping comes back bottom-up and a Vulkan one in image
+            // order. Uploading it as unflipped turned every GLES-helper
+            // copy upside down.
+            let (bytes, flipped) = read_back(helper, &texture, size)?;
             let texture = scanout
-                .import_memory(&bytes, Fourcc::Argb8888, size, false)
+                .import_memory(&bytes, Fourcc::Argb8888, size, flipped)
                 .ok()?;
             tracing::debug!(
                 "cross-GPU copy (CPU): gpu {helper_index} read a ({:?}, modifier {:#x}) buffer back for gpu {device}",
@@ -746,17 +827,24 @@ where
     None
 }
 
-/// Read a texture back through the helper's own offscreen, as ARGB8888.
+/// Read a texture back through the helper's own offscreen, as ARGB8888,
+/// with whether the rows came back flipped.
 ///
 /// The same shape `dump::output_frame` uses: a texture imported from a
 /// client buffer is not necessarily readable directly (it was created
 /// without TRANSFER_SRC), so it is drawn into an offscreen the helper
 /// allocated and that is read back instead.
+///
+/// The size is checked again here against the mapping that comes back:
+/// `copy_framebuffer` is asked for `size`, and a mapping of any other
+/// width, height, format or length is not the picture that was asked
+/// for, however it got that way. The flip is read off the mapping while
+/// it is alive, since the bytes outlive it.
 fn read_back<H>(
     helper: &mut H,
     texture: &H::TextureId,
     size: Size<i32, BufferCoord>,
-) -> Option<Vec<u8>>
+) -> Option<(Vec<u8>, bool)>
 where
     H: Renderer
         + Captures
@@ -786,7 +874,18 @@ where
     let mapping = helper
         .copy_framebuffer(&framebuffer, Rectangle::from_size(size), Fourcc::Argb8888)
         .ok()?;
-    Some(helper.map_texture(&mapping).ok()?.to_vec())
+    if mapping.width() != size.w as u32
+        || mapping.height() != size.h as u32
+        || smithay::backend::renderer::TextureMapping::format(&mapping) != Fourcc::Argb8888
+    {
+        return None;
+    }
+    let expected = (size.w as u32 as usize).checked_mul(size.h as u32 as usize)?;
+    let bytes = helper.map_texture(&mapping).ok()?;
+    if bytes.len() != expected.checked_mul(4)? {
+        return None;
+    }
+    Some((bytes.to_vec(), mapping.flipped()))
 }
 
 #[cfg(test)]
@@ -881,7 +980,7 @@ mod tests {
             );
             assert!(builder.add_plane(a.as_fd().try_clone_to_owned().unwrap(), 0, 16));
             let shadow = builder.build().unwrap();
-            cache.insert(key, shadow.clone(), shadow.weak());
+            cache.insert(key, shadow.clone(), shadow.weak(), 0);
         }
         assert!(cache.entries.len() <= MAX_COPIED_BUFFERS);
         // The newest entries are the ones that survived.

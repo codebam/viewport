@@ -350,8 +350,23 @@ pub struct Reported(HashSet<(u32, u64, usize)>);
 impl Reported {
     /// Whether this is the first time this format, modifier and card have come
     /// up. Records it either way.
+    ///
+    /// Capped: the practical cardinality is bounded by driver format lists,
+    /// but a hard ceiling keeps a pathological driver (or a client cycling
+    /// formats) from growing the set for the whole session. Past the cap
+    /// the answer stays "seen" for everything new — the log was already
+    /// flooded with the essentials; silence is the safer failure than
+    /// unbounded memory.
     pub fn first_time(&mut self, code: u32, modifier: u64, device: usize) -> bool {
-        self.0.insert((code, modifier, device))
+        const MAX_REPORTED: usize = 4096;
+        let key = (code, modifier, device);
+        if self.0.contains(&key) {
+            return false;
+        }
+        if self.0.len() >= MAX_REPORTED {
+            return false;
+        }
+        self.0.insert(key)
     }
 
     /// How many distinct cases have been reported. Diagnostics only.

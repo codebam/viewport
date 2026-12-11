@@ -223,6 +223,25 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
         // cursor hidden and the next click, with no window on screen to
         // release it from.
         state.release_capture_of(id);
+        // Out of the Space, as `view.visible false` leaves it: Space holds
+        // only mapped+placed windows, and hiding depended entirely on the
+        // shell also sending `visible false`. A bare `view.minimized` left
+        // the window rendered and hit-testable, and the next layout mapped
+        // it back (`view_layout` sets `visible = true` unconditionally).
+        // Unmapping on un-minimize is left to that layout/`visible` return
+        // path, which re-maps a placed window.
+        let window = state.views.get(id).map(|view| view.window.clone());
+        if let Some(window) = window {
+            state.space.unmap_elem(&window);
+        }
+        // The renderer draws from the Space, and no client commits for
+        // being minimized: without this the minimized window's last frame
+        // stayed on screen until something else redrew.
+        state.needs_render = true;
+        // What the pointer was on is gone from the Space, so the leave is
+        // owed whether or not the window held a capture — the same
+        // recompute the `visible false` arm runs.
+        let _ = state.refresh_pointer_focus();
     }
     true
 }
@@ -273,11 +292,49 @@ fn usable_clip(
     // "none of this window", so nothing downstream has to know the
     // difference.
     if clip.width <= 0 || clip.height <= 0 {
+        // The empty crop is honoured only where the box itself was
+        // accepted: an origin past the layout bound would otherwise be
+        // stored and rebuilt into a `Rectangle` by the renderer unchecked,
+        // the same far-edge escape `layout_rect_ok` guards for `box_` and
+        // `frame`. Outside the bound the crop is dropped like a misplaced
+        // one, and the window is drawn uncropped.
+        if !crate::output_management::layout_coord_ok(clip.x)
+            || !crate::output_management::layout_coord_ok(clip.y)
+        {
+            if warn {
+                tracing::warn!(
+                    "view {id}: the shell clipped it to an empty rectangle outside the \
+                     accepted layout (at {:+}{:+}); drawing it uncropped",
+                    clip.x,
+                    clip.y
+                );
+            }
+            return None;
+        }
         return Some(viewport_ipc::geometry::Box {
             width: clip.width.max(0),
             height: clip.height.max(0),
             ..clip
         });
+    }
+    // A clip with area must lie inside the same far-edge bound as the box
+    // and the frame: `layout_rect_ok` in i64, so a clip at/near `i32::MAX`
+    // survived the saturating meets-test above verbatim and reached the
+    // renderer's `Rectangle` unchecked — and the origin translation in
+    // `view_layout` can itself saturate a coordinate to `i32::MAX`. Dropped
+    // with the same warning as a clip that does not meet its window.
+    if !crate::output_management::layout_rect_ok(clip.x, clip.y, clip.width, clip.height) {
+        if warn {
+            tracing::warn!(
+                "view {id}: the shell clipped it to a rectangle outside the accepted \
+                 layout ({}x{} at {:+}{:+}); drawing it uncropped",
+                clip.width,
+                clip.height,
+                clip.x,
+                clip.y
+            );
+        }
+        return None;
     }
     let right = clip.x.saturating_add(clip.width);
     let bottom = clip.y.saturating_add(clip.height);
@@ -347,6 +404,15 @@ pub(super) fn view_layout(
         return;
     };
     if !view.mapped {
+        return;
+    }
+    // A minimized window is out of the Space and stays out until it is
+    // un-minimized (`focus_view` is the only way back, alongside an explicit
+    // `view.minimized false`). Layout guards on `mapped` alone, so without
+    // this a bare `view.minimized` — one not paired with `view.visible
+    // false` — was silently un-minimized here by the `visible = true` and
+    // `map_element` below, rendered and hit-testable again.
+    if view.minimized {
         return;
     }
     let Some(mut resolved) = layout.resolve(view.box_) else {
@@ -874,6 +940,49 @@ mod tests {
                 true
             ),
             Some(viewport_ipc::geometry::Box::new(10, 20, 0, 0))
+        );
+    }
+
+    /// A clip at the far edge of the coordinate space is dropped, not
+    /// stored: it survived the saturating meets-test and reached the
+    /// renderer's `Rectangle` unchecked.
+    #[test]
+    fn a_clip_outside_the_layout_bound_is_dropped() {
+        let window = viewport_ipc::geometry::Box::new(10, 20, 300, 200);
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(i32::MAX, 20, 300, 200)),
+                window,
+                true
+            ),
+            None
+        );
+        // Origin inside the bound, far edge past it: also dropped.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(
+                    crate::output_management::MAX_LAYOUT_COORD,
+                    20,
+                    300,
+                    200
+                )),
+                window,
+                true
+            ),
+            None
+        );
+        // The empty spelling at a nonsense origin is dropped too, rather
+        // than stored as an unchecked rectangle.
+        assert_eq!(
+            usable_clip(
+                1,
+                Some(viewport_ipc::geometry::Box::new(i32::MAX, 20, 0, 200)),
+                window,
+                true
+            ),
+            None
         );
     }
 

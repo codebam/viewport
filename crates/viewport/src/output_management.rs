@@ -20,6 +20,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::state::trusted_native;
+
 use smithay::output::{Mode as OutputMode, Output};
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::{
     zwlr_output_configuration_head_v1::{self, ZwlrOutputConfigurationHeadV1},
@@ -64,6 +66,14 @@ pub const MAX_MODE_DIM: i32 = 16384;
 /// `width * height` in a range every downstream byte-count calculation can
 /// hold.
 pub const MAX_MODE_PIXELS: i64 = 1 << 26;
+
+/// The largest refresh rate, in millihertz, a client may ask for in
+/// `set_custom_mode`.
+///
+/// 1000 Hz is well past any panel made; without a bound `i32::MAX` is stored
+/// and, where no known-mode check refuses it downstream (nested/headless),
+/// propagated as a real mode.
+pub const MAX_CUSTOM_REFRESH: i32 = 1_000_000;
 
 /// The largest scale an output may carry, from either configuration path.
 ///
@@ -120,6 +130,17 @@ pub struct HeadChange {
 pub trait OutputManagementHandler {
     fn output_management_state(&mut self) -> &mut OutputManagementState;
 
+    /// Whether the session is locked, so a configuration is refused rather
+    /// than applied behind the lock screen.
+    ///
+    /// The IPC path refuses output changes while locked (`apply.rs`); the
+    /// Wayland dispatch never passes through it, so it asks here instead.
+    /// `Test` is gated as well as `Apply`: a test that reports success for a
+    /// change the lock would refuse is a lie the client then acts on.
+    fn session_locked(&mut self) -> bool {
+        false
+    }
+
     /// Carry out — or merely check — a configuration.
     ///
     /// Returning `false` fails the configuration, which is what a client shows
@@ -142,7 +163,16 @@ struct ManagerData {
     modes: Vec<ZwlrOutputModeV1>,
     /// Whether the client has said `stop`.
     stopped: bool,
+    /// Live configurations created through this manager.
+    ///
+    /// Bounded by `MAX_LIVE_CONFIGURATIONS`: a client that creates them in a
+    /// loop without destroying or applying holds a `ConfigurationData` (a
+    /// `Vec` and two mutexes) per object until it disconnects.
+    configurations: usize,
 }
+
+/// The most live configurations one manager may hold at once.
+const MAX_LIVE_CONFIGURATIONS: usize = 32;
 
 /// The most live managers one client may hold.
 ///
@@ -429,6 +459,15 @@ pub struct ModeData {
 pub struct ConfigurationData {
     /// The serial it was built against.
     serial: u32,
+    /// The manager this configuration was created through, so destroying it
+    /// can hand its live-configuration slot back.
+    manager: ZwlrOutputManagerV1,
+    /// Whether creation counted this configuration against its manager's
+    /// live-configuration cap. A refused (sandboxed or over-cap) configuration
+    /// is inited-and-failed without a slot, so its destroy must not take one
+    /// from a counted sibling — and `used` cannot say so, because an applied
+    /// configuration is counted *and* used.
+    counted: bool,
     changes: Mutex<Vec<HeadChange>>,
     /// Set by `apply` or `test`, because either may only happen once.
     used: Mutex<bool>,
@@ -530,7 +569,7 @@ where
 {
     fn request(
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         manager: &ZwlrOutputManagerV1,
         request: zwlr_output_manager_v1::Request,
         _data: &(),
@@ -539,10 +578,71 @@ where
     ) {
         match request {
             zwlr_output_manager_v1::Request::CreateConfiguration { id, serial } => {
+                // `can_view` refuses the global to a sandboxed client at bind
+                // only, and it does not run per request — the same gap
+                // `gamma` and `output_power` re-check for. Without this a
+                // configuration object exists for such a client and its
+                // `apply`/`test` must be refused below on the same ground.
+                if !trusted_native(client) {
+                    tracing::debug!(
+                        "output-management: ignoring a configuration from a sandboxed client"
+                    );
+                    let configuration = data_init.init(
+                        id,
+                        ConfigurationData {
+                            serial,
+                            manager: manager.clone(),
+                            counted: false,
+                            changes: Mutex::new(Vec::new()),
+                            used: Mutex::new(true),
+                        },
+                    );
+                    configuration.failed();
+                    return;
+                }
+
+                // Live configurations are capped per manager: without a
+                // count a client could accumulate unbounded
+                // `ConfigurationData` until it disconnects. The slot is
+                // handed back in the configuration's `destroyed`, and this
+                // refusal inits-and-fails the new object rather than leaving
+                // the id unbound, which wayland-backend treats as fatal.
+                {
+                    let managed = state.output_management_state();
+                    let entry = managed.managers.iter().find(|(other, _)| other == manager);
+                    let at_cap = entry.is_some_and(|(_, data)| {
+                        crate::dbus_util::lock_unpoisoned(data).configurations
+                            >= MAX_LIVE_CONFIGURATIONS
+                    });
+                    if at_cap {
+                        tracing::debug!(
+                            "output-management: refusing a configuration past \
+                             {MAX_LIVE_CONFIGURATIONS} live ones for a manager"
+                        );
+                        let configuration = data_init.init(
+                            id,
+                            ConfigurationData {
+                                serial,
+                                manager: manager.clone(),
+                                counted: false,
+                                changes: Mutex::new(Vec::new()),
+                                used: Mutex::new(true),
+                            },
+                        );
+                        configuration.failed();
+                        return;
+                    }
+                    if let Some((_, data)) = entry {
+                        crate::dbus_util::lock_unpoisoned(data).configurations += 1;
+                    }
+                }
+
                 data_init.init(
                     id,
                     ConfigurationData {
                         serial,
+                        manager: manager.clone(),
+                        counted: true,
                         changes: Mutex::new(Vec::new()),
                         used: Mutex::new(false),
                     },
@@ -619,13 +719,41 @@ where
 {
     fn request(
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         configuration: &ZwlrOutputConfigurationV1,
         request: zwlr_output_configuration_v1::Request,
         data: &ConfigurationData,
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
+        // `can_view` does not run per request (see the manager's
+        // `CreateConfiguration`): a sandboxed client's configuration is
+        // inited-and-failed there and marked used, so reaching here with an
+        // unused one from such a client means the check was bypassed. Refuse
+        // an apply/test on the same terms rather than carrying it out.
+        if !trusted_native(client) {
+            tracing::debug!("output-management: ignoring a request from a sandboxed client");
+            match request {
+                // `enable_head`'s new id must be initialised before this
+                // returns or wayland-backend treats it as fatal; the object
+                // names no change, so nothing it does can reach a head.
+                zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
+                    data_init.init(
+                        id,
+                        ConfigurationHeadData {
+                            configuration: configuration.clone(),
+                            name: head_name(&head),
+                        },
+                    );
+                }
+                zwlr_output_configuration_v1::Request::Apply
+                | zwlr_output_configuration_v1::Request::Test => {
+                    configuration.failed();
+                }
+                _ => {}
+            }
+            return;
+        }
         match request {
             zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
                 let name = head_name(&head);
@@ -689,6 +817,18 @@ where
                     return;
                 }
 
+                // A locked session refuses a configuration the same way the
+                // IPC path refuses `output.configure` (`apply.rs`): the
+                // Wayland dispatch never passes through `apply()`, so without
+                // this any client could move or disable heads — or DPMS them
+                // off — behind the lock screen. `Test` is gated too: reporting
+                // a refused change as testable would mislead the client.
+                if state.session_locked() {
+                    tracing::debug!("refusing an output configuration while the session is locked");
+                    configuration.failed();
+                    return;
+                }
+
                 let changes = crate::dbus_util::lock_unpoisoned(&data.changes).clone();
                 if state.apply_output_configuration(&changes, test_only) {
                     configuration.succeeded();
@@ -698,6 +838,30 @@ where
             }
             zwlr_output_configuration_v1::Request::Destroy => {}
             _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut D,
+        _client: smithay::reexports::wayland_server::backend::ClientId,
+        _configuration: &ZwlrOutputConfigurationV1,
+        data: &ConfigurationData,
+    ) {
+        // Hand the live-configuration slot back. A configuration refused at
+        // creation was inited-and-failed without a slot (`counted: false`),
+        // so its destroy must not take one from a counted sibling; saturating
+        // covers a manager entry that was already pruned.
+        if !data.counted {
+            return;
+        }
+        let managed = state.output_management_state();
+        if let Some((_, manager_data)) = managed
+            .managers
+            .iter()
+            .find(|(other, _)| other == &data.manager)
+        {
+            let mut manager_data = crate::dbus_util::lock_unpoisoned(manager_data);
+            manager_data.configurations = manager_data.configurations.saturating_sub(1);
         }
     }
 }
@@ -755,14 +919,14 @@ where
                 refresh,
             } => {
                 once!(change.mode, AlreadySet);
-                if width <= 0 || height <= 0 || refresh < 0 {
+                if width <= 0 || height <= 0 || !(0..=MAX_CUSTOM_REFRESH).contains(&refresh) {
                     head.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
-                        "a custom mode must have a positive size",
+                        "a custom mode must have a positive size and a sane refresh",
                     );
                     return;
                 }
-                if !custom_mode_size_ok(width, height) {
+                if !custom_mode_ok(width, height, refresh) {
                     head.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
                         "a custom mode is larger than the compositor will carry",
@@ -901,10 +1065,30 @@ pub(crate) fn layout_rect_ok(x: i32, y: i32, width: i32, height: i32) -> bool {
 /// Whether a custom mode's size is one the compositor is prepared to carry.
 ///
 /// Both dimensions and their product are bounded: a mode is not just two ints
-/// on the wire, it is a framebuffer and a modeline.
+/// on the wire, it is a framebuffer and a modeline. `custom_mode_size_ok`
+/// keeps that size-only question for the callers that have no refresh to ask
+/// about (the shell's `output.configure`, `apply_output_configuration`'s
+/// size check); the refresh bound lives in [`custom_mode_ok`], which the
+/// `set_custom_mode` dispatch and any path that carries a whole mode use.
 pub(crate) fn custom_mode_size_ok(width: i32, height: i32) -> bool {
     width > 0
         && height > 0
+        && width <= MAX_MODE_DIM
+        && height <= MAX_MODE_DIM
+        && i64::from(width)
+            .checked_mul(i64::from(height))
+            .is_some_and(|pixels| pixels <= MAX_MODE_PIXELS)
+}
+
+/// Whether a whole custom mode — size and refresh — is one to carry.
+///
+/// The refresh is bounded ([`MAX_CUSTOM_REFRESH`]) so `i32::MAX` millihertz
+/// is refused here rather than stored and, where no known-mode check refuses
+/// it downstream (nested/headless), propagated as a real mode.
+pub(crate) fn custom_mode_ok(width: i32, height: i32, refresh: i32) -> bool {
+    width > 0
+        && height > 0
+        && (0..=MAX_CUSTOM_REFRESH).contains(&refresh)
         && width <= MAX_MODE_DIM
         && height <= MAX_MODE_DIM
         && i64::from(width)

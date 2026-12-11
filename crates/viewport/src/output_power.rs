@@ -43,6 +43,15 @@ pub fn effective_output_power(powered: bool, blanked: bool) -> bool {
 pub trait OutputPowerHandler {
     fn output_power_state(&mut self) -> &mut OutputPowerState;
 
+    /// Whether the session is locked, so a mode request is answered with the
+    /// unchanged current mode rather than carried out behind the lock screen.
+    ///
+    /// The IPC path refuses output changes while locked (`apply.rs`); the
+    /// Wayland dispatch never passes through it, so it asks here instead.
+    fn session_locked(&mut self) -> bool {
+        false
+    }
+
     /// Turn one monitor's backlight off, or on again.
     fn set_output_power(&mut self, output: &Output, on: bool);
 
@@ -295,6 +304,18 @@ where
 
         // Not from a client that lost the output to someone else.
         if state.output_power_state().controls.get(&data.output) != Some(control) {
+            return;
+        }
+
+        // A locked session answers with the mode it already has, unchanged:
+        // carrying the request out would DPMS-toggle a head behind the lock
+        // screen, which the IPC path refuses the same change for (`apply.rs`).
+        // The client is told the truth (the current mode) rather than the mode
+        // it asked for, so it does not believe the screen is off when it is not.
+        if state.session_locked() {
+            tracing::debug!("refusing an output-power change while the session is locked");
+            let now = state.output_power(&data.output);
+            control.mode(if now { Mode::On } else { Mode::Off });
             return;
         }
 
