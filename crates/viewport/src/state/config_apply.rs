@@ -372,18 +372,34 @@ impl ViewportState {
             // follow_mouse are applied to live state below as well. A
             // negative deadline is a timer that fires at once, so it keeps
             // what the compositor had, as the runtime message does.
+            //
+            // Absent fields carry the prior value too, for the same patch
+            // reason the live state below keeps it: a runtime message that
+            // set a field must survive a reload that names a neighbouring
+            // one, in the announced block as in the live state — otherwise
+            // `notify_config` broadcasts the cleared value and the panel
+            // diverges from what the compositor is doing.
             let prior = self.config.cursor.clone().unwrap_or_default();
             let mut cursor = viewport_ipc::event::Cursor {
-                hide_after_ms: file.cursor.hide_after_ms,
-                hide_on_key_press: file.cursor.hide_on_key_press,
-                hide_on_touch: file.cursor.hide_on_touch,
-                theme: file.cursor.theme.clone(),
-                size: file.cursor.size,
-                follow_mouse: file.cursor.follow_mouse,
-                follow_mouse_threshold: file.cursor.follow_mouse_threshold,
-                follow_mouse_shrink: file.cursor.follow_mouse_shrink,
-                no_warps: file.cursor.no_warps,
-                warp_on_change_workspace: file.cursor.warp_on_change_workspace,
+                hide_after_ms: file.cursor.hide_after_ms.or(prior.hide_after_ms),
+                hide_on_key_press: file.cursor.hide_on_key_press.or(prior.hide_on_key_press),
+                hide_on_touch: file.cursor.hide_on_touch.or(prior.hide_on_touch),
+                theme: file.cursor.theme.clone().or_else(|| prior.theme.clone()),
+                size: file.cursor.size.or(prior.size),
+                follow_mouse: file.cursor.follow_mouse.or(prior.follow_mouse),
+                follow_mouse_threshold: file
+                    .cursor
+                    .follow_mouse_threshold
+                    .or(prior.follow_mouse_threshold),
+                follow_mouse_shrink: file
+                    .cursor
+                    .follow_mouse_shrink
+                    .or(prior.follow_mouse_shrink),
+                no_warps: file.cursor.no_warps.or(prior.no_warps),
+                warp_on_change_workspace: file
+                    .cursor
+                    .warp_on_change_workspace
+                    .or(prior.warp_on_change_workspace),
             };
             if let Some(v) = cursor.hide_after_ms.filter(|&v| v < 0) {
                 tracing::warn!(
@@ -519,19 +535,36 @@ impl ViewportState {
                 .collect();
             for name in stale_mirrors {
                 if let Some(output) = self.any_output_by_name(&name) {
-                    let _ = self.configure_mirror(&output, None);
-                    // The sink is back in the layout and out of the mirror
-                    // group, but nothing has introduced it in that role. The
-                    // per-output request that used to — skipped as a no-op
-                    // now that the mapping is behind it — is what told the
-                    // shell and remembered the sink's new position, so make
-                    // the next one take the first-application path.
-                    self.output_configure_applied.remove(&name);
+                    // Only clear the first-application flag once the detach
+                    // actually happened: `configure_mirror` can refuse a
+                    // topology change, and clearing ahead of a failed detach
+                    // forces the next per-output request to re-introduce a
+                    // head that is still a mirror sink. Log and keep the
+                    // stale mirror visible instead of hiding the failure.
+                    match self.configure_mirror(&output, None) {
+                        Ok(()) => {
+                            // The sink is back in the layout and out of the
+                            // mirror group, but nothing has introduced it in
+                            // that role. The per-output request that used to —
+                            // skipped as a no-op now that the mapping is behind
+                            // it — is what told the shell and remembered the
+                            // sink's new position, so make the next one take
+                            // the first-application path.
+                            self.output_configure_applied.remove(&name);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "{name}: mirror detach on reload failed: {e}; \
+                                 keeping the mirror and its first-application state"
+                            );
+                        }
+                    }
                 }
             }
             for name in stale_vrr {
                 self.output_vrr.remove(&name);
                 self.output_vrr_wanted.remove(&name);
+                self.output_vrr_effective.remove(&name);
                 // The head now follows the global default rather than the
                 // policy it had, and the request that used to carry that news
                 // to the shell is skipped as a no-op now that the map is
@@ -820,52 +853,67 @@ impl ViewportState {
             // else would ever bring it back.
             self.needs_render = true;
         }
-        if self
-            .cursor_hide
-            .set_on_key_press(file.cursor.hide_on_key_press.unwrap_or(false))
-        {
-            // Same again: turning the key-press rule off while the image is
-            // hidden leaves nothing else willing to bring it back.
-            self.needs_render = true;
+        // The cursor block is a patch like every other key above: a field the
+        // file leaves out keeps the live value a runtime message set, rather
+        // than resetting it to the file default on every reload. The carried
+        // `config.cursor` block above already preserves the prior value for
+        // invalid fields; here the live state is the source of truth for
+        // absent ones. Invalid present values keep the live value too, the
+        // same refusal the carried block made.
+        if let Some(on) = file.cursor.hide_on_key_press {
+            if self.cursor_hide.set_on_key_press(on) {
+                // Same again: turning the key-press rule off while the image is
+                // hidden leaves nothing else willing to bring it back.
+                self.needs_render = true;
+            }
         }
-        if self
-            .cursor_hide
-            .set_on_touch(file.cursor.hide_on_touch.unwrap_or(false))
-        {
-            self.needs_render = true;
+        if let Some(on) = file.cursor.hide_on_touch {
+            if self.cursor_hide.set_on_touch(on) {
+                self.needs_render = true;
+            }
         }
         // Focus follows the pointer: applied from `cursor.follow_mouse` and
         // `cursor.follow_mouse_threshold`. The threshold resets when the
         // feature is toggled off and on, so the first motion after enabling
         // does not have to re-cross the old distance.
-        if self.follow_mouse != file.cursor.follow_mouse.unwrap_or(false) {
-            self.follow_mouse = file.cursor.follow_mouse.unwrap_or(false);
-            self.follow_mouse_pos = None;
+        if let Some(on) = file.cursor.follow_mouse {
+            if self.follow_mouse != on {
+                self.follow_mouse = on;
+                self.follow_mouse_pos = None;
+            }
         }
-        self.follow_mouse_threshold = file
+        if let Some(v) = file
             .cursor
             .follow_mouse_threshold
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
+        {
+            self.follow_mouse_threshold = v;
+        }
         // The shrink rides the threshold's treatment: read straight, with no
         // reset of its own. It only makes the hover test stricter, so the
         // worst a mid-session change does is move the boundary of where the
         // next hover lands — `follow_mouse_pos` already records wherever the
         // pointer was the last time the test accepted it.
-        self.follow_mouse_shrink = file
+        if let Some(v) = file
             .cursor
             .follow_mouse_shrink
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
+        {
+            self.follow_mouse_shrink = v;
+        }
         // The warp policy reads straight like the shrink, with the one guard
         // the carry above also keeps: a value outside 0..=2 names no
         // behaviour, so it leaves the live policy where it was rather than
-        // wrapping into one. Absent is off, as the file default is.
-        self.no_warps = file.cursor.no_warps.unwrap_or(false);
+        // wrapping into one. Absent leaves the live policy where it was too:
+        // the startup default (0) is installed once in state construction,
+        // not re-derived on every reload.
+        if let Some(on) = file.cursor.no_warps {
+            self.no_warps = on;
+        }
         self.warp_on_change_workspace = match file.cursor.warp_on_change_workspace {
             Some(v) if v <= 2 => v,
             Some(_) => self.warp_on_change_workspace,
-            None => 0,
+            None => self.warp_on_change_workspace,
         };
         // A file that turned it on gets a countdown without waiting for the
         // pointer to move first, which for a desk nobody is at is never.

@@ -126,6 +126,12 @@ const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 /// and the list is bounded by how many pages a session can have.
 static REAPING: LazyLock<Mutex<Vec<Child>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Past this many unreaped children the process table is holding a pile of
+/// shells stuck in uninterruptible sleep — the GPU-hang case above. The
+/// list is kept so long as the tick runs, but a flap storm that keeps
+/// displacing pages should not grow it without a word somewhere.
+const REAPING_CAP: usize = 64;
+
 /// Ask, without blocking, whether any killed shell can be reaped yet.
 ///
 /// An error from `try_wait` means there is nothing left of the child to ask
@@ -135,6 +141,22 @@ fn reap_killed_shells() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     reaping.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+/// Hand a displaced shell child to [`REAPING`], warning once the list
+/// passes [`REAPING_CAP`] rather than growing silently forever.
+fn queue_for_reaping(child: Child) {
+    let mut reaping = REAPING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reaping.push(child);
+    if reaping.len() > REAPING_CAP {
+        tracing::warn!(
+            "shell: {} killed shells are still unreaped; children stuck in uninterruptible \
+             sleep are piling up behind a hung GPU",
+            reaping.len()
+        );
+    }
 }
 
 /// How long a shell process is given to stop by itself at quit.
@@ -199,7 +221,7 @@ pub fn restart_backoff(
         *restarts = 0;
     }
     *window = Some(now);
-    *restarts += 1;
+    *restarts = restarts.saturating_add(1);
     let attempt = *restarts;
 
     // 0s, 1s, 2s, 4s, 8s, then the slow interval for as long as it keeps
@@ -237,6 +259,11 @@ pub struct PendingShell {
     pub url: String,
     /// Whether it asked to come back with WebKit's DMA-BUF renderer off.
     pub degraded: bool,
+    /// Whether it was the desktop when it was running, next to the page it was
+    /// showing: the plan can flip the role of a fixed URL when a screen comes
+    /// or goes, so a restart is matched on the pair and cannot revive the
+    /// page-role twin of the desktop that died.
+    pub desktop: bool,
     /// Which shell it was, so shell 0 goes back to being shell 0.
     pub at: usize,
     /// The run of crashes it belongs to, carried into the process it starts.
@@ -354,7 +381,10 @@ impl ViewportState {
         let (ours, theirs) = UnixStream::pair().context("making a socket for the shell")?;
 
         let id = self.next_shell_id;
-        self.next_shell_id += 1;
+        // Saturating: a wrapped id would collide with a live shell's and
+        // misroute its surface, so at the top shell ids stop being fresh
+        // rather than repeating.
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
 
         // The handle is dropped on purpose: what marks the connection is the
         // data behind it, which every surface on it carries and which nothing
@@ -734,11 +764,11 @@ impl ViewportState {
             .shell_clients
             .iter()
             .find(|shell| shell.desktop)
-            .map(|shell| shell.url.clone());
+            .map(|shell| (shell.url.clone(), shell.desktop));
         let desktop_after = planned
             .iter()
             .find(|planned| planned.desktop)
-            .map(|planned| planned.url.clone());
+            .map(|planned| (planned.url.clone(), planned.desktop));
 
         tracing::info!(
             "shell: the screens changed, so the desktop is now {} page(s) rather than {}",
@@ -778,10 +808,7 @@ impl ViewportState {
         // See `REAPING`.
         for mut shell in running {
             let _ = shell.child.kill();
-            REAPING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(shell.child);
+            queue_for_reaping(shell.child);
         }
         // And whatever it has a place for that is not running yet, put back at
         // its own index so shell 0 stays the page and shell 1 the desktop.
@@ -998,6 +1025,23 @@ impl ViewportState {
     /// Called from `main` after the event loop returns and before the display
     /// is dropped, which is the only place both halves of that ordering exist.
     pub fn stop_client_shells(&mut self) {
+        // What `sync_shell_processes` displaced and left for the slow tick:
+        // the tick may outrun the quit, so take them along. Killing them here
+        // and leaving them on the list would orphan whatever the tick never
+        // gets to ask about.
+        let displaced: Vec<Child> = {
+            let mut reaping = REAPING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut reaping)
+        };
+        for mut child in displaced {
+            let _ = child.kill();
+            // `try_wait` only: a displaced child in uninterruptible sleep
+            // must no more hang the quit than it hung the hotplug.
+            let _ = child.try_wait();
+        }
+
         if self.shell_clients.is_empty() {
             return;
         }
@@ -1034,9 +1078,19 @@ impl ViewportState {
                 tracing::warn!("shell {}: did not stop; killing it", shell.id);
                 let _ = shell.child.kill();
             }
-            // Reaped either way: this is the process that started it, and a
-            // shell left as a zombie outlives the compositor's own exit.
-            let _ = shell.child.wait();
+            // Reaped now, but never blocked on: a child in uninterruptible
+            // sleep — the GPU-hang case `REAPING` exists for — never returns
+            // from `wait` however surely it was just killed, and an unbounded
+            // wait here wedges the compositor at exit. Poll briefly, then let
+            // it go rather than hold the quit.
+            let deadline = std::time::Instant::now() + STOP_TERM_GRACE;
+            while std::time::Instant::now() < deadline {
+                match shell.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {}
+                }
+                std::thread::sleep(STOP_POLL);
+            }
         }
     }
 
@@ -1168,6 +1222,7 @@ impl ViewportState {
         self.pending_shells.push(PendingShell {
             url,
             degraded,
+            desktop,
             at,
             restarts: attempt,
             restart_window: window,
@@ -1205,7 +1260,10 @@ impl ViewportState {
         // desktop back into one desktop, and starting the page anyway would
         // put a second copy of it on a screen that is gone.
         let planned = self.plan_shells();
-        let Some(place) = planned.iter().find(|planned| planned.url == pending.url) else {
+        let Some(place) = planned
+            .iter()
+            .find(|planned| planned.url == pending.url && planned.desktop == pending.desktop)
+        else {
             tracing::info!(
                 "shell {}: the screens changed while it was waiting to restart, and the page it \
                  was showing is no longer in the plan, so it is not being started",
@@ -1233,7 +1291,18 @@ impl ViewportState {
         }
         // Back where it was, so shell 0 stays the page and shell 1 stays the
         // desktop — the plan is positional and a restart must not reorder it.
-        let restarted = self.shell_clients.pop().expect("just pushed");
+        // `start_client_shell_degraded` pushes exactly one entry on `Ok`, but
+        // that is a fact to re-check rather than one to unwind on: a future
+        // early return there must not take the whole housekeeping tick with
+        // it, so the pending restart is simply requeued instead.
+        let Some(restarted) = self.shell_clients.pop() else {
+            tracing::error!("shell {at}: the restart started but no shell was pushed; requeueing");
+            self.pending_shells.push(PendingShell {
+                due: now + RESTART_SLOW,
+                ..pending
+            });
+            return;
+        };
         let at = at.min(self.shell_clients.len());
         self.shell_clients.insert(at, restarted);
         // The budget belongs to the run of crashes, not to the process, so it
@@ -1306,8 +1375,17 @@ impl ViewportState {
         }
         .or_else(|| self.shell_client_surface().cloned())
         // A `--url` page on its own is the desktop, so the line above finds it.
-        // This is for the shape where it is not and no point was given.
-        .or_else(|| self.shell_client_surfaces().into_iter().next());
+        // This is for the shape where it is not and no point was given — but
+        // never while locked by the shell: when the desktop page is still
+        // starting up, the first surface of any other page must not take the
+        // keyboard the lock screen's password field is meant for.
+        .or_else(|| {
+            if self.locked && self.lock_owned_by_shell {
+                None
+            } else {
+                self.shell_client_surfaces().into_iter().next()
+            }
+        });
         let Some(surface) = surface else {
             return false;
         };

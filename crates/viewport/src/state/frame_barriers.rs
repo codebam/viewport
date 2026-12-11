@@ -129,10 +129,18 @@ impl ViewportState {
         // Except when only the overdue are wanted: then the moment is now, so
         // a deadline aimed at the frame after this one is left for the vblank
         // that will actually show it.
+        //
+        // This output's own period, not the fastest output's: the deadline
+        // this round answers for is the next refresh *of this screen*, so on
+        // a mixed desk a 60 Hz head's commit-timing target is a 60 Hz period
+        // ahead, not the 240 Hz head's. The tick itself is still armed at
+        // the fastest period (see `frame_interval`), which only means the
+        // slow head is visited more often than it needs — the target it is
+        // compared against is what paces the release.
         let refresh = if overdue_only {
             std::time::Duration::ZERO
         } else {
-            self.frame_interval()
+            self.barrier_interval_of(output)
         };
         let target: Time<smithay::utils::Monotonic> =
             (std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + refresh).into();
@@ -293,6 +301,14 @@ impl ViewportState {
         // cost is a tick that keeps running on a desktop whose fifo client is
         // long gone, against a walk over every window's tree on every commit,
         // which is what this exists to stop paying. See `barrier_ever_armed`.
+        //
+        // The exception is the end of a barrier tick's quiet stretch: the
+        // tick is the one caller that already paid for a walk, so it clears
+        // the flag there (see `release_barriers`) and the next call re-walks
+        // exactly once. A surface exists that used the protocol but is not
+        // waiting now still counts as waiting through that walk — the flag
+        // is re-armed by any commit that re-asks, so the steady state after
+        // every client leaves is one walk per quiet stretch, not per commit.
         if self.barrier_ever_armed.get() {
             return true;
         }
@@ -456,7 +472,6 @@ impl ViewportState {
         // that lets such a commit through. Deferring it on another screen's
         // behalf is how a terminal ends up at seven frames a second on a 240Hz
         // display with the compositor idle.
-        let interval = self.frame_interval();
         let at = self.start_time.elapsed();
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         let mut released = false;
@@ -464,9 +479,13 @@ impl ViewportState {
         for output in &outputs {
             // This screen's own last flip, not the newest anywhere. A screen
             // whose vblank is doing the releasing does not need this pass.
+            // "Recently" is measured in this screen's own periods: on a
+            // mixed desk the fastest interval would call a 60 Hz head quiet
+            // twice a period early and take over its vblank's release.
+            let own_interval = self.barrier_interval_of(output);
             let own_vblank = self.udev.as_ref().is_some_and(|udev| {
                 udev.last_vblank_of(output)
-                    .is_some_and(|at| at.elapsed() < interval * 2)
+                    .is_some_and(|at| at.elapsed() < own_interval * 2)
             });
             if own_vblank {
                 // Its vblank has the fifo barriers. What that vblank will not
@@ -507,7 +526,7 @@ impl ViewportState {
             let starved = self.udev.as_ref().is_some_and(|udev| {
                 self.space.outputs().any(|output| {
                     udev.last_vblank_of(output)
-                        .is_none_or(|at| at.elapsed() >= interval * 2)
+                        .is_none_or(|at| at.elapsed() >= self.barrier_interval_of(output) * 2)
                 })
             });
             if let Some(log) = self.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
@@ -541,8 +560,26 @@ impl ViewportState {
         // and a fifo client's blocked commit never reaches `commit()` to arm
         // this again. Letting the count stop the clock under one is how a
         // terminal ends up waiting on a compositor that has stopped looking.
-        if self.barrier_quiet < Self::QUIET || self.barriers_outstanding() {
+        //
+        // The quiet stretch is also where the monotonic flag is given up.
+        // `barrier_ever_armed` makes `barriers_outstanding` answer yes
+        // without walking, so on its own the clock would re-arm forever
+        // after the last fifo client exits — every round releasing nothing,
+        // the quiet count climbing, and the second clause above still true.
+        // Clearing the flag here costs one walk per quiet stretch, and that
+        // walk is the one the check below already runs: if it finds a
+        // surface still asking, it re-arms the flag and the clock keeps
+        // pace as before; if it finds none — every client gone, or none
+        // asking any more — the clock stops and the next commit re-arms
+        // it by walking again. A client between commits whose state still
+        // asks is found by that walk, so nothing still waiting is stranded.
+        if self.barrier_quiet < Self::QUIET {
             self.arm_barrier_tick();
+        } else {
+            self.barrier_ever_armed.set(false);
+            if self.barriers_outstanding() {
+                self.arm_barrier_tick();
+            }
         }
     }
 
@@ -663,6 +700,23 @@ impl ViewportState {
                 }
             }
         }
+    }
+
+    /// This output's own frame period, or the desk's when it has no mode.
+    ///
+    /// The same answer `frame_interval_of` in `frame_clock.rs` gives that
+    /// module; repeated here because a private inherent method is visible
+    /// only in the module that defines it, and the barrier release runs
+    /// from this one. The tick stays armed at the fastest period
+    /// (`frame_interval`) — this is what each head's release is compared
+    /// against.
+    fn barrier_interval_of(&self, output: &Output) -> std::time::Duration {
+        output
+            .current_mode()
+            .map(|mode| {
+                std::time::Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1) as u64)
+            })
+            .unwrap_or_else(|| self.frame_interval())
     }
 
     /// How long one frame lasts on the fastest output, near enough.

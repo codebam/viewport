@@ -79,6 +79,32 @@ pub struct Pending {
 /// lost the frame they describe. See [`Mailbox::messages`].
 const MAX_MAILBOX_MESSAGES: usize = 8192;
 
+/// The most bytes a single page message handed to the compositor may hold.
+///
+/// The count cap above does not bound memory on its own: 8192 messages of a
+/// few megabytes each would still grow the heap without a useful limit. A
+/// message larger than this is dropped whole rather than allowed in — it is
+/// far larger than any layout or event message the shell sends, and a page
+/// asking for more is asking for a queue an OOM would look like.
+const MAX_MAILBOX_MESSAGE_BYTES: usize = 1 << 20;
+
+/// The most bytes the page's queued messages may hold in total.
+///
+/// The same reasoning as `MAX_QUEUE_BYTES` in the other direction: the count
+/// and the per-message cap together still let 8192 large messages accumulate,
+/// so the total is capped too, dropping the oldest until it fits again.
+const MAX_MAILBOX_TOTAL_BYTES: usize = 16 << 20;
+
+/// The most superseded frame tokens queued for release may hold.
+///
+/// Tokens are drained by the compositor only when it imports a frame, so a
+/// compositor blocked during a render while the page keeps painting would
+/// otherwise queue one token per painted — but undrawn — frame without
+/// bound. Releasing one costs nothing beyond being on the web thread's queue,
+/// and these buffers are already superseded, so the oldest are dropped and
+/// released rather than held.
+const MAX_STALE_TOKENS: usize = 1024;
+
 /// The most serialised IPC text the command queue may hold for the web thread.
 ///
 /// The compositor posts events into this queue from its own loop and the web
@@ -121,7 +147,13 @@ pub struct Mailbox {
     /// compositor drains this every event-loop turn; the cap exists for a page
     /// that emits without bound while the compositor is blocked, not for
     /// anything normal.
+    ///
+    /// `message_bytes` is the sum of the lengths queued here, kept so the
+    /// byte budget can be enforced without walking the queue. Every exit from
+    /// the queue — overflow drops and the drain alike — subtracts what left.
     pub messages: VecDeque<String>,
+    /// Bytes held in `messages`.
+    message_bytes: usize,
     /// Messages dropped because the mailbox was at [`MAX_MAILBOX_MESSAGES`].
     /// Reported once per drain rather than once per message.
     dropped: u64,
@@ -129,7 +161,19 @@ pub struct Mailbox {
     /// use by anyone, so they go straight back to WebKit's pool — but the
     /// callback that dropped them cannot reach the display, which is why they
     /// are queued rather than released on the spot.
+    ///
+    /// Bounded by [`MAX_STALE_TOKENS`]: the compositor drains these only when
+    /// it imports a frame, so a blocked compositor behind a painting page
+    /// would otherwise queue without limit. Overflow drops the oldest, but a
+    /// dropped token is a buffer lost to the pool for good, so [`Frames`]
+    /// releases it on the spot instead of merely forgetting it — see
+    /// `release_frame`.
     pub stale: Vec<FrameToken>,
+    /// Frames the sink could not take, queued to be handed back instead of
+    /// dropped. Same drain as `stale` on the compositor side — but released,
+    /// never drawn: the frame was refused, so acknowledgement alone would
+    /// advance the frame clock into a repaint of memory nothing shows.
+    pub failed: Vec<FrameToken>,
     /// WebKit's web process died. Latest reason only: a second death before
     /// the first has been acted on says nothing new.
     pub terminated: Option<Termination>,
@@ -274,6 +318,23 @@ struct Queue {
 }
 
 impl Queue {
+    /// The byte total the posts in a command list actually sum to.
+    ///
+    /// Checked in `drain` against `post_bytes`, which is reset there rather
+    /// than recomputed: a future drop-oldest valve that forgot to subtract
+    /// would leave the counter permanently high and drop every `Post` from
+    /// then on. The recomputation is O(entries), and `drain` is the one place
+    /// that already walks what is leaving.
+    fn counted_post_bytes(commands: &VecDeque<Command>) -> usize {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Post(json) => Some(json.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
     fn push(&mut self, command: Command) {
         match command {
             command @ Command::PointerMotion { .. } => self.coalesce(command, true),
@@ -385,6 +446,11 @@ impl Queue {
 
     fn drain(&mut self) -> Vec<Command> {
         self.seal();
+        debug_assert_eq!(
+            self.post_bytes,
+            Self::counted_post_bytes(&self.commands),
+            "post_bytes drifted from what the queue holds"
+        );
         self.post_bytes = 0;
         self.commands.drain(..).collect()
     }
@@ -429,7 +495,43 @@ pub struct Shell {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-struct Frames(Arc<Mutex<Mailbox>>);
+struct Frames(Arc<Mutex<Mailbox>>, Arc<Commands>);
+
+impl Frames {
+    /// Hand a refused frame's buffer back, by queueing its release.
+    ///
+    /// `frame()` cannot just drop the token: nothing dereferences it, but
+    /// dropping it without handing it back stalls the engine permanently
+    /// (`FrameToken`'s docs) and takes the buffer out of WebKit's pool for
+    /// good. A refused frame is never drawn, so it is released rather than
+    /// acknowledged-then-released — `frame_done` would advance the frame
+    /// clock into a repaint of memory nothing shows, which is what
+    /// `import_page_frame`'s in-order pair does only because it has actually
+    /// copied the pixels first.
+    ///
+    /// The fence goes with the frame: it exists to gate reading the buffer,
+    /// and nothing will read a released one, so it is dropped here rather
+    /// than carried anywhere.
+    fn reject(&self, mut frame: Frame, token: FrameToken) -> bool {
+        frame.fence = None;
+        self.1.send(Command::Release(token));
+        false
+    }
+
+    /// Hand a superseded frame's buffer back, bounding the mailbox queue.
+    ///
+    /// Tokens here are drained by the compositor only when it imports a
+    /// frame, so a blocked compositor behind a painting page queues one per
+    /// undrawn frame without bound. Past `MAX_STALE_TOKENS` the oldest goes
+    /// straight to the web thread instead of waiting — it is superseded
+    /// either way, and releasing a buffer of the current process is the safe
+    /// direction; the generation check drops tokens of a dead one.
+    fn release_frame(&self, mut tokens: Vec<FrameToken>) {
+        for token in tokens.drain(..) {
+            self.1.send(Command::Release(token));
+        }
+    }
+}
 
 impl FrameSink for Frames {
     fn frame(&mut self, mut frame: Frame, token: FrameToken) -> bool {
@@ -438,14 +540,19 @@ impl FrameSink for Frames {
         // termination below are state nobody else ever sends again.
         let Ok(mut mailbox) = self.0.try_lock() else {
             tracing::error!("the frame mailbox was already borrowed");
-            return false;
+            return self.reject(frame, token);
         };
 
         let buffer = match to_dmabuf(&mut frame) {
             Ok(buffer) => buffer,
             Err(e) => {
                 tracing::error!("could not describe the shell's frame: {e:#}");
-                return false;
+                // The mailbox lock is still held here, so dropping it before
+                // queueing the release keeps the web-thread send from
+                // re-entering this sink. The queue is only ever pushed to
+                // from here, and `Commands::send` wakes after the push.
+                drop(mailbox);
+                return self.reject(frame, token);
             }
         };
 
@@ -459,6 +566,22 @@ impl FrameSink for Frames {
         }) {
             tracing::trace!("dropped an undrawn shell frame");
             mailbox.stale.push(previous.token);
+            // Past the bound, release the oldest superseded buffers on the
+            // spot rather than growing the vec without limit behind a
+            // blocked compositor. The mailbox lock is held here, so those
+            // releases are collected and sent after it is dropped, below.
+            let overflow: Vec<FrameToken> = if mailbox.stale.len() > MAX_STALE_TOKENS {
+                let excess = mailbox.stale.len() - MAX_STALE_TOKENS;
+                mailbox.stale.drain(..excess).collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(ping) = mailbox.ping.as_ref() {
+                ping.ping();
+            }
+            drop(mailbox);
+            self.release_frame(overflow);
+            return true;
         }
         if let Some(ping) = mailbox.ping.as_ref() {
             ping.ping();
@@ -476,14 +599,39 @@ impl MessageSink for Messages {
         // microseconds a drain takes — but a message dropped here is a
         // `view.layout` the desktop never applies, so it waits rather than
         // vanish.
+        //
+        // The size is checked before the lock is taken, so a runaway page
+        // cannot make the web thread hold the mailbox while it copies a
+        // message nobody will keep.
+        if json.len() > MAX_MAILBOX_MESSAGE_BYTES {
+            tracing::warn!(
+                "the shell sent a {}-byte message, over the {}-byte limit; dropped",
+                json.len(),
+                MAX_MAILBOX_MESSAGE_BYTES
+            );
+            if let Ok(mut mailbox) = self.0.lock() {
+                mailbox.dropped += 1;
+            }
+            return;
+        }
         if let Ok(mut mailbox) = self.0.lock() {
             // Drop the oldest rather than the newest: a page this far behind
             // is describing a desktop that has moved on, and the newest
             // message is the one closest to where it is now.
-            if mailbox.messages.len() >= MAX_MAILBOX_MESSAGES {
-                mailbox.messages.pop_front();
+            //
+            // Both budgets are enforced by dropping the oldest: the count
+            // first, as before, then the byte total, freeing what each
+            // dropped message held.
+            while mailbox.messages.len() >= MAX_MAILBOX_MESSAGES
+                || mailbox.message_bytes.saturating_add(json.len()) > MAX_MAILBOX_TOTAL_BYTES
+            {
+                let Some(oldest) = mailbox.messages.pop_front() else {
+                    break;
+                };
+                mailbox.message_bytes = mailbox.message_bytes.saturating_sub(oldest.len());
                 mailbox.dropped += 1;
             }
+            mailbox.message_bytes = mailbox.message_bytes.saturating_add(json.len());
             mailbox.messages.push_back(json.to_owned());
             if let Some(ping) = mailbox.ping.as_ref() {
                 ping.ping();
@@ -1110,7 +1258,9 @@ pub fn budget(
     now: std::time::Instant,
 ) -> Recovery {
     match *window {
-        Some(began) if now.duration_since(began) < RESTART_WINDOW => *restarts += 1,
+        Some(began) if now.duration_since(began) < RESTART_WINDOW => {
+            *restarts = restarts.saturating_add(1)
+        }
         _ => {
             *window = Some(now);
             *restarts = 1;

@@ -242,15 +242,24 @@ impl ViewportState {
         if self.cast_due.is_some_and(|at| at > now) {
             return;
         }
-        // Overdue, or nothing was scheduled. One period from now, so a pass
-        // that could not composite — a flip already in the air, an output that
-        // has gone — costs the share one frame rather than the whole chain.
         let rate = if reading {
             Self::CAST_RATE
         } else {
             Self::CAST_START_POLL
         };
-        let due = now + rate;
+        // Next due is one period after the *previous* deadline when there
+        // is one — a slow render slips the share by the render's own
+        // overrun, not by a whole fresh period on top of it. `cast_tick`
+        // leaves its deadline in `cast_due` (see `set_prev_cast_due`), so
+        // an overdue deadline here is that previous instant; `None` is a
+        // first schedule or a wake, and gets a period from now.
+        // `now.max(..)` keeps a deadline that fell more than one period
+        // behind from firing a burst of catch-ups in a row.
+        let previous = self.cast_due;
+        let due = match previous {
+            Some(prev) => now.max(prev + rate),
+            None => now + rate,
+        };
         self.cast_due = Some(due);
         self.arm_cast_tick(due.saturating_duration_since(now));
     }
@@ -275,6 +284,23 @@ impl ViewportState {
     /// polled for on a settled desktop.
     pub(crate) fn should_pace(reading: bool, starting: bool, drawn_and_paused: bool) -> bool {
         reading || starting || drawn_and_paused
+    }
+
+    /// Leave the deadline the next `pace_casts` anchors on, in `cast_due`.
+    ///
+    /// `cast_tick` used to clear `cast_due` outright, so the render below
+    /// it — which reaches `feed_casts` → `pace_casts` — scheduled a fresh
+    /// period from whenever the render *finished*, slipping the share's
+    /// cadence by the render's own duration every frame. Clearing it to
+    /// `None` here instead would restore exactly that. Leaving the tick's
+    /// deadline in place lets `pace_casts` anchor the next one at
+    /// `prev + rate`: a tick that fired on time finds its deadline due (or
+    /// a hair early, past the `at > now` early-return), and the first pace
+    /// after it re-anchors on that instant. A tick taken early — a consumer
+    /// wake — leaves a deadline still in the future, and `pace_casts`
+    /// keeps it rather than rescheduling.
+    fn set_prev_cast_due(&mut self, due: Option<std::time::Instant>) {
+        self.cast_due = due;
     }
 
     /// A consumer started reading; bring the frame round now.
@@ -317,9 +343,12 @@ impl ViewportState {
 
     /// The screen-share clock's tick: draw whatever a share is served from.
     pub(super) fn cast_tick(&mut self) {
-        // Cleared first, so that the render below — which reaches `feed_casts`,
-        // which reaches `pace_casts` — is free to schedule the next one.
-        self.cast_due = None;
+        // Left in place, not cleared, so that the render below — which
+        // reaches `feed_casts`, which reaches `pace_casts` — anchors the
+        // next deadline on this one's instant rather than a fresh period
+        // from whenever the render finishes. `set_prev_cast_due` spells out
+        // why the stale instant is the anchor and not a hazard.
+        self.set_prev_cast_due(self.cast_due);
         if self.casts.is_empty() {
             return;
         }
@@ -365,6 +394,19 @@ impl ViewportState {
         }
     }
 
+    /// Whether this output can be served to a share right now.
+    ///
+    /// The sink test comes first: a mirror sink is unmapped, so it is not in
+    /// the space, and the checks below would refuse it anyway — but the sink
+    /// is also the case `render_output_into` silently redirects to its source,
+    /// so naming it keeps a sink from being served under its own identity.
+    fn cast_output_servable(&self, output: &Output) -> bool {
+        !self.output_mirrors.contains_key(&output.name())
+            && self.space.outputs().any(|other| other == output)
+            && self.output_powered(output)
+            && self.output_is_enabled(output)
+    }
+
     /// Whether `output` is the screen any of these shares is served from.
     ///
     /// The same three answers the deliveries in `feed_casts_from` give
@@ -380,6 +422,14 @@ impl ViewportState {
     ) -> bool {
         use crate::screencast::Target;
         let desk_is_ours = self.desk_capture_output().as_ref() == Some(output);
+        // A mirror sink is unmapped, so no pass for it ever runs; and a
+        // powered-off or disabled screen in the space is skipped before its
+        // pass. Either way it serves nothing, and `feed_casts` asking again
+        // for the sink's source frame under the sink's identity is how a
+        // share got the source's picture at the sink's size.
+        if !self.cast_output_servable(output) {
+            return false;
+        }
         targets.iter().any(|target| match target {
             Some(Target::Output(shared)) => shared == output,
             Some(Target::AllOutputs) => desk_is_ours,
@@ -637,18 +687,20 @@ impl ViewportState {
     ) -> Option<crate::screencast::Target> {
         use crate::screencast::{Source, Target};
         match source {
-            Source::Output(output) => Some(Target::Output(output.clone())),
+            Source::Output(output) => self
+                .cast_output_servable(output)
+                .then(|| Target::Output(output.clone())),
             Source::Window(id) => self
                 .views
                 .get(*id)
                 .filter(|view| view.mapped && !view.minimized && view.visible)
                 .map(|view| Target::Window(view.id)),
-            Source::AllOutputs => self.space.outputs().next().map(|_| Target::AllOutputs),
+            Source::AllOutputs => self.desk_capture_output().map(|_| Target::AllOutputs),
             Source::FollowOutput => self
                 .active_output
                 .as_ref()
                 .and_then(|name| self.output_by_name(name))
-                .or_else(|| self.space.outputs().next().cloned())
+                .filter(|output| self.cast_output_servable(output))
                 .map(Target::Output),
             Source::FollowWindow => self
                 .views
@@ -680,7 +732,17 @@ impl ViewportState {
     /// when what it was following has gone — a share of the focused window
     /// with focus nowhere. Dropping the event is the right answer to both:
     /// guessing at a position would click on whatever happened to be under it.
+    ///
+    /// `None` while locked as well. The lock gate in `handle_screencast`
+    /// drops pointer and touch motion before it gets here, but relative
+    /// motion never comes through this function — sweeps are refused at the
+    /// dispatcher — so a position that resolves here would land on the lock
+    /// screen if any caller reached it without that gate. Refusing here
+    /// keeps the mapping itself unable to name a locked point.
     pub fn remote_point(&self, node: u32, x: f64, y: f64) -> Option<Point<f64, Logical>> {
+        if self.locked {
+            return None;
+        }
         // A remote application is free to send any double. One that is not a
         // number would reach the seat as the pointer's location and stay
         // there — every later motion is computed from it — so it is dropped
@@ -714,11 +776,11 @@ impl ViewportState {
     /// desk it is a picture of.
     fn target_rect(&self, target: &crate::screencast::Target) -> Option<Rectangle<i32, Logical>> {
         match target {
-            crate::screencast::Target::Output(output) => self.space.output_geometry(output),
-            crate::screencast::Target::Window(id) => {
-                let view = self.views.get(*id)?;
-                self.space.element_geometry(&view.window)
+            crate::screencast::Target::Output(output) if self.cast_output_servable(output) => {
+                self.space.output_geometry(output)
             }
+            crate::screencast::Target::Output(_) => None,
+            crate::screencast::Target::Window(id) => self.window_capture_geometry(*id),
             crate::screencast::Target::AllOutputs => {
                 self.all_outputs_layout().map(|(union, _)| union)
             }
@@ -765,12 +827,14 @@ impl ViewportState {
         target: &crate::screencast::Target,
     ) -> Option<smithay::utils::Size<i32, smithay::utils::Physical>> {
         match target {
-            crate::screencast::Target::Output(output) => output
-                .current_mode()
-                .map(|mode| output.current_transform().transform_size(mode.size)),
+            crate::screencast::Target::Output(output) if self.cast_output_servable(output) => {
+                output
+                    .current_mode()
+                    .map(|mode| output.current_transform().transform_size(mode.size))
+            }
+            crate::screencast::Target::Output(_) => None,
             crate::screencast::Target::Window(id) => {
-                let view = self.views.get(*id)?;
-                let geometry = self.space.element_geometry(&view.window)?;
+                let geometry = self.window_capture_geometry(*id)?;
                 Some((geometry.size.w.max(1), geometry.size.h.max(1)).into())
             }
             crate::screencast::Target::AllOutputs => self.desk_size(),
@@ -835,11 +899,18 @@ impl ViewportState {
     /// composited on one of their frames and skipped on the rest. Without this
     /// a three-monitor desk composited the whole layout three times a frame.
     ///
-    /// The first in the space's order, which is stable for as long as the set
-    /// of monitors is: any one of them would do, and one that moved would mean
-    /// a frame missed or drawn twice each time it changed.
+    /// The first powered, enabled, non-sink in the space's order, which is
+    /// stable for as long as the set of monitors is: any one of them would do,
+    /// and one that moved would mean a frame missed or drawn twice each time
+    /// it changed. A powered-off first screen would never draw the desk, and
+    /// a mirror sink is unmapped, so neither is nominated — a desk whose
+    /// every screen is off has no nominator, and the share dims rather than
+    /// compositing a frame nobody's pass will carry.
     fn desk_capture_output(&self) -> Option<Output> {
-        self.space.outputs().next().cloned()
+        self.space
+            .outputs()
+            .find(|output| self.cast_output_servable(output))
+            .cloned()
     }
 
     /// Whether `output` is the one that serves a window's casts.
@@ -1060,6 +1131,25 @@ impl ViewportState {
             .unwrap_or(false)
     }
 
+    /// Whether `injection` only lifts something a remote end had pressed.
+    ///
+    /// The one kind of remote input a lock may still admit. A button-up, a
+    /// key-up, or a touch-up cannot put anything into the lock screen — it
+    /// can only stop a control staying down — so admitting it while locked
+    /// costs nothing and refusing it wedges the control until unlock.
+    /// Pointer motion, presses, axes, and touch-downs/motions do not
+    /// qualify: each of them moves or presses on the lock screen.
+    fn injection_is_release(injection: crate::screencast::remote::Injection) -> bool {
+        use crate::screencast::remote::Injection;
+        matches!(
+            injection,
+            Injection::PointerButton { pressed: false, .. }
+                | Injection::KeyboardKeycode { pressed: false, .. }
+                | Injection::KeyboardKeysym { pressed: false, .. }
+                | Injection::TouchUp { .. }
+        )
+    }
+
     /// Carry out what the portal asked for.
     pub fn handle_screencast(&mut self, message: crate::screencast::portal::Message) {
         use crate::screencast::portal::Message;
@@ -1077,6 +1167,13 @@ impl ViewportState {
             } => self.open_remote_picker(devices, types, reply),
             Message::Inject(injection) => {
                 if !self.locked {
+                    self.inject_remote(injection);
+                } else if Self::injection_is_release(injection) {
+                    // A release that arrives while locked is still let
+                    // through: it can only lift a button, key, or touch the
+                    // remote end pressed before the lock. Dropping it would
+                    // wedge that control down for the whole lock, which the
+                    // next unlock would hand straight back to the desktop.
                     self.inject_remote(injection);
                 }
             }

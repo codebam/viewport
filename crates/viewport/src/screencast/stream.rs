@@ -120,9 +120,27 @@ impl Layout {
 /// product would catch, and the packed product itself overflowed `u32` on a
 /// size a client could ask for. A wrong `size`/`stride` pair would be
 /// published to the PipeWire consumer, which then maps the wrong number of
-/// bytes.
+/// bytes. Also capped at [`MAX_SHARED_BYTES`]: a client-declared huge window
+/// must not pin gigabytes of GPU memory through the DMA-BUF path either.
 fn layout_size(stride: i32, height: u32) -> Option<u32> {
-    u32::try_from(stride).ok()?.checked_mul(height)
+    let size = u32::try_from(stride).ok()?.checked_mul(height)?;
+    if i64::from(size) > MAX_SHARED_BYTES {
+        return None;
+    }
+    Some(size)
+}
+
+/// Zero a dequeued buffer's first chunk so dropping it hands the consumer an
+/// empty frame rather than the previous frame's stale pixels. The chunk was
+/// pre-set to the full frame size at attach time, so every post-dequeue error
+/// path must clear it before the buffer drops back to PipeWire.
+///
+/// Generic over the data type so it never has to name the wrapper
+/// `pipewire-rs` keeps private; the caller passes a closure over one datum.
+fn zero_first_chunk<D>(datas: &mut [D], zero: impl FnOnce(&mut D)) {
+    if let Some(first) = datas.first_mut() {
+        zero(first);
+    }
 }
 
 /// Memory the compositor handed to PipeWire for one buffer.
@@ -306,25 +324,40 @@ impl Stream {
             size,
             layout: targets.first().and_then(Layout::of),
         };
+        // Snapshot the previous state so a failed offer/update can roll back
+        // instead of leaving `agreed` describing the new format against an
+        // old-format stream, and stamp the attempt either way so retries
+        // obey `SETTLE`. `replace` (rather than clone) keeps the old pool's
+        // buffers intact for the rollback without duplicating their handles.
         // Before the offer goes out: PipeWire may ask for buffers as soon as
         // the format is settled, and it asks on its own thread.
-        *crate::dbus_util::lock_unpoisoned(&self.pool) = targets;
+        let previous_pool =
+            std::mem::replace(&mut *crate::dbus_util::lock_unpoisoned(&self.pool), targets);
+        let previous_agreed = *crate::dbus_util::lock_unpoisoned(&self.agreed);
         *crate::dbus_util::lock_unpoisoned(&self.agreed) = agreed;
 
-        let described = offered_formats(agreed)?;
-        let mut params = described
-            .iter()
-            .map(|bytes| {
-                spa::pod::Pod::from_bytes(bytes)
-                    .ok_or_else(|| anyhow::anyhow!("the format description is not a valid pod"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        self.stream
-            .update_params(&mut params)
-            .map_err(|e| anyhow::anyhow!("offering a new format: {e}"))?;
+        let attempt = (|| {
+            let described = offered_formats(agreed)?;
+            let mut params = described
+                .iter()
+                .map(|bytes| {
+                    spa::pod::Pod::from_bytes(bytes)
+                        .ok_or_else(|| anyhow::anyhow!("the format description is not a valid pod"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.stream
+                .update_params(&mut params)
+                .map_err(|e| anyhow::anyhow!("offering a new format: {e}"))?;
+            Ok::<(), anyhow::Error>(())
+        })();
+        self.renegotiated = Some(std::time::Instant::now());
+        if let Err(error) = attempt {
+            *crate::dbus_util::lock_unpoisoned(&self.pool) = previous_pool;
+            *crate::dbus_util::lock_unpoisoned(&self.agreed) = previous_agreed;
+            return Err(error);
+        }
 
         self.size = size;
-        self.renegotiated = Some(std::time::Instant::now());
         tracing::info!("screencast: the source is {}x{} now", size.w, size.h);
         Ok(())
     }
@@ -375,16 +408,34 @@ impl Stream {
         let held = crate::dbus_util::lock_unpoisoned(&self.memory);
         let Some(Memory::Dma(target)) = held.get(&fd) else {
             tracing::warn!("screencast: a buffer on descriptor {fd} that was never handed out");
+            {
+                let chunk = data.chunk_mut();
+                *chunk.size_mut() = 0;
+                *chunk.stride_mut() = 0;
+                *chunk.offset_mut() = 0;
+            }
             return;
         };
         let Some(layout) = Layout::of(target) else {
             tracing::warn!("screencast: a target with no planes");
+            {
+                let chunk = data.chunk_mut();
+                *chunk.size_mut() = 0;
+                *chunk.stride_mut() = 0;
+                *chunk.offset_mut() = 0;
+            }
             return;
         };
 
         tracing::debug!("screencast: drawing into a buffer");
         if let Err(e) = fill(target) {
             tracing::warn!("screencast: {e}");
+            {
+                let chunk = data.chunk_mut();
+                *chunk.size_mut() = 0;
+                *chunk.stride_mut() = 0;
+                *chunk.offset_mut() = 0;
+            }
             return;
         }
 
@@ -435,6 +486,12 @@ impl Stream {
                 size.w,
                 size.h
             );
+            zero_first_chunk(buffer.datas_mut(), |data| {
+                let chunk = data.chunk_mut();
+                *chunk.size_mut() = 0;
+                *chunk.stride_mut() = 0;
+                *chunk.offset_mut() = 0;
+            });
             return;
         };
         let wanted = wanted as usize;
@@ -446,10 +503,16 @@ impl Stream {
             };
             let Some(destination) = data.data() else {
                 // A buffer the compositor cannot write into — a DMA-BUF, or
-                // one PipeWire did not map. Returning here leaves the chunk at
-                // zero, which a consumer reads as a frame of nothing: it
-                // connects, streams, and shows an empty picture.
+                // one PipeWire did not map. Zeroing the chunk before dropping
+                // makes the consumer see an empty frame rather than the
+                // previous frame's stale pixels.
                 tracing::warn!("screencast: a buffer that cannot be written to");
+                {
+                    let chunk = data.chunk_mut();
+                    *chunk.size_mut() = 0;
+                    *chunk.stride_mut() = 0;
+                    *chunk.offset_mut() = 0;
+                }
                 return;
             };
             if destination.len() < wanted || pixels.len() < wanted {
@@ -458,6 +521,12 @@ impl Stream {
                     pixels.len(),
                     destination.len()
                 );
+                {
+                    let chunk = data.chunk_mut();
+                    *chunk.size_mut() = 0;
+                    *chunk.stride_mut() = 0;
+                    *chunk.offset_mut() = 0;
+                }
                 return;
             }
             destination[..wanted].copy_from_slice(&pixels[..wanted]);
@@ -530,6 +599,12 @@ struct ArrivalInner {
     /// invalid node into it, which closes the cell behind itself: a `done`
     /// event landing afterwards finds it answered and stays quiet.
     node: Option<u32>,
+    /// Whether the refusal has already been claimed by `fail`. Once a claim
+    /// has been handed out, a second `fail` must return `false` rather than
+    /// telling a second caller the refusal is theirs to send. A node-less
+    /// daemon answer does not set this: the deadline's first `fail` after it
+    /// still claims exactly once.
+    claimed: bool,
     /// Promises to answer with the node, taken and fired the moment it
     /// exists. Usually one, always drained together — a second answer must
     /// not reach anybody however it arrives.
@@ -541,6 +616,7 @@ impl Arrival {
         Self {
             inner: Arc::new(std::sync::Mutex::new(ArrivalInner {
                 node: None,
+                claimed: false,
                 waiting: Vec::new(),
             })),
             node: Arc::new(std::sync::atomic::AtomicU32::new(INVALID_NODE)),
@@ -601,10 +677,14 @@ impl Arrival {
     /// arriving late from answering anybody twice.
     pub(crate) fn fail(&self) -> bool {
         let mut inner = crate::dbus_util::lock_unpoisoned(&self.inner);
+        if inner.claimed {
+            return false;
+        }
         match inner.node {
             Some(node) if node != INVALID_NODE => false,
             _ => {
                 inner.node = Some(INVALID_NODE);
+                inner.claimed = true;
                 true
             }
         }
@@ -621,6 +701,8 @@ impl Arrival {
             return;
         }
         inner.node = Some(node);
+        // A node-less answer is a failure the deadline still has to claim
+        // exactly once; it does not itself claim the refusal.
         self.node.store(node, std::sync::atomic::Ordering::Relaxed);
         let waiting = std::mem::take(&mut inner.waiting);
         drop(inner);
@@ -879,7 +961,22 @@ impl Pipewire {
                             ),
                         }
                     } else if allowed & (1 << spa::sys::SPA_DATA_MemFd) != 0 {
-                        attach_shared(data, size, &added);
+                        // Mirror the DMA-BUF branch's bound: `buffer_params`
+                        // only *requests* `BUFFERS`, so refuse further shared
+                        // buffers once that many MemFd buffers are attached.
+                        let shared = {
+                            let held = crate::dbus_util::lock_unpoisoned(&added);
+                            held.values()
+                                .filter(|memory| matches!(memory, Memory::Shared { .. }))
+                                .count()
+                        };
+                        if shared >= BUFFERS {
+                            tracing::warn!(
+                                "screencast: pipewire asked for more than {BUFFERS} shared buffers"
+                            );
+                        } else {
+                            attach_shared(data, size, &added);
+                        }
                     } else {
                         tracing::warn!("screencast: pipewire wants memory of kind {allowed}");
                     }
@@ -1254,11 +1351,21 @@ fn buffer_params(size: Size<i32, Physical>, dmabuf: Option<Layout>) -> anyhow::R
     // otherwise. Telling a consumer the packed width for a buffer the driver
     // padded is a picture that shears further with every row.
     let (stride, total) = match dmabuf {
-        Some(layout) => (
-            layout.stride,
-            i32::try_from(layout.size)
-                .map_err(|_| anyhow::anyhow!("a stream buffer larger than i32"))?,
-        ),
+        Some(layout) => {
+            // Same byte bound as the shared-memory path: a client-declared
+            // huge window must not pin gigabytes of GPU memory per buffer.
+            if i64::from(layout.size) > MAX_SHARED_BYTES {
+                anyhow::bail!(
+                    "a stream buffer of {} bytes is larger than this will allocate",
+                    layout.size
+                );
+            }
+            (
+                layout.stride,
+                i32::try_from(layout.size)
+                    .map_err(|_| anyhow::anyhow!("a stream buffer larger than i32"))?,
+            )
+        }
         None => {
             // Wide, checked and bounded by the same limit the allocation
             // uses.
@@ -1548,14 +1655,14 @@ mod tests {
 
         assert!(heard.lock().unwrap().is_empty());
         assert_eq!(arrival.status(), Arrived::Never);
-        // And the refusal is still owed: the success never left, so the
-        // deadline that claimed it is the one that has to send it.
-        assert!(arrival.fail());
+        // And the refusal is claimed exactly once: a second `fail` must not
+        // tell another caller the refusal is theirs to send.
+        assert!(!arrival.fail());
     }
 
     /// A daemon that answers without a node has failed the share in its own
     /// way. Nobody is told from here — the promises are success-only — and
-    /// the refusal stays the deadline's to deliver.
+    /// the refusal stays the deadline's to deliver, exactly once.
     #[test]
     fn a_daemon_that_answers_without_a_node_says_nothing_here() {
         let arrival = Arrival::new();
@@ -1566,6 +1673,7 @@ mod tests {
         assert!(heard.lock().unwrap().is_empty());
         assert_eq!(arrival.status(), Arrived::Never);
         assert!(arrival.fail());
+        assert!(!arrival.fail());
     }
 
     /// But a stream that succeeded first owes nothing to the deadline: its
@@ -1608,5 +1716,17 @@ mod tests {
         // The largest stride times three does overflow `u32`, and is refused
         // rather than wrapped.
         assert_eq!(layout_size(i32::MAX, 3), None);
+        // Past the shared-memory byte cap the DMA-BUF path is refused too:
+        // a huge client-declared window must not pin gigabytes per buffer.
+        assert_eq!(layout_size(1 << 20, 1024), None);
+        // Saturating the published parameters at the same cap, not only at
+        // `i32` convertibility.
+        let huge = Layout {
+            modifier: 0,
+            stride: 1 << 20,
+            offset: 0,
+            size: (1 << 20) * 1024,
+        };
+        assert!(buffer_params(size(), Some(huge)).is_err());
     }
 }

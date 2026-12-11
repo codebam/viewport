@@ -437,14 +437,39 @@ impl RemoteDesktop {
         //
         // Out of the lock before anything is awaited, for the same reason as
         // on the screen-share side.
-        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
-            .sessions
-            .insert(
+        //
+        // The cap is checked under the same lock, before the insert: a
+        // handle that is being *replaced* does not grow the table, so it is
+        // checked only when the path is new. Refusing past it is a
+        // `RESPONSE_FAILED`, as a session the frontend cannot have is a
+        // failure and not a person saying no.
+        let displaced = {
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
+            let replacing = shared.sessions.contains_key(&path);
+            let remote_count = shared
+                .sessions
+                .values()
+                .filter(|session| session.remote)
+                .count();
+            if !replacing && remote_count >= MAX_REMOTE_SESSIONS {
+                tracing::warn!(
+                    "remote desktop: refusing session {path} — {remote_count} remote \
+                     sessions already exist, which is the ceiling"
+                );
+                return (RESPONSE_FAILED, HashMap::new());
+            }
+            shared.sessions.insert(
                 path.clone(),
                 super::portal::Session::new(app_id, owner, true),
-            );
+            )
+        };
         if let Some(displaced) = displaced {
             release_session(&displaced, &path, &self.sender);
+            // The clipboard transfers the displaced row held go with it:
+            // `release_session` stops the stream and the EI socket but has
+            // no handle to the `Transfers` table, so this forgets the
+            // displaced session's outstanding/writing entries here.
+            forget_clipboard_session(&path);
             // And the old object off the bus, so the new one can take the
             // path: publishing over an interface that is already there is
             // quietly refused, and a Close from the frontend would then be
@@ -466,6 +491,21 @@ impl RemoteDesktop {
         };
         if let Err(e) = server.at(&path, session).await {
             tracing::warn!("could not publish a remote desktop session: {e}");
+            // A row with no `SessionObject` is one nothing can Close: the
+            // frontend closes a session through that object, so the row —
+            // and any stream, EI socket or clipboard claim it later acquires
+            // — would persist until the frontend dies. Take it back out and
+            // release it, exactly as a displaced row is released, and answer
+            // failure: reporting success for a session that cannot be closed
+            // is the leak this exists to stop.
+            let removed = crate::dbus_util::lock_unpoisoned(&self.sessions)
+                .sessions
+                .remove(&path);
+            if let Some(removed_row) = removed {
+                release_session(&removed_row, &path, &self.sender);
+                forget_clipboard_session(&path);
+            }
+            return (RESPONSE_FAILED, HashMap::new());
         }
         (RESPONSE_SUCCESS, HashMap::new())
     }
@@ -503,6 +543,19 @@ impl RemoteDesktop {
             tracing::warn!("remote desktop: select devices for a session that does not exist");
             return (RESPONSE_FAILED, HashMap::new());
         };
+        // The mirror of `ScreenCast.start`'s refusal of a remote session:
+        // a session another interface created is finished on that
+        // interface. Mutating its wanted devices here would let a plain
+        // screen share become a keyboard grant through the back door —
+        // the chooser would still be shown, which is why this is worth
+        // refusing rather than merely noting.
+        if !session.remote {
+            tracing::warn!(
+                "remote desktop: refusing to select devices for {path} — \
+                 it is not a remote-desktop session"
+            );
+            return (RESPONSE_FAILED, HashMap::new());
+        }
         tracing::debug!("remote desktop: select devices {wanted} for {path}");
         session.wanted_devices = wanted;
         (RESPONSE_SUCCESS, HashMap::new())
@@ -525,6 +578,18 @@ impl RemoteDesktop {
         let (devices, types, clipboard) = {
             let shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
             match shared.sessions.get(&path) {
+                // The mirror of `ScreenCast.start`'s refusal: a session a
+                // plain share created must not be silently converted into
+                // a keyboard grant through this interface. The chooser
+                // would still be shown, so this is a refusal worth making
+                // rather than a shape worth allowing.
+                Some(session) if !session.remote => {
+                    tracing::warn!(
+                        "remote desktop: refusing to start {path} — \
+                         it is not a remote-desktop session"
+                    );
+                    return (RESPONSE_FAILED, HashMap::new());
+                }
                 // One Start per session, as on the screen-share side: a
                 // second would create another stream and overwrite the node
                 // the first is stopped by, so the grant would outlive the
@@ -965,6 +1030,23 @@ impl RemoteDesktop {
     }
 }
 
+/// How many remote-desktop sessions may exist at once.
+///
+/// One table holds every portal conversation — screen shares, remote
+/// desktops and input captures — and a frontend that never Closes one
+/// leaves its row here until the frontend dies. That is the ordinary
+/// case for a crashed frontend, which `watch_frontend` does clean up;
+/// it is not a reason to let a well-behaved frontend accumulate
+/// unbounded rows, each of which also holds a published `SessionObject`
+/// on the bus. `REMEMBERED_LIMIT` (32) is the ceiling the remember-me
+/// table already applies to the same kind of unbounded growth; the
+/// remote-desktop table takes the same number, and a new session past
+/// it is refused with `RESPONSE_FAILED`, which the frontend shows as a
+/// failure rather than as a person saying no. The count is over
+/// `remote` rows only: a plain share or an input-capture session is
+/// not this interface's to refuse.
+const MAX_REMOTE_SESSIONS: usize = 32;
+
 /// How many remote clipboard reads may be blocked at once.
 ///
 /// The same ceiling the local clipboard uses (`clipboard::MAX_THREADS`): a
@@ -1102,6 +1184,71 @@ impl Transfers {
             .retain(|_, transfer| transfer.session != *session);
         self.writing.retain(|_, writer| writer != session);
         self.owners.remove(session).is_some()
+    }
+
+    /// Forget a session that is gone entirely: its outstanding and
+    /// writing transfers and its ownership, in one step.
+    ///
+    /// `released` is the same cleanup for a session that gave the
+    /// selection up; this is it for a session that left — Close,
+    /// displacement, frontend death. Called from the same places
+    /// `release_session` runs, so a dead session's transfers do not
+    /// outlive it in `owners` — which otherwise grows one entry per
+    /// distinct session path for the life of the process — and an
+    /// unanswered transfer cannot keep `clipboard_owner` set forever.
+    /// True when the session was still an owner, so a
+    /// `SelectionOwnerChanged` false is owed.
+    fn forget(&mut self, session: &OwnedObjectPath) -> bool {
+        self.released(session)
+    }
+
+    /// Roll back a write that was answered but whose reader thread could
+    /// not be started.
+    ///
+    /// `selection_write` inserts into `writing` via [`Self::answered`]
+    /// before spawning the reader; a spawn failure used to leave the
+    /// serial in `writing`/`written_by` permanently, with no thread that
+    /// would ever call [`Self::completed`] to clear it. Removing the
+    /// `writing` entry is the whole rollback — the transfer is spent,
+    /// and `owners` still names it so a later completion via the normal
+    /// path is not confused with this one.
+    fn rollback_write(&mut self, session: &OwnedObjectPath, serial: u32) {
+        if self.writing.get(&serial) == Some(session) {
+            self.writing.remove(&serial);
+        }
+    }
+
+    /// Drop outstanding transfers older than `ttl`, and clear the
+    /// ownership of any session whose only transfer expired with them.
+    ///
+    /// The expiry in [`Self::answered`] is lazy — it runs only when the
+    /// serial is answered — so an unanswered `SelectionTransfer` whose
+    /// session never writes leaves `clipboard_owner` set forever.
+    /// Called on each new `SetSelection` (the one moment a stale owner
+    /// would otherwise be read back), it reaps those here. Returns the
+    /// sessions that gave the selection back by expiring, so the caller
+    /// can tell the frontend.
+    fn reap_expired(
+        &mut self,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> Vec<OwnedObjectPath> {
+        let mut expired: Vec<OwnedObjectPath> = Vec::new();
+        let stale: Vec<u32> = self
+            .outstanding
+            .iter()
+            .filter(|(_, transfer)| now.saturating_duration_since(transfer.sent) > ttl)
+            .map(|(serial, _)| *serial)
+            .collect();
+        for serial in stale {
+            if let Some(transfer) = self.outstanding.remove(&serial) {
+                if self.owners.get(&transfer.session) == Some(&serial) {
+                    self.owners.remove(&transfer.session);
+                    expired.push(transfer.session);
+                }
+            }
+        }
+        expired
     }
 }
 
@@ -1419,6 +1566,29 @@ fn take_remote_ownership(
     claimed
 }
 
+/// Forget a session's clipboard transfers on behalf of whoever tore
+/// the session down.
+///
+/// `release_session` in `portal.rs` is where every teardown goes — Close,
+/// displacement, frontend death — but it has no handle to the `Transfers`
+/// table, which lives here beside the `Clipboard` object. The bridge
+/// below (`CLIPBOARD_BRIDGE`) is the same shared table
+/// `local_selection_changed` already reaches from the compositor thread,
+/// so a teardown that forgets here and a local copy that forgets there
+/// clear the same state. Called from `RemoteDesktop::create_session`'s
+/// displacement and publish-failure paths — the teardown paths inside
+/// this file — and a no-op when no `Clipboard` object was ever built,
+/// which is the case where no session can hold a transfer.
+///
+/// Returns whether the session was still an owner, for a caller that
+/// owes a `SelectionOwnerChanged` false.
+pub(crate) fn forget_clipboard_session(path: &OwnedObjectPath) -> bool {
+    let Some(bridge) = CLIPBOARD_BRIDGE.get() else {
+        return false;
+    };
+    crate::dbus_util::lock_unpoisoned(&bridge.transfers).forget(path)
+}
+
 /// The `org.freedesktop.impl.portal.Clipboard` object.
 ///
 /// A session created by RemoteDesktop or InputCapture asks for clipboard
@@ -1547,13 +1717,32 @@ impl Clipboard {
         // Both are dropped before anything is awaited.
         let (stored, transfer, released) = {
             let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
+            // Reap transfers nobody answered before ruling on this session:
+            // the expiry in `answered` is lazy, so an unanswered
+            // `SelectionTransfer` left `clipboard_owner` set forever.
+            // Done before the session row is borrowed, so clearing each
+            // expired session's claim is a fresh borrow each time.
+            let mut transfers = crate::dbus_util::lock_unpoisoned(&self.transfers);
+            let expired = transfers.reap_expired(std::time::Instant::now(), CLIPBOARD_TRANSFER);
+            let expired_this = expired.iter().any(|gone| gone == &path);
+            for gone in &expired {
+                if gone != &path {
+                    if let Some(other) = shared.sessions.get_mut(gone) {
+                        other.clipboard_owner = false;
+                    }
+                }
+            }
+            if expired_this {
+                if let Some(stale) = shared.sessions.get_mut(&path) {
+                    stale.clipboard_owner = false;
+                }
+            }
             let Some(session) = shared.sessions.get_mut(&path) else {
                 return;
             };
             if !session.clipboard_granted {
                 return;
             }
-            let mut transfers = crate::dbus_util::lock_unpoisoned(&self.transfers);
             if mimes.is_empty() {
                 // A session advertising no types is giving the selection up,
                 // not claiming one with nothing to offer. The local side has
@@ -1733,7 +1922,7 @@ impl Clipboard {
         let context = ClipboardReaderContext {
             sessions: self.sessions.clone(),
             transfers: self.transfers.clone(),
-            path,
+            path: path.clone(),
             serial,
             server: server.clone(),
         };
@@ -1746,6 +1935,10 @@ impl Clipboard {
             })
         {
             tracing::warn!("clipboard: could not start a reader: {e}");
+            // `answered` already inserted this serial into `writing`; nothing
+            // would ever clear it now, since the thread that calls
+            // `completed` never started. Roll it back.
+            crate::dbus_util::lock_unpoisoned(&self.transfers).rollback_write(&path, serial);
             return Err(zbus::fdo::Error::Failed(
                 "could not start a reader".to_owned(),
             ));
@@ -2504,5 +2697,48 @@ mod tests {
         assert!(selection_still_local(&sessions, &quiet));
         assert!(!selection_still_local(&sessions, &claimed));
         assert!(!selection_still_local(&sessions, &gone));
+    }
+
+    /// A session that left takes its transfers with it, and a write whose
+    /// reader never started leaves nothing behind.
+    #[test]
+    fn a_forgotten_session_and_a_failed_reader_leave_no_transfer() {
+        let mut transfers = Transfers::default();
+        let session = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session")
+            .expect("a valid object path");
+        let start = std::time::Instant::now();
+        transfers.requested(&session, 21, start);
+        assert_eq!(
+            transfers.answered(&session, 21, start, CLIPBOARD_TRANSFER),
+            TransferAnswer::Ready
+        );
+        assert!(transfers.written_by(&session, 21));
+        // The reader thread could not be spawned: roll the `writing`
+        // entry back, so `written_by` does not claim a write in flight
+        // that no thread will ever complete.
+        transfers.rollback_write(&session, 21);
+        assert!(!transfers.written_by(&session, 21));
+        assert!(
+            transfers.forget(&session),
+            "the session was still the owner when it left"
+        );
+        assert!(
+            !transfers.forget(&session),
+            "forgetting a gone session is not a second release"
+        );
+
+        // An unanswered transfer reaped by age gives the selection back
+        // without the session ever being asked.
+        transfers.requested(&session, 22, start);
+        let late = start + CLIPBOARD_TRANSFER + std::time::Duration::from_millis(1);
+        assert_eq!(
+            transfers.reap_expired(late, CLIPBOARD_TRANSFER),
+            vec![session.clone()]
+        );
+        assert_eq!(
+            transfers.answered(&session, 22, start, CLIPBOARD_TRANSFER),
+            TransferAnswer::Unknown,
+            "a reaped serial is gone, not answerable late"
+        );
     }
 }
