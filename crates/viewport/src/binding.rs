@@ -390,6 +390,19 @@ impl Modifiers {
 /// which keeps `Mod4+Shift+plus` unambiguous — splitting on every `+` would
 /// leave an empty key name.
 pub fn parse(spec: &str) -> Option<Binding> {
+    match parse_inner(spec) {
+        Some(binding) => Some(binding),
+        None => {
+            // A typo in a config file otherwise drops the binding with no
+            // diagnostic — including an escape-hatch or lock-survival chord
+            // the user may be relying on.
+            tracing::warn!("ignoring invalid binding spec {spec:?}");
+            None
+        }
+    }
+}
+
+fn parse_inner(spec: &str) -> Option<Binding> {
     let (chord, action) = spec.split_once('=')?;
     let action = action.trim();
     if chord.is_empty() || action.is_empty() {
@@ -416,7 +429,24 @@ pub fn parse(spec: &str) -> Option<Binding> {
 }
 
 /// Parse a chord with no action, as `bind.add` sends it.
+///
+/// Bounded, like the runtime-binding cap in `apply.rs`: a multi-MB config
+/// could otherwise carry ~100k `device:` prefixes and make every keystroke a
+/// linear scan of its own.
 pub fn parse_chord(chord: &str) -> Option<Binding> {
+    /// Longest chord text worth walking. A real chord — flags, modifiers and
+    /// one key — is well under this; the bound only refuses a spec built to
+    /// be scanned rather than read.
+    const MAX_CHORD_LEN: usize = 1024;
+    /// Longest single device name in a `device:` prefix.
+    const MAX_DEVICE_NAME_LEN: usize = 256;
+    /// Most `device:` prefixes one chord may carry.
+    const MAX_DEVICE_FILTERS: usize = 32;
+
+    if chord.len() > MAX_CHORD_LEN {
+        return None;
+    }
+
     let mut modifiers = Modifiers::default();
     let mut locked = false;
     let mut release = false;
@@ -445,7 +475,7 @@ pub fn parse_chord(chord: &str) -> Option<Binding> {
                 Some(excluded) => (false, excluded),
                 None => (true, dev),
             };
-            if dev_name.is_empty() {
+            if dev_name.is_empty() || dev_name.len() > MAX_DEVICE_NAME_LEN {
                 return None;
             }
             let filter = device.get_or_insert(DeviceFilter {
@@ -453,6 +483,9 @@ pub fn parse_chord(chord: &str) -> Option<Binding> {
                 names: Vec::new(),
             });
             filter.inclusive = inclusive;
+            if filter.names.len() >= MAX_DEVICE_FILTERS {
+                return None;
+            }
             filter.names.push(dev_name.to_owned());
             rest = remainder;
             if rest.is_empty() {
@@ -1157,21 +1190,79 @@ pub fn find_wheel<'a>(
 /// earlier in the list — leave it unreachable. The same test `match_binding`
 /// makes, written once.
 fn shadows(earlier: &Binding, binding: &Binding) -> bool {
-    earlier.locked == binding.locked
+    // Locked is asymmetric, like the matcher's `(!locked || binding.locked)`:
+    // a `locked+` binding matches in *both* states and so shadows a plain
+    // later one, while a plain earlier one never shadows a locked later one
+    // (the later still fires while locked).
+    (earlier.locked || !binding.locked)
         && earlier.release == binding.release
         && (earlier.universal || earlier.mode == binding.mode)
         && (earlier.ignore_mods || earlier.modifiers == binding.modifiers)
-        // An escape-hatch flag the earlier binding lacks is a reach the
-        // later one has that this one does not: it fires where the earlier
-        // is forwarded, so the later is not shadowed.
-        && (earlier.dont_inhibit || !binding.dont_inhibit)
-        && (earlier.allow_input_capture || !binding.allow_input_capture)
+        // Escape-hatch flags are deliberately *not* reach here: the runtime
+        // gates inspect only the first match
+        // (`is_some_and(|b| b.dont_inhibit)` in `input.rs`,
+        // `allow_input_capture` likewise), so a hatch flag on the later
+        // binding buys it nothing — the plain one in front is what both
+        // gates read. Counting the later one as reachable left
+        // `guarantee_an_exit` reporting a way out that no state reaches.
         && earlier.keysym == binding.keysym
         && earlier.button.is_none()
         && earlier.wheel.is_none()
+        // `device:` restricts the earlier binding to named devices; it does
+        // not shadow an unrestricted later one, which still fires elsewhere.
+        && device_shadows(earlier, binding)
+}
+
+/// Whether `earlier`'s device filter covers every device `binding`'s does.
+///
+/// Mirrors [`find_binding`]'s `binding.device … .matches(device)`: no filter
+/// covers everything, an exclusion covers another exclusion naming a subset,
+/// and an inclusion covers only a `binding` filter naming the same devices.
+/// Anything else leaves a device the later binding still matches.
+fn device_shadows(earlier: &Binding, binding: &Binding) -> bool {
+    match (&earlier.device, &binding.device) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(earlier), Some(binding)) => {
+            if earlier.inclusive {
+                binding.inclusive
+                    && binding
+                        .names
+                        .iter()
+                        .all(|name| earlier.names.contains(name))
+            } else if binding.inclusive {
+                // An exclusion covers an inclusion that excludes none of the
+                // included devices.
+                binding
+                    .names
+                    .iter()
+                    .all(|name| !earlier.names.contains(name))
+            } else {
+                // Both exclusions: the earlier covers the later when it
+                // excludes at least everything the later excludes.
+                binding
+                    .names
+                    .iter()
+                    .all(|name| earlier.names.contains(name))
+            }
+        }
+    }
 }
 
 pub fn guarantee_an_exit(bindings: &mut Vec<Binding>) {
+    // Bounded like the runtime-binding cap in `apply.rs`: the config path
+    // builds one `Vec` — overrides, then `binds` or the defaults — and this
+    // is the last gate before it is walked on every keystroke. The front of
+    // the list is what matches first, so truncation keeps what reaches.
+    const MAX_BINDINGS: usize = 1024;
+    if bindings.len() > MAX_BINDINGS {
+        tracing::warn!(
+            "keeping the first {MAX_BINDINGS} of {} bindings; the rest are dropped",
+            bindings.len()
+        );
+        bindings.truncate(MAX_BINDINGS);
+    }
+
     // Reachable, not merely present. Bindings are matched first-wins and
     // `binds_override` is pushed in *front* of the defaults, so
     // `{"binds_override": {"Mod4+Shift+e": null}}` leaves the default exit in
@@ -2346,19 +2437,45 @@ mod exit_tests {
     }
 
     #[test]
-    fn an_escape_hatch_binding_is_not_shadowed_by_a_plain_one() {
-        // The exit behind a plain binding is still reachable where the
-        // plain one is forwarded — under an inhibitor, or under capture —
-        // so it does not count as shadowed.
+    fn an_escape_hatch_binding_is_shadowed_by_a_plain_one() {
+        // `shadows` models the matcher, which is first-match: the runtime
+        // gates read only the first match's hatch flag
+        // (`is_some_and(|b| b.dont_inhibit)` in `input.rs`,
+        // `allow_input_capture` likewise), so a hatch flag on the binding
+        // behind a plain one buys it nothing — it is unreachable in every
+        // state, and counting it as reachable left `guarantee_an_exit`
+        // reporting a way out no key reaches.
         let plain = parse("Mod4+q=none").unwrap();
         let dont_inhibit = parse("dont_inhibit+Mod4+q=exit").unwrap();
-        assert!(!shadows(&plain, &dont_inhibit));
+        assert!(shadows(&plain, &dont_inhibit));
         let capture = parse("allow_input_capture+Mod4+q=exit").unwrap();
-        assert!(!shadows(&plain, &capture));
-        // And the plainer reading the other way: a hatch in front does
-        // shadow a plain one behind it.
+        assert!(shadows(&plain, &capture));
+        // And the other way, a hatch in front shadows a plain one behind it.
         assert!(shadows(&dont_inhibit, &plain));
         assert!(shadows(&capture, &plain));
+    }
+
+    #[test]
+    fn a_locked_binding_shadows_a_plain_one_but_not_the_reverse() {
+        // The matcher's `(!locked || binding.locked)` is asymmetric: a
+        // `locked+` binding matches in both states and so shadows a plain
+        // later one on the same chord, while a plain earlier one leaves the
+        // locked later one reachable on the lock screen.
+        let locked = parse("locked+Mod4+q=shell anything").unwrap();
+        let plain = parse("Mod4+q=exit").unwrap();
+        assert!(shadows(&locked, &plain));
+        assert!(!shadows(&plain, &locked));
+    }
+
+    #[test]
+    fn a_device_restricted_binding_does_not_shadow_an_unrestricted_one() {
+        // `device:` limits the earlier binding to named devices; the later
+        // unrestricted one still fires everywhere else.
+        let restricted = parse("device:Game Keyboard+Mod4+q=none").unwrap();
+        let plain = parse("Mod4+q=exit").unwrap();
+        assert!(!shadows(&restricted, &plain));
+        // The other way it is coverage: no filter shadows every filter.
+        assert!(shadows(&plain, &restricted));
     }
 
     #[test]

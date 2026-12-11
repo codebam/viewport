@@ -55,15 +55,37 @@ impl ViewportState {
         // Captured before the call rather than read in the closure: `input`
         // borrows this state mutably.
         let locked = self.locked;
+        let picker_open = self.picker.is_some();
         let action = keyboard.input::<Option<Action>, _>(
             self,
             code,
             state_bit,
             serial,
             time,
-            move |_, modifiers, handle| {
+            move |state, modifiers, handle| {
+                let keysym = handle.modified_sym();
+                let unmodified_sym = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(keysym);
                 if !pressed {
+                    // The release half, paired exactly as the physical
+                    // path pairs it: a press the compositor intercepted
+                    // (a shortcut under lock, or anything while the
+                    // picker is up) was recorded in `suppressed_keys`,
+                    // so its release is swallowed rather than forwarded
+                    // to a client that never saw the press.
+                    if take_suppressed(&mut state.suppressed_keys, unmodified_sym) {
+                        return FilterResult::Intercept(Some(Action::Swallow));
+                    }
                     return FilterResult::Forward;
+                }
+                // The chooser owns the keyboard while it is up, by the
+                // same rule as the physical path: a keystroke that fell
+                // through would go to whatever was focused before the
+                // share was asked for. Recorded so the release is
+                // swallowed too. This precedes the shortcut table, as
+                // there.
+                if picker_open {
+                    state.suppressed_keys.push(unmodified_sym);
+                    return FilterResult::Intercept(Some(Action::Swallow));
                 }
                 match shortcut(modifiers, handle.modified_sym()) {
                     // A VT switch is the session's, even behind a lock. Every
@@ -72,7 +94,14 @@ impl ViewportState {
                     Some(action) if locked && !matches!(&action, Action::SwitchVt(_)) => {
                         FilterResult::Forward
                     }
-                    Some(action) => FilterResult::Intercept(Some(action)),
+                    Some(action) => {
+                        // Remembered so the release is swallowed too;
+                        // a client that saw only the release would think
+                        // the key was stuck — the same pairing the
+                        // physical path keeps.
+                        state.suppressed_keys.push(unmodified_sym);
+                        FilterResult::Intercept(Some(action))
+                    }
                     None => FilterResult::Forward,
                 }
             },
@@ -531,10 +560,23 @@ impl ViewportState {
         // answer nothing reads. In the build that does have a page,
         // `shell_is_up` runs first so the test only happens when a page could
         // actually receive the scroll.
+        //
+        // While locked, neither leg fires unless the lock is the shell's
+        // own and it is drawing: `surface_under` returns `None` under an
+        // external locker, and forwarding on that alone sent scrolls to the
+        // shell page behind the locker (and to whatever pointer focus a
+        // stale focus still named). The physical axis path gates the shell
+        // leg the same way; here both legs take the gate.
+        let shell_may_receive =
+            !self.locked || (self.lock_owned_by_shell && self.lock_screen_is_drawing());
+        if !shell_may_receive {
+            return;
+        }
+        let under = self.surface_under(pointer.current_location());
         #[cfg(feature = "wpe")]
         {
             let at = pointer.current_location();
-            if self.shell_is_up() && self.surface_under(at).is_none() {
+            if self.shell_is_up() && under.is_none() {
                 // The shell reads this as "precise": a scroll worth animating
                 // rather than one to step a page at a time. That is a property
                 // of being continuous, not of being a finger — a remote
@@ -549,6 +591,7 @@ impl ViewportState {
                 );
             }
         }
+        let _ = under;
         pointer.axis(self, frame);
         pointer.frame(self);
         self.cursor_activity();

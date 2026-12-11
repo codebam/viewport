@@ -4,12 +4,12 @@
 // and touch/tip focus routing.
 
 use smithay::backend::input::{InputBackend, InputTime};
-use smithay::input::pointer::MotionEvent;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait as _};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER};
 
 use crate::state::ViewportState;
+use crate::views::NO_VIEW;
 
 impl ViewportState {
     /// A tablet pen's axis state: position, pressure, tilt.
@@ -29,18 +29,12 @@ impl ViewportState {
 
         // The pointer moves too: a tablet is also how the cursor gets
         // around, and a client with no tablet support still sees it.
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.motion(
-                self,
-                under.clone(),
-                &MotionEvent {
-                    location: position,
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-            pointer.frame(self);
-        }
+        // Through `pointer_absolute_to` like every other absolute path,
+        // so a pen is subject to the same lock, confinement, clamping
+        // and drag tracking as a mouse — a raw `pointer.motion` here
+        // handed absolute positions to a client that had locked the
+        // pointer, and moved the cursor while the session was locked.
+        self.pointer_absolute_to(position, time);
 
         if let Some(tool) = tool {
             tool.axis(self, axis_frame(&event));
@@ -282,6 +276,9 @@ impl ViewportState {
         position: Point<f64, Logical>,
         time: InputTime,
     ) {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -315,6 +312,9 @@ impl ViewportState {
         position: Point<f64, Logical>,
         time: InputTime,
     ) {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -362,13 +362,32 @@ impl ViewportState {
         // an X11 window focused as a bare surface gets `wl_keyboard.enter`
         // and no `SetInputFocus`, so the X server stays at `PointerRoot` and
         // the window is never told it has the keyboard.
+        //
+        // The view is resolved through the owning root surface, so a popup
+        // focuses its parent window. A surface with no view — a layer
+        // surface, the lock screen — resolves to `NO_VIEW`: the actual
+        // keyboard focus still lands on the surface itself, but the
+        // compositor's `focused` must follow it, or Close bindings, rule
+        // confinement and xdg activation keep acting on the stale window.
+        // `notify_focus` activates the view and tells the shell; called
+        // unconditionally so a repeated tap on the already-focused window
+        // still re-sends through `activate_view` as the click path can.
+        let owning_root = crate::handlers::compositor::owning_root_surface(surface);
         let root = crate::handlers::compositor::root_surface(surface);
-        let focus = self
+        let view = self
             .views
-            .find_by_surface(&root)
+            .find_by_surface(&owning_root)
+            .or_else(|| self.views.find_by_surface(&root));
+        let focus = view
             .and_then(|view| crate::keyboard_focus::KeyboardFocus::for_window(&view.window))
             .unwrap_or_else(|| surface.clone().into());
+        let id = view.map(|view| view.id).unwrap_or(NO_VIEW);
+        if let Some(window) = view.map(|view| view.window.clone()) {
+            self.space.raise_element(&window, false);
+            self.restack();
+        }
         keyboard.set_focus(self, Some(focus), serial);
+        self.notify_focus(id);
     }
 }
 

@@ -110,24 +110,81 @@ const STDERR_LINES: usize = 20;
 /// whatever it was doing — which would turn a chatty application into a hung
 /// one.
 fn log_stderr(command: &str, stderr: std::process::ChildStderr) {
-    use std::io::BufRead as _;
+    use std::io::Read as _;
 
+    // Raw bytes in fixed chunks with a capped line buffer, never
+    // `BufReader::lines()`: that accumulated one whole `String` per line
+    // before `log_text` truncated it, so newline-free output (a progress
+    // bar overwriting itself with `\r`) grew compositor memory without
+    // bound for the child's lifetime. Lossy-decode each chunk rather
+    // than breaking on invalid UTF-8: `lines()` reported that as an
+    // error, the drain loop broke, the pipe reader was dropped, and a
+    // chatty child blocked or died on SIGPIPE — the opposite of the
+    // reading-past-the-cap contract above.
+    const CHUNK: usize = 8 * 1024;
+    // One arrive's worth of bytes beyond the characters `log_text`
+    // keeps; a longer run is discarded to the next newline instead of
+    // being buffered.
+    const LINE_CAP: usize = LOG_TEXT_CHARS * 4 + CHUNK;
+
+    let mut reader = stderr;
+    let mut buf = [0u8; CHUNK];
+    let mut line: Vec<u8> = Vec::with_capacity(LINE_CAP);
+    let mut discarding = false;
     let mut lines = 0usize;
     let mut suppressed = 0usize;
-    for line in std::io::BufReader::new(stderr).lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+
+    let emit = |line: &[u8], lines: &mut usize, suppressed: &mut usize| {
+        let text = String::from_utf8_lossy(line);
+        if text.trim().is_empty() {
+            return;
         }
-        if lines < STDERR_LINES {
-            lines += 1;
-            tracing::warn!("{command}: {}", log_text(&line));
-            if lines == STDERR_LINES {
+        if *lines < STDERR_LINES {
+            *lines += 1;
+            tracing::warn!("{command}: {}", log_text(&text));
+            if *lines == STDERR_LINES {
                 tracing::warn!("{command}: further output is not logged");
             }
         } else {
-            suppressed += 1;
+            *suppressed += 1;
         }
+    };
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &byte in &buf[..n] {
+                    if discarding {
+                        if byte == b'\n' {
+                            discarding = false;
+                            emit(&line, &mut lines, &mut suppressed);
+                            line.clear();
+                        }
+                        continue;
+                    }
+                    if byte == b'\n' {
+                        emit(&line, &mut lines, &mut suppressed);
+                        line.clear();
+                    } else if line.len() >= LINE_CAP {
+                        // The line is longer than anything `log_text`
+                        // would keep: emit what is buffered and drop
+                        // the rest of it, so the buffer stays bounded
+                        // however long the child writes without `\n`.
+                        emit(&line, &mut lines, &mut suppressed);
+                        line.clear();
+                        discarding = true;
+                    } else {
+                        line.push(byte);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !line.is_empty() || discarding {
+        emit(&line, &mut lines, &mut suppressed);
     }
     if suppressed > 0 {
         tracing::debug!("{command}: {suppressed} more lines went unlogged");

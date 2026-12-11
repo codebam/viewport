@@ -17,7 +17,7 @@ const PINCH_OUT_THRESHOLD: f64 = 1.2;
 const PINCH_IN_THRESHOLD: f64 = 0.8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GestureKind {
+pub enum GestureKind {
     Swipe,
     Pinch,
 }
@@ -62,6 +62,13 @@ pub enum GestureState {
         dy: f64,
         scale: f64,
         rotation: f64,
+    },
+    /// A captured sequence cancelled mid-flight (lock taken, device
+    /// removed): its trailing update/end must not reach a client, so the
+    /// tombstone swallows everything for its kind until the matching end
+    /// arrives and clears it.
+    Tombstoned {
+        kind: GestureKind,
     },
 }
 
@@ -179,7 +186,9 @@ fn finish_gesture(
             };
             (GestureKind::Pinch, fingers, direction)
         }
-        GestureState::LiveSwipe { .. } | GestureState::LivePinch { .. } => return None,
+        GestureState::LiveSwipe { .. }
+        | GestureState::LivePinch { .. }
+        | GestureState::Tombstoned { .. } => return None,
     };
     bindings
         .iter()
@@ -193,7 +202,9 @@ fn cancelled_live_gesture(state: GestureState) -> Option<viewport_ipc::Event> {
     let kind = match state {
         GestureState::LiveSwipe { .. } => viewport_ipc::GestureKind::Swipe,
         GestureState::LivePinch { .. } => viewport_ipc::GestureKind::Pinch,
-        GestureState::Swipe { .. } | GestureState::Pinch { .. } => return None,
+        GestureState::Swipe { .. }
+        | GestureState::Pinch { .. }
+        | GestureState::Tombstoned { .. } => return None,
     };
     Some(viewport_ipc::Event::GestureEnd {
         kind,
@@ -256,6 +267,21 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        // Explicit gate, not incidental safety from a lock-time grab
+        // removal: while locked nothing is forwarded, and a tombstoned
+        // (cancelled-while-captured) sequence swallows its trailing
+        // updates until its end.
+        if self.locked {
+            return;
+        }
+        if matches!(
+            self.gesture,
+            Some(GestureState::Tombstoned {
+                kind: GestureKind::Swipe
+            })
+        ) {
+            return;
+        }
         if let Some(GestureState::Swipe { dx, dy, .. }) = self.gesture.as_mut() {
             *dx += event.delta().x;
             *dy += event.delta().y;
@@ -293,6 +319,21 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        if let Some(GestureState::Tombstoned {
+            kind: GestureKind::Swipe,
+        }) = self.gesture.take()
+        {
+            return;
+        }
+        if self.locked {
+            // A sequence that began captured is finished above (it
+            // stays in `gesture` across the lock and is tombstoned by
+            // `cancel_gesture`); a client sequence's trailing end
+            // behind the lock is dropped like its updates.
+            if self.gesture.is_none() {
+                return;
+            }
+        }
         if let Some(state @ GestureState::Swipe { .. }) = self.gesture.take() {
             if !self.locked {
                 if let Some(action) = finish_gesture(state, &self.gestures, event.cancelled()) {
@@ -381,6 +422,17 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        if self.locked {
+            return;
+        }
+        if matches!(
+            self.gesture,
+            Some(GestureState::Tombstoned {
+                kind: GestureKind::Pinch
+            })
+        ) {
+            return;
+        }
         if let Some(GestureState::Pinch { scale, .. }) = self.gesture.as_mut() {
             *scale = event.scale();
             return;
@@ -427,6 +479,15 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        if let Some(GestureState::Tombstoned {
+            kind: GestureKind::Pinch,
+        }) = self.gesture.take()
+        {
+            return;
+        }
+        if self.locked && self.gesture.is_none() {
+            return;
+        }
         if let Some(state @ GestureState::Pinch { .. }) = self.gesture.take() {
             if !self.locked {
                 if let Some(action) = finish_gesture(state, &self.gestures, event.cancelled()) {
@@ -462,6 +523,9 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        if self.locked || self.gesture.is_some() {
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_hold_begin(
                 self,
@@ -482,6 +546,13 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        // A hold begun before a lock or interleaved with a captured
+        // swipe/pinch is dropped, never synthesised for a client: the
+        // swallowed begin has no end to pair with, and an unmatched
+        // end is worse than none.
+        if self.locked || self.gesture.is_some() {
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_hold_end(
                 self,
@@ -496,10 +567,26 @@ impl ViewportState {
 
     /// Drop an interrupted compositor-owned gesture. Live shell sequences need
     /// an explicit cancelled end because their state lives in another process.
+    ///
+    /// A cancelled captured sequence is tombstoned rather than forgotten:
+    /// its trailing update/end still arrive on the same touchpad and must
+    /// not reach a client (or fire a binding) as if the capture had never
+    /// happened. The tombstone is cleared by the matching end.
     pub(crate) fn cancel_gesture(&mut self) {
-        let event = self.gesture.take().and_then(cancelled_live_gesture);
-        if let Some(event) = event {
-            self.notify(&event);
+        match self.gesture.take() {
+            Some(state @ (GestureState::Swipe { .. } | GestureState::Pinch { .. })) => {
+                let kind = match state {
+                    GestureState::Swipe { .. } => GestureKind::Swipe,
+                    _ => GestureKind::Pinch,
+                };
+                self.gesture = Some(GestureState::Tombstoned { kind });
+            }
+            Some(state @ (GestureState::LiveSwipe { .. } | GestureState::LivePinch { .. })) => {
+                if let Some(event) = cancelled_live_gesture(state) {
+                    self.notify(&event);
+                }
+            }
+            _ => {}
         }
     }
 }
