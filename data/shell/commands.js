@@ -310,19 +310,34 @@ function handleShellCommand(command, args) {
       if (Number.isFinite(id)) setMinimized(id, args[1] === '1', false);
       break;
     }
-    case 'layout.resize.delta':
-      resizeByDelta(Number(args[0]), Number(args[1]), Number(args[2]), args[3]);
+    case 'layout.resize.delta': {
+      const dx = Number(args[0]);
+      const dy = Number(args[1]);
+      const amount = Number(args[2]);
+      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
+        resizeByDelta(dx, dy, amount, args[3]);
+      }
       break;
-    case 'layout.move.delta':
-      moveByDelta(Number(args[0]), Number(args[1]), Number(args[2]));
+    }
+    case 'layout.move.delta': {
+      const dx = Number(args[0]);
+      const dy = Number(args[1]);
+      const amount = Number(args[2]);
+      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
+        moveByDelta(dx, dy, amount);
+      }
       break;
+    }
     /* Mod4 + left drag on the desktop, where there is no window to take hold
        of. Only the canvas has a view to move, so it is a no-op everywhere else
        — the compositor cannot tell which layout is running and should not have
        to guess. */
-    case 'canvas.pan.delta':
-      canvasPanBy(Number(args[0]), Number(args[1]));
+    case 'canvas.pan.delta': {
+      const dx = Number(args[0]);
+      const dy = Number(args[1]);
+      if (Number.isFinite(dx) && Number.isFinite(dy)) canvasPanBy(dx, dy);
       break;
+    }
     /* The button that was driving any of the three above came up. Nothing
        moves; what ends is the gesture, and with it the coalescing and the
        suppressed animations. */
@@ -376,7 +391,7 @@ function handleShellCommand(command, args) {
     /* Touchpad. The compositor keeps three-finger swipes for itself and sends
        them here; everything else goes to the focused client. */
     case 'gesture.scroll':
-      gestureScroll(Number(arg));
+      if (Number.isFinite(Number(arg))) gestureScroll(Number(arg));
       break;
     case 'gesture.settle':
       gestureSettle();
@@ -434,7 +449,7 @@ function handleShellCommand(command, args) {
       break;
     case 'workspace.step':
       clearSelection();
-      stepWorkspaceOnActive(Number(arg));
+      if (Number.isFinite(Number(arg))) stepWorkspaceOnActive(Number(arg));
       break;
     case 'mode.changed':
       currentMode = arg || 'default';
@@ -569,11 +584,56 @@ const EXTENSION_SPECS = {
   },
 };
 
+/* Whether a URL may be loaded as a shell extension script. This mirrors
+ * `is_local_shell_url` / the bridge's `bridgeOriginAllowed` on the Rust side:
+ * `file:` with an empty or loopback authority, plus loopback `http(s):`.
+ * The compositor already resolves extensions to local `file://` URLs, but
+ * the shell is the last boundary before script execution in a page that owns
+ * `session.unlock` passwords and `shell.exec` — a compromised or
+ * misconfigured IPC peer must not get arbitrary script execution here.
+ * `VIEWPORT_ALLOW_REMOTE_SHELL=1` is honored only through the bridge's own
+ * `ALLOW_REMOTE` flag (injected by the compositor; `window.ALLOW_REMOTE` /
+ * `globalThis.ALLOW_REMOTE` when present), never inferred from the page's
+ * own origin. */
+function extensionScriptUrlAllowed(rawUrl) {
+  let url;
+  try {
+    const base = typeof location !== 'undefined' && location.href
+      ? location.href : 'file:///';
+    url = new URL(rawUrl, base);
+  } catch {
+    return false;
+  }
+  const protocol = url.protocol.toLowerCase();
+  const host = (url.hostname || '').toLowerCase();
+  const isLoopbackHost = host === '' || host === 'localhost'
+    || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  if (protocol === 'file:') {
+    if (!isLoopbackHost) return false;
+    if (url.username || url.password) return false;
+    return true;
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  if (host === 'localhost' || host === '127.0.0.1'
+      || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  const allowRemote = typeof ALLOW_REMOTE !== 'undefined' ? ALLOW_REMOTE
+    : (typeof window !== 'undefined' ? window.ALLOW_REMOTE
+      : (typeof globalThis !== 'undefined' ? globalThis.ALLOW_REMOTE : undefined));
+  return allowRemote === true;
+}
+
 function loadExtensionScript(spec, entry, generation) {
   const { kind, registry, sources, getGeneration } = spec;
   return new Promise((resolve, reject) => {
     if (!entry || typeof entry.name !== 'string' || typeof entry.url !== 'string') {
       reject(new Error(`invalid ${kind} extension manifest entry`));
+      return;
+    }
+    if (!extensionScriptUrlAllowed(entry.url)) {
+      reject(new Error(`${kind} extension script URL is not local: ${entry.url}`));
       return;
     }
     if (sources.get(entry.name) === entry.url) {

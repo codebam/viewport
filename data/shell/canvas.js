@@ -134,6 +134,25 @@ function clampCanvasCoord(value) {
   return clamped === 0 ? 0 : clamped;
 }
 
+/* Every viewport write goes through one sanitizer: `session.sanitizeCanvasState`
+ * bounds the session path, but `restoreCanvas` is also callable with
+ * unsanitized input, and a finite 1e308 coordinate through `Number.isFinite`
+ * poisons every later placement multiplication. */
+function sanitizeCanvasViewport(viewport) {
+  if (!viewport || typeof viewport !== 'object') return { x: 0, y: 0, zoom: 1 };
+  return {
+    x: clampCanvasCoord(viewport.x),
+    y: clampCanvasCoord(viewport.y),
+    zoom: canvasClampZoom(viewport.zoom),
+  };
+}
+
+function canvasPlacementSize(value) {
+  return Number.isFinite(value)
+    ? Math.min(MAX_CANVAS_COORD, Math.max(1, Math.round(value)))
+    : 1;
+}
+
 const canvasPlaces = new Map();
 
 /* workspace -> { x, y, zoom }. x and y are the world coordinate at the top
@@ -203,15 +222,20 @@ function restoreCanvas(saved) {
       && ensureWorkspace(Number(slot.workspace)) !== null
       && Number.isFinite(slot.x) && Number.isFinite(slot.y)
       && slot.width > 0 && slot.height > 0)
+      .map((slot) => ({
+        app: slot.app,
+        workspace: slot.workspace,
+        x: clampCanvasCoord(slot.x),
+        y: clampCanvasCoord(slot.y),
+        width: canvasPlacementSize(slot.width),
+        height: canvasPlacementSize(slot.height),
+      }))
     : [];
 
   for (const [workspace, viewport] of Object.entries(saved?.viewports ?? {})) {
     const id = ensureWorkspace(Number(workspace));
-    if (id === null || !Number.isFinite(viewport?.x)
-        || !Number.isFinite(viewport?.y)) continue;
-    canvasViewports.set(id, {
-      x: viewport.x, y: viewport.y, zoom: canvasClampZoom(viewport.zoom),
-    });
+    if (id === null) continue;
+    canvasViewports.set(id, sanitizeCanvasViewport(viewport));
   }
 }
 
@@ -276,7 +300,9 @@ function markCanvasMoved(id) {
 function canvasConfigured(id, width, height) {
   const ws = id != null ? workspaceOf(id) : null;
   if (ws === null || layoutModeOf(ws) !== 'canvas') return false;
-  if (!(width > 0) || !(height > 0)) return false;
+  if (!Number.isFinite(width) || !Number.isFinite(height)
+      || width <= 0 || height <= 0
+      || width > MAX_CANVAS_COORD || height > MAX_CANVAS_COORD) return false;
   const rect = canvasPlaces.get(id);
   if (!rect) return false;
   if (rect.width === width && rect.height === height) return false;
@@ -427,8 +453,8 @@ function canvasPlacement(id, rect, viewport, area) {
     id,
     x: Math.round(x),
     y: Math.round(y),
-    width: Math.max(1, Math.round(rect.width)),
-    height: Math.max(1, Math.round(rect.height)),
+    width: canvasPlacementSize(rect.width),
+    height: canvasPlacementSize(rect.height),
     scale: zoom,
     offscreen,
   };
@@ -507,7 +533,7 @@ function canvasFitViewport(items, area, margin = CANVAS.margin) {
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(zoom)) {
     return { x: 0, y: 0, zoom: 1 };
   }
-  return { x, y, zoom };
+  return sanitizeCanvasViewport({ x, y, zoom });
 }
 
 /* The gap left between a followed window and the edge it came in from, in
@@ -543,6 +569,12 @@ function canvasFollowMargin(area) {
  * business undoing it. */
 function canvasFollow(rect, viewport, area, margin = null) {
   if (!rect || !area || !(area.width > 0) || !(area.height > 0)) return viewport;
+  if (!viewport || !(viewport.zoom > 0) || !Number.isFinite(viewport.zoom)
+      || !Number.isFinite(viewport.x) || !Number.isFinite(viewport.y)
+      || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return viewport;
+  }
 
   const zoom = viewport.zoom;
   const span = { x: area.width / zoom, y: area.height / zoom };
@@ -569,7 +601,7 @@ function canvasFollow(rect, viewport, area, margin = null) {
   }
   if (rect.y - edge < y) y = rect.y - edge;
 
-  return { x, y, zoom };
+  return sanitizeCanvasViewport({ x, y, zoom });
 }
 
 /* Zoom about the middle of the screen.
@@ -579,19 +611,24 @@ function canvasFollow(rect, viewport, area, margin = null) {
  * viewport origin instead would walk the plane sideways a little on every
  * step, and the drift is not subtle after four of them. */
 function canvasZoomed(viewport, factor, area) {
+  if (!viewport || !(viewport.zoom > 0) || !Number.isFinite(viewport.zoom)
+      || !Number.isFinite(viewport.x) || !Number.isFinite(viewport.y)
+      || !Number.isFinite(factor)) {
+    return viewport;
+  }
   const zoom = canvasClampZoom(viewport.zoom * factor);
   if (!area || !(area.width > 0) || !(area.height > 0)) {
-    return { x: viewport.x, y: viewport.y, zoom };
+    return sanitizeCanvasViewport({ x: viewport.x, y: viewport.y, zoom });
   }
   const anchor = {
     x: viewport.x + (area.width / 2) / viewport.zoom,
     y: viewport.y + (area.height / 2) / viewport.zoom,
   };
-  return {
+  return sanitizeCanvasViewport({
     x: anchor.x - (area.width / 2) / zoom,
     y: anchor.y - (area.height / 2) / zoom,
     zoom,
-  };
+  });
 }
 
 /* ------------------------------------------------------------------------
@@ -701,10 +738,12 @@ function canvasPlaceOf(id, workspace, output, viewport, area) {
      the window is. */
   const keep = (place) => {
     const record = views.get(id);
-    place.width = Math.max(
-      CANVAS.minSize, record?.minWidth ?? 0, place.width);
-    place.height = Math.max(
-      CANVAS.minSize, record?.minHeight ?? 0, place.height);
+    place.x = clampCanvasCoord(place.x);
+    place.y = clampCanvasCoord(place.y);
+    place.width = Math.min(MAX_CANVAS_COORD, Math.max(
+      CANVAS.minSize, record?.minWidth ?? 0, canvasPlacementSize(place.width)));
+    place.height = Math.min(MAX_CANVAS_COORD, Math.max(
+      CANVAS.minSize, record?.minHeight ?? 0, canvasPlacementSize(place.height)));
     canvasPlaces.set(id, place);
     return place;
   };
@@ -943,7 +982,7 @@ function canvasPinchBegin() {
 function canvasPinchUpdate(pinch, scale) {
   if (!pinch || !Number.isFinite(scale) || scale <= 0) return false;
   canvasViewports.set(pinch.workspace,
-    canvasZoomed(pinch.viewport, scale, pinch.area));
+    sanitizeCanvasViewport(canvasZoomed(pinch.viewport, scale, pinch.area)));
   gestureRelayout();
   return true;
 }
@@ -1248,6 +1287,12 @@ function clearCanvasState() {
   for (const [id, view] of views) {
     if (!view.canvas) continue;
     const workspace = workspaceOf(id);
+    /* On a canvas workspace outside overview, the canvas owns the inline rect:
+       clearing it here would drop the plane. During overview the overview
+       renderer takes over and `clearCanvasState` is called from `relayoutAll`
+       before that render; the overview exit path `relayoutAll`s again, which
+       re-renders via `renderCanvas` and restores `view.canvas` — so nulling it
+       here is safe and intentional. Do not "fix" this asymmetry. */
     if (!overviewActive && workspace !== null && layoutModeOf(workspace) === 'canvas') continue;
     view.canvas = null;
     view.el.classList.remove('plane', 'front');

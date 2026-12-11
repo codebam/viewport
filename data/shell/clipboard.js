@@ -44,7 +44,12 @@ function closeClipboard() {
  * message arrives on every copy, and redrawing a hidden element would be a
  * composited frame of the whole desktop per copy. */
 function applyClipboard(entries) {
-  clipboardEntries = Array.isArray(entries) ? entries : [];
+  clipboardEntries = (Array.isArray(entries) ? entries : [])
+    .filter((e) => e && typeof e === 'object' && !Array.isArray(e)
+      && Number.isInteger(e.id) && e.id >= 0 && e.id <= 0xffffffff
+      && typeof e.text === 'string')
+    .slice(0, 64)
+    .map((e) => ({ id: e.id, text: e.text.slice(0, 4096) }));
   if (clipboardOpen) renderClipboard();
 }
 
@@ -98,7 +103,7 @@ function renderClipboard() {
     /* Whitespace collapsed for the row only: what is pasted is what was
        copied, and a multi-line entry drawn as it stands would make one row as
        tall as the screen. */
-    text.textContent = String(entry.text ?? '').replace(/\s+/g, ' ').trim();
+    text.textContent = String(entry?.text ?? '').replace(/\s+/g, ' ').trim();
     row.append(text);
 
     const forget = document.createElement('span');

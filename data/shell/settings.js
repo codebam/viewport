@@ -111,6 +111,13 @@ const SETTINGS_TRANSFORMS = [
   ['270', '270°'],
 ];
 
+/* The handle for the timer that retires the confirming question — see
+ * settingsPending below. Declared here beside the constants rather than in
+ * state.js beside settingsConfirming, because it belongs to the panel's own
+ * machinery and state.js must not grow a settings-only binding; `null` when
+ * no question is outstanding. */
+let settingsConfirmTimer = null;
+
 function toggleSettings() {
   if (settingsOpen) {
     closeSettings();
@@ -126,6 +133,8 @@ function toggleSettings() {
   closeNetworkPicker();
   closeBluetoothPicker();
   closePowerPicker();
+  closeCalendar();
+  closeTrayMenu();
   /* Remembered before the keyboard is taken, because taking it is what loses
      it: the compositor answers shell.focus with a view.focused naming nothing,
      which sets focusedId to null on the way through. The wallpaper field is a
@@ -153,6 +162,7 @@ function closeSettings() {
      confirms nothing is worse than no button. Reopening inside the window and
      wanting to keep the change means setting it again, which is twelve
      seconds of inconvenience against a screen nobody can read. */
+  settingsClearConfirmTimer();
   settingsConfirming = false;
   settingsSaved = null;
   settingsSaveError = null;
@@ -177,8 +187,31 @@ function closeSettings() {
  * back from a change that was refused look the same from here — the refusal is
  * an `error`, and by then the question is already the right one to ask. */
 function settingsPending() {
+  /* The UI mirror of the compositor's 12 s revert window
+     (`OUTPUT_REVERT_AFTER` in state.rs). The deadline is the compositor's to
+     enforce — its timer is authoritative and this one only retires the
+     question, so it is deliberately a touch longer: if the compositor has
+     anything to say about it, it says it first. When no answer arrived the
+     change was either reverted by the deadline or refused at the socket
+     (turning off the last output, say), both of which leave no layout event
+     to redraw on; without this the Keep bar and the disabled Save would
+     survive the decision they were waiting for, asking about a change that
+     is already settled. */
+  settingsClearConfirmTimer();
   settingsConfirming = true;
+  settingsConfirmTimer = setTimeout(() => {
+    settingsConfirmTimer = null;
+    settingsConfirming = false;
+    if (settingsOpen) renderSettings();
+  }, 13000);
   renderSettings();
+}
+
+function settingsClearConfirmTimer() {
+  if (settingsConfirmTimer !== null) {
+    clearTimeout(settingsConfirmTimer);
+    settingsConfirmTimer = null;
+  }
 }
 
 /* The compositor said something changed. Redraw if anybody is looking.
@@ -342,6 +375,7 @@ function settingsConfirmBar() {
   keep.addEventListener('click', (e) => {
     e.stopPropagation?.();
     send({ type: 'output.confirm' });
+    settingsClearConfirmTimer();
     settingsConfirming = false;
     renderSettings();
   });
@@ -353,6 +387,7 @@ function settingsConfirmBar() {
   revert.addEventListener('click', (e) => {
     e.stopPropagation?.();
     send({ type: 'output.revert' });
+    settingsClearConfirmTimer();
     settingsConfirming = false;
     renderSettings();
   });
@@ -437,17 +472,29 @@ function settingsNumber(value, onChange) {
   input.type = 'number';
   input.className = 'settings-number';
   input.min = '0';
+  input.max = '1000';
   input.value = String(value);
 
+  /* One edit, one commit. `change` fires when the box loses the caret just
+     as `blur` does, and `commit` compares against the value captured at
+     render time, so the pair would otherwise send the same number twice
+     and rebuild the panel twice for it. Escape clears the flag again so
+     retyping the same number after backing out still goes through, since
+     the compositor never saw that value. */
+  let committed = false;
   const commit = () => {
+    if (committed) return;
     const n = Number.parseInt(String(input.value ?? ''), 10);
     /* A negative one is refused by the compositor, which would come back as an
        error over a value the panel had already drawn. Refusing it here as well
-       means the box simply does not accept it. */
-    if (!Number.isFinite(n) || n < 0) {
+       means the box simply does not accept it. The ceiling is only a sanity
+       bound: a gap or radius of a thousand pixels is already nonsense, and
+       past it is a geometry the compositor would have to undo. */
+    if (!Number.isFinite(n) || n < 0 || n > 1000) {
       input.value = String(value);
       return;
     }
+    committed = true;
     if (n !== value) onChange(n);
   };
 
@@ -461,6 +508,7 @@ function settingsNumber(value, onChange) {
          first press puts a half-typed number back, and only a second one — in
          a box with nothing to put back — reaches the dialog. */
       e.stopPropagation?.();
+      committed = false;
       input.value = String(value);
     }
   });
@@ -580,17 +628,24 @@ function settingsOptionControl(opt, value, setOption) {
     if (opt.step !== undefined) input.step = String(opt.step);
     const fallback = String(value ?? opt.default ?? 0);
     input.value = fallback;
+    /* One edit, one commit — see settingsNumber: Enter commits and the
+       following blur (and the `change` it fires) must not send it again. */
+    let committed = false;
     const commit = () => {
+      if (committed) return;
       let n = Number.parseFloat(String(input.value ?? ''));
       if (!Number.isFinite(n)) { input.value = fallback; return; }
       if (opt.min !== undefined && n < opt.min) n = opt.min;
       if (opt.max !== undefined && n > opt.max) n = opt.max;
+      committed = true;
       if (n !== value) setOption(opt.key, n);
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault?.(); commit(); }
       else if (e.key === 'Escape') {
-        e.preventDefault?.(); e.stopPropagation?.(); input.value = fallback;
+        e.preventDefault?.(); e.stopPropagation?.();
+        committed = false;
+        input.value = fallback;
       }
     });
     input.addEventListener('change', commit);
@@ -610,11 +665,21 @@ function settingsOptionControl(opt, value, setOption) {
     input.className = 'settings-text';
     const fallback = value !== undefined ? String(value) : '';
     input.value = fallback;
-    const commit = () => setOption(opt.key, input.value);
+    /* One edit, one commit — see settingsNumber. This one has no equality
+       guard, so an Enter followed by blur used to write the same option
+       back (and remount the widget) twice. */
+    let committed = false;
+    const commit = () => {
+      if (committed) return;
+      committed = true;
+      setOption(opt.key, input.value);
+    };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault?.(); commit(); }
       else if (e.key === 'Escape') {
-        e.preventDefault?.(); e.stopPropagation?.(); input.value = fallback;
+        e.preventDefault?.(); e.stopPropagation?.();
+        committed = false;
+        input.value = fallback;
       }
     });
     input.addEventListener('change', commit);
@@ -857,13 +922,22 @@ function settingsModeSelect(name, output) {
     e.stopPropagation?.();
     const [size, refresh] = String(select.value ?? '').split('@');
     const [width, height] = size.split('x');
+    const w = Number(width);
+    const h = Number(height);
+    const hz = Number(refresh);
+    /* The options are built from the compositor's own mode list, so this is
+       defence in depth rather than an expected path: a malformed entry must
+       not reach the compositor as a `null` (NaN serialized) it has to refuse
+       over a value this panel already drew. */
+    if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(hz)
+        || w <= 0 || h <= 0 || hz <= 0) return;
     send({
       type: 'output.configure',
       name,
       mode: {
-        width: Number(width),
-        height: Number(height),
-        refresh: Number(refresh),
+        width: w,
+        height: h,
+        refresh: hz,
       },
     });
     settingsPending();
