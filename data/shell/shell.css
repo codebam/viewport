@@ -30,6 +30,7 @@
   --bar-border: #ffffff12;
   --border: #2a3040;
   --border-focus: #7aa2f7;
+  --accent: var(--border-focus);
   /* The edge under the pointer. One value, because a thumbnail, a tab and a
      notification being pointed at are the same event and should not each have
      picked their own grey. */
@@ -2846,7 +2847,9 @@ html.no-tutorial .empty .tutorial { display: none; }
      which must be, is raised past it by the `:root.locked` rule below rather
      than by living above it all the time. */
   z-index: 300;
-  background: var(--bg);
+  /* Hardcoded solid fill rather than var(--bg) so a translucent user theme
+     cannot accidentally make the opaque fail-closed cover see-through. */
+  background: #14161b;
   color: var(--text);
 }
 #lock[hidden] { display: none; }

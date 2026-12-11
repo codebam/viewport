@@ -12,9 +12,10 @@ packaging/arch/out/
 *.pkg.tar.*
 bench-results/
 
-# The cef shell is its own cargo workspace, so its build directory is not
-# covered by the rule for the one at the root.
+# The cef and servo shells are their own cargo workspaces, so their build
+# directories are not covered by the rule for the one at the root.
 crates/viewport-shell-cef/target/
+crates/viewport-shell-servo/target/
 
 .wrangler/
 
