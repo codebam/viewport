@@ -231,7 +231,7 @@ impl InputBookkeeping {
 
     /// Forget every press a binding took, for a pointer that vanished before its
     /// release.
-    fn clear_suppressed_buttons(&mut self) {
+    pub(crate) fn clear_suppressed_buttons(&mut self) {
         self.suppressed_buttons.clear();
     }
 
@@ -1744,7 +1744,9 @@ impl ViewportState {
         #[cfg(feature = "wpe")]
         {
             let at = pointer.current_location();
-            if self.shell_is_up() && self.surface_under(at).is_none() {
+            let shell_may_receive =
+                !self.locked || (self.lock_owned_by_shell && self.lock_screen_is_drawing());
+            if shell_may_receive && self.shell_is_up() && self.surface_under(at).is_none() {
                 self.shell_pointer_axis(
                     at,
                     horizontal,
@@ -1813,6 +1815,16 @@ impl ViewportState {
         // synthesizing a release could hand it an up it has no down
         // for.
         if device.has_capability(smithay::backend::input::DeviceCapability::Pointer) {
+            if let Some(drag) = self.pointer_drag.as_ref() {
+                if drag.client_requested {
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        pointer.unset_grab(self, serial, InputTime::now());
+                    }
+                } else {
+                    self.finish_pointer_drag();
+                }
+            }
             self.pending_click.clear();
             self.shell_grabbed_buttons.clear();
             self.input_bookkeeping.clear_suppressed_buttons();
@@ -1849,6 +1861,9 @@ impl ViewportState {
     /// Keep the device timestamp intact until each protocol converts it to the
     /// precision it carries.
     pub fn pointer_absolute_to(&mut self, pos: Point<f64, Logical>, time: InputTime) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -2149,7 +2164,9 @@ impl ViewportState {
     /// whatever the pointer went to — which the C build handled by sending a
     /// negative position, and so does this (`src/web.c:492`).
     fn shell_pointer_motion(&mut self, at: Point<f64, Logical>, on_shell: bool, time: u32) {
-        if !self.shell_is_up() {
+        if !self.shell_is_up()
+            || (self.locked && !(self.lock_owned_by_shell && self.lock_screen_is_drawing()))
+        {
             return;
         }
         // While the shell holds the pointer it gets every position, wherever
@@ -2189,6 +2206,9 @@ impl ViewportState {
         pressed: bool,
         time: u32,
     ) {
+        if self.locked && !(self.lock_owned_by_shell && self.lock_screen_is_drawing()) {
+            return;
+        }
         // The modifiers are read only by a page, so they are only worth
         // computing when there is one.
         #[cfg(feature = "wpe")]
@@ -2647,12 +2667,15 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
                     context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
                 });
             }
-            InputEvent::DeviceRemoved { .. } if self.virtual_keyboard_replaced_keymap => {
-                // The seat reads with its own keymap again: the configured
-                // one is re-applied, because the keymap that was on the seat
-                // before the device cannot be read back out to put back.
-                self.virtual_keyboard_replaced_keymap = false;
-                self.replace_keyboard();
+            InputEvent::DeviceRemoved { .. } => {
+                self.release_held_keys();
+                if self.virtual_keyboard_replaced_keymap {
+                    // The seat reads with its own keymap again: the configured
+                    // one is re-applied, because the keymap that was on the seat
+                    // before the device cannot be read back out to put back.
+                    self.virtual_keyboard_replaced_keymap = false;
+                    self.replace_keyboard();
+                }
             }
             _ => (),
         }

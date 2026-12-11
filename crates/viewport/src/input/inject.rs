@@ -202,7 +202,7 @@ impl ViewportState {
     /// the session. What that half cannot pair — a keymap swapped under a held
     /// key, so the release looked for a different symbol and found nothing —
     /// is finished here directly, so no table outlives the device.
-    pub(super) fn release_held_keys(&mut self) {
+    pub(crate) fn release_held_keys(&mut self) {
         let pressed: Vec<smithay::input::keyboard::Keycode> = self
             .seat
             .get_keyboard()

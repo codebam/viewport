@@ -107,6 +107,10 @@ impl SessionLockHandler for ViewportState {
         tracing::info!("session locked");
         self.cancel_gesture();
         self.locked = true;
+        self.release_held_keys();
+        self.pending_click.clear();
+        self.shell_grabbed_buttons.clear();
+        self.input_bookkeeping.clear_suppressed_buttons();
         self.suspend_input_capture();
         // A popup's keyboard grab ignores a later `set_focus`, so the lock
         // has to take it down before the locker can be typed into. An open

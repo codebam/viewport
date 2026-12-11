@@ -92,6 +92,9 @@ impl SelectionHandler for ViewportState {
         // client that owned the clipboard a moment ago: the history came out
         // one copy behind, and the thing just copied never appeared in it at
         // all until something else was copied over it.
+        if self.locked {
+            return;
+        }
         self.loop_handle
             .insert_idle(move |state| state.capture_clipboard(mime));
     }
@@ -105,6 +108,9 @@ impl SelectionHandler for ViewportState {
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+        if self.locked {
+            return;
+        }
         match user_data {
             // An X client owns it, so the bytes come back over the X
             // connection. Without this the compositor advertised the X

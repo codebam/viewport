@@ -2802,6 +2802,9 @@ impl ViewportState {
     /// so the watchdog does not fire again for the same windows — and the
     /// moment a real `view.layout` arrives it overrides this.
     pub fn watchdog_fire(&mut self, id: u32) {
+        if self.locked {
+            return;
+        }
         // Answered after all: a shell that is merely slow costs nothing.
         if self.views.get(id).map(|view| view.placed).unwrap_or(true) {
             return;
@@ -3582,6 +3585,13 @@ impl ViewportState {
 
     /// Nobody said they could see it. Put the monitors back.
     pub(crate) fn output_revert_tick(&mut self) {
+        if self.locked {
+            if self.output_revert.is_some() {
+                self.output_revert_timer
+                    .arm(&self.loop_handle, std::time::Duration::from_secs(1));
+            }
+            return;
+        }
         let Some(before) = self.output_revert.take() else {
             return;
         };

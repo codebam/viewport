@@ -406,6 +406,9 @@ impl ViewportState {
     /// So the position is taken as it stands and handed to the same code the
     /// other arm ends in — see [`ViewportState::pointer_absolute_to`].
     fn eis_input(&mut self, session: &OwnedObjectPath, event: InputEvent<EiInput>) {
+        if self.locked {
+            return;
+        }
         match event {
             // Text injected through the client's `ei_text` device — keymap-
             // independent keysyms and UTF-8 text, which Smithay delivers as a

@@ -240,6 +240,10 @@ impl ViewportState {
         self.finish_accepted_lock();
         self.cancel_gesture();
         self.locked = true;
+        self.release_held_keys();
+        self.pending_click.clear();
+        self.shell_grabbed_buttons.clear();
+        self.input_bookkeeping.clear_suppressed_buttons();
         self.suspend_input_capture();
         // A popup's grab and an open portal chooser both outlive a focus
         // move. Dropping the grabs first lets the lock screen take the seat,

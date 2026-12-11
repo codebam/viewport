@@ -290,6 +290,9 @@ impl crate::output_power::OutputPowerHandler for ViewportState {
     }
 
     fn set_output_power(&mut self, output: &smithay::output::Output, on: bool) {
+        if self.locked {
+            return;
+        }
         ViewportState::set_output_power(self, output, on);
     }
 
@@ -330,6 +333,9 @@ impl crate::output_management::OutputManagementHandler for ViewportState {
         changes: &[crate::output_management::HeadChange],
         test_only: bool,
     ) -> bool {
+        if !test_only && self.locked {
+            return false;
+        }
         ViewportState::apply_output_configuration(self, changes, test_only)
     }
 }

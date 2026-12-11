@@ -143,7 +143,21 @@ impl ViewportState {
     ) -> Option<smithay::utils::Point<f64, smithay::utils::Logical>> {
         use smithay::wayland::seat::WaylandFocus as _;
 
-        if !hint.x.is_finite() || !hint.y.is_finite() {
+        if self.locked || !hint.x.is_finite() || !hint.y.is_finite() {
+            return None;
+        }
+        let surface_size =
+            smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+                state.surface_size()
+            })
+            .flatten()?;
+        if surface_size.w <= 0
+            || surface_size.h <= 0
+            || hint.x < 0.0
+            || hint.y < 0.0
+            || hint.x >= f64::from(surface_size.w)
+            || hint.y >= f64::from(surface_size.h)
+        {
             return None;
         }
         let mut sub_offset = smithay::utils::Point::<i32, smithay::utils::Logical>::default();
