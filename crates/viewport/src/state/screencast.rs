@@ -155,12 +155,15 @@ impl ViewportState {
 
     /// Stop sharing whatever a session was showing.
     pub fn stop_cast(&mut self, node: u32) {
+        if node == u32::MAX {
+            return;
+        }
         let before = self.casts.len();
         self.casts.retain(|cast| cast.stream.node_id() != node);
         if self.casts.len() != before {
             tracing::info!("stopped sharing on pipewire node {node}");
         }
-        if self.casts.is_empty() {
+        if self.casts.is_empty() && self.pending_shares.is_empty() {
             // Nothing is being shared, so the connection is not worth holding.
             self.pipewire = None;
         }
@@ -638,7 +641,7 @@ impl ViewportState {
             Source::Window(id) => self
                 .views
                 .get(*id)
-                .filter(|view| view.mapped)
+                .filter(|view| view.mapped && !view.minimized && view.visible)
                 .map(|view| Target::Window(view.id)),
             Source::AllOutputs => self.space.outputs().next().map(|_| Target::AllOutputs),
             Source::FollowOutput => self
@@ -650,7 +653,7 @@ impl ViewportState {
             Source::FollowWindow => self
                 .views
                 .get(self.focused)
-                .filter(|view| view.mapped)
+                .filter(|view| view.mapped && !view.minimized && view.visible)
                 .map(|view| Target::Window(view.id)),
         }
     }
@@ -1072,7 +1075,11 @@ impl ViewportState {
                 types,
                 reply,
             } => self.open_remote_picker(devices, types, reply),
-            Message::Inject(injection) => self.inject_remote(injection),
+            Message::Inject(injection) => {
+                if !self.locked {
+                    self.inject_remote(injection);
+                }
+            }
             // The reading half of the socket ConnectToEIS answered with. The
             // bus thread made the pair and checked the grant; this end builds
             // the EI context, because the context is read by a calloop source

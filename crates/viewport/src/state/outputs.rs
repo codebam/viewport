@@ -328,6 +328,10 @@ impl ViewportState {
         self.output_power_state.output_gone(name);
         self.gamma_state.output_gone(name);
         self.gamma_ramps.remove(name);
+        self.gamma_vcgt.remove(name);
+        if self.icc_cubes.remove(name).is_some() {
+            self.needs_render = true;
+        }
         self.auto_hdr.remove(name);
         self.output_vrr_wanted.remove(name);
         self.output_vrr_effective.remove(name);
@@ -1045,16 +1049,57 @@ impl ViewportState {
     /// one — most camera and printer profiles, and a display profile made
     /// without calibration — says so and leaves the output as it was.
     pub fn load_output_icc(&mut self, name: &str, path: &str) {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // 16 MiB is far above any legitimate display ICC profile (even a high-
+        // resolution 3D LUT profile is a few megabytes) while stopping a FIFO,
+        // `/dev/zero`, or huge file from stalling or OOMing the event loop.
+        const MAX_ICC_BYTES: u64 = 16 * 1024 * 1024;
+
         let Some(output) = self.any_output_by_name(name) else {
             return;
         };
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
             Err(e) => {
-                tracing::warn!("{name}: could not read the ICC profile {path}: {e}");
+                tracing::warn!("{name}: could not open the ICC profile {path}: {e}");
                 return;
             }
         };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::warn!("{name}: could not stat the ICC profile {path}: {e}");
+                return;
+            }
+        };
+        if !meta.is_file() {
+            tracing::warn!("{name}: refusing non-regular ICC profile {path}");
+            return;
+        }
+        if meta.len() > MAX_ICC_BYTES {
+            tracing::warn!(
+                "{name}: refusing oversized ICC profile {path} ({} bytes > {MAX_ICC_BYTES})",
+                meta.len()
+            );
+            return;
+        }
+        let mut bytes = Vec::new();
+        if let Err(e) = file.take(MAX_ICC_BYTES + 1).read_to_end(&mut bytes) {
+            tracing::warn!("{name}: could not read the ICC profile {path}: {e}");
+            return;
+        }
+        if bytes.len() as u64 > MAX_ICC_BYTES {
+            tracing::warn!(
+                "{name}: refusing ICC profile {path} that grew past {MAX_ICC_BYTES} bytes"
+            );
+            return;
+        }
         // The calibration ramp first, whatever the pipeline's state: it is a
         // KMS gamma ramp, not part of the colour pipeline — the one part of
         // ICC support that does not need a colour-management engine, as the

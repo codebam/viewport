@@ -1376,20 +1376,55 @@ impl Worker {
         }
     }
 
-    /// One level of a menu, and everything under it.
+    /// One level of a menu, and everything under it, bounded in depth and
+    /// total row count so a hostile or cyclic D-Bus menu cannot overflow the
+    /// worker stack or balloon IPC memory.
     fn menu_items(
         &mut self,
         children: &[zbus::OwnedVariant],
     ) -> Vec<viewport_ipc::event::TrayMenuItem> {
-        children
-            .iter()
-            .filter_map(|child| MenuNode::try_from(child.clone()).ok())
-            .filter_map(|node| self.menu_item(&node))
-            .collect()
+        const MAX_MENU_DEPTH: usize = 16;
+        const MAX_MENU_ITEMS: usize = 512;
+        let mut budget = MAX_MENU_ITEMS;
+        self.menu_items_bounded(children, 0, MAX_MENU_DEPTH, &mut budget)
+    }
+
+    fn menu_items_bounded(
+        &mut self,
+        children: &[zbus::OwnedVariant],
+        depth: usize,
+        max_depth: usize,
+        budget: &mut usize,
+    ) -> Vec<viewport_ipc::event::TrayMenuItem> {
+        if depth >= max_depth || *budget == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for child in children {
+            if *budget == 0 {
+                break;
+            }
+            let Ok(node) = MenuNode::try_from(child.clone()) else {
+                continue;
+            };
+            if let Some(item) = self.menu_item_bounded(&node, depth, max_depth, budget) {
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// One row, or nothing where the application asked for it not to be shown.
-    fn menu_item(&mut self, node: &MenuNode) -> Option<viewport_ipc::event::TrayMenuItem> {
+    fn menu_item_bounded(
+        &mut self,
+        node: &MenuNode,
+        depth: usize,
+        max_depth: usize,
+        budget: &mut usize,
+    ) -> Option<viewport_ipc::event::TrayMenuItem> {
+        if *budget == 0 {
+            return None;
+        }
         let props = &node.1;
         let text = |name: &str| -> String {
             props
@@ -1410,6 +1445,7 @@ impl Worker {
         if !flag("visible", true) {
             return None;
         }
+        *budget = budget.saturating_sub(1);
 
         let kind = match text("type").as_str() {
             "separator" => "separator".to_owned(),
@@ -1441,15 +1477,22 @@ impl Worker {
             .and_then(|value| i32::try_from(value).ok())
             .is_some_and(|state| state == 1);
 
+        let raw_label = text("label");
+        let label = strip_mnemonics(&crate::text::truncate(
+            &raw_label,
+            MAX_TITLE,
+            "tray menu label",
+        ));
+
         Some(viewport_ipc::event::TrayMenuItem {
             id: node.0,
-            label: strip_mnemonics(&text("label")),
+            label,
             kind,
             enabled: flag("enabled", true),
             toggle,
             checked,
             icon,
-            children: self.menu_items(&node.2),
+            children: self.menu_items_bounded(&node.2, depth + 1, max_depth, budget),
         })
     }
 

@@ -785,6 +785,7 @@ pub(super) fn apply_config(
                 // rules deny, and one that already carries an explicit
                 // answer — the shell's, or a `view.capture`'s — keeps it.
                 let rules = state.config.rules.clone();
+                let mut tightened = false;
                 for view in state
                     .views
                     .views_mut()
@@ -796,8 +797,14 @@ pub(super) fn apply_config(
                         &view.title(),
                         view.tag.as_deref(),
                     ) {
+                        if view.capture_allowed {
+                            tightened = true;
+                        }
                         view.capture_allowed = false;
                     }
+                }
+                if tightened {
+                    state.needs_render = true;
                 }
                 state.notify_config();
             }

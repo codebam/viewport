@@ -409,8 +409,11 @@ impl ViewportState {
             // Whether the copy was attempted under the fence's wait. The dump
             // below reads the same buffer, so it only runs when that happened.
             let mut copy_safe = false;
-
-            if let Some(modifiers) = copy_modifiers {
+            let mut copied = false;
+            // Allocate into a local buffer so a failed import/fence/copy leaves
+            // the previous frame in `self.shells[page].owned` untouched instead
+            // of replacing it with an unpainted buffer.
+            let mut pending_owned = if let Some(modifiers) = copy_modifiers {
                 // Two renderers touch this buffer: the shell's copies into it,
                 // and the output's samples from it. Only a modifier both of
                 // them advertise works, and on a machine where one is Vulkan
@@ -420,15 +423,23 @@ impl ViewportState {
                     .as_mut()
                     .map(|allocator| crate::dump::owned_image(allocator, size, &modifiers))
                 {
-                    Some(Ok(buffer)) => self.shells[page].owned = Some((buffer, size)),
-                    Some(Err(e)) => tracing::error!(
-                        "could not allocate a {}x{} image for the shell's frame: {e:#}",
-                        size.w,
-                        size.h
-                    ),
-                    None => tracing::error!("no allocator for the shell's frame"),
+                    Some(Ok(buffer)) => Some((buffer, size)),
+                    Some(Err(e)) => {
+                        tracing::error!(
+                            "could not allocate a {}x{} image for the shell's frame: {e:#}",
+                            size.w,
+                            size.h
+                        );
+                        None
+                    }
+                    None => {
+                        tracing::error!("no allocator for the shell's frame");
+                        None
+                    }
                 }
-            }
+            } else {
+                None
+            };
 
             // Import and copy in one place, because the texture belongs to the
             // renderer that made it: a Vulkan texture and a GLES texture share
@@ -475,37 +486,59 @@ impl ViewportState {
                                         size.h
                                     );
                                 }
-                                match self.shells[page].owned.take() {
-                                    // Only into a buffer the frame actually fits.
-                                    // The allocation above failed if this does not
-                                    // match, and copying anyway would paint a new
-                                    // frame into part of an old one — a torn
-                                    // composite of two layouts, which reads as a
-                                    // rendering bug rather than as the allocation
-                                    // failure it is.
-                                    Some((mut buffer, at)) if at == size => {
-                                        if let Err(e) = crate::dump::copy_texture(
-                                            shell_renderer,
-                                            &texture,
-                                            &mut buffer,
-                                            at,
-                                        ) {
-                                            tracing::error!(
-                                                "could not copy the shell's frame: {e:#}"
-                                            );
+                                if let Some((mut buffer, at)) = pending_owned.take() {
+                                    match crate::dump::copy_texture(
+                                        shell_renderer,
+                                        &texture,
+                                        &mut buffer,
+                                        at,
+                                    ) {
+                                        Ok(()) => {
+                                            // Whichever renderer draws this output
+                                            // imports it itself — see `render::build`.
+                                            self.shells[page].owned = Some((buffer, at));
+                                            copied = true;
                                         }
-                                        // Whichever renderer draws this output
-                                        // imports it itself — see `render::build`.
-                                        self.shells[page].owned = Some((buffer, at));
+                                        Err(e) => tracing::error!(
+                                            "could not copy the shell's frame: {e:#}"
+                                        ),
                                     }
-                                    Some(kept) => {
-                                        tracing::warn!(
-                                        "keeping the shell's last frame; this one has nowhere to go"
-                                    );
-                                        self.shells[page].owned = Some(kept);
-                                    }
-                                    None => {
-                                        tracing::error!("no image to copy the shell's frame into")
+                                } else {
+                                    match self.shells[page].owned.take() {
+                                        // Only into a buffer the frame actually fits.
+                                        // The allocation above failed if this does not
+                                        // match, and copying anyway would paint a new
+                                        // frame into part of an old one — a torn
+                                        // composite of two layouts, which reads as a
+                                        // rendering bug rather than as the allocation
+                                        // failure it is.
+                                        Some((mut buffer, at)) if at == size => {
+                                            match crate::dump::copy_texture(
+                                                shell_renderer,
+                                                &texture,
+                                                &mut buffer,
+                                                at,
+                                            ) {
+                                                Ok(()) => copied = true,
+                                                Err(e) => tracing::error!(
+                                                    "could not copy the shell's frame: {e:#}"
+                                                ),
+                                            }
+                                            // Whichever renderer draws this output
+                                            // imports it itself — see `render::build`.
+                                            self.shells[page].owned = Some((buffer, at));
+                                        }
+                                        Some(kept) => {
+                                            tracing::warn!(
+                                                "keeping the shell's last frame; this one has nowhere to go"
+                                            );
+                                            self.shells[page].owned = Some(kept);
+                                        }
+                                        None => {
+                                            tracing::error!(
+                                                "no image to copy the shell's frame into"
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -566,14 +599,17 @@ impl ViewportState {
                 shell.frame_done(&pending.token);
                 shell.frame_release(pending.token);
             }
-            // The arrival instant, for the gap metric: a frame that has made
-            // it this far is one the desktop will show.
-            self.note_shell_frame();
-            self.shell_frames += 1;
-            if self.shells[page].desktop {
-                // The lock screen guard counts this page's frames and no
-                // other's; see `shell_desktop_frames`.
-                self.shell_desktop_frames += 1;
+            // The arrival instant, for the gap metric: only count frames that
+            // actually landed in the compositor's buffer so a failed import or
+            // copy cannot satisfy `lock_screen_is_drawing` with a stale frame.
+            if copied {
+                self.note_shell_frame();
+                self.shell_frames += 1;
+                if self.shells[page].desktop {
+                    // The lock screen guard counts this page's frames and no
+                    // other's; see `shell_desktop_frames`.
+                    self.shell_desktop_frames += 1;
+                }
             }
             tracing::debug!("shell frame {} released", self.shell_frames);
         }

@@ -263,6 +263,7 @@ impl ViewportState {
             // to change, and a reload re-resolves through the shell anyway.
             // See `capture_resolved`.
             let rules = self.config.rules.clone();
+            let mut tightened = false;
             for view in self
                 .views
                 .views_mut()
@@ -274,8 +275,14 @@ impl ViewportState {
                     &view.title(),
                     view.tag.as_deref(),
                 ) {
+                    if view.capture_allowed {
+                        tightened = true;
+                    }
                     view.capture_allowed = false;
                 }
+            }
+            if tightened {
+                self.needs_render = true;
             }
         }
         if file.theme.is_some() {
