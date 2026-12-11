@@ -73,14 +73,22 @@ screens=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --variant) variant=$2; shift 2 ;;
-        --package) package=$2; shift 2 ;;
-        --backend) backend=$2; shift 2 ;;
+        --variant)
+            [ $# -ge 2 ] || { echo "--variant needs an argument" >&2; exit 2; }
+            variant=$2; shift 2 ;;
+        --package)
+            [ $# -ge 2 ] || { echo "--package needs an argument" >&2; exit 2; }
+            package=$2; shift 2 ;;
+        --backend)
+            [ $# -ge 2 ] || { echo "--backend needs an argument" >&2; exit 2; }
+            backend=$2; shift 2 ;;
         # Passed through to the compositor. `--url` on a machine with one
         # screen is that page as the desktop, which is the shape this VM can
         # show: it has a single virtual display, so the two-monitor split that
         # `--url` produces on a real desk cannot be exercised in here.
-        --url) url=$2; shift 2 ;;
+        --url)
+            [ $# -ge 2 ] || { echo "--url needs an argument" >&2; exit 2; }
+            url=$2; shift 2 ;;
         --url-span) url_span=1; shift ;;
         # How many connectors virtio-gpu offers. Most of what goes wrong in
         # this compositor goes wrong on the second screen, and this is the
@@ -94,9 +102,15 @@ while [ $# -gt 0 ]; do
         # `video=Virtual-2:1280x1024e` on the kernel command line — is the
         # missing half, and neither is wired up here yet.
         # scripts/virtual-monitors.sh is the same idea on hardware, and works.
-        --screens) screens=$2; shift 2 ;;
-        --memory) memory=$2; shift 2 ;;
-        --cores) cores=$2; shift 2 ;;
+        --screens)
+            [ $# -ge 2 ] || { echo "--screens needs an argument" >&2; exit 2; }
+            screens=$2; shift 2 ;;
+        --memory)
+            [ $# -ge 2 ] || { echo "--memory needs an argument" >&2; exit 2; }
+            memory=$2; shift 2 ;;
+        --cores)
+            [ $# -ge 2 ] || { echo "--cores needs an argument" >&2; exit 2; }
+            cores=$2; shift 2 ;;
         --shell) shell_only=1; shift ;;
         # The overlay only. The base image is left alone, because re-downloading
         # 500 MB to undo a bad `pacman -U` is not a reset, it is a punishment.
@@ -156,14 +170,21 @@ else
 fi
 
 mkdir -p "$cache"
+# Serialise runs on the shared cache: overlay recreation, seed.iso and the
+# xchg rm -rf below race with a running VM otherwise. Held until exit; the
+# descriptor is released by the kernel on any exit path.
+exec 200>"$cache/.vm.lock"
+flock 200
 base=$cache/arch-base.qcow2
 if [ ! -f "$base" ]; then
     echo "downloading the Arch cloud image (about 500 MB, once)..." >&2
+    trap 'rm -f "$base.part"' EXIT
     curl -L --fail --progress-bar -o "$base.part" "$image_url"
     # Verify the partial file before it becomes the cached base, so a bad
     # download is never mistaken for one this script has already accepted.
     [ -z "$image_sha256" ] || verify_image "$base.part"
     mv "$base.part" "$base"
+    trap - EXIT
 fi
 # A cached base is as much a supply-chain input as a download: check it too.
 [ -z "$image_sha256" ] || verify_image "$base"
@@ -198,11 +219,16 @@ else
     # Worked out before the string rather than inside it: a `$(...)` whose
     # command is false takes the assignment's exit status with it, and under
     # `set -e` that ends the script here with nothing said.
-    span=
-    [ "$url_span" = 1 ] && span=--url-span
+    # Quote each argument for the guest shell with %q: a URL may contain
+    # &, spaces, ; or quotes, which interpolated raw would break the
+    # launcher or inject into it.
+    launcher_args=(viewport)
+    [ -n "$backend" ] && launcher_args+=(--shell-backend "$backend")
+    [ -n "$url" ] && launcher_args+=(--url "$url")
+    [ "$url_span" = 1 ] && launcher_args+=(--url-span)
+    printf -v launcher_cmd '%q ' "${launcher_args[@]}"
     launcher="        if [ -x /usr/bin/viewport ]; then
-          exec viewport ${backend:+--shell-backend $backend} \\
-            ${url:+--url $url} $span 2>&1 \\
+          exec $launcher_cmd 2>&1 \\
             | tee /mnt/xchg/viewport.log
         else
           echo 'no /usr/bin/viewport: the package installed no compositor.' >&2

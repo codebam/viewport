@@ -311,8 +311,9 @@ def run(
                 pacing.append(fields)
         # The last `seconds` worth, which is the loaded part of the run: the
         # ticks before it are the idle baseline and would drag the median down.
-        loaded = rates[-int(elapsed) :] if rates else []
-        loaded_windows = pacing[-int(elapsed) :] if pacing else []
+        window = int(elapsed)
+        loaded = rates[-window:] if window > 0 else []
+        loaded_windows = pacing[-window:] if window > 0 else []
 
         # What the gaps came to, over the same windows and with no filter on
         # rate. A window the shell barely painted has no gap statistics at all
@@ -397,14 +398,63 @@ def run(
         (out / "shell-load.json").write_text(json.dumps(result, indent=2))
         return result
     finally:
+        # Snapshot each tree before killing its root: foot's `sh -c` child
+        # and the compositor's setsid shell processes are descendants only
+        # until their parent dies, after which they orphan onto init and
+        # survive into the next run.
+        def _kill_tree(pids, sig):
+            for pid in pids:
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+        client_trees = []
         for client in spawned:
-            client.terminate()
+            try:
+                client_trees.append(tree(client.pid))
+            except Exception:
+                client_trees.append([client.pid])
+        try:
+            comp_tree = tree(compositor.pid) if compositor.poll() is None else []
+        except Exception:
+            comp_tree = []
+        comp_tree = list(dict.fromkeys(comp_tree))
+
+        for pids in client_trees:
+            _kill_tree(pids, signal.SIGTERM)
+        for client in spawned:
+            try:
+                client.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    client.kill()
+                except Exception:
+                    pass
+                try:
+                    client.wait(timeout=5)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        for pids in client_trees:
+            _kill_tree(pids, signal.SIGKILL)
+
         if compositor.poll() is None:
-            compositor.send_signal(signal.SIGTERM)
+            _kill_tree(comp_tree, signal.SIGTERM)
+            try:
+                compositor.send_signal(signal.SIGTERM)
+            except Exception:
+                pass
         try:
             compositor.wait(timeout=15)
         except subprocess.TimeoutExpired:
             compositor.kill()
+            try:
+                compositor.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        _kill_tree(comp_tree, signal.SIGKILL)
         handle.close()
 
 
@@ -422,6 +472,8 @@ def main() -> int:
         "than taking the screens; the numbers are indicative only",
     )
     args = parser.parse_args()
+    if args.seconds <= 0:
+        parser.error("--seconds must be positive")
 
     if args.nested:
         # Said once, here, and again in the result JSON: this run measures the

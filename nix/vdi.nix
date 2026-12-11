@@ -72,6 +72,13 @@
   # compositor an EGL context; only one of them is fast.
   hardware.graphics.enable = true;
 
+  # SECURITY NOTE (demo image): this disk is meant to be handed to other
+  # people, so the autologin tty1 user below is a demo convenience, not a
+  # real account boundary. The `viewport` user has a known password
+  # ("viewport"), is in `wheel`, and signs in automatically on tty1; the
+  # firewall is disabled below. Treat this image as a throwaway demo: change
+  # the password (or drop `wheel`) before exposing it to any network you do
+  # not fully trust.
   services.getty.autologinUser = "viewport";
   users.users.viewport = {
     isNormalUser = true;
@@ -196,7 +203,8 @@
   networking.useNetworkd = true;
   services.resolved.enable = true;
   # No services on this machine, and a firewall in front of none of them is
-  # one more thing between somebody and a desktop that works.
+  # one more thing between somebody and a desktop that works. Demo image
+  # only — see the SECURITY NOTE by the autologin user above.
   networking.firewall.enable = false;
   time.timeZone = lib.mkDefault "UTC";
 

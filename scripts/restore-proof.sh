@@ -61,13 +61,15 @@ done
 if [ -z "$display" ]; then
 	say "FAIL: the compositor never announced a display"
 	tail -20 "$LOG" | sed 's/^/    /'
-	kill "$VP" 2>/dev/null
+	kill "$VP" 2>/dev/null || true
+	wait "$VP" 2>/dev/null || true
 	exit 1
 fi
 SOCK="$RUNTIME/viewport-$display.sock"
 if [ ! -S "$SOCK" ]; then
 	say "FAIL: no control socket at $SOCK"
-	kill "$VP" 2>/dev/null
+	kill "$VP" 2>/dev/null || true
+	wait "$VP" 2>/dev/null || true
 	exit 1
 fi
 say "ok: compositor up on $display"
@@ -86,7 +88,13 @@ fi
 
 # Quit while the tint client is still running: nothing resets the ramp on the
 # way out except the compositor's own restore.
-"$BIN" msg -t quit >>"$LOG" 2>&1
+if ! "$BIN" msg -t quit >>"$LOG" 2>&1; then
+	say "FAIL-quit: the compositor did not accept the quit, so waiting for it would block until --exit-after fires"
+	kill "$VP" 2>/dev/null || true
+	wait "$VP" 2>/dev/null || true
+	kill "$GAMMA" 2>/dev/null || true
+	exit 1
+fi
 wait "$VP"
 STATUS=$?
 kill "$GAMMA" 2>/dev/null

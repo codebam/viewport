@@ -80,7 +80,7 @@ buffer it already has.
 Below 1.0 the canvas is fully usable, pointer included. That was not true when
 the layout was first written, and it is worth knowing what changed. The three
 hit tests — `surface_under`, `window_under` and `clipped_out`, all in
-`crates/viewport/src/state.rs` — asked which window was under the pointer using
+`crates/viewport/src/state/capture.rs` — asked which window was under the pointer using
 the rectangle the `Space` holds, which is the window's *full* size. A window
 drawn at 0.5 is stored at full size and painted half, so a click landed twice
 as far into the client as it looked, and dragging a window took hold of it from
@@ -168,21 +168,6 @@ only says *whose* rather than discovering anything new. A dialog whose parent
 the compositor cannot name, or whose parent is not on this plane, falls back to
 the rectangle it came with.
 
-**A dialog opens on the window it belongs to**, centred, rather than in the
-middle of the view. The rectangle a dialog arrives with was chosen to centre it
-on the *screen*, which is the right answer in every layout where the window it
-belongs to is also on the screen. Here the parent can be anywhere on a plane
-with no edges, so a dialog placed by that rectangle opens attached to nothing
-while the window that raised it sits off to one side. It is the one placement
-question a canvas has that a screen-sized layout never had to ask.
-
-The compositor names the parent on `view.added` (`parent`, omitted when there
-is none). It already reads the same link to decide the window floats at all —
-`wants_floating` looks at an xdg parent and an X11 `transient_for` — so this
-says *whose* rather than discovering anything new. A dialog whose parent the
-compositor cannot name, or whose parent is not on this plane, falls back to the
-rectangle it came with.
-
 Not every dialog knows its parent by then. One an application opens itself does
 — the parent is set before the window ever commits — but a file chooser is the
 *portal's* window, in another process, and its parent reaches the compositor
@@ -222,6 +207,7 @@ In `CANVAS`, at the top of `data/shell/canvas.js`:
 | `width` / `height` | `0.45` / `0.55` | a new window's size, as a fraction of the visible area |
 | `cascade` | `48` | how far each successive new window is offset from the last |
 | `margin` | `48` | space kept around the plane when fitting all of it on screen |
+| `minSize` | `120` | smallest size a resize drag may leave a window |
 
 The gap left when *following* focus is not among these. A followed window is
 panned flush against the area, which is already the output inset by the edge

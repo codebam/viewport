@@ -42,6 +42,10 @@ if [ -z "${XDG_VTNR:-}" ] || [ -z "${XDG_SESSION_ID:-}" ]; then
     session=$(loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null || true)
     if [ -n "$session" ]; then
         vt=$(loginctl show-session "$session" -p VTNr --value 2>/dev/null || true)
+        if [ -z "$vt" ]; then
+            echo "could not read VTNr for session $session; switch to a TTY and log in" >&2
+            exit 1
+        fi
         export XDG_SESSION_ID=$session XDG_VTNR=$vt
         echo "using session $session on tty$vt" >&2
     else
@@ -60,8 +64,12 @@ outroot="$here/bench-results/backends-$stamp"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --only) backends=("$2"); shift 2 ;;
-        --out) outroot=$2; shift 2 ;;
+        --only)
+            [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
+            backends=("$2"); shift 2 ;;
+        --out)
+            [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
+            outroot=$2; shift 2 ;;
         *) passthrough+=("$1"); shift ;;
     esac
 done

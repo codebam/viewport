@@ -56,7 +56,12 @@ section() { printf '\n===== %s =====\n' "$1"; }
 
 	section "system"
 	printf 'kernel:  %s\n' "$(uname -sr)"
-	[ -r /etc/os-release ] && . /etc/os-release && printf 'distro:  %s\n' "${PRETTY_NAME:-unknown}"
+	if [ -r /etc/os-release ]; then
+		distro=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | head -1)
+		distro=${distro%\"}; distro=${distro#\"}
+		distro=${distro%\'}; distro=${distro#\'}
+		printf 'distro:  %s\n' "${distro:-unknown}"
+	fi
 	printf 'session: %s\n' "${XDG_SESSION_TYPE:-none} (WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})"
 
 	section "graphics"

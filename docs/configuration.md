@@ -56,7 +56,7 @@ a TTY.
 {
   "url": "http://localhost:3000",
   "url_span": true,         // that page on every monitor; see below
-  "shell_backend": "wpe",   // or "webkitgtk"; see docs/shell-backends.md
+  "shell_backend": "wpe",   // or "webkitgtk", "chromium", "servo", "servoshell" or "cef"; see docs/shell-backends.md
   "timeout_ms": 5000,
   "layout": "tiling",       // built-in, or a layout_extensions name
   "layout_extensions": {
@@ -199,7 +199,7 @@ restart.
 Actions are `exec COMMAND`, `close`, `exit`, `reload`, `focus DIRECTION`,
 `mode NAME`, `appearance toggle`, `lock`, `blank`, `lock+blank`, `game-mode`,
 `background`, `volume STEP`, `volume mute`, `volume mic-mute`,
-`brightness STEP` and `shell COMMAND ARGS…`.
+`brightness STEP`, `magnify in`, `magnify out`, `magnify off` and `shell COMMAND ARGS…`.
 Typed volume and brightness actions read the resulting level back and show the
 OSD; an equivalent `exec` changes the device but cannot provide that feedback.
 `background` is the wallpaper terminal's only way in — see below.
@@ -227,7 +227,8 @@ typo there should be a message rather than a session on the wrong card.
 `config.clipboard_history`, `config.icon_theme`, `config.theme`,
 `config.rules`, `config.layer_rules`, `config.decorations`, `config.workspaces`,
 `config.opacity`, `config.idle`, `config.lid`, `config.keyboard`,
-`config.input`, `config.notifications`, `config.magnify` and `output.configure`
+`config.input`, `config.notifications`, `config.magnify`,
+`config.wallpaper_options`, `config.extensions` and `output.configure`
 change the
 compositor's copy of the configuration and re-announce it, without touching
 any file. That is the tier a wallpaper cycler runs on, and the tier the
@@ -623,7 +624,7 @@ A chord may be scoped to a mode by writing `mode/chord`, mirroring sway's
 `h` keeps meaning "focus left" everywhere else. `mode NAME` switches; the bar
 shows the active mode.
 
-Only a few things live in C on purpose: focus and pointer grabs, because they
+Only a few things live in the compositor (Rust) on purpose: focus and pointer grabs, because they
 need the seat; spawning and exit, because they must work when the shell is
 broken; `/proc` sampling and the settings portal, because a web page cannot do
 either. Everything else — tiling, workspaces, fullscreen, resizing, the bar —
@@ -1282,7 +1283,7 @@ its last definition. `data/config.example.json` is a fuller starting point.
 An entry may also be an object, which is how a binding explains itself —
 Hyprland's `bindd`. `action` is the action the string form would carry, and
 `description` is shown instead of the raw action wherever bindings are listed:
-the tutorial on an empty desktop, and `bind.list` on the socket. An object with
+the tutorial on an empty desktop, and the `config` event's `binds` list. An object with
 no `action` claims the chord and does nothing, exactly as a `null` does.
 
 ```json
@@ -1355,8 +1356,8 @@ desktop, because it does not choose its own pid.
 page was told, and `view N: placed at …; the page asked for …` for where a
 window ended up and what was asked for.
 
-This is implemented for the out-of-process backends — `webkitgtk` and
-`chromium`, and `cef` when it lands. The in-process `wpe` backend still runs one
+This is implemented for the out-of-process backends — `webkitgtk`, `chromium`,
+`servo`, `servoshell` and `cef`. The in-process `wpe` backend still runs one
 engine across the whole layout, so `--url` there behaves as it always did.
 
 ### Running one application: kiosk mode
@@ -1388,9 +1389,11 @@ Precedence is flags > config file > defaults.
 --width N                    the headless output's width (default 1920)
 --height N                   and its height (default 1080)
 --config PATH                the config file, instead of the default one
---layout NAME                tiling, scrolling, solar, matrix or canvas, over the config
+--layout NAME                a built-in or layout_extensions name, over the config
 --renderer NAME              vulkan or gles, over $VIEWPORT_RENDERER
 --pixel-format N             scanout bits per channel: 8, 10 or auto, over $VIEWPORT_PIXEL_FORMAT
+--gpu PATH                   which card renders: part of a device path, over $VIEWPORT_GPU
+--cross-gpu MODE             with two cards, what clients may allocate: native or portable
 --shell-backend NAME         which engine draws the desktop; see docs/shell-backends.md
 --url URL                    a page to run instead of the bundled desktop
 --url-span                   give that page every monitor, not just the first
@@ -2171,7 +2174,7 @@ compositor over the same JSON channel it uses for window layout, and may
 register further bindings with `bind.add`. That layer is additive and
 expendable by design: keep `exit` and a terminal in the config file so they
 survive the shell being unreachable. Everything else — wallpaper, dock
-contents, theming — is pure shell state and never reaches the C side.
+contents, theming — is pure shell state and never reaches the compositor.
 
 On NixOS the flake's module renders all of this for you:
 

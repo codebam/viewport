@@ -17,7 +17,7 @@
 #
 # Three of the four backends are packaged here. `cef` is not, and cannot be
 # from the repositories: CEF is a prebuilt binary bundle, the only Arch package
-# of it is `cef-minimal` in the AUR, and that is CEF 121 against the 149 this
+# of it is `cef-minimal` in the AUR, and that is CEF 121 against the 151 this
 # tree is written for — a mismatch the loader reports as
 # "CefApp_0_CToCpp called with invalid version -1" rather than as a version
 # mismatch. `chromium` gives Arch a Blink shell with nothing outside the

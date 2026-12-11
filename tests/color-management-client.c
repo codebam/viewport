@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -215,8 +216,14 @@ static void registry_global(void *data, struct wl_registry *registry,
 		state->manager_version = bind;
 		state->manager = wl_registry_bind(registry, name,
 			&wp_color_manager_v1_interface, bind);
-		wp_color_manager_v1_add_listener(state->manager,
-			&manager_listener, state);
+		if (state->manager == NULL ||
+		    wp_color_manager_v1_add_listener(state->manager,
+			&manager_listener, state) < 0) {
+			fputs("cannot listen to the color manager\n", stderr);
+			state->manager = NULL;
+			state->got_manager = false;
+			return;
+		}
 		state->got_manager = true;
 	}
 }
@@ -234,20 +241,51 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-/* Round-trip until the creation request has been answered either way. */
+/* Boundedly await the creation request's answer (5s): a compositor that
+ * accepts it but never replies must fail the test, not hang the suite. */
 static int await_description(struct state *state, struct description *seen)
 {
-	(void)seen;
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
 
-	while (wl_display_dispatch(state->display) != -1) {
-		/* A local read of the status the listener just wrote: the
-		 * dispatch above returns once events have been read, so the
-		 * listener has run by the time it does. */
+	while (seen->status == DESCRIPTION_PENDING) {
+		if (wl_display_dispatch_pending(state->display) < 0) {
+			return -1;
+		}
 		if (seen->status != DESCRIPTION_PENDING) {
-			return 0;
+			break;
+		}
+		if (wl_display_flush(state->display) < 0 && errno != EAGAIN) {
+			return -1;
+		}
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+			+ (now.tv_nsec - start.tv_nsec) / 1000000;
+		long remain = 5000 - elapsed_ms;
+		if (remain <= 0) {
+			fputs("timed out awaiting the description\n", stderr);
+			return -1;
+		}
+		struct pollfd pfd = {
+			.fd = wl_display_get_fd(state->display),
+			.events = POLLIN,
+		};
+		int ready = poll(&pfd, 1, (int)remain);
+		if (ready < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (ready == 0) {
+			fputs("timed out awaiting the description\n", stderr);
+			return -1;
+		}
+		if (wl_display_dispatch(state->display) < 0) {
+			return -1;
 		}
 	}
-	return -1;
+	return 0;
 }
 
 /* The connection must die: a refused request is a fatal protocol error, and a
@@ -371,16 +409,19 @@ static int mode_windows(struct state *state, bool bt2100)
 
 	if (await_description(state, &seen) != 0) {
 		perror("awaiting the description");
+		wp_image_description_v1_destroy(description);
 		return 1;
 	}
 	if (seen.status != DESCRIPTION_READY2) {
 		fprintf(stderr, "expected ready2, saw status %d\n", seen.status);
+		wp_image_description_v1_destroy(description);
 		return 1;
 	}
-	/* Identity 0 is reserved by the protocol: a compositor that hands it
-	 * out is one whose identities cannot be compared. */
-	if (seen.identity_lo == 0) {
+	/* Protocol zero identity is hi==0 && lo==0; a valid hi!=0,lo==0
+	 * must not be rejected. */
+	if (seen.identity_hi == 0 && seen.identity_lo == 0) {
 		fputs("ready2 carried the reserved identity 0\n", stderr);
+		wp_image_description_v1_destroy(description);
 		return 1;
 	}
 	wp_image_description_v1_destroy(description);
@@ -413,6 +454,7 @@ static int mode_parametric(struct state *state)
 		wp_image_description_creator_params_v1_create(creator);
 	if (!description) {
 		fputs("create returned nothing\n", stderr);
+		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	wp_image_description_v1_add_listener(description, &description_listener,
@@ -420,13 +462,24 @@ static int mode_parametric(struct state *state)
 
 	if (await_description(state, &seen) != 0) {
 		perror("awaiting the description");
+		wp_image_description_v1_destroy(description);
+		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	if (seen.status != DESCRIPTION_READY2) {
 		fprintf(stderr, "expected ready2, saw status %d\n", seen.status);
+		wp_image_description_v1_destroy(description);
+		wp_image_description_creator_params_v1_destroy(creator);
+		return 1;
+	}
+	if (seen.identity_hi == 0 && seen.identity_lo == 0) {
+		fputs("ready2 carried the reserved identity 0\n", stderr);
+		wp_image_description_v1_destroy(description);
+		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	wp_image_description_v1_destroy(description);
+	wp_image_description_creator_params_v1_destroy(creator);
 	return 0;
 }
 

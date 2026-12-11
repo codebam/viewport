@@ -22,7 +22,7 @@ branch instead of a tag — so a change to a build step belongs in the source
 recipe and then in its twin.
 
 `cef` has no recipe at all: CEF is a prebuilt bundle, Arch's only package of it
-is `cef-minimal` at CEF 121 against the 149 this tree needs, and `chromium`
+is `cef-minimal` at CEF 121 against the 151 this tree needs, and `chromium`
 gives Arch the same engine out of the repositories. `servoshell` has none
 either — nixpkgs' `servo` has no Arch counterpart.
 

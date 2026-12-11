@@ -32,7 +32,12 @@
 # and XDG_RUNTIME_DIR is what the control-socket tests need: the compositor
 # refuses to start without one, and the failure reads as "the compositor never
 # created /tmp/viewport-test-*.sock" rather than as a missing variable.
-FROM docker.io/library/archlinux:latest
+# packaging/Containerfile is the source of truth for ARCH_BASE and for the
+# wpe dependency list below: keep the list here in sync with it (the makepkg
+# sed guard there is deliberately absent here). ARCH_BASE mirrors packaging's
+# ARG so production runs can pin a digest the same way.
+ARG ARCH_BASE=docker.io/library/archlinux:base-devel
+FROM ${ARCH_BASE}
 
 # The wpe recipe's own dependencies, the same list as
 # packaging/Containerfile, because this image is built from the base

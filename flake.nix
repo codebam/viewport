@@ -102,9 +102,17 @@
           # even though the path exists — bwrap simply cannot see it. The file
           # it patches, UIProcess/Launcher/glib/BubblewrapLauncher.cpp, is
           # shared glib code and is present in the WPE tarball too.
-          patches = builtins.filter
-            (p: builtins.match ".*fix-bubblewrap-paths.*" (toString p) != null)
-            (old.patches or [ ]);
+          # If nixpkgs renames/removes that patch this filter yields []: the
+          # derivation still builds and the sandbox failure above returns at run
+          # time with no eval signal, so refuse evaluation instead.
+          patches = let
+            filtered = builtins.filter
+              (p: builtins.match ".*fix-bubblewrap-paths.*" (toString p) != null)
+              (old.patches or [ ]);
+          in
+            pkgs.lib.assertMsg (builtins.length filtered == 1)
+              "wpewebkit: expected exactly one fix-bubblewrap-paths patch in nixpkgs' webkitgtk patches, found ${toString (builtins.length filtered)}; nixpkgs patch list: ${pkgs.lib.concatMapStringsSep ", " toString (old.patches or [ ])}"
+              filtered;
 
           # Likewise, GTK-specific postPatch fixups do not apply here.
           postPatch = ''
@@ -1427,7 +1435,8 @@
             xdg.portal = {
               enable = true;
 
-              # Screenshot, and ScreenCast for a session running the C build.
+              # Screenshot, and ScreenCast's fallback chain include the wlr
+              # backend for other compositors on the same seat.
               # Viewport speaks the wlr-screencopy and ext-image-copy-capture
               # protocols this backend needs.
               wlr.enable = lib.mkDefault true;
@@ -1466,8 +1475,9 @@
                 # captures outputs and nothing else, so an application asking
                 # to share a window is handed a whole screen. Viewport
                 # composites windows already, and owning the interface is what
-                # lets it offer one. wlr stays the fallback for a session
-                # running the C build, which does not answer this.
+                # lets it offer one. `wlr` stays in the chain after
+                # `viewport` for any other compositor/session shape that does
+                # not answer ScreenCast itself.
                 "org.freedesktop.impl.portal.ScreenCast" = [ "viewport" "wlr" ];
                 # RemoteDesktop has to name whoever ScreenCast named. It is
                 # that interface plus input injection, served from the same

@@ -40,9 +40,8 @@ scene graph.
   output scans out. A test that agrees with the code says nothing about whether
   either agrees with Smithay.
 - **DrmOutput not hearing about the change.** `initialize_output` is given the
-  `Output` itself (`crates/viewport/src/udev.rs`), so the mode source is
-  `OutputModeSource::Auto` and size, scale and transform are re-read every
-  frame.
+  `Output` itself (`crates/viewport/src/udev.rs`), so size, scale and transform
+  are re-read every frame.
 - **The layer map.** It held the pre-rotation shape, which made the usable area
   landscape on a portrait screen. Fixed in `ViewportState::output_reshaped`.
   The shell now lays a rotated DP-3 out correctly — the log shows columns of

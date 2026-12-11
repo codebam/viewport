@@ -30,11 +30,21 @@ outroot="$here/bench-results/shell-$stamp"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --only) backends=("$2"); shift 2 ;;
-        --seconds) seconds=$2; shift 2 ;;
-        --clients) clients=$2; shift 2 ;;
-        --runs) runs=$2; shift 2 ;;
-        --out) outroot=$2; shift 2 ;;
+        --only)
+            [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
+            backends=("$2"); shift 2 ;;
+        --seconds)
+            [ $# -ge 2 ] || { echo "--seconds needs an argument" >&2; exit 2; }
+            seconds=$2; shift 2 ;;
+        --clients)
+            [ $# -ge 2 ] || { echo "--clients needs an argument" >&2; exit 2; }
+            clients=$2; shift 2 ;;
+        --runs)
+            [ $# -ge 2 ] || { echo "--runs needs an argument" >&2; exit 2; }
+            runs=$2; shift 2 ;;
+        --out)
+            [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
+            outroot=$2; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -49,6 +59,10 @@ if [ -z "${XDG_VTNR:-}" ] || [ -z "${XDG_SESSION_ID:-}" ]; then
         exit 1
     fi
     vt=$(loginctl show-session "$session" -p VTNr --value 2>/dev/null || true)
+    if [ -z "$vt" ]; then
+        echo "could not read VTNr for session $session; switch to a TTY and log in" >&2
+        exit 1
+    fi
     export XDG_SESSION_ID=$session XDG_VTNR=$vt
     echo "using session $session on tty$vt" >&2
 fi
@@ -65,6 +79,10 @@ declare -A binary
 for backend in "${backends[@]}"; do
     echo "building .#$backend (nothing is on screen until every build is done)..." >&2
     binary[$backend]=$(nix build "$here#$backend" --no-link --print-out-paths)/bin/viewport
+    [ -x "${binary[$backend]}" ] || {
+        echo "no viewport binary in ${binary[$backend]%"/bin/viewport"}" >&2
+        exit 1
+    }
 done
 
 mkdir -p "$outroot"

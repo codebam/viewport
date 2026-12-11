@@ -106,4 +106,11 @@ case " $* " in
     *) set -- --drm "$@" ;;
 esac
 
-exec "$binary" "$@" 2>&1 | tee "$log"
+# Not exec: exit with the compositor's status (PIPESTATUS[0]) even if tee
+# fails, rather than pipefail surfacing tee's failure as the run's result.
+if "$binary" "$@" 2>&1 | tee "$log"; then
+    exit 0
+else
+    status=${PIPESTATUS[0]}
+    exit "$status"
+fi

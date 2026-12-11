@@ -36,7 +36,7 @@
   # Whatever the flake recommends, so this tries the thing people install
   # rather than a backend chosen here to make the VM look good. Not named at
   # all, so it follows `programs.viewport.shellBackend`'s own default — which
-  # is `cef` — and moves when that moves. Any other is one line:
+  # is `chromium` — and moves when that moves. Any other is one line:
   #
   #     programs.viewport.shellBackend = "webkitgtk";
 

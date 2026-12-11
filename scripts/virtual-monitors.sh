@@ -197,6 +197,7 @@ plug()   { write "$CONFIGFS/connectors/connector${1:-0}/status" 1; echo "connect
 unplug() { write "$CONFIGFS/connectors/connector${1:-0}/status" 2; echo "connector${1:-0} unplugged"; }
 
 down() {
+    local failed=0
     if as_root test -d "$CONFIGFS"; then
         write "$CONFIGFS/enabled" 0 || true
         # Symlinks before directories, innermost first: configfs refuses to
@@ -208,12 +209,17 @@ down() {
             as_root rm -f "$CONFIGFS/connectors/connector$i/possible_encoders/encoder$i" 2>/dev/null || true
         done
         for (( i = 0; i < 8; i++ )); do
-            as_root rmdir "$CONFIGFS/connectors/connector$i" 2>/dev/null || true
-            as_root rmdir "$CONFIGFS/encoders/encoder$i" 2>/dev/null || true
-            as_root rmdir "$CONFIGFS/crtcs/crtc$i" 2>/dev/null || true
-            as_root rmdir "$CONFIGFS/planes/plane$i" 2>/dev/null || true
+            as_root test -e "$CONFIGFS/connectors/connector$i" && \
+                { as_root rmdir "$CONFIGFS/connectors/connector$i" || failed=1; }
+            as_root test -e "$CONFIGFS/encoders/encoder$i" && \
+                { as_root rmdir "$CONFIGFS/encoders/encoder$i" || failed=1; }
+            as_root test -e "$CONFIGFS/crtcs/crtc$i" && \
+                { as_root rmdir "$CONFIGFS/crtcs/crtc$i" || failed=1; }
+            as_root test -e "$CONFIGFS/planes/plane$i" && \
+                { as_root rmdir "$CONFIGFS/planes/plane$i" || failed=1; }
         done
-        as_root rmdir "$CONFIGFS" 2>/dev/null || true
+        as_root test -e "$CONFIGFS" && \
+            { as_root rmdir "$CONFIGFS" || failed=1; }
     fi
 
     as_root rm -f "$RULE"
@@ -224,6 +230,11 @@ down() {
     sleep 1
     echo
     status
+    if [ "$failed" -ne 0 ]; then
+        echo "down: teardown incomplete; directories remain under $CONFIGFS" >&2
+        echo "is a compositor still holding the card? stop it, then 'down' again." >&2
+        return 1
+    fi
 }
 
 case "${1:-}" in

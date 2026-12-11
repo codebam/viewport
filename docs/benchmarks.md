@@ -197,20 +197,21 @@ scripts/bench-backends.sh --only cef
 
 Each backend is a package rather than a flag, because the packaged wrapper is
 what names the engine and installs the shell program beside the compositor; the
-script builds all four before measuring any, so a build failure in the last one
+script builds all five packaged backends before measuring any, so a build failure in the last one
 does not arrive after three runs have already had the machine.
 
-All four come from this flake. Three of them are packaged for Arch as well —
-`packaging/aur/viewport-{wpe,webkitgtk,chromium}` — and `cef` is not: CEF ships as a
+All five packaged backends come from this flake (wpe, webkitgtk, chromium, cef,
+servoshell; the embedded `servo` remains unpackaged). Three of them are packaged for Arch as well —
+`packaging/aur/viewport-{wpe,webkitgtk,chromium}` — and `cef` and `servoshell` are not: CEF ships as a
 prebuilt binary bundle, the only Arch package of it is `cef-minimal` in the AUR,
 and that is CEF 121 against the 151 this tree is built against. So a comparison
-run on Arch is three engines wide and one on nix is four.
+run on Arch is three engines wide and one on nix is five.
 
 ### What one run said
 
 `--drm` from a TTY, DP-1 at 2560x1440@120 with a 5120x1440 layout, `--runs 3`,
 median of three. Same compositor binary in all four, same shell page, same
-client.
+client. (That run predates the packaged `servoshell`; see above.)
 
 | backend | fifo fps | cpu ms/frame | comp cpu % | session cpu % | compositor rss MB | start → shell talking |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -118,20 +118,42 @@ fullscreen=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --only) only=$2; shift 2 ;;
-        --runs) runs=$2; shift 2 ;;
-        --scale) scale=$2; shift 2 ;;
-        --clients) clients=$2; shift 2 ;;
-        --output) output=$2; shift 2 ;;
-        --second) second=$2; shift 2 ;;
-        --mode) mode=$2; shift 2 ;;
+        --only)
+            [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
+            only=$2; shift 2 ;;
+        --runs)
+            [ $# -ge 2 ] || { echo "--runs needs an argument" >&2; exit 2; }
+            runs=$2; shift 2 ;;
+        --scale)
+            [ $# -ge 2 ] || { echo "--scale needs an argument" >&2; exit 2; }
+            scale=$2; shift 2 ;;
+        --clients)
+            [ $# -ge 2 ] || { echo "--clients needs an argument" >&2; exit 2; }
+            clients=$2; shift 2 ;;
+        --output)
+            [ $# -ge 2 ] || { echo "--output needs an argument" >&2; exit 2; }
+            output=$2; shift 2 ;;
+        --second)
+            [ $# -ge 2 ] || { echo "--second needs an argument" >&2; exit 2; }
+            second=$2; shift 2 ;;
+        --mode)
+            [ $# -ge 2 ] || { echo "--mode needs an argument" >&2; exit 2; }
+            mode=$2; shift 2 ;;
         --fullscreen) fullscreen=1; shift ;;
         --no-fullscreen) fullscreen=0; shift ;;
         --drm) drm=1; shift ;;
-        --out) outdir=$2; shift 2 ;;
-        --vkcube) vkcube=$2; shift 2 ;;
-        --viewport) viewport_bin=$2; shift 2 ;;
-        --niri) niri_bin=$2; shift 2 ;;
+        --out)
+            [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
+            outdir=$2; shift 2 ;;
+        --vkcube)
+            [ $# -ge 2 ] || { echo "--vkcube needs an argument" >&2; exit 2; }
+            vkcube=$2; shift 2 ;;
+        --viewport)
+            [ $# -ge 2 ] || { echo "--viewport needs an argument" >&2; exit 2; }
+            viewport_bin=$2; shift 2 ;;
+        --niri)
+            [ $# -ge 2 ] || { echo "--niri needs an argument" >&2; exit 2; }
+            niri_bin=$2; shift 2 ;;
         -h|--help) sed -n '3,52p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -181,7 +203,14 @@ if [ "$only" = niri ] || [ "$only" = all ]; then
     fi
     if [ -z "$niri_bin" ] || [ ! -x "$niri_bin" ]; then
         echo "building niri from nixpkgs..." >&2
-        niri_out=$(nix build --no-link --print-out-paths nixpkgs#niri 2>/dev/null || true)
+        niri_log=$(mktemp "${TMPDIR:-/tmp}/bench-vkcube-niri.XXXXXX")
+        if ! niri_out=$(nix build --no-link --print-out-paths nixpkgs#niri 2>"$niri_log"); then
+            echo "building niri failed; nix said:" >&2
+            cat "$niri_log" >&2
+            rm -f "$niri_log"
+            exit 1
+        fi
+        rm -f "$niri_log"
         niri_bin=$niri_out/bin/niri
     fi
     if [ ! -x "$niri_bin" ]; then
@@ -359,6 +388,28 @@ comp_log=""
 sway_sock=""
 comp_exe=""
 comp_started=0
+sampler_pid=""
+verify_pid=""
+client_pids=()
+
+# Stop background helpers that only exist inside a pass. Without this they
+# survive an interrupt/error: the sampler loop appends to .gpu-samples
+# forever and orphans verify_placement output.
+kill_background_helpers() {
+    local pid
+    for pid in ${sampler_pid:+$sampler_pid} ${verify_pid:+$verify_pid} ${fullscreener_pid:+$fullscreener_pid}; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    sampler_pid=""
+    verify_pid=""
+    for pid in "${client_pids[@]:-}"; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    client_pids=()
+}
 
 # When a process began, in clock ticks since boot: field 22 of /proc/pid/stat,
 # counting from after the command name.
@@ -804,7 +855,12 @@ stop_view_listener() {
 }
 
 stop_compositor() {
+    kill_background_helpers
     stop_view_listener
+    # Clear scratch files left by an early EXIT; the final rm at the end of
+    # the script handles the normal path.
+    [ -n "$outdir" ] && rm -f "$outdir/.gpu-samples" "$outdir/.geometry" \
+        "$outdir/.stamp" "$outdir/.outputs.json" "$outdir/.workspaces.json" 2>/dev/null || true
     [ -n "$comp_pid" ] || return 0
     if [ "$comp_kind" = viewport ]; then
         python3 - "$runtime/viewport-$comp_display.sock" <<'PY' || true
@@ -852,7 +908,7 @@ client_geometry() {
     env WAYLAND_DISPLAY="$comp_display" WAYLAND_DEBUG=1 "$vkcube" \
         --wsi wayland --c 400 --present_mode 2 2>&1 |
         sed -n 's/.*xdg_toplevel#[0-9]*\.configure(\([0-9]*\), \([0-9]*\).*/\1x\2/p' |
-        grep -v '^0x0$' | tail -1
+        grep -v '^0x0$' | tail -1 || true
 }
 
 # Which connector the client ended up on.
@@ -980,7 +1036,8 @@ one_pass() {
             sleep 0.2
         done
     ) &
-    local sampler=$!
+    sampler_pid=$!
+    local sampler=$sampler_pid
 
     local before_comp before_tree start end
     before_comp=$(ticks_of "$comp_pid")
@@ -992,10 +1049,30 @@ one_pass() {
     for (( i = 0; i < n; i++ )); do
         env WAYLAND_DISPLAY="$comp_display" "$vkcube" \
             --wsi wayland --c "$count" --present_mode "$mode" \
-            >/dev/null 2>&1 &
+            >/dev/null 2>"$outdir/.vkcube-$i.log" &
         pids+=($!)
     done
-    for i in "${pids[@]}"; do wait "$i" || true; done
+    client_pids=("${pids[@]}")
+
+    # A client that crashes instantly (wrong display, no GPU) would
+    # otherwise yield a tiny wall time and bogus fps/CPU rows. Fail the pass
+    # and keep its stderr in the results dir.
+    local client_failed=0
+    for i in "${!pids[@]}"; do
+        if ! wait "${pids[$i]}"; then
+            echo "vkcube client $i exited non-zero; see $outdir/.vkcube-$i.log" >&2
+            cat "$outdir/.vkcube-$i.log" >&2
+            client_failed=1
+        fi
+    done
+    if [ "$client_failed" -ne 0 ]; then
+        kill "$sampler" 2>/dev/null || true
+        wait "$sampler" 2>/dev/null || true
+        sampler_pid=""
+        client_pids=()
+        return 1
+    fi
+    client_pids=()
 
     end=$(date +%s.%N)
     local after_comp after_tree
@@ -1004,6 +1081,7 @@ one_pass() {
 
     kill "$sampler" 2>/dev/null || true
     wait "$sampler" 2>/dev/null || true
+    sampler_pid=""
 
     local gpu_mean
     gpu_mean=$(awk '{s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
@@ -1363,7 +1441,8 @@ one_pass_mm() {
             sleep 0.2
         done
     ) &
-    local sampler=$!
+    sampler_pid=$!
+    local sampler=$sampler_pid
 
     local before_comp before_tree
     before_comp=$(ticks_of "$comp_pid")
@@ -1378,8 +1457,9 @@ one_pass_mm() {
     start_a=$(date +%s.%N)
     env WAYLAND_DISPLAY="$comp_display" "$vkcube" \
         --wsi wayland --c "$count_a" --present_mode "$mode_a" \
-        >/dev/null 2>&1 &
+        >/dev/null 2>"$outdir/.vkcube-a.log" &
     local pid_a=$!
+    client_pids+=("$pid_a")
 
     # Mapped before the second is placed, or moving focus moves nothing and
     # both clients open on the same screen — which reads as a successful run
@@ -1391,8 +1471,9 @@ one_pass_mm() {
     start_b=$(date +%s.%N)
     env WAYLAND_DISPLAY="$comp_display" "$vkcube" \
         --wsi wayland --c "$count_b" --present_mode "$mode_b" \
-        >/dev/null 2>&1 &
+        >/dev/null 2>"$outdir/.vkcube-b.log" &
     local pid_b=$!
+    client_pids+=("$pid_b")
 
     # Where the clients actually are, while both are still up.
     #
@@ -1415,20 +1496,37 @@ one_pass_mm() {
     # starved. The giveaway was wall_b coming back as 7.598 and 7.599 for runs
     # with half the frame count between them.
     verify_placement &
-    local verify_pid=$!
+    verify_pid=$!
+    local verify_pid_local=$verify_pid
 
-    wait "$pid_b" 2>/dev/null || true
+    local client_failed=0
+    if ! wait "$pid_b"; then
+        echo "vkcube client (second screen) exited non-zero; see $outdir/.vkcube-b.log" >&2
+        cat "$outdir/.vkcube-b.log" >&2
+        client_failed=1
+    fi
     local end_b
     end_b=$(date +%s.%N)
-    wait "$pid_a" 2>/dev/null || true
+    if ! wait "$pid_a"; then
+        echo "vkcube client (busy screen) exited non-zero; see $outdir/.vkcube-a.log" >&2
+        cat "$outdir/.vkcube-a.log" >&2
+        client_failed=1
+    fi
     local end_a
     end_a=$(date +%s.%N)
+    client_pids=()
 
     kill "$sampler" 2>/dev/null || true
     wait "$sampler" 2>/dev/null || true
+    sampler_pid=""
     # After the clocks are stopped: it has nothing to do with how long anything
     # took, and everything to do with whether the run meant what it says.
-    wait "$verify_pid" 2>/dev/null || true
+    wait "$verify_pid_local" 2>/dev/null || true
+    verify_pid=""
+
+    if [ "$client_failed" -ne 0 ]; then
+        return 1
+    fi
 
     local after_comp after_tree gpu_mean
     after_comp=$(ticks_of "$comp_pid")
@@ -1732,7 +1830,8 @@ case "$only" in
     all) bench_one viewport; bench_one sway; bench_one niri ;;
     *) bench_one "$only" ;;
 esac
-rm -f "$outdir/.gpu-samples" "$outdir/.geometry"
+rm -f "$outdir/.gpu-samples" "$outdir/.geometry" "$outdir/.stamp" \
+    "$outdir/.outputs.json" "$outdir/.workspaces.json" "$outdir"/.vkcube-*.log
 
 # --------------------------------------------------------------------------
 # The summary. Median rather than mean: one scheduler hiccup in a five-second

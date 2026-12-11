@@ -50,7 +50,13 @@ socket.on('data', (chunk) => {
   while ((index = buffer.indexOf('\n')) >= 0) {
     const line = buffer.slice(0, index);
     buffer = buffer.slice(index + 1);
-    if (line) handle(JSON.parse(line));
+    if (line) {
+      try {
+        handle(JSON.parse(line));
+      } catch (e) {
+        console.error('bad line: ' + line, e.message);
+      }
+    }
   }
 });
 

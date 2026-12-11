@@ -38,7 +38,10 @@ import time
 
 def find_socket():
     for pattern in ("/run/user/*/viewport-*.sock", "/tmp/viewport-*.sock"):
-        hits = sorted(glob.glob(pattern))
+        hits = sorted(
+            glob.glob(pattern),
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+        )
         if hits:
             return hits[-1]
     return None
@@ -113,24 +116,22 @@ def probe(path, timeout):
     """Round-trip one request. Returns seconds, or None if it never answered."""
     started = time.monotonic()
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(path)
-        # Drain the state the compositor pushes at every new client, so the
-        # reply being waited for is the one this asked for.
-        deadline = started + timeout
-        s.sendall(b'{"type":"output.query"}\n')
-        buf = b""
-        while time.monotonic() < deadline:
-            chunk = s.recv(1 << 16)
-            if not chunk:
-                break
-            buf += chunk
-            if b'"output.layout"' in buf:
-                s.close()
-                return time.monotonic() - started
-        s.close()
-        return None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            # Drain the state the compositor pushes at every new client, so the
+            # reply being waited for is the one this asked for.
+            deadline = started + timeout
+            s.sendall(b'{"type":"output.query"}\n')
+            buf = b""
+            while time.monotonic() < deadline:
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    break
+                buf += chunk
+                if b'"output.layout"' in buf:
+                    return time.monotonic() - started
+            return None
     except (socket.timeout, TimeoutError):
         return None
     except OSError:

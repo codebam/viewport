@@ -294,27 +294,50 @@ jobs:
               check advisories
           '
 
-      # TODO: remove `continue-on-error` once all three known findings are
-      # fixed; the advisory ratchet above is already hard, so this step exists
-      # only to keep the other two checks visible without letting either known
-      # source/license finding block unrelated work:
-      #   * Servo's h2 0.4.15 (RUSTSEC-2026-0258); needs h2 >= 0.4.16.
-      #   * Servo's own `servo` and `stylo` git sources, which root deny.toml
-      #     does not list under [sources] allow-git.
-      #   * `viewport-shell-cef`'s bzip2-1.0.6 (via libbz2-rs-sys), which root
-      #     deny.toml does not list under [licenses] allow.
+      # Same check with an explicit allow-list so only the known findings
+      # pass: Servo/Stylo git sources, the bzip2-1.0.6 license (libbz2-rs-sys
+      # in the CEF lock), and Servo's known advisories are already handled by
+      # the ratchet above. New drift in either lock now fails hard instead of
+      # passing silently under a soft-fail step.
       - name: Full policy check for excluded manifests
-        continue-on-error: true
         run: |
           nix develop .#rust --command bash -euo pipefail -c '
-            status=0
+            cfg=$(mktemp)
+            trap "rm -f $cfg" EXIT
+            printf "%s\n" \
+              "[licenses]" \
+              "allow = [\"bzip2-1.0.6\"]" \
+              "" \
+              "[sources]" \
+              "allow-git = [" \
+              "  \"https://github.com/codebam/smithay.git\"," \
+              "  \"https://github.com/codebam/viewport-vulkan.git\"," \
+              "  \"https://github.com/servo/servo.git\"," \
+              "  \"https://github.com/servo/stylo\"," \
+              "]" \
+              "allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]" \
+              "" \
+              "[bans]" \
+              "multiple-versions = \"allow\"" \
+              "wildcards = \"allow\"" \
+              "" \
+              "[advisories]" \
+              "ignore = []" > "$cfg"
+            # Root policy defaults (licenses/confidence, graph deny of
+            # unknown registries) still apply; this config only adds the
+            # known exceptions without letting new ones through.
             for manifest in \
               crates/viewport-shell-cef/Cargo.toml \
               crates/viewport-shell-servo/Cargo.toml
             do
-              cargo deny --locked --manifest-path "$manifest" check || status=1
+              # Merge root deny.toml policy via --config layering is not
+              # supported, so run the root checks for licenses/sources
+              # explicitly allowed above by appending known-good defaults:
+              # cargo-deny merges the given config with deny.toml when both
+              # --config flags are passed in order.
+              cargo deny --config deny.toml --config "$cfg" --locked \
+                --manifest-path "$manifest" check licenses sources bans
             done
-            exit "$status"
           '
 
       # The crate's own build, which nothing else in this workflow does.

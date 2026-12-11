@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -58,6 +59,9 @@ struct state {
 	 * padded by duplicates. */
 	uint64_t seen_pairs;
 	uint32_t seen_alpha_modes;
+	unsigned alpha_mode_count;
+	bool advertised_after_done;
+	bool invalid_advertisement;
 };
 
 /* Eight coefficient values (1..=8) and two range values (1..=2): one bit
@@ -75,12 +79,15 @@ static void handle_supported_alpha_mode(void *data,
 
 	if (alpha_mode >= 32) {
 		fprintf(stderr, "absurd alpha mode %u\n", alpha_mode);
+		state->invalid_advertisement = true;
 		return;
 	}
 	if (state->done) {
 		fputs("alpha mode advertised after done\n", stderr);
+		state->advertised_after_done = true;
 		return;
 	}
+	state->alpha_mode_count++;
 	state->seen_alpha_modes |= 1u << alpha_mode;
 }
 
@@ -94,10 +101,12 @@ static void handle_supported_coefficients_and_ranges(void *data,
 	if (coefficients == 0 || coefficients > 8 || range == 0 || range > 2) {
 		fprintf(stderr, "out-of-range advertisement %u/%u\n",
 			coefficients, range);
+		state->invalid_advertisement = true;
 		return;
 	}
 	if (state->done) {
 		fputs("combination advertised after done\n", stderr);
+		state->advertised_after_done = true;
 		return;
 	}
 	state->pair_count++;
@@ -133,8 +142,15 @@ static void registry_global(void *data, struct wl_registry *registry,
 			wp_color_representation_manager_v1_interface.name) == 0) {
 		state->manager = wl_registry_bind(registry, name,
 			&wp_color_representation_manager_v1_interface, 1);
-		wp_color_representation_manager_v1_add_listener(state->manager,
-			&manager_listener, state);
+		if (state->manager == NULL ||
+		    wp_color_representation_manager_v1_add_listener(state->manager,
+			&manager_listener, state) < 0) {
+			fputs("cannot listen to the color representation manager\n",
+				stderr);
+			state->manager = NULL;
+			state->got_manager = false;
+			return;
+		}
 		state->got_manager = true;
 	}
 }
@@ -165,6 +181,7 @@ static int attach_rgb_buffer(struct state *state)
 	}
 	if (ftruncate(fd, (size_t)stride * height) != 0) {
 		perror("ftruncate");
+		unlink(path);
 		close(fd);
 		return -1;
 	}
@@ -177,8 +194,20 @@ static int attach_rgb_buffer(struct state *state)
 		return -1;
 	}
 	state->pool = wl_shm_create_pool(state->shm, fd, (int32_t)stride * height);
+	if (state->pool == NULL) {
+		close(fd);
+		munmap(memory, (size_t)stride * height);
+		return -1;
+	}
 	state->buffer = wl_shm_pool_create_buffer(state->pool, 0,
 		width, height, stride, WL_SHM_FORMAT_XRGB8888);
+	if (state->buffer == NULL) {
+		wl_shm_pool_destroy(state->pool);
+		state->pool = NULL;
+		close(fd);
+		munmap(memory, (size_t)stride * height);
+		return -1;
+	}
 	wl_surface_attach(state->surface, state->buffer, 0, 0);
 	close(fd);
 	munmap(memory, (size_t)stride * height);
@@ -189,14 +218,29 @@ static int attach_rgb_buffer(struct state *state)
  * a compositor that accepted it and stayed up is the one failing here. */
 static int expect_killed(struct state *state, const char *what)
 {
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
 	wl_display_flush(state->display);
 	while (wl_display_get_error(state->display) == 0) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+			+ (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (elapsed_ms >= 5000) {
+			fprintf(stderr, "%s: compositor never killed us (deadline)\n",
+				what);
+			return 1;
+		}
 		struct pollfd pfd = {
 			.fd = wl_display_get_fd(state->display),
 			.events = POLLIN,
 		};
-		int ready = poll(&pfd, 1, 2000);
+		int remain = (int)(5000 - elapsed_ms);
+		if (remain > 2000) remain = 2000;
+		int ready = poll(&pfd, 1, remain);
 		if (ready <= 0) {
+			if (ready < 0 && errno == EINTR)
+				continue;
 			fprintf(stderr, "%s: compositor neither answered nor killed us (errno %d)\n",
 				what, errno);
 			return 1;
@@ -204,8 +248,9 @@ static int expect_killed(struct state *state, const char *what)
 		if (wl_display_dispatch(state->display) < 0)
 			break;
 	}
-	if (wl_display_get_error(state->display) == 0) {
-		fprintf(stderr, "%s: compositor kept the connection open\n", what);
+	if (wl_display_get_error(state->display) != EPROTO) {
+		fprintf(stderr, "%s: connection ended without a fatal protocol error (errno %d)\n",
+			what, wl_display_get_error(state->display));
 		return 1;
 	}
 	return 0;
@@ -218,6 +263,10 @@ static int need_surface_and_representation(struct state *state)
 		return -1;
 	}
 	state->surface = wl_compositor_create_surface(state->compositor);
+	if (state->surface == NULL) {
+		fputs("create_surface did not return an object\n", stderr);
+		return -1;
+	}
 	state->representation =
 		wp_color_representation_manager_v1_get_surface(state->manager,
 			state->surface);
@@ -244,6 +293,14 @@ static int run_advertise(struct state *state)
 			WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED);
 	}
 
+	if (state->advertised_after_done) {
+		fputs("an advertisement arrived after done\n", stderr);
+		return 1;
+	}
+	if (state->invalid_advertisement) {
+		fputs("an out-of-range advertisement arrived\n", stderr);
+		return 1;
+	}
 	if (!state->done) {
 		fputs("the advertisement never finished with done\n", stderr);
 		return 1;
@@ -255,9 +312,10 @@ static int run_advertise(struct state *state)
 		return 1;
 	}
 	if (state->seen_alpha_modes != (1u <<
-			WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL)) {
-		fprintf(stderr, "alpha modes 0x%x, wanted premultiplied_electrical only\n",
-			state->seen_alpha_modes);
+			WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL) ||
+		state->alpha_mode_count != 1) {
+		fprintf(stderr, "alpha modes 0x%x (count %u), wanted premultiplied_electrical only, once\n",
+			state->seen_alpha_modes, state->alpha_mode_count);
 		return 1;
 	}
 	return 0;

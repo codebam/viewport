@@ -21,7 +21,7 @@ for binary in "$viewport" "$client"; do
 	fi
 done
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 cleanup() {
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
@@ -59,7 +59,7 @@ status=0
 # advertise first: every later mode depends on what it pins down, so a failure
 # there should be readable as the cause rather than as four unrelated ones.
 for mode in advertise windows-scrgb windows-bt2100 parametric no-information; do
-	if ! "$client" "$mode" >"$workdir/$mode.log" 2>&1; then
+	if ! timeout 10 "$client" "$mode" >"$workdir/$mode.log" 2>&1; then
 		echo "$mode failed" >&2
 		tail -20 "$workdir/$mode.log" >&2
 		status=1

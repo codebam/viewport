@@ -31,9 +31,9 @@ the Rust compositor must satisfy.
 
 | Area | Decision |
 |---|---|
-| Compositor framework | Smithay 0.7 |
+| Compositor framework | Smithay fork `codebam/smithay`, rev `7ef1e52958daa075c7225f3d1e4080a9cbab6a06` (see root `Cargo.toml`; the original decision was Smithay 0.7) |
 | Scene graph | `smithay::desktop::Space` + a custom `RenderElement` for the shell |
-| Web engine | WPE WebKit, as the C build uses |
+| Web engine | WPE WebKit, as the C build uses (the original decision; six backends now exist — see `docs/shell-backends.md`) |
 | IPC | Byte-compatible with the C protocol; `data/shell/*.js` unchanged |
 | Colour | Colour-managed render path from day one, `color-management-v1` wire protocol deferred |
 | Explicit sync | `linux-drm-syncobj-v1` from day one (Smithay ships it) |
@@ -85,7 +85,8 @@ for them.
 
 ## What Smithay gives us and what it does not
 
-Verified against Smithay master `39cd5f1` (2026-07-24).
+Verified against Smithay master `39cd5f1` (2026-07-24) — historical; the
+pinned fork revision is in the decision table above and root `Cargo.toml`.
 
 Present in `smithay::wayland`: `shell::xdg`, `shell::wlr_layer`, `session_lock`,
 `text_input`, `tablet_manager`, `foreign_toplevel_list`, `drm_syncobj`, `dmabuf`,
@@ -98,9 +99,9 @@ Absent, and therefore ours to write:
 - **`color-management-v1`.** Written, in `crates/viewport/src/color_management.rs`, with
   the renderer's colour transforms behind it. The *wire bindings* existed —
   `wayland_protocols::wp::color_management`, pulled in via Smithay's `staging`
-  feature — so it was a `Dispatch` impl rather than protocol codegen. niri and
-  cosmic-comp are GPL-3.0 and Viewport is MIT, so their implementations could
-  be read but not copied.
+  feature — so it was a `Dispatch` impl rather than protocol codegen. The MIT
+  crates cannot absorb GPL code; `crates/viewport` is GPL-3.0-or-later, so
+  niri/cosmic-comp could be adapted there.
 - **The wlr protocols, all written by hand.** `wlr-output-management`,
   `wlr-output-power-management`, `wlr-gamma-control`, `wlr-screencopy` and
   `wlr-foreign-toplevel-management`, with XML in `protocols/`.
@@ -179,9 +180,11 @@ avoids depending on a Mesa-specific extension.
 **2. There is no `window.webkit.messageHandlers`.** The shell's entire bridge
 to the compositor is two call sites:
 
-- outbound, `data/shell/state.js:13` — `window.webkit.messageHandlers.viewport.postMessage(JSON.stringify(msg))`
-- inbound, `src/web.c:51` — the compositor evaluates
+- outbound, `data/shell/state.js:13` — `const bridge = window.webkit?.messageHandlers?.viewport;`
+- inbound — the compositor evaluates
   `window.dispatchEvent(new CustomEvent('viewport', {detail: ...}))`
+  (`crates/viewport-ipc/src/js.rs`; in the deleted C tree this was the former
+  `src/web.c`, kept here only as history)
 
 So a preload script injected before the shell's own scripts can define
 `window.webkit.messageHandlers.viewport` over whatever transport Servo gives us,
@@ -194,9 +197,10 @@ crate changes.
 ## Crates
 
 ```
-viewport-ipc   the JSON protocol, serde types, no compositor deps
-viewport-web   WebEngine trait; the WPE backend behind the `wpe` feature
-viewport       the binary: Smithay compositor, Space, input, outputs
+viewport-ipc          the JSON protocol, serde types, no compositor deps
+viewport-web          WebEngine trait; the WPE backend behind the `wpe` feature
+viewport-shell-bridge bridge between the compositor and out-of-process shells
+viewport              the binary: Smithay compositor, Space, input, outputs
 ```
 
 The shells that run in a process of their own are crates beside these —
@@ -209,25 +213,14 @@ testable without a compositor.
 
 ## Protocol coverage
 
-Inbound (shell to compositor), from `src/ipc.c:1415`:
-
-`view.layout` `view.visible` `view.fullscreen` `view.focus` `view.close`
-`view.opacity` `view.query` `shell.focus` `shell.overview` `session.save`
-`session.query` `notification.action` `notification.dismiss`
-`notification.expire` `output.configure` `output.hdr` `output.confirm`
-`output.active` `output.query` `output.test_add` `output.test_remove`
-`bind.add` `quit`
-
-Outbound (compositor to shell): `view.added` `view.removed` `view.props`
-`view.focused` `config` `modifiers` `session.restore` `notification.add`
-`notification.close` `output.layout` `shell.command` `error`
-
-Added by the rewrite, and not in the C build: `screencast.pick` and
-`screencast.pick.done` outbound, `screencast.rect` inbound, and a `frame` field
-on `view.layout`. All four exist because the shell is one buffer *under* the
-windows, so anything it draws that overlaps a client is covered by it — the
-compositor draws the named rectangles a second time, in front. See
-`docs/ipc.md`.
+The authoritative contract is `docs/ipc.md`; the serde `rename` values in
+`crates/viewport-ipc/src/request.rs` (inbound, shell → compositor) and
+`crates/viewport-ipc/src/event.rs` / `event/*.rs` (outbound, compositor → shell)
+are the source of truth for the ~100 request types and their events (including
+`view.maximized`, `session.lock`, `config.*`, `extensions.*`, `gesture.capture`,
+`workspace.list` inbound and `view.anr`, `shell.reload`, `extensions.list`,
+`shortcuts.pick` outbound, among many others). Earlier C-era lists sourced to
+the deleted `src/ipc.c` were removed as incomplete.
 
 ### Wayland protocols
 
@@ -282,7 +275,8 @@ Still not implemented: `wlr-export-dmabuf` and `ext-transient-seat`
 ## Why smithay is a fork
 
 `crates/*/Cargo.toml` point at github.com/codebam/smithay rather than upstream,
-for five patches. The list below says what each is for; the workspace
+for seven patches (fork `codebam/smithay`, rev
+`7ef1e52958daa075c7225f3d1e4080a9cbab6a06`; see root `Cargo.toml`). The list below says what each is for; the workspace
 `Cargo.toml` carries the same list beside the pin, plus the history of the
 patches that dropped out of rebases when upstream absorbed them — the
 virtual-keyboard hook and the drm-lease errno line — and the tags of every
@@ -327,6 +321,8 @@ travels with the revision it describes.
   commit rather than failing it for the outputs that can come back. The
   gamma residue this compositor had is covered by that: the night-light LUT
   is part of the state the restore puts back. Upstreamable.
+- drm: a compositor can run the exit restore itself (`DrmDevice::restore_previous_state`).
+- fix(virtual-keyboard): bound and snapshot client keymaps.
 
 ## Order of work
 
@@ -459,9 +455,11 @@ buffers per frame of the drag.
 
 Keys from a virtual keyboard reach the compositor. `zwp_virtual_keyboard_v1`
 sends them straight to the focused client, so `wtype` could type and could not
-work a binding or answer the screen-share chooser; the fork carries a hook
-(`VirtualKeyboardKeyFilter`) that offers each key to the compositor first, with
-the keysym resolved against the virtual keyboard's own keymap.
+work a binding or answer the screen-share chooser. Upstream Smithay absorbed
+the fork's former `VirtualKeyboardKeyFilter` hook patches; `crates/viewport/src/input.rs`
+now implements upstream `process_virtual_keyboard_event`, which activates the
+virtual keyboard's own keymap on the seat and hands its keys to
+`process_input_event` exactly as a physical key arrives.
 
 ## Parity, and when the C tree goes
 
@@ -479,7 +477,8 @@ number.
 
 Making that possible needed one change: the scripts find the socket by grepping
 `WAYLAND_DISPLAY=` out of the startup log, because libwayland picks the name
-and there is no way to ask for a particular one. `src/main.c:304` prints it in
+and there is no way to ask for a particular one. The deleted C tree's former
+`src/main.c` printed it in
 that shape and the Rust build printed only the bare name, so every one of these
 tests failed at "the compositor did not come up" without ever reaching what it
 meant to test. `crates/viewport/src/main.rs` now prints the same shape.
@@ -663,7 +662,11 @@ on — this compositor's shell owns the layout.
 
 ## What the config file does, and does not
 
-`~/.config/viewport/config.json`, or `--config`. Applied: `url`, `terminal`,
+`~/.config/viewport/config.json`, or `--config`. Examples of applied keys (the
+list is non-exhaustive; see `docs/configuration.md` and `config::File` in
+`crates/viewport/src/config.rs` for the full set, including `shell_backend`,
+`env`, `layout_extensions`, `tray`, `game_mode`, `gpu`, `pixel_format`, `osk`,
+`layer_rules`, `gestures`, `magnify`, `lid`, `bar_items`): `url`, `terminal`,
 `menu`, `layout`, `logo`, `tutorial`, `bar`, `rules`, `theme`, `binds`,
 `binds_override`, `keyboard`, `cursor`, `outputs`, `startup`.
 
@@ -759,13 +762,8 @@ its story stays because the shape of the failure is worth knowing.
   on the VT that came back was its normal colour, with the tint still held
   by the client when the session ended — not orange.
 
-  **It has not had its hardware run yet.** The gate cannot start a DRM
-  session, so what stands behind the paragraph above is a code review and
-  four unit tests over a synthetic device — the ioctl half is untested.
-  Read it as what the code commits, not as what a desk showed: the check
-  is the EINVAL absent from the exit log, the getty back without a
-  repaint, and a night-light tint that does not survive the quit.
-  `docs/stability.md` carries it with the paths still waiting on a panel.
+  Both halves were covered by the 2026-11-25 Steam Deck run (see
+  `docs/stability.md`); other drivers and HDR paths remain untested.
 
 - `Failed to destroy old mode property blob: No such file or directory`, once
   per output during a modeset. Harmless *in the shape we see it*, for a reason
@@ -815,7 +813,8 @@ picture. Two things exist for that:
   planes. Slower and always correct, so it tells a plane problem from a
   renderer problem in one run.
 
-Two references were worth more than reading this code again: `src/` for what
+Two references were worth more than reading this code again: the deleted C
+tree (in git history) for what
 the C build does about the same problem, and smithay's `anvil` for how a
 smithay compositor is normally shaped. The rendering loop drew several times
 per refresh until it was compared against the latter.
@@ -841,8 +840,9 @@ the one thing the compositor cannot do for itself: decide where windows go. It
 tiles them left to right. Point a client at the compositor's Wayland socket
 (`WAYLAND_DISPLAY=wayland-N foot`) and it gets placed.
 
-The headless backend is a virtual output and a timer standing in for vblank, no
-renderer. It is what makes the whole window lifecycle and the entire IPC
+The headless backend is a virtual output and a timer standing in for vblank,
+plus an optional surfaceless GLES renderer for captures (absent when libEGL
+cannot load). It is what makes the whole window lifecycle and the entire IPC
 protocol testable in CI, and what `output.test_add` is gated on.
 
 ### What step 2 deliberately does not do

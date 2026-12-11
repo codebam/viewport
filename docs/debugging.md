@@ -13,7 +13,7 @@
 - [A video player dying with "Invalid stride"](#a-video-player-dying-with-invalid-stride)
 - [Fallback](#fallback)
 - [Running it in a virtual machine](#running-it-in-a-virtual-machine)
-- [Render churn, and why the throttle is off](#render-churn-and-why-the-throttle-is-off)
+- [Render churn, and the frame-clock throttle](#render-churn-and-the-frame-clock-throttle)
 - [A terminal on an empty workspace shows nothing of what is typed](#a-terminal-on-an-empty-workspace-shows-nothing-of-what-is-typed)
 
 ## Debugging from inside
@@ -43,8 +43,8 @@ there is no outer compositor to screenshot it from, so without this there is no
 way to see what the desktop looks like, and debugging a *visual* shell becomes
 guesswork.
 
-Pair it with `--debug`, which mirrors the page console into the compositor log
-and disables WebKit's cache:
+Pair it with `VIEWPORT_LOG=debug`, which mirrors the page console into the
+compositor log:
 
 ```
 CONSOLE INFO  outputs [object Object]
@@ -92,7 +92,8 @@ content origin lands one margin right and down — measured (408, 308) for a
 ### XWayland
 
 X11 clients are tiled like any other window. The difference is confined to
-`src/view.c`: an X11 window is not an `xdg_toplevel`, so title, class, sizing,
+`crates/viewport/src/views.rs` (and `crates/viewport/src/handlers/xwayland.rs`):
+an X11 window is not an `xdg_toplevel`, so title, class, sizing,
 activation and closing go through accessors, and everything above — tiling,
 workspaces, focus, the IPC view model — is unaware of which kind it has.
 
@@ -467,9 +468,12 @@ overlaps that surface it has to be composited, and a buffer that cannot be
 sampled has nowhere to go. Advertising it would trade a rare zero-copy frame for
 a window that vanishes when a notification appears over it.
 
-Still missing: any sharing of a rendered frame between devices — a client
-buffer one card cannot read is a surface missing from that card's screens, and
-there is no copy through the primary to rescue it. **Untested on real
+Sharing a rendered frame between devices is implemented as a cross-GPU copy
+(`crates/viewport/src/cross_gpu.rs`): where a client buffer cannot be imported
+on the scanout card, it is copied through a helper card that can import it
+(helper-card blit, with a CPU readback behind it), cached per buffer
+(`MAX_COPIED_BUFFERS`) for as long as the client keeps the source buffer, and
+the copy is shown. **Untested on real
 multi-GPU hardware.** Every part of this was written on a machine with one GPU,
 where every secondary path is unreachable: what can be checked without a second
 card is checked by unit tests (`crates/viewport/src/multigpu.rs`), and the rest
@@ -709,7 +713,7 @@ desktop, and a terminal in it composites and reads back:
 a software one that does not own the display — which is how to reproduce the
 black screen above deliberately, and the only reason to want it.
 
-## Render churn, and why the throttle is off
+## Render churn, and the frame-clock throttle
 
 The compositor attempts far more renders a second than the screen can show, and
 most find nothing to draw. Counted on a 240Hz machine with a video playing:
@@ -721,9 +725,9 @@ strength of a counter that sat above that function's early return and so
 counted calls that did nothing. Calls are cheap; the passes are not. The churn
 is client commits, one render each.
 
-**Not fixed.** Rendering once a frame instead of once per commit measures far
-cheaper — 81% of a core down to 9% with a video playing — and is the right
-shape, but it cannot be turned on yet, for a reason worth writing down. The outer loop
+Historically this rendered once per commit; rendering once a frame instead
+measures far cheaper — 81% of a core down to 9% with a video playing — and is
+the right shape. The outer loop
 now only arms the frame clock; the clock does one `render_if_needed` for
 everything that arrived since the last tick. Same 17,232 commits, ~240 renders,
 and the compositor went from 87% of a core to 10% with the video still smooth.
