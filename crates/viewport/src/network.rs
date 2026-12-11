@@ -401,6 +401,11 @@ impl Worker {
 
         let points: Vec<zbus::OwnedObjectPath> =
             wireless.property("AccessPoints").unwrap_or_default();
+        // Capped: a wedged daemon could hand back an unbounded list, and
+        // the merge below is O(n^2) in it. A few hundred is far past any
+        // real radio's view.
+        const MAX_ACCESS_POINTS: usize = 512;
+        let points = &points[..points.len().min(MAX_ACCESS_POINTS)];
 
         // Merged by name rather than listed by radio. A house with a mesh
         // publishes the same SSID from three access points and joining it is
@@ -408,7 +413,7 @@ impl Worker {
         // that is not one. The strongest of them is the one whose strength the
         // row shows, because that is the one the radio would use.
         let mut merged: Vec<AccessPoint> = Vec::new();
-        for point in &points {
+        for point in points {
             let Some(proxy) =
                 self.proxy(point.as_str(), "org.freedesktop.NetworkManager.AccessPoint")
             else {
@@ -435,6 +440,14 @@ impl Worker {
 
             match merged.iter_mut().find(|row| row.ssid == ssid) {
                 Some(row) => {
+                    // The strongest AP's classification, not the
+                    // first-encountered one: a WPA2 radio seen
+                    // before a stronger WPA3-only one under the
+                    // same SSID must not yield `wpa-psk` against
+                    // an SAE-only network.
+                    if strength > row.strength {
+                        row.security = security.to_owned();
+                    }
                     row.strength = row.strength.max(strength);
                     row.active |= is_active;
                 }
@@ -459,7 +472,14 @@ impl Worker {
         });
 
         // Remembered for the join: what each network advertised is what the
-        // connection document has to ask for. See `new_connection`.
+        // connection document has to ask for. See `new_connection`. Pruned
+        // to the current scan — networks that have gone away should not
+        // linger for the session, only to be joined by a name the picker
+        // no longer shows.
+        let current: std::collections::HashSet<&str> =
+            merged.iter().map(|row| row.ssid.as_str()).collect();
+        self.security
+            .retain(|ssid, _| current.contains(ssid.as_str()));
         for row in &merged {
             self.security
                 .insert(row.ssid.clone(), row.security.to_owned());
@@ -518,8 +538,17 @@ impl Worker {
             // would make every row look like it needs a passphrase.
             return self.known.clone();
         };
-        let connections: Vec<zbus::OwnedObjectPath> =
-            settings.method("ListConnections", &()).unwrap_or_default();
+        let connections: Vec<zbus::OwnedObjectPath> = match settings.method("ListConnections", &())
+        {
+            Ok(connections) => connections,
+            Err(_) => {
+                // Transient failure: keep the last answer without
+                // extending the cache, mirroring the Settings branch
+                // above — an empty list cached here would poison
+                // `KNOWN_TTL` with "nothing saved".
+                return self.known.clone();
+            }
+        };
         for path in connections {
             let Some(proxy) = self.proxy(
                 path.as_str(),

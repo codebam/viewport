@@ -334,6 +334,49 @@ fn read_bounded_body(body: &mut ureq::Body) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Cap credential/auth files the AI worker reads. The provider loads and our
+/// own `openai-auth.json` are small JSON objects; 1 MiB leaves headroom while
+/// refusing huge or non-regular files rather than blocking/OOMing the worker.
+const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+
+fn read_credential_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK so a FIFO at this path returns from open() instead of
+        // blocking the AI worker before the regular-file check can refuse it.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_CREDENTIAL_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "larger than the credential-file cap",
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_CREDENTIAL_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_CREDENTIAL_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "larger than the credential-file cap",
+        ));
+    }
+    Ok(text)
+}
+
 fn credentials(
     agent: &ureq::Agent,
     account: &Account,
@@ -351,7 +394,7 @@ fn credentials(
             AiProvider::Openai => ".codex/auth.json",
             AiProvider::Openrouter => return None,
         };
-        let text = std::fs::read_to_string(std::path::Path::new(&home).join(relative)).ok()?;
+        let text = read_credential_file(&std::path::Path::new(&home).join(relative)).ok()?;
         serde_json::from_str(&text).ok()
     };
 
@@ -431,7 +474,7 @@ fn openai_auth_path() -> Result<std::path::PathBuf, String> {
 
 fn load_openai_auth() -> Result<OpenAiAuth, String> {
     let path = openai_auth_path()?;
-    let text = std::fs::read_to_string(&path)
+    let text = read_credential_file(&path)
         .map_err(|error| format!("reading {}: {error}", path.display()))?;
     serde_json::from_str(&text).map_err(|error| format!("reading {}: {error}", path.display()))
 }
@@ -462,6 +505,8 @@ fn save_openai_auth(auth: &OpenAiAuth) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("writing {}: {error}", temporary.display()));
     }
+    // The temporary file carries the refresh token and is 0600, but the
+    // rename-error arms below must not leave it behind on any path.
     match std::fs::rename(&temporary, &path) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
@@ -471,7 +516,10 @@ fn save_openai_auth(auth: &OpenAiAuth) -> Result<(), String> {
             let _ = std::fs::remove_file(&temporary);
             result
         }
-        Err(error) => Err(format!("saving {}: {error}", path.display())),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(format!("saving {}: {error}", path.display()))
+        }
     }
 }
 
@@ -584,6 +632,22 @@ fn refresh_openai_auth(agent: &ureq::Agent, prior: &OpenAiAuth) -> Result<OpenAi
     Ok(auth)
 }
 
+/// Clamp a server-supplied poll interval into 1..=30s. The endpoint can claim
+/// anything; an unbounded value would sleep past the 15-minute login window,
+/// wedge `login_active` forever, and leak the login thread.
+fn poll_interval(value: &Value) -> u64 {
+    value
+        .get("interval")
+        .and_then(|value| {
+            value
+                .as_str()
+                .and_then(|text| text.parse().ok())
+                .or_else(|| value.as_u64())
+        })
+        .unwrap_or(5)
+        .clamp(1, 30)
+}
+
 fn openai_login(
     agent: &ureq::Agent,
     events: &smithay::reexports::calloop::channel::Sender<Message>,
@@ -605,16 +669,7 @@ fn openai_login(
         .and_then(Value::as_str)
         .ok_or_else(|| "OpenAI OAuth response has no user code".to_owned())?
         .to_owned();
-    let interval = value
-        .get("interval")
-        .and_then(|value| {
-            value
-                .as_str()
-                .and_then(|text| text.parse().ok())
-                .or_else(|| value.as_u64())
-        })
-        .unwrap_or(5)
-        .max(1);
+    let interval = poll_interval(&value);
     let verification_url = format!("{OPENAI_ISSUER}/codex/device");
     events
         .send(Message::Auth {
@@ -626,25 +681,33 @@ fn openai_login(
         .map_err(|_| "the compositor stopped during OpenAI login".to_owned())?;
 
     let started = std::time::Instant::now();
+    let deadline = Duration::from_secs(15 * 60);
     let code = loop {
+        // Serialize with json! rather than hand-quoting: a `to_string().unwrap()`
+        // here panicked in the login thread and wedged `login_active` forever
+        // because `LoginFinished` was never sent.
+        let body = serde_json::json!({
+            "device_auth_id": device_auth_id,
+            "user_code": user_code,
+        })
+        .to_string();
         let response = agent
             .post(&format!("{OPENAI_ISSUER}/api/accounts/deviceauth/token"))
             .header("Content-Type", "application/json")
-            .send(format!(
-                r#"{{"device_auth_id":{},"user_code":{}}}"#,
-                serde_json::to_string(&device_auth_id).unwrap(),
-                serde_json::to_string(&user_code).unwrap()
-            ));
+            .send(body);
         match response {
             Ok(mut response) => {
                 let body = read_bounded_body(response.body_mut())?;
                 break serde_json::from_str::<Value>(&body)
                     .map_err(|error| format!("finishing OpenAI OAuth: {error}"))?;
             }
-            Err(ureq::Error::StatusCode(403 | 404))
-                if started.elapsed() < Duration::from_secs(15 * 60) =>
-            {
-                std::thread::sleep(Duration::from_secs(interval));
+            Err(ureq::Error::StatusCode(403 | 404)) if started.elapsed() < deadline => {
+                // Cap each sleep by the remaining budget so a large interval
+                // cannot sleep past the deadline and wedge the login.
+                // `saturating_sub`: `elapsed()` advances between the guard
+                // and here, and a plain `-` would panic past the deadline.
+                let remaining = deadline.saturating_sub(started.elapsed());
+                std::thread::sleep(Duration::from_secs(interval).min(remaining));
             }
             Err(error) => return Err(format!("finishing OpenAI OAuth: {error}")),
         }

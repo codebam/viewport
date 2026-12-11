@@ -1,5 +1,5 @@
-use crate::dbus::sync::connection::BuildBlocking as _;
 // SPDX-License-Identifier: GPL-3.0-or-later
+use crate::dbus::sync::connection::BuildBlocking as _;
 //
 // Dark mode, via the desktop settings portal. Ports src/appearance.c.
 //
@@ -66,6 +66,44 @@ impl Default for Settings {
 /// Infallible for everything here: only file descriptors can fail to be owned,
 /// and a setting is never one.
 pub use crate::dbus_util::owned;
+
+/// Whether a wedged session bus may stall the compositor this long while
+/// announcing a setting change. An emit that outlives it is abandoned on
+/// its throwaway thread (collected by zbus's own method timeout) rather
+/// than holding the event loop open.
+const EMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Emit one `SettingChanged` signal under [`EMIT_TIMEOUT`] rather than
+/// blocking the compositor thread unboundedly. Runs on a throwaway thread
+/// via `with_deadline`; a timeout is logged and the emit is abandoned.
+fn emit_setting(
+    connection: &crate::dbus::sync::Connection,
+    namespace: &str,
+    key: &str,
+    value: &Variant<'static>,
+) {
+    let connection = connection.clone();
+    let ns_owned = namespace.to_owned();
+    let key_owned = key.to_owned();
+    let value = value.clone();
+    let timed_out = crate::dbus_util::with_deadline(EMIT_TIMEOUT, "appearance-signal", move || {
+        connection.emit_blocking(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE,
+            "SettingChanged",
+            &(ns_owned.as_str(), key_owned.as_str(), value),
+        )
+    });
+    match timed_out {
+        Some(Ok(())) => {}
+        Some(Err(e)) => tracing::warn!("could not announce {namespace}/{key}: {e}"),
+        None => tracing::warn!(
+            "announcing {namespace}/{key} timed out after {:?}",
+            EMIT_TIMEOUT
+        ),
+    }
+}
 
 /// The `org.gnome.desktop.interface` keys.
 ///
@@ -249,6 +287,9 @@ impl Appearance {
     /// compositor that changed its pointer without saying so leaves every
     /// window drawing the old size for the rest of the session.
     pub fn set_cursor(&mut self, theme: &str, size: i32) {
+        // Clamp so a wrapped/zero size from config or IPC can never be served
+        // as `cursor-size` while the compositor clamps its own pointer.
+        let size = size.clamp(1, i32::MAX);
         {
             let mut settings = crate::dbus_util::lock_unpoisoned(&self.settings);
             if settings.cursor_theme == theme && settings.cursor_size == size {
@@ -267,15 +308,7 @@ impl Appearance {
             ("cursor-theme", Variant::from(theme.to_owned())),
             ("cursor-size", Variant::from(size)),
         ] {
-            if let Err(e) = connection.emit_blocking(
-                None::<&str>,
-                OBJECT_PATH,
-                INTERFACE,
-                "SettingChanged",
-                &(GNOME, key, value),
-            ) {
-                tracing::warn!("could not announce {key}: {e}");
-            }
+            emit_setting(connection, GNOME, key, &value);
         }
         tracing::info!("cursor now {theme} at {size}");
     }
@@ -332,15 +365,7 @@ impl Appearance {
         // being announced as one thing and read back as another.
         let announced = announced(&crate::dbus_util::lock_unpoisoned(&self.settings));
         for (namespace, key, value) in announced {
-            if let Err(e) = connection.emit_blocking(
-                None::<&str>,
-                OBJECT_PATH,
-                INTERFACE,
-                "SettingChanged",
-                &(namespace, key, value),
-            ) {
-                tracing::warn!("could not announce {namespace}/{key}: {e}");
-            }
+            emit_setting(connection, namespace, key, &value);
         }
         tracing::info!("color-scheme now {}", if dark { "dark" } else { "light" });
     }

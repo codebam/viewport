@@ -50,6 +50,14 @@ impl ViewportState {
     /// flag the ones whose pong is overdue.
     pub fn anr_tick(&mut self) {
         if !self.anr_enabled {
+            // Draining on disable: flagged windows get their dialog taken
+            // down, and pending pings do not survive to flag instantly on
+            // re-enable.
+            self.anr_pending.clear();
+            let flagged: Vec<u32> = self.anr_flagged.drain().collect();
+            for id in flagged {
+                self.notify(&Event::ViewAnrResolved { id });
+            }
             return;
         }
         let now = Instant::now();
@@ -111,7 +119,10 @@ impl ViewportState {
     pub fn anr_resolve(&mut self, id: u32, action: &str) {
         self.anr_flagged.remove(&id);
         self.anr_pending.remove(&id);
-        if action == "quit" {
+        // Force-quit disconnects the whole client; refuse it while the
+        // session is locked, as `ViewClose` is refused there. The flag is
+        // still cleared above so the dialog does not linger.
+        if action == "quit" && !self.locked {
             if let Some(toplevel) = self.views.get(id).and_then(|v| v.window.toplevel()) {
                 if let Err(e) = toplevel.client().unresponsive() {
                     tracing::debug!("ANR force quit of view {id}: {e:?}");

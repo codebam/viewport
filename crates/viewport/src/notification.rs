@@ -97,6 +97,11 @@ const MAX_ART_URL: usize = 2048;
 /// compositor's heap with boxes it will not draw for minutes.
 pub const MAX_PENDING_NOTIFICATIONS: usize = 256;
 
+/// The most a `sound-file` hint may contribute: a path, not a payload.
+const MAX_SOUND_FILE: usize = 4096;
+/// The most a `sound-name` hint may contribute: a theme name.
+const MAX_SOUND_NAME: usize = 256;
+
 /// The half of the service the compositor keeps.
 pub struct Notifications {
     /// Signals back to D-Bus: a notification the user acted on or dismissed.
@@ -229,21 +234,27 @@ impl Notifications {
     /// Emit one of the interface's signals, addressed to the notification's
     /// owner when this compositor knows who that is.
     ///
-    /// An owner this process does not know — one from before a restart, say —
-    /// falls back to broadcasting, which is what every version of this did
-    /// and what keeps the ordinary case working across a reload.
+    /// An owner this process does not know — one from before a restart, say,
+    /// or one the safety net evicted while the history entry lived — gets
+    /// nothing rather than every connection on the bus getting it: an action
+    /// is a private answer (see `invoke_action`), and broadcasting it to
+    /// learn which buttons somebody presses is exactly what that invariant
+    /// forbids. Dropping is the fail-closed answer; the owner is the only
+    /// connection that could have acted on it anyway.
     fn emit_to_owner<T: serde::Serialize + zbus::DynamicType>(
         &self,
         id: u32,
         signal: &str,
         body: &T,
     ) {
-        let destination = self
-            .owners
-            .lock()
-            .ok()
-            .and_then(|owners| owners.get(&id).cloned());
-        self.emit(destination.as_deref(), signal, body);
+        let destination = crate::dbus_util::lock_unpoisoned(&self.owners)
+            .get(&id)
+            .cloned();
+        let Some(destination) = destination else {
+            tracing::debug!("dropping {signal} for notification {id}: its owner is unknown");
+            return;
+        };
+        self.emit(Some(&destination), signal, body);
     }
 
     fn emit<T: serde::Serialize + zbus::DynamicType>(
@@ -380,14 +391,41 @@ impl Server {
             actions.truncate(MAX_ACTIONS * 2);
         }
 
-        let id = match self.owners.lock() {
-            Ok(mut owners) => {
-                let id = resolve_id(&self.next, &owners, replaces_id, sender.as_deref());
+        // The id is resolved against the owner map as it is, recovering a
+        // poisoned lock (`lock_unpoisoned`) rather than trusting a
+        // `replaces_id` the map never vouched for: a poisoned mutex is a
+        // panic elsewhere, not a reason to hand the handle to a stranger.
+        let id = {
+            let owners = crate::dbus_util::lock_unpoisoned(&self.owners);
+            resolve_id(&self.next, &owners, replaces_id, sender.as_deref())
+        };
+
+        let notification = Notification {
+            id,
+            app_name,
+            icon,
+            summary,
+            body,
+            urgency: urgency(&hints),
+            timeout: expire_timeout,
+            actions: parse_actions(&actions),
+            at: now(),
+        };
+
+        // Delivery first, side effects after: the owner row and the sound
+        // are only worth recording for a notification the compositor
+        // actually took. On `Full`/`Disconnected` the sender is told it was
+        // refused, and nothing has been recorded or played for it to clean
+        // up — the history never records a refused entry, so an owner row
+        // taken here would leak until the `MAX_OWNERS` safety net reaped it.
+        match self.sender.try_send(Message::Add(Box::new(notification))) {
+            Ok(()) => {
                 // An id with no known owner stays unowned rather than owned
                 // by an empty string: an unknown owner is one anybody may
                 // close, and that is what it always was.
-                if let Some(sender) = sender {
-                    owners.insert(id, sender);
+                if let Some(sender) = &sender {
+                    let mut owners = crate::dbus_util::lock_unpoisoned(&self.owners);
+                    owners.insert(id, sender.clone());
                     // A safety net, not the working rule. The history drops
                     // an evicted entry's owner (`History::forget_owners`), and
                     // every close path drops its own; this only catches that
@@ -402,40 +440,28 @@ impl Server {
                         }
                     }
                 }
-                id
-            }
-            Err(_) => resolve_id(&self.next, &HashMap::new(), replaces_id, None),
-        };
 
-        // Before the notification goes to the shell, not after: the shell is a
-        // web page being drawn and this is a queueing call that does not wait
-        // for playback, so putting it first is the sound and the window
-        // arriving together rather than the sound trailing the paint.
-        //
-        // A replacement sounds too, as it does in mako and dunst. The hint for
-        // a sender that does not want that is `suppress-sound`, which is the
-        // one it already has to set for its own progress bar not to be a
-        // hundred beeps in every other notification daemon.
-        if let Some(player) = self.player.as_ref() {
-            let default = self.default_sound.lock().ok().and_then(|d| d.clone());
-            if let Some(sound) = sound(&hints, default) {
-                player.play(&sound);
-            }
-        }
+                // Before the notification goes to the shell, not after: the
+                // shell is a web page being drawn and this is a queueing call
+                // that does not wait for playback, so putting it first is the
+                // sound and the window arriving together rather than the sound
+                // trailing the paint.
+                //
+                // A replacement sounds too, as it does in mako and dunst. The
+                // hint for a sender that does not want that is `suppress-sound`,
+                // which is the one it already has to set for its own progress
+                // bar not to be a hundred beeps in every other notification
+                // daemon. It plays only now, on delivery, so a refused
+                // notification is silent.
+                if let Some(player) = self.player.as_ref() {
+                    let default = self.default_sound.lock().ok().and_then(|d| d.clone());
+                    if let Some(sound) = sound(&hints, default) {
+                        player.play(&sound);
+                    }
+                }
 
-        let notification = Notification {
-            id,
-            app_name,
-            icon,
-            summary,
-            body,
-            urgency: urgency(&hints),
-            timeout: expire_timeout,
-            actions: parse_actions(&actions),
-            at: now(),
-        };
-        match self.sender.try_send(Message::Add(Box::new(notification))) {
-            Ok(()) => Ok(id),
+                Ok(id)
+            }
             // The desktop is behind. Telling the sender is the specification's
             // own answer for a notification that was not taken, and it is the
             // only one that does not grow this process on a client's request.
@@ -472,10 +498,13 @@ impl Server {
         // sender has no way to act on the difference, and an error reply
         // would only tell an attacker their guess was right.
         let sender = header.sender().map(|name| name.to_string());
-        let owned = match self.owners.lock() {
-            Ok(owners) => may_close(&owners, id, sender.as_deref()),
-            Err(_) => true,
-        };
+        // Recovering a poisoned lock rather than failing open: a panic
+        // elsewhere must not turn every close into an allowed one.
+        let owned = may_close(
+            &crate::dbus_util::lock_unpoisoned(&self.owners),
+            id,
+            sender.as_deref(),
+        );
         if !owned {
             tracing::debug!("close of notification {id} refused: the caller is not its owner");
             return Ok(());
@@ -795,8 +824,15 @@ fn sound(
     if suppress_sound(hints) {
         return None;
     }
-    crate::sound::Sound::from_config(hint_str(hints, "sound-file"), hint_str(hints, "sound-name"))
-        .or(default)
+    // The sound hints are capped like every other string a sender chose: an
+    // uncapped `sound-file` was cloned into `Sound`, queued (up to sixteen
+    // clones in the bounded player queue), and decoded downstream, so a
+    // multi-megabyte hint cost that on the D-Bus thread per notification.
+    let file = hint_str(hints, "sound-file")
+        .map(|value| truncate(value, MAX_SOUND_FILE, "notification sound-file hint"));
+    let name = hint_str(hints, "sound-name")
+        .map(|value| truncate(value, MAX_SOUND_NAME, "notification sound-name hint"));
+    crate::sound::Sound::from_config(file.as_deref(), name.as_deref()).or(default)
 }
 
 /// A string hint, or nothing if it is absent or of another type.
