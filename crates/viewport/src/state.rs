@@ -4715,6 +4715,15 @@ impl ViewportState {
         // no rectangle changed: the windows on the monitor that went away are
         // on no list at all now.
         self.sync_foreign_outputs();
+        // And a remote pointer's coordinate spaces: an output plugged in,
+        // unplugged, disabled or moved is a region a connected libei client
+        // is still pointing into. This is the one place every such change
+        // already comes through — `map_output_at` refreshes too, but only for
+        // the outputs it maps, and an unmapped one has nothing to say it
+        // went. `refresh_eis_regions` itself decides whether anything
+        // actually changed, so a notification about a layer surface's
+        // exclusive zone replaces no devices.
+        self.refresh_eis_regions();
     }
 
     /// Which view a toplevel object belongs to.

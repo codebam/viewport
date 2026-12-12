@@ -58,6 +58,7 @@ use smithay::backend::libei::{
 use smithay::input::keyboard::{Keycode, Keysym, XkbConfig};
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::reis::eis;
+use smithay::utils::{Logical, Point, Rectangle};
 use zbus::OwnedObjectPath;
 
 use crate::screencast::remote::{DEVICE_KEYBOARD, DEVICE_POINTER, DEVICE_TOUCHSCREEN};
@@ -130,6 +131,131 @@ fn modifier_args(mods: smithay::input::keyboard::SerializedMods) -> (u32, u32, u
     )
 }
 
+/// The rectangles a client is told about, in the frame EI can carry.
+///
+/// EI's `ei_device.region` takes unsigned offsets and sizes, and Smithay
+/// clamps a negative origin to zero (`region.rect.loc.x.max(0)` when it
+/// writes the event). Handing it the layout as it stands therefore advertises
+/// every output left of the origin *on top of* the output at the origin: the
+/// two regions overlap exactly, a client correlating by picture picks by
+/// enumeration order, and a click in the left-hand picture fills in at the
+/// origin of the right-hand screen. The desk's own coordinates can be
+/// negative — `output.configure` and wlr-output-management both accept them;
+/// the bound is ±`MAX_LAYOUT_COORD` — so this is the normal multi-monitor
+/// shape, not an exotic one.
+///
+/// So the whole layout is shifted by one origin: the smallest corner of the
+/// bounding box of every output, negated. Every advertised rectangle then
+/// starts at or after zero, two outputs stay side by side in the order they
+/// were in, and a point crossing from one into the next reads the same from
+/// either end. The shift is the client's incoming coordinates too — see
+/// [`eis_point_to_layout`] — which is why the inverse has to be the same
+/// number for the regions a client was last given and the ones it is being
+/// given now: a layout change re-advertises, and Smithay replaces the
+/// absolute devices while it does, so the client re-reads the regions before
+/// it points again.
+///
+/// Sizes are carried unchanged, scales and mapping ids with them: the shift
+/// moves a rectangle; it does not resize it. Degenerate rectangles (an
+/// output reporting no size) are dropped, and dropped *before* the frame is
+/// taken, so a sizeless output at the far left does not push every other
+/// screen across the desk — it is not a screen a client can point at, and
+/// the frame is a function of the screens there are. Outputs
+/// are taken as a slice rather than read off the space so the rule can be
+/// tested without one — see the tests at the bottom of this file.
+fn eis_regions_of(outputs: Vec<(Rectangle<i32, Logical>, f32, Option<String>)>) -> Vec<EiRegion> {
+    let live: Vec<_> = outputs
+        .into_iter()
+        .filter(|(rect, _, _)| rect.size.w > 0 && rect.size.h > 0)
+        .collect();
+    regions_for(
+        &live,
+        layout_origin(&live.iter().map(|(rect, _, _)| *rect).collect::<Vec<_>>()),
+    )
+}
+
+/// The smallest corner of a set of rectangles, in `i64` because the far edge
+/// of a rectangle at `i32::MAX` is itself out of range in `i32`.
+///
+/// `Smithay`'s `Rectangle::merge` adds location to size in `i32`, so a layout
+/// whose outputs sit at the extremes wraps the box around to the other end
+/// of the range — the same overflow `output_management` bounds accepted
+/// layouts against. Folding the corners here, in `i64`, keeps the origin
+/// right at any size and lets [`regions_for`] drop what an `i32` cannot carry
+/// instead of advertising it at the wrong end. An empty set has no corner:
+/// the origin, so there is nothing to shift by.
+fn layout_origin(rects: &[Rectangle<i32, Logical>]) -> Point<i64, Logical> {
+    rects
+        .iter()
+        .fold(None::<Point<i64, Logical>>, |best, rect| {
+            let corner = Point::new(i64::from(rect.loc.x), i64::from(rect.loc.y));
+            Some(best.map_or(corner, |best| {
+                Point::new(best.x.min(corner.x), best.y.min(corner.y))
+            }))
+        })
+        .unwrap_or_default()
+}
+
+/// [`EiRegion`]s for `outputs`, shifted by `origin` into EI's unsigned frame.
+///
+/// Split from [`eis_regions_of`] so the frame and the shift can be pinned
+/// separately: the frame is whatever [`layout_origin`] finds, and this is
+/// what that number does to a rectangle. A rectangle whose shifted origin or
+/// far edge does not fit in `i32` is dropped rather than clamped — clamping
+/// would put it on a screen it is not on, which is worse than not advertising
+/// it, and an output the compositor accepted is inside
+/// `MAX_LAYOUT_COORD`, so the drop is reachable only for a rectangle that
+/// arrived some other way. A rectangle with no area is dropped for the
+/// reason given on [`eis_regions_of`].
+fn regions_for(
+    outputs: &[(Rectangle<i32, Logical>, f32, Option<String>)],
+    origin: Point<i64, Logical>,
+) -> Vec<EiRegion> {
+    outputs
+        .iter()
+        .filter_map(|(rect, scale, mapping_id)| {
+            if rect.size.w <= 0 || rect.size.h <= 0 {
+                return None;
+            }
+            let x = i64::from(rect.loc.x).checked_sub(origin.x)?;
+            let y = i64::from(rect.loc.y).checked_sub(origin.y)?;
+            let far_x = x.checked_add(i64::from(rect.size.w))?;
+            let far_y = y.checked_add(i64::from(rect.size.h))?;
+            if x < 0 || y < 0 || far_x > i64::from(i32::MAX) || far_y > i64::from(i32::MAX) {
+                return None;
+            }
+            Some(EiRegion {
+                rect: Rectangle::new(Point::new(x as i32, y as i32), rect.size),
+                scale: *scale,
+                mapping_id: mapping_id.clone(),
+            })
+        })
+        .collect()
+}
+
+/// A position a libei client sent, in the layout's coordinates.
+///
+/// The client answers in the frame it was advertised — the shifted one — so
+/// the shift that put it there comes back off here: advertised =
+/// layout − origin, hence layout = advertised + origin. Subtracting an
+/// origin the layout has since moved away from is the wrong place to land,
+/// but landing somewhere wrong is what the pair of regions already
+/// advertised either way; the refresh that replaces the devices is what
+/// brings the client back in step, and it runs on every layout change.
+///
+/// The addition is in `f64`, the type the pointer path works in, so a
+/// client sending the far corners of an `i32`-sized region does not wrap:
+/// `u32::MAX` in an `f32` event is not a place on any desk this compositor
+/// will place, and arriving there as a large finite number the hit test
+/// rejects is the whole of the duty. Smithay's absolute events are `f32`, so
+/// nothing here can be handed a non-finite value the protocol did not carry.
+fn eis_point_to_layout(
+    point: Point<f64, Logical>,
+    origin: Point<i64, Logical>,
+) -> Point<f64, Logical> {
+    Point::new(point.x + origin.x as f64, point.y + origin.y as f64)
+}
+
 /// One libei client.
 struct Connection {
     /// What the calloop source is called, so it can be dropped again. Dropping
@@ -151,6 +277,18 @@ struct Connection {
     /// that changed without the client hearing about it is a remote pointer
     /// landing on the wrong monitor.
     seat: Option<EiInputSeat>,
+    /// The origin the regions on `seat` were shifted by, and what came with
+    /// them.
+    ///
+    /// Absolute events are answered in the frame the client was last
+    /// advertised — see [`regions_for`] — so the number that frame was
+    /// shifted by has to be remembered to take it back off. The regions ride
+    /// along because a refresh is only a refresh when they changed: the
+    /// frame is a function of the layout, and a layout notification that
+    /// moved nothing (a layer surface reserving its zone) must not replace
+    /// the devices under a client mid-gesture. `None` until a seat has been
+    /// given, and after it, always the frame the seat is showing.
+    advertised: Option<(Point<i64, Logical>, Vec<EiRegion>)>,
     /// What this client is holding down right now.
     held: Held,
 }
@@ -265,6 +403,7 @@ impl ViewportState {
                 token,
                 devices,
                 seat: None,
+                advertised: None,
                 held: Held::default(),
             },
         );
@@ -382,8 +521,10 @@ impl ViewportState {
             seat.add_touch(TOUCH_NAME, &regions);
         }
 
+        let frame = self.eis_frame();
         if let Some(live) = self.eis.live.get_mut(session) {
             live.seat = Some(seat);
+            live.advertised = Some(frame);
         }
     }
 
@@ -400,11 +541,14 @@ impl ViewportState {
     /// Two kinds of event are not handed over unchanged, and both are about
     /// coordinates. `process_input_event` reads an absolute position as a
     /// fraction of one output, because that is what a touchscreen and a tablet
-    /// report; a libei client answers in the layout's own coordinates, because
-    /// that is what `ei_device.region` told it to use. Scaling those against an
-    /// output would put a remote pointer somewhere the operator did not click.
-    /// So the position is taken as it stands and handed to the same code the
-    /// other arm ends in — see [`ViewportState::pointer_absolute_to`].
+    /// report; a libei client answers in the coordinates of the regions it was
+    /// advertised, because that is what `ei_device.region` told it to use, and
+    /// those regions are shifted by one origin — see [`regions_for`] — so the
+    /// shift comes back off here before the position is used. Scaling those
+    /// against an output would put a remote pointer somewhere the operator
+    /// did not click. So the position is taken as it stands (unshifted) and
+    /// handed to the same code the other arm ends in — see
+    /// [`ViewportState::pointer_absolute_to`].
     fn eis_input(&mut self, session: &OwnedObjectPath, event: InputEvent<EiInput>) {
         if self.locked {
             return;
@@ -436,17 +580,19 @@ impl ViewportState {
                 self.process_input_event::<EiInput>(InputEvent::PointerButton { event });
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let at = (event.x(), event.y()).into();
+                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
                 self.pointer_absolute_to(at, event.time());
             }
             InputEvent::TouchDown { event } => {
+                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
                 if let Some(held) = self.held_by(session) {
                     held.touches += 1;
                 }
-                self.touch_down_at(event.slot(), (event.x(), event.y()).into(), event.time());
+                self.touch_down_at(event.slot(), at, event.time());
             }
             InputEvent::TouchMotion { event } => {
-                self.touch_motion_at(event.slot(), (event.x(), event.y()).into(), event.time());
+                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
+                self.touch_motion_at(event.slot(), at, event.time());
             }
             InputEvent::TouchUp { event } => {
                 if let Some(held) = self.held_by(session) {
@@ -558,17 +704,74 @@ impl ViewportState {
     /// region to the screencast stream showing the same monitor — a
     /// remote-control tool watching DP-1 and clicking in it needs to know which
     /// region that picture is of.
+    ///
+    /// The rectangles go through [`regions_for`] rather than being handed over
+    /// as they stand, for the reason given there: EI regions are unsigned, and
+    /// an output left of or above the origin would be advertised over the one
+    /// at the origin.
     fn eis_regions(&self) -> Vec<EiRegion> {
-        self.space
+        eis_regions_of(
+            self.space
+                .outputs()
+                .filter_map(|output| {
+                    Some((
+                        self.space.output_geometry(output)?,
+                        output.current_scale().fractional_scale() as f32,
+                        Some(output.name()),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    /// The frame a client with no seat yet would be given: the origin its
+    /// regions are shifted by, and the shifted regions themselves.
+    ///
+    /// [`ViewportState::eis_regions`] computes the regions half of this on the
+    /// way out; this is the reading side of the same pair, so the two cannot
+    /// disagree about which number a client is answering in. Recomputed rather
+    /// than read off a connection because the computing is the mapping under
+    /// test, and it is cheap beside the socket work around it.
+    fn eis_frame(&self) -> (Point<i64, Logical>, Vec<EiRegion>) {
+        let outputs: Vec<(Rectangle<i32, Logical>, f32, Option<String>)> = self
+            .space
             .outputs()
             .filter_map(|output| {
-                Some(EiRegion {
-                    rect: self.space.output_geometry(output)?,
-                    scale: output.current_scale().fractional_scale() as f32,
-                    mapping_id: Some(output.name()),
-                })
+                Some((
+                    self.space.output_geometry(output)?,
+                    output.current_scale().fractional_scale() as f32,
+                    Some(output.name()),
+                ))
             })
-            .collect()
+            .filter(|(rect, _, _)| rect.size.w > 0 && rect.size.h > 0)
+            .collect();
+        let origin = layout_origin(&outputs.iter().map(|(rect, _, _)| *rect).collect::<Vec<_>>());
+        (origin, regions_for(&outputs, origin))
+    }
+
+    /// The origin a client's absolute events are answered against.
+    ///
+    /// The one it was last advertised, not the one the layout has now: a
+    /// client points in the frame it was given, and a layout that moved
+    /// since is a refresh it has not had yet. `None` for a session with no
+    /// seat, whose events there is nothing to route anyway.
+    fn eis_origin(&self, session: &OwnedObjectPath) -> Option<Point<i64, Logical>> {
+        self.eis
+            .live
+            .get(session)
+            .and_then(|live| live.advertised.as_ref())
+            .map(|(origin, _)| *origin)
+    }
+
+    /// A position a client sent, in the layout's coordinates — the origin it
+    /// was advertised with taken back off.
+    fn eis_layout_point(
+        &self,
+        session: &OwnedObjectPath,
+        point: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        self.eis_origin(session)
+            .map_or(point, |origin| eis_point_to_layout(point, origin))
     }
 
     /// Tell every connected client what the seat's modifiers are now.
@@ -646,15 +849,27 @@ impl ViewportState {
     /// absolute devices, so the client sees them go and come back — which is
     /// why this is not called on every commit but only where the layout is
     /// settled.
+    ///
+    /// Gated on the regions having changed, because the layout notification
+    /// this now rides on
+    /// ([`ViewportState::notify_output_layout`]) also fires for reasons that
+    /// moved no output — a layer surface reserving or releasing its zone —
+    /// and `update_regions` replaces the absolute devices whether they
+    /// changed or not. Re-reading the frame an unchanged layout produces is
+    /// what keeps a notification about a bar from ending a remote drag.
     pub fn refresh_eis_regions(&mut self) {
         if self.eis.live.is_empty() {
             return;
         }
-        let regions = self.eis_regions();
-        for connection in self.eis.live.values() {
-            if let Some(seat) = connection.seat.as_ref() {
-                seat.update_regions(&regions);
+        let frame = self.eis_frame();
+        for connection in self.eis.live.values_mut() {
+            if connection.advertised.as_ref() == Some(&frame) {
+                continue;
             }
+            if let Some(seat) = connection.seat.as_ref() {
+                seat.update_regions(&frame.1);
+            }
+            connection.advertised = Some(frame.clone());
         }
     }
 }
@@ -732,5 +947,343 @@ mod tests {
         let mut connections = Connections::default();
         assert!(connections.changed(mods(0, 2, 0)));
         assert!(connections.changed(mods(0, 0, 2)));
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::new(x, y), smithay::utils::Size::from((w, h)))
+    }
+
+    fn output(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        scale: f32,
+        name: &str,
+    ) -> (Rectangle<i32, Logical>, f32, Option<String>) {
+        (rect(x, y, w, h), scale, Some(name.to_string()))
+    }
+
+    fn region_of(regions: &[EiRegion], name: &str) -> Option<Rectangle<i32, Logical>> {
+        regions
+            .iter()
+            .find(|r| r.mapping_id.as_deref() == Some(name))
+            .map(|r| r.rect)
+    }
+
+    fn contains(r: Rectangle<i32, Logical>, x: f64, y: f64) -> bool {
+        let x = x as i32;
+        let y = y as i32;
+        x >= r.loc.x
+            && x < r.loc.x.saturating_add(r.size.w)
+            && y >= r.loc.y
+            && y < r.loc.y.saturating_add(r.size.h)
+    }
+
+    /// The regression this file exists to prevent: an output left of the
+    /// origin advertised at offset zero, which is where the output at the
+    /// origin already sits. Smithay clamps a negative `loc` to zero when it
+    /// writes `ei_device.region` (`max(0)`), so the two regions overlap
+    /// exactly and a click in the left-hand screencast picture lands at the
+    /// origin of the right-hand screen. Shifting the layout by its smallest
+    /// corner puts the left output at zero and the right one past it, in the
+    /// order they were in.
+    #[test]
+    fn a_negative_output_is_not_advertised_over_the_one_at_the_origin() {
+        let outputs = vec![
+            output(0, 0, 1920, 1080, 1.0, "DP-1"),
+            output(-1920, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(outputs);
+        assert_eq!(regions.len(), 2, "both outputs are advertised");
+        assert_eq!(region_of(&regions, "DP-2"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(
+            region_of(&regions, "DP-1"),
+            Some(rect(1920, 0, 1920, 1080)),
+            "the output at the layout origin is shifted past the negative one"
+        );
+        // And the sizes and scales survive the shift: the region moves, it
+        // does not resize.
+        let dp1 = regions
+            .iter()
+            .find(|r| r.mapping_id.as_deref() == Some("DP-1"))
+            .expect("DP-1");
+        assert_eq!(dp1.rect.size, smithay::utils::Size::from((1920, 1080)));
+        assert_eq!(dp1.scale, 1.0);
+    }
+
+    /// A pointer crossing the seam between two outputs reads the same from
+    /// either side of it, in the frame the client was given — and the shift
+    /// comes back off to the layout's own coordinates on the way in.
+    #[test]
+    fn a_point_crossing_two_outputs_lands_on_the_same_side_when_it_comes_back() {
+        let outputs = vec![
+            output(0, 0, 1920, 1080, 1.0, "DP-1"),
+            output(-1920, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let origin = layout_origin(&[rect(0, 0, 1920, 1080), rect(-1920, 0, 1920, 1080)]);
+        assert_eq!(origin, Point::new(-1920, 0));
+        let regions = eis_regions_of(outputs);
+        let dp2 = region_of(&regions, "DP-2").expect("DP-2 region");
+        let dp1 = region_of(&regions, "DP-1").expect("DP-1 region");
+
+        // The last column of the left screen and the first of the right one
+        // are neighbours in the advertised frame — 1919 and 1920 — with
+        // nothing between them.
+        assert!(contains(dp2, 1919.0, 0.0));
+        assert!(!contains(dp1, 1919.0, 0.0));
+        assert!(contains(dp1, 1920.0, 0.0));
+        assert!(!contains(dp2, 1920.0, 0.0));
+
+        // And the same points, unshifted, are -1 and 0 in the layout: the
+        // seam is where it always was.
+        assert_eq!(
+            eis_point_to_layout(Point::new(1919.0, 0.0), origin),
+            Point::new(-1.0, 0.0)
+        );
+        assert_eq!(
+            eis_point_to_layout(Point::new(1920.0, 0.0), origin),
+            Point::new(0.0, 0.0)
+        );
+
+        // A point past the far edge of the layout stays past it, rather than
+        // wrapping back onto a screen.
+        let past = eis_point_to_layout(Point::new(3840.0, 0.0), origin);
+        assert_eq!(past, Point::new(1920.0, 0.0));
+        assert!(!contains(rect(0, 0, 1920, 1080), past.x, past.y));
+        assert!(!contains(rect(-1920, 0, 1920, 1080), past.x, past.y));
+    }
+
+    /// Above the origin is the same shape rotated: an output stacked over
+    /// the primary advertises at zero, and the primary below it.
+    #[test]
+    fn an_output_above_the_origin_shifts_the_layout_up() {
+        let outputs = vec![
+            output(0, 0, 1920, 1080, 1.0, "DP-1"),
+            output(0, -1080, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(outputs);
+        assert_eq!(region_of(&regions, "DP-2"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(region_of(&regions, "DP-1"), Some(rect(0, 1080, 1920, 1080)));
+    }
+
+    /// No negative output, no shift: a layout already starting at the origin
+    /// is advertised as it stands, which is the single-monitor desk and
+    /// every desk arranged rightwards from the primary.
+    #[test]
+    fn a_layout_at_the_origin_is_advertised_as_it_stands() {
+        let outputs = vec![
+            output(0, 0, 1920, 1080, 2.0, "DP-1"),
+            output(1920, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(outputs);
+        assert_eq!(region_of(&regions, "DP-1"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(region_of(&regions, "DP-2"), Some(rect(1920, 0, 1920, 1080)));
+        let dp1 = regions
+            .iter()
+            .find(|r| r.mapping_id.as_deref() == Some("DP-1"))
+            .expect("DP-1");
+        assert_eq!(dp1.scale, 2.0, "the scale rides along unchanged");
+    }
+
+    /// The shift is per axis and the frame is the smallest corner, not the
+    /// first output: a layout whose leftmost output is neither the first
+    /// mapped nor the primary still anchors at its own corner.
+    #[test]
+    fn the_frame_is_the_smallest_corner_not_the_first_output() {
+        let outputs = vec![
+            output(1920, 1080, 1920, 1080, 1.0, "DP-1"),
+            output(-960, -540, 1920, 1080, 1.0, "DP-2"),
+            output(3840, 0, 1920, 1080, 1.0, "DP-3"),
+        ];
+        let regions = eis_regions_of(outputs);
+        // Corner is (-960, -540): DP-2 lands at the origin, DP-1 past it on
+        // both axes, DP-3 past it on x only.
+        assert_eq!(region_of(&regions, "DP-2"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(
+            region_of(&regions, "DP-1"),
+            Some(rect(2880, 1620, 1920, 1080))
+        );
+        assert_eq!(
+            region_of(&regions, "DP-3"),
+            Some(rect(4800, 540, 1920, 1080))
+        );
+    }
+
+    /// An output going away is one region fewer, and the frame is recomputed
+    /// from what is left — which is the whole of why a refresh has to reach
+    /// the client rather than only be recorded here. The left output leaving
+    /// also moves the origin: the survivor advertises at zero again, and a
+    /// point the client sends in the new frame lands where the survivor is.
+    #[test]
+    fn a_removed_output_leaves_no_region_and_the_frame_recentres() {
+        let before = vec![
+            output(0, 0, 1920, 1080, 1.0, "DP-1"),
+            output(-1920, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        assert_eq!(
+            region_of(&eis_regions_of(before.clone()), "DP-2"),
+            Some(rect(0, 0, 1920, 1080))
+        );
+
+        // DP-2 unplugged: the set is one smaller, and its region is gone.
+        let after = vec![output(0, 0, 1920, 1080, 1.0, "DP-1")];
+        let regions = eis_regions_of(after.clone());
+        assert_eq!(regions.len(), 1);
+        assert_eq!(region_of(&regions, "DP-1"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(
+            region_of(&regions, "DP-2"),
+            None,
+            "the unplugged output advertises nothing"
+        );
+
+        // The frame moved with it: a click at the survivor's origin in the
+        // new frame (0,0) unshifts to the layout's (0,0), not to the old
+        // frame's (-1920, 0) — the place the departed monitor used to be.
+        let origin = layout_origin(&[rect(0, 0, 1920, 1080)]);
+        assert_eq!(origin, Point::new(0, 0));
+        assert_eq!(
+            eis_point_to_layout(Point::new(0.0, 0.0), origin),
+            Point::new(0.0, 0.0)
+        );
+
+        // And the other way round: the primary leaving recentres the layout
+        // onto the output that is now leftmost.
+        assert_eq!(
+            region_of(
+                &eis_regions_of(vec![output(-1920, 0, 1920, 1080, 1.0, "DP-2")]),
+                "DP-2"
+            ),
+            Some(rect(0, 0, 1920, 1080))
+        );
+    }
+
+    /// No outputs, no regions and no origin to shift by: a client given an
+    /// empty region list has nothing to point into, and a layout with no
+    /// screen in it is not a reason to panic on the way to saying so.
+    #[test]
+    fn no_outputs_means_no_regions_and_no_shift() {
+        assert!(eis_regions_of(Vec::new()).is_empty());
+        assert_eq!(layout_origin(&[]), Point::new(0, 0));
+        assert_eq!(
+            eis_point_to_layout(Point::new(5.0, 7.0), layout_origin(&[])),
+            Point::new(5.0, 7.0)
+        );
+    }
+
+    /// An output reporting no size advertises nothing: an empty region at a
+    /// clamped origin is a region a client may still be sent into, and the
+    /// one at the origin is still there to click.
+    #[test]
+    fn a_zero_sized_output_advertises_no_region() {
+        let outputs = vec![
+            output(0, 0, 1920, 1080, 1.0, "DP-1"),
+            output(-1920, 0, 0, 0, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(outputs);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(region_of(&regions, "DP-1"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(region_of(&regions, "DP-2"), None);
+    }
+
+    /// The extremes of the range: a pair of outputs at opposite ends of it
+    /// cannot both be advertised — the layout between them is wider than an
+    /// `i32` — and the one that fits is advertised at the shifted origin
+    /// while the other is dropped rather than clamped onto a screen at the
+    /// other end of the range. `Rectangle::merge` would wrap the box of the
+    /// pair around to the same place, which is why the origin fold is in
+    /// `i64`. Neither end is reachable through the configuration paths, which
+    /// bound a layout to ±`MAX_LAYOUT_COORD` (about a million pixels); these
+    /// pin the arithmetic so a path that forgets the bound cannot turn it
+    /// into a wrong screen.
+    #[test]
+    fn extreme_rectangles_are_dropped_rather_than_wrapped() {
+        // A lone output at the top of the range shifts to the origin like
+        // any other: being alone, it *is* the frame, and its far edge fits.
+        let alone_at_max = vec![output(i32::MAX, 0, 1920, 1080, 1.0, "DP-1")];
+        assert_eq!(
+            region_of(&eis_regions_of(alone_at_max), "DP-1"),
+            Some(rect(0, 0, 1920, 1080))
+        );
+
+        // At both ends at once, the layout is 2^32 wide and no frame carries
+        // both: the bottom end anchors the frame, its region advertises at
+        // zero, and the top end — shifted past the range — is dropped.
+        let both_ends = vec![
+            output(i32::MIN, 0, 1920, 1080, 1.0, "DP-1"),
+            output(i32::MAX, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(both_ends.clone());
+        assert_eq!(regions.len(), 1, "only the anchoring output fits the frame");
+        assert_eq!(region_of(&regions, "DP-1"), Some(rect(0, 0, 1920, 1080)));
+        assert_eq!(region_of(&regions, "DP-2"), None);
+        for region in &regions {
+            assert!(region.rect.loc.x >= 0 && region.rect.loc.y >= 0);
+            assert!(region.rect.loc.x.checked_add(region.rect.size.w).is_some());
+            assert!(region.rect.loc.y.checked_add(region.rect.size.h).is_some());
+        }
+        // The origin is the bottom end, folded in i64 without wrapping —
+        // in `i32`, `merge` would have read the box as spanning the range
+        // the wrong way round.
+        assert_eq!(
+            layout_origin(&both_ends.iter().map(|(r, _, _)| *r).collect::<Vec<_>>()),
+            Point::new(i64::from(i32::MIN), 0)
+        );
+    }
+
+    /// The accepted layout bound, at its edges: an output at either end of
+    /// `MAX_LAYOUT_COORD` shifts cleanly, its far edge inside the range, and
+    /// a two-output layout spanning the whole bound fits an `i32` with room
+    /// to spare. This is the largest desk the configuration paths will
+    /// accept, recomputed rather than assumed.
+    #[test]
+    fn the_accepted_layout_bound_round_trips() {
+        let bound = crate::output_management::MAX_LAYOUT_COORD;
+        let outputs = vec![
+            output(-bound, 0, 1920, 1080, 1.0, "DP-1"),
+            output(bound - 1920, 0, 1920, 1080, 1.0, "DP-2"),
+        ];
+        let regions = eis_regions_of(outputs.clone());
+        assert_eq!(regions.len(), 2);
+        let left = region_of(&regions, "DP-1").expect("DP-1");
+        let right = region_of(&regions, "DP-2").expect("DP-2");
+        assert_eq!(left, rect(0, 0, 1920, 1080));
+        // DP-2 sits at `bound - 1920` in the layout and `2*bound - 1920`
+        // in the shifted frame: the two regions are 2*bound - 3840 apart,
+        // which is the whole accepted span minus both screens.
+        assert_eq!(right, rect(2 * bound - 1920, 0, 1920, 1080));
+        let origin = layout_origin(&outputs.iter().map(|(r, _, _)| *r).collect::<Vec<_>>());
+        assert_eq!(origin, Point::new(i64::from(-bound), 0));
+        // A point at the far edge of the right-hand output unshifts back to
+        // its layout position, in f64, without wrapping.
+        let far = eis_point_to_layout(
+            Point::new(f64::from(right.loc.x + right.size.w - 1), 0.0),
+            origin,
+        );
+        assert_eq!(far, Point::new(f64::from(bound - 1), 0.0));
+    }
+
+    /// A client sending the far corners of the advertised space: the events
+    /// are `f32`, so the largest values arriving are finite floats near
+    /// `u32::MAX`, and unshifting them in `f64` stays finite and off every
+    /// screen — the hit test's answer, rather than a wrap onto the first
+    /// output. This is the inbound half of the extreme-value pin: no `i32`
+    /// arithmetic is performed on a client's coordinates at all.
+    #[test]
+    fn a_client_at_the_far_corner_does_not_wrap_onto_a_screen() {
+        let origin = Point::new(-1920, 0);
+        let far_x = f64::from(u32::MAX as f32);
+        let at = eis_point_to_layout(Point::new(far_x, 0.0), origin);
+        assert!(at.x.is_finite() && at.x > f64::from(i32::MAX));
+        let outputs = [rect(0, 0, 1920, 1080), rect(-1920, 0, 1920, 1080)];
+        assert!(
+            outputs.iter().all(|r| !contains(*r, at.x, at.y)),
+            "an out-of-bounds client position is on no output, not wrapped onto one"
+        );
+        // Non-finite input stays non-finite for the caller's own guard to
+        // reject (`pointer_absolute_to` refuses it), rather than becoming a
+        // finite place on a screen.
+        let nan = eis_point_to_layout(Point::new(f64::NAN, 0.0), origin);
+        assert!(nan.x.is_nan());
     }
 }
