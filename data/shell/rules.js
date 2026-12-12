@@ -78,23 +78,45 @@ function ruleRegexIsSafe(source) {
   return true;
 }
 
-/* One rule condition's regex, compiled once and remembered.
+/* One rule condition's regex, compiled once and remembered — in a small
+ * bounded map, keyed by the pattern itself.
  *
  * Compiling per match is per title change per window for nothing, and a
  * cached regex makes the `g` and `y` flags a trap: `.test` advances `lastIndex`
  * on the shared object, so every other call would report no match for text
  * that does. Those flags mean nothing here — matching is a yes/no question,
  * never a scan for all matches — so they are stripped at compile time and the
- * cache is safe. Keyed by the config's own condition object, which is thrown
- * away and rebuilt by every config message. */
-const ruleRegexCache = new WeakMap();
+ * cache is safe.
+ *
+ * Keyed by (stripped flags, source) rather than by the condition object, so
+ * distinct condition objects carrying an identical pattern — every config
+ * message rebuilds the rule objects — share the one compiled regex instead
+ * of compiling a copy each. And bounded: a `Map` (insertion-ordered, so the
+ * least recently used entry is first) hard-capped at
+ * `MAX_RULE_REGEX_CACHE`, with a hit refreshing its entry's recency. A cache
+ * with no cap is a memory leak waiting for a config that churns patterns:
+ * every distinct pattern ever seen would be remembered for the life of the
+ * page. Refused and invalid patterns are cached as null within the same
+ * bound, so a bad pattern is neither recompiled nor re-logged on every title
+ * change, and cannot grow the map past the cap either. */
+const MAX_RULE_REGEX_CACHE = 128;
+const ruleRegexCache = new Map();
 
 function compiledRuleRegex(condition) {
-  if (ruleRegexCache.has(condition)) return ruleRegexCache.get(condition);
+  if (!condition || (typeof condition !== 'object'
+      && typeof condition !== 'function')) return null;
+  const source = String(condition.regex);
+  const flags = String(condition.flags ?? '').replace(/[gy]/g, '');
+  const key = JSON.stringify([flags, source]);
+  if (ruleRegexCache.has(key)) {
+    const compiled = ruleRegexCache.get(key);
+    /* Refresh recency: reinserting moves the entry to the MRU end. */
+    ruleRegexCache.delete(key);
+    ruleRegexCache.set(key, compiled);
+    return compiled;
+  }
   let compiled = null;
   try {
-    const source = String(condition.regex);
-    const flags = String(condition.flags ?? '').replace(/[gy]/g, '');
     const regex = new RegExp(source, flags);
     if (ruleRegexIsSafe(source)) {
       compiled = regex;
@@ -104,7 +126,10 @@ function compiledRuleRegex(condition) {
   } catch (_) {
     compiled = null;
   }
-  ruleRegexCache.set(condition, compiled);
+  ruleRegexCache.set(key, compiled);
+  while (ruleRegexCache.size > MAX_RULE_REGEX_CACHE) {
+    ruleRegexCache.delete(ruleRegexCache.keys().next().value);
+  }
   return compiled;
 }
 
