@@ -701,6 +701,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get gameModeForTest() { return typeof gameMode !== "undefined" ? gameMode : undefined; },'
   + ' viewportExtensions: typeof viewportExtensionsApi !== "undefined" ? viewportExtensionsApi : undefined,'
   + ' applyShellExtensions: typeof applyShellExtensions !== "undefined" ? applyShellExtensions : undefined,'
+  /* The extension-script URL gate and whether it was honoured, so a test can
+     pin the allowed/blocked decisions (remote https blocked, file loopback
+     allowed) that the CSP meta tag backs up but cannot itself enforce for a
+     script the page creates. */
+  + ' extensionScriptUrlAllowedForTest: typeof extensionScriptUrlAllowed !== "undefined" ? extensionScriptUrlAllowed : undefined,'
+  + ' shellExtensionScriptRejectedForTest: (id) => { try { return shellExtensionStatus.get(id)?.error ?? null; } catch (_) { return null; } },'
   /* The initial-config gate and the queue behind it, so a test can put the
      page back in the state a fresh load starts in — before the first config —
      and watch what opens the gate again. That gate is what a throwing
@@ -11573,6 +11579,115 @@ if (mode === 'tiling') {
       && rightSlot.children.length === 0
       && extensionsOverlayEl.hidden === true
       && headEl.children.filter((el) => el.dataset?.shellExtId).length === 0);
+
+  /* --- CSP and extension-script URL gate -------------------------------
+   * The index.html CSP meta tag is the browser-enforced half; this section
+   * pins the page-level half and the markup it governs. A remote script URL
+   * must never reach a <script> element (commands.js already gatekeeps the
+   * layout/widget/wallpaper/notification families; extensions.js now applies
+   * the same gate, after rejecting it must not append anything to <head>
+   * either), and the page must ship no inline handler or unsafe-eval.
+   * The existing file:// extension above was allowed through this same code,
+   * so the gate is pinned from both sides. */
+  const urlAllowed = sh.extensionScriptUrlAllowedForTest;
+  check('extension script URL gate allows local file and loopback http',
+    typeof urlAllowed === 'function'
+      && urlAllowed('file:///ext/ok/index.js?v=1') === true
+      && urlAllowed('http://127.0.0.1:4096/ext.js') === true
+      && urlAllowed('http://localhost/ext.js') === true);
+  check('extension script URL gate blocks remote, credentialed, and remote-file URLs',
+    typeof urlAllowed === 'function'
+      && urlAllowed('https://evil.example/x.js') === false
+      && urlAllowed('http://evil.example/x.js') === false
+      && urlAllowed('file://evil.example/x.js') === false
+      && urlAllowed('https://user:pass@127.0.0.1/x.js') === false
+      && urlAllowed('javascript:alert(1)') === false
+      && urlAllowed('data:text/javascript,alert(1)') === false);
+
+  {
+    const headBeforeRemote = headEl.children.length;
+    emit({
+      type: 'extensions.list',
+      extensions: [
+        pillV1,
+        {
+          id: 'remote-ext',
+          name: 'Remote Ext',
+          slot: 'bar-center',
+          script: 'https://evil.example/remote.js',
+          style: 'https://evil.example/remote.css',
+          revision: 'r1',
+        },
+      ],
+    });
+    const remoteHead = headEl.children.filter(
+      (el) => el.dataset?.shellExtId === 'remote-ext');
+    const injectedRemoteScript = remoteHead.some((el) => el.tagName === 'script');
+    const injectedRemoteStyle = remoteHead.some((el) => el.tagName === 'link');
+    /* Rejected extensions must not be applied (no manifest, no defs) and
+       must not reach <head>. A rejected script leaves no manifest behind
+       (so `list()` does not name it), but the rejection is recorded as an
+       error status a caller can observe. */
+    const remoteListed = api.list().some((entry) => entry.id === 'remote-ext');
+    const remoteError = sh.shellExtensionScriptRejectedForTest?.('remote-ext');
+    check('a remote extension script/style URL is rejected before any head injection',
+      !injectedRemoteScript && !injectedRemoteStyle && !remoteListed
+        && typeof remoteError === 'string' && remoteError.length > 0
+        && headEl.children.length >= headBeforeRemote);
+    /* Clean up anything the rejection left behind (it must leave nothing,
+       but a regression should not bleed into later sections). */
+    emit({ type: 'extensions.list', extensions: [] });
+  }
+
+  {
+    /* The CSP declared in index.html: present, restrictive where it matters,
+       and covering the shell's own loads. Read from the file the browser
+       loads, exactly as the script order above is. */
+    const cspMatch = document_html.match(
+      /<meta[^>]+http-equiv="Content-Security-Policy"[^>]+content="([^"]+)"/i);
+    const csp = cspMatch?.[1] ?? '';
+    const directives = Object.fromEntries(
+      csp.split(';').map((d) => d.trim().split(/\s+/)).filter(([k]) => k)
+        .map(([k, ...rest]) => [k, rest.join(' ')]));
+    const scriptSrc = directives['script-src'] ?? '';
+    check('index.html carries a CSP meta tag with a restrictive default',
+      csp.length > 0 && directives['default-src'] === "'none'");
+    check('CSP permits the shell own local scripts but no remote script origin',
+      scriptSrc.includes("'self'") && scriptSrc.includes('file:')
+        && !scriptSrc.split(/\s+/).some((t) => t === '*' || t.startsWith('*.')
+          || t === 'http:' || t === 'https:'));
+    check('CSP forbids unsafe-eval and inline scripts',
+      !scriptSrc.includes("'unsafe-eval'") && !scriptSrc.includes("'unsafe-inline'"));
+    check('CSP denies workers, objects, forms and framing by default',
+      directives['worker-src'] === "'none'"
+        && directives['object-src'] === "'none'"
+        && directives['form-action'] === "'none'"
+        && directives['frame-src'] === "'none'"
+        && directives['base-uri'] === "'none'");
+    check('CSP still allows the loads the shell makes (styles, images, media, weather)',
+      (directives['style-src'] ?? '').includes("'unsafe-inline'")
+        && (directives['img-src'] ?? '').includes('data:')
+        && (directives['media-src'] ?? '').length > 0
+        && (directives['connect-src'] ?? '').includes('https://api.open-meteo.com')
+        && (directives['connect-src'] ?? '').includes('127.0.0.1:*'));
+    /* No inline event handler attribute anywhere in the shipped markup, and
+       no inline <script> body: both are what script-src would otherwise have
+       to allow, and neither is used (handlers are addEventListener, property
+       on* assignments in the loader are the CSP-exempt programmatic form). */
+    check('index.html has no inline event handlers or inline script bodies',
+      !/\son[a-zA-Z]+\s*=/.test(document_html)
+        && !/<script(?![^>]*\bsrc\s*=)[^>]*>\s*\S/.test(document_html));
+    /* And the shell sources themselves carry no inline-handler attribute
+       writes, innerHTML parsing, or eval — the three ways around script-src
+       that a future edit could reintroduce. Property assignments
+       (element.onload = ...) are not matched: they are the sanctioned form. */
+    const shellSources = order.map((f) => fs.readFileSync(`${shellDir}/${f}`, 'utf8')).join('\n');
+    check('shell sources use no setAttribute on*, innerHTML, eval or new Function',
+      !/setAttribute\(\s*['"]on/.test(shellSources)
+        && !/\.innerHTML\s*=(?!=)/.test(shellSources)
+        && !/\beval\s*\(/.test(shellSources)
+        && !/new\s+Function\s*\(/.test(shellSources));
+  }
 }
 
 if (mode === 'scrolling') {
