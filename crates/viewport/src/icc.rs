@@ -730,6 +730,12 @@ pub(super) mod transform_tests {
 
     /// A matrix-and-curve profile, laid out the way a real one is.
     fn profile(matrix: &Mat3, curve: &[u8]) -> Vec<u8> {
+        profile_with_tags(matrix, curve, &[])
+    }
+
+    /// The same profile with further tags appended — a `vcgt` calibration
+    /// table, when a test needs both halves of what a profiler writes.
+    fn profile_with_tags(matrix: &Mat3, curve: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let column = |index: usize| [matrix[0][index], matrix[1][index], matrix[2][index]];
         let mut tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
@@ -740,6 +746,11 @@ pub(super) mod transform_tests {
             (b"gTRC", curve.to_vec()),
             (b"bTRC", curve.to_vec()),
         ];
+        tags.extend(
+            extra
+                .iter()
+                .map(|(signature, data)| (*signature, data.clone())),
+        );
         tags.sort_by(|a, b| a.0.cmp(b.0));
 
         let mut header = vec![0u8; 128];
@@ -963,15 +974,20 @@ pub(super) mod transform_tests {
         assert!(DisplayTransform::for_profile(&profile(&singular, &srgb_curve())).is_none());
     }
 
-    /// The six corrupt-header shapes the task names, each refused whole by
-    /// the public entry point (not just by the tag lookup below it): a
-    /// truncated header, a tag count the file cannot hold, a tag pointing
-    /// past the end of the file, an unreadable/invertible curve, a
+    /// The six corrupt-header shapes this reader must fail safe on, each
+    /// refused whole by the public entry point (not just by the tag lookup
+    /// below it): a truncated header, a tag count the file cannot hold, a tag
+    /// pointing past the end of the file, an unreadable/invertible curve, a
     /// non-RGB device space, and — the fallback that makes refusal safe —
-    /// `None`, which is what leaves the parametric path in place (no cube
-    /// is installed, so the renderer keeps its parametric conversion).
+    /// `None`, which is what leaves the parametric path in place (no cube is
+    /// installed, so the renderer keeps its parametric conversion).
+    ///
+    /// Named for the colour-management path because the ICC display reader is
+    /// its other half, and because the documented gate for this work is
+    /// `cargo test -p viewport color_management`: a test the gate does not
+    /// select is a test that does not protect the gate.
     #[test]
-    fn corrupt_headers_and_unreadable_curves_are_refused_for_the_parametric_path() {
+    fn color_management_refuses_corrupt_profiles_and_keeps_the_parametric_path() {
         let good = profile(&SRGB_D50, &srgb_curve());
         assert!(
             DisplayTransform::for_profile(&good).is_some(),
@@ -1064,5 +1080,82 @@ pub(super) mod transform_tests {
         assert!(honest.lut().iter().all(|entry| entry
             .iter()
             .all(|v| v.is_finite() && (0.0..=1.0).contains(v))));
+    }
+
+    /// A well-formed `vcgt` calibration table: three channels, four 16-bit
+    /// entries, at the offset-20 layout most writers use, every channel
+    /// reaching full scale.
+    fn vcgt_table() -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"vcgt");
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&3u16.to_be_bytes());
+        tag.extend_from_slice(&4u16.to_be_bytes());
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        tag.extend_from_slice(&0u16.to_be_bytes());
+        for channel in 0..3u16 {
+            for entry in [0u16, 10_000, 20_000, 65_535] {
+                tag.extend_from_slice(&entry.saturating_add(channel).to_be_bytes());
+            }
+        }
+        tag
+    }
+
+    /// Both halves of a profile are refused together. A profile with a device
+    /// space this reader does not consume is refused by the transform *and* by
+    /// the calibration reader, even when the file behind it is otherwise
+    /// sound: reading one half on its own would program a `vcgt` ramp for a
+    /// display whose transform was dropped, leaving the screen in a state the
+    /// user did not ask for and cannot see the reason for.
+    #[test]
+    fn color_management_refuses_both_halves_of_a_non_rgb_profile() {
+        let honest = profile_with_tags(&SRGB_D50, &srgb_curve(), &[(b"vcgt", vcgt_table())]);
+        assert!(DisplayTransform::for_profile(&honest).is_some());
+        assert!(
+            super::vcgt(&honest).is_some(),
+            "the fixture carries a whole calibration table"
+        );
+
+        for device in [b"CMYK", b"GRAY", b"Lab ", b"XYZ "] {
+            let mut lying = honest.clone();
+            lying[16..20].copy_from_slice(device);
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "a {device:?} device space must not yield a cube"
+            );
+            assert!(
+                super::vcgt(&lying).is_none(),
+                "a {device:?} device space must not yield a calibration ramp either"
+            );
+        }
+        // The other two header fields the gate checks, on the same file.
+        for (range, value) in [(36..40, b"nope"), (20..24, b"CMYK")] {
+            let mut lying = honest.clone();
+            lying[range].copy_from_slice(value);
+            assert!(DisplayTransform::for_profile(&lying).is_none());
+            assert!(super::vcgt(&lying).is_none());
+        }
+    }
+
+    /// Every prefix of a display profile is refused or read whole — never read
+    /// past the end, never a panic. A panic here is a compositor crash caused
+    /// by a file on disk, which no profile may do; the calibration reader gets
+    /// the same prefixes because it reads the same header and the same
+    /// directory.
+    #[test]
+    fn color_management_never_panics_on_a_truncated_profile() {
+        let good = profile_with_tags(&SRGB_D50, &srgb_curve(), &[(b"vcgt", vcgt_table())]);
+        assert!(DisplayTransform::for_profile(&good).is_some());
+        for len in 0..good.len() {
+            let prefix = &good[..len];
+            let parsed = std::panic::catch_unwind(|| DisplayTransform::for_profile(prefix));
+            assert!(
+                parsed.is_ok(),
+                "for_profile panicked on a {len}-byte prefix"
+            );
+            let ramp = std::panic::catch_unwind(|| super::vcgt(prefix));
+            assert!(ramp.is_ok(), "vcgt panicked on a {len}-byte prefix");
+        }
     }
 }
