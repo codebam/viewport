@@ -30,7 +30,15 @@ impl ViewportState {
             crate::power::LidAction::Ignore => {}
             crate::power::LidAction::Lock => self.lock_session(),
             crate::power::LidAction::Blank => self.blank_screens(),
-            crate::power::LidAction::Suspend => self.power.suspend(),
+            crate::power::LidAction::Suspend => {
+                if let Err(refusal) = self.power.suspend() {
+                    // A lid close over an in-flight menu action is the
+                    // ordinary way to land here: the machine is already on
+                    // its way down from the first call, and the second one
+                    // must not queue behind it.
+                    tracing::warn!("power: lid suspend refused: {refusal}");
+                }
+            }
         }
     }
 

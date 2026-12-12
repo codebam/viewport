@@ -23,8 +23,10 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 
 use viewport_ipc::event::{PowerBattery, PowerSnapshot};
 
@@ -85,12 +87,29 @@ pub enum Message {
     PrepareForSleep {
         ack: mpsc::Sender<()>,
     },
+    /// A power action the worker queued has been dealt with — issued to
+    /// logind, or refused there (the refusal is in the log). Sent either way:
+    /// it is what frees the compositor's one-in-flight gate, and a refusal
+    /// that left the gate set would bar every later action for the session.
+    ActionDone,
 }
 
 /// The half the compositor keeps.
 #[derive(Default)]
 pub struct Power {
     worker: Option<mpsc::Sender<Command>>,
+    /// The worker thread's liveness, set false as it exits. A worker that
+    /// died with an action in flight will never send `ActionDone`, so without
+    /// this the gate below would stay set for the rest of the session and
+    /// every later action would be refused as already in flight.
+    worker_alive: Option<Arc<AtomicBool>>,
+    /// One logind action at a time. Set when an action is queued, cleared by
+    /// [`Power::complete_action`] when the worker reports it dealt with (or
+    /// by the next action itself when it finds the worker dead). A second
+    /// request while this is set is refused rather than queued: queued
+    /// behind the first, it would reach logind the moment the first call
+    /// returned — two power actions for one click each.
+    action_in_flight: bool,
     enabled: bool,
     /// Whether a battery widget is on the bar. Lid policy can keep the
     /// worker alive with this off; the shell is only told when it is on.
@@ -134,7 +153,10 @@ impl Power {
                 return;
             }
             match start(events) {
-                Ok(worker) => self.worker = Some(worker),
+                Ok((worker, alive)) => {
+                    self.worker = Some(worker);
+                    self.worker_alive = Some(alive);
+                }
                 Err(e) => {
                     tracing::warn!("power: UPower is unavailable: {e:#}");
                     return;
@@ -152,7 +174,20 @@ impl Power {
         self.send(Command::SetProfile(profile));
     }
 
-    /// Ask logind to suspend, reboot or power off. The worker talks to the bus;
+    /// Ask logind to suspend. See [`Power::act`].
+    pub fn suspend(&mut self) -> Result<(), Refusal> {
+        self.act("suspend")
+    }
+
+    pub fn reboot(&mut self) -> Result<(), Refusal> {
+        self.act("reboot")
+    }
+
+    pub fn poweroff(&mut self) -> Result<(), Refusal> {
+        self.act("poweroff")
+    }
+
+    /// Ask logind to perform the named verb. The worker talks to the bus;
     /// this thread does not wait.
     ///
     /// `&mut self` for one reason and only one: any of the three may land on a
@@ -160,19 +195,65 @@ impl Power {
     /// one combination that keeps the worker from ever starting — the state that
     /// still wants to be able to turn off. `ensure_worker` closes that gap
     /// without changing what `enabled` means.
-    pub fn suspend(&mut self) {
-        self.ensure_worker();
-        self.send(Command::Suspend);
+    ///
+    /// The verb is parsed, not matched through: an unknown name is a
+    /// refusal, never a queued guess. One action at a time, too: a second
+    /// request while the first is in flight — from a double-click, a
+    /// retrying client, or the lid closing over a menu action — is refused
+    /// rather than queued behind it to reach logind a moment later. The
+    /// worker sends [`Message::ActionDone`] when it has dealt with the
+    /// call, which frees the gate ([`Power::complete_action`]); a dead
+    /// worker frees it here instead, so one wedged thread cannot bar power
+    /// actions for the rest of the session.
+    pub fn act(&mut self, verb: &str) -> Result<(), Refusal> {
+        let action = Action::parse(verb).ok_or_else(|| Refusal::UnknownAction(verb.to_owned()))?;
+        if self.action_in_flight {
+            // An in-flight action belongs to a live worker; a dead one's
+            // completion will never arrive, so the gate is stale, not busy.
+            if self.worker_dead() {
+                tracing::warn!(
+                    "power: the worker died with an action in flight; forgetting the handle"
+                );
+                self.worker = None;
+                self.worker_alive = None;
+                self.action_in_flight = false;
+            } else {
+                return Err(Refusal::AlreadyInFlight);
+            }
+        }
+        if !self.ensure_worker() {
+            return Err(Refusal::Unavailable);
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return Err(Refusal::Unavailable);
+        };
+        // The gate is taken before the send, and handed back if the send is
+        // refused: a dead worker must not leave the bit set, or the next
+        // action would be refused as in flight behind a call that never
+        // left. `send` drops the handle on that path, so the next action
+        // respawns the worker.
+        self.action_in_flight = true;
+        if worker.send(Command::Action(action)).is_err() {
+            tracing::warn!("power: the power worker is gone; the next action restarts it");
+            self.worker = None;
+            self.worker_alive = None;
+            self.action_in_flight = false;
+            return Err(Refusal::Unavailable);
+        }
+        Ok(())
     }
 
-    pub fn reboot(&mut self) {
-        self.ensure_worker();
-        self.send(Command::Reboot);
+    /// The worker has dealt with the queued action: free the gate. Called
+    /// from the compositor's message arm on [`Message::ActionDone`].
+    pub fn complete_action(&mut self) {
+        self.action_in_flight = false;
     }
 
-    pub fn poweroff(&mut self) {
-        self.ensure_worker();
-        self.send(Command::Poweroff);
+    fn worker_dead(&self) -> bool {
+        match &self.worker_alive {
+            Some(alive) => !alive.load(Ordering::Acquire),
+            None => self.worker.is_none(),
+        }
     }
 
     /// Start the worker if it is not already running, so a one-shot power action
@@ -191,8 +272,9 @@ impl Power {
             return false;
         };
         match start(events) {
-            Ok(worker) => {
+            Ok((worker, alive)) => {
                 self.worker = Some(worker);
+                self.worker_alive = Some(alive);
                 true
             }
             Err(e) => {
@@ -213,8 +295,117 @@ impl Power {
         if let Err(e) = worker.send(command) {
             tracing::warn!("power: the power worker is gone ({e}); the next action restarts it");
             self.worker = None;
+            self.worker_alive = None;
         }
     }
+}
+
+/// One power action a page can ask for, typed once it has been parsed.
+///
+/// The string comes from a page, so parsing is the whole allowlist: these
+/// three names, exactly — no case-folding, no trimming, no aliases. Anything
+/// else is a [`Refusal::UnknownAction`], before a worker or the gate is
+/// touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Suspend,
+    Reboot,
+    Poweroff,
+}
+
+impl Action {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "suspend" => Some(Self::Suspend),
+            "reboot" => Some(Self::Reboot),
+            "poweroff" => Some(Self::Poweroff),
+            _ => None,
+        }
+    }
+
+    /// The logind method this action issues.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Suspend => "Suspend",
+            Self::Reboot => "Reboot",
+            Self::Poweroff => "PowerOff",
+        }
+    }
+
+    /// The logind capability probe that gates this action.
+    pub fn can_method(&self) -> &'static str {
+        match self {
+            Self::Suspend => "CanSuspend",
+            Self::Reboot => "CanReboot",
+            Self::Poweroff => "CanPowerOff",
+        }
+    }
+
+    /// The verb as it arrived, for logs and refusals.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Self::Suspend => "suspend",
+            Self::Reboot => "reboot",
+            Self::Poweroff => "poweroff",
+        }
+    }
+}
+
+/// Why a power action did not go out (or, for [`Refusal::Failed`], why the
+/// one call that went out did not land). Every variant is a promise that
+/// nothing reached logind twice: the action is issued at most once, and a
+/// refusal before the call means it was never issued at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The verb names no action this compositor offers.
+    UnknownAction(String),
+    /// Another action is already with the worker.
+    AlreadyInFlight,
+    /// No worker to hand the action to — none started, or the one there was
+    /// is gone. The next action respawns it.
+    Unavailable,
+    /// logind's capability probe did not say yes (or challenge) to this
+    /// action: the action was never issued.
+    NotPermitted,
+    /// The logind call was made once and failed. Never retried.
+    Failed(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownAction(verb) => write!(f, "no such power action {verb:?}"),
+            Self::AlreadyInFlight => write!(f, "a power action is already in flight"),
+            Self::Unavailable => write!(f, "the power worker is unavailable"),
+            Self::NotPermitted => write!(f, "logind will not permit that action"),
+            Self::Failed(error) => write!(f, "the power action failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Probe logind's capability for `action`, then issue it exactly once.
+///
+/// The two closures are the bus and nothing else: `probe` is the `Can*` call
+/// and `issue` the action call, each returning the error text the worker
+/// logs. Splitting them this way is what lets the refusal rules be tested
+/// with a mock bus — an affirmative answer issues once, every other answer,
+/// and a probe that errors (the missing-connection case), issues never, and
+/// a failed issue is reported once and never retried.
+fn perform<E>(
+    action: Action,
+    mut probe: impl FnMut(&str) -> Result<String, E>,
+    mut issue: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), Refusal>
+where
+    E: fmt::Display,
+{
+    let answer = probe(action.can_method()).map_err(|_| Refusal::Unavailable)?;
+    if !matches!(answer.as_str(), "yes" | "challenge") {
+        return Err(Refusal::NotPermitted);
+    }
+    issue(action.method()).map_err(|e| Refusal::Failed(e.to_string()))
 }
 
 /// How long one property read may take before the worker keeps what it had.
@@ -292,15 +483,15 @@ enum Command {
     Refresh,
     Enable(bool),
     SetProfile(String),
-    Suspend,
-    Reboot,
-    Poweroff,
+    Action(Action),
 }
 
 fn start(
     events: smithay::reexports::calloop::channel::Sender<Message>,
-) -> anyhow::Result<mpsc::Sender<Command>> {
+) -> anyhow::Result<(mpsc::Sender<Command>, Arc<AtomicBool>)> {
     let (commands, inbox) = mpsc::channel();
+    let alive = Arc::new(AtomicBool::new(true));
+    let worker_reported = alive.clone();
     // The thread comes up first and the bus is met inside it. `start` runs on
     // the compositor's thread, reached from the control-socket dispatch for
     // suspend, reboot and power off, and a synchronous connect to a wedged
@@ -313,6 +504,11 @@ fn start(
         .spawn({
             let commands = commands.clone();
             move || {
+                // Falling off the end of this closure is this worker's death:
+                // the compositor reads this to free an in-flight gate whose
+                // completion will never arrive (a bus failure at startup must
+                // not bar power actions for the session).
+                let _report = WorkerAlive(worker_reported);
                 let connection = match crate::dbus::sync::connection::Builder::system()
                     .method_timeout(CALL_TIMEOUT)
                     .build_blocking()
@@ -338,7 +534,16 @@ fn start(
                 Worker::new(connection, events).run(&inbox);
             }
         })?;
-    Ok(commands)
+    Ok((commands, alive))
+}
+
+/// Sets the worker's liveness flag false when dropped. See [`start`].
+struct WorkerAlive(Arc<AtomicBool>);
+
+impl Drop for WorkerAlive {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// One thread reading one match rule, turning messages into commands.
@@ -421,10 +626,13 @@ impl Worker {
                 // snapshot is wanted: the setup that would otherwise keep the
                 // worker off — no battery widget and a lid policy of ignore — is
                 // exactly the one that still has to be able to turn the machine
-                // off.
-                Command::Suspend => self.suspend(),
-                Command::Reboot => self.reboot(),
-                Command::Poweroff => self.poweroff(),
+                // off. `ActionDone` goes back either way (dealt with, or refused
+                // on this thread): it is what frees the compositor's gate, and a
+                // refusal that left the gate set would bar every later action.
+                Command::Action(action) => {
+                    self.perform(action);
+                    let _ = self.events.send(Message::ActionDone);
+                }
                 // A profile switch is in the same company: it arrives from the
                 // bar's menu, which exists without a battery widget, and a
                 // request that fell into the disabled arm below would be
@@ -504,32 +712,60 @@ impl Worker {
         }
     }
 
-    /// `Suspend`, `Reboot` or `PowerOff`. `false` is "not interactive": a lid
-    /// close and a menu row are both not a prompt.
-    fn logind(&self, method: &str, verb: &str) {
-        let Some(proxy) = self.proxy(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        ) else {
-            tracing::warn!("power: logind is unavailable; cannot {verb}");
-            return;
-        };
-        if let Err(e) = proxy.method::<(bool,), ()>(method, &(false,)) {
-            tracing::warn!("power: {verb} failed: {e}");
+    /// Probe logind, then issue the action once. See [`perform`].
+    fn perform(&self, action: Action) {
+        match perform(
+            action,
+            |method| self.call_string("org.freedesktop.login1", method),
+            |method| self.call_unit("org.freedesktop.login1", method),
+        ) {
+            Ok(()) => {}
+            Err(Refusal::Unavailable) => {
+                tracing::warn!("power: logind is unavailable; cannot {}", action.verb());
+            }
+            Err(Refusal::NotPermitted) => {
+                tracing::warn!(
+                    "power: logind will not permit {}; not issued",
+                    action.verb()
+                );
+            }
+            Err(other) => {
+                tracing::warn!("power: {other}");
+            }
         }
     }
 
-    fn suspend(&self) {
-        self.logind("Suspend", "suspend");
+    /// A `Can*` probe: logind's answer string (`yes`, `no`, `challenge`).
+    ///
+    /// The proxy is built per call, as it was for every action here, so a
+    /// missing logind is an error from either the proxy or the call — both
+    /// arrive as the `Err` [`perform`] reads as unavailable.
+    fn call_string(&self, destination: &str, method: &str) -> Result<String, String> {
+        let proxy = self
+            .proxy(
+                destination,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .ok_or_else(|| "no logind proxy".to_owned())?;
+        proxy
+            .method::<(), String>(method, &())
+            .map_err(|e| e.to_string())
     }
 
-    fn reboot(&self) {
-        self.logind("Reboot", "reboot");
-    }
-
-    fn poweroff(&self) {
-        self.logind("PowerOff", "power off");
+    /// One action call: `(false,)` — "not interactive", as before: a lid
+    /// close and a menu row are both not a prompt.
+    fn call_unit(&self, destination: &str, method: &str) -> Result<(), String> {
+        let proxy = self
+            .proxy(
+                destination,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .ok_or_else(|| "no logind proxy".to_owned())?;
+        proxy
+            .method::<(bool,), ()>(method, &(false,))
+            .map_err(|e| e.to_string())
     }
 
     fn proxy(
@@ -769,6 +1005,7 @@ fn profiles(connection: &crate::dbus::sync::Connection) -> (Option<String>, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn lid_names() {
@@ -848,5 +1085,279 @@ mod tests {
             SLEEP_FEED.contains("member='PrepareForSleep'"),
             "{SLEEP_FEED}"
         );
+    }
+
+    /// The one decision everything else is built on: the typed verbs, and
+    /// nothing else. A wrong-case or padded string is a refusal, not a
+    /// case-folded guess, because the string comes from a page.
+    #[test]
+    fn only_the_three_verbs_parse() {
+        assert_eq!(Action::parse("suspend"), Some(Action::Suspend));
+        assert_eq!(Action::parse("reboot"), Some(Action::Reboot));
+        assert_eq!(Action::parse("poweroff"), Some(Action::Poweroff));
+        for bad in [
+            "Suspend",
+            "SUSPEND",
+            " suspend",
+            "suspend ",
+            "hibernate",
+            "quit",
+            "power-off",
+            "power off",
+            "",
+        ] {
+            assert_eq!(Action::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// And each verb names exactly the logind method, and the `Can*` probe
+    /// that gates it, that `perform` is allowed to call — so the allowlist
+    /// in `apply` and the bus calls here cannot drift apart.
+    #[test]
+    fn each_verb_names_its_logind_method_and_probe() {
+        assert_eq!(Action::Suspend.method(), "Suspend");
+        assert_eq!(Action::Suspend.can_method(), "CanSuspend");
+        assert_eq!(Action::Suspend.verb(), "suspend");
+        assert_eq!(Action::Reboot.method(), "Reboot");
+        assert_eq!(Action::Reboot.can_method(), "CanReboot");
+        assert_eq!(Action::Reboot.verb(), "reboot");
+        assert_eq!(Action::Poweroff.method(), "PowerOff");
+        assert_eq!(Action::Poweroff.can_method(), "CanPowerOff");
+        assert_eq!(Action::Poweroff.verb(), "poweroff");
+    }
+
+    /// Only an affirmative `yes` (or `challenge`, which logind still ends
+    /// with the action being offered) from the matching probe lets the
+    /// call go out — and it goes out exactly once, with `false`.
+    #[test]
+    fn an_affirmative_capability_lets_the_action_through_once() {
+        for (action, answer) in [
+            (Action::Suspend, "yes"),
+            (Action::Suspend, "challenge"),
+            (Action::Reboot, "yes"),
+            (Action::Poweroff, "challenge"),
+        ] {
+            let calls = Cell::new(0u32);
+            let result = perform(
+                action,
+                |_| Ok(answer.to_owned()),
+                |method| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(method, action.method());
+                    Ok::<(), String>(())
+                },
+            );
+            assert_eq!(result, Ok(()), "{action:?} {answer:?}");
+            assert_eq!(calls.get(), 1, "the action must be issued once");
+        }
+    }
+
+    /// `no`, an empty or unknown string, and a probe that errors all keep
+    /// the action off the bus. Each of these used to be a real logind call
+    /// made without asking.
+    #[test]
+    fn a_denied_capability_keeps_the_action_off_the_bus() {
+        for answer in ["no", "", "YES", "Yes", "maybe", "challenge "] {
+            let called = Cell::new(false);
+            let result = perform(
+                Action::Suspend,
+                |_| Ok(answer.to_owned()),
+                |_| {
+                    called.set(true);
+                    Ok::<(), String>(())
+                },
+            );
+            assert_eq!(result, Err(Refusal::NotPermitted), "{answer:?}");
+            assert!(!called.get(), "{answer:?} must not reach logind");
+        }
+    }
+
+    /// The probe answering nothing is the missing-connection case: the
+    /// refusal is `Unavailable`, and the action is never issued.
+    #[test]
+    fn a_missing_logind_is_unavailable_and_never_issued() {
+        for probe in [
+            Ok("no".to_owned()),
+            Err("no bus".to_owned()),
+            Err("denied".to_owned()),
+        ] {
+            let called = Cell::new(false);
+            let result = perform(
+                Action::Reboot,
+                |_| probe.clone(),
+                |_| {
+                    called.set(true);
+                    Ok::<(), String>(())
+                },
+            );
+            assert_eq!(
+                result,
+                Err(if probe.is_ok() {
+                    Refusal::NotPermitted
+                } else {
+                    Refusal::Unavailable
+                })
+            );
+            assert!(!called.get());
+        }
+    }
+
+    /// A logind call that fails is reported once and never retried: a
+    /// refusal is a promise that nothing reaches the bus twice.
+    #[test]
+    fn a_failed_logind_call_is_not_retried() {
+        let attempts = Cell::new(0u32);
+        let result = perform(
+            Action::Suspend,
+            |_| Ok("yes".to_owned()),
+            |_| {
+                attempts.set(attempts.get() + 1);
+                Err("denied".to_owned())
+            },
+        );
+        assert_eq!(result, Err(Refusal::Failed("denied".to_owned())));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    /// The probe is the verb's own `Can*` method: a `Suspend` that logind
+    /// only offers as `CanReboot` says nothing about suspending.
+    #[test]
+    fn the_probe_is_the_verbs_own_can_method() {
+        let probed = std::cell::RefCell::new(String::new());
+        let _ = perform(
+            Action::Poweroff,
+            |method| {
+                *probed.borrow_mut() = method.to_owned();
+                Ok("yes".to_owned())
+            },
+            |_| Ok::<(), String>(()),
+        );
+        assert_eq!(probed.borrow().as_str(), "CanPowerOff");
+    }
+
+    /// An unknown verb is refused before anything is queued, and saying so
+    /// does not spend the one in-flight slot.
+    #[test]
+    fn an_unknown_verb_is_refused_without_spending_the_slot() {
+        let (commands, inbox) = mpsc::channel();
+        let mut power = Power {
+            worker: Some(commands),
+            action_in_flight: false,
+            ..Power::default()
+        };
+        for verb in ["hibernate", "Suspend", "suspend ", "", "quit"] {
+            assert_eq!(
+                power.act(verb),
+                Err(Refusal::UnknownAction(verb.to_owned())),
+                "{verb:?}"
+            );
+            assert!(inbox.try_recv().is_err(), "nothing may queue");
+        }
+        assert_eq!(power.act("suspend"), Ok(()));
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+    }
+
+    /// A second action while the first is in flight — the same verb or a
+    /// different one — is refused rather than queued behind it: logind
+    /// would see both.
+    #[test]
+    fn a_second_action_while_one_is_in_flight_is_refused() {
+        let (commands, inbox) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut power = Power {
+            worker: Some(commands),
+            worker_alive: Some(alive),
+            action_in_flight: false,
+            ..Power::default()
+        };
+        assert_eq!(power.act("suspend"), Ok(()));
+        for verb in ["suspend", "reboot", "poweroff"] {
+            assert_eq!(power.act(verb), Err(Refusal::AlreadyInFlight), "{verb}");
+        }
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+        assert!(inbox.try_recv().is_err(), "exactly one action queued");
+
+        // The worker finishing the call frees the gate.
+        power.complete_action();
+        assert_eq!(power.act("reboot"), Ok(()));
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+    }
+
+    /// With no worker at all, the action is refused as unavailable — twice —
+    /// rather than vanishing into a channel nobody reads.
+    #[test]
+    fn without_a_worker_an_action_is_unavailable() {
+        let mut power = Power::default();
+        assert_eq!(power.act("suspend"), Err(Refusal::Unavailable));
+        assert_eq!(power.act("reboot"), Err(Refusal::Unavailable));
+        assert!(power.worker.is_none());
+    }
+
+    /// A dead worker frees its handle and the gate with it: a send into a
+    /// closed channel must not leave the in-flight bit set for the rest of
+    /// the session.
+    #[test]
+    fn a_dead_worker_frees_the_gate_and_the_handle() {
+        let (commands, inbox) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut power = Power {
+            worker: Some(commands),
+            worker_alive: Some(alive),
+            action_in_flight: false,
+            ..Power::default()
+        };
+        assert_eq!(power.act("poweroff"), Ok(()));
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+        drop(inbox);
+        // The bit is still set — the worker never ran its completion. The
+        // refused send must clear both, so the next action can respawn.
+        assert!(power.action_in_flight);
+        assert_eq!(power.act("reboot"), Err(Refusal::Unavailable));
+        assert!(power.worker.is_none());
+        assert!(!power.action_in_flight);
+    }
+
+    /// The convenience methods share the gate with `act`: a lid close that
+    /// fires while a menu poweroff is in flight must not become a second
+    /// logind call.
+    #[test]
+    fn the_named_verbs_share_the_gate() {
+        let (commands, inbox) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut power = Power {
+            worker: Some(commands),
+            worker_alive: Some(alive),
+            action_in_flight: false,
+            ..Power::default()
+        };
+        assert_eq!(power.suspend(), Ok(()));
+        assert_eq!(power.reboot(), Err(Refusal::AlreadyInFlight));
+        assert_eq!(power.poweroff(), Err(Refusal::AlreadyInFlight));
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+        assert!(inbox.try_recv().is_err());
+    }
+
+    /// A worker that died before its completion arrived frees the gate on
+    /// the next action rather than barring it: the completion message is
+    /// gone with the thread, and the liveness flag is the only witness.
+    #[test]
+    fn a_worker_that_dies_mid_action_frees_the_gate() {
+        let (commands, inbox) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut power = Power {
+            worker: Some(commands),
+            worker_alive: Some(alive.clone()),
+            action_in_flight: false,
+            ..Power::default()
+        };
+        assert_eq!(power.act("suspend"), Ok(()));
+        assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
+        alive.store(false, Ordering::Release);
+        // No events channel is attached, so the respawn cannot happen and
+        // the action is unavailable — but the stale gate must not have
+        // answered AlreadyInFlight, and it must be clear afterwards.
+        assert_eq!(power.act("reboot"), Err(Refusal::Unavailable));
+        assert!(power.worker.is_none());
+        assert!(!power.action_in_flight);
     }
 }

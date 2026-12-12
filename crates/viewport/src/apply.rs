@@ -924,12 +924,15 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // two siblings — and the one this compositor owns outright is not in
         // the group: quitting is a `Request::Quit`, and routing it here would
         // leave two ways to do one thing.
-        Request::PowerAction { action } => match action.as_str() {
-            "suspend" => state.power.suspend(),
-            "reboot" => state.power.reboot(),
-            "poweroff" => state.power.poweroff(),
-            other => reject(state, "power.action", &format!("no such action {other:?}")),
-        },
+        Request::PowerAction { action } => {
+            // The refusal reaches the client rather than the log alone: an
+            // unknown verb, a second action while one is in flight, and a
+            // missing worker are all this client's to hear about — the
+            // first two used to be a silent queue (or a silent loss).
+            if let Err(refusal) = state.power.act(&action) {
+                reject(state, "power.action", &refusal.to_string());
+            }
+        }
 
         // The on-screen keyboard, and the only place it touches this file:
         // everything else it needs — the layout to draw, when to show
