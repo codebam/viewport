@@ -690,10 +690,12 @@ impl History {
         let Some(owners) = self.owners.as_ref() else {
             return;
         };
-        if let Ok(mut owners) = owners.lock() {
-            for id in ids {
-                owners.remove(id);
-            }
+        // Recover a poisoned lock (`lock_unpoisoned`), like every other site
+        // that touches this map: a panic elsewhere must not silently turn
+        // pruning off for the rest of the session.
+        let mut owners = crate::dbus_util::lock_unpoisoned(owners);
+        for id in ids {
+            owners.remove(id);
         }
     }
 
@@ -724,9 +726,14 @@ impl History {
         let before = self.entries.len();
         self.entries.retain(|kept| kept.id != id);
         let gone = self.entries.len() != before;
-        if gone {
-            self.forget_owners(&[id]);
-        }
+        // Always, not only when an entry was there: `forget` is also how a
+        // finished id's owner row is reaped when no entry ever reached the
+        // history behind it — a zero limit, or one already evicted. Leaving
+        // the row is how the map grows for the session, which is why the
+        // already-forgotten `forget` in the centre has
+        // `forget_owners(&[id])` unconditional rather than conditional on
+        // the entry having existed (see `forgetting_twice...` test).
+        self.forget_owners(&[id]);
         gone
     }
 
@@ -948,6 +955,28 @@ mod tests {
         assert_eq!(history.entries().len(), 2);
     }
 
+    /// Lowering the limit on reload prunes the dropped entries' owners as
+    /// it drops the entries — the same eviction `record` performs, reached
+    /// from the configuration side rather than a new notification.
+    #[test]
+    fn lowering_the_limit_prunes_the_owners_of_what_it_drops() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        for id in 1..=3u32 {
+            owners.lock().unwrap().insert(id, format!(":1.{id}"));
+        }
+        let mut history = History::default();
+        history.share_owners(owners.clone());
+        for id in 1..=3u32 {
+            history.record(&kept(id, "x"));
+        }
+        history.set_limit(1);
+        let ids: Vec<u32> = history.entries().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![3]);
+        let owners = owners.lock().unwrap();
+        assert!(!owners.contains_key(&1) && !owners.contains_key(&2));
+        assert!(owners.contains_key(&3), "the kept entry keeps its owner");
+    }
+
     #[test]
     fn a_limit_of_zero_keeps_nothing_and_empties_what_was_kept() {
         let mut history = History::default();
@@ -1035,6 +1064,212 @@ mod tests {
         assert!(
             !owners.lock().unwrap().contains_key(&2),
             "clearing the centre takes every owner it held with it"
+        );
+    }
+
+    /// The entry ceiling binds on its own when entries are tiny: past
+    /// `MAX_HISTORY_ENTRIES` the oldest go, owners and all, however small
+    /// each entry is.
+    #[test]
+    fn the_entry_cap_evicts_the_oldest_and_prunes_their_owners() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut history = History::default();
+        history.set_limit(usize::MAX);
+        history.share_owners(owners.clone());
+        let total = MAX_HISTORY_ENTRIES as u32 + 2;
+        for id in 1..=total {
+            owners.lock().unwrap().insert(id, format!(":1.{id}"));
+            history.record(&kept(id, "x"));
+        }
+        assert_eq!(history.entries().len(), MAX_HISTORY_ENTRIES);
+        let owners = owners.lock().unwrap();
+        assert!(!owners.contains_key(&1), "the oldest evicted owner goes");
+        assert!(!owners.contains_key(&2), "the second evicted owner goes");
+        assert!(owners.contains_key(&total), "the newest owner is untouched");
+    }
+
+    /// The byte ceiling evicts the same way the entry one does, and takes
+    /// the evicted ids' owners with it: a fat notification must not leave
+    /// bookkeeping behind just because the entry count never hit its cap.
+    #[test]
+    fn the_byte_cap_evicts_the_oldest_and_prunes_their_owners() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut history = History::default();
+        history.set_limit(usize::MAX);
+        history.share_owners(owners.clone());
+        for id in 1..=200u32 {
+            owners.lock().unwrap().insert(id, format!(":1.{id}"));
+            let mut notification = kept(id, "x");
+            notification.body = "y".repeat(MAX_BODY);
+            assert!(history.record(&notification));
+        }
+        assert_eq!(
+            history.entries().first().map(|n| n.id),
+            Some(200),
+            "the newest stays"
+        );
+        let bytes: usize = history.entries().iter().map(notification_bytes).sum();
+        assert!(bytes <= MAX_HISTORY_BYTES, "{bytes} bytes kept");
+        let owners = owners.lock().unwrap();
+        assert!(!owners.contains_key(&1), "the evicted oldest owner goes");
+        assert!(owners.contains_key(&200), "the newest owner stays");
+    }
+
+    /// Turning the centre off takes every owner it held with it, not only
+    /// the entries: a zero limit is still a history of nothing.
+    #[test]
+    fn a_zero_limit_takes_every_owner_it_held_with_it() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        for id in 1..=3u32 {
+            owners.lock().unwrap().insert(id, format!(":1.{id}"));
+        }
+        let mut history = History::default();
+        history.share_owners(owners.clone());
+        for id in 1..=3u32 {
+            history.record(&kept(id, "x"));
+        }
+        history.set_limit(0);
+        assert!(history.entries().is_empty());
+        assert!(owners.lock().unwrap().is_empty(), "no entry, no owner row");
+    }
+
+    /// `forget` is idempotent, and it is also the "this id is finished"
+    /// signal for ids whose entry is already gone — a zero history limit
+    /// never recorded one, or eviction took it earlier — so a stray owner
+    /// row goes too rather than waiting for the `MAX_OWNERS` safety net.
+    #[test]
+    fn forgetting_twice_and_forgetting_a_stray_owner_are_both_quiet() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        owners.lock().unwrap().insert(1, ":1.2".to_owned());
+        // Id 7's owner row with no entry behind it: the leftover a
+        // zero-limit history leaves for every notification it draws.
+        owners.lock().unwrap().insert(7, ":1.7".to_owned());
+        let mut history = History::default();
+        history.share_owners(owners.clone());
+        history.record(&kept(1, "one"));
+        assert!(history.forget(1));
+        assert!(!history.forget(1), "twice is not an error");
+        assert!(!history.forget(999), "an id nobody holds");
+        assert!(!history.forget(7), "no entry was there to drop");
+        let owners = owners.lock().unwrap();
+        assert!(!owners.contains_key(&1), "the forgotten entry's owner goes");
+        assert!(
+            !owners.contains_key(&7),
+            "the stray owner row goes with the forget"
+        );
+    }
+
+    /// After eviction an id routes nothing: with its owner row gone,
+    /// `invoke_action`/`closed` drop the signal instead of broadcasting
+    /// it, its old owner's `replaces_id` is a fresh allocation rather than
+    /// a resurrection of the evicted slot, and it is closable by anyone
+    /// again — while an id still in the centre keeps all three.
+    #[test]
+    fn an_evicted_id_routes_nothing_and_replaces_nothing() {
+        let notifications = Notifications::default();
+        let mut history = History::default();
+        history.set_limit(2);
+        history.share_owners(notifications.owners());
+        for id in 1..=3u32 {
+            notifications
+                .owners
+                .lock()
+                .unwrap()
+                .insert(id, format!(":1.{id}"));
+            history.record(&kept(id, "x"));
+        }
+        let owners = notifications.owners.lock().unwrap();
+        assert!(!owners.contains_key(&1), "the evicted id's owner row goes");
+        let next = Arc::new(AtomicU32::new(4));
+        assert_ne!(
+            resolve_id(&next, &owners, 1, Some(":1.1")),
+            1,
+            "a replacement of an evicted id allocates fresh"
+        );
+        assert_eq!(
+            resolve_id(&next, &owners, 3, Some(":1.3")),
+            3,
+            "a kept id still replaces in place"
+        );
+        assert!(
+            may_close(&owners, 1, Some(":1.99")),
+            "an evicted id is unowned again"
+        );
+        assert!(
+            !may_close(&owners, 3, Some(":1.99")),
+            "a kept id is still its owner's alone"
+        );
+    }
+
+    /// A replacement is one entry and one owner row, moved to the top —
+    /// never a second of either. The sender updating its own progress bar
+    /// must not grow the bookkeeping it is replacing into.
+    #[test]
+    fn a_replacement_keeps_one_entry_and_its_one_owner() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        owners.lock().unwrap().insert(1, ":1.2".to_owned());
+        owners.lock().unwrap().insert(2, ":1.3".to_owned());
+        let mut history = History::default();
+        history.share_owners(owners.clone());
+        history.record(&kept(1, "downloading"));
+        history.record(&kept(2, "something else"));
+        history.record(&kept(1, "downloaded"));
+        let ids: Vec<u32> = history.entries().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(history.entries()[0].summary, "downloaded");
+        let owners = owners.lock().unwrap();
+        assert_eq!(owners.len(), 2, "no duplicate row for the replacement");
+        assert_eq!(owners.get(&1).map(String::as_str), Some(":1.2"));
+    }
+
+    /// Eviction pruning must survive a poisoned owner lock. Every other
+    /// site that touches the map recovers the inner value
+    /// (`lock_unpoisoned`); a panic elsewhere must not silently turn
+    /// pruning off for the rest of the session.
+    #[test]
+    fn eviction_prunes_owners_even_from_a_poisoned_lock() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        owners.lock().unwrap().insert(1, ":1.2".to_owned());
+        let poisoned = owners.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the owner lock on purpose");
+        });
+        assert!(handle.join().is_err(), "the poisoning thread panicked");
+        let mut history = History::default();
+        history.share_owners(owners.clone());
+        history.record(&kept(1, "one"));
+        assert!(history.forget(1));
+        assert!(
+            !crate::dbus_util::lock_unpoisoned(&owners).contains_key(&1),
+            "the owner row goes even though the lock was poisoned"
+        );
+    }
+
+    /// The order the close and action handlers take: tell the sender
+    /// first, forget after. `closed` does not take the owner row itself,
+    /// and `forget` does — reversed, the signal would find no owner and
+    /// be dropped instead of delivered.
+    #[test]
+    fn closed_reports_while_the_owner_is_still_there_then_forget_takes_it() {
+        let notifications = Notifications::default();
+        notifications
+            .owners
+            .lock()
+            .unwrap()
+            .insert(1, ":1.42".to_owned());
+        let mut history = History::default();
+        history.share_owners(notifications.owners.clone());
+        history.record(&kept(1, "one"));
+        notifications.closed(1, CloseReason::ByRequest);
+        assert!(
+            notifications.owners.lock().unwrap().contains_key(&1),
+            "closing itself takes no owner row"
+        );
+        assert!(history.forget(1));
+        assert!(
+            !notifications.owners.lock().unwrap().contains_key(&1),
+            "forgetting takes the row, after the report"
         );
     }
 

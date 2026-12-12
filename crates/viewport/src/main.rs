@@ -831,21 +831,22 @@ fn run() -> Result<()> {
                         // a chat message read on the phone instead. Keeping it
                         // in the centre would be keeping a message its own
                         // application says is no longer true.
+                        //
+                        // Tell the sender first, forget after: `forget` takes
+                        // the owner row the `NotificationClosed` signal is
+                        // addressed to, and reversed the report would find no
+                        // owner and be dropped instead of delivered — which a
+                        // sender that closes its own notification (a progress
+                        // bar finishing, a chat client clearing a message it
+                        // has shown) waits forever for. The specification
+                        // requires the report, with reason 3.
+                        state
+                            .notifications
+                            .closed(id, crate::notification::CloseReason::ByRequest);
                         if state.notification_history.forget(id) {
                             state.publish_notification_history();
                         }
                         state.notify(&viewport_ipc::Event::NotificationClose { id });
-                        // And tell the sender, which the specification requires
-                        // and this did not do: a notification closed by
-                        // `CloseNotification` must be reported with reason 3.
-                        // Without it an application that closes its own
-                        // notification — a progress bar finishing, a chat
-                        // client clearing a message it has shown — is never
-                        // told it happened, and one that tracks its own
-                        // notifications waits for an answer that never comes.
-                        state
-                            .notifications
-                            .closed(id, crate::notification::CloseReason::ByRequest);
                     }
                 }
             })
