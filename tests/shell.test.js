@@ -1418,6 +1418,111 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'view.removed', id: 7 });
 }
 
+/* The launcher's filter, racing its own answers. A query is sent on every
+ * keystroke and not waited for, so an answer can arrive after the one that
+ * replaced it — the compositor drops the superseded ones it can see, but the
+ * shell cannot tell which answer a late one is for, only that its
+ * generation has been moved past. What is checked here is that a late
+ * answer never overwrites the newer list, that the highlight stays on the
+ * row it was on when the list redraws under it, and that an empty result
+ * for the empty filter really empties the list. */
+{
+  const picker = () => globalThis.__shell.launcherEl;
+  const dialog = () => picker().children[0];
+  const input = () => dialog()?.children[0];
+  const list = () => dialog()?.children[1];
+  const rows = () => (list()?.children ?? [])
+    .filter((el) => el._classes.has('launcher-row'));
+  const names = () => rows().map(
+    (r) => r.children[1]?.children[0]?.textContent);
+  const key = (el, k) => (el.listeners.keydown ?? [])
+    .forEach((fn) => fn({ key: k, preventDefault() {}, stopPropagation() {} }));
+  const type = (el, value) => {
+    el.value = value;
+    (el.listeners.input ?? []).forEach((fn) => fn());
+  };
+
+  emit({ type: 'shell.command', command: 'launcher', args: [] });
+  /* Generation 10 answers the open, so anything older is stale by the
+     shell's own accounting from here on. */
+  emit({ type: 'launcher.list', generation: 10, apps: [
+    { id: 0, name: 'Alpha' },
+    { id: 1, name: 'Beta' },
+    { id: 2, name: 'Gamma' },
+  ] });
+  check('three rows arrive for the fresh generation',
+    names().join(',') === 'Alpha,Beta,Gamma');
+
+  /* Out of order: the newer answer (11) lands first, then the older query's
+     (9) is delivered late. The list on screen is the newer one — that is
+     what the highlight would start, and what a launch would name. */
+  emit({ type: 'launcher.list', generation: 11, apps: [
+    { id: 0, name: 'Newer' },
+  ] });
+  check('the newer answer replaces the list',
+    names().join(',') === 'Newer');
+  emit({ type: 'launcher.list', generation: 9, apps: [
+    { id: 0, name: 'StaleQuery' },
+    { id: 1, name: 'StaleQueryTwo' },
+  ] });
+  check('an older generation arriving later does not overwrite the newer list',
+    names().join(',') === 'Newer');
+  let before = sent.length;
+  key(input(), 'Enter');
+  check('a launch after the stale answer still names the newer list',
+    sent.slice(before).some((m) => m.type === 'launcher.launch' &&
+      m.generation === 11));
+  check('and the picker goes', picker().hidden === true);
+
+  /* The same, with the picker closed: the stale answer must not be kept
+     either, or the next open would draw what the newer query superseded
+     before the query it sends on open answers. */
+  emit({ type: 'launcher.list', generation: 12, apps: [
+    { id: 0, name: 'Kept' },
+  ] });
+  emit({ type: 'launcher.list', generation: 11, apps: [
+    { id: 0, name: 'Dropped' },
+  ] });
+  emit({ type: 'shell.command', command: 'launcher', args: [] });
+  check('a stale answer kept while closed is not drawn on the next open',
+    names().join(',') === 'Kept');
+
+  /* The highlight follows its row, not its index: Alpha drops one place
+     when Beta is filtered out, and the keyboard stays on Alpha, so Enter
+     starts the row the user is looking at rather than whatever slid into
+     the index. */
+  emit({ type: 'launcher.list', generation: 13, apps: [
+    { id: 0, name: 'Beta' },
+    { id: 1, name: 'Alpha' },
+    { id: 2, name: 'Gamma' },
+  ] });
+  key(input(), 'ArrowDown');
+  check('the highlight starts on Alpha, at its new place',
+    rows()[1]._classes.has('kbd-here'));
+  emit({ type: 'launcher.list', generation: 14, apps: [
+    { id: 0, name: 'Alpha' },
+    { id: 1, name: 'Gamma' },
+  ] });
+  check('a row that survives a redraw keeps the highlight with it',
+    rows()[0]._classes.has('kbd-here') &&
+    rows()[0].children[1].children[0].textContent === 'Alpha');
+
+  /* A genuinely empty result for a genuinely empty filter clears the
+     list, and a launch names nothing rather than a row already gone. */
+  type(input(), '');
+  emit({ type: 'launcher.list', generation: 15, apps: [] });
+  check('an empty filter with an empty answer clears the list',
+    rows().length === 0 &&
+      (list()?.children ?? []).some(
+        (el) => el._classes.has('launcher-empty')));
+  before = sent.length;
+  key(input(), 'Enter');
+  check('Enter on a cleared list launches nothing',
+    !sent.slice(before).some((m) => m.type === 'launcher.launch'));
+
+  key(input(), 'Escape');
+}
+
 /* The notification centre. A popup is a moment; this is the record of it, kept
  * by the compositor because the shell is a page that restarts and reloads.
  * What is checked here is that the page draws the list it is given, sends the

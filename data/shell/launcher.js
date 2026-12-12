@@ -88,8 +88,47 @@ function closeLauncher() {
  * rebuild on every keystroke would throw away the field that is being typed
  * into, halfway through a word. */
 function applyLauncher(apps, generation) {
-  launcherApps = Array.isArray(apps) ? apps : [];
+  const next = Array.isArray(apps) ? apps : [];
+  /* A query the compositor has moved past answers older than the list on
+     screen — the keystrokes kept coming while it was being built, like the
+     compositor's own drop in launcher_apply. It must not overwrite the
+     list a newer query already drew, or bump the generation a launch
+     would carry back: the list being chosen from is the newer one. An
+     equal generation is the same answer redelivered, not a stale one. */
+  if (typeof generation === 'number' && generation < launcherGeneration) return;
+  /* While the picker is being typed in, a generation that has been
+     superseded is not known here, so the keystroke could not have stamped
+     `launcherGeneration` with anything newer than the answer in hand — it
+     still carries the last list's. Whatever that answer is for, it is not
+     the filter now in the field (the empty one reads "No applications
+     found", the filtered one "Nothing matches …"), so while the picker is
+     open an empty answer for a non-empty filter is a stale draw: leave the
+     rows as they are and let the answer to the pending query replace them,
+     rather than blanking a list the user is about to choose from. The
+     empty case that is real is a non-empty filter's own newer answer,
+     which arrives at a strictly greater generation and clears the list
+     below. When the picker is closed nothing is drawn anyway, and an empty
+     answer there is genuinely empty: the reopened picker must open on it,
+     not on a list a filter already ruled out. */
+  const staleEmpty = launcherOpen && launcherFilter !== '' && next.length === 0
+    && typeof generation === 'number' && generation === launcherGeneration;
+  if (staleEmpty) return;
+  const wasOpen = launcherOpen;
   if (typeof generation === 'number') launcherGeneration = generation;
+  /* Identity, not position, across a redraw: the highlighted row's name is
+     what the keyboard is on, and a list that reorders or shrinks under it
+     keeps the highlight on that row. An id is an index into the answer it
+     arrived in, so it cannot name a row in the next one. A row that has
+     fallen out of the list clamps, by keyNavRefresh's own clamping. */
+  const indexBefore = keyNavIndex('launcher');
+  const selectedName = launcherApps[indexBefore]?.name;
+  launcherApps = next;
+  if (wasOpen && selectedName !== undefined) {
+    const follow = launcherApps.findIndex((app) => app.name === selectedName);
+    if (follow >= 0 && follow !== indexBefore) {
+      keyNavSelect('launcher', follow);
+    }
+  }
   if (!launcherOpen) return;
   renderLauncherList();
 }
