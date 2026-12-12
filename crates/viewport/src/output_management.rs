@@ -34,7 +34,7 @@ use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
-use smithay::utils::{Logical, Point, Transform};
+use smithay::utils::{Logical, Physical, Point, Size, Transform};
 
 /// The protocol version implemented.
 ///
@@ -919,13 +919,21 @@ where
                 refresh,
             } => {
                 once!(change.mode, AlreadySet);
-                if width <= 0 || height <= 0 || !(0..=MAX_CUSTOM_REFRESH).contains(&refresh) {
+                // Zero refresh is refused as well as negatives: a custom mode
+                // carries its own rate (unlike `output.configure`, where zero
+                // means "any rate at this size" and is resolved against the
+                // advertised modes), and a stored 0 mHz mode is a modeline no
+                // display can be driven at. Checked here so the protocol error
+                // says "refresh", not the size message below.
+                if width <= 0 || height <= 0 || !(1..=MAX_CUSTOM_REFRESH).contains(&refresh) {
                     head.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
                         "a custom mode must have a positive size and a sane refresh",
                     );
                     return;
                 }
+                // What is left is the size (`custom_mode_ok` repeats the
+                // refresh bound, so the two can never drift).
                 if !custom_mode_ok(width, height, refresh) {
                     head.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
@@ -1062,6 +1070,53 @@ pub(crate) fn layout_rect_ok(x: i32, y: i32, width: i32, height: i32) -> bool {
         && y.abs().saturating_add(i64::from(height)) <= bound
 }
 
+/// The logical size a mode has at a scale: the transformed physical size
+/// divided by the scale, rounded up.
+///
+/// This is `Space::output_geometry`'s arithmetic (`transform_size`, then
+/// `to_logical`, then `to_i32_ceil`), named once so validation cannot drift
+/// from the rectangle the layout will actually use. Ceiling rather than
+/// rounding is load-bearing: at 1.75, 1920 physical pixels are 1097.14…
+/// logical, and the layout is given 1098 — a validator that rounded would
+/// accept a far edge the layout then puts past the bound. Exact divisions
+/// stay exact (1920 at 1.25 is 1536, not 1537).
+///
+/// `None` for a scale an output cannot carry ([`output_scale_ok`]): such a
+/// scale is never stored, and a size divided out of it would validate a
+/// layout that does not exist.
+pub(crate) fn logical_size(
+    mode_size: Size<i32, Physical>,
+    transform: Transform,
+    scale: f64,
+) -> Option<Size<i32, Logical>> {
+    if !output_scale_ok(scale) {
+        return None;
+    }
+    Some(
+        transform
+            .transform_size(mode_size)
+            .to_f64()
+            .to_logical(scale)
+            .to_i32_ceil(),
+    )
+}
+
+/// Whether a mode at a transform and scale, placed at `(x, y)`, keeps the
+/// layout inside the accepted bound — checked against the logical size the
+/// layout will use ([`logical_size`]), so the shell's `output.configure`
+/// and the output-management validation refuse exactly the rectangles
+/// `Space` would later sum.
+pub(crate) fn projected_rect_ok(
+    x: i32,
+    y: i32,
+    mode_size: Size<i32, Physical>,
+    transform: Transform,
+    scale: f64,
+) -> bool {
+    logical_size(mode_size, transform, scale)
+        .is_some_and(|size| layout_rect_ok(x, y, size.w, size.h))
+}
+
 /// Whether a custom mode's size is one the compositor is prepared to carry.
 ///
 /// Both dimensions and their product are bounded: a mode is not just two ints
@@ -1084,11 +1139,17 @@ pub(crate) fn custom_mode_size_ok(width: i32, height: i32) -> bool {
 ///
 /// The refresh is bounded ([`MAX_CUSTOM_REFRESH`]) so `i32::MAX` millihertz
 /// is refused here rather than stored and, where no known-mode check refuses
-/// it downstream (nested/headless), propagated as a real mode.
+/// it downstream (nested/headless), propagated as a real mode. Zero is
+/// refused too: a custom mode carries its own refresh, unlike the shell's
+/// `output.configure` where zero means "any rate at this size" and is
+/// resolved against the advertised modes before this question is asked.
 pub(crate) fn custom_mode_ok(width: i32, height: i32, refresh: i32) -> bool {
+    // Zero refresh is not a mode: `set_custom_mode` requires a refresh of its
+    // own (the IPC path spells zero as "any rate" and resolves it before
+    // this question is asked), so a stored custom mode never carries one.
     width > 0
         && height > 0
-        && (0..=MAX_CUSTOM_REFRESH).contains(&refresh)
+        && (1..=MAX_CUSTOM_REFRESH).contains(&refresh)
         && width <= MAX_MODE_DIM
         && height <= MAX_MODE_DIM
         && i64::from(width)
@@ -1128,6 +1189,7 @@ mod tests {
         assert!(layout_coord_ok(MAX_LAYOUT_COORD));
         assert!(layout_coord_ok(-MAX_LAYOUT_COORD));
         assert!(!layout_coord_ok(MAX_LAYOUT_COORD + 1));
+        assert!(!layout_coord_ok(-(MAX_LAYOUT_COORD + 1)));
         assert!(!layout_coord_ok(i32::MIN));
         assert!(!layout_coord_ok(i32::MAX));
     }
@@ -1157,6 +1219,192 @@ mod tests {
             MAX_MODE_DIM,
             MAX_MODE_DIM
         ));
+    }
+
+    #[test]
+    fn negative_origins_keep_their_far_edge_in_bounds() {
+        // A monitor to the left of, or above, the first one: the rectangle
+        // is measured from the origin, so `|loc| + size` is the far edge
+        // whichever side of zero the monitor sits on.
+        let at_bound = MAX_LAYOUT_COORD - 1920;
+        assert!(layout_rect_ok(-at_bound, 0, 1920, 1080));
+        assert!(layout_rect_ok(0, -at_bound, 10, 1920));
+        assert!(layout_rect_ok(-at_bound, -at_bound, 1920, 1920));
+        // One pixel further left and the far edge is one past the bound,
+        // even though the origin itself is still inside it.
+        assert!(layout_coord_ok(-at_bound - 1));
+        assert!(!layout_rect_ok(-at_bound - 1, 0, 1920, 1080));
+        assert!(!layout_rect_ok(0, -at_bound - 1, 10, 1920));
+        // The coordinate check alone passes both of these; the rectangle
+        // check is what refuses them.
+        assert!(layout_coord_ok(MAX_LAYOUT_COORD));
+        assert!(!layout_rect_ok(MAX_LAYOUT_COORD, 0, 1920, 1080));
+        assert!(!layout_rect_ok(-MAX_LAYOUT_COORD, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn extreme_coordinates_do_not_overflow_the_checks() {
+        // `i32::MIN.abs()` would overflow; the checks widen to i64 first, so
+        // the extremes are refused rather than panicking (debug) or wrapping
+        // into the accepted range (release).
+        for extreme in [i32::MIN, i32::MAX] {
+            assert!(!layout_coord_ok(extreme));
+            assert!(!layout_rect_ok(extreme, 0, 1, 1));
+            assert!(!layout_rect_ok(0, extreme, 1, 1));
+            assert!(!layout_rect_ok(
+                extreme,
+                extreme,
+                MAX_MODE_DIM,
+                MAX_MODE_DIM
+            ));
+            assert!(!projected_rect_ok(
+                extreme,
+                0,
+                (1920, 1080).into(),
+                Transform::Normal,
+                1.0
+            ));
+            assert!(!projected_rect_ok(
+                0,
+                extreme,
+                (1920, 1080).into(),
+                Transform::Normal,
+                1.0
+            ));
+        }
+        // Negative and zero sizes are not rectangles, whatever the origin.
+        for (width, height) in [(0, 1080), (1920, 0), (-1, 1080), (1920, -1), (i32::MIN, 1)] {
+            assert!(!layout_rect_ok(0, 0, width, height));
+        }
+        assert!(!custom_mode_size_ok(0, 0));
+        assert!(!custom_mode_size_ok(i32::MIN, 1080));
+        assert!(!custom_mode_size_ok(1920, i32::MIN));
+        assert!(!custom_mode_ok(0, 1080, 60_000));
+        assert!(!custom_mode_ok(-1920, 1080, 60_000));
+        assert!(!custom_mode_ok(1920, -1080, 60_000));
+    }
+
+    #[test]
+    fn fractional_scales_round_up_to_the_logical_size_the_layout_uses() {
+        // `Space::output_geometry` divides by the scale and ceilings. These
+        // are the sizes it produces at the fractional scales real panels
+        // use; pinning them is what stops a validator from rounding
+        // (1097 for 1920 at 1.75) and accepting a far edge the layout then
+        // puts past the bound.
+        let cases: &[(i32, i32, f64, i32, i32)] = &[
+            // (mode w, mode h, scale, logical w, logical h)
+            (1920, 1080, 1.25, 1536, 864),
+            (2560, 1440, 1.25, 2048, 1152),
+            (3840, 2160, 1.25, 3072, 1728),
+            (1366, 768, 1.25, 1093, 615),
+            (1920, 1080, 1.5, 1280, 720),
+            (2560, 1440, 1.5, 1707, 960),
+            (1366, 768, 1.5, 911, 512),
+            (1920, 1080, 1.75, 1098, 618),
+            (2560, 1440, 1.75, 1463, 823),
+            (1366, 768, 1.75, 781, 439),
+            (3440, 1440, 1.75, 1966, 823),
+        ];
+        for &(mode_w, mode_h, scale, logical_w, logical_h) in cases {
+            let size = logical_size((mode_w, mode_h).into(), Transform::Normal, scale)
+                .unwrap_or_else(|| panic!("scale {scale} must be accepted"));
+            assert_eq!(
+                (size.w, size.h),
+                (logical_w, logical_h),
+                "{mode_w}x{mode_h} at {scale}"
+            );
+        }
+        // Exact divisions stay exact: ceiling an exact quotient must not
+        // add the pixel a rounding validator would.
+        assert_eq!(
+            logical_size((1920, 1080).into(), Transform::Normal, 1.25).map(|s| (s.w, s.h)),
+            Some((1536, 864))
+        );
+        // A rotated output swaps the axes before the division.
+        let rotated = logical_size((1920, 1080).into(), Transform::_90, 1.5)
+            .expect("scale 1.5 must be accepted");
+        assert_eq!((rotated.w, rotated.h), (720, 1280));
+        // A scale an output cannot carry has no logical size to validate.
+        for bad in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            1e300,
+            MAX_OUTPUT_SCALE + 0.5,
+        ] {
+            assert!(
+                logical_size((1920, 1080).into(), Transform::Normal, bad).is_none(),
+                "scale {bad} must have no logical size"
+            );
+        }
+    }
+
+    #[test]
+    fn projected_rectangles_are_checked_at_the_bound() {
+        let mode: Size<i32, Physical> = (1920, 1080).into();
+        // At 1.75 the logical width is 1098 (ceiling), so the origin that
+        // exactly reaches 2^20 is `MAX_LAYOUT_COORD - 1098`; a rounding
+        // validator (1097) would accept one pixel more.
+        let exact = MAX_LAYOUT_COORD - 1098;
+        assert!(projected_rect_ok(exact, 0, mode, Transform::Normal, 1.75));
+        assert!(!projected_rect_ok(
+            exact + 1,
+            0,
+            mode,
+            Transform::Normal,
+            1.75
+        ));
+        assert!(projected_rect_ok(-exact, 0, mode, Transform::Normal, 1.75));
+        assert!(!projected_rect_ok(
+            -exact - 1,
+            0,
+            mode,
+            Transform::Normal,
+            1.75
+        ));
+        // The same mode at scale 1.0 is wider, and reaches the bound sooner.
+        let wide = MAX_LAYOUT_COORD - 1920;
+        assert!(projected_rect_ok(wide, 0, mode, Transform::Normal, 1.0));
+        assert!(!projected_rect_ok(
+            wide + 1,
+            0,
+            mode,
+            Transform::Normal,
+            1.0
+        ));
+        // A tiny scale is inside `output_scale_ok` but makes the logical
+        // rectangle enormous: 16384 physical pixels at 1/64 are exactly
+        // 2^20 logical, which fits only at the origin; one pixel more of
+        // mode, or any offset, is past the bound.
+        let huge: Size<i32, Physical> = (MAX_MODE_DIM, 1080).into();
+        assert!(projected_rect_ok(0, 0, huge, Transform::Normal, 0.015625));
+        assert!(!projected_rect_ok(1, 0, huge, Transform::Normal, 0.015625));
+        assert!(!projected_rect_ok(
+            0,
+            0,
+            (MAX_MODE_DIM, 1080).into(),
+            Transform::Normal,
+            0.001
+        ));
+        // An unusable scale never validates, wherever the origin is.
+        for bad in [0.0, f64::NAN, f64::INFINITY, 1e300] {
+            assert!(!projected_rect_ok(0, 0, mode, Transform::Normal, bad));
+        }
+    }
+
+    #[test]
+    fn custom_mode_refresh_is_bounded_and_never_zero() {
+        assert!(custom_mode_ok(1920, 1080, 60_000));
+        assert!(custom_mode_ok(1920, 1080, MAX_CUSTOM_REFRESH));
+        // Zero is "no refresh" on the wire, not a mode: a custom mode
+        // carries its own, so zero is refused here where the whole mode is
+        // judged.
+        assert!(!custom_mode_ok(1920, 1080, 0));
+        assert!(!custom_mode_ok(1920, 1080, -1));
+        assert!(!custom_mode_ok(1920, 1080, MAX_CUSTOM_REFRESH + 1));
+        assert!(!custom_mode_ok(1920, 1080, i32::MAX));
+        assert!(!custom_mode_ok(1920, 1080, i32::MIN));
     }
 
     #[test]
@@ -1191,7 +1439,7 @@ mod tests {
     #[test]
     fn output_scales_are_bounded() {
         // What real outputs ask for.
-        for good in [1.0, 1.5, 2.0, 3.0, MAX_OUTPUT_SCALE] {
+        for good in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0, MAX_OUTPUT_SCALE] {
             assert!(output_scale_ok(good), "{good} must be accepted");
         }
         // Zero and negatives never were allowed; NaN and an infinity are not

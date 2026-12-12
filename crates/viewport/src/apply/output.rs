@@ -163,8 +163,10 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         // silent no-op reported as success. `i32::MAX` passed symmetrically
         // into a custom modeline with no ceiling. Refuse both here, whole
         // message, like the size check beside it. Zero is "any rate at this
-        // size" and stays legal.
-        if mode.refresh < 0 || mode.refresh > 10_000_000 {
+        // size" and stays legal. The ceiling is `MAX_CUSTOM_REFRESH`, the
+        // same one `set_custom_mode` enforces, so the two configuration
+        // paths cannot disagree about what a head may carry.
+        if mode.refresh < 0 || mode.refresh > crate::output_management::MAX_CUSTOM_REFRESH {
             reject(
                 state,
                 "output.configure",
@@ -184,6 +186,71 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
                 );
                 return;
             }
+        }
+    }
+    // A coordinate inside the bound is not a rectangle inside it: a monitor
+    // at `MAX_LAYOUT_COORD` with any size puts its far edge past the bound
+    // the pointer clamp later sums. `apply_output_configuration` refuses
+    // that rectangle through `layout_rect_ok`; this path, which maps the
+    // output itself, owes the same check against the projected logical
+    // size — the mode, transform and scale named here where they are named,
+    // the output's own where they are not.
+    //
+    // A geometry change that names no position is checked too, against the
+    // position the output already has (or the one it is remembered at, where
+    // it will land when turned back on): shrinking the scale, rotating, or
+    // switching to a larger mode grows the rectangle in place, and a far
+    // edge inside the bound at the old shape can be past it at the new one.
+    // With no mode to project — none named that resolves, and none current —
+    // there is no rectangle to approve, so the request is refused rather
+    // than waved through: every backend that registers an output gives it
+    // a mode, so this is the fail-closed answer for one that has none.
+    if config.x.is_some()
+        || config.y.is_some()
+        || config.mode.is_some()
+        || config.scale.is_some()
+        || config.transform.is_some()
+    {
+        use crate::output_management::projected_rect_ok;
+        let current = output.current_mode();
+        let mode_size = config
+            .mode
+            .and_then(|requested| resolve_output_mode(&output, requested))
+            .map(|mode| mode.size)
+            .or_else(|| current.map(|mode| mode.size));
+        let transform = config
+            .transform
+            .map(to_smithay_transform)
+            .unwrap_or_else(|| output.current_transform());
+        let scale = config
+            .scale
+            .unwrap_or_else(|| output.current_scale().fractional_scale());
+        let remembered = state.output_memory.get(&output.name());
+        let x = config.x.unwrap_or_else(|| {
+            state
+                .space
+                .output_geometry(&output)
+                .map(|geometry| geometry.loc.x)
+                .or_else(|| remembered.map(|saved| saved.x))
+                .unwrap_or_default()
+        });
+        let y = config.y.unwrap_or_else(|| {
+            state
+                .space
+                .output_geometry(&output)
+                .map(|geometry| geometry.loc.y)
+                .or_else(|| remembered.map(|saved| saved.y))
+                .unwrap_or_default()
+        });
+        let inside =
+            mode_size.is_some_and(|mode_size| projected_rect_ok(x, y, mode_size, transform, scale));
+        if !inside {
+            reject(
+                state,
+                "output.configure",
+                "position is outside the accepted layout",
+            );
+            return;
         }
     }
 
@@ -543,6 +610,36 @@ mod tests {
         assert!(
             outputs.contains("pub(crate) fn set_output_mode("),
             "set_output_mode has to be reachable from apply/output.rs"
+        );
+    }
+
+    /// A position inside the coordinate bound is not a rectangle inside it,
+    /// and the refresh ceiling has to be the one `set_custom_mode` enforces.
+    /// Checked against the source, as with the CRTC path above: the two
+    /// configuration paths share predicates in `output_management.rs`, and
+    /// this pins that neither path keeps a copy of its own.
+    #[test]
+    fn output_configure_shares_the_output_management_bounds() {
+        let source = include_str!("output.rs");
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("projected_rect_ok(x, y, mode_size, transform, scale)"),
+            "a named position must be checked as the projected rectangle, \
+             not only as a coordinate"
+        );
+        assert!(
+            body.contains("MAX_CUSTOM_REFRESH"),
+            "the refresh ceiling must be the shared MAX_CUSTOM_REFRESH"
+        );
+        assert!(
+            !body.contains("10_000_000"),
+            "a second refresh ceiling would let the paths disagree"
         );
     }
 }
