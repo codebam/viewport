@@ -124,10 +124,15 @@ fn parse_formula(tag: &[u8]) -> Option<Ramp> {
 mod tests {
     use super::*;
 
-    /// A profile with one tag, laid out the way a real one is.
+    /// A profile with one tag, laid out the way a real one is: an honest
+    /// 128-byte header (`RGB ` device space, `XYZ ` PCS, `acsp` signature)
+    /// so tag lookup's header gate admits it.
     fn profile(signature: &[u8; 4], tag: &[u8]) -> Vec<u8> {
         let offset = 132 + 12;
         let mut bytes = vec![0u8; offset];
+        bytes[16..20].copy_from_slice(b"RGB ");
+        bytes[20..24].copy_from_slice(b"XYZ ");
+        bytes[36..40].copy_from_slice(b"acsp");
         bytes[128..132].copy_from_slice(&1u32.to_be_bytes());
         bytes[132..136].copy_from_slice(signature);
         bytes[136..140].copy_from_slice(&(offset as u32).to_be_bytes());
@@ -219,6 +224,35 @@ mod tests {
     fn a_profile_with_no_vcgt_tag_has_no_ramp() {
         let bytes = profile(b"wtpt", &[0u8; 16]);
         assert!(vcgt(&bytes).is_none());
+    }
+
+    /// A calibration ramp is only meaningful for the RGB display it was
+    /// authored against. A CMYK/GRAY/Lab profile (or one without the `acsp`
+    /// signature, or with an unsupported PCS) that happens to carry a
+    /// well-formed `vcgt` table must not reprogram the CRTC: the header
+    /// gate in `lookup_tag` refuses the whole file, which is the same
+    /// refusal `DisplayTransform::for_profile` gives it. Before the gate
+    /// this applied the ramp while the transform half said nothing — a
+    /// half-applied profile.
+    #[test]
+    fn a_non_rgb_or_bad_header_profile_yields_no_ramp() {
+        let honest = profile(b"vcgt", &table_tag(true, 2));
+        assert!(vcgt(&honest).is_some(), "the honest profile reads its ramp");
+
+        for device in [b"CMYK", b"GRAY", b"Lab "] {
+            let mut bytes = honest.clone();
+            bytes[16..20].copy_from_slice(device);
+            assert!(
+                vcgt(&bytes).is_none(),
+                "a {device:?} profile must not yield a calibration ramp"
+            );
+        }
+        let mut bytes = honest.clone();
+        bytes[36..40].copy_from_slice(b"xxxx");
+        assert!(vcgt(&bytes).is_none(), "no acsp signature, no ramp");
+        let mut bytes = honest.clone();
+        bytes[20..24].copy_from_slice(b"CMYK");
+        assert!(vcgt(&bytes).is_none(), "an unsupported PCS, no ramp");
     }
 
     #[test]
