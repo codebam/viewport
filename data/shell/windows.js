@@ -9,6 +9,30 @@
  * Windows
  * --------------------------------------------------------------------- */
 
+/* A window's title, as the shell carries it where it is shown at all.
+ *
+ * There is no titlebar: the window template is a border and a hole, and
+ * the compositor requests server-side decorations so clients draw none
+ * either. The places a title *is* shown are the `.tab` buttons in a
+ * tabbed/stacked strip (tiling.js) and the taskbar buttons (bar.js).
+ * Both ellipsise in CSS, so both carry the full text in `title` and
+ * `aria-label` — set here, once, at the moment the view is created, and
+ * again whenever `view.props` changes it (commands.js calls this).
+ * Setting it on the window element too gives a screen reader pointed
+ * at the window itself the title, not the truncated tab text.
+ *
+ * Exported as `syncWindowTitleForTest` purely so the harness can check
+ * the tooltip without building a whole tabbed group; the function itself
+ * is the production path. */
+function syncWindowTitle(view) {
+  if (!view || !view.el) return;
+  const full = view.title || view.app_id || '';
+  /* The element itself is the accessible name: a screen reader pointed
+     at the window reads the title, not the truncated tab text. */
+  view.el.title = full;
+  view.el.setAttribute?.('aria-label', full);
+}
+
 /* Make a window floating or tiled.
  *
  * The two are mutually exclusive: a floating window is not in the tree at all,
@@ -409,6 +433,7 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     ruleCapture: null,
     ruleOpacity: null,
   });
+  syncWindowTitle(views.get(id));
   resizeObserver.observe(viewport);
 
   /* The matrix layout's history, before the window is placed anywhere: it is

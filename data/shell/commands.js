@@ -1051,6 +1051,7 @@ function dispatchViewport(message) {
         /* `wp_content_type_v1` can change while a window is open — a video
            starts playing — and a rule that matches it is resolved again. */
         if (typeof message.content === 'string') view.content = message.content;
+        syncWindowTitle(view);
         reapplyWindowRule(message.id);
         renderBars();
         notifyShellExtensionsState();

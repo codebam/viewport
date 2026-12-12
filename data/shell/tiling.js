@@ -612,7 +612,17 @@ function renderTabbed(node) {
   children.forEach((child, i) => {
     const tab = document.createElement('button');
     tab.className = 'tab' + (i === active ? ' active' : '');
-    tab.textContent = tabLabel(child);
+    const label = tabLabel(child);
+    tab.textContent = label;
+    /* The strip ellipsises (`.tab` in shell.css) and scrolls when the
+       tabs overflow it, so the visible text is routinely a prefix of
+       the title. The full label rides in `title` (tooltip on hover)
+       and `aria-label` (the accessible name — the text content alone
+       would name the tab by its truncated rendering in some engines,
+       and by its full text in others). */
+    tab.title = label;
+    tab.setAttribute?.('aria-label', label);
+    if (i === active) tab.setAttribute?.('aria-current', 'true');
     tab.addEventListener('mousedown', () => {
       node.active = i;
       /* Clicking a tab focuses what is in it, the way clicking a window does. */
@@ -623,6 +633,16 @@ function renderTabbed(node) {
     });
     tabs.append(tab);
   });
+
+  /* Keep the active tab reachable when the strip overflows. `nearest`
+     scrolls the minimum amount that puts it back in view — a focus
+     change to the last tab slides it in; changing focus within the
+     already-visible run does not jump the strip. Called on the tab
+     itself (present in both stub and engine) rather than with manual
+     scrollLeft arithmetic, which a no-layout stub cannot check but an
+     engine would have to guess at before layout. */
+  const activeTab = tabs.children[active];
+  activeTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
 
   el.append(tabs);
   groupEls.set(node, el);

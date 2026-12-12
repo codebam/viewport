@@ -1648,7 +1648,20 @@ html.behind .desktop {
   flex: 0 0 auto;
   gap: 2px;
   padding-bottom: var(--gap);
+  /* Horizontal overflow scrolls rather than squashing every tab to
+     nothing. `min-width: 0` plus the overflow below is what lets the
+     strip shrink inside its split instead of pushing the body out;
+     the tabs themselves then keep a readable floor (see `.tab`) and
+     the strip scrolls, with `scrollIntoView({inline:'nearest'})` in
+     renderTabbed keeping the active tab in view. Hidden scrollbar:
+     it would eat the strip's height and this is a pointer strip, not
+     a document. */
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+
+.tabs::-webkit-scrollbar { display: none; }
 
 .split.stacked > .tabs {
   flex-direction: column;
@@ -1658,11 +1671,21 @@ html.behind .desktop {
      the lower tabs were clipped unreachable. The strip scrolls instead. */
   min-height: 0;
   overflow-y: auto;
+  /* The row strip's overflow-x must not leak into the column: a stacked
+     title is one row, ellipsised, never a horizontally spilling one. */
+  overflow-x: hidden;
 }
 
 .tab {
   flex: 1 1 0;
   min-width: 0;
+  /* Floor for the title text (padding included): below this the
+     ellipsis has eaten the whole label, and what is left is a strip of
+     identical slivers. The strip scrolls past this width instead —
+     see `.tabs`. `min-inline-size: 0` on the flex item itself is set
+     by the `.split > *` rule (`min-width: 0`), and this floor is what
+     replaces the squashing that rule allowed. */
+  min-inline-size: 6rem;
   height: var(--tab);
   padding: 0 .5rem;
   border: 1px solid var(--border);
@@ -1689,7 +1712,7 @@ html.behind .desktop {
     color var(--anim) var(--ease);
 }
 
-.split.stacked > .tabs > .tab { flex: 0 0 var(--tab); }
+.split.stacked > .tabs > .tab { flex: 0 0 var(--tab); max-width: none; }
 
 /* Above .active for the same reason the taskbar's hover is: equal specificity,
    and the tab on show should not lose its accent to the pointer passing over
