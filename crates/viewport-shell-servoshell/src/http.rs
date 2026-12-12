@@ -413,6 +413,16 @@ fn handle_events(stream: &TcpStream, bridge: &Bridge, target: &str, keep: bool) 
     let fresh = query_value(target, "fresh").as_deref() == Some("1");
     let (next, items) = bridge.queue.since(after, fresh);
     if items.is_empty() {
+        // A mark past the end of the log is answered with that end as a
+        // body rather than as a 204: a 204 carries no mark, so the poller
+        // would retry its impossible `after` for ever, one timeout at a
+        // time. (`since` answers such a mark at once; the ordinary timeout
+        // is the case that stays a 204.)
+        if next != after {
+            let batch = format!(r#"{{"next":{next},"items":[]}}"#);
+            respond(stream, 200, "application/json", &batch, keep)?;
+            return Ok(if keep { Flow::Keep } else { Flow::Close });
+        }
         respond(stream, 204, "", "", keep)?;
         return Ok(if keep { Flow::Keep } else { Flow::Close });
     }
@@ -496,7 +506,15 @@ fn serve_one(
     // [`MAX_BODY`], whatever the headers said.
     let mut body = vec![0u8; length];
     if length > 0 {
-        reader.read_exact(&mut body).context("reading a body")?;
+        // A body that ends before its declared length is a bad request, not
+        // a partial message: answered as one — with the socket closed,
+        // since whatever remains on it is not a request — rather than left
+        // as silence on a socket the peer is still reading.
+        if let Err(e) = reader.read_exact(&mut body) {
+            tracing::debug!("a body ended before its declared length: {e}");
+            respond(stream, 400, "text/plain", "truncated body", false)?;
+            return Ok(Flow::Close);
+        }
     }
 
     match (req.method.as_str(), path) {
@@ -600,10 +618,15 @@ mod tests {
 
     /// A compositor that accepts one connection and hands back what it was
     /// told, so the outbound half can be tested without a compositor.
+    ///
+    /// The socket lives under `/tmp` rather than `std::env::temp_dir()`:
+    /// `TMPDIR` is easily a scratch path longer than the ~108-byte sun_path
+    /// limit, and a bind that fails that way is a test that fails for the
+    /// directory it ran in rather than for anything it meant to check.
     fn fake_compositor() -> (PathBuf, mpsc::Receiver<String>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = PathBuf::from("/tmp").join(format!(
             "viewport-servoshell-test-{}-{id}.sock",
             std::process::id(),
         ));
@@ -968,6 +991,153 @@ mod tests {
         );
         assert_eq!(query_value("/send?t=abc", "t"), Some("abc".to_owned()));
         assert_eq!(query_value("/send", "t"), None);
+    }
+
+    /// A satisfied range: an `after` below the end hands back everything
+    /// from that mark, with the new mark one past the last item.
+    #[test]
+    fn a_satisfied_range_hands_back_everything_after_the_mark() {
+        let bridge = TestBridge::start();
+        bridge
+            .queue
+            .push(Item::Event(r#"{"type":"one"}"#.to_owned()));
+        bridge
+            .queue
+            .push(Item::Event(r#"{"type":"two"}"#.to_owned()));
+
+        let answer = request(bridge.port, "GET /events?t=secret&after=1", "");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("\"next\":2"), "{answer}");
+        assert!(answer.contains("two"), "{answer}");
+        // The first item's data is exactly `{"type":"one"}`; an escaped
+        // substring check alone would also match the next-mark text.
+        assert!(!answer.contains(r#"{"type":"one"}"#), "{answer}");
+        assert!(!answer.contains(r#"{\"type\":\"one\"}"#), "{answer}");
+    }
+
+    /// An unsatisfiable range: a mark past the end of the log is answered at
+    /// once with a body carrying the current end, so the poller resyncs
+    /// instead of holding a connection against a mark that can never be met,
+    /// and the items it already passed stay in the log for a poll from the
+    /// beginning.
+    #[test]
+    fn an_unsatisfiable_range_is_answered_with_the_current_end() {
+        let bridge = TestBridge::start();
+        bridge
+            .queue
+            .push(Item::Event(r#"{"type":"one"}"#.to_owned()));
+
+        let answer = request(bridge.port, "GET /events?t=secret&after=999", "");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            answer.contains("\"next\":1"),
+            "the resync mark is the end of the log: {answer}"
+        );
+        assert!(!answer.contains("\"one\""), "{answer}");
+
+        // Nothing was acknowledged by the impossible mark.
+        let answer = request(bridge.port, "GET /events?t=secret&after=0", "");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("one"), "{answer}");
+    }
+
+    /// A body that ends early: the peer promised more bytes than it sent and
+    /// half-closed. The connection gets a definite refusal rather than a
+    /// closed socket and silence, the partial message never reaches the
+    /// compositor, and the promptness of the answer is what `raw_request`'s
+    /// read timeout measures.
+    #[test]
+    fn a_truncated_body_is_refused_without_reaching_the_compositor() {
+        let bridge = TestBridge::start();
+        let answer = raw_request(
+            bridge.port,
+            "POST /send?t=secret HTTP/1.1\r\n\
+             Connection: close\r\n\
+             Content-Length: 64\r\n\
+             \r\n\
+             {\"type\":\"partial\"}",
+        );
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(
+            bridge
+                .from_page
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "a partial message reached the compositor"
+        );
+    }
+
+    /// A POST with no Content-Length declares no body, so the message below
+    /// cannot be told from the next request's head. It is refused before the
+    /// token is even checked, as the bad request it is, with the connection
+    /// closed: nothing on a refused socket is read as a request.
+    #[test]
+    fn a_post_without_a_content_length_is_refused() {
+        let bridge = TestBridge::start();
+        let answer = raw_request(
+            bridge.port,
+            "POST /send?t=secret HTTP/1.1\r\nConnection: close\r\n\r\n{\"type\":\"view.focus\"}",
+        );
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(
+            bridge
+                .from_page
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "an undeclared body reached the compositor"
+        );
+    }
+
+    /// A request queued while the server is not yet listening: the client —
+    /// the page's long poll, in production — retries with a backoff rather
+    /// than giving up, and a request made into the gap lands once the server
+    /// accepts. The queue half of this is `Queue::since` on an empty log,
+    /// pinned in `queue.rs`; this pins the socket half: a connection refused
+    /// before the listener exists is re-issued and answered, and the attempt
+    /// that could not connect is nowhere in the log.
+    #[test]
+    fn a_request_made_before_the_server_listens_is_answered_once_it_does() {
+        // Reserve a port and hand it back, so the first attempt is refused
+        // for a listener that is not there yet rather than for a wrong port.
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let port = probe.local_addr().expect("the port").port();
+        drop(probe);
+        assert!(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err(),
+            "the port answered before anything listened on it"
+        );
+
+        let (socket, from_page) = fake_compositor();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("the bridge port");
+        let queue = Arc::new(Queue::new());
+        let out = {
+            let queue = queue.clone();
+            viewport_shell_bridge::connect(&socket, move |line| match line {
+                Line::Event(json) => queue.push(Item::Event(json)),
+                Line::Closed => queue.close(),
+            })
+            .expect("connecting to the fake compositor")
+        };
+        serve(
+            listener,
+            Arc::new(Bridge {
+                queue: queue.clone(),
+                token: "secret".to_owned(),
+                out,
+            }),
+        )
+        .expect("the bridge starts");
+
+        // The page's retry, after the refused attempt above.
+        let answer = request(port, "POST /send?t=secret", r#"{"type":"view.focus"}"#);
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        assert_eq!(
+            from_page
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the compositor hears the page once it listens"),
+            r#"{"type":"view.focus"}"#
+        );
+        let _ = std::fs::remove_file(&socket);
     }
 
     /// The peer's uid is the transposed row, not the accepted socket's own.

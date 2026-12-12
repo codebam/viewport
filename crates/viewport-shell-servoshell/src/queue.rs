@@ -188,6 +188,17 @@ impl Queue {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // A mark past the end of the log cannot be satisfied by waiting —
+        // the log does not grow backwards — and acknowledging it would let
+        // `trim` drop items the asker never read. Answered at once with the
+        // current end, so the poller resyncs from there rather than holding
+        // a connection for the whole poll timeout against a mark that no
+        // push can meet.
+        if after > state.end() {
+            return (state.end(), String::new());
+        }
+
         // Asking for what comes after N is the acknowledgement of N. A fresh
         // page asks from 0 and acknowledges nothing, which is why this is a
         // maximum rather than an assignment.
@@ -401,6 +412,34 @@ mod tests {
             start.elapsed() >= Duration::from_millis(40),
             "the poll returned without waiting, which is a spin"
         );
+    }
+
+    /// A mark past the end of the log can never be satisfied by waiting: the
+    /// log does not grow backwards. It is answered at once with the current
+    /// end, so the asker can resync, and it must not acknowledge items it
+    /// cannot have read.
+    #[test]
+    fn an_after_past_the_end_is_answered_at_once_rather_than_waited_out() {
+        let queue = Arc::new(Queue::new());
+        queue.push(Item::Event(r#"{"type":"first"}"#.to_owned()));
+        queue.push(Item::Event(r#"{"type":"second"}"#.to_owned()));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = queue.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(waiter.since(999, false));
+        });
+        let (next, items) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("an unsatisfiable mark is answered at once, not after the poll timeout");
+        assert_eq!(next, 2);
+        assert!(items.is_empty(), "{items:?}");
+
+        // The impossible mark acknowledged nothing: both items are still
+        // handed to a poll that asks from the beginning.
+        let (_, items) = queue.since(0, false);
+        let items = items_of(&items);
+        assert_eq!(items.len(), 2);
     }
 
     /// A poll outstanding when the compositor goes away has to come back, or
