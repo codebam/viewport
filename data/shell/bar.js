@@ -47,7 +47,10 @@ function renderBar(name) {
   /* A layout render is where a bar can appear, disappear or change what it
      carries, and neither periodic job has anything to do while its bar is off
      screen. Re-evaluate both here; a visible bar whose boundary has not moved
-     leaves the already-armed timer exactly where it is. */
+     leaves the already-armed timer exactly where it is. The panel-drive
+     widget is re-evaluated alongside them: it samples on its own timer while
+     a bar carries the module and stops — timer and sparkline history — when
+     none does. */
   armClockTick();
   armWeatherRefresh();
 }
