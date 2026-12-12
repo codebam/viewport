@@ -181,6 +181,31 @@ function oskConsumeOneShotShift() {
   renderOsk();
 }
 
+/* The pair that flips the seat's own Caps Lock latch: tapping Caps_Lock once
+ * turns it on, tapping it again turns it off, exactly as the hardware key
+ * behaves. Both entering and leaving the keyboard's 'caps' state are this. */
+function oskToggleCapsLock() {
+  oskSendKey(OSK_KEYSYM.Caps_Lock, true);
+  oskSendKey(OSK_KEYSYM.Caps_Lock, false);
+}
+
+/* Back to 'lower', owing the seat whatever the panel owed it. The two armed
+ * states are not symmetric here. A one-shot Shift is purely local — the real
+ * Shift_L it wraps a tap in goes down and comes back up inside that tap — so
+ * hiding the keyboard under one has released nothing and owes nothing.
+ * Caps Lock latched the seat's own lock modifier when it was entered, and
+ * that latch outlives the panel: resetting only the local state would leave
+ * the seat typing capitals with no keyboard on screen and no visible way to
+ * turn it off. So leaving 'caps' sends the same toggle pair that entering
+ * it sent. The double-tap stamp goes with it, so reopening promptly cannot
+ * read as the second half of a double tap on a Shift press from before the
+ * panel went away. */
+function oskResetShiftLayer() {
+  if (oskShiftState === 'caps') oskToggleCapsLock();
+  oskShiftState = 'lower';
+  oskShiftTappedAt = 0;
+}
+
 /* A key that behaves like a physical one: held for exactly as long as the
  * pointer is, released the instant it lifts, and left to the seat's own
  * keyboard repeat for anything past that — see the file banner. Pointer
@@ -286,12 +311,10 @@ function oskShiftKey() {
       /* Leaving Caps Lock. The real modifier is what has been doing the
          casing, so turning it off is the whole of what this key has to do —
          the same pair of messages as entering it, just read backwards. */
-      oskSendKey(OSK_KEYSYM.Caps_Lock, true);
-      oskSendKey(OSK_KEYSYM.Caps_Lock, false);
+      oskToggleCapsLock();
       oskShiftState = 'lower';
     } else if (doubleTap) {
-      oskSendKey(OSK_KEYSYM.Caps_Lock, true);
-      oskSendKey(OSK_KEYSYM.Caps_Lock, false);
+      oskToggleCapsLock();
       oskShiftState = 'caps';
     } else {
       oskShiftState = oskShiftState === 'upper' ? 'lower' : 'upper';
@@ -424,6 +447,7 @@ function oskReleaseHeld() {
 function hideOsk() {
   oskVisible = false;
   oskReleaseHeld();
+  oskResetShiftLayer();
   oskEl.hidden = true;
   oskEl.replaceChildren();
   setOverlay('osk', null);

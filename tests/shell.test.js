@@ -2304,6 +2304,84 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('a fresh want — the field losing focus and gaining it again — gets to ask again',
     el().hidden === false);
 
+  /* Closing the keyboard puts the layer back to 'lower' — and Caps Lock is
+     the one state where "back to lower" has something to send. The one-shot
+     Shift is local to this page (the Shift_L it wraps a tap in comes back up
+     inside the tap), so hiding under it owes the seat nothing; Caps Lock
+     latched the seat's own lock modifier on the way in, and that latch
+     outlives the panel, so hiding under it has to send the toggle back out
+     or the seat goes on typing capitals with no keyboard on screen. */
+  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
+  clickIt(row(2).children[0]);
+  check('one-shot armed before the close',
+    globalThis.__shell.oskShiftStateForTest === 'upper');
+
+  before = sent.length;
+  emit({ type: 'osk.wanted', wanted: false });
+  check('hiding under a one-shot Shift drops it back to lower',
+    globalThis.__shell.oskShiftStateForTest === 'lower');
+  check('... and owes the seat no keysym for it — none was ever held',
+    keysOf(sent.slice(before)).length === 0);
+  emit({ type: 'osk.wanted', wanted: true });
+  check('reopened, the letters are lower case again',
+    row(0).children[0].textContent === 'q');
+
+  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
+  clickIt(row(2).children[0]);
+  clickIt(row(2).children[0]);
+  check('caps locked again for the close test',
+    globalThis.__shell.oskShiftStateForTest === 'caps');
+  check('and the Shift key shows the locked glyph, letters drawn capital',
+    row(2).children[0].textContent === '⇪' && row(0).children[0].textContent === 'Q');
+
+  /* Caps Lock is a letters-only modifier, the way it is on hardware: the
+     symbols page under it shows and sends its digits plain. */
+  clickIt(pageToggle());
+  check('under Caps Lock a digit is still drawn plain',
+    row(0).children[0].textContent === '1');
+  before = sent.length;
+  tap(row(0).children[0]);
+  check('and sent plain — no Shift wrapped around it',
+    keysOf(sent.slice(before)).length === 2 &&
+    sent[before].keysym === '1'.codePointAt(0));
+  check('and Caps Lock survives the trip to the symbols page',
+    globalThis.__shell.oskShiftStateForTest === 'caps');
+  clickIt(pageToggle());
+
+  before = sent.length;
+  emit({ type: 'osk.wanted', wanted: false });
+  const capsOff = keysOf(sent.slice(before));
+  check('hiding under Caps Lock drops the layer to lower',
+    globalThis.__shell.oskShiftStateForTest === 'lower');
+  check('and sends the Caps_Lock toggle back out, so no modifier stays latched in the seat',
+    capsOff.length === 2 &&
+    capsOff[0].keysym === 0xffe5 && capsOff[0].pressed === true &&
+    capsOff[1].keysym === 0xffe5 && capsOff[1].pressed === false);
+  emit({ type: 'osk.wanted', wanted: true });
+  check('reopened after a caps close, letters are lower case and Shift is plain again',
+    row(0).children[0].textContent === 'q' && row(2).children[0].textContent === '⇧');
+  before = sent.length;
+  tap(row(0).children[0]);
+  check('and a tap after reopening types lower case, nothing latched on either side',
+    keysOf(sent.slice(before)).length === 2 &&
+    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true);
+
+  /* The close also clears the double-tap stamp: a stamp from before the
+     panel went away must not make the first Shift tap after reopening read
+     as the second half of a double tap — and lock Caps Lock unasked. The
+     stamp is parked in the future so any click counts as a double tap
+     unless the close cleared it. */
+  globalThis.__shell.oskShiftTappedAtForTest = 1e9;
+  emit({ type: 'osk.wanted', wanted: false });
+  emit({ type: 'osk.wanted', wanted: true });
+  clickIt(row(2).children[0]);
+  check('the first Shift tap after reopening is a one-shot, not an accidental Caps Lock',
+    globalThis.__shell.oskShiftStateForTest === 'upper');
+  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
+  clickIt(row(2).children[0]);
+  check('and a deliberate second tap turns that one-shot back off',
+    globalThis.__shell.oskShiftStateForTest === 'lower');
+
   emit({ type: 'shell.command', command: 'osk', args: [] });
   emit({ type: 'osk.wanted', wanted: false });
 }
