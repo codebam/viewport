@@ -550,6 +550,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' fullscreenOnForTest: fullscreenOn,'
   + ' maximizedOnForTest: maximizedOn,'
   + ' selectedIdsForTest: selectedIds,'
+  + ' ruleRegexForTest: compiledRuleRegex, ruleRegexCacheForTest: ruleRegexCache,'
+  + ' MAX_RULE_REGEX_CACHEForTest: MAX_RULE_REGEX_CACHE,'
   + ' maximizedForTest: maximized,'
   + ' dynamicOrderForTest: dynamicOrder,'
   + ' visibleLeavesForTest: visibleLeaves, containsNodeForTest: containsNode,'
@@ -10852,6 +10854,101 @@ if (mode === 'scrolling') {
     sh.views.get(915)?.special !== 'pinned');
   emit({ type: 'view.removed', id: 914 });
   emit({ type: 'view.removed', id: 915 });
+
+  /* The compiled-regex cache is bounded and keys on the pattern, not on the
+     condition object. The WeakMap it replaced was keyed by condition object,
+     so every config message — which rebuilds the rule objects — compiled a
+     fresh copy of every pattern, and distinct patterns accumulated in the
+     cache for as long as something still referenced them. Many distinct
+     patterns must not grow it past the bound, identical patterns on distinct
+     condition objects must share one entry (and the one compiled regex), and
+     a hit must refresh recency (LRU, not FIFO), or a pattern in steady use
+     would be evicted by one-off patterns and recompiled on the next title
+     change. The bound is the cache's own constant, read back from the shell
+     rather than restated here, so a retune of the cap moves with it. */
+  {
+    const bound = sh.MAX_RULE_REGEX_CACHEForTest;
+    const cache = sh.ruleRegexCacheForTest;
+    const compile = sh.ruleRegexForTest;
+    const flood = (label) => compile({ regex: `bound-${label}-[0-9]+` });
+
+    /* Distinct condition objects, identical pattern: one entry, one regex. */
+    cache.clear();
+    const first = compile({ regex: '^shared$', flags: 'i' });
+    const second = compile({ regex: '^shared$', flags: 'ig' });
+    check('identical patterns on distinct conditions share one cache entry',
+      cache.size === 1 && first !== null && first === second);
+    check('and the shared regex is stripped of the stateful g flag',
+      first.flags.includes('i') && !first.flags.includes('g'));
+
+    /* Many distinct patterns: the cache stops at the bound, still working. */
+    cache.clear();
+    for (let i = 0; i < bound * 2; i++) flood(i);
+    check('many distinct patterns do not grow the cache past the bound',
+      cache.size === bound);
+    check('and the most recent pattern is still cached and matchable',
+      compile({ regex: `bound-${bound * 2 - 1}-[0-9]+` }) !== null
+      && compile({ regex: `bound-${bound * 2 - 1}-[0-9]+` })
+        .test(`bound-${bound * 2 - 1}-42`));
+
+    /* Recency, not insertion order: a hit makes its entry the newest, so a
+       flood of one-offs evicts the cold entries around it, not the pattern
+       that is match after match. */
+    cache.clear();
+    const hot = compile({ regex: '^hot$' });
+    for (let i = 0; i < bound - 1; i++) flood(`cold${i}`);
+    check('the cache fills to the bound while the hot pattern is in use',
+      cache.size === bound);
+    compile({ regex: '^hot$' });
+    flood('newest');
+    check('a recently used pattern survives a flood of one-offs',
+      compile({ regex: '^hot$' }) === hot);
+    check('while the coldest one-off was evicted instead',
+      !cache.has(JSON.stringify(['', 'bound-cold0-[0-9]+'])));
+
+    /* Refused patterns are cached as null within the same bound, so the bad
+       pattern is refused once rather than recompiled and re-logged on every
+       title change — and cannot push the cache past the cap either. */
+    cache.clear();
+    compile({ regex: '(a+)+$' });
+    compile({ regex: '(a+)+$' });
+    check('a refused pattern is cached as null, once',
+      cache.size === 1 && compile({ regex: '(a+)+$' }) === null);
+    for (let i = 0; i < bound * 2; i++) flood(`post${i}`);
+    check('refused patterns do not grow the cache past the bound either',
+      cache.size === bound);
+
+    cache.clear();
+  }
+
+  /* End to end, through the window path the cache exists for: a config with
+     far more distinct regex rules than the bound parses, matches only its
+     rules, and leaves the cache at the cap. Driven through real windows so
+     the flood goes through ruleFor rather than the cache helper alone. */
+  {
+    const bound = sh.MAX_RULE_REGEX_CACHEForTest;
+    const rules = [];
+    for (let i = 0; i < bound * 2; i++) {
+      rules.push({ match: { title: { regex: `floodwin-${i}$` } },
+        pinned: true, width: 320, height: 180 });
+    }
+    emit({ type: 'config', layout: mode, rules });
+    emit({ type: 'view.added', id: 916, title: 'a floodwin-1', app_id: 'flood',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, width: 800, height: 600 });
+    emit({ type: 'view.added', id: 917, title: 'nothing here', app_id: 'flood',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, width: 800, height: 600 });
+    check('a rule past the cache bound still matches through the window path',
+      sh.views.get(916)?.special === 'pinned');
+    check('and an unmatched window under the same flood is left alone',
+      sh.views.get(917)?.special !== 'pinned');
+    check('and the cache is at — not above — its bound after the flood',
+      sh.ruleRegexCacheForTest.size === bound);
+    emit({ type: 'view.removed', id: 916 });
+    emit({ type: 'view.removed', id: 917 });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  }
 }
 
 /* U9: a zero-size window retracts its visibility once, not on every pump
