@@ -123,13 +123,25 @@ impl Magnifier {
     /// zoom-in chord that zooms out; both are configuration mistakes, and the
     /// useful response to one is a working compositor with a sane setting
     /// rather than a refusal to start.
+    ///
+    /// A field left out (`None`) is not nonsense, though: it means the
+    /// caller did not name it, so the live value stands — exactly as the
+    /// cursor and lid blocks in `config_apply` treat an absent field.
+    /// Resetting an unnamed field to the factory default on every reload
+    /// would silently throw away a runtime `config.magnify` the moment any
+    /// other part of the file was reloaded. A field that *is* named but
+    /// non-finite still falls back to the default, as before.
     pub fn configure(&mut self, step: Option<f64>, max: Option<f64>) -> bool {
-        self.step = step
-            .filter(|s| s.is_finite())
-            .map_or(DEFAULT_STEP, |s| s.max(MIN_STEP));
-        self.max = max
-            .filter(|m| m.is_finite())
-            .map_or(DEFAULT_MAX, |m| m.clamp(1.0, ZOOM_CEILING));
+        self.step = match step {
+            None => self.step,
+            Some(s) if s.is_finite() => s.max(MIN_STEP),
+            Some(_) => DEFAULT_STEP,
+        };
+        self.max = match max {
+            None => self.max,
+            Some(m) if m.is_finite() => m.clamp(1.0, ZOOM_CEILING),
+            Some(_) => DEFAULT_MAX,
+        };
         let clamped = self.zoom.min(self.max);
         let changed = (clamped - self.zoom).abs() > f64::EPSILON;
         self.zoom = clamped;
@@ -292,6 +304,17 @@ impl View {
     /// positions, so applying it here as well would rotate the magnified
     /// region twice.
     pub fn origin_physical(&self, scale: f64) -> Point<i32, Physical> {
+        // The same sanitising every other renderer path applies: a scale
+        // that is not finite and positive means 1.0. Passed straight
+        // through, 0.0 would collapse the origin to the corner and a
+        // negative scale would mirror it, so the magnified picture would
+        // be pushed to the wrong corner while the pointer tracking said
+        // everything was fine.
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let local = Point::<f64, Logical>::from((
             self.origin.x - f64::from(self.output.loc.x),
             self.origin.y - f64::from(self.output.loc.y),
@@ -325,6 +348,10 @@ mod tests {
 
     fn output() -> Rectangle<i32, Logical> {
         Rectangle::new((0, 0).into(), (1920, 1080).into())
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
     }
 
     /// The property the whole feature rests on: a click lands where it looks
@@ -529,5 +556,359 @@ mod tests {
         assert!(view.zoom.is_finite() && view.origin.x.is_finite() && view.origin.y.is_finite());
         let off = view.offset_physical(1.5);
         assert_eq!(off, Point::from((0, 0)));
+    }
+
+    /// Exact origins at each edge and corner, not just inside-ness.
+    ///
+    /// The region is `output / zoom` large. Centred on the pointer, it must
+    /// stop with its own edges flush to the output's: at zoom 2 on a
+    /// 1920x1080 output the region is 960x540, so the right-hand origins are
+    /// `1920 - 960 = 960` and `1080 - 540 = 540`, and a pointer anywhere past
+    /// the centre line in that direction lands on exactly those, never one
+    /// logical pixel further.
+    #[test]
+    fn each_edge_and_corner_clamps_flush() {
+        let out = output();
+        // (pointer, expected origin) at zoom 2: region 960x540.
+        let cases: &[(f64, f64, f64, f64)] = &[
+            // Left edge, vertically centred: x flush left, y centred.
+            (0.0, 540.0, 0.0, 270.0),
+            // Right edge: x flush right.
+            (1920.0, 540.0, 960.0, 270.0),
+            // Top edge.
+            (960.0, 0.0, 480.0, 0.0),
+            // Bottom edge.
+            (960.0, 1080.0, 480.0, 540.0),
+            // Corners.
+            (0.0, 0.0, 0.0, 0.0),
+            (1920.0, 0.0, 960.0, 0.0),
+            (0.0, 1080.0, 0.0, 540.0),
+            (1920.0, 1080.0, 960.0, 540.0),
+            // One logical pixel inside each far edge still clamps flush:
+            // the centred region would poke exactly one pixel out.
+            (1919.0, 1079.0, 960.0, 540.0),
+            // Centre: unclamped, centred on the pointer.
+            (960.0, 540.0, 480.0, 270.0),
+        ];
+        for &(px, py, ex, ey) in cases {
+            let view = View::new(out, 2.0, (px, py).into());
+            assert_eq!(
+                view.origin,
+                Point::from((ex, ey)),
+                "pointer ({px}, {py}) at zoom 2"
+            );
+        }
+
+        // Zoom 4: region 480x270, far origins 1440 and 810.
+        let view = View::new(out, 4.0, (1919.0, 1079.0).into());
+        assert_eq!(view.origin, Point::from((1440.0, 810.0)));
+        // Zoom 1: the region is the whole output, so every pointer in or out
+        // of it gives the corner, and the picture is unchanged.
+        for pointer in [(0.0, 0.0), (960.0, 540.0), (5000.0, -5000.0)] {
+            let view = View::new(out, 1.0, pointer.into());
+            assert_eq!(view.origin, Point::from((0.0, 0.0)), "pointer {pointer:?}");
+            assert_eq!(view.offset_physical(1.5), Point::from((0, 0)));
+        }
+
+        // Off-origin output: the same flush stops, offset by the corner.
+        let second = rect(1920, 0, 1920, 1080);
+        let view = View::new(second, 2.0, (1920.0, 540.0).into());
+        assert_eq!(view.origin, Point::from((1920.0, 270.0)));
+        let view = View::new(second, 2.0, (3839.0, 1080.0).into());
+        assert_eq!(view.origin, Point::from((2880.0, 540.0)));
+    }
+
+    /// In the interior the region is centred on the pointer; at an edge the
+    /// pointer sits off-centre, between its true place and the flushed edge,
+    /// but never outside the region — the cursor is always on the picture
+    /// that contains it.
+    #[test]
+    fn centre_tracking_and_the_off_centre_pointer_at_edges() {
+        let out = output();
+        // Interior: region centre == pointer, for assorted zooms.
+        for zoom in [1.5, 2.0, 3.0, 8.0] {
+            let pointer = Point::<f64, Logical>::from((960.0, 540.0));
+            let view = View::new(out, zoom, pointer);
+            let cx = view.origin.x + f64::from(out.size.w) / zoom / 2.0;
+            let cy = view.origin.y + f64::from(out.size.h) / zoom / 2.0;
+            assert!(
+                (cx - pointer.x).abs() < 1e-9 && (cy - pointer.y).abs() < 1e-9,
+                "zoom {zoom}: region centre ({cx}, {cy})"
+            );
+        }
+
+        // Sweeping right: the origin follows the pointer 1:1 while the
+        // centred region fits, then pins flush and the pointer drifts off
+        // centre toward the right edge of the glass. It never leaves.
+        let mut previous = f64::NEG_INFINITY;
+        for step in 0..=20 {
+            let px = f64::from(step) * 96.0; // 0 ..= 1920
+            let view = View::new(out, 2.0, (px, 540.0).into());
+            assert!(
+                view.origin.x >= previous - 1e-9,
+                "origin moved backwards at px {px}"
+            );
+            previous = view.origin.x;
+            assert!(
+                view.origin.x <= px && px <= view.origin.x + 960.0,
+                "px {px} outside region at origin {}",
+                view.origin.x
+            );
+            // The drawn pointer is inside the glass (doors at the far edge
+            // are measure-zero: the pointer clamp keeps it strictly inside).
+            let drawn = view.to_screen((px, 540.0).into());
+            assert!(
+                drawn.x >= 0.0 && drawn.x <= 1920.0,
+                "px {px} drawn at {drawn:?}"
+            );
+            assert!(drawn.y >= 0.0 && drawn.y <= 1080.0);
+        }
+        assert_eq!(previous, 960.0);
+
+        // Pointer motion at the extreme zooms: a 1px output at the ceiling
+        // still centres, and a pointer past the last pixel still contains
+        // itself in the clamped region.
+        let view = View::new(rect(0, 0, 1, 1), ZOOM_CEILING, (1.0, 1.0).into());
+        assert_eq!(view.origin.x + 1.0 / ZOOM_CEILING, 1.0);
+        assert_eq!(view.origin.y + 1.0 / ZOOM_CEILING, 1.0);
+    }
+
+    /// Zoom is bounded at both ends whatever arrives: below 1 and non-finite
+    /// read as off, above the ceiling reads as the ceiling. The region at
+    /// the ceiling is the output divided by exactly that ceiling.
+    #[test]
+    fn view_zoom_is_bounded_at_both_ends() {
+        let out = output();
+        for (given, want) in [
+            (0.0, 1.0),
+            (0.5, 1.0),
+            (-3.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (1.0, 1.0),
+            (ZOOM_CEILING, ZOOM_CEILING),
+            (ZOOM_CEILING + 1.0, ZOOM_CEILING),
+            (1e308, ZOOM_CEILING),
+        ] {
+            let view = View::new(out, given, (960.0, 540.0).into());
+            assert_eq!(view.zoom, want, "zoom {given}");
+        }
+        let view = View::new(out, ZOOM_CEILING, (960.0, 540.0).into());
+        assert_eq!(view.origin.x, 960.0 - 1920.0 / ZOOM_CEILING / 2.0);
+        assert_eq!(view.origin.y, 540.0 - 1080.0 / ZOOM_CEILING / 2.0);
+    }
+
+    /// A zero-sized output (a mode set in flight) yields a degenerate region
+    /// on that axis at its corner: finite origin, no extent pushed outside
+    /// the screen, and the inverse pair still round-trips. The healthy axis
+    /// is unaffected — at zoom 2 a 1080-tall axis centred on y=500 starts at
+    /// 230, corner or not. (A negative size cannot be built at all: Smithay's
+    /// `Size` refuses it, so the clamp here only ever sees zero.)
+    #[test]
+    fn a_degenerate_output_clamps_to_its_corner() {
+        for (w, h, ex, ey) in [
+            (0, 1080, 100.0, 230.0),
+            (1920, 0, 100.0, 200.0),
+            (0, 0, 100.0, 200.0),
+        ] {
+            let out = rect(100, 200, w, h);
+            let view = View::new(out, 2.0, (500.0, 500.0).into());
+            assert!(view.origin.x.is_finite() && view.origin.y.is_finite());
+            assert_eq!(view.origin.x, ex, "size ({w}, {h})");
+            assert_eq!(view.origin.y, ey, "size ({w}, {h})");
+            let pointer = Point::<f64, Logical>::from((500.0, 500.0));
+            let back = view.to_content(view.to_screen(pointer));
+            assert!(
+                (back.x - pointer.x).abs() < 1e-9 && (back.y - pointer.y).abs() < 1e-9,
+                "size ({w}, {h}) round-trip {back:?}"
+            );
+        }
+    }
+
+    /// Two adjacent outputs: the shared edge belongs to the right-hand one
+    /// (`Rectangle::contains` is exclusive at the far edge, which is the gate
+    /// `magnified_view` uses), the region on each side stops at its own
+    /// monitor, and only the output under the pointer is ever magnified.
+    #[test]
+    fn the_shared_edge_belongs_to_one_output_and_regions_stay_home() {
+        let left = rect(0, 0, 1920, 1080);
+        let right = rect(1920, 0, 1920, 1080);
+        let edge = Point::<f64, Logical>::from((1920.0, 540.0));
+        assert!(
+            !left.to_f64().contains(edge),
+            "edge pixels are the next monitor's"
+        );
+        assert!(right.to_f64().contains(edge));
+
+        // On the left monitor near its right edge the region stops at 1920 —
+        // it never shows a strip of the right-hand monitor.
+        let view = View::new(left, 2.0, (1919.0, 540.0).into());
+        assert_eq!(view.origin.x + 960.0, 1920.0);
+        // On the right monitor at the shared edge the region starts there.
+        let view = View::new(right, 2.0, edge);
+        assert_eq!(view.origin.x, 1920.0);
+        assert_eq!(view.origin.y, 270.0);
+        // And `to_screen` is output-local in both: the same layout point
+        // drawn through the right-hand view lands at its own left edge area,
+        // offset by that output's corner only in layout space.
+        assert_eq!(view.to_screen(edge), edge);
+    }
+
+    /// The output under the cursor is removed (unplugged, or a mode set that
+    /// has not landed): the pointer is now over nothing, or over a surviving
+    /// neighbour. `View` itself is never built for a gone output — the state
+    /// gate (`magnified_view`) finds no output containing the pointer and
+    /// magnifies nothing — but the geometry that remains must still be sane:
+    /// a view rebuilt for a surviving output with the pointer where the dead
+    /// one left it clamps flush to that survivor, and touch mapping through
+    /// it stays the exact inverse of drawing.
+    #[test]
+    fn a_pointer_left_over_by_a_removed_output_clamps_to_a_survivor() {
+        let survivor = rect(0, 0, 1920, 1080);
+        // The pointer sits where the removed right-hand monitor was.
+        for pointer in [
+            Point::<f64, Logical>::from((2500.0, 540.0)),
+            (3840.0, 540.0).into(),
+            (1920.0, 540.0).into(),
+            (-800.0, -300.0).into(),
+        ] {
+            let view = View::new(survivor, 2.0, pointer);
+            assert!(view.origin.x >= 0.0 && view.origin.x <= 960.0);
+            assert!(view.origin.y >= 0.0 && view.origin.y <= 540.0);
+            assert!(view.origin.x + 960.0 <= 1920.0);
+            assert!(view.origin.y + 540.0 <= 1080.0);
+            let back = view.to_content(view.to_screen(pointer));
+            assert!(
+                (back.x - pointer.x).abs() < 1e-9 && (back.y - pointer.y).abs() < 1e-9,
+                "pointer {pointer:?} through survivor view"
+            );
+        }
+        // Exact stops: past the right edge flush right, past the top-left
+        // flush to the corner.
+        assert_eq!(
+            View::new(survivor, 2.0, (2500.0, 540.0).into()).origin.x,
+            960.0
+        );
+        assert_eq!(
+            View::new(survivor, 2.0, (-800.0, -300.0).into()).origin,
+            Point::from((0.0, 0.0))
+        );
+        // No outputs at all is the state's business (`magnified_view` is
+        // `None` there); a degenerate empty rectangle still yields a finite,
+        // clamped origin rather than NaN.
+        let view = View::new(rect(0, 0, 0, 0), 4.0, (10.0, 10.0).into());
+        assert!(view.origin.x.is_finite() && view.origin.y.is_finite());
+    }
+
+    /// The physical origin honours the same scale contract as the rest of
+    /// the renderer: a scale that is not finite and positive means 1.0
+    /// (`frame_for` sanitises before it stores `Frame::scale`, and
+    /// `origin_physical` must not undo that for a stray caller). A zero or
+    /// negative scale used to collapse the origin to zero — or mirror it —
+    /// so the magnified picture was pushed to the wrong corner while the
+    /// pointer tracking said everything was fine.
+    #[test]
+    fn a_bogus_scale_means_unit_scale() {
+        // Pointer well inside: at zoom 2 the origin is (480, 270) logical.
+        let view = View::new(output(), 2.0, (960.0, 540.0).into());
+        assert_eq!(view.origin, Point::from((480.0, 270.0)));
+        for bogus in [0.0, -1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                view.origin_physical(bogus),
+                Point::from((480, 270)),
+                "scale {bogus}"
+            );
+            assert_eq!(
+                view.offset_physical(bogus),
+                Point::from((-960, -540)),
+                "scale {bogus}"
+            );
+        }
+        // Genuine scales still scale.
+        assert_eq!(view.origin_physical(1.5), Point::from((720, 405)));
+        assert_eq!(view.origin_physical(2.0), Point::from((960, 540)));
+    }
+
+    /// A field a reload leaves out keeps the live value, like the cursor and
+    /// lid blocks either side of this one in `config_apply`: `None` means
+    /// "not named", never "back to the factory default". Resetting on every
+    /// reload silently threw away a runtime `config.magnify` the moment any
+    /// other part of the file was reloaded.
+    #[test]
+    fn an_unnamed_field_survives_a_reload() {
+        let mut m = Magnifier::default();
+        m.configure(Some(0.25), Some(6.0));
+        assert_eq!((m.step(), m.max()), (0.25, 6.0));
+        // Neither named: nothing moves, and nothing reports a change.
+        assert!(!m.configure(None, None));
+        assert_eq!((m.step(), m.max()), (0.25, 6.0));
+        // One named: only that one moves.
+        assert!(!m.configure(Some(0.75), None));
+        assert_eq!((m.step(), m.max()), (0.75, 6.0));
+        assert!(!m.configure(None, Some(4.0)));
+        assert_eq!((m.step(), m.max()), (0.75, 4.0));
+        // A non-finite value is nonsense rather than unnamed: the default
+        // still applies, as it did before.
+        m.configure(Some(f64::NAN), Some(f64::INFINITY));
+        assert_eq!((m.step(), m.max()), (DEFAULT_STEP, DEFAULT_MAX));
+        // ...but on a fresh magnifier an unnamed field is the default simply
+        // because the magnifier starts there.
+        let fresh = Magnifier::default();
+        assert_eq!((fresh.step(), fresh.max()), (DEFAULT_STEP, DEFAULT_MAX));
+    }
+
+    /// The last zoom-out press snaps the remainder away: from within half a
+    /// step of 1.0 it goes straight to off rather than landing a hair above
+    /// it, and from further out it steps normally — including the visible
+    /// skip when a large step's half-straddle lands past the snap line.
+    #[test]
+    fn zoom_out_snaps_the_last_half_step_to_off() {
+        let mut m = Magnifier::default();
+        m.configure(Some(0.5), Some(8.0));
+        m.apply(Step::In);
+        m.apply(Step::In);
+        assert_eq!(m.zoom(), 2.0);
+        assert!(m.apply(Step::Out));
+        assert_eq!(m.zoom(), 1.5);
+        assert!(m.apply(Step::Out));
+        assert_eq!(m.zoom(), 1.0);
+        assert!(!m.is_on());
+
+        // A 1.0 step from 2.5: 2.5 - 1.0 = 1.5 is inside the snap band
+        // (<= 1.0 + step/2), so the press goes straight off, skipping 1.5.
+        let mut m = Magnifier::default();
+        m.configure(Some(0.5), Some(8.0));
+        m.apply(Step::In);
+        m.apply(Step::In);
+        m.apply(Step::In);
+        assert_eq!(m.zoom(), 2.5);
+        m.configure(Some(1.0), Some(8.0));
+        assert_eq!(m.zoom(), 2.5);
+        assert!(m.apply(Step::Out));
+        assert_eq!(m.zoom(), 1.0);
+    }
+
+    /// Zero and negative steps, and a maximum at or below 1.0, clamp to the
+    /// smallest working values: the step floor is `MIN_STEP` and the ceiling
+    /// floor is 1.0 (a magnifier that stays off), never zero or negative.
+    #[test]
+    fn degenerate_step_and_maximum_clamp_to_the_floors() {
+        for step in [0.0, -0.0, -2.0, 1e-9, MIN_STEP / 2.0] {
+            let mut m = Magnifier::default();
+            m.configure(Some(step), None);
+            assert_eq!(m.step(), MIN_STEP, "step {step}");
+        }
+        for max in [0.0, -5.0, 0.25] {
+            let mut m = Magnifier::default();
+            m.configure(None, Some(max));
+            assert_eq!(m.max(), 1.0, "max {max}");
+            assert!(!m.apply(Step::In));
+            assert_eq!(m.zoom(), 1.0);
+        }
+        // Exactly at the floors they hold.
+        let mut m = Magnifier::default();
+        m.configure(Some(MIN_STEP), Some(1.0));
+        assert_eq!((m.step(), m.max()), (MIN_STEP, 1.0));
     }
 }
