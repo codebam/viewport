@@ -3059,3 +3059,234 @@ html.no-tutorial .empty .tutorial { display: none; }
   color: var(--muted);
 }
 .lock-message-error { color: var(--urgent); }
+
+/* ---------------------------------------------------------------------
+ * Forced colours
+ *
+ * `@media (forced-colors: active)` is where the platform takes the
+ * palette over — Windows high contrast, an OS-level setting — and remaps
+ * every author colour it can to the user's Canvas, CanvasText and
+ * Highlight. What it does *not* take is the distinction between states
+ * the shell draws with a colour alone: a focused window and an unfocused
+ * one differ by the hue of a border, which forced colours makes one
+ * colour, and a hovered row differs by a translucent fill, which becomes
+ * Canvas and so stops differing at all.
+ *
+ * So the states that carry meaning are redrawn here in the forced
+ * palette, by shape as well as by colour: a border against Canvas, a
+ * ring where the keyboard is, a fill on the row that is selected. The
+ * layout does not move — nothing below sets a length, a position or a
+ * display the ordinary stylesheet did not already set, so the geometry
+ * the compositor reads from the page is the geometry it always was.
+ *
+ * Two states are deliberately left alone. Fullscreen has no frame to
+ * recolour, and the translucent lock scrim is a security property that
+ * an author override must not be able to make transparent: it keeps its
+ * fill, which forced colours maps as everything else.
+ * ------------------------------------------------------------------ */
+
+@media (forced-colors: active) {
+  /* The desktop. The gradient above is the wallpaper of an ordinary desk,
+     and under forced colours it is exactly the thing the user has asked
+     the platform not to draw: it is removed rather than recoloured, and
+     the picture a config named with it — a `url()` or a film — goes the
+     same way, so the ring and the frame below are read against Canvas
+     and nothing competes with them. A terminal behind the page keeps its
+     win over both, exactly as it does above: `html.behind` is more
+     specific than the rules here and comes first in the file, so it is
+     repeated at the end of the block rather than trusted to order. */
+  body,
+  .desktop {
+    background-color: Canvas;
+    background-image: none;
+  }
+  html.wallpaper body,
+  html.wallpaper .desktop,
+  .desktop.wallpaper {
+    background-image: none;
+    background-color: Canvas;
+  }
+  html.behind body,
+  html.behind .desktop {
+    background-color: transparent;
+    background-image: none;
+  }
+  #wallpaper-media,
+  .wallpaper-media { display: none; }
+
+  /* The frame. A border against Canvas for every window, Highlight for
+     the one in focus — and the focus ring the ordinary theme draws as a
+     faint tint becomes the solid ring it is standing in for. Selection
+     gets a double ring at a wider width: a selected window is the one
+     in force, and under forced colours its border would otherwise be
+     the same Highlight as focus, which is the one distinction the
+     palette must not collapse. The `.ws-no-border` frame a workspace
+     asked to have no border stays borderless here too: no reuse of the
+     override means forced colours cannot resurrect a frame the user
+     turned off, at 0 width the colour above is moot. */
+  .window {
+    border-color: CanvasText;
+    box-shadow: none;
+  }
+  .window.focused {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  html.border-animated .window.focused {
+    border-color: Highlight;
+    outline-color: Highlight;
+  }
+  .window.selected {
+    border-color: Highlight;
+    outline: 3px double Highlight;
+    outline-offset: 1px;
+    box-shadow: none;
+  }
+  .window.ws-no-border { border-width: 0; }
+  .window.fullscreen {
+    border: 0;
+    outline: none;
+    box-shadow: none;
+  }
+  /* Lift, which is a shadow in the ordinary theme and therefore nothing
+     here: the border above is what separates a floating window from a
+     tiled one once the shadow is gone. */
+  .window.floating,
+  .window.sun,
+  .window.primary,
+  .window.front { box-shadow: none; }
+
+  /* The bar and the taskbar. The workspace pill and the focused taskbar
+     button are the two things in the bar a glance is looking for, and
+     both were the stock accent; here they are the fill. The hairline
+     gradient over the bar is removed with every other wash, and the
+     divider that separates the taskbar keeps its edge because the ring
+     around the pill is the only place the accent was. */
+  .bar {
+    background-image: none;
+    background-color: Canvas;
+    border-bottom-color: CanvasText;
+  }
+  .workspaces button.active {
+    background-color: Highlight;
+    color: HighlightText;
+    box-shadow: none;
+  }
+  .taskbar button.focused {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+  .taskbar { border-left-color: CanvasText; }
+
+  /* Dialogs. A raised panel separates from what is behind it by a shadow
+     in the ordinary theme, and a shadow is not in the forced palette:
+     the edge has to do that work instead. */
+  .clipboard-dialog,
+  .power-dialog,
+  .launcher-dialog,
+  .settings-dialog,
+  .notification-centre-dialog,
+  .radio-dialog,
+  .screencast-dialog,
+  #tray-menu,
+  #calendar,
+  .osk-panel,
+  .notification,
+  .status-osd {
+    border-color: CanvasText;
+    box-shadow: none;
+  }
+
+  /* Hover. A translucent fill is the whole of hover in this file, and
+     forced colours makes it Canvas — that is, makes it not happen. An
+     outline says it instead, and outlines occupy no space, so a hovered
+     row is the same height as an unhovered one and nothing the shell
+     measures moves. The first group is the picker rows, whose hover the
+     cascade test asks about; the second is every other control with a
+     hover rule above, spelled out for the same reason rather than folded
+     into one selector list that would look complete and not be. Dividers
+     are the exception: they are a grab target a width wide with no
+     border to outline, so the edge fills in CanvasText under the
+     pointer, which is what a grab affordance was before it was a wash. */
+  .launcher-row:hover,
+  .clipboard-row:hover,
+  .power-row:hover,
+  .radio-row:hover,
+  .tray-menu-row:hover,
+  .notification-centre-clickable:hover { outline: 1px solid CanvasText; }
+  .workspaces button:hover,
+  .taskbar button:hover,
+  .tray-item:hover,
+  .mpris-button:hover,
+  .calendar-step:hover,
+  .calendar-today:hover,
+  .power-row:hover,
+  .clipboard-row:hover,
+  .launcher-row:hover,
+  .radio-row:hover,
+  .tray-menu-row:hover,
+  .settings-save:hover,
+  .settings-option:hover,
+  .settings-button:hover,
+  .notification-centre-actions button:hover,
+  .lock-unlock:hover,
+  .lock-keyboard:hover,
+  .osk-key:hover { outline: 1px solid CanvasText; }
+  .divider:hover { background-color: CanvasText; }
+
+  /* The row the keyboard is on, and the rows that are selected. The
+     `kbd-here` ring in the ordinary theme is the focus colour, which
+     here would sit on its own Highlight fill and vanish: the ring takes
+     the other colour of the pair, which is what an inversion is for.
+     `active` means "the one in force" on the power and radio lists and
+     a highlight colour on the screen-share list, and colour alone is
+     what forced colours removes first, so the fill has to say it. The
+     tab on show was lit from above by a gradient wash over a brighter
+     surface; with the wash gone its border is what says so, and the
+     tab behind it keeps the CanvasText border of an ordinary tab. */
+  .kbd-here {
+    background-color: Highlight;
+    color: HighlightText;
+    outline-color: CanvasText;
+  }
+  .screencast-source.selected {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+  .power-row.active,
+  .radio-row.active {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+  .tab.active {
+    background-image: none;
+    border-color: Highlight;
+  }
+  .calendar-day.today {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  /* Switches and toggles. An on switch is the stock accent everywhere in
+     this file, which forced colours would map onto Highlight and leave
+     indistinguishable from the row it sits in: drawn in Highlight with
+     its text in HighlightText, it is the one filled control on its
+     panel. */
+  .settings-toggle.on,
+  .settings-option.active,
+  .radio-toggle.on {
+    border-color: Highlight;
+    color: HighlightText;
+    background-color: Highlight;
+  }
+
+  /* The lock screen keeps its opaque fill — it is a security property,
+     and nothing in this block may make it transparent — and its form is
+     given the same edge as every other dialog. */
+  #lock { background-color: Canvas; }
+  .lock-input,
+  .lock-unlock,
+  .lock-keyboard { border-color: CanvasText; }
+}
