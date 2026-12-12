@@ -3,7 +3,6 @@
 // Compositor state. Ports src/server.c.
 
 use std::ffi::OsString;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::Arc;
 
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen, Renderer};
@@ -149,46 +148,6 @@ fn keep_scratch<B: 'static>(
         // remaining element.
         held.swap_remove(0);
     }
-}
-
-/// Where a portal screenshot is written on its way to whoever asked.
-///
-/// Under `$XDG_RUNTIME_DIR` — the runtime directory of the user this
-/// compositor is running as, 0700 on every distribution that follows the spec
-/// — rather than `/tmp`: the old name was predictable from the pid and the
-/// clock, and `/tmp` is walkable by everyone, which together made any local
-/// user able to pre-plant or pre-read another's screenshot. Inside the runtime
-/// directory nobody else can walk at all. The file is created fail-if-exists
-/// and born 0600 besides, so even a directory that should not be shared stays
-/// safe; see the writer in `service_portal_screenshots`.
-///
-/// A subdirectory of our own rather than the runtime directory itself, so the
-/// housekeeping tick has one place to sweep and nothing else there can be
-/// mistaken for litter.
-fn screenshot_temp_path() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("viewport-screenshots");
-    // Reused when it is already ours: an existing directory is not an error
-    // worth reporting, and the files inside it are created private whatever
-    // the directory turned out to be.
-    use std::os::unix::fs::DirBuilderExt as _;
-    let _ = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir);
-    dir.join(format!(
-        "viewport-screenshot-{}-{}.png",
-        std::process::id(),
-        // Nanos, not millis: the file is created fail-if-exists, and two
-        // screenshots asked for within the same millisecond used to be a
-        // collision one of them lost.
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ))
 }
 
 /// A screenshot a client asked for and has not been given yet.
@@ -6389,13 +6348,15 @@ mod tests {
         assert!(shm_blit_dest(i32::MAX, i32::MAX, 1 << 20, 16, 2).is_err());
     }
 
-    /// Screenshot files are created fail-if-exists, so their names have to be
-    /// unique as they are made — two asked for back to back used to share a
-    /// millisecond and one lost.
+    /// Screenshot files are created fail-if-exists, so their names have to
+    /// be unique as they are made — two asked for back to back used to share
+    /// a millisecond and one lost. The name and the directory it lands in
+    /// live in `crate::screenshot` now, which also vets the directory leaf
+    /// before trusting it.
     #[test]
     fn two_screenshots_in_a_row_name_two_files() {
-        let first = screenshot_temp_path();
-        let second = screenshot_temp_path();
+        let first = crate::screenshot::screenshot_temp_path().expect("first screenshot path");
+        let second = crate::screenshot::screenshot_temp_path().expect("second screenshot path");
         assert_ne!(first, second);
         // Both live under the private sweep directory, not bare /tmp.
         for path in [&first, &second] {
