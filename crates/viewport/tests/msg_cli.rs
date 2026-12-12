@@ -455,6 +455,140 @@ fn the_rule_setters_take_json() {
     assert!(output.status.success(), "{}", stderr(&output));
 }
 
+/// A value of one declared wire type, spelled the way `-t` takes it.
+///
+/// `None` for a type this test has not been taught, which is a failure rather
+/// than a skip: a new field of a shape nobody has written a sample for is
+/// exactly the case where the typed CLI and the protocol can part company, and
+/// silently sending nothing would hide it.
+fn sample(ty: &str) -> Option<&'static str> {
+    Some(match ty {
+        "bool" => "true",
+        // Ids, codes, counts. `1` is a real view id on the wire's own terms and
+        // is not a special case anywhere (`view_id` refuses nothing inside
+        // `0..=u32::MAX`).
+        "u8" | "u32" | "u64" | "usize" | "i32" | "i64" => "1",
+        "f64" => "0.5",
+        // A word rather than a number or `true`, so a field that is typed as a
+        // string on the wire cannot be mistaken for a parsed JSON literal.
+        "String" | "Secret" => "sample",
+        // Every list on this socket accepts an empty one, and one says nothing
+        // about the element type this test would otherwise have to build.
+        ty if ty.starts_with("Vec<") => "[]",
+        _ => return None,
+    })
+}
+
+/// Every `Request` variant, driven through the typed CLI.
+///
+/// The tables behind `-t` are written by hand, so a variant added to
+/// `viewport_ipc::Request` and forgotten there is a type the compositor
+/// dispatches, the shell sends and `--raw` can spell — and that the typed CLI
+/// answers with "unknown message type" and exit 2. The unit tests beside the
+/// table compare its names against the enum, which is the same set written
+/// twice; this asks the built binary instead, for each variant the enum itself
+/// declares (`viewport_ipc::schema::request_variants`), with a value for every
+/// field the wire type requires.
+///
+/// No compositor is behind the socket, deliberately: a message the CLI builds
+/// and the protocol parser accepts gets as far as connecting and fails there
+/// with exit 1. Exit 2 is the CLI refusing the invocation, which leaves only
+/// the two ways this can go wrong — a type the table has never heard of, and a
+/// field the row does not carry — both of which arrive here as one more line in
+/// the failure.
+#[test]
+fn every_request_variant_is_sendable() {
+    // Named, not discovered: this connects to nothing, and a real session's
+    // socket must not be reachable from a test.
+    let socket = format!("/tmp/viewport-msg-no-socket-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&socket);
+
+    let variants = viewport_ipc::schema::request_variants();
+    assert!(!variants.is_empty(), "the schema walk found no variants");
+
+    let mut refused: Vec<String> = Vec::new();
+    for variant in &variants {
+        let mut args: Vec<String> = vec![
+            "msg".into(),
+            "--socket".into(),
+            socket.clone(),
+            "-t".into(),
+            variant.wire_name.into(),
+        ];
+        let mut spellable = true;
+        for field in &variant.fields {
+            // Absent is what an `Option` field means, and the defaults behind
+            // it are part of the protocol rather than something a test should
+            // be sending over the top of.
+            if field.ty.starts_with("Option<") {
+                continue;
+            }
+            match sample(&field.ty) {
+                Some(value) => {
+                    args.push(format!("--{}", field.name));
+                    args.push(value.into());
+                }
+                None => {
+                    refused.push(format!(
+                        "{}: no sample for `{}` of type `{}`",
+                        variant.wire_name, field.name, field.ty
+                    ));
+                    spellable = false;
+                }
+            }
+        }
+        if !spellable {
+            continue;
+        }
+
+        let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+            .args(&args)
+            .env_remove("VIEWPORT_SOCKET")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("could not run viewport msg");
+
+        // 1 and a connect failure, not 0 and not 2: the invocation was
+        // accepted, the message was built and passed the protocol's own
+        // parser, and only the socket was missing.
+        if output.status.code() != Some(1) || !stderr(&output).contains("could not connect") {
+            refused.push(format!(
+                "{}: exit {:?}, {}",
+                variant.wire_name,
+                output.status.code(),
+                stderr(&output).trim()
+            ));
+        }
+    }
+
+    assert!(
+        refused.is_empty(),
+        "{} of {} request types are not sendable through -t:\n{}",
+        refused.len(),
+        variants.len(),
+        refused.join("\n")
+    );
+}
+
+/// `--help` is the only place the message types are listed for a terminal, so a
+/// type missing from it is a type nobody finds.
+#[test]
+fn help_lists_every_request_type() {
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args(["msg", "--help"])
+        .output()
+        .expect("could not run viewport msg --help");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<&str> = viewport_ipc::schema::request_variants()
+        .iter()
+        .map(|variant| variant.wire_name)
+        .filter(|name| !text.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "not in `msg --help`: {missing:?}");
+}
+
 /// Two queries are answered with an event that arrives unasked-for, and the
 /// CLI used to send them and print nothing.
 #[test]
