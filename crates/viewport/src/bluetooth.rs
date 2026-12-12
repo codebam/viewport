@@ -112,6 +112,130 @@ enum Command {
     Device { address: String, action: String },
 }
 
+/// The verbs a picker may send for one device, as `bluetooth.device` names
+/// them.
+///
+/// Parsed once rather than matched on at each use: a string from a page is
+/// checked against this list and nothing else reaches `org.bluez.Device1`,
+/// which has methods a picker has no business calling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceAction {
+    Pair,
+    Connect,
+    Disconnect,
+    Trust,
+    Untrust,
+    Forget,
+}
+
+impl DeviceAction {
+    fn parse(action: &str) -> Result<Self, String> {
+        match action {
+            "pair" => Ok(Self::Pair),
+            "connect" => Ok(Self::Connect),
+            "disconnect" => Ok(Self::Disconnect),
+            "trust" => Ok(Self::Trust),
+            "untrust" => Ok(Self::Untrust),
+            "forget" => Ok(Self::Forget),
+            _ => Err(format!("no such action {action:?}")),
+        }
+    }
+
+    /// What BlueZ is asked, in order, for this verb against a device that
+    /// is or is not already paired.
+    ///
+    /// `connect` is the compound one, because it is the only one a picker
+    /// sends for a row somebody tapped: an unpaired device is paired first,
+    /// then trusted so that BlueZ brings it back on its own when it is
+    /// switched on again, and then connected. Doing that here rather than
+    /// making the shell send three messages keeps the order in one place —
+    /// connecting before pairing fails, and trusting after connecting leaves
+    /// a headset that has to be paired again tomorrow. `pair` on a device
+    /// that is already paired asks for nothing: it is already what was
+    /// asked for.
+    fn calls(self, paired: bool) -> Vec<DeviceCall> {
+        match self {
+            Self::Trust => vec![DeviceCall::SetTrusted(true)],
+            Self::Untrust => vec![DeviceCall::SetTrusted(false)],
+            Self::Forget => vec![DeviceCall::Remove],
+            Self::Disconnect => vec![DeviceCall::Disconnect],
+            Self::Pair if paired => Vec::new(),
+            Self::Pair => vec![DeviceCall::Pair, DeviceCall::Trust],
+            Self::Connect if paired => vec![DeviceCall::Connect],
+            Self::Connect => {
+                vec![DeviceCall::Pair, DeviceCall::Trust, DeviceCall::Connect]
+            }
+        }
+    }
+}
+
+/// One thing [`Worker::act`] asks BlueZ to do to the one device the action
+/// named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceCall {
+    /// `Device1.Pair`, with the pairing agent registered first.
+    Pair,
+    /// `Trusted=true` straight after a pairing this compositor started, and
+    /// only then: this is the bit that lets a headset reconnect by itself,
+    /// and a device that was never paired has nothing to be trusted for.
+    Trust,
+    /// `Device1.Connect`.
+    Connect,
+    /// `Device1.Disconnect`.
+    Disconnect,
+    /// `Trusted` set to the given value, as the whole action.
+    SetTrusted(bool),
+    /// `Adapter1.RemoveDevice` for this device, as the whole action.
+    Remove,
+}
+
+/// What the pairing agent remembers about the pairing this compositor
+/// started most recently.
+///
+/// Shared between the worker thread, which alone knows the device it is
+/// pairing, and the agent object BlueZ calls on the bus thread. `Cancel`
+/// arrives with no device attached at all, so without this the agent
+/// cannot tell a cancellation for the pairing in flight from one for
+/// anything else — and a `RequestAuthorization` for a pairing that was
+/// already cancelled would be answered as if somebody had still chosen it.
+#[derive(Debug, Default)]
+struct SharedPairing {
+    /// The device being paired, by its object path, and whether BlueZ is
+    /// still waiting on an answer for it. `None` when no pairing this
+    /// compositor started is in flight.
+    pending: Option<zbus::OwnedObjectPath>,
+    /// The device whose pairing BlueZ cancelled, until the worker has
+    /// charged that cancellation to the pairing it ends. The worker reads
+    /// it when `Pair` returns: a cancelled pairing must not be trusted or
+    /// connected as if it had succeeded.
+    cancelled: Option<zbus::OwnedObjectPath>,
+}
+
+impl SharedPairing {
+    /// BlueZ asked whether this device may pair. Only the device this
+    /// compositor started pairing is answered yes, and only while that
+    /// pairing is still live: anything else — another device, or this one
+    /// after a cancellation — is refused rather than consented to sight
+    /// unseen.
+    fn authorize(&self, device: &zbus::OwnedObjectPath) -> bool {
+        self.pending.as_ref() == Some(device)
+    }
+
+    /// BlueZ abandoned the pairing. Recorded by device so the worker can
+    /// tell a cancellation of the pairing it started from one for some
+    /// other pairing entirely, which must not end this one.
+    fn cancel(&mut self) {
+        if let Some(device) = self.pending.take() {
+            self.cancelled = Some(device);
+        }
+    }
+
+    /// Whether the pairing of `path` was cancelled while it was in flight.
+    fn was_cancelled(&self, path: &zbus::OwnedObjectPath) -> bool {
+        self.cancelled.as_ref() == Some(path)
+    }
+}
+
 /// The agent BlueZ asks when a pairing needs a human.
 ///
 /// Pairing does not work without one. `Device1.Pair` looks up the agent
@@ -133,25 +257,53 @@ enum Command {
 /// without it, BlueZ uses this agent only for the pairings this process
 /// started — which are exactly the ones somebody chose in the picker — and
 /// leaves whatever else the session runs to answer for the rest.
-struct PairingAgent;
+struct PairingAgent(std::sync::Arc<std::sync::Mutex<SharedPairing>>);
 
 #[zbus::interface(name = "org.bluez.Agent1")]
 impl PairingAgent {
     /// BlueZ is done with the agent. Nothing to release: this object has no
-    /// state, and unregistering is the worker's business.
+    /// state of its own, and unregistering is the worker's business.
     fn release(&self) {}
 
     /// A device with no display asked to be allowed to pair. Accepted by
-    /// returning: the pairing was started from the picker, which is the
-    /// consent.
-    fn request_authorization(&self, _device: zbus::OwnedObjectPath) {}
+    /// returning — but only for the pairing this compositor started, which
+    /// is the consent: the picker is where somebody chose it. Any other
+    /// pairing, and this device's once BlueZ has cancelled it, is refused
+    /// rather than waved through: an agent that says yes to everything is
+    /// a pairing prompt that never shows.
+    fn request_authorization(&self, device: zbus::OwnedObjectPath) -> Result<(), zbus::fdo::Error> {
+        if self.0.lock().expect("pairing state").authorize(&device) {
+            Ok(())
+        } else {
+            Err(zbus::fdo::Error::Failed(
+                "pairing was not requested".to_owned(),
+            ))
+        }
+    }
 
     /// A paired device asked to use a profile — audio, input, a serial port.
-    /// Accepted for the same reason.
-    fn authorize_service(&self, _device: zbus::OwnedObjectPath, _uuid: String) {}
+    /// Accepted for the same reason as [`Self::request_authorization`]: the
+    /// pairing was started from the picker, which is the consent.
+    fn authorize_service(
+        &self,
+        device: zbus::OwnedObjectPath,
+        _uuid: String,
+    ) -> Result<(), zbus::fdo::Error> {
+        if self.0.lock().expect("pairing state").authorize(&device) {
+            Ok(())
+        } else {
+            Err(zbus::fdo::Error::Failed(
+                "pairing was not requested".to_owned(),
+            ))
+        }
+    }
 
-    /// The pairing was abandoned from the other end.
-    fn cancel(&self) {}
+    /// The pairing was abandoned from the other end. Recorded against the
+    /// device it was for, so the worker does not go on to trust and connect
+    /// a pairing that never happened.
+    fn cancel(&self) {
+        self.0.lock().expect("pairing state").cancel();
+    }
 }
 
 fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc::Sender<Command> {
@@ -235,6 +387,10 @@ struct Worker {
     /// pairing rather than at startup, so a session that never opens the
     /// picker never publishes an object on the system bus.
     agent: bool,
+    /// The pairing the agent answers for, shared with the agent object
+    /// BlueZ calls. Created by [`Worker::register_agent`], the first time a
+    /// pairing is actually started.
+    pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
     error: Option<String>,
 }
 
@@ -250,6 +406,7 @@ impl Worker {
             watching: false,
             discovering: false,
             agent: false,
+            pairing: None,
             error: None,
         }
     }
@@ -398,17 +555,26 @@ impl Worker {
         first_adapter(objects.iter()).map(|(path, _)| path.clone())
     }
 
-    /// The object path of the device with this address.
+    /// The object path of the device with this address, and of the adapter
+    /// it was found on.
     ///
     /// By address rather than by path because a path is BlueZ's spelling of an
     /// address — `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF` — and reconstructing
     /// it would be this compositor guessing at another program's naming
-    /// scheme, including which adapter the device was found on.
-    fn device_path(&self, address: &str) -> Option<zbus::OwnedObjectPath> {
-        self.objects()?.into_iter().find_map(|(path, interfaces)| {
-            let device = interfaces.get("org.bluez.Device1")?;
-            (text(device, "Address").eq_ignore_ascii_case(address)).then_some(path)
-        })
+    /// scheme, including which adapter the device was found on. The adapter
+    /// a device was found on is the one that must forget it: `RemoveDevice`
+    /// sent to any other adapter is refused, or at best forgets a device
+    /// that was never on that radio.
+    ///
+    /// Only a device that names itself counts. `Address` absent reads as
+    /// empty, and an empty requested address must not be allowed to match
+    /// it: that would route an action meant for nobody to whichever
+    /// addressless device the map happened to yield first.
+    fn device_path(
+        &self,
+        address: &str,
+    ) -> Option<(zbus::OwnedObjectPath, Option<zbus::OwnedObjectPath>)> {
+        find_device(&self.objects()?, address)
     }
 
     /// Start or stop looking for devices; `None` toggles what is running now.
@@ -451,80 +617,113 @@ impl Worker {
         // this without anything here hearing about it first.
         let enabled = enabled.unwrap_or(!proxy.property::<bool>("Powered").unwrap_or(false));
         proxy.put_property("Powered", enabled).map_err(complaint)?;
-        if !enabled {
-            // The adapter going down takes any discovery with it, and BlueZ
-            // does not say so on a signal this would notice.
-            self.discovering = false;
-        }
+        self.discovering = discovering_after_power(self.discovering, enabled);
         Ok(())
     }
 
     /// One verb, against one device.
     ///
-    /// `connect` is the compound one, because it is the only one a picker
-    /// sends for a row somebody tapped: an unpaired device is paired first,
-    /// then trusted so that BlueZ brings it back on its own when it is
-    /// switched on again, and then connected. Doing that here rather than
-    /// making the shell send three messages keeps the order in one place —
-    /// connecting before pairing fails, and trusting after connecting leaves a
-    /// headset that has to be paired again tomorrow.
+    /// The verb is parsed, the device named, and the calls BlueZ is asked
+    /// for are then worked through in order — see [`DeviceAction::calls`]
+    /// for why `connect` is compound. An unknown verb is refused before
+    /// anything is looked up, and a device that is not there any more is
+    /// refused before anything is asked of BlueZ: neither reaches the bus.
     fn act(&mut self, address: &str, action: &str) -> Result<(), String> {
         // Named rather than passed through: this is a string from a page, and
         // `org.bluez.Device1` has methods a picker has no business calling.
-        if !matches!(
-            action,
-            "pair" | "connect" | "disconnect" | "trust" | "untrust" | "forget"
-        ) {
-            return Err(format!("no such action {action:?}"));
-        }
+        let action = DeviceAction::parse(action)?;
 
-        let path = self
+        let (path, parent) = self
             .device_path(address)
             .ok_or_else(|| "that device is not there any more".to_owned())?;
         let device = self
             .proxy(path.as_str(), "org.bluez.Device1")
             .ok_or_else(|| "BlueZ is not answering".to_owned())?;
 
-        match action {
-            "trust" | "untrust" => {
-                return device
-                    .put_property("Trusted", action == "trust")
-                    .map_err(complaint);
+        // Everything but a pairing needs to know whether the device is
+        // already paired before it can say what to ask; a pairing asks
+        // `Paired` off the device itself so that a stale list cannot
+        // trick it into connecting first and pairing never.
+        let paired = if matches!(action, DeviceAction::Pair | DeviceAction::Connect) {
+            device.property::<bool>("Paired").unwrap_or(false)
+        } else {
+            false
+        };
+
+        for call in action.calls(paired) {
+            self.call(&device, &path, parent.as_ref(), call)?;
+        }
+        Ok(())
+    }
+
+    /// One call of the ones [`DeviceAction::calls`] laid out.
+    ///
+    /// A failure in a pairing is fatal to the action — connecting, or
+    /// claiming a pairing that BlueZ cancelled, after a refused `Pair`
+    /// would be doing the second half of a sentence whose first half
+    /// failed. Trusting straight after a successful pairing is the one
+    /// exception: it is best-effort, because a headset that paired but
+    /// could not be marked trusted still paired, and reporting the whole
+    /// action as failed for it would tell somebody to pair again the thing
+    /// that just paired.
+    fn call(
+        &mut self,
+        device: &crate::dbus::sync::Proxy<'static>,
+        path: &zbus::OwnedObjectPath,
+        parent: Option<&zbus::OwnedObjectPath>,
+        call: DeviceCall,
+    ) -> Result<(), String> {
+        match call {
+            DeviceCall::Pair => {
+                self.register_agent();
+                self.begin_pairing(path);
+                let result = device.method::<(), ()>("Pair", &()).map_err(complaint);
+                // Whatever BlueZ decided, this pairing is over: the agent
+                // must not go on answering for a device whose pairing has
+                // concluded, and a cancellation recorded against it is
+                // charged here and cleared, so it cannot be charged to the
+                // next pairing instead.
+                let cancelled = self.end_pairing(path);
+                if cancelled && result.is_ok() {
+                    tracing::info!("bluetooth: pairing {path} was cancelled");
+                }
+                // A cancelled pairing is a failed one even when `Pair`
+                // itself returned Ok: returning Ok here would let [`Self::act`]
+                // go on to trust and connect a device that was never paired,
+                // which is the cancelled pairing's whole danger.
+                pair_result(result, cancelled)
             }
-            "forget" => {
-                let adapter = self
-                    .adapter()
-                    .ok_or_else(|| "there is no Bluetooth adapter".to_owned())?;
+            DeviceCall::Trust => {
+                if let Err(e) = device.put_property("Trusted", true) {
+                    tracing::debug!("bluetooth: trusting {path} failed: {e}");
+                }
+                Ok(())
+            }
+            DeviceCall::Connect => device.method::<(), ()>("Connect", &()).map_err(complaint),
+            DeviceCall::Disconnect => device
+                .method::<(), ()>("Disconnect", &())
+                .map_err(complaint),
+            DeviceCall::SetTrusted(trusted) => {
+                device.put_property("Trusted", trusted).map_err(complaint)
+            }
+            DeviceCall::Remove => {
+                // The adapter the device was found on, not whichever one
+                // sorts first: `RemoveDevice` is refused on any other, and
+                // the picker may be showing a device from a dongle while
+                // the built-in radio is the one a sort would pick.
+                let adapter = match parent {
+                    Some(parent) => Some(parent.clone()),
+                    None => self.adapter(),
+                }
+                .ok_or_else(|| "there is no Bluetooth adapter".to_owned())?;
                 let proxy = self
                     .proxy(adapter.as_str(), "org.bluez.Adapter1")
                     .ok_or_else(|| "BlueZ is not answering".to_owned())?;
-                return proxy
+                proxy
                     .method::<_, ()>("RemoveDevice", &(path.as_ref(),))
-                    .map_err(complaint);
-            }
-            "disconnect" => {
-                return device
-                    .method::<(), ()>("Disconnect", &())
-                    .map_err(complaint);
-            }
-            _ => {}
-        }
-
-        let paired = device.property::<bool>("Paired").unwrap_or(false);
-        if !paired {
-            self.register_agent();
-            device.method::<(), ()>("Pair", &()).map_err(complaint)?;
-            // Trusted straight after pairing, and only then: this is the bit
-            // that lets a headset reconnect by itself, and a device that was
-            // never paired has nothing to be trusted for.
-            if let Err(e) = device.put_property("Trusted", true) {
-                tracing::debug!("bluetooth: trusting {address} failed: {e}");
+                    .map_err(complaint)
             }
         }
-        if action == "pair" {
-            return Ok(());
-        }
-        device.method::<(), ()>("Connect", &()).map_err(complaint)
     }
 
     /// Publish the pairing agent and tell BlueZ about it, once.
@@ -542,15 +741,20 @@ impl Worker {
         // round trip spent to log the same line again.
         self.agent = true;
 
+        // One pairing state, shared with the agent object BlueZ calls: the
+        // worker thread is the one that knows which device it started
+        // pairing, and the agent thread is the one BlueZ asks.
+        let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
         if let Err(e) = self.connection.object_server().at_blocking(
             zbus::ObjectPath::try_from(AGENT_PATH)
                 .expect("a valid agent path")
                 .into(),
-            PairingAgent,
+            PairingAgent(pairing.clone()),
         ) {
             tracing::warn!("bluetooth: the pairing agent could not be published: {e}");
             return;
         }
+        self.pairing = Some(pairing);
         let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
             return;
         };
@@ -568,6 +772,36 @@ impl Worker {
         }
     }
 
+    /// Record that the pairing of `path` is in flight, so the agent answers
+    /// for this device and no other. Called before `Pair` is asked, which
+    /// is the only moment the answer still exists: by the time BlueZ calls
+    /// `RequestAuthorization` the worker is blocked in the `Pair` call.
+    fn begin_pairing(&mut self, path: &zbus::OwnedObjectPath) {
+        if let Some(pairing) = self.pairing.as_ref() {
+            let mut state = pairing.lock().expect("pairing state");
+            state.pending = Some(path.clone());
+            state.cancelled = None;
+        }
+    }
+
+    /// The pairing of `path` has concluded. Clears the record so the agent
+    /// does not go on answering for it, and reports whether BlueZ cancelled
+    /// it while it was in flight.
+    fn end_pairing(&mut self, path: &zbus::OwnedObjectPath) -> bool {
+        let Some(pairing) = self.pairing.as_ref() else {
+            return false;
+        };
+        let mut state = pairing.lock().expect("pairing state");
+        let cancelled = state.was_cancelled(path);
+        if state.pending.as_ref() == Some(path) {
+            state.pending = None;
+        }
+        if cancelled {
+            state.cancelled = None;
+        }
+        cancelled
+    }
+
     fn proxy(&self, path: &str, interface: &str) -> Option<crate::dbus::sync::Proxy<'static>> {
         crate::dbus::sync::proxy::Builder::new(&self.connection)
             .destination(BLUEZ.to_owned())
@@ -579,10 +813,74 @@ impl Worker {
     }
 }
 
+/// Whether a `Pair` outcome, charged against a cancellation, should
+/// stop the action here.
+///
+/// Pure so the decision is testable without a bus: the worker thread blocks
+/// in the `Pair` call while BlueZ may call `Cancel`, and what it does with
+/// the pair of outcomes is the thing that decides whether a cancelled
+/// pairing is then trusted and connected as if it had succeeded.
+fn pair_result(result: Result<(), String>, cancelled: bool) -> Result<(), String> {
+    match (result, cancelled) {
+        // Cancelled after BlueZ said Ok still failed: the pairing this
+        // action trusted-and-connected-on never happened.
+        (Ok(()), true) => Err("pairing was cancelled".to_owned()),
+        (outcome, _) => outcome,
+    }
+}
+
 /// What `GetManagedObjects` answers with: every object, every interface on it,
 /// and every property of each.
 type Objects = HashMap<zbus::OwnedObjectPath, Interfaces>;
 type Interfaces = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
+
+/// The device with this address in a `GetManagedObjects` tree, and the
+/// adapter it was found on.
+///
+/// Only a device that names itself counts: `Address` absent reads as
+/// empty, and an empty requested address must not be allowed to match it
+/// — that would route an action meant for nobody to whichever
+/// addressless device the map happened to yield first. BlueZ has always
+/// carried `Adapter` on `Device1`; a device without one reports `None`
+/// here and is left to the first adapter, which is where the picker is
+/// looking anyway. The tree is borrowed: the lookup and the adapter it
+/// carries come off the same snapshot that found the device.
+///
+/// The same address can appear on two adapters (a dongle beside a
+/// built-in radio, the same headset seen by both), and `GetManagedObjects`
+/// is a `HashMap`, so iteration order is not stable either. Pick the
+/// lexicographically first matching object path, which keeps the choice
+/// deterministic and on the same radio `first_adapter` would have named:
+/// an action that landed on a different device on every refresh would be
+/// worse than no action.
+fn find_device(
+    objects: &Objects,
+    address: &str,
+) -> Option<(zbus::OwnedObjectPath, Option<zbus::OwnedObjectPath>)> {
+    objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let device = interfaces.get("org.bluez.Device1")?;
+            let found = text(device, "Address");
+            (!found.is_empty() && found.eq_ignore_ascii_case(address) && !address.is_empty()).then(
+                || {
+                    let parent = device.get("Adapter").and_then(object_path);
+                    (path, parent)
+                },
+            )
+        })
+        .min_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()))
+        .map(|(path, parent)| (path.clone(), parent))
+}
+
+/// Whether discovery this compositor started is still running after the
+/// adapter's power is set: powering off takes any discovery with it —
+/// the adapter going down ends it, and BlueZ does not say so on a signal
+/// this would notice — while powering on neither starts nor stops one,
+/// because discovery is a picker, not a property of the radio.
+fn discovering_after_power(discovering: bool, powered: bool) -> bool {
+    discovering && powered
+}
 
 /// The adapter the picker and every adapter control both use.
 ///
@@ -622,6 +920,14 @@ fn text(properties: &HashMap<String, zbus::OwnedVariant>, name: &str) -> String 
 /// `RSSI`, which is signed 16-bit and only present while a device is in range.
 fn as_i16(value: &zbus::OwnedVariant) -> Option<i16> {
     i16::try_from(value.clone()).ok()
+}
+
+/// An object-path property, `None` when it is absent or of another type.
+///
+/// `Device1`'s `Adapter` is the one this reads: the adapter a device was
+/// found on, which is the one that must be asked to forget it.
+fn object_path(value: &zbus::OwnedVariant) -> Option<zbus::OwnedObjectPath> {
+    zbus::OwnedObjectPath::try_from(value.clone()).ok()
 }
 
 /// The half of a bus error that was written for a person.
@@ -708,5 +1014,378 @@ mod tests {
         assert!(!flag(&properties, "Paired"));
         assert_eq!(text(&properties, "Alias"), "");
         assert_eq!(properties.get("RSSI").and_then(as_i16), None);
+        assert_eq!(properties.get("Adapter").and_then(object_path), None);
+        // And a property of the wrong type reads as nothing too, rather
+        // than as whatever its bytes happened to spell.
+        let wrong = HashMap::from([("Adapter".to_owned(), zbus::OwnedVariant::from(true))]);
+        assert_eq!(wrong.get("Adapter").and_then(object_path), None);
+    }
+
+    fn path(value: &str) -> zbus::OwnedObjectPath {
+        zbus::OwnedObjectPath::try_from(value).unwrap()
+    }
+
+    /// One device as `GetManagedObjects` would carry it: a `Device1` with
+    /// the properties an action looks at. `address` empty means the
+    /// property is absent, which is how an addressless device reads.
+    fn device(address: &str, adapter: Option<&str>) -> Interfaces {
+        let mut device = HashMap::new();
+        if !address.is_empty() {
+            device.insert(
+                "Address".to_owned(),
+                zbus::OwnedVariant::try_from(zbus::Variant::from(address.to_owned()))
+                    .expect("a string variant"),
+            );
+        }
+        if let Some(adapter) = adapter {
+            device.insert(
+                "Adapter".to_owned(),
+                zbus::OwnedVariant::try_from(zbus::Variant::from(
+                    zbus::ObjectPath::from_str_unchecked(adapter),
+                ))
+                .expect("an object-path variant"),
+            );
+        }
+        HashMap::from([("org.bluez.Device1".to_owned(), device)])
+    }
+
+    /// Every documented verb parses, and nothing else does: a string from
+    /// a page is not a method name to be passed through.
+    #[test]
+    fn only_the_documented_actions_are_accepted() {
+        for (word, action) in [
+            ("pair", DeviceAction::Pair),
+            ("connect", DeviceAction::Connect),
+            ("disconnect", DeviceAction::Disconnect),
+            ("trust", DeviceAction::Trust),
+            ("untrust", DeviceAction::Untrust),
+            ("forget", DeviceAction::Forget),
+        ] {
+            assert_eq!(DeviceAction::parse(word), Ok(action), "{word}");
+        }
+        for word in ["", "Pair", "CONNECT", "remove", "bogus", "pair "] {
+            assert!(
+                DeviceAction::parse(word).is_err(),
+                "{word:?} must be refused"
+            );
+        }
+    }
+
+    /// What BlueZ is asked for each verb, against a device that is and is
+    /// not already paired. Pairing and connecting an unpaired device is
+    /// the compound form the picker relies on; pairing one that is already
+    /// paired asks for nothing, because re-pairing is not what was asked.
+    #[test]
+    fn each_action_asks_bluez_for_the_right_calls() {
+        use DeviceCall::*;
+        assert_eq!(DeviceAction::Connect.calls(false), [Pair, Trust, Connect]);
+        assert_eq!(DeviceAction::Connect.calls(true), [Connect]);
+        assert_eq!(DeviceAction::Pair.calls(false), [Pair, Trust]);
+        assert_eq!(DeviceAction::Pair.calls(true), Vec::<DeviceCall>::new());
+        assert_eq!(DeviceAction::Disconnect.calls(false), [Disconnect]);
+        assert_eq!(DeviceAction::Disconnect.calls(true), [Disconnect]);
+        assert_eq!(DeviceAction::Trust.calls(false), [SetTrusted(true)]);
+        assert_eq!(DeviceAction::Trust.calls(true), [SetTrusted(true)]);
+        assert_eq!(DeviceAction::Untrust.calls(false), [SetTrusted(false)]);
+        assert_eq!(DeviceAction::Untrust.calls(true), [SetTrusted(false)]);
+        assert_eq!(DeviceAction::Forget.calls(false), [Remove]);
+        assert_eq!(DeviceAction::Forget.calls(true), [Remove]);
+    }
+
+    /// A device is found by its address and carries the adapter it was
+    /// found on, so `forget` can ask that adapter rather than the first
+    /// one. Case does not matter, because BlueZ spells an address in upper
+    /// case and nothing guarantees the picker echoes it that way.
+    #[test]
+    fn a_device_is_found_with_the_adapter_it_was_found_on() {
+        let objects: Objects = HashMap::from([
+            (
+                path("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci1")),
+            ),
+            (
+                path("/org/bluez/hci0/dev_11_22_33_44_55_66"),
+                device("11:22:33:44:55:66", Some("/org/bluez/hci0")),
+            ),
+        ]);
+        let found = find_device(&objects, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(
+            found,
+            Some((
+                path("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                Some(path("/org/bluez/hci1")),
+            ))
+        );
+    }
+
+    /// An address nobody has is not found, and neither is an empty one:
+    /// a device whose `Address` is absent reads as empty, and matching
+    /// empty against empty would hand an action meant for nobody to
+    /// whichever addressless device the map yielded first. That is an
+    /// action routed to the wrong device, which is worse than no action.
+    #[test]
+    fn unknown_and_empty_addresses_match_no_device() {
+        let objects: Objects = HashMap::from([
+            (
+                path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci0")),
+            ),
+            (path("/org/bluez/hci0/dev_unknown"), device("", None)),
+        ]);
+        assert_eq!(find_device(&objects, "00:00:00:00:00:00"), None);
+        assert_eq!(find_device(&objects, ""), None);
+        assert_eq!(find_device(&objects, "AA:BB:CC:DD:EE:F"), None);
+    }
+
+    /// The same address seen on two adapters is one address in the picker
+    /// but two objects on the bus, and `GetManagedObjects` is a `HashMap`:
+    /// first match would route the action to whichever object iteration
+    /// yielded first, which changes between refreshes. The lexicographically
+    /// first matching path wins, in both insertion orders.
+    #[test]
+    fn a_duplicate_address_resolves_deterministically() {
+        let dev_hci1 = device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci1"));
+        let dev_hci0 = device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci0"));
+        for objects in [
+            HashMap::from([
+                (
+                    path("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                    dev_hci1.clone(),
+                ),
+                (
+                    path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                    dev_hci0.clone(),
+                ),
+            ]),
+            HashMap::from([
+                (
+                    path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                    dev_hci0.clone(),
+                ),
+                (
+                    path("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                    dev_hci1.clone(),
+                ),
+            ]),
+        ] {
+            assert_eq!(
+                find_device(&objects, "AA:BB:CC:DD:EE:FF"),
+                Some((
+                    path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                    Some(path("/org/bluez/hci0")),
+                ))
+            );
+        }
+    }
+
+    /// `forget` goes to the adapter the device was found on. With two
+    /// adapters and a device on the second, the first is the wrong radio:
+    /// `RemoveDevice` there is refused, or forgets the wrong thing, while
+    /// the picker goes on showing the device it was asked to forget.
+    #[test]
+    fn forget_targets_the_devices_own_adapter_not_the_first() {
+        let objects: Objects = HashMap::from([
+            (path("/org/bluez/hci0"), {
+                let mut m = HashMap::new();
+                m.insert("org.bluez.Adapter1".to_owned(), HashMap::new());
+                m
+            }),
+            (path("/org/bluez/hci1"), {
+                let mut m = HashMap::new();
+                m.insert("org.bluez.Adapter1".to_owned(), HashMap::new());
+                m
+            }),
+            (
+                path("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci1")),
+            ),
+        ]);
+        let (_, parent) = find_device(&objects, "AA:BB:CC:DD:EE:FF").unwrap();
+        assert_eq!(parent, Some(path("/org/bluez/hci1")));
+        // And the first adapter, which is what an unparented lookup would
+        // have used, really is a different radio.
+        let first = first_adapter(objects.iter()).map(|(p, _)| p.clone());
+        assert_eq!(first, Some(path("/org/bluez/hci0")));
+    }
+
+    /// A device that carries no `Adapter` falls back to the first adapter,
+    /// which is where the picker is looking anyway, rather than to
+    /// nothing: forgetting it should still work on the common one-radio
+    /// machine.
+    #[test]
+    fn a_device_without_an_adapter_falls_back_to_the_first() {
+        let objects: Objects = HashMap::from([(
+            path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+            device("AA:BB:CC:DD:EE:FF", None),
+        )]);
+        assert_eq!(
+            find_device(&objects, "AA:BB:CC:DD:EE:FF").map(|(_, parent)| parent),
+            Some(None)
+        );
+    }
+
+    /// The agent answers yes only for the pairing this compositor started,
+    /// only for that device, and only until BlueZ cancels it. Anything
+    /// else is refused: an agent that consents to every pairing BlueZ
+    /// asks about is a security prompt that never shows, and one that
+    /// consents after a cancellation consents to a pairing nobody chose.
+    ///
+    /// The last block drives the real `PairingAgent` interface methods
+    /// (not just `SharedPairing`): a refusal must be the `Failed` error
+    /// BlueZ reads as \"not authorized\", and an acceptance must be `Ok`.
+    #[test]
+    fn the_agent_only_authorizes_the_pairing_that_was_started() {
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let other = path("/org/bluez/hci0/dev_11_22_33_44_55_66");
+        let mut state = SharedPairing::default();
+
+        // Nothing started: nobody is authorized.
+        assert!(!state.authorize(&headset));
+        assert!(!state.authorize(&other));
+
+        state.pending = Some(headset.clone());
+        assert!(state.authorize(&headset), "the device being paired");
+        assert!(!state.authorize(&other), "a different device");
+
+        // Cancelled: the same device is no longer authorized, and the
+        // cancellation is recorded against it.
+        state.cancel();
+        assert!(!state.authorize(&headset), "no longer answerable");
+        assert!(state.was_cancelled(&headset));
+        assert!(!state.was_cancelled(&other));
+
+        // A second cancel with nothing pending charges nothing.
+        state.cancel();
+        assert!(state.was_cancelled(&headset));
+
+        // Through the real agent methods a picker actually triggers.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        let agent = PairingAgent(shared.clone());
+        assert!(matches!(
+            agent.request_authorization(other.clone()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+        {
+            shared.lock().expect("pairing state").pending = Some(headset.clone());
+        }
+        assert!(agent.request_authorization(headset.clone()).is_ok());
+        assert!(agent
+            .authorize_service(headset.clone(), "1101".to_owned())
+            .is_ok());
+        assert!(matches!(
+            agent.authorize_service(other.clone(), "1101".to_owned()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+        agent.cancel();
+        assert!(matches!(
+            agent.request_authorization(headset.clone()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+    }
+
+    /// A cancellation is charged to the pairing it ended and then cleared,
+    /// so it cannot be charged to the next one: pairing the same device
+    /// again after a cancellation is a new pairing, not a cancelled one.
+    ///
+    /// Exercises the same `end_pairing` steps the worker runs when `Pair`
+    /// returns, without a bus: `begin_pairing` / `end_pairing` are methods
+    /// on `Worker`, which needs a live connection, so the state transitions
+    /// they perform are reproduced here against `SharedPairing` itself.
+    /// `begin_pairing` clears any stale `cancelled` when a new pairing
+    /// starts, so a retry after a cancellation also authorizes again.
+    #[test]
+    fn a_cancellation_is_cleared_when_the_pairing_concludes() {
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let mut state = SharedPairing {
+            pending: Some(headset.clone()),
+            ..Default::default()
+        };
+        state.cancel();
+        assert!(state.was_cancelled(&headset));
+
+        // The worker concludes the pairing and clears it: pending was
+        // already taken by `cancel`, and `end_pairing` clears `cancelled`
+        // after charging it to the `Pair` result.
+        state.pending = None;
+        state.cancelled = None;
+        assert!(!state.was_cancelled(&headset));
+
+        // A fresh pairing of the same device authorizes again.
+        state.pending = Some(headset.clone());
+        assert!(state.authorize(&headset));
+        assert!(!state.was_cancelled(&headset));
+    }
+
+    /// A cancellation that arrives while `Pair` is in flight must stop the
+    /// action, not be reported as success: `act`'s loop would otherwise go
+    /// on to trust and connect a device that was never paired, surfacing a
+    /// cancelled pairing to the picker as a connected device.
+    ///
+    /// The other combinations pass through unchanged: a clean `Pair`
+    /// succeeds, and a refused `Pair` fails with BlueZ's own complaint
+    /// whether or not it was also cancelled.
+    #[test]
+    fn a_cancelled_pairing_is_not_a_successful_one() {
+        assert_eq!(
+            pair_result(Ok(()), true),
+            Err("pairing was cancelled".to_owned())
+        );
+        assert_eq!(pair_result(Ok(()), false), Ok(()));
+        assert_eq!(
+            pair_result(Err("refused".to_owned()), false),
+            Err("refused".to_owned())
+        );
+        assert_eq!(
+            pair_result(Err("refused".to_owned()), true),
+            Err("refused".to_owned())
+        );
+    }
+
+    /// Wrong-device routing regression list. The actions above pin what
+    /// verb means which call; these pin that the call names the device the
+    /// picker tapped and no other:
+    ///
+    /// - a device found on the second adapter forgets on the second
+    ///   adapter (see `forget_targets_the_devices_own_adapter_not_the_first`);
+    /// - an unknown or empty address matches nothing, even with an
+    ///   addressless device present (see `unknown_and_empty_addresses_match_no_device`);
+    /// - lookup is case-insensitive but not prefix-insensitive, so a
+    ///   truncated address cannot reach a device whose address it is a
+    ///   prefix of (pinned below);
+    /// - the agent authorizes only the pending device's path, never a
+    ///   device on another adapter that merely shares the address spelling
+    ///   (pinned in `the_agent_only_authorizes_the_pairing_that_was_started`).
+    #[test]
+    fn a_truncated_address_cannot_reach_its_longer_namesake() {
+        let objects: Objects = HashMap::from([(
+            path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+            device("AA:BB:CC:DD:EE:FF", Some("/org/bluez/hci0")),
+        )]);
+        assert_eq!(find_device(&objects, "AA:BB:CC:DD:EE:F"), None);
+        assert_eq!(find_device(&objects, "AA:BB:CC:DD:EE:FF0"), None);
+        assert_eq!(find_device(&objects, "AA BB CC DD EE FF"), None);
+        // The exact address, in either case, still reaches it.
+        assert!(find_device(&objects, "AA:BB:CC:DD:EE:FF").is_some());
+        assert!(find_device(&objects, "aa:bb:cc:dd:ee:ff").is_some());
+    }
+
+    /// Powering the adapter off ends any discovery this compositor
+    /// started, and powering it on does not restart one: discovery is a
+    /// picker, not a property of the radio.
+    #[test]
+    fn power_transitions_end_discovery_only_when_turned_off() {
+        assert!(
+            !discovering_after_power(true, false),
+            "off takes discovery with it"
+        );
+        assert!(
+            discovering_after_power(true, true),
+            "on leaves discovery alone"
+        );
+        assert!(
+            !discovering_after_power(false, true),
+            "on does not start a scan"
+        );
+        assert!(!discovering_after_power(false, false));
     }
 }
