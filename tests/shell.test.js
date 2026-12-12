@@ -10252,6 +10252,173 @@ if (mode !== 'scrolling') {
       snapshot(day) !== plain);
   }
 
+  /* Forced colours.
+   *
+   * `@media (forced-colors: active)` is where the platform takes the
+   * palette over: author colours are remapped to the user's, and a state
+   * the shell draws with a fill alone becomes a fill the colour of
+   * everything around it. The block at the end of shell.css is what keeps
+   * the frame, the ring where the keyboard is and the selected row
+   * findable there — asked for here with the media query in force, and
+   * against the same elements without it, because a rule that also fires
+   * on an ordinary desktop would be restyling the shell for everybody. */
+  {
+    const fc = { media: ['(forced-colors: active)'] };
+    const syn = (cls, tag = 'div') => {
+      const el = new El(tag);
+      el.className = cls;
+      return el;
+    };
+
+    /* The frame first: an unfocused window against Canvas, a focused one
+       told apart by a ring rather than by a colour the theme may place
+       next to its own Highlight, and a selected one told apart from the
+       focused one by the ring's shape — both would otherwise be the same
+       Highlight border. */
+    const win = syn('window');
+    check('under forced colours a window frame is CanvasText on Canvas',
+      sheet.value(win, 'border-top-color', fc) === 'CanvasText'
+      && sheet.value(win, 'border-top-width', fc) === '2px');
+    win.className = 'window focused';
+    check('and focus adds a Highlight ring of its own',
+      sheet.value(win, 'border-top-color', fc) === 'Highlight'
+      && sheet.value(win, 'outline-style', fc) === 'solid'
+      && sheet.value(win, 'outline-width', fc) === '2px'
+      && sheet.value(win, 'outline-color', fc) === 'Highlight'
+      && sheet.value(win, 'outline-width') === '1px');
+    win.className = 'window selected';
+    check('and selection is a double ring with no glow under it',
+      sheet.value(win, 'border-top-color', fc) === 'Highlight'
+      && sheet.value(win, 'outline-style', fc) === 'double'
+      && sheet.value(win, 'outline-width', fc) === '3px'
+      && sheet.value(win, 'box-shadow', fc) === 'none');
+    /* The two states forced colours must not resurrect: a fullscreen
+       window has no frame to recolour, and the gap a divider is measured
+       by is geometry, not chrome. */
+    win.className = 'window fullscreen';
+    check('but fullscreen still takes the frame off entirely',
+      sheet.value(win, 'border-top-width', fc) === '0');
+    check('and the gap does not move',
+      sheet.custom(documentElement, '--gap', fc) === '8px');
+
+    /* The row the arrow keys are on. Its ring in the ordinary theme is the
+       focus colour, which here would sit on its own Highlight fill and
+       vanish — so under forced colours the ring is the other colour of
+       the pair. */
+    const kbd = syn('launcher-row kbd-here', 'button');
+    check('the keyboard row is Highlight with a CanvasText ring',
+      sheet.value(kbd, 'background-color', fc) === 'Highlight'
+      && sheet.value(kbd, 'color', fc) === 'HighlightText'
+      && sheet.value(kbd, 'outline-color', fc) === 'CanvasText'
+      && sheet.value(kbd, 'outline-color') === '#7aa2f7');
+
+    /* Selected rows that carry no border: colour alone is what forced
+       colours removes first, so the fill has to say it. */
+    const screencast = syn('screencast-source selected');
+    check('the row being shared is Highlight-filled',
+      sheet.value(screencast, 'background-color', fc) === 'Highlight'
+      && sheet.value(screencast, 'border-top-color', fc) === 'Highlight');
+    for (const cls of ['power-row active', 'radio-row active']) {
+      const row = syn(cls, 'button');
+      check(`a ${cls} row is Highlight-filled under forced colours`,
+        sheet.value(row, 'background-color', fc) === 'Highlight'
+        && sheet.value(row, 'color', fc) === 'HighlightText');
+    }
+    const spots = syn('workspaces');
+    const spot = syn('active', 'button');
+    spots.append(spot);
+    check('the workspace you are on is Highlight-filled',
+      sheet.value(spot, 'background-color', fc) === 'Highlight'
+      && sheet.value(spot, 'color', fc) === 'HighlightText');
+    const taskPar = syn('taskbar');
+    const taskBtn = syn('focused', 'button');
+    taskPar.append(taskBtn);
+    check('and so is the taskbar button of the window in focus',
+      sheet.value(taskBtn, 'background-color', fc) === 'Highlight'
+      && sheet.value(taskBtn, 'color', fc) === 'HighlightText');
+
+    /* Hover, which is a fill in every rule above and therefore nothing at
+       all once the fill is forced to Canvas. An outline says it without
+       moving a box anything has measured. */
+    const hoverRow = syn('launcher-row', 'button');
+    check('a hovered row keeps an outline under forced colours',
+      sheet.value(hoverRow, 'outline-style', { hover: true, ...fc }) === 'solid'
+      && sheet.value(hoverRow, 'outline-style', { hover: true }) === '');
+    const dividerEl = syn('divider');
+    check('and a divider edge fills in CanvasText under the pointer',
+      sheet.value(dividerEl, 'background-color', { hover: true, ...fc })
+        === 'CanvasText'
+      && sheet.value(dividerEl, 'background-color', { hover: true })
+        === '#ffffff14');
+
+    /* States drawn on a single colour: the tab on show leaned on a
+       gradient wash, today is a Highlight fill whose text defaults to the
+       surface colour, and an on switch is the stock accent everywhere. */
+    const tab = syn('tab active', 'button');
+    check('the tab on show does not lean on its gradient wash',
+      sheet.value(tab, 'background-image', fc) === 'none'
+      && sheet.value(tab, 'border-top-color', fc) === 'Highlight');
+    const today = syn('calendar-day today', 'span');
+    check('and today is HighlightText on Highlight',
+      sheet.value(today, 'background-color', fc) === 'Highlight'
+      && sheet.value(today, 'color', fc) === 'HighlightText');
+    const toggle = syn('settings-toggle on', 'button');
+    check('an on switch is drawn in Highlight rather than the stock accent',
+      sheet.value(toggle, 'border-top-color', fc) === 'Highlight'
+      && sheet.value(toggle, 'border-top-color') === '#7aa2f7');
+
+    /* The bar, the dialogs and the desktop: no gradient against the
+       palette, no shadow standing in for an edge, and no picture. */
+    const bar = syn('bar', 'header');
+    check('the bar loses its gradient wash and keeps its edge',
+      sheet.value(bar, 'background-image', fc) === 'none'
+      && sheet.value(bar, 'background-image').includes('linear-gradient')
+      && sheet.value(bar, 'border-bottom-color', fc) === 'CanvasText');
+    const dialog = syn('launcher-dialog');
+    check('a dialog has a CanvasText edge and no shadow where one was',
+      sheet.value(dialog, 'border-top-color', fc) === 'CanvasText'
+      && sheet.value(dialog, 'box-shadow', fc) === 'none'
+      && sheet.value(dialog, 'box-shadow') === '0 .5rem 1.5rem #0008');
+    const body = syn('', 'body');
+    check('the desktop itself is Canvas with nothing over it',
+      sheet.value(body, 'background-color', fc) === 'Canvas'
+      && sheet.value(body, 'background-image', fc) === 'none'
+      && sheet.value(body, 'background').includes('gradient'));
+
+    /* A wallpaper has to be asked for by name: with no picture named the
+       cascade falls back to `none` either way and the check would pass
+       against a stylesheet that never mentions forced colours. */
+    {
+      const hroot = new El('html');
+      hroot.className = 'wallpaper';
+      hroot.style['--wallpaper'] = 'url("file:///pic/w.png")';
+      const wbody = new El('body');
+      hroot.append(wbody);
+      check('a wallpaper is not drawn under forced colours',
+        sheet.value(wbody, 'background-image', fc) === 'none'
+        && sheet.value(wbody, 'background-color', fc) === 'Canvas'
+        && sheet.value(wbody, 'background-image').includes('url('));
+    }
+    /* A terminal behind the page outranks the wallpaper in the ordinary
+       rules, and it keeps that win here: forced colours recolours the
+       shell, it does not paint over a program. */
+    {
+      const hroot = new El('html');
+      hroot.className = 'behind wallpaper';
+      hroot.style['--wallpaper'] = 'url("file:///pic/w.png")';
+      const wbody = new El('body');
+      hroot.append(wbody);
+      check('but a terminal behind the page still shows through',
+        sheet.value(wbody, 'background-color', fc) === 'transparent'
+        && sheet.value(wbody, 'background-image', fc) === 'none');
+    }
+    const film = syn('wallpaper-media');
+    film.id = 'wallpaper-media';
+    check('and a wallpaper film is taken off the desktop altogether',
+      sheet.value(film, 'display', fc) === 'none'
+      && sheet.value(film, 'display') === 'block');
+  }
+
   emit({ type: 'view.removed', id: 80 });
   emit({ type: 'view.removed', id: 81 });
 }
