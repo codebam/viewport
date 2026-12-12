@@ -4,6 +4,49 @@
 
 use super::*;
 
+/// Whether a vblank is already doing the invitations' job.
+///
+/// `on_vblank` invites the clients on an output the moment its frame reaches
+/// the screen, which is the right moment and the right rate. The frame clock
+/// exists for when that is not happening at all — nested, headless, or a desk
+/// so still that nothing has been submitted and so no vblank is coming.
+///
+/// Sending from both is not redundancy. The client is asked twice per frame
+/// period and paints twice, and the compositor shows one of the two: a 60 Hz
+/// screen measured a client at 120 fps with half of its work discarded before
+/// anyone saw it. So the two sources are exclusive, and this is the rule that
+/// keeps them so.
+///
+/// Two frame periods of slack, so the clock takes over promptly when the chain
+/// really has stopped without racing it when it has not.
+///
+/// Split out of [`ViewportState::frame_tick`] because a `ViewportState` cannot
+/// be built in a unit test, and which of the two sources is allowed to send is
+/// the half of the coalescing rule that has been got wrong before.
+pub(crate) fn vblank_is_driving(
+    last_vblank: Option<std::time::Instant>,
+    now: std::time::Instant,
+    frame_interval: std::time::Duration,
+) -> bool {
+    // Saturating, not `elapsed()`: the timestamp is this compositor's own and
+    // cannot be in the future, but a subtraction that panics on a clock that
+    // steps backwards is a compositor that dies rather than one that invites
+    // a frame early.
+    last_vblank.is_some_and(|at| now.saturating_duration_since(at) < frame_interval * 2)
+}
+
+/// Whether a frame-clock tick owes a follow-up pass.
+///
+/// `asked` is a request that landed while this tick was running: it has not
+/// been served by this pass, because the pass had already taken its copy of
+/// the pending flag, so it is the *next* pass or it is a client left waiting.
+/// `needs_render` and `dirty_outputs` are work the tick itself could not
+/// finish. None of the three on an empty desk is the clock stopping, which is
+/// the difference between a frame clock and the busy loop it replaced.
+pub(crate) fn tick_rearms(asked: bool, needs_render: bool, dirty_outputs: usize) -> bool {
+    asked || needs_render || dirty_outputs > 0
+}
+
 impl ViewportState {
     /// Send an event to everything listening: the socket clients and the
     /// shell.
@@ -152,12 +195,11 @@ impl ViewportState {
             layer.send_frame(output, at, throttle, |_, _| Some(output.clone()));
         }
         // As in `released_barriers`: a locker that has exited leaves surfaces
-        // that no longer exist, and walking one panics.
-        for lock in self
-            .lock_surfaces
-            .values()
-            .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
-        {
+        // that no longer exist, and walking one panics. Through
+        // `live_lock_surfaces` rather than an inline filter, so the four passes
+        // that walk the map cannot drift apart about which surfaces still
+        // exist.
+        for lock in self.live_lock_surfaces() {
             smithay::desktop::utils::send_frames_surface_tree(
                 lock.wl_surface(),
                 output,
@@ -231,24 +273,13 @@ impl ViewportState {
         let at = self.start_time.elapsed();
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
 
-        // Only when no vblank is doing it.
-        //
-        // `on_vblank` invites the clients on an output the moment its frame
-        // reaches the screen, which is the right moment and the right rate.
-        // This clock exists for when that is not happening at all — nested,
-        // headless, or a desktop so still that nothing has been submitted and
-        // so no vblank is coming. Sending from both is not redundancy: the
-        // client is asked twice per frame period and paints twice, and the
-        // compositor shows one of the two. A 60Hz screen measured a client at
-        // 120fps with half of its work discarded before anyone saw it.
-        //
-        // Two frame periods of slack, so this takes over promptly when the
-        // chain really has stopped without racing it when it has not.
-        let vblank_driven = self
-            .udev
-            .as_ref()
-            .and_then(|udev| udev.last_vblank)
-            .is_some_and(|at| at.elapsed() < self.frame_interval() * 2);
+        // Only when no vblank is doing it. The rule lives in
+        // `vblank_is_driving`, where it can be tested.
+        let vblank_driven = vblank_is_driving(
+            self.udev.as_ref().and_then(|udev| udev.last_vblank),
+            std::time::Instant::now(),
+            self.frame_interval(),
+        );
         if !vblank_driven {
             for output in &outputs {
                 self.send_frame_callbacks(output, at);
@@ -271,7 +302,7 @@ impl ViewportState {
         // straight after, because the arming below *is* that follow-up and
         // treating it as a fresh request would leave the clock running for
         // ever.
-        if asked || self.needs_render || !self.dirty_outputs.is_empty() {
+        if tick_rearms(asked, self.needs_render, self.dirty_outputs.len()) {
             self.arm_frame_clock();
             self.frame_pending = false;
         }
@@ -412,6 +443,252 @@ impl ViewportState {
                     toplevel.send_pending_configure();
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    //! How a frame's invitations are *framed*: which of the two sources is
+    //! allowed to send them, whether the clock keeps running afterwards, and
+    //! that every population of surfaces that can ask for one is walked.
+    //!
+    //! A `ViewportState` cannot be built in a unit test — it owns a Wayland
+    //! display, an IPC socket and, on this backend, the DRM device — so the
+    //! two decisions that were inline in `frame_tick` were lifted out into
+    //! [`super::vblank_is_driving`] and [`super::tick_rearms`], where they are
+    //! pure functions of their inputs. The rest is checked against the source,
+    //! the way the barrier and lock-surface walks are.
+
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn period_60() -> Duration {
+        Duration::from_nanos(1_000_000_000 / 60)
+    }
+
+    /// The slice of `source` from `start` up to the next `end` after it.
+    fn body_of<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let from = source
+            .find(start)
+            .unwrap_or_else(|| panic!("{start:?} is not in the source"));
+        let rest = &source[from..];
+        let len = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("no {end:?} after {start:?}"));
+        &rest[..len]
+    }
+
+    /// One surface is invited by one source, not two.
+    ///
+    /// `on_vblank` and the frame clock both know how to send frame callbacks,
+    /// and a surface invited by both paints twice for every frame shown. That
+    /// is not a theoretical cost: a 60Hz screen measured a client at 120fps
+    /// with half of its work thrown away, and every later reading of "the
+    /// client only gets 85% of the refresh" was taken on a desk where this
+    /// rule was being got wrong in one of the two directions. Two periods is
+    /// the slack: enough for the clock to take over promptly when the chain
+    /// really has stopped, short enough that a desk whose last flip was a
+    /// frame ago is left alone.
+    #[test]
+    fn framing_the_fallback_clock_stands_down_while_a_vblank_is_inviting() {
+        let now = Instant::now();
+        let period = period_60();
+
+        assert!(
+            vblank_is_driving(Some(now), now, period),
+            "a vblank this instant is doing the job"
+        );
+        assert!(
+            vblank_is_driving(Some(now), now + period, period),
+            "one period of slack is still the vblank's"
+        );
+        assert!(
+            !vblank_is_driving(Some(now), now + period * 2, period),
+            "two periods without a flip is a chain that has stopped, and the clock is the only thing left"
+        );
+        assert!(
+            !vblank_is_driving(None, now, period),
+            "no vblank at all is every nested and headless session"
+        );
+        assert!(
+            vblank_is_driving(Some(now + Duration::from_millis(1)), now, period),
+            "a timestamp ahead of the clock must invite rather than panic"
+        );
+    }
+
+    /// The clock stops on an empty desk and keeps going while anything is
+    /// owed.
+    ///
+    /// All three arms matter. `asked` is a request that landed while this tick
+    /// was already running, so this pass did not serve it: dropping it is a
+    /// client that asked to be invited and is never invited again, which is
+    /// the freeze the clock exists to prevent. `needs_render` and the dirty
+    /// set are work the tick itself could not finish. None of them is the
+    /// clock stopping, and a clock that re-arms for a reason that is not here
+    /// is the busy loop this replaced.
+    #[test]
+    fn framing_a_tick_rearms_only_while_something_is_owed() {
+        assert!(
+            tick_rearms(true, false, 0),
+            "an unserved request is owed a pass"
+        );
+        assert!(
+            tick_rearms(false, true, 0),
+            "an undrawn frame is owed a pass"
+        );
+        assert!(
+            tick_rearms(false, false, 2),
+            "a dirty output is owed a pass"
+        );
+        assert!(
+            !tick_rearms(false, false, 0),
+            "an empty desk lets the clock stop"
+        );
+    }
+
+    /// A request that lands behind a running tick becomes exactly one
+    /// follow-up.
+    ///
+    /// Three lines implement this and all three are load-bearing.
+    /// `arm_frame_clock` records the request *before* its early return, or a
+    /// request arriving while the clock is armed is lost. `frame_tick` takes
+    /// the flag rather than reading it, or the same request is served twice.
+    /// And the rearm clears it again after arming, because that arming *is*
+    /// the follow-up — leaving it set makes the next tick believe a client
+    /// asked, which is a clock that never stops on a still desktop.
+    #[test]
+    fn framing_a_pending_request_becomes_one_follow_up() {
+        let source = include_str!("frame_clock.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let arm = body_of(
+            source,
+            "pub fn arm_frame_clock(",
+            "/// One turn of the frame clock",
+        );
+        let record = arm
+            .find("self.frame_pending = true;")
+            .expect("arm_frame_clock must record the request");
+        let early = arm
+            .find("if self.frame_clock {")
+            .expect("arm_frame_clock must stand down when already armed");
+        assert!(
+            record < early,
+            "the request is recorded only when the clock is idle, so a request \
+             that lands behind a running tick is lost"
+        );
+
+        let tick = body_of(
+            source,
+            "pub(super) fn frame_tick(",
+            "/// Draw any output that has something new to show.",
+        );
+        assert!(
+            tick.contains("std::mem::take(&mut self.frame_pending)"),
+            "the tick must take the request, not merely read it"
+        );
+        let rearm_arms = tick
+            .find("self.arm_frame_clock();")
+            .expect("the rearm must arm the clock");
+        let rearm_clears = tick
+            .find("self.frame_pending = false;")
+            .expect("the rearm must clear the request it consumed");
+        assert!(
+            rearm_arms < rearm_clears,
+            "the follow-up must be armed before the request is cleared"
+        );
+        assert!(
+            !tick[..rearm_arms].contains("self.frame_pending = false;"),
+            "clearing the request anywhere but at the rearm drops a client's invitation"
+        );
+    }
+
+    /// Every surface population that can ask for a frame callback is invited
+    /// by every pass that sends them.
+    ///
+    /// There are five: the windows on this output, the layer surfaces, the
+    /// lock screens, the shell's pages and the wallpaper terminals. Only the
+    /// first two are in a `Space` or a layer map, which is the whole reason
+    /// this is written down — the other three are surfaces that ask for a
+    /// callback exactly like any client and are reached by nothing else, so a
+    /// pass that forgets one starves it silently. That is `FIXES` #94, where
+    /// the headless timer invited windows, the shell and the wallpaper but not
+    /// the lock screens, and a headless locker waited for ever after its first
+    /// buffer.
+    ///
+    /// The same goes for the surfaces that have been destroyed: a popup's
+    /// container prunes itself, but the shell's pages, the wallpapers and the
+    /// lock screens are held in collections whose entries outlive the client
+    /// (see `live_surfaces` and `live_lock_surfaces`), and walking one panics
+    /// inside Smithay rather than skipping it. All three passes go through
+    /// those two accessors.
+    #[test]
+    fn framing_every_population_that_asks_for_a_frame_is_invited() {
+        let clock = include_str!("frame_clock.rs");
+        let clock = clock.split("#[cfg(test)]").next().unwrap_or(clock);
+        let udev = include_str!("../udev.rs");
+
+        // The fallback clock: per output, so a 60Hz screen is not invited at a
+        // 240Hz stradle's pace.
+        let fallback = body_of(
+            clock,
+            "pub fn send_frame_callbacks(",
+            "/// Keep inviting clients to draw",
+        );
+        for needle in [
+            "self.space.elements_for_output(output)",
+            "layer_map_for_output",
+            "self.live_lock_surfaces()",
+            "self.shell_client_surfaces()",
+            "self.background_surfaces()",
+        ] {
+            assert!(
+                fallback.contains(needle),
+                "the frame clock's invitation walk does not cover {needle}"
+            );
+        }
+
+        // The nested and virtual backends' pass, which has no vblank to drive
+        // it and so is the only invitation those sessions get.
+        let unthrottled = body_of(
+            clock,
+            "pub(crate) fn send_unthrottled_output_frames(",
+            "/// Send every toplevel the configure",
+        );
+        for needle in [
+            "layer_map_for_output",
+            "self.live_lock_surfaces()",
+            "self.shell_client_surfaces()",
+        ] {
+            assert!(
+                unthrottled.contains(needle),
+                "the nested/headless invitation walk does not cover {needle}"
+            );
+        }
+        assert!(
+            unthrottled.contains("self.background_surfaces()")
+                || unthrottled.contains("self.background_surface_for("),
+            "the nested/headless invitation walk does not cover the wallpaper terminal"
+        );
+
+        // The DRM pass: invitations at the moment a frame reaches the screen.
+        let vblank = body_of(
+            udev,
+            "// Frame callbacks, at most one per refresh per surface.",
+            "self.space.refresh();",
+        );
+        for needle in [
+            "self.space.elements_for_output(output)",
+            "layer_map_for_output",
+            "self.live_lock_surfaces()",
+            "self.shell_client_surfaces()",
+            ".background_surface_for(",
+        ] {
+            assert!(
+                vblank.contains(needle),
+                "the vblank invitation walk does not cover {needle}"
+            );
         }
     }
 }

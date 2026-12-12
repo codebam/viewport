@@ -213,16 +213,29 @@ impl FrameLog {
         std::env::var_os("VIEWPORT_FRAME_LOG").map(|_| Self::default())
     }
 
-    /// One line a second, then start again.
+    /// Report if a second has passed, on the wall clock.
+    pub(super) fn report_if_due(&mut self, refresh: std::time::Duration) {
+        self.report_at(std::time::Instant::now(), refresh);
+    }
+
+    /// One line a second, then start again. Reports whether one went out.
     ///
     /// Rates rather than totals: "204 vblanks, 204 flips" against a 240Hz
     /// screen is the whole answer, and it is only legible per second.
-    pub(super) fn report_if_due(&mut self, refresh: std::time::Duration) {
-        let now = std::time::Instant::now();
+    ///
+    /// `now` is a parameter rather than `Instant::now()` inside so the window
+    /// boundary — and what a roll carries over — can be tested without waiting
+    /// a second. Two of the four fields the roll preserves are load-bearing:
+    /// `last_vblank` is what decides whether the fallback frame clock stands
+    /// down, so a report that dropped it would let the clock invite on top of
+    /// live vblanks once a second; `blocked_at` and `cpu_at_turn` are
+    /// differenced against, so dropping them would print a spike of every
+    /// block and every CPU nanosecond since the process started.
+    fn report_at(&mut self, now: std::time::Instant, refresh: std::time::Duration) -> bool {
         let since = *self.since.get_or_insert(now);
         let elapsed = now.duration_since(since);
         if elapsed < std::time::Duration::from_secs(1) {
-            return;
+            return false;
         }
         let per_second = |count: u32| f64::from(count) / elapsed.as_secs_f64();
         let expected = if refresh.is_zero() {
@@ -326,5 +339,108 @@ impl FrameLog {
         self.last_vblank = last;
         self.blocked_at = blocked;
         self.cpu_at_turn = cpu;
+        true
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn refresh_60() -> Duration {
+        Duration::from_nanos(1_000_000_000 / 60)
+    }
+
+    /// The counters a rate is read from accumulate inside a window and are
+    /// only cleared when a report actually goes out.
+    ///
+    /// A report that zeroed them on every call would print "0.0 vblanks/s"
+    /// once whatever drives it polled more often than the window, and one that
+    /// cleared them after deciding *not* to print would drop a second's worth
+    /// of events on the floor. Either way every later line is read against a
+    /// window that does not cover the time it claims to.
+    #[test]
+    fn framing_counters_accumulate_until_the_window_closes() {
+        let mut log = FrameLog::default();
+        let t0 = Instant::now();
+        assert!(
+            !log.report_at(t0, refresh_60()),
+            "the first call opens the window, it does not close one"
+        );
+        log.vblanks = 4;
+        log.commits = 4;
+        assert!(!log.report_at(t0 + Duration::from_millis(999), refresh_60()));
+        assert_eq!(
+            (log.vblanks, log.commits),
+            (4, 4),
+            "counters moved inside their own window"
+        );
+        assert!(
+            log.report_at(t0 + Duration::from_secs(1), refresh_60()),
+            "a second closes it"
+        );
+        assert_eq!(
+            (log.vblanks, log.commits),
+            (0, 0),
+            "the next window starts empty"
+        );
+        assert_eq!(log.since, Some(t0 + Duration::from_secs(1)));
+    }
+
+    /// A roll keeps the four fields that are reference points rather than
+    /// totals.
+    ///
+    /// `last_vblank` is the one that is not just telemetry: `frame_tick` asks
+    /// `vblank_is_driving` about it to decide whether the fallback clock may
+    /// invite, so a report that reset it would hand the invitations to the
+    /// clock for two frame periods once a second — two sources inviting one
+    /// surface, the double-paint this whole area exists to avoid. The other
+    /// three are differenced against (`blocked_at`, `cpu_at_turn`) or are the
+    /// window's own start (`since`), and dropping them would print a spike of
+    /// every block and every CPU nanosecond since the process started.
+    #[test]
+    fn framing_a_roll_keeps_the_reference_points() {
+        let mut log = FrameLog::default();
+        let t0 = Instant::now();
+        let vblank = t0 - Duration::from_millis(3);
+        log.last_vblank = Some(vblank);
+        log.blocked_at = 1234;
+        log.cpu_at_turn = 5678;
+        assert!(!log.report_at(t0, refresh_60()), "the window opens here");
+        log.vblanks = 60;
+
+        assert!(log.report_at(t0 + Duration::from_secs(1), refresh_60()));
+
+        assert_eq!(log.since, Some(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            log.last_vblank,
+            Some(vblank),
+            "the vblank reference went with the roll"
+        );
+        assert_eq!(
+            log.blocked_at, 1234,
+            "this is differenced against, not summed"
+        );
+        assert_eq!(log.cpu_at_turn, 5678, "this is differenced against too");
+        assert_eq!(log.vblanks, 0, "a window's counters do not carry over");
+    }
+
+    /// A window that has just closed does not close again.
+    ///
+    /// The report is driven from the vblank path, which can run twice in one
+    /// turn. The second call must find a window that has only just opened:
+    /// printing again would be a second line about the same events, and it
+    /// would clear the counts taken since the first.
+    #[test]
+    fn framing_a_closed_window_does_not_roll_again_immediately() {
+        let mut log = FrameLog::default();
+        let t0 = Instant::now();
+        assert!(!log.report_at(t0, refresh_60()));
+        assert!(log.report_at(t0 + Duration::from_secs(2), refresh_60()));
+
+        log.vblanks = 3;
+        assert!(!log.report_at(t0 + Duration::from_secs(2), refresh_60()));
+        assert_eq!(log.vblanks, 3, "an early report cleared the new window");
     }
 }
