@@ -66,6 +66,14 @@ let lockClockEls = [];
    `output.layout`, so a layout that changed nothing does not take the caret
    out of the box — see refreshLockScreenForLayout. */
 let lockLayoutKey = null;
+/* The live region and the words last put in it. Kept across renders because
+   `renderLockScreen` rebuilds the panes on every state change: a region that
+   was rebuilt with them would be new to the accessibility tree at the exact
+   moment its text arrived, and a reader that has not seen the region before
+   has nothing to announce into. The element is made once and moved, and only
+   its text changes. */
+let lockAnnounceEl = null;
+let lockAnnounceText = '';
 
 /* Whether the lock screen is up. Read by bar.js's tick and by commands.js. */
 function lockIsUp() {
@@ -83,6 +91,10 @@ function applySessionLock(generation, canAuthenticate) {
     lockPassword = '';
     lockError = '';
     lockBusy = false;
+    /* A new lock is news even when the last one ended with the same words,
+       so the announcement below is written into an empty region. */
+    lockAnnounceText = '';
+    if (lockAnnounceEl) lockAnnounceEl.textContent = '';
   }
   /* The keyboard has to be able to come up *over* this, and it normally sits
      below the pickers for reasons that stop applying the moment there are no
@@ -110,6 +122,10 @@ function applySessionUnlock() {
   lockInputEl = null;
   lockClockEls = [];
   lockLayoutKey = null;
+  /* Nothing of this screen is left to announce, and its words must not be
+     read out at whatever gets the reader's attention next. */
+  lockAnnounceText = '';
+  if (lockAnnounceEl) lockAnnounceEl.textContent = '';
   lockEl.replaceChildren();
   lockEl.hidden = true;
   document.documentElement?.classList?.remove('locked');
@@ -168,6 +184,73 @@ function lockAnnounceDrawn(generation) {
        give the page one. The message is still sent, because the alternative
        is a lock screen that never appears at all. */
     announce();
+  }
+}
+
+/* The one thing on this screen there is no way to see: what the lock is
+ * doing.
+ *
+ * A reader is told the state the screen is in — locked, checking a password,
+ * refused — in the same words the visible message uses. The clock is marked
+ * presentational because it is drawn large for somebody looking at the
+ * screen; its time is carried in the locked announcement instead, so a
+ * reader gets it once rather than every minute the tick rewrites it.
+ *
+ * The element is built once and appended by `lockForm`, so it survives the
+ * rebuild a refusal or a monitor change causes; see `lockAnnounceEl`. The
+ * clear-then-write is deliberate: writing the text a region already holds is
+ * not a change, and two refusals in the same words have to be two
+ * announcements or the second one is silent.
+ */
+function lockAnnounceElement() {
+  if (lockAnnounceEl) return lockAnnounceEl;
+  const el = document.createElement('div');
+  el.className = 'lock-announce';
+  el.setAttribute('role', 'status');
+  el.setAttribute('aria-live', 'polite');
+  el.setAttribute('aria-atomic', 'true');
+  /* Visually hidden without reaching into shell.css: this is text for the
+     reader, not for the screen. The pane it sits in has room for a clock, a
+     password box and nothing else. */
+  el.style.position = 'absolute';
+  el.style.width = '1px';
+  el.style.height = '1px';
+  el.style.margin = '-1px';
+  el.style.padding = '0';
+  el.style.border = '0';
+  el.style.overflow = 'hidden';
+  el.style.clip = 'rect(0 0 0 0)';
+  el.style.whiteSpace = 'nowrap';
+  lockAnnounceEl = el;
+  return el;
+}
+
+/* What the lock screen is doing, in a sentence. */
+function lockAnnouncementText() {
+  if (!lockCanAuthenticate) {
+    return 'Session locked. This session cannot check a password. Switch to another VT to get back in.';
+  }
+  if (lockError) return lockError;
+  if (lockBusy) return 'Checking password.';
+  return `Session locked at ${lockTimeText()}. Enter your password to unlock.`;
+}
+
+/* Say the current state, unless it is the state already said. */
+function announceLockState() {
+  const el = lockAnnounceElement();
+  const next = lockAnnouncementText();
+  if (next === lockAnnounceText) return;
+  lockAnnounceText = next;
+  el.textContent = '';
+  const write = () => {
+    if (lockAnnounceText === next) el.textContent = next;
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    /* After the pane this text belongs to has been attached: a region that is
+       filled before it is in the tree announces nothing in a real reader. */
+    requestAnimationFrame(write);
+  } else {
+    write();
   }
 }
 
@@ -295,9 +378,14 @@ function renderLockScreen() {
     const timeEl = document.createElement('div');
     timeEl.className = 'lock-time';
     timeEl.textContent = time;
+    /* The clock is drawn, not read out. The time it shows goes to a reader
+       once, in the announcement below, rather than every minute the tick
+       rewrites these two lines. */
+    timeEl.setAttribute('aria-hidden', 'true');
     const dateEl = document.createElement('div');
     dateEl.className = 'lock-date';
     dateEl.textContent = date;
+    dateEl.setAttribute('aria-hidden', 'true');
     pane.append(timeEl, dateEl);
     lockClockEls.push({ timeEl, dateEl });
 
@@ -309,6 +397,9 @@ function renderLockScreen() {
     }
     lockEl.append(pane);
   }
+  /* After the panes are attached, so the region is in the tree before its
+     text changes. */
+  announceLockState();
 }
 
 /* The password box and everything that goes with it. */
@@ -321,6 +412,9 @@ function lockForm() {
   input.className = 'lock-input';
   input.autocomplete = 'off';
   input.spellcheck = false;
+  /* A placeholder is a hint, not a name: a reader that falls back to it
+     changes its mind about this field the moment the box says "Checking…". */
+  input.setAttribute('aria-label', 'Password');
   input.placeholder = lockBusy ? 'Checking…' : 'Password';
   input.disabled = lockBusy;
   input.value = lockPassword;
@@ -384,6 +478,11 @@ function lockForm() {
     message.textContent = lockError;
   }
   form.append(message);
+
+  /* The state, for a reader. Kept attached across the rebuilds that a
+     refusal or a monitor change causes; `renderLockScreen` fills it once the
+     pane is in the tree. */
+  form.append(lockAnnounceElement());
 
   /* Focused on every render, because the keyboard is on this surface and the
      page decides where in it the keys land. Without it a lock screen that was
