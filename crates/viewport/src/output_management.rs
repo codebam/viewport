@@ -41,7 +41,7 @@ use smithay::utils::{Logical, Physical, Point, Size, Transform};
 /// 4 rather than 3 because that is where `adaptive_sync` arrived, and a client
 /// that cannot see variable refresh will happily write a configuration that
 /// turns it off without meaning to.
-const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 4;
 
 /// The furthest any edge of the logical layout may be from the origin.
 ///

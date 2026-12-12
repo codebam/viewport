@@ -46,7 +46,7 @@ pub use viewport_vulkan::color::{
 };
 
 /// The version of the protocol this implements.
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// Everything the compositor holds for colour representation.
 #[derive(Debug)]

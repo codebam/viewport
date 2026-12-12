@@ -27,6 +27,12 @@ use smithay::reexports::wayland_server::{
 
 use crate::state::trusted_native;
 
+/// The version of wlr-output-power-management-v1 this implements.
+///
+/// The pinned `wayland-protocols-wlr` XML declares one, and the global is
+/// advertised at it. Pinned in `handlers::tests` so a bump has to be recorded.
+pub(crate) const VERSION: u32 = 1;
+
 /// The state a watcher should be told, given an output's own switch and the
 /// session-wide blank that overrides it.
 ///
@@ -145,7 +151,7 @@ impl OutputPowerState {
     where
         D: GlobalDispatch<ZwlrOutputPowerManagerV1, ()> + 'static,
     {
-        display.create_global::<D, ZwlrOutputPowerManagerV1, _>(1, ());
+        display.create_global::<D, ZwlrOutputPowerManagerV1, _>(VERSION, ());
         Self::default()
     }
 

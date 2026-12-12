@@ -61,7 +61,7 @@ use viewport_vulkan::color::{Description, Primaries, TransferFunction};
 /// at one gives every Wine client a manager that cannot be asked for it — and
 /// Wine, not the compositor, is what decides whether a game is even offered an
 /// HDR mode. See `supported_feature` in `bind` for the other half.
-const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 3;
 
 /// Everything the compositor holds for colour management.
 #[derive(Debug)]

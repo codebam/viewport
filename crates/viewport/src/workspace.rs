@@ -44,7 +44,7 @@ use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
 pub use viewport_ipc::request::Workspace;
 
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// The most requests one client may hold between commits.
 ///

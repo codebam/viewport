@@ -28,6 +28,14 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::utils::{Physical, Rectangle, Size};
 
+/// The version of wlr-screencopy-v1 this implements.
+///
+/// Version 3 is where `buffer_done` arrived, and a client that binds this
+/// global is sent it once the buffer events that ask for a copy are complete.
+/// The pinned `wayland-protocols-wlr` XML declares the same version, and
+/// `handlers::tests` pins the two together.
+pub(crate) const VERSION: u32 = 3;
+
 /// What a client asked for.
 #[derive(Debug)]
 pub struct FrameState {
@@ -50,7 +58,7 @@ impl ScreencopyState {
     where
         D: GlobalDispatch<ZwlrScreencopyManagerV1, ()> + 'static,
     {
-        display.create_global::<D, ZwlrScreencopyManagerV1, _>(3, ());
+        display.create_global::<D, ZwlrScreencopyManagerV1, _>(VERSION, ());
         Self
     }
 }
