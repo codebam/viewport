@@ -608,6 +608,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      handed to it. */
   + ' notificationAgeForTest: notificationAge,'
   + ' get notificationDndForTest() { return notificationDndManual; },'
+  + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
   + ' get powerEl() { return powerEl; },'
   + ' get networkEl() { return networkEl; },'
   + ' get bluetoothEl() { return bluetoothEl; },'
@@ -6603,6 +6604,113 @@ if (mode === 'scrolling') {
       lid_closed: false });
     check('and no battery takes the widget off the bar',
       el.textContent === '');
+    emit({ type: 'config', layout: mode });
+  }
+
+  /* Low battery warnings. One toast per threshold per discharge — a toast
+     at every sample would be one per percentage point — re-armed only
+     after the charge has been back above the threshold, carrying UPower's
+     time-to-empty when it reports one, and kept off screen under Do Not
+     Disturb like every other popup. The toasts are drawn by
+     showNotification, so what is checked is the popup strip on DP-1 and
+     the text on the card it appends. */
+  {
+    emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
+    /* Cards are gathered from every output's strip rather than one named
+       output: a shell toast belongs to whichever output is active, and
+       which screen that is belongs to earlier tests, not this one. */
+    const cards = () => [...globalThis.__shell.outputs.values()]
+      .flatMap((o) => o.notificationsEl?.children ?? []);
+    const text = () => cards().map((c) => {
+      const walk = (n) => [n.textContent ?? '', ...(n.children ?? []).flatMap(walk)];
+      return walk(c).join(' ');
+    });
+    const power = (percentage, state = 'discharging', time_to_empty) =>
+      emit({ type: 'power.update',
+        batteries: [{ percentage, state,
+          ...(time_to_empty === undefined ? {} : { time_to_empty }) }],
+        on_battery: state === 'discharging', lid_closed: false,
+        profile: 'balanced', profiles: ['balanced'] });
+    const closeToasts = () => {
+      for (const c of [...cards()]) {
+        const gone = globalThis.__shell.notificationsMap;
+        for (const [id] of gone ?? []) {
+          if (id < 0) emit({ type: 'notification.close', id });
+        }
+      }
+    };
+
+    /* Start well above every threshold, so the flags begin re-armed. */
+    power(80);
+    check('a healthy battery warns about nothing', cards().length === 0);
+
+    power(15, 'discharging', 2520);
+    check('crossing 15% draws one toast', cards().length === 1);
+    check('and it says the charge and the time remaining',
+      text().some((t) => t.includes('15%') && t.includes('about 42 minutes')));
+
+    power(14, 'discharging', 2460);
+    check('the next tick below 15% draws nothing more', cards().length === 1);
+
+    power(5, 'discharging', 300);
+    check('crossing 5% draws a second, separate toast', cards().length === 2);
+    check('and the critical one says so',
+      text().some((t) => t.includes('critical') || t.includes('5%')));
+
+    power(3, 'discharging', 120);
+    check('further ticks below 5% stay quiet', cards().length === 2);
+
+    /* Charging above a threshold re-arms it; discharging back below warns
+       again. The toasts are cleared first so the new one is visible as a
+       count rather than stacked behind the old two. */
+    closeToasts();
+    power(50, 'charging');
+    power(14, 'discharging', 2400);
+    check('charging back above 15% re-arms the low warning', cards().length === 1);
+    closeToasts();
+
+    /* A battery at 4% that is charging warns about nothing: plugged in is
+       not the state a warning is for, discharged or not. */
+    power(4, 'charging', 600);
+    check('a low battery that is charging warns about nothing',
+      cards().length === 0);
+
+    /* Under Do Not Disturb the warning is kept off screen, and lifting DND
+       does not replay it: the threshold was spent when it fired. */
+    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
+    power(90, 'charging');
+    power(10, 'discharging', 1800);
+    check('Do Not Disturb keeps the low battery toast off screen',
+      cards().length === 0);
+    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+    power(9, 'discharging', 1740);
+    check('and lifting DND does not replay the spent warning',
+      cards().length === 0);
+
+    /* No battery at all forgets every threshold even while a threshold is
+       spent: spend the low one, take the battery away, bring it back
+       already low, and it warns again. */
+    power(90, 'charging');
+    power(12, 'discharging', 2100);
+    check('a fresh discharge below 15% warns again', cards().length === 1);
+    closeToasts();
+    emit({ type: 'power.update', batteries: [], on_battery: false,
+      lid_closed: false });
+    power(12, 'discharging', 2100);
+    check('a battery that returns already low warns once', cards().length === 1);
+    closeToasts();
+
+    /* The remaining-time phrase itself: minutes, hours, and no number at
+       all when UPower reported none. */
+    const remaining = globalThis.__shell.batteryTimeRemainingForTest;
+    check('forty-two minutes is forty-two minutes',
+      remaining(2520) === 'about 42 minutes');
+    check('an hour and twenty reads as 1h 20m', remaining(4800) === 'about 1h 20m');
+    check('a whole hour drops the zero minutes', remaining(3600) === 'about 1h');
+    check('no estimate says nothing rather than inventing one',
+      remaining(undefined) === '' && remaining(0) === '');
+
+    power(90, 'charging');
     emit({ type: 'config', layout: mode });
   }
 

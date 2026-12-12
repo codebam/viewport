@@ -1296,13 +1296,109 @@ function aiUsageTitle(provider) {
  * so the widget collapses through `.module:empty`. */
 function batteryText() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) return '';
+  if (!bat || !(bat.percentage >= 0)) {
+    /* No battery to warn about: forget every threshold, so a battery that
+       comes back — a DisplayDevice that went away and returned — starts
+       unfired rather than carrying warnings from a previous device. */
+    lowBatteryWarned.clear();
+    return '';
+  }
+  checkLowBattery(bat);
   const pct = Math.round(bat.percentage);
   /* md-battery / md-battery-charging / md-battery-alert. Alert is empty. */
   const glyph = bat.state === 'charging' ? '󰂄'
     : bat.state === 'empty' ? '󰂃'
     : '󰁹';
   return `${glyph} ${pct}%`;
+}
+
+/* ------------------------------------------------------------------------
+ * Low battery warnings
+ *
+ * batteryText() runs on every power sample while a battery widget is drawn,
+ * which is exactly the tick a warning must not repeat on: UPower sends
+ * `power.update` whenever the percentage moves, so a naive "warn at 15%"
+ * would toast at 15, 14, 13 … until the machine died. Each threshold fires
+ * once per discharge and is re-armed only after the charge has been above
+ * it again — the usual plug-in-and-go-past-it journey. 5% is the critical
+ * one ("plug in now"); a laptop that starts the shell already below a
+ * threshold warns for it once on the first sample, which is the one moment
+ * a warning is most likely to be needed rather than noise.
+ *
+ * The toast is drawn by showNotification() (notifications.js) with a
+ * shell-local id, so it inherits that path's suppression for free: manual
+ * Do Not Disturb, an active screencast, a fullscreen window over the output
+ * it would land on, and a notification extension's filter all keep it off
+ * the screen exactly as they keep any other popup off. The threshold is
+ * still marked fired before the call, suppression or not — lifting DND
+ * must not replay a warning about a charge state that has since moved on,
+ * the same rule the suppressed popups above follow. Ids are negative and
+ * far from the compositor's D-Bus ids (which start at 1 and climb), so a
+ * shell toast can never be mistaken for an application's notification or
+ * answered on its behalf; dismissing one sends `notification.dismiss`
+ * for an id nobody owns, which the compositor drops. */
+const LOW_BATTERY_THRESHOLDS = [
+  { pct: 15, state: 'low', summary: 'Battery low' },
+  { pct: 5, state: 'critical', summary: 'Battery critical' },
+];
+const lowBatteryWarned = new Set();
+let lowBatteryToastId = -1;
+
+/* UPower's seconds-to-empty as a short phrase: "about 42 minutes", "about
+ * 1h 20m", or '' when the daemon did not report one, which is the honest
+ * answer — a number invented from the percentage would be a guess dressed
+ * as a reading. */
+function batteryTimeRemaining(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `about ${mins} minute${mins === 1 ? '' : 's'}`;
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? `about ${hours}h ${rest}m` : `about ${hours}h`;
+}
+
+function checkLowBattery(bat) {
+  /* Only a battery that is actually draining warns. Charging, full or an
+     unknown state at 4% is a machine plugged in or a reading nobody should
+     act on; the thresholds re-arm below either way, so the next discharge
+     starts clean. */
+  const discharging = bat.state === 'discharging';
+  for (const t of LOW_BATTERY_THRESHOLDS) {
+    if (bat.percentage > t.pct) {
+      /* Back above the line: re-arm, so the next crossing warns again. */
+      lowBatteryWarned.delete(t.state);
+      continue;
+    }
+    if (!discharging || lowBatteryWarned.has(t.state)) continue;
+    lowBatteryWarned.add(t.state);
+    warnLowBattery(bat, t);
+  }
+}
+
+function warnLowBattery(bat, threshold) {
+  /* notifications.js loads after bar.js, so showNotification is read at
+     call time, not captured at load — by the time a battery sample can
+     arrive every script is in. Guarded anyway: a bar drawn before the
+     notification code exists warns about nothing rather than throwing
+     into the sample that paints it. */
+  if (typeof showNotification !== 'function') return;
+  const pct = Math.round(bat.percentage);
+  const left = batteryTimeRemaining(bat.time_to_empty);
+  const body = left ? `${pct}% — ${left} remaining` : `${pct}% remaining`;
+  showNotification({
+    id: lowBatteryToastId--,
+    app_name: 'Viewport',
+    icon: '',
+    summary: threshold.summary,
+    body,
+    urgency: threshold.state === 'critical' ? 2 : 1,
+    /* Never expires on its own: a warning that has already fired once per
+       discharge is worth leaving on screen until it is acted on or the
+       charge recovers, not timing out in five seconds. */
+    timeout: 0,
+    actions: [],
+    at: 0,
+  });
 }
 
 /* The media widget: cover, what is playing, and the buttons the player says
