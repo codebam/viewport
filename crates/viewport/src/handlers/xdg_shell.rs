@@ -195,6 +195,10 @@ impl XdgShellHandler for ViewportState {
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         crate::layer::clear_owner(surface.wl_surface());
         crate::layer::clear_popup(surface.wl_surface());
+        // A menu that dies holding the keyboard — its client crashed, or the
+        // grab ended under it — would otherwise leave the seat naming a dead
+        // surface and drop every keystroke until a click moved the focus.
+        self.give_back_popup_keyboard(surface.wl_surface());
         self.needs_render = true;
         let _ = self.refresh_pointer_focus();
     }

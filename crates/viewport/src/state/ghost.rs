@@ -282,6 +282,49 @@ impl ViewportState {
         }
     }
 
+    /// Give the keyboard back when a popup that held it is destroyed.
+    ///
+    /// A menu that dies under the keyboard — its client crashed, or the seat
+    /// released the grab — leaves the seat naming a surface that can no longer
+    /// be sent an enter: every keystroke after it is dropped until something
+    /// unrelated moves the focus, which on a desktop means a click. Smithay
+    /// does not clean this up by itself. A popup's keyboard grab carries the
+    /// grab's *root* as its start focus, so the grab outlives its own popup,
+    /// and `PopupKeyboardGrab` swallows the focus changes the compositor makes
+    /// while it lives: the grab has to go first for a new focus to land.
+    ///
+    /// The successor is the front of the desk, which is the window the menu was
+    /// opened from. Nothing focused means nothing to repair, so a second report
+    /// of the same destroy — a popup inside a toplevel that is closing anyway —
+    /// changes nothing.
+    pub(crate) fn give_back_popup_keyboard(&mut self, gone: &WlSurface) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        // Front first: `elements` runs bottom to top.
+        let live: Vec<_> = self
+            .space
+            .elements()
+            .rev()
+            .filter_map(crate::keyboard_focus::KeyboardFocus::for_window)
+            .collect();
+        let target = crate::keyboard_focus::KeyboardFocus::successor(
+            keyboard.current_focus().as_ref(),
+            gone,
+            &live,
+        );
+        let focus = match target {
+            crate::keyboard_focus::Successor::Keep => return,
+            crate::keyboard_focus::Successor::To(focus) => Some(focus),
+            crate::keyboard_focus::Successor::Clear => None,
+        };
+        if keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+        }
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        keyboard.set_focus(self, focus, serial);
+    }
+
     /// Shared teardown for closing or unmapping a live managed view: clear ANR
     /// tracking, notify foreign-toplevel lists, dismiss child popups/grabs,
     /// release pointer captures and active drags, clear keyboard focus if held
@@ -1240,5 +1283,94 @@ mod tests {
             .capture_target_servable(&crate::state::CaptureTarget::Window(id)));
 
         drop((buffer, toplevel, xdg_surface, surface));
+    }
+
+    /// A menu that dies holding the keyboard has to give it back.
+    ///
+    /// The seat names a surface that no longer exists, and Smithay goes on
+    /// naming it: the destroy takes no focus with it, so every keystroke after
+    /// it is dropped until something unrelated moves the focus — on a desktop,
+    /// a click. The window the menu was opened from is what gets the keys back,
+    /// and the second report of the same destroy must not move them again.
+    #[test]
+    fn popup_destroy_returns_the_keyboard_to_the_window_it_belonged_to() {
+        let mut h = Harness::new("popup-focus");
+        let (id, client_surface, xdg_surface, toplevel, buffer) =
+            h.create_and_map(100, 80, "popup-focus");
+        let qh = h.queue.handle();
+        let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+        let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+        let (popup_client_surface, popup_xdg, popup) = {
+            let positioner = wm_base.create_positioner(&qh, ());
+            positioner.set_size(40, 40);
+            positioner.set_anchor_rect(10, 10, 1, 1);
+            let ps = compositor.create_surface(&qh, ());
+            let px = wm_base.get_xdg_surface(&ps, &qh, true);
+            let popup = px.get_popup(Some(&xdg_surface), &positioner, &qh, ());
+            positioner.destroy();
+            ps.commit();
+            h.pump();
+            (ps, px, popup)
+        };
+
+        // The menu takes the keyboard, the way a grab does. The compositor
+        // deals in server-side surfaces, so the popup the client just made is
+        // found through the tree that is registered on the toplevel.
+        use smithay::utils::IsAlive as _;
+        use smithay::wayland::seat::WaylandFocus as _;
+        let root = h
+            .state
+            .views
+            .get(id)
+            .and_then(|view| view.window.wl_surface())
+            .expect("toplevel surface")
+            .into_owned();
+        let popup_surface = smithay::desktop::PopupManager::popups_for_surface(&root)
+            .last()
+            .map(|(popup, _)| popup.wl_surface().clone())
+            .expect("the popup is tracked on the toplevel");
+        {
+            let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+            keyboard.set_focus(
+                &mut h.state,
+                Some(crate::keyboard_focus::KeyboardFocus::Wayland(
+                    popup_surface.clone(),
+                )),
+                smithay::utils::SERIAL_COUNTER.next_serial(),
+            );
+        }
+        h.pump();
+        assert!(
+            h.state
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .is_some_and(|focus| focus.is_surface(&popup_surface)),
+            "the menu holds the keyboard"
+        );
+
+        let gone = popup_surface.clone();
+        popup.destroy();
+        popup_xdg.destroy();
+        popup_client_surface.destroy();
+        h.pump();
+        let after = h.state.seat.get_keyboard().and_then(|k| k.current_focus());
+        assert!(
+            after
+                .as_ref()
+                .is_some_and(|focus| focus.is_surface(&root) && focus.alive()),
+            "the keyboard must go back to the window the menu came from, not stay on a dead surface"
+        );
+
+        // The same destroy reported a second time changes nothing.
+        h.state.give_back_popup_keyboard(&gone);
+        h.pump();
+        let again = h.state.seat.get_keyboard().and_then(|k| k.current_focus());
+        assert!(
+            again.as_ref().is_some_and(|focus| focus.is_surface(&root)),
+            "a second report of the same destroy must not move the keyboard again"
+        );
+
+        drop((buffer, toplevel, xdg_surface, client_surface));
     }
 }

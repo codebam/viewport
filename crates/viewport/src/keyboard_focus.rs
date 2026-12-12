@@ -103,6 +103,88 @@ impl KeyboardFocus {
     pub fn is_surface(&self, other: &WlSurface) -> bool {
         self.surface() == other
     }
+
+    /// What the keyboard should hold after `gone` disappears.
+    ///
+    /// `current` is what the seat names now and `live` everything that could
+    /// hold the keyboard afterwards, the front of the desk first. An X11 focus
+    /// answers for a surface, so the comparison is by surface and not by value:
+    /// a window whose X server focus has to be given back is still "the one
+    /// that went away" when its Wayland surface is what died.
+    ///
+    /// See [`focus_successor`] for the rules; this is that policy with the
+    /// surface comparison already applied.
+    pub fn successor(
+        current: Option<&KeyboardFocus>,
+        gone: &WlSurface,
+        live: &[KeyboardFocus],
+    ) -> Successor<KeyboardFocus> {
+        let current_gone = current.is_some_and(|focus| focus.is_surface(gone));
+        focus_successor(current, current_gone, live)
+    }
+}
+
+/// What the keyboard does when the surface holding it goes away.
+///
+/// A focus is installed by `set_focus`, and nothing reinstalls it when the
+/// focused surface dies: the seat goes on naming a surface that can no longer
+/// be sent `wl_keyboard.enter`, and every keystroke after it is dropped until
+/// something unrelated moves the focus — on a desktop, a click. That is the
+/// dangling focus this decision exists to prevent, and it is not one case: a
+/// closed toplevel, a menu whose grab died with it, and a window left behind by
+/// a workspace switch all ask the same question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Successor<T> {
+    /// Nothing to do: the focus is still standing, or nothing had it.
+    Keep,
+    /// Hand the keyboard to this one, which is alive and still on the desk.
+    To(T),
+    /// Nothing is left to hold it; the seat should hold no focus at all.
+    Clear,
+}
+
+/// The focus to install after a surface goes away.
+///
+/// `current` is what the seat holds now, `current_gone` whether that is the
+/// surface being removed, and `live` everything that can take the keyboard
+/// afterwards, the front of the desk first. The rules, in order:
+///
+/// 1. A focus nobody lost stays lost: no current focus, no change. A surface
+///    disappearing is not a reason to hand the keyboard to something that never
+///    had it, and this is also what makes a second teardown of the same surface
+///    a no-op instead of a focus change.
+/// 2. A focus that outlived the destroy is kept, even when the front of the
+///    desk is another window. A menu closing must not take the keys from the
+///    window under it.
+/// 3. A focus that fell away — the surface died, or it is no longer part of the
+///    desk being looked at — is replaced by the front of `live`. That is the
+///    window a menu was opened from, and the top window of the workspace
+///    switched to.
+/// 4. Nothing left to hand it to: the seat holds nothing, rather than a dead
+///    surface it would go on naming.
+///
+/// The surface being removed is skipped even if a caller left it in `live`: a
+/// focus handed back to the thing that just died is the same dangling focus,
+/// only harder to see.
+pub fn focus_successor<T: Clone + PartialEq>(
+    current: Option<&T>,
+    current_gone: bool,
+    live: &[T],
+) -> Successor<T> {
+    let Some(current) = current else {
+        return Successor::Keep;
+    };
+    if !current_gone && live.contains(current) {
+        return Successor::Keep;
+    }
+    match live
+        .iter()
+        .find(|candidate| **candidate != *current)
+        .cloned()
+    {
+        Some(candidate) => Successor::To(candidate),
+        None => Successor::Clear,
+    }
 }
 
 impl From<WlSurface> for KeyboardFocus {
@@ -226,5 +308,122 @@ impl KeyboardTarget<ViewportState> for KeyboardFocus {
                 KeyboardTarget::modifiers(&x11.window, seat, data, modifiers, serial)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{focus_successor, Successor};
+
+    /// Window ids stand in for `KeyboardFocus` values. The policy only ever
+    /// compares them, so a number answers the same questions a surface does,
+    /// and the tests need no display to build one — a `KeyboardFocus` cannot be
+    /// made without a live surface and an X window.
+    const FRONT: u32 = 5;
+    const UNDER: u32 = 4;
+
+    #[test]
+    fn keyboard_focus_toplevel_destroy_moves_to_the_front_of_the_desk() {
+        // The focused window closed; two are left, and the top one takes it.
+        assert_eq!(
+            focus_successor(Some(&2), true, &[FRONT, UNDER]),
+            Successor::To(FRONT)
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_toplevel_destroy_last_window_clears_the_seat() {
+        // A dead surface is worse than none: the seat would go on naming one
+        // that can never be sent an enter.
+        assert_eq!(focus_successor(Some(&2), true, &[]), Successor::Clear);
+    }
+
+    #[test]
+    fn keyboard_focus_toplevel_destroy_of_an_unfocused_window_changes_nothing() {
+        // A window closing in the background must not take the keys from the
+        // window that has them.
+        assert_eq!(
+            focus_successor(Some(&3), false, &[FRONT, 3, UNDER]),
+            Successor::Keep
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_popup_grab_teardown_gives_the_keyboard_back_to_the_root() {
+        // A menu held the grab, and the seat named the menu. It dies; the
+        // window it was opened from is the front of what is left.
+        assert_eq!(focus_successor(Some(&9), true, &[1, 2]), Successor::To(1));
+    }
+
+    #[test]
+    fn keyboard_focus_popup_teardown_leaves_a_focus_that_outlived_it_alone() {
+        // A menu with no grab, or a grab already answered by Escape: the menu
+        // dies, the window under it keeps the keys.
+        assert_eq!(focus_successor(Some(&1), false, &[1, 2]), Successor::Keep);
+    }
+
+    #[test]
+    fn keyboard_focus_workspace_switch_keeps_a_focus_that_came_with_it() {
+        // The focused window is still on the desk that was switched to, if not
+        // at its front: it keeps the keys.
+        assert_eq!(
+            focus_successor(Some(&7), false, &[FRONT, 7, UNDER]),
+            Successor::Keep
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_workspace_switch_moves_off_a_window_left_behind() {
+        // Still alive, but not on this desk: a focus on it would be keys sent
+        // to a window the user cannot see.
+        assert_eq!(focus_successor(Some(&3), false, &[7, 8]), Successor::To(7));
+    }
+
+    #[test]
+    fn keyboard_focus_workspace_switch_to_an_empty_desk_clears() {
+        assert_eq!(focus_successor(Some(&3), false, &[]), Successor::Clear);
+    }
+
+    #[test]
+    fn keyboard_focus_double_destroy_keeps_the_focus_it_already_transferred() {
+        // The first report of the destroy hands the keyboard to the survivor.
+        assert_eq!(
+            focus_successor(Some(&2), true, &[FRONT, UNDER]),
+            Successor::To(FRONT)
+        );
+        // The second report of the same destroy finds the focus on the
+        // survivor, not on the dead surface, and must not take it away again.
+        assert_eq!(
+            focus_successor(Some(&FRONT), false, &[FRONT, UNDER]),
+            Successor::Keep
+        );
+        // And a report that arrives with no focus at all changes nothing.
+        assert_eq!(focus_successor::<u32>(None, true, &[]), Successor::Keep);
+    }
+
+    #[test]
+    fn keyboard_focus_double_destroy_does_not_hand_the_keys_back_to_the_dead_surface() {
+        // A caller that tore down twice without dropping the window from the
+        // desk still gets a live focus, never the one that just died.
+        assert_eq!(
+            focus_successor(Some(&2), true, &[2, FRONT]),
+            Successor::To(FRONT)
+        );
+        // And a dead focus with nothing else on the desk is cleared, not kept.
+        assert_eq!(focus_successor(Some(&2), true, &[2]), Successor::Clear);
+    }
+
+    #[test]
+    fn keyboard_focus_destroy_never_invents_a_focus() {
+        // The seat held nothing when the surface went away: taking the keyboard
+        // for a window that never had it is focus stealing, not repair.
+        assert_eq!(
+            focus_successor::<u32>(None, false, &[FRONT, UNDER]),
+            Successor::Keep
+        );
+        assert_eq!(
+            focus_successor::<u32>(None, true, &[FRONT]),
+            Successor::Keep
+        );
     }
 }
