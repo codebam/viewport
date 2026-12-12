@@ -576,6 +576,20 @@ html.behind .desktop {
 /* A module with nothing to say takes no space, rather than showing a gap. */
 .module:empty { display: none; }
 
+/* The panel-drive sparkline: the last samples' mean drive beside its
+ * percentage. Inline rather than a block, so it sits on the text line and
+ * takes the module's muted colour; 32x10 is the frame its points were
+ * computed in, held at that size so a bar font cannot stretch it. */
+.module .panel-sparkline {
+  display: inline-block;
+  width: 32px;
+  height: 10px;
+  margin-left: .35rem;
+  vertical-align: middle;
+  color: inherit;
+}
+.module .panel-sparkline polyline { stroke: currentColor; stroke-width: 1; }
+
 /* The system tray.
  *
  * A row of buttons rather than a string, so it is styled here rather than

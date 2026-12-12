@@ -153,9 +153,114 @@ function sampleWallpaper(rootEl) {
  * output's wallpaper on a slow interval and draws the mean drive. The wallpaper
  * drifts on periods of tens of seconds, so a few seconds between samples is
  * live enough; the timer only runs while a bar actually carries the module, so
- * a desk that never asks for it pays nothing. */
+ * a desk that never asks for it pays nothing.
+ *
+ * Beside the percentage it draws a sparkline: the last PANEL_SPARKLINE_MAX mean
+ * drives as one small line, so a wallpaper that is creeping up reads as a
+ * slope rather than as a number that has to be remembered. The ring is per
+ * output — each bar shows its own wallpaper's cost — and bounded: the samples
+ * are taken every few seconds for as long as the session runs, so an
+ * unbounded history would grow without limit to draw a line 32px wide. */
 const PANEL_WIDGET_INTERVAL = 5000;
+const PANEL_SPARKLINE_MAX = 26;
 let panelWidgetTimer = null;
+
+/* The mean-drive history per output name, newest last. A Map keyed by name
+ * rather than hung off the output object, which the shell replaces wholesale
+ * on every output.layout — history hung on it would be dropped by a monitor
+ * reconnect, and left behind by one that went away. */
+const panelSparklineByOutput = new Map();
+
+/* The samples kept for an output, oldest first. Empty for an output with no
+ * ring — never mounted, or unmounted and forgotten. Read as a copy by the
+ * caller that only looks; the drawing below slices rather than handing the
+ * ring itself out. */
+function panelSparklineSamples(output) {
+  if (!output || typeof output.name !== 'string') return [];
+  const ring = panelSparklineByOutput.get(output.name);
+  return ring ? ring.slice() : [];
+}
+
+/* Forget an output's history, or every output's. The ring is sampled only
+ * while a bar carries the module, so it is dropped when the last bar stops
+ * carrying it: a remount starts a fresh line rather than resuming one from
+ * before the module went away, and a history nobody can see costs nothing to
+ * keep but memory. */
+function resetPanelSparkline(output) {
+  if (output === undefined) panelSparklineByOutput.clear();
+  else if (output && typeof output.name === 'string') {
+    panelSparklineByOutput.delete(output.name);
+  }
+}
+
+/* One sample into an output's ring, which stays the newest
+ * PANEL_SPARKLINE_MAX of them. */
+function panelSparklinePush(output, apl) {
+  if (!output || typeof output.name !== 'string') return;
+  let ring = panelSparklineByOutput.get(output.name);
+  if (!ring) {
+    ring = [];
+    panelSparklineByOutput.set(output.name, ring);
+  }
+  ring.push(apl);
+  if (ring.length > PANEL_SPARKLINE_MAX) {
+    ring.splice(0, ring.length - PANEL_SPARKLINE_MAX);
+  }
+}
+
+/* The polyline points for a ring in a 32x10 frame: one point per sample,
+ * oldest at the left, mean drive 0 at the bottom and full drive at the top.
+ * The drive budget is 8%, so a line scaled to full drive would hug the
+ * bottom of its frame for every wallpaper within budget — the slope is the
+ * signal, so the 0..16% band is stretched over the frame instead, with
+ * anything past it clamped to the top edge. Fewer than two finite samples
+ * is not a line, so it draws nothing rather than a dot that reads as data. */
+const PANEL_SPARKLINE_WIDTH = 32;
+const PANEL_SPARKLINE_HEIGHT = 10;
+const PANEL_SPARKLINE_FULL = 0.16;
+
+function panelSparklinePoints(samples) {
+  const kept = (Array.isArray(samples) ? samples : [])
+    .filter((v) => Number.isFinite(v));
+  if (kept.length < 2) return '';
+  const step = (PANEL_SPARKLINE_WIDTH - 2) / (kept.length - 1);
+  const fmt = (n) => {
+    const s = n.toFixed(1);
+    return s.endsWith('.0') ? s.slice(0, -2) : s;
+  };
+  return kept.map((v, i) => {
+    const x = 1 + i * step;
+    const y = 9 - Math.min(1, Math.max(0, v / PANEL_SPARKLINE_FULL)) * 8;
+    return `${fmt(x)},${fmt(y)}`;
+  }).join(' ');
+}
+
+/* The sparkline element standing in a panel module, built once and kept like
+ * the mpris widget's parts: the module is redrawn on each sample, and
+ * replacing the SVG every time would be an element and a repaint of the bar
+ * to move one polyline. `hidden` until there is a line to draw, so the
+ * module with one sample is the percentage alone, as it was before. */
+function panelSparklineEl(moduleEl) {
+  let svg = moduleEl._panelSparkline;
+  if (!svg) {
+    svg = document.createElement('svg');
+    svg.className = 'panel-sparkline';
+    svg.setAttribute('viewBox', `0 0 ${PANEL_SPARKLINE_WIDTH} ${PANEL_SPARKLINE_HEIGHT}`);
+    svg.setAttribute('aria-hidden', 'true');
+    const line = document.createElement('polyline');
+    line.setAttribute('fill', 'none');
+    line.setAttribute('points', '');
+    svg.append(line);
+    moduleEl._panelSparkline = svg;
+    moduleEl.append(svg);
+  } else if (svg.parentNode !== moduleEl) {
+    /* Anything that cleared the module out from under the cache detaches
+       the SVG, as with the mpris widget's parts: a line drawn into a
+       detached element is a change nobody sees. */
+    moduleEl.append(svg);
+  }
+  return svg;
+}
 
 /* The outputs whose bar carries a panel module right now. */
 function panelWidgetOutputs() {
@@ -178,6 +283,17 @@ function drawPanelReading(output, m) {
     `panel drive — mean ${apl}%, peak ${(m.max * 100).toFixed(0)}%, `
     + `over half drive ${(m.drive50 * 100).toFixed(2)}%, `
     + `wash ${(m.over25 * 100).toFixed(0)}%`);
+  /* The sparkline is the history the percentage has no room for: keep the
+     sample, then move only the polyline. The percentage above is text, so
+     setModule replaced the module's children and the SVG is rebuilt into
+     the same module element — which is why this runs after it. */
+  panelSparklinePush(output, m.apl);
+  const svg = panelSparklineEl(el);
+  const points = panelSparklinePoints(panelSparklineSamples(output));
+  const line = svg.children[0];
+  if (line.getAttribute('points') !== points) line.setAttribute('points', points);
+  const hidden = points === '';
+  if (svg.hidden !== hidden) svg.hidden = hidden;
 }
 
 function renderPanelWidget() {
@@ -198,5 +314,9 @@ function syncPanelWidget() {
   } else if (!wanted && panelWidgetTimer !== null) {
     clearInterval(panelWidgetTimer);
     panelWidgetTimer = null;
+    /* Nobody is sampling any more: the rings go with the timer, so a bar
+       that asks for the module again starts its line from the first sample
+       rather than from wherever it stopped. */
+    resetPanelSparkline();
   }
 }

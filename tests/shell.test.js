@@ -691,6 +691,10 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' syncPanelWidget: typeof syncPanelWidget !== "undefined" ? syncPanelWidget : undefined,'
   + ' panelWidgetOutputs: typeof panelWidgetOutputs !== "undefined" ? panelWidgetOutputs : undefined,'
   + ' drawPanelReading: typeof drawPanelReading !== "undefined" ? drawPanelReading : undefined,'
+  + ' panelSparklineSamples: typeof panelSparklineSamples !== "undefined" ? panelSparklineSamples : undefined,'
+  + ' panelSparklinePoints: typeof panelSparklinePoints !== "undefined" ? panelSparklinePoints : undefined,'
+  + ' resetPanelSparkline: typeof resetPanelSparkline !== "undefined" ? resetPanelSparkline : undefined,'
+  + ' PANEL_SPARKLINE_MAX: typeof PANEL_SPARKLINE_MAX !== "undefined" ? PANEL_SPARKLINE_MAX : undefined,'
   + ' registerNotification: typeof registerNotification !== "undefined" ? registerNotification : undefined,'
   + ' notificationRegistry: typeof notificationRegistry !== "undefined" ? notificationRegistry : undefined,'
   + ' applyNotificationExtension: typeof applyNotificationExtension !== "undefined" ? applyNotificationExtension : undefined,'
@@ -7768,6 +7772,103 @@ if (mode === 'scrolling') {
   global.setInterval = realSetInterval;
   global.clearInterval = realClearInterval;
   globalThis.sampleWallpaper = realSample;
+}
+
+/* --- the panel-drive sparkline ------------------------------------------
+ *
+ * The widget keeps a bounded ring of the last samples per output and draws
+ * them as a sparkline next to the percentage. The ring's bound, its reset
+ * on unmount and the points it draws are checked with the draw driven
+ * directly, the way the block above drives it: no rasteriser, and a
+ * synchronous sequence so the count is exact rather than at the mercy of a
+ * timer. --------------------------------------------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const draw = sh.drawPanelReading;
+  const samplesOf = sh.panelSparklineSamples;
+  const pointsOf = sh.panelSparklinePoints;
+  const resetSpark = sh.resetPanelSparkline;
+  const maxSpark = sh.PANEL_SPARKLINE_MAX;
+  const hasSpark = typeof draw === 'function' && typeof samplesOf === 'function'
+    && typeof pointsOf === 'function' && typeof resetSpark === 'function'
+    && Number.isInteger(maxSpark) && maxSpark > 0;
+  const out = sh.outputs.get('DP-1');
+  const el = document.createElement('span');
+  const reading = (apl) => ({ apl, max: 0.5, drive50: 0, over25: 0.05 });
+  const sparkOf = () => el.children.find((c) => c._classes.has('panel-sparkline'));
+  const lineOf = () => sparkOf()?.children[0];
+
+  /* A clean ring to count in: the block above drew into this output already. */
+  if (hasSpark) { resetSpark(); out.modules.panel = el; }
+
+  /* The bound: five samples past what the ring holds keeps exactly the
+     newest maxSpark of them, oldest first. */
+  if (hasSpark) {
+    for (let i = 1; i <= maxSpark + 5; i++) draw(out, reading(i / 100));
+  }
+  const kept = hasSpark ? samplesOf(out) : [];
+  check('the sparkline ring is bounded at the newest samples',
+    hasSpark && kept.length === maxSpark
+    && kept[0].toFixed(2) === '0.06'
+    && kept.at(-1).toFixed(2) === ((maxSpark + 5) / 100).toFixed(2));
+
+  /* The line beside the percentage: an inline SVG whose polyline carries one
+     point per kept sample, a rising drive climbing toward the right. */
+  check('a sparkline is drawn next to the percentage',
+    hasSpark && el.textContent.includes('31.0%')
+    && sparkOf()?.tagName === 'svg'
+    && lineOf()?.tagName === 'polyline');
+  const pts = hasSpark ? (lineOf()?.getAttribute('points') ?? '') : '';
+  const pairs = pts === '' ? []
+    : pts.split(' ').map((p) => p.split(',').map(Number));
+  check('and its points are the kept samples, oldest left to newest right',
+    hasSpark && pairs.length === maxSpark
+    && pairs[0][0] === 1 && pairs.at(-1)[0] === 31
+    && pairs.at(-1)[1] < pairs[0][1]);
+  check('the tooltip still carries the full metrics beside the sparkline',
+    hasSpark && /mean 31\.0%/.test(el.title) && /peak 50%/.test(el.title));
+
+  /* The points themselves, without a module to draw them into. */
+  check('a line needs two ends',
+    hasSpark && pointsOf([]) === '' && pointsOf([0.5]) === '');
+  check('and the ends are the frame: empty at the bottom, full at the top',
+    hasSpark && pointsOf([0, 1]) === '1,9 31,1');
+  check('out-of-range samples are clamped to the frame',
+    hasSpark && pointsOf([-1, 2]) === '1,9 31,1');
+  check('and a non-finite sample is not drawn',
+    hasSpark && pointsOf([NaN, 0, 1]) === '1,9 31,1');
+
+  /* Reset: a reading after one starts a fresh ring, and one sample is not a
+     line — the sparkline hides rather than drawing a dot that reads as
+     data. */
+  if (hasSpark) { resetSpark(out); draw(out, reading(0.17)); }
+  check('a reading after a reset starts a fresh ring of one',
+    hasSpark && samplesOf(out).length === 1 && samplesOf(out)[0] === 0.17);
+  check('and one sample draws no line',
+    hasSpark && lineOf()?.getAttribute('points') === ''
+    && sparkOf()?.hidden === true);
+
+  /* Unmount: while the bar carries the module samples accumulate; taking it
+     down — the timer stopping, via syncPanelWidget — forgets the ring, so a
+     remount does not resume a line from before the module went away. The
+     timer is armed first, the way a mounted module leaves it, so syncing
+     with the module gone takes the stop branch. */
+  const realSetInterval2 = global.setInterval;
+  const realClearInterval2 = global.clearInterval;
+  const realSample2 = globalThis.sampleWallpaper;
+  globalThis.sampleWallpaper = () => Promise.resolve({ apl: 0.01, max: 0.4, drive50: 0, over25: 0 });
+  global.setInterval = () => 7;
+  global.clearInterval = () => {};
+  if (hasSpark) { out.modules.panel = el; sh.syncPanelWidget(); }
+  global.setInterval = realSetInterval2;
+  global.clearInterval = realClearInterval2;
+  globalThis.sampleWallpaper = realSample2;
+  if (hasSpark) { draw(out, reading(0.2)); draw(out, reading(0.3)); }
+  check('samples accumulate while the module is mounted',
+    hasSpark && samplesOf(out).length === 3);
+  if (hasSpark) { delete out.modules.panel; sh.syncPanelWidget(); }
+  check('unmounting the module forgets its ring',
+    hasSpark && samplesOf(out).length === 0);
 }
 
 /* --- wallpaper extension options in the settings panel -----------------
