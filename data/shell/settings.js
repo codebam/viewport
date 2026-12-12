@@ -499,10 +499,13 @@ function settingsNumber(value, onChange) {
   };
 
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    /* A held Enter repeats; committing twice would send the same number
+       twice. The Escape below is one press's work for the same reason. */
+    if (isRepeatKeydown(e)) return;
+    if (isKeyChord(e, 'Enter')) {
       e.preventDefault?.();
       commit();
-    } else if (e.key === 'Escape') {
+    } else if (isKeyChord(e, 'Escape')) {
       e.preventDefault?.();
       /* Kept out of the document's own Escape, which closes the panel: the
          first press puts a half-typed number back, and only a second one — in
@@ -558,10 +561,11 @@ function settingsWallpaper() {
     send({ type: 'config.wallpaper', path: String(input.value ?? '').trim() });
   };
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    if (isRepeatKeydown(e)) return;
+    if (isKeyChord(e, 'Enter')) {
       e.preventDefault?.();
       commit();
-    } else if (e.key === 'Escape') {
+    } else if (isKeyChord(e, 'Escape')) {
       e.preventDefault?.();
       /* The field's own Escape, not the dialog's — see settingsNumber. */
       e.stopPropagation?.();
@@ -641,8 +645,9 @@ function settingsOptionControl(opt, value, setOption) {
       if (n !== value) setOption(opt.key, n);
     };
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault?.(); commit(); }
-      else if (e.key === 'Escape') {
+      if (isRepeatKeydown(e)) return;
+      if (isKeyChord(e, 'Enter')) { e.preventDefault?.(); commit(); }
+      else if (isKeyChord(e, 'Escape')) {
         e.preventDefault?.(); e.stopPropagation?.();
         committed = false;
         input.value = fallback;
@@ -675,8 +680,9 @@ function settingsOptionControl(opt, value, setOption) {
       setOption(opt.key, input.value);
     };
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault?.(); commit(); }
-      else if (e.key === 'Escape') {
+      if (isRepeatKeydown(e)) return;
+      if (isKeyChord(e, 'Enter')) { e.preventDefault?.(); commit(); }
+      else if (isKeyChord(e, 'Escape')) {
         e.preventDefault?.(); e.stopPropagation?.();
         committed = false;
         input.value = fallback;
