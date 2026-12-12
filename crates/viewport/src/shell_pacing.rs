@@ -329,6 +329,195 @@ mod tests {
         assert_eq!(stats.count, RING);
     }
 
+    /// A window with fewer than two frames says nothing, and exactly two is
+    /// the smallest window that says anything at all.
+    #[test]
+    fn a_second_needs_two_frames_for_gaps() {
+        let base = Instant::now();
+        let mut pacing = ShellPacing::default();
+        // One frame in the first second: a rate of one, no interval to report.
+        pacing.record(at(base, 900));
+        let one = pacing.window(base - Duration::from_millis(1), at(base, 1000), PERIOD);
+        assert_eq!(one.count, 1);
+        assert_eq!(one.gaps, None, "one frame is not a pair");
+
+        // Two frames in the next second: one gap, and every percentile of a
+        // single value is that value, including p95 — which is the property
+        // that makes the interpolation worth having over nearest-rank.
+        pacing.record(at(base, 1100));
+        pacing.record(at(base, 1300));
+        let two = pacing
+            .window(at(base, 1000), at(base, 2000), PERIOD)
+            .gaps
+            .expect("two frames are a pair");
+        assert!((two.p50_ms - 200.0).abs() < 1e-9, "p50 {}", two.p50_ms);
+        assert!((two.p95_ms - 200.0).abs() < 1e-9, "p95 {}", two.p95_ms);
+        assert!((two.max_ms - 200.0).abs() < 1e-9, "max {}", two.max_ms);
+        // Two in-window frames, two gaps: the one between them, and the one
+        // that began in the previous second and ended in this one.
+        assert_eq!(two.hitches, 2);
+        assert_eq!(two.stalls, 0, "200 ms is a hitch, not a freeze");
+    }
+
+    /// A frame landing exactly on the tick belongs to one window, not two and
+    /// not none: `(since, now]` on every window, which is what makes the
+    /// attribution exhaustive without double counting.
+    #[test]
+    fn a_frame_on_the_tick_belongs_to_one_window() {
+        let base = Instant::now();
+        let mut pacing = ShellPacing::default();
+        for at_ms in [0, 500, 1000, 1500, 2000] {
+            pacing.record(at(base, at_ms));
+        }
+
+        let first = pacing.window(base, at(base, 1000), PERIOD);
+        assert_eq!(first.count, 2, "the frame at the tick closes this window");
+        let first = first.gaps.expect("two frames");
+        assert!((first.max_ms - 500.0).abs() < 1e-9, "max {}", first.max_ms);
+
+        let second = pacing.window(at(base, 1000), at(base, 2000), PERIOD);
+        assert_eq!(
+            second.count, 2,
+            "the same frame is not counted again by the next window"
+        );
+        let second = second.gaps.expect("two frames");
+        assert_eq!(second.stalls, 2, "both 500 ms gaps are stalls");
+        assert!(
+            (second.max_ms - 500.0).abs() < 1e-9,
+            "max {}",
+            second.max_ms
+        );
+
+        // And a window that starts after the frame's instant does not have it:
+        // a single in-window frame with a long pause behind it is still not a
+        // rate, so the gap that began before the window is not reported either.
+        let after = pacing.window(at(base, 1001), at(base, 1500), PERIOD);
+        assert_eq!(after.count, 1, "the frame at 1000 is not in the window");
+        assert_eq!(after.gaps, None, "one frame cannot describe a cadence");
+    }
+
+    /// A hitch — not a stall — that straddles a tick is reported by the window
+    /// its later frame landed in, with the gap's far end from the window
+    /// before.
+    #[test]
+    fn a_hitch_straddling_a_tick_is_reported_by_the_later_window() {
+        let base = Instant::now();
+        let mut pacing = ShellPacing::default();
+        // Steady 16 ms painting up to 960 ms, then one 80 ms hitch whose later
+        // frame is at 1040 — the other side of the tick at 1000.
+        for step in 0..=60u64 {
+            pacing.record(at(base, step * 16));
+        }
+        for at_ms in [1040, 1056, 1072] {
+            pacing.record(at(base, at_ms));
+        }
+
+        let before = pacing
+            .window(base - Duration::from_millis(1), at(base, 1000), PERIOD)
+            .gaps
+            .expect("sixty-one frames");
+        assert_eq!(before.hitches, 0, "the pause has not ended yet");
+        assert!((before.max_ms - 16.0).abs() < 1e-9, "max {}", before.max_ms);
+
+        let after = pacing.window(at(base, 1000), at(base, 2000), PERIOD);
+        assert_eq!(after.count, 3);
+        let after = after.gaps.expect("three frames");
+        // Gaps 80, 16, 16: sorted 16, 16, 80.
+        assert_eq!(after.hitches, 1);
+        assert_eq!(after.stalls, 0, "80 ms dropped frames, it did not freeze");
+        assert!((after.p50_ms - 16.0).abs() < 1e-9, "p50 {}", after.p50_ms);
+        // 16 + 0.9 * (80 - 16).
+        assert!((after.p95_ms - 73.6).abs() < 1e-9, "p95 {}", after.p95_ms);
+        assert!((after.max_ms - 80.0).abs() < 1e-9, "max {}", after.max_ms);
+    }
+
+    /// A gap over twice the period but under the floor is jitter, not a hitch:
+    /// the floor is the minimum of one rule, not a second rule that a fast
+    /// panel can undercut.
+    #[test]
+    fn a_gap_over_two_periods_but_under_the_floor_is_not_a_hitch() {
+        // A 240 Hz panel: two periods are 8.3 ms, far under the 50 ms floor.
+        let fast = Duration::from_micros(4_167);
+        assert!(fast * 2 < HITCH_FLOOR);
+        assert_eq!(hitch_threshold(fast), HITCH_FLOOR);
+
+        let base = Instant::now();
+        let mut pacing = ShellPacing::default();
+        // Gaps of 10, 20 and 40 ms: 10 is inside two periods, 20 and 40 are
+        // over them, and all three are under the floor. The 75 ms gap at the
+        // end is over both arms.
+        let mut previous = 0u64;
+        pacing.record(at(base, previous));
+        for gap in [10, 20, 40, 75] {
+            previous += gap;
+            pacing.record(at(base, previous));
+        }
+        assert!(Duration::from_millis(40) > fast * 2);
+
+        let gaps = pacing
+            .window(
+                base - Duration::from_millis(1),
+                base + Duration::from_secs(1),
+                fast,
+            )
+            .gaps
+            .expect("five frames");
+        assert_eq!(gaps.hitches, 1, "only the 75 ms gap is over both arms");
+        assert_eq!(gaps.stalls, 0);
+        assert!((gaps.max_ms - 75.0).abs() < 1e-9, "max {}", gaps.max_ms);
+
+        // The same gaps against the 60 Hz period, where twice a period is
+        // 33.3 ms: 40 ms is over that arm and *still* under the floor, so it is
+        // not a hitch. No gap under 50 ms is, on any panel — the floor is the
+        // minimum of one rule, not a second rule a fast panel can undercut.
+        let sixty = pacing
+            .window(
+                base - Duration::from_millis(1),
+                base + Duration::from_secs(1),
+                PERIOD,
+            )
+            .gaps
+            .expect("five frames");
+        assert_eq!(sixty.hitches, 1, "only the 75 ms gap is over the floor");
+
+        // And the other arm, from the other side: a 10 Hz panel's threshold is
+        // 200 ms, so not even the 75 ms gap is a hitch there. The period arm
+        // can only raise the bar the floor sets, never lower it.
+        let slow = pacing
+            .window(
+                base - Duration::from_millis(1),
+                base + Duration::from_secs(1),
+                Duration::from_millis(100),
+            )
+            .gaps
+            .expect("five frames");
+        assert_eq!(
+            hitch_threshold(Duration::from_millis(100)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(slow.hitches, 0);
+    }
+
+    /// A stall is a gap over 250 ms, and the shortest window that can show one
+    /// is a pair of frames with the freeze between them.
+    #[test]
+    fn a_stall_is_a_gap_over_a_quarter_second() {
+        assert_eq!(STALL, Duration::from_millis(250));
+        let base = Instant::now();
+        for (gap_ms, stalls) in [(250u64, 0usize), (251, 1), (1000, 1)] {
+            let mut pacing = ShellPacing::default();
+            pacing.record(at(base, 0));
+            pacing.record(at(base, gap_ms));
+            let gaps = pacing
+                .window(base - Duration::from_millis(1), at(base, 5000), PERIOD)
+                .gaps
+                .expect("two frames");
+            assert_eq!(gaps.stalls, stalls, "a {gap_ms} ms gap");
+            assert_eq!(gaps.hitches, usize::from(gap_ms > 50), "a {gap_ms} ms gap");
+            assert!((gaps.max_ms - gap_ms as f64).abs() < 1e-9);
+        }
+    }
+
     /// Clearing means the next window starts from nothing, which is what a
     /// restarted shell is.
     #[test]
