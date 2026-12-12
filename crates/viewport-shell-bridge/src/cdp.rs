@@ -114,7 +114,19 @@ impl CdpSession {
     }
 
     /// Forward or queue one compositor event JSON line for the shell document.
+    ///
+    /// The reload is recognised first, ahead of the origin gate. That gate
+    /// exists to keep the desktop's own events out of a document that navigated
+    /// away; a reload carries none of them. It is an instruction from the
+    /// compositor, matched on the top-level `type` alone (`crate::is_reload`),
+    /// and the compositor sends it exactly once — so refusing it because the
+    /// document is on an error page (whose origin is never the shell's) leaves
+    /// the shell stranded there with no way back.
     pub fn handle_compositor_event(&mut self, sink: &mut impl CdpSink, json: String) -> Result<()> {
+        if crate::is_reload(&json) {
+            tracing::info!("reloading the shell");
+            return self.trigger_reload(sink);
+        }
         if !self.doc.guard.events_allowed() {
             if !self.warned_drop {
                 self.warned_drop = true;
@@ -125,10 +137,6 @@ impl CdpSession {
                 );
             }
             return Ok(());
-        }
-        if crate::is_reload(&json) {
-            tracing::info!("reloading the shell");
-            return self.trigger_reload(sink);
         }
         if self.waiting_for_url {
             self.queued.push(json);
@@ -298,9 +306,18 @@ impl CdpSession {
         session: &str,
         queued: &mut EventQueue,
     ) -> Result<()> {
-        for json in queued.drain() {
+        // One at a time, oldest first, and put back the one the browser would
+        // not take. A failed evaluate is the session going away underneath the
+        // drain — a reload or a browser crash — and the events that had not
+        // been reached yet are still the document's to receive once it is back.
+        // `drain()` would have shed them: breaking out of its iterator removes
+        // everything it had not yielded.
+        while let Some(json) = queued.pop() {
             let script = viewport_ipc::js::dispatch(&json);
-            Self::evaluate_session(next_id, sink, session, &script)?;
+            if let Err(error) = Self::evaluate_session(next_id, sink, session, &script) {
+                queued.requeue(json);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -755,6 +772,7 @@ mod tests {
         assert!(out.sent.borrow().is_empty());
     }
 
+    /// Events queued while the page loads reach it in order, and only once.
     #[test]
     fn allowed_url_before_attach_preserves_queued_events_until_load() {
         let mut cdp = MockCdp::default();
@@ -794,6 +812,303 @@ mod tests {
             [viewport_ipc::js::dispatch(
                 r#"{"type":"view.added","id":1}"#
             )]
+        );
+    }
+
+    /// A browser whose session goes away under the drain: the `fail_at`-th
+    /// `Runtime.evaluate` is refused, which is what a closed DevTools pipe
+    /// looks like from inside the state machine.
+    struct FailingCdp {
+        sent: Vec<Value>,
+        fail_at: usize,
+        evaluates: usize,
+    }
+
+    impl FailingCdp {
+        fn failing_at(fail_at: usize) -> Self {
+            Self {
+                sent: Vec::new(),
+                fail_at,
+                evaluates: 0,
+            }
+        }
+
+        fn evaluated_expressions(&self) -> Vec<&str> {
+            self.sent
+                .iter()
+                .filter(|msg| msg.get("method").and_then(Value::as_str) == Some("Runtime.evaluate"))
+                .filter_map(|msg| msg.pointer("/params/expression").and_then(Value::as_str))
+                .collect()
+        }
+    }
+
+    impl CdpSink for FailingCdp {
+        fn send(&mut self, message: &Value) -> Result<()> {
+            if message.get("method").and_then(Value::as_str) == Some("Runtime.evaluate") {
+                self.evaluates += 1;
+                if self.evaluates == self.fail_at {
+                    anyhow::bail!("the page session went away");
+                }
+            }
+            self.sent.push(message.clone());
+            Ok(())
+        }
+    }
+
+    /// A session attached to a shell document that has already loaded.
+    fn ready_session(cdp: &mut MockCdp, out: &MockOutbound) -> CdpSession {
+        let mut session = CdpSession::new();
+        session
+            .handle_cdp(cdp, out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        session
+            .handle_cdp(cdp, out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(cdp, out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(cdp, out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready, "the fixture shell document is loaded");
+        session
+    }
+
+    /// Events that arrive while the shell document is still loading are held,
+    /// and delivered in arrival order once it has loaded.
+    #[test]
+    fn events_queued_while_the_page_loads_are_delivered_in_order_once_it_does() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        // Attaching installs the bridge, which is itself one evaluate.
+        cdp.sent.clear();
+        for event in ["view.added", "view.focused", "output.layout"] {
+            session
+                .handle_compositor_event(&mut cdp, format!(r#"{{"type":"{event}"}}"#))
+                .expect("queued while the page loads");
+        }
+        assert_eq!(session.queued.len(), 3);
+        assert!(cdp.evaluated_expressions().is_empty());
+
+        // Frame bookkeeping names the document; it is not the document loading.
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        assert!(!session.ready);
+        assert_eq!(session.queued.len(), 3, "bookkeeping drains nothing");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [
+                viewport_ipc::js::dispatch(r#"{"type":"view.added"}"#),
+                viewport_ipc::js::dispatch(r#"{"type":"view.focused"}"#),
+                viewport_ipc::js::dispatch(r#"{"type":"output.layout"}"#),
+            ],
+            "the queue is delivered oldest first, and only once"
+        );
+    }
+
+    /// The load has fired and the drain is running when the browser refuses an
+    /// evaluate — the session going away underneath it. Everything the drain
+    /// had not reached must still be queued, in order, for the next attempt.
+    #[test]
+    fn a_load_that_finishes_before_the_drain_completes_keeps_the_undelivered_events() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        // A reload lands; the page is rebuilding, so events wait behind it.
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("reload");
+        for event in ["first", "second", "third"] {
+            session
+                .handle_compositor_event(&mut cdp, format!(r#"{{"type":"{event}"}}"#))
+                .expect("queued during the reload");
+        }
+        assert_eq!(session.queued.len(), 3);
+
+        // The new document loads, and the second evaluate is refused.
+        let mut failing = FailingCdp::failing_at(2);
+        let error = session
+            .handle_cdp(&mut failing, &out, json!({"method": "Page.loadEventFired"}))
+            .expect_err("a refused evaluate is reported to the caller");
+        assert!(format!("{error}").contains("went away"), "{error}");
+        assert_eq!(
+            failing.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(r#"{"type":"first"}"#)],
+            "the event before the failure was delivered"
+        );
+        assert_eq!(
+            session.queued.len(),
+            2,
+            "a drain that broke off must keep the events it had not delivered"
+        );
+
+        let mut cdp = MockCdp::default();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("the retried drain");
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [
+                viewport_ipc::js::dispatch(r#"{"type":"second"}"#),
+                viewport_ipc::js::dispatch(r#"{"type":"third"}"#),
+            ],
+            "the retry resumes where the failed drain stopped, in order"
+        );
+    }
+
+    /// A second reload can land before the first one's document has loaded.
+    /// Both reach the engine, the queue survives both, and the single load
+    /// that follows drains it exactly once.
+    #[test]
+    fn a_second_reload_before_the_first_loads_keeps_the_queue_and_drains_it_once() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("first reload");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
+            .expect("queued after the first reload");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("second reload");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.focused"}"#.into())
+            .expect("queued after the second reload");
+
+        assert_eq!(
+            cdp.methods(),
+            ["Page.reload", "Page.reload"],
+            "each reload reaches the engine once"
+        );
+        assert!(!session.ready);
+        assert_eq!(
+            session.queued.len(),
+            2,
+            "a reload does not throw away what has not been delivered"
+        );
+
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(2))
+            .expect("new context");
+        assert!(!session.ready, "a committed navigation is not a load");
+        assert_eq!(session.queued.len(), 2);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [
+                viewport_ipc::js::dispatch(r#"{"type":"view.added"}"#),
+                viewport_ipc::js::dispatch(r#"{"type":"view.focused"}"#),
+            ]
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("a further load");
+        assert!(
+            cdp.evaluated_expressions().is_empty(),
+            "a drained queue is not delivered twice"
+        );
+    }
+
+    /// A failed load leaves the shell on an error page, whose origin is never
+    /// the shell's. No desktop event may go into it, none may wait for it, and
+    /// the compositor's reload still has to reach the engine — otherwise the
+    /// shell is stranded on that page, because the reload is sent exactly once.
+    #[test]
+    fn a_reload_recovers_a_shell_showing_an_error_page() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Page.frameNavigated",
+                    "params": {"frame": {"id": "main", "url": "chrome-error://chromewebdata/"}},
+                }),
+            )
+            .expect("error page navigation");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("error page load");
+        assert!(!session.ready, "an error page is not the shell document");
+        assert!(!session.doc.guard.events_allowed());
+
+        // Nothing of the desktop's goes into it, and nothing waits for it.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"secret.clipboard"}"#.into())
+            .expect("dropped at the door");
+        assert!(cdp.sent.is_empty());
+        assert!(
+            session.queued.is_empty(),
+            "an error page is not a document to queue for"
+        );
+
+        // The reload is the way back, and it is not page data: the origin gate
+        // must not hold it.
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"shell.reload"}"#.into())
+            .expect("reload");
+        assert_eq!(
+            cdp.methods(),
+            ["Page.reload"],
+            "refusing the reload strands the shell on the error page"
+        );
+
+        // The reloaded document is the shell's own again, and what queued
+        // while it loaded reaches it.
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        assert!(!session.ready, "a committed navigation is not a load");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
+            .expect("queued for the reloaded document");
+        assert_eq!(session.queued.len(), 1);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(r#"{"type":"view.added"}"#)]
         );
     }
 }

@@ -6,6 +6,14 @@
 // loaded so nothing emitted during startup is missed. If the page never loads
 // or reloads slowly, the queue cannot grow without bound, so past the limit
 // the oldest event is dropped and counted.
+//
+// Delivery takes one event at a time (`pop`) and only forgets it once the
+// document has taken it, so a delivery that fails part-way — an evaluate the
+// browser refused because the session went away, a reload landing while the
+// queue drains — can put the event back with `requeue` instead of shedding it.
+// `drain` still exists for callers that cannot fail mid-loop, but it is not the
+// delivery primitive: breaking out of its iterator removes everything it had
+// not yielded yet, which is how a reload used to strand the queued tail.
 
 use std::collections::vec_deque::Drain;
 use std::collections::VecDeque;
@@ -68,7 +76,41 @@ impl EventQueue {
         std::mem::take(&mut self.dropped)
     }
 
+    /// Take the next event in arrival order.
+    ///
+    /// The delivery primitive: the event leaves the queue, the document is
+    /// handed it, and only a delivery that succeeded drops it. A delivery that
+    /// failed puts it back with [`Self::requeue`], so the events behind it stay
+    /// behind it and nothing is shed by an attempt that did not happen.
+    pub fn pop(&mut self) -> Option<String> {
+        self.items.pop_front()
+    }
+
+    /// Put an event back at the front, after its delivery failed.
+    ///
+    /// It goes ahead of anything that arrived while it was out, because it
+    /// arrived first and the document has still not seen it. A requeued event
+    /// was inside the bound a moment ago, so if the queue has filled since,
+    /// the newest arrival is the one shed — a retry must not cost the event
+    /// that has been waiting longest.
+    pub fn requeue(&mut self, item: String) {
+        if self.limit == 0 {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        if self.items.len() >= self.limit {
+            self.items.pop_back();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.items.push_front(item);
+    }
+
     /// Drain all queued events in arrival order.
+    ///
+    /// Only for callers whose delivery cannot fail part-way: a `Drain` that is
+    /// dropped, or broken out of, still removes everything it had not yielded.
+    /// Anything that can fail mid-loop takes [`Self::pop`] and requeues what
+    /// was not delivered.
     pub fn drain(&mut self) -> Drain<'_, String> {
         self.items.drain(..)
     }
@@ -151,5 +193,83 @@ mod tests {
         assert!(queue.push("a".into()));
         assert!(queue.is_empty());
         assert_eq!(queue.take_dropped(), 1);
+    }
+
+    /// The delivery primitive: one event out at a time, oldest first.
+    ///
+    /// This is what a document that is loading needs, because the load may
+    /// finish at any point in the middle of the queue and the events it did not
+    /// take must still be there afterwards.
+    #[test]
+    fn events_queued_while_the_page_loads_are_taken_oldest_first() {
+        let mut queue = EventQueue::new(4);
+        for event in ["view.added", "view.focused", "output.layout"] {
+            queue.push(event.into());
+        }
+
+        assert_eq!(queue.pop().as_deref(), Some("view.added"));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop().as_deref(), Some("view.focused"));
+        assert_eq!(queue.pop().as_deref(), Some("output.layout"));
+        assert_eq!(queue.pop(), None, "an empty queue pops nothing");
+        assert!(queue.is_empty());
+        assert_eq!(queue.take_dropped(), 0);
+    }
+
+    /// A delivery that failed puts its event back ahead of everything that is
+    /// still waiting, and nothing is counted as dropped.
+    #[test]
+    fn a_requeued_event_keeps_its_place_and_is_not_a_drop() {
+        let mut queue = EventQueue::new(4);
+        queue.push("first".into());
+        queue.push("second".into());
+
+        let taken = queue.pop().expect("the first event");
+        assert_eq!(taken, "first");
+        queue.push("third".into());
+        queue.requeue(taken);
+
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.take_dropped(), 0, "a retry is not a shed event");
+        let order: Vec<String> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(order, ["first", "second", "third"]);
+    }
+
+    /// A requeue into a full queue sheds the newest arrival, not the retried
+    /// event that has been waiting longest.
+    #[test]
+    fn a_requeue_into_a_full_queue_sheds_the_newest_arrival() {
+        let mut queue = EventQueue::new(2);
+        queue.push("oldest".into());
+        queue.push("middle".into());
+
+        let taken = queue.pop().expect("the oldest event");
+        queue.push("newest".into());
+        queue.requeue(taken);
+
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.take_dropped(), 1);
+        let order: Vec<String> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(order, ["oldest", "middle"]);
+    }
+
+    /// The footgun that made `drain` unusable as a delivery primitive: an
+    /// iterator broken out of part-way removes what it had not yielded.
+    ///
+    /// Pinned rather than fixed — the behaviour is `VecDeque`'s — so the doc
+    /// comment on `drain` keeps saying what it costs and the delivery path
+    /// keeps using `pop` + `requeue`.
+    #[test]
+    fn an_abandoned_drain_loses_the_events_it_had_not_yielded() {
+        let mut queue = EventQueue::new(4);
+        for event in ["a", "b", "c"] {
+            queue.push(event.into());
+        }
+
+        {
+            let mut drained = queue.drain();
+            assert_eq!(drained.next().as_deref(), Some("a"));
+        }
+        assert!(queue.is_empty());
     }
 }

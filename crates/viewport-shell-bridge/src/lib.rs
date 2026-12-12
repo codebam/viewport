@@ -374,18 +374,27 @@ where
 /// every other line is destined for the page unexamined, and parsing them all
 /// to recognise one would mean a shell process rejecting messages the page
 /// would have understood.
+///
+/// The line must be a JSON object before its `type` is even read: a struct
+/// deserialises from a JSON sequence too, so `["shell.reload"]` would otherwise
+/// match. Nothing legitimate sends that, but the reload check runs ahead of the
+/// origin gate in the DevTools backends (`cdp::CdpSession`), where a line
+/// mistaken for the reload is a line that never reaches the page — so the shape
+/// is pinned rather than assumed.
 pub fn is_reload(json: &str) -> bool {
     #[derive(serde::Deserialize)]
     struct Typed<'a> {
         #[serde(rename = "type")]
         kind: &'a str,
     }
-    matches!(
-        serde_json::from_str::<Typed>(json),
-        Ok(Typed {
-            kind: "shell.reload"
-        })
-    )
+    let object = json.trim_start().starts_with('{');
+    object
+        && matches!(
+            serde_json::from_str::<Typed>(json),
+            Ok(Typed {
+                kind: "shell.reload"
+            })
+        )
 }
 
 #[cfg(test)]
@@ -585,6 +594,28 @@ mod tests {
         // Everything else goes to the page untouched, including what this
         // cannot parse at all.
         assert!(!is_reload("not json"));
+    }
+
+    /// The reload is recognised on its own top-level `type`, so the check can
+    /// run ahead of the origin gate: no page data can wear its shape, and a
+    /// compositor event that merely carries a nested reload is still page data.
+    #[test]
+    fn a_reload_is_matched_only_at_the_top_level() {
+        // Unknown fields are fine — the compositor's own encoder may add them.
+        assert!(is_reload(r#"{"type":"shell.reload","seq":7}"#));
+        assert!(is_reload(r#"  {"type":"shell.reload"}  "#));
+
+        // A nested key is not this event: only the top-level `type` counts.
+        assert!(!is_reload(
+            r#"{"type":"config","data":{"type":"shell.reload"}}"#
+        ));
+        assert!(!is_reload(r#"{"type":"view.added","kind":"shell.reload"}"#));
+        // A struct also deserialises from a JSON sequence, which is why the
+        // wire object is checked before the struct is: an array is not the
+        // event, whatever its one element says.
+        assert!(!is_reload(r#"["shell.reload"]"#));
+        assert!(!is_reload(r#""shell.reload""#));
+        assert!(!is_reload(r#"{"type":1}"#));
     }
 
     /// A panic in `on_line` — the engine's forwarding closure — must not cost
