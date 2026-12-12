@@ -180,6 +180,13 @@ impl ViewportState {
         if !self.shell_clients.is_empty() {
             self.notify(&viewport_ipc::Event::ShellReload);
         }
+        // The page that was going to answer the placement deadline is being
+        // replaced, and the new one has not loaded yet. Re-arm, so the windows
+        // it still owes a rectangle get a fresh timeout: the deadline armed
+        // against the old page would otherwise expire while the new one is
+        // still booting, and a healthy reload would be answered with the
+        // fallback layout. See `ViewportState::arm_watchdog`.
+        self.arm_watchdog();
     }
 
     /// Watch the directories the shell was loaded from, and reload on a change.
