@@ -6,6 +6,13 @@
 // preserves processes — it preserves *places*. The shell writes down its own
 // tree with each window replaced by the application that was in it, and this
 // hands the text back unread.
+//
+// Unread, but not unchecked. The layout model belongs to the shell, so
+// nothing here parses it into its parts, but a *complete JSON object* is the
+// one thing every version of that format has in common and the one thing a
+// half-finished write cannot fake. [`check_layout`] is the boundary: a blob
+// that is not one is never written over a good layout and is never handed
+// back as one.
 
 use std::path::{Path, PathBuf};
 
@@ -53,19 +60,31 @@ fn create_state_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-pub fn save(state: &str) {
-    if state.len() > MAX_SESSION_BYTES {
-        tracing::warn!(
-            "refusing to save a {} byte layout to session state (limit {MAX_SESSION_BYTES} bytes)",
-            state.len()
-        );
-        return;
+/// Whether a blob is a layout the shell could restore.
+///
+/// Three refusals, and each one is a desktop that would otherwise come back
+/// empty with the previous arrangement already overwritten:
+///
+///   * empty — a client that had nothing to say, or a page torn down before
+///     it wrote anything. Not a layout, and writing it is a truncated file.
+///   * not JSON — a write that was cut off halfway, a bit of hand editing
+///     that went wrong, a disk that returned rubbish. `serde_json` rejects a
+///     truncated document at the cut, which is exactly the check wanted.
+///   * JSON that is not an object — `null`, `[]`, `"layout"`. The restore
+///     path reads `version` and `workspaces` off the top level, so anything
+///     else is a document from something that is not this format.
+///
+/// What it does *not* do is look inside. Keys this version has never heard of
+/// are the next version's, and they survive a rewrite untouched because the
+/// bytes are written back exactly as they arrived.
+fn check_layout(state: &str) -> Result<(), String> {
+    if state.trim().is_empty() {
+        return Err("the state is empty".to_owned());
     }
-    let Some(path) = path() else {
-        return;
-    };
-    if let Err(e) = save_at(&path, state) {
-        tracing::error!("saving layout to {}: {e}", path.display());
+    match serde_json::from_str::<serde_json::Value>(state) {
+        Ok(serde_json::Value::Object(_)) => Ok(()),
+        Ok(_) => Err("the state is not a JSON object".to_owned()),
+        Err(e) => Err(format!("the state is not complete JSON: {e}")),
     }
 }
 
@@ -78,11 +97,33 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Write `state` to `path`, replacing whatever was there or keeping it.
+pub fn save(state: &str) {
+    if state.len() > MAX_SESSION_BYTES {
+        tracing::warn!(
+            "refusing to save a {} byte layout to session state (limit {MAX_SESSION_BYTES} bytes)",
+            state.len()
+        );
+        return;
+    }
+    let Some(path) = path() else {
+        return;
+    };
+    if let Err(e) = save_at(&path, state) {
+        tracing::error!(
+            "saving layout to {}: {e}; the previous layout is kept",
+            path.display()
+        );
+    }
+}
+
+/// Validate `state` and write it to `path`, replacing whatever was there or
+/// keeping it.
 ///
 /// The bound is restated here rather than only in [`save`]: this is the layer
 /// that touches the disk, and a second caller (a test, a future path) must not
-/// be able to write an unbounded page-supplied string past it.
+/// be able to write an unbounded page-supplied string past it. The shape is
+/// checked here for the same reason — an empty or truncated blob is not a
+/// layout, and the file it would replace is the last good one.
 ///
 /// The state is staged beside the file and renamed over it, rather than
 /// written in place. `fs::write` truncates first, so a crash or a full disk
@@ -98,6 +139,27 @@ fn save_at(path: &Path, state: &str) -> std::io::Result<()> {
             "larger than the session-state cap",
         ));
     }
+    check_layout(state)
+        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
+
+    // A directory, a FIFO or a symbolic link where the file should be does not
+    // get replaced. `load` already refuses to follow a link at this path, so
+    // replacing one here would be the same decision made the other way round:
+    // a `session.json` some dotfile manager owns would be quietly turned into
+    // a compositor-owned regular file the first time a window moved. Refusing
+    // is the direction that loses nothing.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace something that is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     publish(path, |file| {
         use std::io::Write as _;
         file.write_all(state.as_bytes())
@@ -164,6 +226,7 @@ fn write_durable(
 /// does not, and the difference is invisible in a screenshot. Either way the
 /// compositor comes up with an empty layout rather than failing: a broken
 /// save is not worth a desktop that does not start.
+///
 /// Read at most [`MAX_SESSION_BYTES`] from a regular file, without following
 /// a symlink at the final component.
 ///
@@ -214,16 +277,29 @@ pub fn load() -> String {
     load_at(&path)
 }
 
-/// The stored layout at an explicit path, or an empty string.
+/// The stored layout at an explicit path, or an empty string when there is not
+/// a usable one.
 ///
 /// Split from [`load`] so the startup read can be exercised against a file the
 /// test made rather than the user's real state directory.
+///
+/// A stored blob that fails [`check_layout`] is ignored rather than returned:
+/// it is not something the shell can restore, and handing it back would make
+/// the compositor's log claim a restore that did not happen. The file is left
+/// where it is, because a corrupt layout is the one piece of evidence for why
+/// the desktop came back empty.
 fn load_at(path: &Path) -> String {
     match read_bounded(path) {
-        Ok(contents) => {
-            tracing::info!("restoring layout from {}", path.display());
-            contents
-        }
+        Ok(contents) => match check_layout(&contents) {
+            Ok(()) => {
+                tracing::info!("restoring layout from {}", path.display());
+                contents
+            }
+            Err(reason) => {
+                tracing::warn!("ignoring the saved layout at {}: {reason}", path.display());
+                String::new()
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!("no saved layout at {}", path.display());
             String::new()
@@ -254,23 +330,27 @@ mod tests {
         dir
     }
 
-    /// The saved text is what comes back, byte for byte, including the empty
-    /// layout — and a session that was never written reads as empty rather than
-    /// as a failure, because that is the ordinary first run.
+    /// A scratch directory for one recovery test: the state file is shared by
+    /// definition, so a test that used the real one would be racing every
+    /// other test in the binary.
+    fn scratch(tag: &str) -> PathBuf {
+        scratch_dir(&format!("recovery-{tag}"))
+    }
+
+    /// The saved text is what comes back, byte for byte. A session that was
+    /// never written reads as empty rather than as a failure, because that is
+    /// the ordinary first run; an *empty blob* is a different thing, and is
+    /// refused rather than stored — see
+    /// `session_recovery_refuses_an_empty_layout`.
     #[test]
-    fn an_empty_session_round_trips_and_a_missing_one_reads_as_empty() {
+    fn a_saved_layout_round_trips_and_a_missing_one_reads_as_empty() {
         let dir = scratch_dir("round-trip");
         let path = dir.join("session.json");
 
         assert_eq!(load_at(&path), "", "a missing session is an empty one");
 
-        // An empty layout is a layout: it must survive the save/load pair as
-        // itself, not turn into the missing-file case or be refused.
-        save_at(&path, "").expect("an empty session");
-        assert_eq!(load_at(&path), "");
-
-        // And a real payload comes back unchanged: the shell's own whitespace
-        // and the multibyte titles it writes, with no added trailing newline.
+        // A real payload comes back unchanged: the shell's own whitespace and
+        // the multibyte titles it writes, with no added trailing newline.
         let layout = r#"{"version":1,"workspaces":{"3":{"type":"leaf","app":"firefox — ünïcode","weight":0.5}}}"#;
         save_at(&path, layout).expect("a layout");
         assert_eq!(load_at(&path), layout);
@@ -392,6 +472,243 @@ mod tests {
             read_bounded(&oversized).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData,
             "a file past the cap must be refused before its contents are read"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A layout the shell could actually restore, used by the recovery tests
+    /// below.
+    const LAYOUT: &str = r#"{"version":1,"workspaces":{"1":{"type":"split","children":[]}}}"#;
+
+    /// A document cut off in the middle of the write is not a layout, and
+    /// saving one must not overwrite the layout that is still on disk.
+    ///
+    /// This is the failure the temp-and-rename exists for, caught one step
+    /// earlier: the *blob itself* can arrive truncated — a client that died
+    /// mid-send, a page torn down between serialising and sending — and
+    /// writing it over a good file leaves a desktop that comes back empty
+    /// with the previous arrangement already gone.
+    #[test]
+    fn session_recovery_refuses_a_truncated_layout() {
+        let dir = scratch("truncated");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        let truncated = &LAYOUT[..LAYOUT.len() / 2];
+        let err = save_at(&file, truncated).expect_err("half a layout is not one");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "a truncated document is refused as input, not written"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the previous layout"),
+            LAYOUT,
+            "the last good layout survives a refused save"
+        );
+        assert_eq!(load_at(&file), LAYOUT);
+        assert!(
+            !temp_path(&file).exists(),
+            "a refused save leaves no temp behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty blob is the same failure with nothing in it: a client with
+    /// nothing to say, or a page that was torn down before it said anything.
+    #[test]
+    fn session_recovery_refuses_an_empty_layout() {
+        let dir = scratch("empty");
+        let file = dir.join("session.json");
+
+        // Nothing has been saved yet: a refused save does not create the file.
+        assert!(save_at(&file, "").is_err());
+        assert!(!file.exists(), "an empty state must not create the file");
+
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+        // Whitespace is empty too, and so is a blob that is only a newline —
+        // exactly what a save raced by a shutdown can produce.
+        for empty in ["", "   ", "\n"] {
+            assert!(save_at(&file, empty).is_err(), "{empty:?} is not a layout");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the previous layout"),
+            LAYOUT
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Valid JSON that is not an object is still not this format. The restore
+    /// path reads `version` and `workspaces` off the top level, so a `null` or
+    /// an array is a document from something else — and saving one would put
+    /// the session file in a state no shell can restore from.
+    #[test]
+    fn session_recovery_refuses_json_that_is_not_an_object() {
+        let dir = scratch("non-object");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        for blob in ["null", "[]", "[1,2]", "\"layout\"", "1"] {
+            let err = save_at(&file, blob).expect_err(blob);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{blob}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the previous layout"),
+            LAYOUT
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Keys this version has never heard of are the next version's, and a save
+    /// puts the bytes back exactly as they arrived: no re-serialisation, no
+    /// key ordering, no dropped fields.
+    #[test]
+    fn session_recovery_keeps_unknown_keys_on_rewrite() {
+        let dir = scratch("unknown-keys");
+        let file = dir.join("session.json");
+        // Deliberately not the shape this version would write: an extra
+        // top-level key, a nested object it knows nothing about, and spacing
+        // serde would not choose.
+        let blob = "{\n  \"version\": 1,\n  \"from_the_future\": {\"a\": [1, 2]},\n  \"workspaces\": {}\n}";
+
+        save_at(&file, blob).expect("a forward-compatible layout saves");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the saved layout"),
+            blob,
+            "the document is stored verbatim, unknown keys and all"
+        );
+        assert_eq!(load_at(&file), blob);
+
+        // And a second save of what was loaded changes nothing.
+        let loaded = load_at(&file);
+        save_at(&file, &loaded).expect("a load-save round trip");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the layout after a rewrite"),
+            blob,
+            "a rewrite must not drop or reorder the keys it does not understand"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Something that is not a regular file where the session should be is
+    /// refused, not replaced. A directory is the case a crash or a mistaken
+    /// `mkdir` produces; a symbolic link is the case a dotfile manager owns.
+    #[test]
+    fn session_recovery_refuses_a_directory_where_the_file_goes() {
+        let dir = scratch("directory");
+        let file = dir.join("session.json");
+        std::fs::create_dir(&file).expect("a directory in the file's place");
+        std::fs::write(file.join("keep"), b"not a layout").expect("its contents");
+
+        let err = save_at(&file, LAYOUT).expect_err("a directory is not overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        assert!(file.is_dir(), "the directory must still be there");
+        assert_eq!(
+            std::fs::read(file.join("keep")).expect("its contents"),
+            b"not a layout",
+            "nothing inside it is touched"
+        );
+        assert!(
+            !temp_path(&file).exists(),
+            "a refused save leaves no temp behind"
+        );
+
+        // And a read of it is "no saved layout", not a startup failure: a
+        // compositor that cannot read its state still has to come up.
+        assert_eq!(load_at(&file), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_recovery_does_not_replace_a_symlinked_state() {
+        let dir = scratch("symlink");
+        let target = dir.join("managed.json");
+        std::fs::write(&target, LAYOUT).expect("the managed file");
+        let file = dir.join("session.json");
+        std::os::unix::fs::symlink(&target, &file).expect("a managed symlink");
+
+        let err = save_at(&file, LAYOUT).expect_err("a symlink is not replaced");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            file.symlink_metadata()
+                .expect("the link")
+                .file_type()
+                .is_symlink(),
+            "the link itself is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the target"),
+            LAYOUT,
+            "and so is what it points at"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save killed between writing its temp and renaming it leaves the old
+    /// layout in charge, and the next save starts again rather than appending
+    /// to the half-written one.
+    #[test]
+    fn session_recovery_survives_an_interrupted_rename() {
+        let dir = scratch("interrupted");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        // What a crash between `write_durable` and `rename` leaves behind: a
+        // temp that is complete, and a temp that is not. Neither may be
+        // mistaken for the session.
+        let temp = temp_path(&file);
+        std::fs::write(&temp, &LAYOUT[..LAYOUT.len() / 2]).expect("a half-written temp");
+        assert_eq!(
+            load_at(&file),
+            LAYOUT,
+            "the real file wins over a half-written temp"
+        );
+
+        let next = r#"{"version":1,"workspaces":{}}"#;
+        save_at(&file, next).expect("the save after an interrupted one");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the saved layout"),
+            next
+        );
+        assert!(!temp.exists(), "the stale temp is replaced, not left");
+
+        // A temp that is itself a complete layout is still not the session:
+        // it was never renamed, so it was never announced.
+        std::fs::write(&temp, LAYOUT).expect("a complete temp from a crashed save");
+        assert_eq!(load_at(&file), next, "an un-renamed temp is not loaded");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write that cannot be finished leaves the destination alone: the
+    /// failure is reported, and what was there before is what is there after.
+    #[test]
+    fn session_recovery_keeps_the_old_layout_when_the_write_fails() {
+        let dir = scratch("write-fails");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        // A temp that cannot be replaced by the staging file, which is the
+        // shape a read-only or full state directory takes from here.
+        std::fs::create_dir(temp_path(&file)).expect("a temp that cannot be written");
+
+        assert!(
+            save_at(&file, r#"{"version":1,"workspaces":{}}"#).is_err(),
+            "a save that cannot stage its temp fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the previous layout"),
+            LAYOUT,
+            "a failed save never touches the destination"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
