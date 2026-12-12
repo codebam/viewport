@@ -64,27 +64,62 @@ pub fn save(state: &str) {
     let Some(path) = path() else {
         return;
     };
-    // Beside the file and renamed over it, rather than written in place.
-    // `fs::write` truncates first, so a crash or a full disk between that and
-    // the last byte destroys the last good layout in the act of saving a bad
-    // one — which is exactly when the old layout is most wanted. A rename
-    // within a directory is atomic, so `path` is always either the old layout
-    // or the new one, never half of each.
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let temp = path.with_file_name(name);
-
-    let written = write_durable(&temp, state).and_then(|()| std::fs::rename(&temp, &path));
-    if let Err(e) = written {
+    if let Err(e) = save_at(&path, state) {
         tracing::error!("saving layout to {}: {e}", path.display());
-        // Not left behind: the next save writes it again anyway, and a stale
-        // half-layout sitting in the state directory is one more thing to
-        // wonder about later.
-        let _ = std::fs::remove_file(&temp);
     }
 }
 
-/// Write `state` to a file that did not exist, all the way out to the disk.
+/// The name `state` is staged under before the rename. Fixed rather than
+/// unique-per-save: saves are serialised on the compositor's own thread, and a
+/// leftover from a save that died is found and replaced by the next one.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Write `state` to `path`, replacing whatever was there or keeping it.
+///
+/// The bound is restated here rather than only in [`save`]: this is the layer
+/// that touches the disk, and a second caller (a test, a future path) must not
+/// be able to write an unbounded page-supplied string past it.
+///
+/// The state is staged beside the file and renamed over it, rather than
+/// written in place. `fs::write` truncates first, so a crash or a full disk
+/// between that and the last byte destroys the last good layout in the act of
+/// saving a bad one — which is exactly when the old layout is most wanted. A
+/// rename within a directory is atomic, so `path` is always either the old
+/// layout or the new one, never half of each, and a save that fails part way
+/// leaves the previous one in place.
+fn save_at(path: &Path, state: &str) -> std::io::Result<()> {
+    if state.len() > MAX_SESSION_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "larger than the session-state cap",
+        ));
+    }
+    publish(path, |file| {
+        use std::io::Write as _;
+        file.write_all(state.as_bytes())
+    })
+}
+
+/// Stage `fill`'s output at the temp name and rename it into place, cleaning
+/// the temp up on any failure so a half-layout is never left in the state
+/// directory for the next save to wonder about.
+fn publish(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let temp = temp_path(path);
+    let staged = write_durable(&temp, fill).and_then(|()| std::fs::rename(&temp, path));
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    staged
+}
+
+/// Write a file that did not exist, all the way out to the disk.
 ///
 /// Fail-if-exists rather than truncate: a temp left by a save that died
 /// mid-write is removed and replaced rather than appended into. `sync_all`
@@ -92,15 +127,21 @@ pub fn save(state: &str) {
 /// orders the name change against this process's writes, but without the sync
 /// the data can still be in page cache when it lands, so a power cut after a
 /// *successful* save could leave the layout file renaming onto nothing.
-fn write_durable(path: &std::path::Path, state: &str) -> std::io::Result<()> {
+///
+/// `fill` is where the caller's bytes go; it is split out so the write itself
+/// can be made to fail part way in a test, which is the case the rename
+/// discipline exists for.
+fn write_durable(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let _ = std::fs::remove_file(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(path)?;
-    use std::io::Write as _;
-    file.write_all(state.as_bytes())?;
+    fill(&mut file)?;
     file.sync_all()?;
     drop(file);
     // And the directory entry too, best effort: ext4 and its kin journal
@@ -170,7 +211,15 @@ pub fn load() -> String {
     let Some(path) = path() else {
         return String::new();
     };
-    match read_bounded(&path) {
+    load_at(&path)
+}
+
+/// The stored layout at an explicit path, or an empty string.
+///
+/// Split from [`load`] so the startup read can be exercised against a file the
+/// test made rather than the user's real state directory.
+fn load_at(path: &Path) -> String {
+    match read_bounded(path) {
         Ok(contents) => {
             tracing::info!("restoring layout from {}", path.display());
             contents
@@ -189,6 +238,120 @@ pub fn load() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory of this test's own under the temporary directory, unique per
+    /// call so the tests can run in parallel.
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "viewport-session-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        dir
+    }
+
+    /// The saved text is what comes back, byte for byte, including the empty
+    /// layout — and a session that was never written reads as empty rather than
+    /// as a failure, because that is the ordinary first run.
+    #[test]
+    fn an_empty_session_round_trips_and_a_missing_one_reads_as_empty() {
+        let dir = scratch_dir("round-trip");
+        let path = dir.join("session.json");
+
+        assert_eq!(load_at(&path), "", "a missing session is an empty one");
+
+        // An empty layout is a layout: it must survive the save/load pair as
+        // itself, not turn into the missing-file case or be refused.
+        save_at(&path, "").expect("an empty session");
+        assert_eq!(load_at(&path), "");
+
+        // And a real payload comes back unchanged: the shell's own whitespace
+        // and the multibyte titles it writes, with no added trailing newline.
+        let layout = r#"{"version":1,"workspaces":{"3":{"type":"leaf","app":"firefox — ünïcode","weight":0.5}}}"#;
+        save_at(&path, layout).expect("a layout");
+        assert_eq!(load_at(&path), layout);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reason the layout is staged and renamed: a save that dies part way
+    /// through — a full disk, a killed process — must leave the previous layout
+    /// exactly as it was, and no half-written fragment behind.
+    #[test]
+    fn a_save_that_dies_mid_write_keeps_the_previous_session() {
+        let dir = scratch_dir("mid-write");
+        let path = dir.join("session.json");
+        let previous = r#"{"version":1,"workspaces":{"3":{"type":"leaf","app":"old"}}}"#;
+        save_at(&path, previous).expect("the previous session");
+
+        let failed = publish(&path, |file| {
+            use std::io::Write as _;
+            // Some of the new layout lands, then the disk fills.
+            file.write_all(b"{\"version\":1,\"workspaces\":{\"3\"")?;
+            Err(std::io::Error::other("no space left on device"))
+        });
+        assert!(failed.is_err(), "the failed save must be reported");
+        assert_eq!(
+            load_at(&path),
+            previous,
+            "the last good layout must survive a save that failed mid-write"
+        );
+        assert!(
+            !temp_path(&path).exists(),
+            "the half-written stage must not be left in the state directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temp file left by a save that was killed rather than failing is
+    /// replaced on the next save, never appended into: the file being created
+    /// fresh is what keeps a dead save's fragment out of the new layout.
+    #[test]
+    fn a_stale_temp_from_a_dead_save_is_replaced_not_appended_to() {
+        let dir = scratch_dir("stale-temp");
+        let path = dir.join("session.json");
+        save_at(&path, r#"{"version":1}"#).expect("a session");
+
+        let temp = temp_path(&path);
+        std::fs::write(
+            &temp,
+            b"{\"version\":1,\"workspaces\":{\"3\":{\"type\":\"lea",
+        )
+        .expect("a fragment from a save that died");
+
+        let layout = r#"{"version":1,"workspaces":{}}"#;
+        save_at(&path, layout).expect("a save over a dead save's stage");
+        assert_eq!(load_at(&path), layout);
+        assert!(
+            !temp.exists(),
+            "the replaced stage is gone after the rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap is enforced where the write happens, so an oversized layout
+    /// cannot replace a good one even through a caller that skipped [`save`]'s
+    /// own check.
+    #[test]
+    fn a_session_past_the_cap_is_refused_without_touching_the_stored_one() {
+        let dir = scratch_dir("cap");
+        let path = dir.join("session.json");
+        save_at(&path, r#"{"version":1}"#).expect("a session");
+
+        let oversized = "x".repeat(MAX_SESSION_BYTES + 1);
+        let err = save_at(&path, &oversized).expect_err("a layout past the cap");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(load_at(&path), r#"{"version":1}"#);
+        assert!(!temp_path(&path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The startup read is bounded and refuses a symlink at the final path.
     /// Both are security boundaries: the state directory is private, but another
