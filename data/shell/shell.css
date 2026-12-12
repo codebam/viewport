@@ -2948,6 +2948,13 @@ html.no-tutorial .empty .tutorial { display: none; }
 .notification-centre-dialog :focus-visible,
 .power-dialog :focus-visible,
 .radio-dialog :focus-visible,
+.settings-dialog :focus-visible,
+#calendar :focus-visible,
+#osk .osk-key:focus-visible,
+#lock .lock-unlock:focus-visible,
+#lock .lock-keyboard:focus-visible,
+#lock .lock-input:focus-visible,
+#anr .screencast-dialog :focus-visible,
 #tray-menu :focus-visible {
   outline: 2px solid var(--border-focus);
   outline-offset: -2px;
@@ -2960,6 +2967,8 @@ html.no-tutorial .empty .tutorial { display: none; }
 .notification-centre-dialog:focus,
 .power-dialog:focus,
 .radio-dialog:focus,
+.settings-dialog:focus,
+#calendar:focus,
 #tray-menu:focus { outline: none; }
 
 /* The ring does not animate. Everything else in this file that changes on a

@@ -430,6 +430,15 @@ function showAnrDialog(message) {
 
   const dialog = document.createElement('div');
   dialog.className = 'screencast-dialog';
+  /* The compositor owns the screen-share chooser's keys, but this dialog is
+     the shell's own question and its rows are click-only divs — so it takes
+     the keyboard like every other picker here, with arrows and Enter over
+     its two rows and the first one lit. Wait is the safe answer and therefore
+     the first one: the selection opens where doing nothing would land. */
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-label', 'Window not responding');
+  keyNavOpen('anr');
 
   const title = document.createElement('div');
   title.className = 'screencast-title';
@@ -447,6 +456,7 @@ function showAnrDialog(message) {
   for (const [action, label] of [['wait', 'Wait'], ['quit', 'Force Quit']]) {
     const row = document.createElement('div');
     row.className = 'screencast-source';
+    keyNavRowEl(row, label);
     const labelEl = document.createElement('div');
     labelEl.className = 'screencast-label';
     labelEl.textContent = label;
@@ -460,6 +470,15 @@ function showAnrDialog(message) {
   dialog.append(list);
 
   anrEl.append(dialog);
+  /* Escape is Wait: it is the answer doing nothing gives, and the only way
+     out of this dialog that does not force-quit a program somebody may only
+     have paused. */
+  bindKeyNav('anr', dialog, {
+    dismiss: () => {
+      send({ type: 'view.anr_resolve', id: anrId, action: 'wait' });
+      hideAnrDialog(anrId);
+    },
+  });
   setOverlay('anr', dialog);
 }
 
@@ -471,4 +490,5 @@ function hideAnrDialog(id) {
   anrEl.hidden = true;
   anrEl.replaceChildren();
   setOverlay('anr', null);
+  keyNavClose('anr');
 }

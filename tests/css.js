@@ -36,7 +36,7 @@
  * anything else matches nothing rather than being ignored, so an unsupported
  * construct shows up as a failing assertion instead of as a rule that silently
  * stopped being consulted. */
-const PSEUDO_CLASSES = new Set(['root', 'hover', 'empty']);
+const PSEUDO_CLASSES = new Set(['root', 'hover', 'empty', 'focus', 'focus-visible']);
 const PSEUDO_ELEMENTS = new Set(['before', 'after']);
 
 const BORDER_STYLES = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid',
@@ -360,6 +360,13 @@ function matchCompound(compound, el, subject, ctx) {
      * :hover is therefore never true, which is why `.thumb:hover .window`
      * would have to be asked for by hovering the thumb itself. */
     if (name === 'hover' && !(ctx.hover === el)) return false;
+    /* Focus is the same kind of caller-asserted state as hover: `ctx.focus`
+     * names the element the keyboard is on, and `:focus-visible` is that
+     * element reached by keyboard, which is what every ring in this file is
+     * for. Without this a `:focus-visible` rule would parse and then match
+     * nothing, so the ring could be deleted and no assertion would notice. */
+    if ((name === 'focus' || name === 'focus-visible')
+      && !(ctx.focus === el || el._focused === true)) return false;
     if (name === 'empty' &&
         ((el.children ?? []).length > 0 || (el.textContent ?? '') !== '')) {
       return false;
@@ -442,6 +449,7 @@ class Sheet {
       root: options.root ?? this.root,
       pseudo: options.pseudo ?? null,
       hover: options.hover === true ? el : null,
+      focus: options.focus === true ? el : null,
       media: options.media ?? [],
     };
 
