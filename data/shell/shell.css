@@ -730,6 +730,15 @@ html.behind .desktop {
 }
 .power-row:hover { background: var(--fill-hover); }
 .power-row.active { color: var(--accent); }
+/* The profile name and its one-line meaning, stacked: the name is the choice
+   and stays at full strength; the sentence under it is the explanation and
+   takes the muted colour everything secondary in this picker already wears. */
+.power-label { display: block; }
+.power-detail { display: block; color: var(--muted); font-size: .8rem; }
+/* How long the battery is reckoned to last, said once over the separator:
+   a fact about the battery, not about any row, and muted for the same reason
+   the detail is — it is context for the choice, not the choice. */
+.power-time { padding: .35rem .7rem 0; color: var(--muted); font-size: .8rem; }
 .power-empty { padding: 1rem; color: var(--muted); text-align: center; }
 .power-sep { height: 1px; margin: .3rem 0; background: var(--border); }
 /* The rows that end the machine — power off, reboot, quit — not the one that
