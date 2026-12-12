@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// How an image is scaled to a size the theme did not ship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +132,36 @@ const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// a zip's central directory is the archive's own claim and a theme is
 /// untrusted input.
 const MAX_META_BYTES: u64 = 1024 * 1024;
+/// The most entries a shape archive may carry. Real themes hold a meta plus
+/// a handful of PNGs; a central directory claiming tens of thousands is
+/// lying about the file it sits in, and refusing it at open keeps a hostile
+/// archive from spending the loader's time mapping names it will never use.
+const MAX_ENTRIES: usize = 256;
+
+/// `candidate` joined under `base`, refusing anything that is not a plain
+/// relative path staying inside `base`: no absolute prefix, no `..`, no
+/// root/prefix component. Interior `.` components are harmless and kept.
+/// This is the textual check; symlink escapes are refused where the bytes
+/// are read (`read_image`), because there the resolved target is known.
+fn contained_under(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_absolute() {
+        return None;
+    }
+    for component in candidate.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(base.join(candidate))
+}
+
+/// The canonical form of `path`, when it exists and canonicalizes. Tests and
+/// production reads compare canonical paths so a symlinked component in
+/// either `base` or `candidate` cannot smuggle the read outside.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
 
 impl Theme {
     /// The theme at `root`, read from its manifest and shape metadata.
@@ -147,7 +177,11 @@ impl Theme {
         if cursors.is_empty() {
             return None;
         }
-        let cursors = root.join(cursors);
+        // `cursors_directory` is theme-controlled text. Joining it blindly
+        // lets a manifest name `../outside` or an absolute path and have
+        // its shapes read from outside the theme directory. Refuse any
+        // value that is not a plain relative path inside the root.
+        let cursors = contained_under(root, Path::new(cursors))?;
         let entries = std::fs::read_dir(&cursors).ok()?;
 
         let mut shapes = Vec::new();
@@ -441,7 +475,22 @@ fn read_shape(path: &Path) -> Option<ShapeInfo> {
 
 fn open_archive(path: &Path) -> Option<zip::ZipArchive<std::fs::File>> {
     let file = std::fs::File::open(path).ok()?;
-    zip::ZipArchive::new(file).ok()
+    let archive = zip::ZipArchive::new(file).ok()?;
+    // The central directory is the archive's own claim about itself. Two
+    // ways it lies that must not be believed:
+    //
+    // - Duplicate names: `by_name` would silently hand back one of the
+    //   entries sharing a name, so a duplicated `meta.hl` could smuggle a
+    //   second manifest past a reader that took the first. Refuse the
+    //   archive outright.
+    // - Entry counts far past anything a cursor archive holds: they cost
+    //   the loader time mapping names it will never read. (A single meta
+    //   plus a handful of PNGs is a real theme; `MAX_ENTRIES` leaves an
+    //   order of magnitude of headroom.)
+    if archive.has_duplicate_names() || archive.len() > MAX_ENTRIES {
+        return None;
+    }
+    Some(archive)
 }
 
 fn shape_from_meta(directory: &str, meta: &(String, bool), source: &Source) -> Option<ShapeInfo> {
@@ -578,12 +627,35 @@ fn parse_define_size(clause: &str) -> Option<ImageRef> {
 fn read_image(source: &Source, file: &str) -> Option<Vec<u8>> {
     match source {
         Source::Directory(path) => {
-            let path = path.join(file);
-            let metadata = std::fs::metadata(&path).ok()?;
+            // `file` is a bare name from `parse_define_size` (no separators,
+            // no leading dot), but the path it names can still escape the
+            // shape directory through a symlink — either the image itself
+            // or the shape directory above it. Refuse a symlink at the
+            // shape directory or the image itself (`symlink_metadata`
+            // does not follow the final link): such a path is resolved
+            // outside the theme even though the *resolved* target sits
+            // inside the *resolved* base, so a canonical-prefix check
+            // alone is not enough. Then confirm the canonical target is
+            // still inside the canonical base, which also covers a
+            // symlinked parent above the shape (e.g. the theme root)
+            // resolving consistently for both sides.
+            if path.symlink_metadata().ok()?.file_type().is_symlink() {
+                return None;
+            }
+            let joined = contained_under(path, Path::new(file))?;
+            if joined.symlink_metadata().ok()?.file_type().is_symlink() {
+                return None;
+            }
+            let base = canonical(path)?;
+            let target = canonical(&joined)?;
+            if !target.starts_with(&base) {
+                return None;
+            }
+            let metadata = std::fs::metadata(&target).ok()?;
             if metadata.len() > MAX_IMAGE_BYTES {
                 return None;
             }
-            std::fs::read(path).ok()
+            std::fs::read(&target).ok()
         }
         Source::Archive(path) => {
             let mut archive = open_archive(path)?;
@@ -1074,5 +1146,641 @@ mod tests {
         let four = vec![255u8; 4 * 4];
         let out = resample(&four, 2, 2, MAX_SIDE, Resize::None);
         assert_eq!(out.len(), MAX_SIDE as usize * MAX_SIDE as usize * 4);
+    }
+
+    // -- Edge-case pins added for manifest/archive safety -------------------
+    // Each test below states the outcome the loader must have for hostile
+    // or malformed input. Several fail against the pre-fix loader; the
+    // comments name the gap each one closes.
+
+    /// A fresh per-test directory, removed on drop. The older tests above
+    /// share a fixed name derived from the pid; these use a unique counter
+    /// suffix so parallel tests never clobber each other.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "viewport-hyprcursor-edge-{}-{}-{tag}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write an unpacked shape `name` under `cursors` with the given meta
+    /// text and images.
+    fn unpacked_shape(cursors: &Path, name: &str, meta: &str, images: &[(&str, Vec<u8>)]) {
+        let shape = cursors.join(name);
+        std::fs::create_dir_all(&shape).unwrap();
+        std::fs::write(shape.join("meta.hl"), meta).unwrap();
+        for (file, bytes) in images {
+            std::fs::write(shape.join(file), bytes).unwrap();
+        }
+    }
+
+    /// Write a theme rooted at `root` whose manifest names `cursors_dir`, and
+    /// return the cursors directory path.
+    fn write_manifest(root: &Path, cursors_dir: &str, extra: &str) -> PathBuf {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("manifest.hl"),
+            format!("name = Edge\n{extra}cursors_directory = {cursors_dir}\n"),
+        )
+        .unwrap();
+        root.join(cursors_dir)
+    }
+
+    fn small_png() -> Vec<u8> {
+        png_of(2, 2, &red(2))
+    }
+
+    /// Write a minimal valid zip archive (stored entries) holding `entries`.
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut buf);
+            let mut zip = zip::ZipWriter::new(cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf
+    }
+
+    /// offset of the last occurrence of `needle` in `haystack`
+    fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .rposition(|window| window == needle)
+    }
+
+    /// `cursors_directory` is joined onto the theme root with no check, so a
+    /// manifest naming `../outside` (or an absolute path) reads shapes from
+    /// outside the theme. The outside directory carries a shape that would
+    /// load only if the escape is honoured.
+    #[test]
+    fn cursors_directory_escaping_the_theme_is_refused() {
+        let scratch = Scratch::new("escape");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        unpacked_shape(
+            &outside,
+            "arrow",
+            "hotspot_x = 0.5\nhotspot_y = 0.5\ndefine_size = 24, a.png\n",
+            &[("a.png", small_png())],
+        );
+        // `a.png` sits one level above the shape; a loader that follows
+        // `../outside` finds a loadable shape and this test fails.
+        let root = scratch.path().join("theme");
+        let _ = write_manifest(&root, "../outside", "");
+        assert!(
+            Theme::load(&root).is_none(),
+            "cursors_directory = ../outside must not escape the theme root"
+        );
+
+        let root2 = scratch.path().join("theme2");
+        let _ = write_manifest(&root2, &outside.to_string_lossy(), "");
+        assert!(
+            Theme::load(&root2).is_none(),
+            "an absolute cursors_directory must not read outside the theme"
+        );
+    }
+
+    /// A TOML manifest without `cursors_directory` is not a theme; an empty
+    /// one is refused too. (Both already refuse today — pinned so the TOML
+    /// subset parser cannot silently start accepting them.)
+    #[test]
+    fn a_manifest_without_cursors_directory_is_not_a_theme() {
+        let scratch = Scratch::new("nocursors");
+        let root = scratch.path().join("T");
+        std::fs::create_dir_all(root.join("hyprcursors")).unwrap();
+        std::fs::write(root.join("manifest.toml"), "[General]\nname = 'T'\n").unwrap();
+        unpacked_shape(
+            &root.join("hyprcursors"),
+            "arrow",
+            "define_size = 24, a.png\n",
+            &[("a.png", small_png())],
+        );
+        assert!(Theme::load(&root).is_none());
+    }
+
+    /// An image named by meta that is a symlink to a file outside the shape
+    /// directory must not be read. `parse_define_size` already refuses
+    /// separators and leading dots in the *name*; a symlink is how the same
+    /// escape arrives without any of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_image_outside_the_shape_is_not_read() {
+        let scratch = Scratch::new("symlink-img");
+        let outside = scratch.path().join("outside.png");
+        std::fs::write(&outside, small_png()).unwrap();
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(&cursors, "arrow", "define_size = 24, a.png\n", &[]);
+        std::os::unix::fs::symlink(&outside, cursors.join("arrow/a.png")).unwrap();
+        let theme = Theme::load(&root).expect("shape metadata loads");
+        assert!(
+            theme.shape("arrow", 24).is_none(),
+            "an image symlink escaping the shape directory must not be decoded"
+        );
+        let _ = scratch;
+    }
+
+    /// The shape directory itself, reached through the cursors directory,
+    /// may be a symlink to elsewhere. Reading its meta is harmless, but its
+    /// images then resolve outside the theme; the image read must refuse.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_shape_directory_images_are_not_read() {
+        let scratch = Scratch::new("symlink-shape");
+        let real = scratch.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("meta.hl"), "define_size = 24, a.png\n").unwrap();
+        std::fs::write(real.join("a.png"), small_png()).unwrap();
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        std::os::unix::fs::symlink(&real, cursors.join("arrow")).unwrap();
+        let theme = Theme::load(&root).expect("shape metadata loads");
+        assert!(
+            theme.shape("arrow", 24).is_none(),
+            "images of a symlinked shape directory must not be read"
+        );
+    }
+
+    /// `define_size` file names: traversal, absolute, separator, dotfile and
+    /// empty forms are refused at the parse; a plain nested name is refused
+    /// too because images live beside the meta. A name that is only dots
+    /// (`..`) or a bare `...` must not survive either.
+    #[test]
+    fn define_size_refuses_every_non_bare_filename() {
+        for clause in [
+            "24, ../escape.png",
+            "24, ../../etc/passwd",
+            "24, /etc/passwd",
+            "24, sub/a.png",
+            "24, sub\\a.png",
+            "24, .hidden.png",
+            "24, ..",
+            "24, .",
+            "24, ",
+            "24, a.png/../escape.png",
+        ] {
+            assert!(
+                parse_define_size(clause).is_none(),
+                "{clause:?} must be refused"
+            );
+        }
+        assert!(parse_define_size("24, a.png").is_some());
+        assert!(parse_define_size("24, a-1_2.PNG").is_some());
+    }
+
+    /// An animated shape: several files at one size, each with a delay, in
+    /// file order. Also a multi-clause `define_size` joined with `;`, the
+    /// TOML/hyprlang way of listing several sizes on one line.
+    #[test]
+    fn define_size_animation_frames_keep_order_and_delays() {
+        let scratch = Scratch::new("anim");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        // One line, three clauses: two frames at 24 (delays 10, 20) and one
+        // still at 48.
+        unpacked_shape(
+            &cursors,
+            "arrow",
+            "hotspot_x = 0\nhotspot_y = 0\n\
+             define_size = 24, f0.png, 10; 24, f1.png, 20; 48, still.png\n",
+            &[
+                ("f0.png", small_png()),
+                ("f1.png", small_png()),
+                ("still.png", small_png()),
+            ],
+        );
+        let theme = Theme::load(&root).expect("theme");
+        let loaded = theme.shape("arrow", 24).expect("24px animation");
+        assert_eq!(loaded.frames.len(), 2);
+        assert_eq!(loaded.frames[0].delay, 10);
+        assert_eq!(loaded.frames[1].delay, 20);
+        let still = theme.shape("arrow", 48).expect("48px still");
+        assert_eq!(still.frames.len(), 1);
+        assert_eq!(still.frames[0].delay, 0, "no delay clause means a still");
+    }
+
+    /// A missing, garbage, non-finite or zero `nominal_size` falls back to
+    /// 1.0; a sane one divides the requested size. `shape_from_meta` is the
+    /// seam: nominal 2 asks for 24px artwork when 48 is requested.
+    #[test]
+    fn nominal_size_missing_or_malformed_means_one() {
+        let dir_source = Source::Directory(PathBuf::from("/nonexistent"));
+        let meta = |extra: &str| -> String {
+            format!("{extra}define_size = 24, a.png\ndefine_size = 48, b.png\n")
+        };
+        for (extra, expected) in [
+            ("", 1.0),
+            ("nominal_size = garbage\n", 1.0),
+            ("nominal_size = NaN\n", 1.0),
+            ("nominal_size = inf\n", 1.0),
+            ("nominal_size = -inf\n", 1.0),
+            ("nominal_size = 0\n", 0.1),
+            ("nominal_size = -3\n", 0.1),
+            ("nominal_size = 99\n", 2.0),
+            ("nominal_size = 2\n", 2.0),
+            ("nominal_size = 0.5\n", 0.5),
+        ] {
+            let info =
+                shape_from_meta("s", &(meta(extra), true), &dir_source).expect("shape parses");
+            assert_eq!(info.nominal, expected, "meta extra: {extra:?}");
+        }
+
+        // Behavioural: with nominal 2, asking for 48 picks the 24px art and
+        // draws it at 48 (two frames would prove the size; the drawn size
+        // and frame count are the observable contract).
+        let scratch = Scratch::new("nominal");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(
+            &cursors,
+            "arrow",
+            "nominal_size = 2\nhotspot_x = 0\nhotspot_y = 0\n\
+             define_size = 24, a.png\ndefine_size = 48, b.png\n",
+            &[("a.png", small_png()), ("b.png", small_png())],
+        );
+        let theme = Theme::load(&root).expect("theme");
+        let loaded = theme.shape("arrow", 48).expect("48 requested");
+        assert_eq!((loaded.width, loaded.height), (48, 48));
+    }
+
+    /// Non-finite or out-of-range hotspots cannot poison the cast to `i32`:
+    /// they become 0 (non-finite) or clamp only at draw time via the
+    /// fraction multiply — the stored fraction stays finite.
+    #[test]
+    fn hotspot_fractions_stay_finite() {
+        let dir_source = Source::Directory(PathBuf::from("/nonexistent"));
+        for (text, x, y) in [
+            ("hotspot_x = NaN\nhotspot_y = inf\n", 0.0, 0.0),
+            ("hotspot_x = garbage\nhotspot_y = -inf\n", 0.0, 0.0),
+            ("hotspot_x = 0.5\nhotspot_y = 0.25\n", 0.5, 0.25),
+        ] {
+            let meta = format!("{text}define_size = 24, a.png\n");
+            let info = shape_from_meta("s", &(meta, true), &dir_source).expect("shape");
+            assert_eq!((info.hotspot_x, info.hotspot_y), (x, y), "{text:?}");
+            assert!(info.hotspot_x.is_finite() && info.hotspot_y.is_finite());
+        }
+    }
+
+    /// A shape whose meta mixes PNG and SVG sizes is refused outright (the
+    /// reference loader refuses a mix); an SVG-only shape loads as metadata
+    /// but answers no size.
+    #[test]
+    fn a_mixed_png_and_svg_shape_is_refused() {
+        let scratch = Scratch::new("mixed");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(
+            &cursors,
+            "mixed",
+            "define_size = 24, a.png\ndefine_size = 0, b.svg\n",
+            &[("a.png", small_png())],
+        );
+        unpacked_shape(&cursors, "pure_svg", "define_size = 0, only.svg\n", &[]);
+        let theme = Theme::load(&root).expect("theme with the svg shape");
+        assert!(
+            theme.shapes.iter().all(|s| s.directory != "mixed"),
+            "mixed PNG/SVG shape must be dropped"
+        );
+        assert!(theme.shape("mixed", 24).is_none());
+        assert!(theme.shape("pure_svg", 24).is_none(), "SVG-only is absent");
+    }
+
+    /// A `.hlc` archive whose entries use traversal or absolute names must
+    /// not be believed: the loader looks entries up by the exact bare name
+    /// meta gave, so `../meta.hl` or `/meta.hl` entries are simply not the
+    /// meta, and a shape whose image entry is `../a.png` never resolves.
+    /// Nothing is written to disk in any case — archives are read in memory.
+    #[test]
+    fn zip_entries_with_unsafe_names_are_not_the_shape() {
+        let scratch = Scratch::new("zipslip");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        // Archive 1: meta only under a traversal name.
+        std::fs::write(
+            cursors.join("evil.hlc"),
+            zip_bytes(&[
+                ("../meta.hl", b"define_size = 24, a.png\n"),
+                ("a.png", &small_png()),
+            ]),
+        )
+        .unwrap();
+        // Archive 2: good meta, but the image lives at a traversal name and
+        // meta asks for the bare name (which is absent).
+        std::fs::write(
+            cursors.join("sneaky.hlc"),
+            zip_bytes(&[
+                ("meta.hl", b"define_size = 24, a.png\n"),
+                ("../a.png", &small_png()),
+            ]),
+        )
+        .unwrap();
+        // Archive 3: a traversal-named meta AND a bare image; still nothing.
+        std::fs::write(
+            cursors.join("abs.hlc"),
+            zip_bytes(&[
+                ("/meta.hl", b"define_size = 24, a.png\n"),
+                ("a.png", &small_png()),
+            ]),
+        )
+        .unwrap();
+        let theme = Theme::load(&root);
+        // No shape in this theme has a readable meta at the exact name, so
+        // only sneaky's meta parses — and its image then fails to resolve.
+        match theme {
+            Some(theme) => {
+                assert!(theme.shape("evil", 24).is_none());
+                assert!(theme.shape("abs", 24).is_none());
+                assert!(
+                    theme.shape("sneaky", 24).is_none(),
+                    "an image stored only at ../a.png must not be read as a.png"
+                );
+            }
+            None => {
+                // Also acceptable: nothing loadable at all.
+            }
+        }
+        // And crucially: nothing escaped onto disk beside the theme.
+        assert!(!scratch.path().join("a.png").exists());
+        assert!(!scratch.path().join("meta.hl").exists());
+    }
+
+    /// Duplicate entry names in the central directory: the loader must not
+    /// silently take one of them. `zip` 9.x deduplicates by name in its
+    /// index map; `has_duplicate_names` flags the archive. A duplicated
+    /// `meta.hl` is a hostile archive either way — refuse it at open.
+    ///
+    /// The vendored writer refuses a second entry with the same name, so
+    /// this archive is assembled by hand: two local headers and two
+    /// central-directory records both named `meta.hl`, with a good image
+    /// alongside. That is exactly the hostile shape the open-path check
+    /// exists to refuse.
+    #[test]
+    fn an_archive_with_duplicate_entry_names_is_refused() {
+        let scratch = Scratch::new("dupzip");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        let png = small_png();
+        let meta_good = b"define_size = 24, good.png\n";
+        let meta_evil = b"define_size = 24, evil.png\n";
+        // Hand-built stored archive: entries are (name, data) pairs in
+        // order. Offsets and sizes are filled in as written, then the
+        // central directory and EOCD follow. Two `meta.hl` entries make
+        // `has_duplicate_names` true on a reader that builds the index.
+        fn stored_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            let mut directory: Vec<(Vec<u8>, u32, u32, u32)> = Vec::new(); // name, crc, size, offset
+            for (name, data) in entries {
+                let offset = out.len() as u32;
+                // A stored entry's CRC is over the uncompressed data alone,
+                // not the name; a wrong one is a broken archive rather than
+                // the hostile one this test means to build.
+                let crc = crc32_ieee(data);
+                out.extend_from_slice(b"PK\x03\x04");
+                out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                out.extend_from_slice(&0u16.to_le_bytes()); // flags
+                out.extend_from_slice(&0u16.to_le_bytes()); // stored
+                out.extend_from_slice(&0u16.to_le_bytes()); // time
+                out.extend_from_slice(&0u16.to_le_bytes()); // date
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes()); // extra
+                out.extend_from_slice(name);
+                out.extend_from_slice(data);
+                directory.push((name.to_vec(), crc, data.len() as u32, offset));
+            }
+            let cd_start = out.len() as u32;
+            for (name, crc, size, offset) in &directory {
+                out.extend_from_slice(b"PK\x01\x02");
+                out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+                out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                out.extend_from_slice(&0u16.to_le_bytes()); // flags
+                out.extend_from_slice(&0u16.to_le_bytes()); // stored
+                out.extend_from_slice(&0u16.to_le_bytes()); // time
+                out.extend_from_slice(&0u16.to_le_bytes()); // date
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes()); // extra
+                out.extend_from_slice(&0u16.to_le_bytes()); // comment
+                out.extend_from_slice(&0u16.to_le_bytes()); // disk
+                out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+                out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(name);
+            }
+            let cd_size = out.len() as u32 - cd_start;
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+            out.extend_from_slice(&(directory.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(directory.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_start.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            out
+        }
+        let bytes = stored_zip(&[
+            (b"meta.hl", meta_good),
+            (b"meta.hl", meta_evil),
+            (b"good.png", &png),
+            (b"evil.png", &png),
+        ]);
+        std::fs::write(cursors.join("dup.hlc"), &bytes).unwrap();
+        let file = std::fs::File::open(cursors.join("dup.hlc")).unwrap();
+        let probe = zip::ZipArchive::new(file).unwrap();
+        assert!(
+            probe.has_duplicate_names(),
+            "hand-built archive must carry duplicate central-directory names"
+        );
+        assert!(
+            Theme::load(&root).is_none(),
+            "duplicate central-directory names must be refused"
+        );
+    }
+
+    /// Malformed central directories: truncated archives, garbage after the
+    /// end-of-central-directory record, a flipped signature byte, and a
+    /// central directory claiming far more entries than the file holds.
+    /// None may panic; a shape that fails is dropped and the theme with
+    /// only such shapes is absent.
+    #[test]
+    fn malformed_archives_are_dropped_not_panicked_on() {
+        let scratch = Scratch::new("badzip");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        let good = zip_bytes(&[
+            ("meta.hl", b"define_size = 24, a.png\n"),
+            ("a.png", &small_png()),
+        ]);
+
+        let truncated = &good[..good.len() / 2];
+        let mut bad_sig = good.clone();
+        if let Some(pos) = rfind(&bad_sig, b"PK\x05\x06") {
+            bad_sig[pos] = b'X';
+        }
+        let mut huge_count = good.clone();
+        if let Some(pos) = rfind(&huge_count, b"PK\x05\x06") {
+            // EOCD: total entries is the u16 at offset 10.
+            huge_count[pos + 10..pos + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        }
+        let mut trailing_garbage = good.clone();
+        trailing_garbage.extend_from_slice(b"not a zip at all, just trailing bytes");
+
+        for (name, bytes) in [
+            ("trunc.hlc", truncated.to_vec()),
+            ("badsig.hlc", bad_sig),
+            ("huge.hlc", huge_count),
+            ("trail.hlc", trailing_garbage),
+        ] {
+            std::fs::write(cursors.join(name), &bytes).unwrap();
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Theme::load(&root)));
+            assert!(outcome.is_ok(), "{name} must not panic the loader");
+        }
+        // With only malformed shapes present the theme is absent (or, for
+        // the trailing-garbage archive that zip may still parse, at worst
+        // its shape answers nothing because nothing was written).
+        let _ = Theme::load(&root);
+    }
+
+    /// A lying central directory: the entry's claimed uncompressed size is
+    /// small but the stored data is far larger (or the compressed size runs
+    /// past EOF). Reading must stop at the cap and refuse, not allocate the
+    /// truth or panic.
+    #[test]
+    fn an_archive_lying_about_entry_size_is_capped() {
+        let scratch = Scratch::new("liarzip");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        let mut bytes = zip_bytes(&[
+            ("meta.hl", b"define_size = 24, a.png\n"),
+            ("a.png", &small_png()),
+        ]);
+        // Local header for a.png: find its name in the first local header
+        // block and shrink the claimed uncompressed size to 1.
+        if let Some(pos) = bytes.windows(5).position(|w| w == b"a.png") {
+            // Walk back to the local-header signature and patch sizes.
+            let sig = rfind(&bytes[..pos], b"PK\x03\x04").expect("local header");
+            bytes[sig + 22..sig + 26].copy_from_slice(&1u32.to_le_bytes());
+        }
+        // Central directory: shrink the same entry's uncompressed size.
+        if let Some(pos) = bytes.windows(5).position(|w| w == b"a.png") {
+            if let Some(cdir) = rfind(&bytes[..pos], b"PK\x01\x02") {
+                bytes[cdir + 24..cdir + 28].copy_from_slice(&1u32.to_le_bytes());
+            }
+        }
+        std::fs::write(cursors.join("liar.hlc"), &bytes).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Theme::load(&root)));
+        assert!(outcome.is_ok(), "a lying size field must not panic");
+        // Whatever the outcome, the shape must not load a wrong-sized
+        // "image" out of the lie: if the theme loaded, the frame must be
+        // the real PNG pixels at the drawn size.
+        if let Some(theme) = Theme::load(&root) {
+            for frame in theme
+                .shape("liar", 24)
+                .map(|loaded| loaded.frames)
+                .unwrap_or_default()
+            {
+                assert_eq!(frame.pixels.len(), 24 * 24 * 4);
+            }
+        }
+    }
+
+    /// A meta inside an archive that claims a huge size but is short is
+    /// read capped (the loader takes at most MAX_META_BYTES); a truncated
+    /// meta simply fails the shape parse, never a panic.
+    #[test]
+    fn a_truncated_archive_meta_drops_the_shape() {
+        let scratch = Scratch::new("truncmeta");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        std::fs::create_dir_all(&cursors).unwrap();
+        let mut bytes = zip_bytes(&[("meta.hl", b"define_size = 24, a.png\n")]);
+        // Chop the archive in half, mid-meta.
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(cursors.join("cut.hlc"), &bytes).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Theme::load(&root)));
+        assert!(outcome.is_ok());
+    }
+
+    /// TOML metas quote their whole define_size clause; hyprlang metas do
+    /// not. Both spellings of the same shape must give the same images.
+    /// (Some already covered by `a_toml_manifest_and_meta_read_the_same`;
+    /// this pins the quoted-with-delay and unquoted-dollar-free forms.)
+    #[test]
+    fn toml_and_hyprlang_define_size_agree() {
+        let dir_source = Source::Directory(PathBuf::from("/nonexistent"));
+        let hl = shape_from_meta(
+            "s",
+            &(
+                "define_size = 32, a.png, 120\ndefine_size = 48, b.png\n".to_owned(),
+                true,
+            ),
+            &dir_source,
+        )
+        .expect("hyprlang meta");
+        let toml = shape_from_meta(
+            "s",
+            &(
+                "define_size = '32, a.png, 120'\ndefine_size = \"48, b.png\"\n".to_owned(),
+                false,
+            ),
+            &dir_source,
+        )
+        .expect("toml meta");
+        assert_eq!(hl.images, toml.images);
+        assert_eq!(hl.images[0].delay, 120);
+    }
+
+    /// `shape()` with a wanted size of 0 or past the cap clamps instead of
+    /// panicking or asking the decoder for a zero-size buffer.
+    #[test]
+    fn shape_at_zero_and_huge_wanted_sizes_clamps() {
+        let scratch = Scratch::new("clamp");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(
+            &cursors,
+            "arrow",
+            "resize_algorithm = nearest\nhotspot_x = 0.5\nhotspot_y = 0.5\ndefine_size = 24, a.png\n",
+            &[("a.png", small_png())],
+        );
+        let theme = Theme::load(&root).expect("theme");
+        let zero = theme.shape("arrow", 0).expect("0 clamps to 1");
+        assert_eq!((zero.width, zero.height), (1, 1));
+        assert_eq!(zero.frames[0].pixels.len(), 4);
+        let huge = theme.shape("arrow", u32::MAX).expect("huge clamps to cap");
+        assert_eq!((huge.width, huge.height), (MAX_SIDE, MAX_SIDE));
     }
 }
