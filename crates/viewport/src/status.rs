@@ -314,6 +314,19 @@ pub struct Slow {
     /// next tick asks in; a volume scroll must not be mistaken for one, or a
     /// tick queues a second sample while the first is still being taken.
     pub sampled: bool,
+    /// The bar configuration this answer was priced for. Echoed from the job
+    /// so an answer priced before a `configure` cannot overwrite a sample
+    /// priced for the widgets that are on the bar now.
+    epoch: u64,
+}
+
+/// An audio change held back while the sampler is busy: the steps and toggle
+/// parity still to apply, re-priced against the current bar when flushed.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingAudio {
+    node: String,
+    delta: i64,
+    mute: bool,
 }
 
 /// What the worker is asked for, which is whatever the bar's widgets want.
@@ -329,6 +342,14 @@ struct Job {
     want_mic: bool,
     brightness: Option<i32>,
     osd: Option<viewport_ipc::event::StatusOsd>,
+    epoch: u64,
+}
+
+impl Job {
+    /// Whether the answer to this job frees the slot the next sample asks in.
+    fn sampled(&self) -> bool {
+        self.set.is_empty() && self.brightness.is_none()
+    }
 }
 
 /// Samples the machine, keeping what it needs to turn counters into rates.
@@ -347,9 +368,14 @@ pub struct Status {
     /// anything that samples before the loop exists, where the slow half is
     /// simply read on the spot as it always was.
     jobs: Option<std::sync::mpsc::Sender<Job>>,
-    /// Whether the worker is already busy with a job. One at a time: a sampler
-    /// that queues faster than `wpctl` runs would never catch up.
+    /// Whether a sampling tick's job is with the worker. Only a sampled
+    /// answer clears it — a change's answer must not be mistaken for the
+    /// sample a tick is waiting on.
     asked: bool,
+    /// Jobs handed to the worker and not yet answered. Every answer, sampled
+    /// or not, comes back through [`Status::absorb`] and frees one; while any
+    /// is outstanding a second ask coalesces instead of queueing behind it.
+    in_flight: u32,
     /// The last answer the worker gave, which is what a sample reports. At most
     /// one tick old, and a bar showing a two-second-old volume is a bar; a
     /// compositor waiting two seconds for one is a freeze.
@@ -370,6 +396,13 @@ pub struct Status {
     /// moved: a shell has connected or restarted, or the bar configuration
     /// changed under it.
     force_publish: bool,
+    /// Bumped by `configure` while a sample is in flight, so that sample's
+    /// answer is recognised as priced for a bar that no longer exists.
+    epoch: u64,
+    /// Audio change accumulated behind a busy sampler, flushed on its answer.
+    pending_audio: Option<PendingAudio>,
+    /// Brightness step accumulated behind a busy sampler, flushed likewise.
+    pending_brightness: i64,
 }
 
 impl Default for Status {
@@ -384,12 +417,16 @@ impl Default for Status {
             want_mic: false,
             jobs: None,
             asked: false,
+            in_flight: 0,
             slow: Slow::default(),
             // An unconfigured sampler is the pre-existing behaviour: sample.
             wanted: true,
             published: None,
             published_at: None,
             force_publish: false,
+            epoch: 0,
+            pending_audio: None,
+            pending_brightness: 0,
         }
     }
 }
@@ -415,6 +452,13 @@ impl Status {
         self.want_volume = want_volume;
         self.want_mic = want_mic;
         self.wanted = wanted;
+        // A sample already with the sampler was priced for the old widget
+        // set; its answer must not become the sample the new bar shows.
+        // `asked` stays set: that job is still in flight, and the next tick
+        // re-asks at the new price once it answers.
+        if self.in_flight > 0 {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         // A new widget set has to be told to the shell even when every value
         // in it happens to match the last sample, and a shell that has just
         // restarted has no baseline at all.
@@ -496,16 +540,76 @@ impl Status {
         let (sender, jobs) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("viewport-status".to_owned())
-            .spawn(move || {
-                for job in jobs {
-                    // A closed channel is the compositor going away.
-                    if sink.send(measure(&job)).is_err() {
-                        return;
-                    }
-                }
-            })?;
+            .spawn(move || run_worker(jobs, sink, measure))?;
         self.jobs = Some(sender);
         Ok(())
+    }
+
+    /// Hand one job to the worker; `true` when it was taken. A worker that
+    /// has gone leaves `asked` unset, so the next tick asks again.
+    fn send(&mut self, job: Job) -> bool {
+        let Some(jobs) = &self.jobs else {
+            return false;
+        };
+        if jobs.send(job).is_err() {
+            return false;
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        true
+    }
+
+    /// Whether a change asked for now would have to wait behind the sampler.
+    fn busy(&self) -> bool {
+        self.jobs.is_some()
+            && (self.in_flight > 0 || self.pending_audio.is_some() || self.pending_brightness != 0)
+    }
+
+    /// Flush what accumulated behind a busy sampler as one job each, priced
+    /// for the bar as it is now. Sent only on an answer, when the sampler is
+    /// free — the queue never holds more than the one job in flight.
+    fn flush_pending(&mut self) {
+        if self.jobs.is_none() {
+            return;
+        }
+        if let Some(pending) = self.pending_audio.take() {
+            let delta = i32::try_from(pending.delta).unwrap_or(if pending.delta < 0 {
+                i32::MIN
+            } else {
+                i32::MAX
+            });
+            let set = audio_args(&pending.node, Some(delta), pending.mute);
+            if !set.is_empty() {
+                let sink = pending.node == SINK;
+                let _ = self.send(Job {
+                    set,
+                    mounts: self.mounts.clone(),
+                    want_volume: self.want_volume || sink,
+                    want_mic: self.want_mic || !sink,
+                    brightness: None,
+                    osd: Some(if sink {
+                        viewport_ipc::event::StatusOsd::Volume
+                    } else {
+                        viewport_ipc::event::StatusOsd::Microphone
+                    }),
+                    epoch: self.epoch,
+                });
+            }
+        }
+        if self.pending_brightness != 0 {
+            let delta =
+                i32::try_from(self.pending_brightness).unwrap_or(if self.pending_brightness < 0 {
+                    i32::MIN
+                } else {
+                    i32::MAX
+                });
+            self.pending_brightness = 0;
+            let _ = self.send(Job {
+                brightness: Some(delta),
+                osd: Some(viewport_ipc::event::StatusOsd::Brightness),
+                epoch: self.epoch,
+                ..Job::default()
+            });
+        }
     }
 
     /// Take the worker's answer, and say whether the shell should hear about it
@@ -516,6 +620,18 @@ impl Status {
     /// replacing unrelated cached status fields. Disk figures drift by a block
     /// on any busy machine and are not worth a message of their own.
     pub fn absorb(&mut self, slow: Slow) -> (bool, Option<viewport_ipc::event::StatusOsd>) {
+        // Any answer frees the job it answers — a sampled tick's or a
+        // change's — so the slot the next ask waits for is accurate.
+        self.in_flight = self.in_flight.saturating_sub(1);
+        // An answer priced for an earlier bar config does not become the
+        // sample. It still frees the slot a re-priced tick takes.
+        if slow.epoch != self.epoch {
+            if slow.sampled {
+                self.asked = false;
+            }
+            self.flush_pending();
+            return (false, None);
+        }
         if slow.sampled {
             self.asked = false;
         }
@@ -524,7 +640,9 @@ impl Status {
         if slow.osd == Some(viewport_ipc::event::StatusOsd::Brightness) {
             self.slow.brightness = slow.brightness;
             self.slow.osd = slow.osd;
-            return (false, slow.osd);
+            let osd = slow.osd;
+            self.flush_pending();
+            return (false, osd);
         }
         let audio_changed = (slow.volume, slow.muted, slow.mic_volume, slow.mic_muted)
             != (
@@ -535,6 +653,7 @@ impl Status {
             );
         let osd = slow.osd;
         self.slow = slow;
+        self.flush_pending();
         (audio_changed, osd)
     }
 
@@ -555,8 +674,27 @@ impl Status {
     /// where there is no worker to answer: a test, or a message handled before
     /// the loop exists.
     pub fn set_audio(&mut self, node: &str, delta: Option<i32>, mute: bool) -> bool {
-        let set = audio_args(node, delta, mute);
-        if set.is_empty() {
+        if audio_args(node, delta, mute).is_empty() {
+            return false;
+        }
+
+        // Behind a busy sampler a scroll coalesces instead of queueing a job
+        // per wheel step; `absorb` flushes it as one job on the next answer.
+        if self.busy() {
+            let pending = self.pending_audio.get_or_insert(PendingAudio {
+                node: node.to_owned(),
+                delta: 0,
+                mute: false,
+            });
+            if pending.node != node {
+                *pending = PendingAudio {
+                    node: node.to_owned(),
+                    delta: 0,
+                    mute: false,
+                };
+            }
+            pending.delta = pending.delta.saturating_add(delta.unwrap_or(0) as i64);
+            pending.mute ^= mute;
             return false;
         }
 
@@ -565,7 +703,7 @@ impl Status {
         // the answer is what tells the shell the scroll landed.
         let sink = node == SINK;
         let job = Job {
-            set,
+            set: audio_args(node, delta, mute),
             mounts: self.mounts.clone(),
             want_volume: self.want_volume || sink,
             want_mic: self.want_mic || !sink,
@@ -574,18 +712,12 @@ impl Status {
             } else {
                 viewport_ipc::event::StatusOsd::Microphone
             }),
+            epoch: self.epoch,
             ..Job::default()
         };
-        // Queued whatever else is in flight, unlike a sampling job: a scroll
-        // that is dropped is a volume that does not move.
-        let job = match &self.jobs {
-            Some(jobs) => match jobs.send(job) {
-                Ok(()) => return false,
-                // A worker that has gone hands the job back.
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        if self.jobs.is_some() && self.send(job.clone()) {
+            return false;
+        }
 
         // No worker: do it here as it was always done, and let the caller
         // report the result.
@@ -598,18 +730,20 @@ impl Status {
         if delta == 0 {
             return false;
         }
+        // Behind a busy sampler presses accumulate into one step.
+        if self.busy() {
+            self.pending_brightness = self.pending_brightness.saturating_add(delta as i64);
+            return false;
+        }
         let job = Job {
             brightness: Some(delta),
             osd: Some(viewport_ipc::event::StatusOsd::Brightness),
+            epoch: self.epoch,
             ..Job::default()
         };
-        let job = match &self.jobs {
-            Some(jobs) => match jobs.send(job) {
-                Ok(()) => return false,
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        if self.jobs.is_some() && self.send(job.clone()) {
+            return false;
+        }
         self.absorb(measure(&job));
         true
     }
@@ -659,14 +793,15 @@ impl Status {
             mounts: self.mounts.clone(),
             want_volume: self.want_volume,
             want_mic: self.want_mic,
+            epoch: self.epoch,
             ..Job::default()
         };
         match &self.jobs {
-            Some(jobs) => {
-                if !self.asked {
+            Some(_) => {
+                if !self.busy() {
                     // One in flight at a time; a send that fails is a worker
                     // that has gone, and the last answer stands.
-                    self.asked = jobs.send(job).is_ok();
+                    self.asked = self.send(job);
                 }
             }
             None => {
@@ -705,6 +840,40 @@ impl Status {
     }
 }
 
+/// The worker loop: measure each job and answer through `sink`, in order.
+///
+/// A panic in one measurement must not kill the thread — the tick thread
+/// would wait forever for an answer that never comes and `asked` would
+/// never clear. The panic is logged, a placeholder answer frees the slot,
+/// and the next job is measured normally.
+fn run_worker<F>(
+    jobs: std::sync::mpsc::Receiver<Job>,
+    sink: smithay::reexports::calloop::channel::Sender<Slow>,
+    measure: F,
+) where
+    F: FnMut(&Job) -> Slow,
+{
+    let mut measure = measure;
+    for job in jobs {
+        let slow = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(&job))) {
+            Ok(slow) => slow,
+            Err(_) => {
+                tracing::warn!("status sampler panicked; skipping this sample");
+                Slow {
+                    sampled: job.sampled(),
+                    osd: job.osd,
+                    epoch: job.epoch,
+                    ..Slow::default()
+                }
+            }
+        };
+        // A closed channel is the compositor going away.
+        if sink.send(slow).is_err() {
+            return;
+        }
+    }
+}
+
 /// Everything that has to be waited for, in one pass. On the worker thread,
 /// except where there is no worker.
 fn measure(job: &Job) -> Slow {
@@ -720,9 +889,10 @@ fn measure(job: &Job) -> Slow {
     let mut slow = Slow {
         disk_free,
         disk_total,
-        sampled: job.set.is_empty() && job.brightness.is_none(),
+        sampled: job.sampled(),
         brightness,
         osd: job.osd,
+        epoch: job.epoch,
         ..Slow::default()
     };
 
@@ -1444,5 +1614,205 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(relative_percent(5), "5%+");
         assert_eq!(relative_percent(-5), "5%-");
         assert_eq!(relative_percent(i32::MIN), "2147483648%-");
+    }
+
+    /// A `Status` whose worker is held: the receiver stays in the test, so
+    /// jobs queue in the channel exactly until the test drains them, which
+    /// is what a sampler stuck in a `statvfs` looks like from here.
+    fn held_worker() -> (Status, std::sync::mpsc::Receiver<Job>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status = Status {
+            jobs: Some(tx),
+            ..Status::default()
+        };
+        (status, rx)
+    }
+
+    #[test]
+    fn a_slow_sampler_is_skipped_rather_than_queued() {
+        // Ticks are two seconds apart and a `wpctl` answers in
+        // milliseconds, but one dead NFS mount answers never. While the
+        // sampler is busy the tick reports the last answer and asks for
+        // nothing: a sampler that queued faster than it drained would pile
+        // up a job per tick and then work through stale ones forever.
+        let (mut status, rx) = held_worker();
+        status.configure(vec!["/home".to_owned()], true, true, true);
+        status.sample();
+        status.sample();
+        status.sample();
+        assert!(status.asked, "one sample is in flight");
+        let job = rx.try_recv().expect("the first tick asked once");
+        assert_eq!(job.mounts, ["/home".to_owned()]);
+        assert!(
+            rx.try_recv().is_err(),
+            "ticks while the sampler is busy ask for nothing more"
+        );
+    }
+
+    #[test]
+    fn rapid_audio_changes_coalesce_behind_a_busy_sampler() {
+        // A scroll wheel asks faster than `wpctl` answers. Behind a busy
+        // sampler those asks must not become a job each — the queue would
+        // grow at wheel speed and the worker would spend its life applying
+        // steps nobody is looking at any more. They coalesce into one job
+        // carrying the accumulated step and the toggle parity, flushed when
+        // the sampler next answers.
+        let (mut status, rx) = held_worker();
+        status.configure(Vec::new(), false, false, true);
+        status.sample(); // the sampling job: the sampler is busy now
+        assert!(!status.set_audio(SINK, Some(5), false));
+        assert!(!status.set_audio(SINK, Some(5), true));
+        assert!(!status.set_audio(SINK, Some(5), false));
+
+        let first = rx.try_recv().expect("the sampling job");
+        assert!(first.set.is_empty(), "it is the tick's, not a change");
+        // The sampler finishes that job; its answer frees the way.
+        status.absorb(Slow {
+            sampled: true,
+            ..Slow::default()
+        });
+        let coalesced = rx.try_recv().expect("one coalesced change job");
+        assert_eq!(
+            coalesced.set,
+            audio_args(SINK, Some(15), true),
+            "three steps and one toggle, as a single job"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing else piles up behind the busy sampler"
+        );
+    }
+
+    #[test]
+    fn rapid_brightness_changes_coalesce_behind_a_busy_sampler() {
+        // Same story at the brightness key: repeated presses behind a busy
+        // sampler are one accumulated step, not a job per press.
+        let (mut status, rx) = held_worker();
+        status.configure(Vec::new(), false, false, true);
+        assert!(!status.set_brightness(10));
+        assert!(!status.set_brightness(15));
+        assert!(!status.set_brightness(-5));
+
+        let first = rx.try_recv().expect("the first brightness job");
+        assert_eq!(first.brightness, Some(10));
+        status.absorb(Slow {
+            brightness: Some(0.1),
+            osd: Some(viewport_ipc::event::StatusOsd::Brightness),
+            ..Slow::default()
+        });
+        let coalesced = rx.try_recv().expect("one coalesced brightness job");
+        assert_eq!(coalesced.brightness, Some(10), "15 and -5, accumulated");
+        assert!(rx.try_recv().is_err(), "no job per press");
+    }
+
+    #[test]
+    fn a_config_change_reprices_the_next_sample() {
+        // A job already with the sampler was priced for the old widget set
+        // — old mounts, old `wpctl` wants — and cannot be re-priced in
+        // flight. Its answer must not become the sample the bar shows, and
+        // the tick after it must ask again at the new price.
+        let (mut status, rx) = held_worker();
+        status.configure(vec!["/a".to_owned()], false, false, true);
+        status.sample();
+        let job = rx.try_recv().expect("the first job");
+        assert_eq!(job.mounts, ["/a".to_owned()]);
+
+        status.configure(vec!["/b".to_owned()], true, false, true);
+        status.sample();
+        assert!(
+            rx.try_recv().is_err(),
+            "the in-flight job is superseded, not duplicated"
+        );
+
+        // The old-price answer lands after the config moved. It carries the
+        // epoch the first job was priced at; the tick after the config change
+        // has already advanced it.
+        let old_epoch = status.epoch.wrapping_sub(1);
+        status.absorb(Slow {
+            sampled: true,
+            epoch: old_epoch,
+            mounts: vec![MountUsage {
+                path: "/a".to_owned(),
+                free: 1.0,
+                total: 2.0,
+            }],
+            ..Slow::default()
+        });
+        assert!(
+            status.slow.mounts.is_empty(),
+            "an answer priced for the old bar does not become the sample"
+        );
+
+        status.sample();
+        let repriced = rx.try_recv().expect("the repriced job");
+        assert_eq!(repriced.mounts, ["/b".to_owned()]);
+        assert!(repriced.want_volume, "priced for the new widget set");
+
+        status.absorb(Slow {
+            sampled: true,
+            epoch: repriced.epoch,
+            mounts: vec![MountUsage {
+                path: "/b".to_owned(),
+                free: 1.0,
+                total: 2.0,
+            }],
+            ..Slow::default()
+        });
+        let sample = status.sample();
+        assert_eq!(sample.mounts[0].path, "/b");
+    }
+
+    #[test]
+    fn a_sampler_panic_does_not_kill_the_tick_thread() {
+        // The worker loop runs on its own thread; a panic in one measurement
+        // used to take it down, leaving `asked` set forever and the bar
+        // frozen at its last sample. The loop logs, answers with a
+        // placeholder that frees the slot, and measures the next job.
+        let mut loop_ =
+            smithay::reexports::calloop::EventLoop::<Vec<Slow>>::try_new().expect("an event loop");
+        let (sender, source) = smithay::reexports::calloop::channel::channel::<Slow>();
+        loop_
+            .handle()
+            .insert_source(source, |event, _, taken: &mut Vec<Slow>| {
+                if let smithay::reexports::calloop::channel::Event::Msg(slow) = event {
+                    taken.push(slow);
+                }
+            })
+            .expect("the channel source");
+
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
+        let worker = std::thread::spawn(move || {
+            let mut calls = 0;
+            run_worker(job_rx, sender, move |job: &Job| {
+                calls += 1;
+                if calls == 1 {
+                    panic!("sampler exploded");
+                }
+                Slow {
+                    sampled: job.sampled(),
+                    epoch: job.epoch,
+                    ..Slow::default()
+                }
+            });
+        });
+
+        job_tx.send(Job::default()).expect("the first job");
+        job_tx.send(Job::default()).expect("the second job");
+        drop(job_tx);
+
+        let mut taken: Vec<Slow> = Vec::new();
+        while taken.len() < 2 {
+            loop_
+                .dispatch(std::time::Duration::from_secs(2), &mut taken)
+                .expect("the loop should run");
+        }
+        worker.join().expect("the worker thread should survive");
+
+        assert!(
+            taken[0].sampled,
+            "the panic still answers, freeing the slot"
+        );
+        assert_eq!(taken[0].epoch, 0);
+        assert!(taken[1].sampled, "the next job is measured normally");
     }
 }
