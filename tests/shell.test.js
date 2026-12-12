@@ -405,7 +405,47 @@ global.ResizeObserver = class { observe() {} unobserve() {} };
 let fakeClock = 0;
 global.requestAnimationFrame = (fn) => { fakeClock += 16; fn(fakeClock); };
 global.performance = { now: () => fakeClock };
-global.matchMedia = () => ({ matches: false });
+/* The reduced-motion query, as a test can drive it. One shared
+   MediaQueryList stands in for every query the shell asks about — the
+   shell only ever asks this one — so a test can flip `matches` and fire
+   `change` at the listeners the shell registered, exactly as an engine
+   does when the system setting moves under a running page. `media`
+   answers the query it was asked; `matches` is set before firing. */
+const reducedMotionQuery = {
+  media: '(prefers-reduced-motion: reduce)',
+  matches: false,
+  listeners: [],
+  addEventListener(type, fn) { if (type === 'change') this.listeners.push(fn); },
+  removeEventListener(type, fn) {
+    if (type === 'change') {
+      this.listeners = this.listeners.filter((f) => f !== fn);
+    }
+  },
+  addListener(fn) { this.listeners.push(fn); },
+  removeListener(fn) {
+    this.listeners = this.listeners.filter((f) => f !== fn);
+  },
+};
+global.matchMedia = (query) => ({
+  ...reducedMotionQuery,
+  media: query,
+  get matches() { return reducedMotionQuery.matches; },
+  /* Spread copies addEventListener by value; these close over the shared
+     list instead, or registering on the copy would register nowhere. */
+  addEventListener: (type, fn) => reducedMotionQuery.addEventListener(type, fn),
+  removeEventListener: (type, fn) =>
+    reducedMotionQuery.removeEventListener(type, fn),
+  addListener: (fn) => reducedMotionQuery.addListener(fn),
+  removeListener: (fn) => reducedMotionQuery.removeListener(fn),
+});
+/* Flip the system setting and tell the shell its query changed, the way
+   an engine does. */
+function setReducedMotion(matches) {
+  reducedMotionQuery.matches = matches;
+  for (const fn of [...reducedMotionQuery.listeners]) {
+    fn({ matches, media: reducedMotionQuery.media });
+  }
+}
 
 /* The tween engine, stubbed.
  *
@@ -538,6 +578,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      easing a tween would run on. The CSS properties applyMotion writes are
      read straight off the document element in the test. */
   + ' reducedMotionForTest: reducedMotion, motionEaseForTest: motionEase,'
+  + ' applyMotionForTest: applyMotion, motionSecondsForTest: motionSeconds,'
+  + ' leafDurationMsForTest: leafDurationMs, layerSecondsForTest: layerSeconds,'
   + ' motionLeafForTest: motionLeaf,'
   + ' fadeInForTest: fadeIn,'
   + ' groupElementForTest: (node) => groupEls.get(node) ?? null,'
@@ -6015,6 +6057,123 @@ if (mode === 'scrolling') {
   check('and takes the class off',
     !document.documentElement.classList.contains('motion-off'));
 
+  /* The system setting itself, moving under a running page. The config
+     switch above is the author's answer; this is the operating system's,
+     and it can change without any config message arriving — which is the
+     whole reason reducedMotion() asks the query at every use. What a
+     query alone cannot undo is what applyMotion wrote inline, so the
+     pace a config landed has to come off again when the setting arrives
+     and go back on when it lifts, with no config message in between. */
+  if (mode === 'tiling') {
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      motion: {
+        duration: 90,
+        slow: 140,
+        ease: 'cubic-bezier(0, 0, 1, 1)',
+        windows_move: { duration: 75 },
+        layers: { duration: 140 },
+        border: { bezier: [0.3, 0, 0.7, 1] },
+      } });
+    check('a configured pace stands before the system setting moves',
+      motionStyle.getPropertyValue('--anim') === '90ms'
+      && motionStyle.getPropertyValue('--anim-move') === '75ms'
+      && motionStyle.getPropertyValue('--anim-layers') === '140ms'
+      && motionStyle.getPropertyValue('--anim-border') === '90ms'
+      && !globalThis.__shell.reducedMotionForTest());
+
+    setReducedMotion(true);
+    check('the system setting throws the reduced-motion switch at once',
+      globalThis.__shell.reducedMotionForTest());
+    check('and takes the configured pace off the document',
+      motionStyle.getPropertyValue('--anim') === ''
+      && motionStyle.getPropertyValue('--anim-slow') === '');
+    check('and zeroes the move, layers and border categories',
+      motionStyle.getPropertyValue('--anim-move') === '0ms'
+      && motionStyle.getPropertyValue('--anim-layers') === '0ms'
+      && motionStyle.getPropertyValue('--anim-border') === '0ms'
+      && motionStyle.getPropertyValue('--ease-move') === 'linear'
+      && motionStyle.getPropertyValue('--ease-layers') === 'linear'
+      && motionStyle.getPropertyValue('--ease-border') === 'linear');
+    check('and carries the class that zeroes the stylesheet durations',
+      document.documentElement.classList.contains('motion-off'));
+    check('and a duration read now is zero rather than the configured pace',
+      globalThis.__shell.motionSecondsForTest('--anim') === 0
+      && globalThis.__shell.motionSecondsForTest('--anim-slow') === 0);
+    /* A leaf's own configured duration is read from the config, not the
+       cascade, so zeroing --anim alone would leave it standing: the
+       layers leaf the bar/notification tweens run on, and a move leaf
+       with a spring, must collapse too. The cache is primed first by
+       the read above in the allowed state, so a cached pace handed back
+       under the setting fails here too. */
+    check('and a configured leaf duration collapses under the setting',
+      globalThis.__shell.leafDurationMsForTest(
+        globalThis.__shell.motionLeafForTest('layers')) === 0
+      && globalThis.__shell.leafDurationMsForTest({ duration: 200 }) === 0
+      && globalThis.__shell.layerSecondsForTest() === 0);
+
+    /* A window that opens under the setting snaps in: it arrives at its
+       resting opacity with no tween, and the layout still settles —
+       the window is on screen, merely without the journey. */
+    {
+      const mark = sent.length;
+      emit({ type: 'view.added', id: 370, title: 'reduced', app_id: 'reduced',
+        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+        width: 800, height: 600 });
+      const arrivals = sent.slice(mark)
+        .filter((m) => m.id === 370 && m.type === 'view.opacity');
+      check('a window opening under reduced motion arrives at once',
+        arrivals.length === 0
+        || arrivals.every((m) => m.opacity === 1));
+      check('and is laid out all the same',
+        globalThis.__shell.views.get(370) !== undefined
+        && sent.slice(mark).some((m) => m.type === 'view.layout' && m.id === 370));
+      emit({ type: 'view.removed', id: 370 });
+    }
+
+    /* The setting lifts: the configured pace comes back, categories and
+       all, still without a config message. */
+    setReducedMotion(false);
+    check('lifting the system setting restores the configured pace',
+      motionStyle.getPropertyValue('--anim') === '90ms'
+      && motionStyle.getPropertyValue('--anim-slow') === '140ms'
+      && !globalThis.__shell.reducedMotionForTest());
+    check('and the category durations come back with it',
+      motionStyle.getPropertyValue('--anim-move') === '75ms'
+      && motionStyle.getPropertyValue('--anim-layers') === '140ms'
+      && motionStyle.getPropertyValue('--anim-border') === '90ms');
+    check('and the class comes off',
+      !document.documentElement.classList.contains('motion-off'));
+
+    /* A config that arrives while the setting holds does not override
+       it: the inline pace a new block lands is taken off again by the
+       same rule live — the system setting wins over a configured
+       duration, whenever the block arrives. */
+    setReducedMotion(true);
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      motion: { duration: 200, slow: 260 } });
+    check('a config arriving under the setting does not restore the pace',
+      motionStyle.getPropertyValue('--anim') === ''
+      && motionStyle.getPropertyValue('--anim-slow') === ''
+      && globalThis.__shell.reducedMotionForTest());
+    setReducedMotion(false);
+    check('and lifting it then restores the new pace',
+      motionStyle.getPropertyValue('--anim') === '200ms'
+      && motionStyle.getPropertyValue('--anim-slow') === '260ms');
+
+    /* The config's own switch still outranks the system setting's
+       absence: enabled false holds even with no system preference. */
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      motion: { enabled: false } });
+    check('motion.enabled false holds with no system preference',
+      globalThis.__shell.reducedMotionForTest()
+      && document.documentElement.classList.contains('motion-off'));
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      motion: { enabled: true } });
+    check('and turning it back on restores motion under no system preference',
+      !globalThis.__shell.reducedMotionForTest()
+      && !document.documentElement.classList.contains('motion-off'));
+  }
+
   /* The motion tree: a leaf inherits the pace and curve of the ones above it
      and keeps its own style, and the categories that own a CSS transition
      land on their own properties. */
@@ -9613,6 +9772,48 @@ if (mode !== 'scrolling') {
       row.className = 'launcher-row kbd-here';
       check('and it appears at once rather than fading in',
         !/outline/.test(sheet.value(row, 'transition-property')));
+    }
+
+    /* Reduced motion, in the cascade. The media query zeroes the duration
+       variables every transition is written against — but only where no
+       inline property outranks it, which is why motion.js takes a
+       configured pace off the document under the setting (checked above,
+       against the document element itself). What the variables cannot
+       reach is a literal duration, so the two animations written that
+       way are switched off by name under the query and under the class
+       alike. */
+    {
+      const reduce = ['(prefers-reduced-motion: reduce)'];
+
+      /* Under the document element, so the `.motion-off` ancestor rule
+         below can reach them the way it reaches the real bar. Whatever
+         classes the element happens to carry by now — the game-mode
+         block above leaves `motion-off` on it — the pulse is asked
+         about with and without that class, deliberately. */
+      const tray = new El('button');
+      tray.className = 'tray-item needs-attention';
+      tray.parentElement = documentElement;
+      const savedClasses = documentElement.className;
+      documentElement.className = savedClasses.replace(/\bmotion-off\b/g, '').trim();
+      check('the tray attention pulse runs while motion is allowed',
+        !/none/.test(sheet.value(tray, 'animation')));
+      check('and is switched off under reduced motion',
+        sheet.value(tray, 'animation', { media: reduce }) === 'none');
+      const chevron = new El('span');
+      chevron.className = 'tray-menu-chevron';
+      chevron.parentElement = documentElement;
+      /* `value()` substitutes var(), with nothing behind the root in a
+         stubbed tree to substitute from, so the variable is read off the
+         raw declaration the cascade holds. */
+      check('the chevron turn follows the shared pace variable',
+        sheet.declarations(chevron).get('transition').includes('var(--anim)'));
+      check('and is switched off under reduced motion',
+        sheet.value(chevron, 'transition', { media: reduce }) === 'none');
+
+      documentElement.className = `${savedClasses} motion-off`.trim();
+      check('and the pulse is off under the motion-off class too',
+        sheet.value(tray, 'animation') === 'none');
+      documentElement.className = savedClasses;
     }
 
     const grids = text.split('\n')
