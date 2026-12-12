@@ -83,6 +83,71 @@ fn bound_art(url: String) -> String {
     String::new()
 }
 
+/// Whether a bus name is an MPRIS player.
+///
+/// The trailing dot in [`PREFIX`] is the boundary: `org.mpris.MediaPlayer2`
+/// with nothing after it, and a name that merely begins with the same letters
+/// (`org.mpris.MediaPlayer2x.foo`), are not players.
+fn is_player_name(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
+/// The player names in a bus listing, in the bus's order.
+///
+/// Order matters downstream: [`Worker::preferred_player`] keeps it to break
+/// ties between players of equal status.
+fn player_names(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| is_player_name(name))
+        .collect()
+}
+
+/// A player's id: its bus name without the MPRIS prefix.
+///
+/// `strip_prefix`, not `trim_start_matches`: the latter strips every
+/// repetition, so a bus name that repeats the prefix yields an id whose
+/// controls are addressed to a different player.
+fn player_id(name: &str) -> &str {
+    name.strip_prefix(PREFIX).unwrap_or(name)
+}
+
+/// Forget players that stopped answering but are no longer on the bus.
+///
+/// The listing is the authority: a name no longer listed cannot answer again,
+/// so keeping its `unresponsive` row would be memory for nothing.
+fn prune_unresponsive(unresponsive: &mut HashSet<String>, listed: &[String]) {
+    let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+    unresponsive.retain(|name| listed.contains(name.as_str()));
+}
+
+/// The bounded set of players one refresh actually probes.
+///
+/// The bound and the skip-unresponsive rule both live here: at most
+/// [`MAX_PLAYERS_PROBED`] names are probed, and a player known to be wedged
+/// is not probed at all. The bound is taken before the skip, so a burst of
+/// wedged names among the first entries shrinks the probe set rather than
+/// admitting names past the bound.
+fn probe_candidates(names: Vec<String>, unresponsive: &HashSet<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .take(MAX_PLAYERS_PROBED)
+        .filter(|name| !unresponsive.contains(name))
+        .collect()
+}
+
+/// How a playback status ranks for display: playing, then paused, then the
+/// rest. This is the rule `playerctl` uses, and exact: MPRIS status strings
+/// are `Playing`/`Paused`/`Stopped`, so anything else — empty, a player that
+/// failed to answer, or a spelling no player sends — ranks last.
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "Playing" => 0,
+        "Paused" => 1,
+        _ => 2,
+    }
+}
+
 /// What the thread sends the compositor: which player the bar should show, or
 /// nothing when none is running.
 #[derive(Debug)]
@@ -407,35 +472,25 @@ impl Worker {
                 })
             }
         });
-        let Some(Ok(names)) = listed else {
+        let Some(Ok(listed)) = listed else {
             return None;
         };
-        let names: Vec<String> = names
-            .into_iter()
-            .map(|name| name.as_str().to_owned())
-            .filter(|name| name.starts_with(PREFIX))
-            .collect();
+        let names = player_names(
+            listed
+                .into_iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+        );
 
         // The list is the authority: a name no longer on the bus cannot answer
         // again, so keeping its `unresponsive` row would be memory for
         // nothing. And probing is bounded, because one round trip here can be
         // the player timeout and a hundred fake names would be a hundred of
         // them back to back.
-        {
-            let listed: HashSet<&str> = names.iter().map(String::as_str).collect();
-            self.unresponsive
-                .retain(|name| listed.contains(name.as_str()));
-        }
+        prune_unresponsive(&mut self.unresponsive, &names);
         let mut ranked: Vec<(u8, String)> = Vec::new();
-        for name in names.into_iter().take(MAX_PLAYERS_PROBED) {
-            if self.unresponsive.contains(&name) {
-                continue;
-            }
-            let rank = match self.status(name.as_str()).as_str() {
-                "Playing" => 0,
-                "Paused" => 1,
-                _ => 2,
-            };
+        for name in probe_candidates(names, &self.unresponsive) {
+            let rank = status_rank(&self.status(name.as_str()));
             ranked.push((rank, name));
         }
         Self::preferred_player(ranked)
@@ -474,33 +529,21 @@ impl Worker {
         }
     }
 
-    /// Everything the bar draws, from one player.
+    /// Everything the bar draws, from one player's answers.
     ///
-    /// Every property read runs under one deadline, on a thread of its own:
-    /// this is where a buffering player used to park the whole bar. What comes
-    /// back is turned into the widget's shape here, off the stopwatch.
-    fn read(&mut self, name: &str) -> Option<MprisPlayer> {
-        let proxy = self.proxy(name)?;
-        let fetched = crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-read", move || {
-            let metadata: HashMap<String, zbus::OwnedVariant> =
-                proxy.property("Metadata").unwrap_or_default();
-            (
-                metadata,
-                proxy
-                    .property::<String>("PlaybackStatus")
-                    .unwrap_or_default(),
-                proxy.property("CanGoNext").unwrap_or(false),
-                proxy.property("CanGoPrevious").unwrap_or(false),
-                proxy.property("CanPause").unwrap_or(false),
-                proxy.property("CanPlay").unwrap_or(false),
-            )
-        });
-        let Some((metadata, status, can_go_next, can_go_previous, can_pause, can_play)) = fetched
-        else {
-            self.stopped_answering(name);
-            return None;
-        };
-
+    /// Split from the bus reads so the fallback rules — a missing field is an
+    /// empty string rather than no player, wrong-typed values count as
+    /// missing, and a player with nothing to say is no player at all — are
+    /// testable without a bus.
+    fn from_metadata(
+        name: &str,
+        metadata: HashMap<String, zbus::OwnedVariant>,
+        status: String,
+        can_go_next: bool,
+        can_go_previous: bool,
+        can_pause: bool,
+        can_play: bool,
+    ) -> Option<MprisPlayer> {
         let text = |key: &str| -> String {
             metadata
                 .get(key)
@@ -534,7 +577,7 @@ impl Worker {
             // `strip_prefix`, not `trim_start_matches`: the latter strips every
             // repetition, so a bus name that repeats the prefix yields an id
             // whose controls are addressed to a different player.
-            id: name.strip_prefix(PREFIX).unwrap_or(name).to_owned(),
+            id: player_id(name).to_owned(),
             title,
             artist,
             album: crate::text::truncate(&text("xesam:album"), MAX_ALBUM, "mpris album"),
@@ -550,21 +593,52 @@ impl Worker {
         })
     }
 
+    /// Everything the bar draws, from one player.
+    ///
+    /// Every property read runs under one deadline, on a thread of its own:
+    /// this is where a buffering player used to park the whole bar. What comes
+    /// back is turned into the widget's shape here, off the stopwatch.
+    fn read(&mut self, name: &str) -> Option<MprisPlayer> {
+        let proxy = self.proxy(name)?;
+        let fetched = crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-read", move || {
+            let metadata: HashMap<String, zbus::OwnedVariant> =
+                proxy.property("Metadata").unwrap_or_default();
+            (
+                metadata,
+                proxy
+                    .property::<String>("PlaybackStatus")
+                    .unwrap_or_default(),
+                proxy.property("CanGoNext").unwrap_or(false),
+                proxy.property("CanGoPrevious").unwrap_or(false),
+                proxy.property("CanPause").unwrap_or(false),
+                proxy.property("CanPlay").unwrap_or(false),
+            )
+        });
+        let Some((metadata, status, can_go_next, can_go_previous, can_pause, can_play)) = fetched
+        else {
+            self.stopped_answering(name);
+            return None;
+        };
+        Self::from_metadata(
+            name,
+            metadata,
+            status,
+            can_go_next,
+            can_go_previous,
+            can_pause,
+            can_play,
+        )
+    }
+
     /// A button, sent to whichever player the bar is showing.
     ///
     /// Named rather than passed through: this is a string from a page, and the
     /// interface has methods that a bar has no business calling — `OpenUri`
     /// takes a URI and `SetPosition` takes a track.
     fn control(&self, action: &str) {
-        let method = match action {
-            "play-pause" => "PlayPause",
-            "next" => "Next",
-            "previous" => "Previous",
-            "stop" => "Stop",
-            other => {
-                tracing::debug!("no such media action {other:?}");
-                return;
-            }
+        let Some(method) = control_method(action) else {
+            tracing::debug!("no such media action {action:?}");
+            return;
         };
         let Some(name) = self
             .last
@@ -591,6 +665,22 @@ impl Worker {
             .cache_properties(zbus::proxy::CacheProperties::No)
             .build_blocking()
             .ok()
+    }
+}
+
+/// The MPRIS method a bar action names, if the bar may name one.
+///
+/// The four verbs on the widget, exactly as the shell sends them. Anything
+/// else — including `Seek` and `SetPosition`, which the bar does not expose —
+/// is `None`, and the worker logs it rather than passing it through: a string
+/// from a page must not reach methods that take a URI or a track.
+fn control_method(action: &str) -> Option<&'static str> {
+    match action {
+        "play-pause" => Some("PlayPause"),
+        "next" => Some("Next"),
+        "previous" => Some("Previous"),
+        "stop" => Some("Stop"),
+        _ => None,
     }
 }
 
@@ -823,6 +913,357 @@ mod tests {
             Worker::preferred_player(reversed).as_deref(),
             Some("playing")
         );
+    }
+
+    /// A bus name is a player only with the prefix and something after it.
+    /// The dot is part of the prefix, so the bare interface name and a name
+    /// that merely starts with the same letters are not players.
+    #[test]
+    fn only_names_after_the_prefix_are_players() {
+        let names = vec![
+            "org.freedesktop.DBus".to_owned(),
+            ":1.42".to_owned(),
+            "org.mpris.MediaPlayer2".to_owned(),
+            "org.mpris.MediaPlayer2x.spotify".to_owned(),
+            "org.mpris.MediaPlayer2.".to_owned(),
+            "org.mpris.MediaPlayer2.spotify".to_owned(),
+            "org.mpris.MediaPlayer2.firefox.instance_1_15".to_owned(),
+        ];
+        assert_eq!(
+            player_names(names),
+            [
+                "org.mpris.MediaPlayer2.",
+                "org.mpris.MediaPlayer2.spotify",
+                "org.mpris.MediaPlayer2.firefox.instance_1_15",
+            ]
+        );
+        assert!(!is_player_name("org.mpris.MediaPlayer2"));
+        assert!(!is_player_name("org.mpris.MediaPlayer2x.foo"));
+        assert!(is_player_name("org.mpris.MediaPlayer2.mpd"));
+    }
+
+    /// The id is one prefix stripped, not every repetition of it: an id that
+    /// begins with the prefix's own text must survive so controls address the
+    /// player they were read from.
+    #[test]
+    fn a_player_id_strips_one_prefix_only() {
+        assert_eq!(player_id("org.mpris.MediaPlayer2.spotify"), "spotify");
+        assert_eq!(
+            player_id("org.mpris.MediaPlayer2.org.mpris.MediaPlayer2.mpd"),
+            "org.mpris.MediaPlayer2.mpd"
+        );
+        assert_eq!(player_id("not-a-player"), "not-a-player");
+    }
+
+    /// Playing beats paused beats stopped, and anything unrecognised —
+    /// including the empty string a failed read returns — is stopped's rank.
+    /// Matching is exact: MPRIS status strings are capitalised, so a
+    /// lowercased or unknown spelling earns no better than last.
+    #[test]
+    fn playback_statuses_rank_playing_first() {
+        assert_eq!(status_rank("Playing"), 0);
+        assert_eq!(status_rank("Paused"), 1);
+        assert_eq!(status_rank("Stopped"), 2);
+        assert_eq!(status_rank(""), 2);
+        assert_eq!(status_rank("playing"), 2);
+        assert_eq!(status_rank("Buffering"), 2);
+    }
+
+    /// One refresh probes at most the bounded prefix, and never a player
+    /// already known wedged. The bound comes first: wedged names inside the
+    /// prefix shrink the probe set; names past the bound are not admitted to
+    /// replace them.
+    #[test]
+    fn probing_is_bounded_and_skips_unresponsive_players() {
+        let names: Vec<String> = (0..MAX_PLAYERS_PROBED + 5)
+            .map(|i| format!("org.mpris.MediaPlayer2.p{i}"))
+            .collect();
+        let none_wedged = HashSet::new();
+        assert_eq!(
+            probe_candidates(names.clone(), &none_wedged).len(),
+            MAX_PLAYERS_PROBED
+        );
+
+        let mut wedged: HashSet<String> = HashSet::new();
+        wedged.insert("org.mpris.MediaPlayer2.p0".to_owned());
+        wedged.insert("org.mpris.MediaPlayer2.p1".to_owned());
+        let probed = probe_candidates(names, &wedged);
+        assert_eq!(probed.len(), MAX_PLAYERS_PROBED - 2);
+        assert_eq!(probed[0], "org.mpris.MediaPlayer2.p2");
+        assert!(!probed.contains(&"org.mpris.MediaPlayer2.p32".to_owned()));
+    }
+
+    /// A name that left the bus no longer earns its `unresponsive` row; one
+    /// still listed keeps it, so it is skipped until it re-announces.
+    #[test]
+    fn unresponsive_names_for_absent_players_are_forgotten() {
+        let mut unresponsive: HashSet<String> = HashSet::from([
+            "org.mpris.MediaPlayer2.gone".to_owned(),
+            "org.mpris.MediaPlayer2.wedged".to_owned(),
+        ]);
+        prune_unresponsive(
+            &mut unresponsive,
+            &["org.mpris.MediaPlayer2.wedged".to_owned()],
+        );
+        assert!(!unresponsive.contains("org.mpris.MediaPlayer2.gone"));
+        assert!(unresponsive.contains("org.mpris.MediaPlayer2.wedged"));
+
+        prune_unresponsive(&mut unresponsive, &[]);
+        assert!(unresponsive.is_empty());
+    }
+
+    /// Build a metadata map the way a player's `PropertiesChanged` arrives:
+    /// string keys, each value a variant of whatever type was sent.
+    fn meta(entries: Vec<(&str, zbus::OwnedVariant)>) -> HashMap<String, zbus::OwnedVariant> {
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect()
+    }
+
+    fn text_variant(text: &str) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::from(zbus::Str::from(text))
+    }
+
+    fn artists_variant(artists: Vec<&str>) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::try_from(zbus::Variant::from(
+            artists
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<String>>(),
+        ))
+        .expect("a variant of artist names")
+    }
+
+    /// A player that omits a field entirely — no album, no art, no artist —
+    /// still reaches the bar: the missing fields are empty strings, and the
+    /// title it did send stands. The capability flags pass through as read.
+    #[test]
+    fn absent_metadata_fields_fall_back_to_empty_strings() {
+        let metadata = meta(vec![("xesam:title", text_variant("Rhubarb"))]);
+        let player = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.spotify",
+            metadata,
+            "Playing".to_owned(),
+            true,
+            false,
+            true,
+            true,
+        )
+        .expect("a titled player is worth a widget");
+        assert_eq!(player.id, "spotify");
+        assert_eq!(player.title, "Rhubarb");
+        assert_eq!(player.artist, "");
+        assert_eq!(player.album, "");
+        assert_eq!(player.art, "");
+        assert_eq!(player.status, "playing");
+        assert!(player.can_go_next);
+        assert!(!player.can_go_previous);
+        assert!(player.can_pause);
+        assert!(player.can_play);
+    }
+
+    /// Full metadata reads through whole: title, every artist joined, album,
+    /// a remote art URL passed on, and the repeated-prefix id preserved.
+    #[test]
+    fn complete_metadata_reads_through() {
+        let metadata = meta(vec![
+            ("xesam:title", text_variant("Windowlicker")),
+            ("xesam:artist", artists_variant(vec!["Aphex Twin", "AFX"])),
+            ("xesam:album", text_variant("Drukqs")),
+            ("mpris:artUrl", text_variant("https://cdn/cover.jpg")),
+            ("mpris:trackid", text_variant("/org/track/1")),
+            ("xesam:url", text_variant("file:///music/x.flac")),
+        ]);
+        let player = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.org.mpris.MediaPlayer2.mpd",
+            metadata,
+            "Paused".to_owned(),
+            false,
+            true,
+            false,
+            false,
+        )
+        .expect("a complete player");
+        assert_eq!(player.id, "org.mpris.MediaPlayer2.mpd");
+        assert_eq!(player.title, "Windowlicker");
+        assert_eq!(player.artist, "Aphex Twin, AFX");
+        assert_eq!(player.album, "Drukqs");
+        assert_eq!(player.art, "https://cdn/cover.jpg");
+        assert_eq!(player.status, "paused");
+        assert!(!player.can_go_next);
+        assert!(player.can_go_previous);
+        assert!(!player.can_pause);
+        assert!(!player.can_play);
+    }
+
+    /// A value of the wrong type — a number where a title belongs, a bare
+    /// string where the artist list belongs — counts as absent, not as a
+    /// panic or a wrong player. The field the player did send correctly
+    /// still stands.
+    #[test]
+    fn wrongly_typed_metadata_counts_as_absent() {
+        let metadata = meta(vec![
+            ("xesam:title", zbus::OwnedVariant::from(42u32)),
+            ("xesam:artist", text_variant("NotAList")),
+            ("xesam:album", zbus::OwnedVariant::from(true)),
+            ("xesam:trackNumber", zbus::OwnedVariant::from(3i32)),
+        ]);
+        let player = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.firefox",
+            metadata,
+            "Stopped".to_owned(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("a status alone is worth a widget");
+        assert_eq!(player.title, "");
+        assert_eq!(player.artist, "");
+        assert_eq!(player.album, "");
+        assert_eq!(player.art, "");
+        assert_eq!(player.status, "stopped");
+    }
+
+    /// A player with nothing loaded — empty metadata and no status — is not
+    /// a player at all; but any one of the three signals the player exists
+    /// is enough to show it.
+    #[test]
+    fn a_player_with_nothing_to_say_is_no_player() {
+        let empty = || meta(vec![]);
+        assert!(Worker::from_metadata(
+            "org.mpris.MediaPlayer2.browser",
+            empty(),
+            String::new(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .is_none());
+
+        let by_status = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.browser",
+            empty(),
+            "Playing".to_owned(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("a status alone");
+        assert_eq!(by_status.title, "");
+        assert_eq!(by_status.status, "playing");
+
+        let by_title = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.browser",
+            meta(vec![("xesam:title", text_variant("Tab audio"))]),
+            String::new(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("a title alone");
+        assert_eq!(by_title.status, "");
+
+        let by_artist = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.browser",
+            meta(vec![("xesam:artist", artists_variant(vec!["Someone"]))]),
+            String::new(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("an artist alone");
+        assert_eq!(by_artist.title, "");
+        assert_eq!(by_artist.artist, "Someone");
+    }
+
+    /// An empty artist list and present-but-empty title join to nothing and
+    /// do not keep a silent player on the bar.
+    #[test]
+    fn empty_artist_list_and_empty_title_count_as_absent() {
+        let metadata = meta(vec![
+            ("xesam:title", text_variant("")),
+            ("xesam:artist", artists_variant(vec![])),
+            ("xesam:album", text_variant("An album alone is not a track")),
+        ]);
+        assert!(Worker::from_metadata(
+            "org.mpris.MediaPlayer2.quiet",
+            metadata,
+            String::new(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .is_none());
+    }
+
+    /// The four actions the bar sends map to their MPRIS methods.
+    #[test]
+    fn bar_actions_map_to_their_mpris_methods() {
+        assert_eq!(control_method("play-pause"), Some("PlayPause"));
+        assert_eq!(control_method("next"), Some("Next"));
+        assert_eq!(control_method("previous"), Some("Previous"));
+        assert_eq!(control_method("stop"), Some("Stop"));
+    }
+
+    /// Anything else the page sends is refused — including the seek-shaped
+    /// verbs the bar does not expose, the MPRIS method names themselves, and
+    /// near-misses with stray casing or whitespace. A string from a page
+    /// must not reach `SetPosition`, `Seek`, or `OpenUri`.
+    #[test]
+    fn unknown_actions_are_refused_rather_than_passed_through() {
+        for action in [
+            "",
+            "play",
+            "pause",
+            "PlayPause",
+            "Next",
+            "PLAY-PAUSE",
+            "play-pause ",
+            " play-pause",
+            "seek",
+            "Seek",
+            "set-position",
+            "SetPosition",
+            "open-uri",
+            "OpenUri",
+            "raise",
+            "quit",
+        ] {
+            assert_eq!(
+                control_method(action),
+                None,
+                "{action:?} must not reach a player"
+            );
+        }
+    }
+
+    /// A cover art URL from an `http://` player is not passed to the page;
+    /// `art_url` drops unknown schemes and `bound_art` then has an empty
+    /// string to bound.
+    #[test]
+    fn an_http_art_url_is_dropped_not_passed_through() {
+        let metadata = meta(vec![
+            ("xesam:title", text_variant("Stream")),
+            ("mpris:artUrl", text_variant("http://cdn/x.jpg")),
+        ]);
+        let player = Worker::from_metadata(
+            "org.mpris.MediaPlayer2.streamer",
+            metadata,
+            "Playing".to_owned(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("a titled player");
+        assert_eq!(player.art, "");
     }
 
     #[test]
