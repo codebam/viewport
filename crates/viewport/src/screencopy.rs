@@ -297,6 +297,24 @@ where
             *copied = true;
         }
 
+        // Refuse a buffer that cannot hold the copy before queueing it. The
+        // blit in `state.rs` rechecks this at serve time and fails the frame
+        // there too, but only after the output has been composited offscreen —
+        // and a handler that never validates (the test handler is not the only
+        // kind there is) would queue the doomed copy and claim `ready` over
+        // pixels that were never written. The frame's region is the size the
+        // client was offered in its `buffer` event, so anything smaller — or
+        // not shared memory at all, which this protocol never serves — is a
+        // failed frame now, not a queued one. Checked on the buffer's own
+        // geometry: a buffer at the right size but with a tight stride or a
+        // far offset is caught by the blit's own bounds at serve time, and
+        // fails the frame there rather than aborting.
+        if let Err(e) = buffer_fits_region(&buffer, data.region.size) {
+            tracing::warn!("screencopy failed: {e}");
+            frame.failed();
+            return;
+        }
+
         if let Err(e) = state.queue_copy(frame, data, &buffer, with_damage) {
             tracing::warn!("screencopy failed: {e}");
             frame.failed();
@@ -306,6 +324,37 @@ where
         // tell the client its screenshot was in a buffer that still holds
         // whatever it held before.
     }
+}
+
+/// Whether `buffer` can hold a copy of `region`.
+///
+/// The size the client was offered in the frame's `buffer` event is the
+/// region's, so a buffer whose own width/height fall short of it — or one
+/// that is not shared memory at all, which this protocol never serves —
+/// cannot be written to. Refusing it here, before the copy is queued, is
+/// what keeps an undersized buffer a failed frame rather than a queued copy
+/// that a handler which never validates would serve as `ready` over
+/// unwritten pixels. The mapping's length is not the geometry: a pool can
+/// back a buffer smaller than the frame while the pool itself is large, so
+/// the width and height the client declared are what is checked. Offset,
+/// stride and the far edge of the mapping are the blit's bounds to enforce
+/// at serve time (`shm_blit_dest` in `state.rs`); they fail the frame there
+/// rather than aborting, and checking the geometry here keeps this to the
+/// one refusal possible before any work is queued.
+fn buffer_fits_region(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    region: Size<i32, Physical>,
+) -> Result<(), String> {
+    smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, _len, data| {
+        if data.width < region.w || data.height < region.h {
+            return Err(format!(
+                "the client's buffer is {}x{} and the copy is {}x{}",
+                data.width, data.height, region.w, region.h
+            ));
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("the client did not give shared memory: {e}"))?
 }
 
 /// Finish a frame whose copy succeeded.
@@ -515,5 +564,618 @@ mod tests {
     fn an_output_with_no_mode_clamps_everything_to_empty() {
         let region = clamp_region(0, 0, 100, 100, Size::from((0, 0)));
         assert!(region.is_empty());
+    }
+
+    // Wire-level failure paths, driven over a real socketpair against the
+    // real dispatch above. The unit tests pin the arithmetic; these pin
+    // what the client is told (and what it is *not* told) when a copy
+    // cannot be served: a removed output, a `queue_copy` refusal, a
+    // second copy on one frame, and a buffer smaller than the frame.
+    // In every case the answer on the wire is the protocol's `failed`
+    // (or its protocol error), never silence and never a panic.
+    mod wire {
+        use super::*;
+        use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::reexports::wayland_server::{
+            backend::ClientData, protocol::wl_buffer::WlBuffer, protocol::wl_shm,
+        };
+        use smithay::utils::Transform;
+        use smithay::wayland::buffer::BufferHandler;
+        use smithay::wayland::compositor::{
+            CompositorClientState, CompositorHandler, CompositorState,
+        };
+        use smithay::wayland::shm::{ShmHandler, ShmState};
+        use wayland_client::protocol::{
+            wl_buffer as client_buffer, wl_compositor, wl_output, wl_registry, wl_shm as shm_c,
+            wl_shm_pool, wl_surface as client_surface,
+        };
+        use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+        use wayland_protocols_wlr::screencopy::v1::client::{
+            zwlr_screencopy_frame_v1 as frame_c, zwlr_screencopy_manager_v1 as manager_c,
+        };
+
+        #[derive(Default)]
+        struct TestClientData {
+            compositor_state: CompositorClientState,
+        }
+
+        impl ClientData for TestClientData {}
+
+        /// A shared-memory file of this harness's own.
+        ///
+        /// `cargo test` runs these tests as threads of one process, so a path
+        /// keyed on the pid alone is a path every test writes through: one
+        /// harness truncating it while another maps a buffer from it turns a
+        /// size assertion into a flake, and one `Drop` deletes the file out
+        /// from under the rest. The counter keeps each harness to its file.
+        fn scratch_shm_path() -> std::path::PathBuf {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            std::env::temp_dir().join(format!(
+                "viewport-screencopy-unit-{}-{}.shm",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        }
+
+        /// What the recording handler should do with a copy request.
+        #[derive(Clone, Copy, PartialEq)]
+        enum CopyOutcome {
+            /// Record the copy and serve it: `finish` sends the `ready` a
+            /// successful copy ends with.
+            Queue,
+            /// Refuse it, as an import or backend failure would.
+            Fail,
+        }
+
+        struct TestState {
+            compositor_state: CompositorState,
+            shm_state: ShmState,
+            copied: usize,
+            outcome: CopyOutcome,
+        }
+
+        impl CompositorHandler for TestState {
+            fn compositor_state(&mut self) -> &mut CompositorState {
+                &mut self.compositor_state
+            }
+
+            fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+                &client
+                    .get_data::<TestClientData>()
+                    .expect("test client data")
+                    .compositor_state
+            }
+
+            fn commit(
+                &mut self,
+                _surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+            ) {
+            }
+        }
+
+        impl BufferHandler for TestState {
+            fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+        }
+
+        impl ShmHandler for TestState {
+            fn shm_state(&self) -> &ShmState {
+                &self.shm_state
+            }
+        }
+
+        impl smithay::wayland::output::OutputHandler for TestState {}
+
+        impl ScreencopyHandler for TestState {
+            fn queue_copy(
+                &mut self,
+                frame: &ZwlrScreencopyFrameV1,
+                state: &FrameState,
+                buffer: &WlBuffer,
+                with_damage: bool,
+            ) -> Result<(), String> {
+                self.copied += 1;
+                if self.outcome == CopyOutcome::Fail {
+                    return Err(format!("import failed for {buffer:?}"));
+                }
+                // A real handler composites the output offscreen and blits it
+                // into `buffer` here; this one has no renderer, so the serve is
+                // the `ready` that follows a successful copy — which is what
+                // the client is owed either way, and what a frame requested
+                // after a failed one has to reach.
+                finish(frame, state.region, with_damage);
+                Ok(())
+            }
+        }
+
+        smithay::delegate_dispatch2!(TestState);
+        crate::delegate_screencopy!(TestState);
+
+        #[derive(Default, Clone)]
+        struct Capture {
+            width: i32,
+            height: i32,
+            stride: i32,
+            answered_buffer: bool,
+            ready: bool,
+            failed: bool,
+            damage: Option<(u32, u32, u32, u32)>,
+        }
+
+        #[derive(Default)]
+        struct ClientSide {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<shm_c::WlShm>,
+            screencopy: Option<manager_c::ZwlrScreencopyManagerV1>,
+            outputs: Vec<wl_output::WlOutput>,
+            captures: std::collections::HashMap<wayland_client::backend::ObjectId, Capture>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for ClientSide {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                else {
+                    return;
+                };
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
+                    }
+                    "wl_shm" => state.shm = Some(registry.bind(name, version.min(1), qh, ())),
+                    "zwlr_screencopy_manager_v1" => {
+                        state.screencopy = Some(registry.bind(name, version.min(3), qh, ()))
+                    }
+                    "wl_output" => {
+                        state
+                            .outputs
+                            .push(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        wayland_client::delegate_noop!(ClientSide: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(ClientSide: ignore shm_c::WlShm);
+        wayland_client::delegate_noop!(ClientSide: ignore wl_shm_pool::WlShmPool);
+        wayland_client::delegate_noop!(ClientSide: ignore client_surface::WlSurface);
+        wayland_client::delegate_noop!(ClientSide: ignore wl_output::WlOutput);
+        wayland_client::delegate_noop!(ClientSide: ignore client_buffer::WlBuffer);
+        wayland_client::delegate_noop!(
+            ClientSide: ignore manager_c::ZwlrScreencopyManagerV1
+        );
+
+        impl Dispatch<frame_c::ZwlrScreencopyFrameV1, ()> for ClientSide {
+            fn event(
+                state: &mut Self,
+                frame: &frame_c::ZwlrScreencopyFrameV1,
+                event: frame_c::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                let Some(capture) = state.captures.get_mut(&frame.id()) else {
+                    return;
+                };
+                match event {
+                    frame_c::Event::Buffer {
+                        width,
+                        height,
+                        stride,
+                        ..
+                    } => {
+                        capture.width = width as i32;
+                        capture.height = height as i32;
+                        capture.stride = stride as i32;
+                        capture.answered_buffer = true;
+                    }
+                    frame_c::Event::Ready { .. } => capture.ready = true,
+                    frame_c::Event::Failed => capture.failed = true,
+                    frame_c::Event::Damage {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => capture.damage = Some((x, y, width, height)),
+                    _ => {}
+                }
+            }
+        }
+
+        struct Harness {
+            display: smithay::reexports::wayland_server::Display<TestState>,
+            state: TestState,
+            output: Output,
+            global: smithay::reexports::wayland_server::backend::GlobalId,
+            connection: Connection,
+            queue: EventQueue<ClientSide>,
+            client: ClientSide,
+            file: std::fs::File,
+            shm_path: std::path::PathBuf,
+        }
+
+        fn test_output(name: &str) -> Output {
+            let output = Output::new(
+                name.to_owned(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Viewport".to_owned(),
+                    model: "Unit".to_owned(),
+                    serial_number: String::new(),
+                },
+            );
+            let mode = Mode {
+                size: (64, 48).into(),
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                Some(smithay::output::Scale::Integer(1)),
+                Some((0, 0).into()),
+            );
+            output.set_preferred(mode);
+            output
+        }
+
+        impl Harness {
+            fn new(outcome: CopyOutcome) -> Self {
+                let display = smithay::reexports::wayland_server::Display::<TestState>::new()
+                    .expect("test display");
+                let mut dh = display.handle();
+                let compositor_state = CompositorState::new::<TestState>(&dh);
+                let shm_state = ShmState::new::<TestState>(&dh, vec![wl_shm::Format::Xrgb8888]);
+                let _ = ScreencopyState::new::<TestState>(&dh);
+                let output = test_output("UNIT-1");
+                let global = output.create_global::<TestState>(&dh);
+                let state = TestState {
+                    compositor_state,
+                    shm_state,
+                    copied: 0,
+                    outcome,
+                };
+
+                let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+                dh.insert_client(server_stream, Arc::new(TestClientData::default()))
+                    .expect("insert client");
+
+                let connection = Connection::from_socket(client_stream).expect("client connection");
+                let queue = connection.new_event_queue();
+                let qh = queue.handle();
+                connection.display().get_registry(&qh, ());
+                let client = ClientSide::default();
+                let shm_path = scratch_shm_path();
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&shm_path)
+                    .expect("open shm backing");
+                let _ = std::fs::remove_file(&shm_path);
+
+                let mut harness = Self {
+                    display,
+                    state,
+                    output,
+                    global,
+                    connection,
+                    queue,
+                    client,
+                    file,
+                    shm_path,
+                };
+                harness.pump();
+                harness.state.copied = 0;
+                harness.client.captures.clear();
+                harness
+            }
+
+            fn pump(&mut self) {
+                for _ in 0..16 {
+                    let _ = self.connection.flush();
+                    let _ = self.display.dispatch_clients(&mut self.state);
+                    let _ = self.display.flush_clients();
+                    // A would-block read is the ordinary case: nothing has
+                    // arrived since the last round. The dispatch above is
+                    // what makes progress; this only drains the socket.
+                    if let Some(guard) = self.connection.prepare_read() {
+                        let _ = guard.read();
+                    }
+                    let _ = self.queue.dispatch_pending(&mut self.client);
+                }
+            }
+
+            fn pump_until(&mut self, done: impl Fn(&ClientSide) -> bool) {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    self.pump();
+                    if done(&self.client) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+
+            fn first_output(&self) -> wl_output::WlOutput {
+                self.client
+                    .outputs
+                    .first()
+                    .cloned()
+                    .expect("an output global to capture")
+            }
+
+            fn capture_output(&mut self) -> frame_c::ZwlrScreencopyFrameV1 {
+                let qh = self.queue.handle();
+                let manager = self.client.screencopy.as_ref().expect("screencopy manager");
+                let frame = manager.capture_output(0, &self.first_output(), &qh, ());
+                self.client.captures.insert(frame.id(), Capture::default());
+                self.pump_until(|c| {
+                    c.captures
+                        .get(&frame.id())
+                        .is_some_and(|cap| cap.answered_buffer || cap.failed)
+                });
+                frame
+            }
+
+            fn capture_region(
+                &mut self,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+            ) -> frame_c::ZwlrScreencopyFrameV1 {
+                let qh = self.queue.handle();
+                let manager = self.client.screencopy.as_ref().expect("screencopy manager");
+                let frame = manager.capture_output_region(
+                    0,
+                    &self.first_output(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    &qh,
+                    (),
+                );
+                self.client.captures.insert(frame.id(), Capture::default());
+                self.pump_until(|c| {
+                    c.captures
+                        .get(&frame.id())
+                        .is_some_and(|cap| cap.answered_buffer || cap.failed)
+                });
+                frame
+            }
+
+            fn capture(&self, frame: &frame_c::ZwlrScreencopyFrameV1) -> Capture {
+                self.client
+                    .captures
+                    .get(&frame.id())
+                    .cloned()
+                    .expect("the capture was registered")
+            }
+
+            /// A shm buffer of `width` x `height` at the frame's stride.
+            fn shm_buffer(
+                &mut self,
+                width: i32,
+                height: i32,
+                stride: i32,
+            ) -> client_buffer::WlBuffer {
+                use std::io::{Seek, SeekFrom, Write};
+                let len = (stride * height) as usize;
+                self.file.set_len(len as u64).expect("size shm backing");
+                let _ = self.file.seek(SeekFrom::Start(0));
+                self.file
+                    .write_all(&vec![0xffu8; len])
+                    .expect("write shm backing");
+                let _ = self.file.seek(SeekFrom::Start(0));
+                let qh = self.queue.handle();
+                let pool = self.client.shm.as_ref().expect("wl_shm").create_pool(
+                    unsafe { BorrowedFd::borrow_raw(self.file.as_fd().as_raw_fd()) },
+                    len as i32,
+                    &qh,
+                    (),
+                );
+                let buffer =
+                    pool.create_buffer(0, width, height, stride, shm_c::Format::Xrgb8888, &qh, ());
+                pool.destroy();
+                buffer
+            }
+
+            /// The output goes away: every strong `Output` handle is dropped
+            /// and the global is removed, exactly as an unplug leaves it. The
+            /// client's bound `wl_output` proxy stays alive on its side.
+            fn remove_output(&mut self) {
+                let dh = self.display.handle();
+                dh.remove_global::<TestState>(self.global.clone());
+                self.output = gone_output();
+                self.pump();
+            }
+
+            fn set_outcome(&mut self, outcome: CopyOutcome) {
+                self.state.outcome = outcome;
+            }
+        }
+
+        impl Drop for Harness {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.shm_path);
+            }
+        }
+
+        #[test]
+        fn capture_output_on_a_removed_output_fails_the_frame() {
+            let mut harness = Harness::new(CopyOutcome::Queue);
+            harness.remove_output();
+
+            let frame = harness.capture_output();
+            let capture = harness.capture(&frame);
+            assert!(capture.failed, "a removed output must fail, not wedge");
+            assert!(
+                !capture.answered_buffer,
+                "no buffer may be offered for a gone output"
+            );
+            assert_eq!(
+                harness.state.copied, 0,
+                "nothing may be queued for a gone output"
+            );
+        }
+
+        #[test]
+        fn capture_output_region_on_a_removed_output_fails_the_frame() {
+            let mut harness = Harness::new(CopyOutcome::Queue);
+            harness.remove_output();
+
+            let frame = harness.capture_region(0, 0, 32, 24);
+            let capture = harness.capture(&frame);
+            assert!(capture.failed, "a removed output must fail, not wedge");
+            assert!(
+                !capture.answered_buffer,
+                "no buffer may be offered for a gone output"
+            );
+            assert_eq!(
+                harness.state.copied, 0,
+                "nothing may be queued for a gone output"
+            );
+        }
+
+        #[test]
+        fn a_failed_queue_copy_fails_the_frame() {
+            let mut harness = Harness::new(CopyOutcome::Fail);
+
+            let frame = harness.capture_output();
+            let capture = harness.capture(&frame);
+            assert!(
+                capture.answered_buffer,
+                "the frame must be offered a buffer first"
+            );
+            let (buffer, _fd) = {
+                let b = harness.shm_buffer(capture.width, capture.height, capture.stride);
+                (b, ())
+            };
+            frame.copy(&buffer);
+            harness.pump_until(|c| {
+                c.captures
+                    .get(&frame.id())
+                    .is_some_and(|cap| cap.failed || cap.ready)
+            });
+            let capture = harness.capture(&frame);
+            assert!(capture.failed, "a refused copy must fail the frame");
+            assert!(!capture.ready, "a refused copy must never claim ready");
+        }
+
+        #[test]
+        fn a_second_copy_after_failure_is_refused() {
+            let mut harness = Harness::new(CopyOutcome::Fail);
+
+            let frame = harness.capture_output();
+            let capture = harness.capture(&frame);
+            let buffer = harness.shm_buffer(capture.width, capture.height, capture.stride);
+            frame.copy(&buffer);
+            harness.pump_until(|c| c.captures.get(&frame.id()).is_some_and(|cap| cap.failed));
+            assert!(harness.capture(&frame).failed);
+
+            // The frame was failed once; a second copy on it is the
+            // protocol's `already_used` error, not a second serving attempt
+            // and not a second `failed`.
+            frame.copy(&buffer);
+            harness.pump_until(|_| false);
+            assert_eq!(
+                harness.state.copied, 1,
+                "the second copy must not reach the handler"
+            );
+            assert!(
+                harness.connection.protocol_error().is_some(),
+                "the second copy must cost the client its connection"
+            );
+        }
+
+        #[test]
+        fn an_undersized_buffer_fails_the_frame_without_serving() {
+            let mut harness = Harness::new(CopyOutcome::Queue);
+
+            let frame = harness.capture_output();
+            let capture = harness.capture(&frame);
+            assert!(
+                capture.answered_buffer,
+                "the frame must be offered a buffer first"
+            );
+            // Half the frame's height, at the frame's stride: a legal buffer
+            // to create, and too small for the copy.
+            let buffer = harness.shm_buffer(capture.width, capture.height / 2, capture.stride);
+            frame.copy(&buffer);
+            harness.pump_until(|c| {
+                c.captures
+                    .get(&frame.id())
+                    .is_some_and(|cap| cap.failed || cap.ready)
+            });
+            let capture = harness.capture(&frame);
+            assert!(capture.failed, "an undersized buffer must fail the frame");
+            assert!(!capture.ready, "an undersized copy must never claim ready");
+            assert_eq!(
+                harness.state.copied, 0,
+                "an undersized copy must not be queued"
+            );
+        }
+
+        #[test]
+        fn a_frame_after_a_failed_one_is_still_served() {
+            let mut harness = Harness::new(CopyOutcome::Fail);
+
+            let dead = harness.capture_output();
+            let capture = harness.capture(&dead);
+            let buffer = harness.shm_buffer(capture.width, capture.height, capture.stride);
+            dead.copy(&buffer);
+            harness.pump_until(|c| c.captures.get(&dead.id()).is_some_and(|cap| cap.failed));
+            assert!(harness.capture(&dead).failed, "the first frame must fail");
+
+            // The failure was that frame's, not the output's: the same
+            // output still offers a buffer, and the next frame is served
+            // rather than the session staying stuck on the one that failed.
+            harness.set_outcome(CopyOutcome::Queue);
+            let live = harness.capture_output();
+            let capture = harness.capture(&live);
+            assert!(
+                capture.answered_buffer,
+                "a frame after a failed one must be offered a buffer"
+            );
+            assert!(
+                !capture.failed,
+                "the next frame must not inherit the failure"
+            );
+            let (width, height, stride) = (capture.width, capture.height, capture.stride);
+            let buffer = harness.shm_buffer(width, height, stride);
+            live.copy_with_damage(&buffer);
+            harness.pump_until(|c| {
+                c.captures
+                    .get(&live.id())
+                    .is_some_and(|cap| cap.ready || cap.failed)
+            });
+            let capture = harness.capture(&live);
+            assert!(capture.ready, "a frame after a failed one must be served");
+            assert!(!capture.failed, "the served frame must not also fail");
+            assert_eq!(
+                capture.damage,
+                Some((0, 0, width as u32, height as u32)),
+                "copy_with_damage must damage the whole region it copied"
+            );
+        }
     }
 }
