@@ -101,6 +101,145 @@ function showStatusOsd(status) {
   }, 1200);
 }
 
+/* ------------------------------------------------------------------------
+ * More to show than fits
+ *
+ * A bar with more workspaces or windows on it than it has room for used to
+ * simply run off the end of the strip: the last buttons were laid out past the
+ * edge and painted over the modules on the right, or clipped away with nothing
+ * to say anything was missing. What happens instead is one rule, and it is the
+ * same for both halves of the chrome — the strip draws a window of its items
+ * and exactly one carrier stands for the rest, so a bar that cannot show
+ * everything says how much it is not showing.
+ *
+ * The cost of one button is estimated from the text it is about to carry
+ * rather than measured. Measuring is getBoundingClientRect per button, which is
+ * a synchronous reflow, and the chrome is re-synced from a relayout — which a
+ * divider drag runs once per mousemove. What the estimate is made of is what
+ * shell.css already says about the bar: around 7px a glyph, the button's own
+ * padding, a 4px gap between buttons, and 16rem — the taskbar's `max-width` —
+ * as the ceiling for one entry. It is a budget, not a layout: it decides only
+ * whether there is more to say than room to say it, and by how much.
+ * --------------------------------------------------------------------- */
+
+const BAR_GLYPH_PX = 7;
+const BAR_ITEM_PAD_PX = 22;
+const BAR_ITEM_GAP_PX = 4;
+/* `.taskbar button { max-width: 16rem }`, at the 16px root the bar is set in. */
+const BAR_ITEM_MAX_PX = 16 * 16;
+/* How much of the output the left half of the bar — workspaces and taskbar —
+ * may claim at all. The modules on the right have widths of their own and
+ * nothing here can shrink them, so the chrome is the half that yields. */
+const BAR_CHROME_SHARE = 0.6;
+/* And how much of that the workspace pills may claim before the taskbar gets
+ * any: the pills are one digit each on a default desktop, so a strip that
+ * eats the whole left half would be a bar showing thirty workspace numbers and
+ * no window titles. */
+const BAR_WORKSPACE_SHARE = 0.5;
+
+function barItemWidth(item) {
+  const text = typeof item?.text === 'string' ? item.text : '';
+  return Math.min(BAR_ITEM_MAX_PX, text.length * BAR_GLYPH_PX + BAR_ITEM_PAD_PX);
+}
+
+function barItemsWidth(items) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  return items.reduce((sum, item) => sum + barItemWidth(item), 0)
+    + BAR_ITEM_GAP_PX * (items.length - 1);
+}
+
+/* The width one output's chrome is allowed to claim, or Infinity when the
+ * output has not been measured yet — an unbounded bar draws everything, which
+ * is the old behaviour and the right answer before there is a screen. */
+function barChromeBudget(output) {
+  const width = output?.rect?.width;
+  if (!Number.isFinite(width) || width <= 0) return Infinity;
+  return Math.floor(width * BAR_CHROME_SHARE);
+}
+
+/* The items a strip can draw within `budget` pixels.
+ *
+ * Every item fits: the list comes back untouched. Otherwise a contiguous
+ * window of it does, and one carrier is added whose text is how many items the
+ * window leaves out:
+ *
+ *  - an item marked `keep` is never left out. That is the pill of the
+ *    workspace this output is showing and the taskbar entry with the
+ *    keyboard, and they are the two things the strip exists to report. At most
+ *    one of each is marked, which is why a single item is honoured here rather
+ *    than a set of them;
+ *  - the window is contiguous, so the order of what is drawn is the list's own
+ *    order and a strip never looks shuffled;
+ *  - when the window starts at the first item the carrier sits after it, which
+ *    is the ordinary case: a strip that is too long loses its tail;
+ *  - when the window had to be slid along to reach a `keep` item further out,
+ *    the carrier sits in front of it instead and one count covers both ends —
+ *    only one carrier, always, because a bar with two "+" buttons is a puzzle
+ *    rather than a count;
+ *  - a single item is never replaced by a carrier. There is nothing hidden, so
+ *    there is no count to show, and a lone window's title clipped is worth
+ *    more than a "+0".
+ *
+ * The budget is a soft one in exactly one respect: the item that has to stay
+ * visible is drawn even when it alone is wider than the strip. Something over
+ * the edge is a bar that looks full; losing the focused window is a bar that
+ * lies. */
+function fitBarItems(items, budget, noun = 'items') {
+  if (!Array.isArray(items) || items.length < 2) return items;
+  if (!Number.isFinite(budget)) return items;
+  if (barItemsWidth(items) <= budget) return items;
+
+  let last = items.length - 1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].keep) { last = i; break; }
+  }
+
+  /* The carrier's slot is reserved before the window is chosen, and reserved
+     at its widest: the count is not known until the window is, and a window
+     chosen against a narrower carrier than the one finally drawn could print
+     a count that does not fit. */
+  const reserve = barItemWidth({ text: `+${items.length}` }) + BAR_ITEM_GAP_PX;
+
+  /* The window grows outward from the item that has to stay: to the right
+     first, because a strip that is too long loses its tail — that is the
+     ordinary case and the entries nearest the one that matters are the ones
+     worth keeping — and then to the left for whatever room is left. */
+  let start = last;
+  let end = last;
+  let used = barItemWidth(items[last]);
+  for (let i = last + 1; i < items.length; i++) {
+    const width = barItemWidth(items[i]) + BAR_ITEM_GAP_PX;
+    if (used + width + reserve > budget) break;
+    used += width;
+    end = i;
+  }
+  for (let i = last - 1; i >= 0; i--) {
+    const width = barItemWidth(items[i]) + BAR_ITEM_GAP_PX;
+    if (used + width + reserve > budget) break;
+    used += width;
+    start = i;
+  }
+
+  const hidden = items.length - (end - start + 1);
+  if (hidden <= 0) return items;
+
+  const carrier = {
+    key: 'overflow',
+    text: `+${hidden}`,
+    className: 'overflow',
+    label: `${hidden} more ${noun}`,
+    current: false,
+    /* Read back by syncButtons' one click listener: a carrier stands for items
+       it cannot name, so there is nothing for a click on it to activate. */
+    carrier: true,
+  };
+  const shown = items.slice(start, end + 1);
+  /* Where it sits: after the window when the window is the head of the list —
+     the tail is what went — and in front of it when items went off the left
+     edge too. One carrier either way, because one count covers both ends. */
+  return start === 0 ? [...shown, carrier] : [carrier, ...shown];
+}
+
 /* A row of buttons, kept and updated rather than rebuilt.
  *
  * This used to be replaceChildren() and a fresh element per entry, which cost
@@ -121,10 +260,21 @@ function syncButtons(container, items, activate) {
     let button = existing[i];
     if (button === undefined) {
       button = document.createElement('button');
-      button.addEventListener('click', () => activate(button.dataset.key));
+      /* One listener for the life of the element, so it cannot close over the
+         item it was made for — it reads the key off the element instead. A
+         carrier (see fitBarItems) has no item behind its key: it stands for
+         what is hidden, and there is nothing there to activate. */
+      button.addEventListener('click', () => {
+        if (button._carrier) return;
+        activate(button.dataset.key);
+      });
       container.append(button);
     }
     const item = items[i];
+    /* Not guarded, unlike everything below: a plain property write dirties no
+       element, and this one has to change with the position — the last slot
+       before a strip shrinks is the carrier's and becomes a real item's. */
+    button._carrier = item.carrier === true;
     /* Guarded exactly as renderBarModules() guards its strings: an assignment
        dirties the element whether or not the value is new, and a dirty element
        is a repaint of a bar that mostly has nothing to say. */
@@ -154,26 +304,37 @@ function renderBarChrome(name) {
   const output = outputs.get(name);
   if (!output) return;
 
+  /* What the left half of this bar has room for, and what the workspace pills
+     take of it before the taskbar is given the rest. Both strips are fitted
+     before either is drawn, so the taskbar's budget is the room the pills
+     actually used — including the carrier, if they had to clip. See
+     fitBarItems. */
+  const chrome = barChromeBudget(output);
+
   /* Built by joining an array rather than by concatenating, so the string is
      the same one every render for an unchanged button and the guard above can
      see that it is. */
-  syncButtons(output.workspacesEl,
-    sortedWorkspaceIds().map((n) => {
-      const host = hostOfWorkspace(n);
-      const classes = [];
-      if (n === output.workspace) classes.push('active');
-      if (host !== null && host !== name) classes.push('elsewhere');
-      return {
-        key: String(n), text: workspaceCatalog.get(n) ?? String(n),
-        className: classes.join(' '),
-        label: `Workspace ${workspaceCatalog.get(n) ?? n}`,
-        current: n === output.workspace,
-      };
-    }),
+  const pills = fitBarItems(sortedWorkspaceIds().map((n) => {
+    const host = hostOfWorkspace(n);
+    const classes = [];
+    if (n === output.workspace) classes.push('active');
+    if (host !== null && host !== name) classes.push('elsewhere');
+    return {
+      key: String(n), text: workspaceCatalog.get(n) ?? String(n),
+      className: classes.join(' '),
+      label: `Workspace ${workspaceCatalog.get(n) ?? n}`,
+      current: n === output.workspace,
+      /* The workspace on screen is the one thing this strip is for; it is
+         drawn even when the strip has to clip its neighbours. */
+      keep: n === output.workspace,
+    };
+  }), chrome * BAR_WORKSPACE_SHARE, 'workspaces');
+
+  syncButtons(output.workspacesEl, pills,
     (key) => switchWorkspace(name, Number(key)));
 
   syncButtons(output.taskbarEl,
-    idsOf(output.workspace).filter((id) => views.has(id)).map((id) => {
+    fitBarItems(idsOf(output.workspace).filter((id) => views.has(id)).map((id) => {
       const view = views.get(id);
       const classes = [];
       if (id === focusedId) classes.push('focused');
@@ -186,8 +347,11 @@ function renderBarChrome(name) {
         className: classes.join(' '),
         label: isFloating(id) ? `${text}, floating` : text,
         current: id === focusedId,
+        /* The window with the keyboard, for the same reason as the pill: a
+           taskbar that clipped it away would stop saying which window has it. */
+        keep: id === focusedId,
       };
-    }),
+    }), Math.max(0, chrome - barItemsWidth(pills)), 'windows'),
     (key) => {
       const id = Number(key);
       if (isMinimized(id)) setMinimized(id, false);
