@@ -329,7 +329,10 @@ function lockForm() {
   });
   input.addEventListener('keydown', (e) => {
     e.stopPropagation?.();
-    if (e.key === 'Enter') {
+    /* A held Enter repeats; submitting the password twice would ask the
+       seat to unlock twice for one press. */
+    if (isRepeatKeydown(e)) return;
+    if (isKeyChord(e, 'Enter')) {
       /* Read off the element as well as off the `input` event, because a key
          injected by the on-screen keyboard arrives as a real key press on the
          seat and the two paths have no reason to agree about ordering. */

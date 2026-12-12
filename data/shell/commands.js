@@ -1440,21 +1440,41 @@ document.addEventListener('click', () => {
   closeSettings();
 });
 
-/* Escape closes the settings panel.
+/* Escape closes the topmost open surface.
  *
  * The only global key handler in the shell, and it is here rather than in
  * settings.js for the reason the click above is here: it is a rule about the
  * document, not about one dialog, and a keydown that lands on the body reaches
- * no element's own listener. The panel is the one surface with several fields
- * in it, so "get me out of this" has to work from wherever the caret ended up
- * — the fields' own Escape handlers stop the event when they have something to
- * undo, so the first press puts a half-typed number back and the second closes
- * the panel.
+ * no element's own listener. The topmost key-nav surface goes first — its
+ * binding is on its dialog, which this press never reaches — and only when
+ * no such surface is up does the settings panel close, which is the one
+ * surface with several fields in it, so "get me out of this" has to work
+ * from wherever the caret ended up — the fields' own Escape handlers stop
+ * the event when they have something to undo, so the first press puts a
+ * half-typed number back and the second closes the panel. One press, one
+ * surface, always: a held Escape's repeats close nothing, and a press while
+ * a picker sits over the panel takes the picker down and leaves the panel.
  *
- * Every other picker is dismissed by pressing its own chord again, which works
- * because the compositor routes bound chords before the page sees them. */
+ * Every other picker is also dismissed by pressing its own chord again,
+ * which works because the compositor routes bound chords before the page
+ * sees them. */
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape') return;
+  if (!isKeyChord(event, 'Escape')) return;
+  /* A held Escape repeats; the first press already took the topmost
+     surface down, and the repeat must not take the next one with it. */
+  if (isRepeatKeydown(event)) return;
+  /* The topmost key-nav surface first: its own binding is on its dialog,
+     which a keydown that landed on the body never reaches. Only when no
+     such surface is up does the settings panel — which binds no key-nav
+     of its own, because its fields are the keyboard — close here. One
+     press, one surface: never the panel and a picker together. */
+  const top = typeof keyNavTop === 'function' ? keyNavTop() : null;
+  const dismiss = top ? keyNavState.get(top)?.on?.dismiss : null;
+  if (typeof dismiss === 'function') {
+    event.preventDefault?.();
+    dismiss();
+    return;
+  }
   if (!settingsOpen) return;
   event.preventDefault?.();
   closeSettings();

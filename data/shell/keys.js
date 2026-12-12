@@ -54,6 +54,111 @@
 const KEY_NAV_ROW = 'kbd-row';
 const KEY_NAV_HERE = 'kbd-here';
 
+/* Modifier order for a chord, written once so "Shift+Ctrl" and "Ctrl+Shift"
+ * cannot mean different things on different surfaces. The order is the one
+ * the compositor's own keymap descriptions use (Mod4+Ctrl+Shift+Alt+key in
+ * the tutorial and the config file), so a chord read off that list and a
+ * chord built from a live event land on the same string. `Meta` is how a
+ * browser spells the super key; the compositor calls the same chord Mod4,
+ * so the two spellings are folded together here rather than left for each
+ * caller to rename. Named keys keep the spelling the event carries
+ * (`ArrowDown`, `Escape`, ...), which a modifier press never changes. */
+const KEY_CHORD_MODIFIERS = [
+  ['meta', 'Mod4'], ['ctrl', 'Ctrl'], ['shift', 'Shift'], ['alt', 'Alt'],
+];
+const KEY_CHORD_MODIFIER_NAMES = new Map([
+  ...KEY_CHORD_MODIFIERS.map(([flag, name]) => [name.toLowerCase(), name]),
+  ['mod4', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
+  ['control', 'Ctrl'],
+]);
+
+/* The canonical chord for a live keyboard event, or for a chord string a
+ * config file wrote down.
+ *
+ * Two inputs, one answer: an event contributes its modifiers from the
+ * boolean flags and its key verbatim (a held Shift already turned `e.key`
+ * into the shifted glyph, and lower-casing it would lose the key the user
+ * pressed); a string is split on `+`, each part looked up by its folded
+ * name, and the last part left standing is the key. Anything that is not a
+ * modifier is the key, so "Ctrl+Shift+Tab" and "Shift+Ctrl+Tab" build the
+ * same { Mod4?, Ctrl, Shift, key } set. Deduplicated by construction: a
+ * modifier named twice in a string is still one modifier. */
+function normalizeChord(input) {
+  if (typeof input === 'string') {
+    const parts = input.split('+').map((part) => part.trim()).filter(Boolean);
+    const held = new Set();
+    let key = '';
+    for (const part of parts) {
+      const modifier = KEY_CHORD_MODIFIER_NAMES.get(part.toLowerCase());
+      if (modifier) held.add(modifier);
+      else key = part;
+    }
+    return [...KEY_CHORD_MODIFIERS.map(([, name]) => name).filter((name) => held.has(name)),
+      ...(key ? [key] : [])].join('+');
+  }
+  if (input && typeof input === 'object') {
+    const held = KEY_CHORD_MODIFIERS
+      .filter(([flag]) => input[`${flag}Key`])
+      .map(([, name]) => name);
+    const key = typeof input.key === 'string' ? input.key : '';
+    return [...held, ...(key ? [key] : [])].join('+');
+  }
+  return '';
+}
+
+/* Whether two chords — either side an event or a string — are the same
+ * chord. The comparison every surface that matches a chord by hand should
+ * be making (and the one the network passphrase box, the settings field
+ * boxes and the lock box make below, through `isKeyChord`): so a binding
+ * written "Shift+Ctrl+x" fires on the same press as one written
+ * "Ctrl+Shift+x", whichever way round the user was holding them. */
+function chordsEqual(a, b) {
+  const left = normalizeChord(a);
+  const right = normalizeChord(b);
+  return left !== '' && left === right;
+}
+
+/* Is this event the named key, modifier order notwithstanding?
+ *
+ * `key` is a single key name or a chord such as "Ctrl+Shift+ArrowDown" /
+ * "Shift+Ctrl+ArrowDown" — both spellings match the same press. A bare key
+ * name matches only an unmodified press, so "Escape" is still Escape and
+ * "Ctrl+Escape" is a different chord that happens to share a key. */
+function isKeyChord(event, chord) {
+  if (!event || typeof chord !== 'string' || chord === '') return false;
+  return chordsEqual(event, chord);
+}
+
+/* An auto-repeat keydown carries `repeat: true` (and, in the stubbed harness
+ * and in engines that do not set it, a second press with no intervening
+ * keyup). It is the same physical press arriving again, not a new one:
+ * letting it step the highlight a second row, activate a second time, or
+ * dismiss a second surface is a held key doing the work of several presses
+ * the user never made. `isRepeatKeydown` is the one-line form the field
+ * handlers use; `keyNavKey` applies it before dispatching, so every bound
+ * surface inherits it. */
+function isRepeatKeydown(event) {
+  return event?.repeat === true;
+}
+
+/* Surfaces with an open keyboard binding, in the order they opened.
+ * `keyNavOpen` pushes, `keyNavClose` removes, and a re-open of a surface
+ * already on the list moves it to the top rather than listing it twice —
+ * it is the surface on screen most recently, which is the one Escape
+ * should take down. Escape at the document level (commands.js) asks this
+ * stack which surface is topmost instead of closing the one surface it
+ * happens to know about, so a press closes exactly one surface: the last
+ * one opened, never the settings panel underneath a picker that opened
+ * after it, and never every open surface at once. */
+const keyNavStack = [];
+function keyNavTop() {
+  return keyNavStack.length ? keyNavStack[keyNavStack.length - 1] : null;
+}
+function keyNavForget(name) {
+  const at = keyNavStack.indexOf(name);
+  if (at !== -1) keyNavStack.splice(at, 1);
+}
+
 /* Per surface: where the keyboard is in the list, and which window had the
  * keyboard before the surface took it. Keyed by the same name `setOverlay`
  * uses, so the thing that draws a rectangle and the thing that steers inside
@@ -86,6 +191,10 @@ function keyNavOpen(name, { index = 0 } = {}) {
   const state = keyNavFor(name);
   if (state.restoreId === null) state.restoreId = focusedId;
   state.index = index;
+  /* On the stack, most recent last — a reopen moves the surface back to
+     the top rather than listing it twice. See keyNavStack. */
+  keyNavForget(name);
+  keyNavStack.push(name);
   send({ type: 'shell.focus' });
 }
 
@@ -106,6 +215,7 @@ function keyNavClose(name) {
   if (state.keysOn && state.handler) {
     state.keysOn.removeEventListener?.('keydown', state.handler);
   }
+  keyNavForget(name);
   keyNavState.delete(name);
   if (restore !== null && views.has(restore)) {
     send({ type: 'view.focus', id: restore });
@@ -301,6 +411,11 @@ function keyNavStep(name, delta) {
   if (!state?.rows) return;
   const rows = state.rows();
   if (rows.length === 0) return;
+  /* One row: the wrap lands where it started, and the refresh still runs
+     so the ring and `aria-selected` stay on that row. Focus does not leave
+     the surface — `keyNavRefresh` re-focuses the same row rather than
+     moving on to whatever follows it in the page, which is what makes a
+     one-item list steerable at all. */
   state.index = (state.index + delta + rows.length) % rows.length;
   keyNavRefresh(name);
 }
@@ -321,6 +436,24 @@ function keyNavRow(name) {
 function keyNavKey(name, e) {
   const state = keyNavState.get(name);
   if (state === undefined) return;
+  /* Only the topmost surface acts on Escape — its own handler first, so a
+     surface bound on a dialog the event never reaches still works when it
+     is the one on top. A surface under another (a picker opened over a
+     centre, a tray menu over a picker) must not also dismiss: one press,
+     one surface gone. Arrows and activation are not gated this way —
+     they are bound on the dialog that has the focus, so only the focused
+     surface ever sees them — but Escape reaches surfaces it was not
+     delivered to, through the document handler in commands.js. */
+  if (isKeyChord(e, 'Escape') && keyNavTop() !== name) return;
+  /* A held key repeats. The repeat is the same press, so it steps,
+     activates and dismisses exactly as many times as the press that
+     started it: none of them move again until the key comes up and goes
+     down. Consumed rather than left alone, so the repeat does not fall
+     through to a text field or a window underneath the picker. */
+  if (isRepeatKeydown(e)) {
+    e.preventDefault?.();
+    return;
+  }
   const both = state.on?.orient === 'both';
   const rows = state.rows ? state.rows() : [];
   const index = state.index;

@@ -654,6 +654,17 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' reportGeometryForTest: reportGeometry,'
   + ' sendForTest: send,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
+  /* Key routing (keys.js): chord normalization, repeat detection, and the
+     surface stack Escape answers to. Exported so a test can state the
+     canonical chord for a press directly rather than only through the
+     surface that happens to bind it. Guarded like the extension bindings
+     above, so a shell without the chord layer fails the checks that use
+     it rather than throwing while the whole source evaluates. */
+  + ' normalizeChordForTest: typeof normalizeChord !== "undefined" ? normalizeChord : undefined,'
+  + ' chordsEqualForTest: typeof chordsEqual !== "undefined" ? chordsEqual : undefined,'
+  + ' isKeyChordForTest: typeof isKeyChord !== "undefined" ? isKeyChord : undefined,'
+  + ' isRepeatKeydownForTest: typeof isRepeatKeydown !== "undefined" ? isRepeatKeydown : undefined,'
+  + ' get keyNavTopForTest() { return typeof keyNavTop !== "undefined" ? keyNavTop() : undefined; },'
   + ' liftedFrameRectForTest: typeof liftedFrameRect !== "undefined" ? liftedFrameRect : undefined,'
   + ' overlayRectForTest: typeof overlayRect !== "undefined" ? overlayRect : undefined,'
   /* What the weather widget draws for a forecast, which is the one part of
@@ -12750,6 +12761,220 @@ emit({ type: 'view.removed', id: 4 });
         scale: 1, transform: 'normal', modes: [], enabled: true,
       }],
     });
+  }
+
+  /* --- t_418dcc4e: key routing — chord normalization, repeat suppression,
+   * topmost Escape, one-item wrap ---------------------------------------
+   *
+   * Every keyboard surface in the shell now answers through the one set of
+   * helpers in keys.js, so these checks cover the surfaces that have a
+   * handler (launcher, clipboard, and the document-level handler for the
+   * settings panel) rather than one picker's copy of the arithmetic. The
+   * DOM is stubbed: a "press" is a listener call with the event fields a
+   * browser sets, including `ctrlKey`/`shiftKey`/`repeat` where the check
+   * is about them. */
+
+  {
+    const sh = globalThis.__shell;
+    const keyOf = (name) => sh[`${name}ForTest`] ?? null;
+
+    /* The helpers the checks below drive, exported for the harness. Absent
+       (a shell without keys.js's chord layer) is a failed check here
+       rather than a throw that takes the rest of the file with it. */
+    const normalize = typeof globalThis.__shell.normalizeChordForTest === 'function'
+      ? globalThis.__shell.normalizeChordForTest : null;
+    check('t_418dcc4e: normalizeChord folds Shift+Ctrl and Ctrl+Shift to one chord',
+      normalize !== null
+      && normalize('Shift+Ctrl+X') === normalize('Ctrl+Shift+X')
+      && normalize('Shift+Ctrl+X') === 'Ctrl+Shift+X');
+    check('t_418dcc4e: normalizeChord keeps the full modifier set in canonical order',
+      normalize !== null
+      && normalize('Alt+Shift+Mod4+Control+Tab') === 'Mod4+Ctrl+Shift+Alt+Tab'
+      && normalize('Tab') === 'Tab'
+      && normalize('Escape') === 'Escape');
+    check('t_418dcc4e: normalizeChord reads a live event the same way a written chord reads',
+      normalize !== null
+      && normalize({ key: 'X', ctrlKey: true, shiftKey: true })
+        === normalize('Shift+Ctrl+X')
+      && normalize({ key: 'Escape' }) === 'Escape'
+      && normalize({ key: 'ArrowDown', metaKey: true }) === 'Mod4+ArrowDown');
+    check('t_418dcc4e: chordsEqual treats modifier order and aliases as the same chord',
+      typeof sh.chordsEqualForTest === 'function'
+      && sh.chordsEqualForTest('Shift+Ctrl+X', 'Ctrl+Shift+X')
+      && sh.chordsEqualForTest('ctrl+shift+x', 'Shift+Control+x')
+      && !sh.chordsEqualForTest('Ctrl+X', 'Shift+Ctrl+X')
+      && !sh.chordsEqualForTest('Ctrl+Escape', 'Escape'));
+    check('t_418dcc4e: isKeyChord matches a bare key only on an unmodified press',
+      typeof sh.isKeyChordForTest === 'function'
+      && sh.isKeyChordForTest({ key: 'Escape' }, 'Escape')
+      && !sh.isKeyChordForTest({ key: 'Escape', ctrlKey: true }, 'Escape')
+      && sh.isKeyChordForTest({ key: 'Escape', ctrlKey: true }, 'Ctrl+Escape')
+      && sh.isKeyChordForTest(
+        { key: 'ArrowDown', ctrlKey: true, shiftKey: true }, 'Shift+Ctrl+ArrowDown')
+      && !sh.isKeyChordForTest({ key: 'ArrowDown' }, 'Ctrl+ArrowDown'));
+
+    const docKeydown = (event) => (documentListeners.keydown ?? [])
+      .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
+    const pressOn = (el, event) => {
+      if (!el) return;
+      (el.listeners.keydown ?? [])
+        .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
+    };
+
+    /* A held arrow repeats. On the launcher — a key-nav surface with a
+       field, so its binding is on the input — the first press steps once
+       and the repeat does not step again: one physical press, one step. */
+    const launcherPicker = () => sh.launcherEl;
+    const launcherField = () => launcherPicker().children[0]?.children[0];
+    const launcherRows = () => (launcherPicker().children[0]?.children[1]?.children ?? [])
+      .filter((el) => el._classes.has('launcher-row'));
+    const hereIdx = (rows) => rows.findIndex((el) => el._classes.has('kbd-here'));
+
+    emit({ type: 'launcher.list', apps: [
+      { id: 0, name: 'Alpha' }, { id: 1, name: 'Beta' }, { id: 2, name: 'Gamma' },
+    ], generation: 418 });
+    emit({ type: 'shell.command', command: 'launcher', args: [] });
+    check('t_418dcc4e: the launcher opens on its first row',
+      launcherPicker().hidden === false && hereIdx(launcherRows()) === 0);
+
+    pressOn(launcherField(), { key: 'ArrowDown' });
+    check('t_418dcc4e: one ArrowDown steps one row',
+      hereIdx(launcherRows()) === 1);
+    pressOn(launcherField(), { key: 'ArrowDown', repeat: true });
+    check('t_418dcc4e: an auto-repeat ArrowDown does not move a second step',
+      hereIdx(launcherRows()) === 1);
+    pressOn(launcherField(), { key: 'ArrowDown', repeat: true });
+    pressOn(launcherField(), { key: 'ArrowDown', repeat: true });
+    check('t_418dcc4e: further repeats of the same press still move nothing',
+      hereIdx(launcherRows()) === 1);
+    pressOn(launcherField(), { key: 'ArrowDown' });
+    check('t_418dcc4e: the next real press steps again',
+      hereIdx(launcherRows()) === 2);
+
+    /* Activation repeats too: a held Enter must not launch twice. The
+       launch closes the launcher — and takes its field with it — so the
+       repeat is delivered to the field element the first press had, which
+       is exactly where a browser would deliver a held key's repeat. */
+    let before = sent.length;
+    const enterField = launcherField();
+    pressOn(enterField, { key: 'Enter' });
+    pressOn(enterField, { key: 'Enter', repeat: true });
+    check('t_418dcc4e: an auto-repeat Enter does not launch a second time',
+      sent.slice(before).filter((m) => m.type === 'launcher.launch').length === 1
+      && launcherPicker().hidden === true);
+
+    /* Escape closes only the topmost open surface. Two surfaces up at
+       once — the clipboard picker opened over the notification centre,
+       the way a tray menu would sit over either — and one press takes
+       the last one opened down and leaves the one underneath standing. */
+    emit({ type: 'clipboard.history', entries: [{ id: 418, text: 'chord copy' }] });
+    emit({ type: 'shell.command', command: 'notifications', args: [] });
+    emit({ type: 'shell.command', command: 'clipboard', args: [] });
+    const centreOpen = sh.notificationCentreEl.hidden === false;
+    const clipOpen = sh.clipboardEl.hidden === false;
+    check('t_418dcc4e: two surfaces can be open at once for the Escape check',
+      centreOpen && clipOpen);
+
+    /* The clipboard's own handler is under the notification centre's in
+       the propagation order the stub models (both dialogs are bound, and
+       the stub fires every listener), so the stack is what decides: a
+       press delivered to the centre must not dismiss it while the
+       clipboard is on top of it. */
+    const centreDialog = sh.notificationCentreEl.children[0];
+    pressOn(centreDialog, { key: 'Escape' });
+    check('t_418dcc4e: Escape delivered under the topmost surface dismisses nothing beneath it',
+      sh.notificationCentreEl.hidden === false && sh.clipboardEl.hidden === false);
+
+    /* Through the document handler — the press that lands on no dialog —
+       exactly the topmost surface goes. */
+    docKeydown({ key: 'Escape' });
+    check('t_418dcc4e: Escape closes only the topmost open surface',
+      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === false);
+
+    /* A held Escape is the same press repeating: it must not then take
+       the surface underneath down with it. */
+    docKeydown({ key: 'Escape', repeat: true });
+    check('t_418dcc4e: an auto-repeat Escape does not close the next surface down',
+      sh.notificationCentreEl.hidden === false);
+    docKeydown({ key: 'Escape' });
+    check('t_418dcc4e: the next real Escape closes the surface now on top',
+      sh.notificationCentreEl.hidden === true);
+
+    /* And the settings panel, which binds no key-nav of its own: with no
+       key-nav surface up, the document handler is its Escape, and a
+       repeat of that press closes nothing twice. */
+    emit({ type: 'shell.command', command: 'settings', args: [] });
+    const settingsWasOpen = sh.settingsEl.hidden === false;
+    docKeydown({ key: 'Escape', repeat: true });
+    check('t_418dcc4e: an auto-repeat Escape leaves the settings panel standing',
+      settingsWasOpen && sh.settingsEl.hidden === false);
+    docKeydown({ key: 'Escape' });
+    check('t_418dcc4e: Escape closes the settings panel when nothing is over it',
+      settingsWasOpen && sh.settingsEl.hidden === true);
+    docKeydown({ key: 'Escape' });
+    check('t_418dcc4e: Escape with nothing open closes nothing',
+      sh.settingsEl.hidden === true && sh.launcherEl.hidden === true);
+
+    /* Arrow navigation on a one-item list wraps onto the same row and
+       keeps the keyboard inside the surface: the row stays the
+       `kbd-here` row and stays `aria-selected`, and focus does not walk
+       off the surface looking for a next row that is not there. The
+       launcher is a field surface, so its rows are pointed at rather than
+       focused — the caret stays in the field, which is the surface's own
+       "focus inside" for this shape. A non-field surface is checked
+       below, on the tray menu, where focus itself is the row. */
+    emit({ type: 'launcher.list', apps: [{ id: 0, name: 'Only' }], generation: 419 });
+    emit({ type: 'shell.command', command: 'launcher', args: [] });
+    const onlyField = launcherField();
+    check('t_418dcc4e: a one-item list opens on its only row',
+      launcherRows().length === 1 && hereIdx(launcherRows()) === 0);
+    pressOn(onlyField, { key: 'ArrowDown' });
+    check('t_418dcc4e: ArrowDown on a one-item list wraps to the same row',
+      hereIdx(launcherRows()) === 0
+      && launcherRows()[0]._classes.has('kbd-here')
+      && launcherRows()[0].getAttribute('aria-selected') === 'true');
+    pressOn(onlyField, { key: 'ArrowUp' });
+    check('t_418dcc4e: ArrowUp on a one-item list wraps to the same row',
+      hereIdx(launcherRows()) === 0);
+    check('t_418dcc4e: the wrap keeps the caret in the surface\'s field',
+      onlyField._focused === true);
+    pressOn(onlyField, { key: 'Escape' });
+    check('t_418dcc4e: Escape still takes the one-item launcher down',
+      launcherPicker().hidden === true);
+
+    /* A one-item list on a non-field surface: the tray menu, whose rows
+       take the keyboard themselves. Focus is on the row, and a wrap must
+       leave it there rather than moving it out of the surface. (The
+       clipboard picker is not used for this: its footer "Forget
+       everything" is a second stop, so its one-entry form is a two-row
+       list and stepping correctly leaves the entry row.) */
+    emit({ type: 'tray.menu', id: ':1.418/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 418, label: 'Only action', kind: 'standard', enabled: true }] });
+    const trayMenu = () => sh.trayMenuEl;
+    const trayRows = () => (trayMenu().children[0]?.children ?? [])
+      .filter((el) => el._classes.has('kbd-row') && !el._classes.has('disabled'));
+    const trayOnly = trayRows()[0];
+    check('t_418dcc4e: a one-item tray menu opens focused on its only row',
+      trayMenu().hidden === false && trayRows().length === 1
+      && trayOnly?._focused === true
+      && trayOnly._classes.has('kbd-here'));
+    pressOn(trayMenu(), { key: 'ArrowDown' });
+    check('t_418dcc4e: ArrowDown wraps the one-item menu onto the same row, focus inside',
+      trayRows().length === 1 && trayOnly._focused === true
+      && trayOnly._classes.has('kbd-here')
+      && trayOnly.getAttribute('aria-selected') === 'true');
+    pressOn(trayMenu(), { key: 'ArrowUp' });
+    check('t_418dcc4e: ArrowUp does the same on a one-item menu',
+      trayOnly._focused === true && trayOnly._classes.has('kbd-here'));
+    pressOn(trayMenu(), { key: 'Escape' });
+    check('t_418dcc4e: Escape closes the one-item menu',
+      trayMenu().hidden === true);
+
+    /* Cleanup so the teardown below starts from closed surfaces. */
+    for (const close of ['launcher', 'clipboard', 'notifications', 'settings']) {
+      emit({ type: 'shell.command', command: close, args: [] });
+    }
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   }
 
   check('teardown clean', process.exitCode !== 1);

@@ -314,10 +314,13 @@ function passphraseBox(ssid) {
        pressed while typing a passphrase must move the caret rather than the
        highlight three rows away. */
     e.stopPropagation?.();
-    if (e.key === 'Enter') {
+    /* A held Enter repeats; submitting twice would join twice. Escape is
+       not repeated here either — abandoning is one press's work. */
+    if (isRepeatKeydown(e)) return;
+    if (isKeyChord(e, 'Enter')) {
       e.preventDefault?.();
       submit();
-    } else if (e.key === 'Escape') {
+    } else if (isKeyChord(e, 'Escape')) {
       e.preventDefault?.();
       endPassphrase();
       renderNetworkPicker();
