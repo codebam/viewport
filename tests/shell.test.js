@@ -17027,6 +17027,246 @@ emit({ type: 'view.removed', id: 4 });
     console.info = realInfo;
   }
 
+  /* Resize boundaries (t_fe7a491c): the MIN_WEIGHT clamp from both sides,
+   * the tree-generation guard on a divider drag, weight conservation across
+   * nested containers, keyboard resize stepping and clamping, and degenerate
+   * (zero/NaN/negative) weights never reaching a rect as NaN or negative.
+   * Pure shift cases run on bare nodes through resizeForTest; the drag and
+   * keyboard cases drive the real divider and the layout.resize command on a
+   * hand-shaped tiling tree, like the divider test above. Tiling only: the
+   * other modes have no shared-weight resize to pin. */
+  if (mode === 'tiling') {
+    const sh = globalThis.__shell;
+    const { shift, min } = sh.resizeForTest;
+    const approx = (x, y) => Math.abs(x - y) < 1e-9;
+    /* Both weights finite, at or above the floor, and summing to the total
+       they started with — the three things a flex-grow rect is made of. */
+    const sanePair = (a, b, total) => Number.isFinite(a) && Number.isFinite(b)
+      && a >= min - 1e-9 && b >= min - 1e-9 && approx(a + b, total);
+
+    {
+      let a = { weight: 1 };
+      let b = { weight: 1 };
+      check('resize: a huge grow clamps the giver at MIN_WEIGHT',
+        shift(a, b, 10) === true && approx(a.weight, 2 - min)
+        && approx(b.weight, min) && approx(a.weight + b.weight, 2));
+      check('resize: growing again at the clamp is a no-op that reports false',
+        shift(a, b, 10) === false && approx(a.weight, 2 - min)
+        && approx(b.weight, min));
+
+      a = { weight: 1 }; b = { weight: 1 };
+      check('resize: a huge shrink clamps the taker at MIN_WEIGHT',
+        shift(a, b, -10) === true && approx(a.weight, min)
+        && approx(b.weight, 2 - min));
+      check('resize: shrinking again at the clamp is a no-op that reports false',
+        shift(a, b, -10) === false && approx(a.weight, min)
+        && approx(b.weight, 2 - min));
+
+      /* A zero fraction asks for no movement: it must not even "repair" a
+       * below-floor weight into a layout change nobody requested. */
+      a = { weight: 0.01 }; b = { weight: 1.99 };
+      check('resize: a zero fraction changes nothing and reports false',
+        shift(a, b, 0) === false && a.weight === 0.01 && b.weight === 1.99);
+
+      /* Tiny totals: the floor is half the total there, so the ordinary
+       * clamp range would invert; both sides stay non-negative and the
+       * sum is kept. */
+      a = { weight: 0.01 }; b = { weight: 0.01 };
+      check('resize: a tiny total cannot be shifted past either side',
+        shift(a, b, 100) === false && a.weight > 0 && b.weight > 0
+        && approx(a.weight + b.weight, 0.02));
+    }
+
+    {
+      /* Zero, NaN, infinite and negative weights are not layout state: the
+       * session restore already refuses them (safeSessionWeight), so a shift
+       * that met one treats it as the default weight instead of spreading
+       * NaN or a negative flex-grow to its sibling. */
+      let a = { weight: 0 };
+      let b = { weight: 0 };
+      check('resize: two zero weights heal to the default total, not NaN',
+        shift(a, b, 0.5) === true && sanePair(a.weight, b.weight, 2));
+
+      a = { weight: 0 }; b = { weight: 1 };
+      check('resize: a zero weight beside a real one stays finite and positive',
+        shift(a, b, -0.5) === true && sanePair(a.weight, b.weight, 2));
+
+      a = { weight: Number.NaN }; b = { weight: 1 };
+      check('resize: a NaN weight heals instead of poisoning its sibling',
+        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
+        && approx(a.weight, 1.2));
+
+      a = { weight: Infinity }; b = { weight: 1 };
+      check('resize: an infinite weight heals instead of stranding its sibling',
+        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2));
+
+      a = { weight: -1 }; b = { weight: 1 };
+      check('resize: a negative weight heals instead of writing a negative rect',
+        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
+        && a.weight > 0 && b.weight > 0);
+
+      a = {}; b = {};
+      check('resize: missing weights still mean the default weight',
+        shift(a, b, 0.1) === true && approx(a.weight, 1.2)
+        && approx(b.weight, 0.8));
+    }
+
+    {
+      /* Conservation is per container: shifting inside a nested split keeps
+       * that split's total and leaves outer siblings alone, and shifting the
+       * nested split itself against a sibling keeps both totals. */
+      const innerA = { weight: 1 };
+      const innerB = { weight: 3 };
+      const inner = { weight: 2, children: [innerA, innerB] };
+      const sib = { weight: 2 };
+      const last = { weight: 1 };
+
+      shift(innerA, innerB, 10);
+      check('resize: clamping inside a nested container conserves its total',
+        approx(innerA.weight, 4 - min) && approx(innerB.weight, min)
+        && approx(innerA.weight + innerB.weight, 4));
+      check('resize: and leaves every outer sibling untouched',
+        inner.weight === 2 && sib.weight === 2 && last.weight === 1);
+
+      shift(inner, sib, -10);
+      check('resize: shifting a nested container against its sibling conserves both totals',
+        approx(inner.weight, min) && approx(sib.weight, 4 - min)
+        && approx(innerB.weight, min) && approx(innerA.weight + innerB.weight, 4)
+        && last.weight === 1);
+    }
+
+    {
+      const open = (id) => emit({ type: 'view.added', id, title: `r${id}`,
+        app_id: 'resize-boundary', output: 'DP-1', min_width: 0, min_height: 0,
+        floating: false, width: 800, height: 600 });
+      emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
+      emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
+      open(7741); open(7742); open(7743);
+      const wsId = sh.workspaceOfForTest(7741);
+      let root = sh.workspaces.get(wsId);
+      const leaf = (id, weight) => ({ type: 'leaf', id, weight });
+      root.dir = 'horizontal'; root.layout = 'split';
+      root.children = [leaf(7741, 1), leaf(7742, 1), leaf(7743, 1)];
+      emit({ type: 'view.focused', id: 7741 });
+
+      const area = () => sh.outputs.get(sh.activeOutput).windowsEl;
+      const fireWindow = (type, event) => {
+        for (const fn of windowListeners[type] ?? []) fn(event);
+      };
+      const dragDivider = (fromX, toX) => {
+        const divider = area().querySelector('.divider');
+        if (!divider) return false;
+        for (const fn of divider.listeners.mousedown ?? []) {
+          fn({ preventDefault() {}, stopPropagation() {},
+            currentTarget: divider, clientX: fromX, clientY: 100 });
+        }
+        fireWindow('mousemove', { clientX: toX, clientY: 100 });
+        return true;
+      };
+      const endDrag = () => fireWindow('mouseup', {});
+
+      check('resize: a divider is drawn for the hand-shaped tree',
+        area().querySelector('.divider') !== null);
+      /* A live drag first: without it the guard assertions below would pass
+       * on a divider that never worked at all. */
+      dragDivider(100, 160);
+      check('resize: a live divider drag moves weight between its two windows',
+        root.children[0].weight > 1 && root.children[1].weight < 1
+        && approx(root.children[0].weight + root.children[1].weight, 2)
+        && root.children[2].weight === 1);
+
+      /* Closing a window mid-drag changes the tree's shape, which bumps the
+       * generation the drag captured: the next move must stop the drag
+       * instead of shifting weight between nodes that have moved. */
+      emit({ type: 'view.removed', id: 7743 });
+      root = sh.workspaces.get(wsId);
+      const [afterCloseA, afterCloseB] = root.children.map((c) => c.weight);
+      fireWindow('mousemove', { clientX: 600, clientY: 100 });
+      check('resize: a stale drag stops when the tree changes shape mid-drag',
+        root.children.length === 2
+        && root.children[0].weight === afterCloseA
+        && root.children[1].weight === afterCloseB);
+      fireWindow('mousemove', { clientX: 900, clientY: 100 });
+      check('resize: and stays stopped on later moves',
+        root.children[0].weight === afterCloseA
+        && root.children[1].weight === afterCloseB);
+      endDrag();
+
+      /* The guard is per-drag, not per-divider: a fresh drag on the rebuilt
+       * tree works again. */
+      dragDivider(100, 300);
+      check('resize: a new drag after the shape change works again',
+        root.children[0].weight !== afterCloseA
+        && approx(root.children[0].weight + root.children[1].weight, 2));
+      endDrag();
+
+      /* Keyboard resize: one press is one step of the pair's total, repeated
+       * presses clamp at MIN_WEIGHT on whichever side gives, and a step past
+       * the clamp reports nothing to relayout. */
+      root.children = [leaf(7741, 1), leaf(7742, 1)];
+      root.dir = 'horizontal'; root.layout = 'split';
+      const pair = () => root.children.map((c) => c.weight);
+      const resizeKey = (dir) => emit({ type: 'shell.command',
+        command: 'layout.resize', args: [dir] });
+      const press = (dir, times) => { for (let i = 0; i < times; i++) resizeKey(dir); };
+
+      emit({ type: 'view.focused', id: 7741 });
+      resizeKey('right');
+      check('resize: one keyboard step grows the focused window by a step',
+        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
+      resizeKey('left');
+      check('resize: the opposite step gives the weight back',
+        approx(pair()[0], 1) && approx(pair()[1], 1));
+
+      press('right', 30);
+      check('resize: repeated steps clamp at MIN_WEIGHT for the sibling',
+        approx(pair()[0], 2 - min) && approx(pair()[1], min));
+      const clampedPair = pair();
+      resizeKey('right');
+      check('resize: a step past the clamp changes nothing',
+        pair()[0] === clampedPair[0] && pair()[1] === clampedPair[1]);
+
+      press('left', 40);
+      check('resize: repeated steps the other way clamp at MIN_WEIGHT',
+        approx(pair()[0], min) && approx(pair()[1], 2 - min));
+
+      /* The last child has no neighbour after it, so it trades with the one
+       * before: right grows it, left shrinks it, clamped the same way. */
+      root.children = [leaf(7741, 1), leaf(7742, 1)];
+      emit({ type: 'view.focused', id: 7742 });
+      resizeKey('right');
+      check('resize: the last window grows against the one before it',
+        approx(pair()[0], 0.9) && approx(pair()[1], 1.1));
+      press('left', 30);
+      check('resize: and clamps at MIN_WEIGHT from the last seat',
+        approx(pair()[0], 2 - min) && approx(pair()[1], min));
+
+      /* Vertical runs on the vertical ancestor the same way. */
+      root.children = [leaf(7741, 1), leaf(7742, 1)];
+      root.dir = 'vertical';
+      emit({ type: 'view.focused', id: 7741 });
+      resizeKey('down');
+      check('resize: down grows against a vertical split',
+        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
+      resizeKey('up');
+      check('resize: up gives it back',
+        approx(pair()[0], 1) && approx(pair()[1], 1));
+      root.dir = 'horizontal';
+
+      /* A lone window has no pair to trade with: resize is a no-op, not a
+       * throw or a weight written nowhere. */
+      root.children = [leaf(7741, 1)];
+      resizeKey('right');
+      check('resize: a lone window has no neighbour and does not move',
+        pair()[0] === 1);
+      root.children = [leaf(7741, 1), leaf(7742, 1)];
+
+      emit({ type: 'view.removed', id: 7741 });
+      emit({ type: 'view.removed', id: 7742 });
+      emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+    }
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without

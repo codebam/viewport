@@ -29,15 +29,29 @@ let treeGeneration = 0;
  * sides of a gap can have anything in between them in the tree. */
 function shiftWeightBetween(a, b, fraction) {
   if (!a || !b || !Number.isFinite(fraction)) return false;
+  /* No movement was asked for, so nothing may change — not even a below-floor
+   * weight being "repaired" into a layout change the caller never requested. */
+  if (fraction === 0) return false;
 
-  const total = (a.weight ?? 1) + (b.weight ?? 1);
+  /* A weight that is not a positive finite number is not layout state: the
+   * session restore refuses those (safeSessionWeight), and the same rule here
+   * keeps a zero, negative, NaN or infinite weight from spreading itself to
+   * the sibling as a NaN or negative flex-grow. It reads as the default
+   * weight, exactly as a missing one does. */
+  const saneWeight = (value) => (Number.isFinite(value) && value > 0 ? value : 1);
+  const aWeight = saneWeight(a.weight);
+  const bWeight = saneWeight(b.weight);
+
+  const total = aWeight + bWeight;
   /* With a tiny total the ordinary MIN_WEIGHT clamp has an inverted range and
      would hand back a negative weight. Half the total is the floor that keeps
      both sides non-negative whatever the session restored. */
   const floor = Math.min(MIN_WEIGHT, total / 2);
-  const next = Math.min(Math.max((a.weight ?? 1) + fraction * total,
+  const next = Math.min(Math.max(aWeight + fraction * total,
     floor), total - floor);
 
+  /* Compared against the weight that was actually there, not the healed one:
+   * a shift that leaves a sane weight where it found it has not moved. */
   if (next === a.weight) return false;
   a.weight = next;
   b.weight = total - next;
