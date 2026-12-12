@@ -93,6 +93,60 @@ const DEGRADED_RELOAD_CAP: std::time::Duration = std::time::Duration::from_secs(
 /// apart in a log or a wait status; the number is arbitrary beyond that.
 const DEGRADED_EXHAUSTED: i32 = 88;
 
+/// The bundled fallback page (`data/fallback.html`), embedded at build time.
+///
+/// Embedded rather than located on disk at runtime because the fallback's
+/// whole job is to be there when things are broken — and a shell that failed
+/// to load because its install layout is wrong would find no fallback file
+/// there either. The page is a single self-contained document (inline CSS
+/// and script, no external references), so embedding loses nothing. It is
+/// also the same source file the in-process WPE backend loads from disk, so
+/// there is still one fallback page, not two that can drift apart.
+const FALLBACK_HTML: &str = include_str!("../../../data/fallback.html");
+
+/// The URI the fallback page is loaded under, as `load_html`'s base URI.
+///
+/// A `file:` URI with an empty authority, chosen deliberately: the bridge
+/// gates both directions on `shell_url_allowed(view.uri())`, and `about:blank`
+/// (what `load_html` without a base URI reports) is not an allowed origin —
+/// the fallback would render but could neither send nor receive IPC, which
+/// defeats the page: it exists to list, tile and close windows while the real
+/// shell is down. `file:///fallback.html` is an allowed local origin, so the
+/// fallback speaks the same protocol as the shell it stands in for.
+const FALLBACK_URI: &str = "file:///fallback.html";
+
+/// What to do when the page fails to load.
+#[derive(Debug, PartialEq, Eq)]
+enum LoadFailureAction {
+    /// Load the fallback page and report the failure handled, suppressing
+    /// WebKit's own error page in favour of ours.
+    ShowFallback,
+    /// The fallback itself failed to load. Leave WebKit's error page alone
+    /// rather than reloading the fallback in a tight loop.
+    ShowWebKitError,
+}
+
+/// Decide the response to one failed load.
+///
+/// The fallback is shown once per failure of the real page. A failure *of*
+/// the fallback — reported under [`FALLBACK_URI`], or any failure while the
+/// fallback is already on screen — must not trigger another fallback load:
+/// the page that just failed is the one being retried, and retrying it
+/// immediately and forever is a load loop, not a recovery. Recovery is a
+/// fresh load of the real shell, driven by the compositor's `shell.reload`
+/// (see `bridge`), which clears the fallback state before trying again.
+fn load_failure_action(
+    failing_uri: &str,
+    fallback_uri: &str,
+    showing_fallback: bool,
+) -> LoadFailureAction {
+    if showing_fallback || failing_uri == fallback_uri {
+        LoadFailureAction::ShowWebKitError
+    } else {
+        LoadFailureAction::ShowFallback
+    }
+}
+
 fn main() -> Result<()> {
     init_tracing();
 
@@ -180,16 +234,45 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
         }
     }
 
-    // The two ways a shell comes up blank, each of which is silent by default
-    // and indistinguishable from the other in a screenshot: the page did not
-    // load, or it loaded and the process rendering it died. The WPE backend
-    // has a `CrashSink` for the second of these for exactly this reason.
-    view.connect_load_failed(|_, _, uri, error| {
-        tracing::error!("the shell page failed to load from {uri}: {error}");
-        // False: let WebKit show its own error page. There is nothing better
-        // to put there, and a blank one says even less than its does.
-        false
-    });
+    // The shell page failing to load, and the web process rendering it dying,
+    // are the two ways a shell comes up blank, each of which is silent by
+    // default and indistinguishable from the other in a screenshot. The WPE
+    // backend has a `CrashSink` for the second of these for exactly this
+    // reason.
+    //
+    // On a failed load the bundled fallback page (`data/fallback.html`)
+    // replaces WebKit's error page. It speaks the same IPC as the real shell —
+    // it lists, tiles and closes windows — so the desktop keeps working while
+    // the real page is unreachable, and the IPC loop below keeps running into
+    // it. The failure is logged with its URL and error before the fallback is
+    // loaded, so the reason is in the log either way.
+    //
+    // The fallback is shown once (see `load_failure_action`): a failure of the
+    // fallback itself leaves WebKit's error page in place rather than looping.
+    // Recovery is a fresh load of the real shell — the compositor's
+    // `shell.reload`, which the bridge honours from the fallback too — and
+    // that clears the fallback state before trying again.
+    let showing_fallback = Rc::new(std::cell::Cell::new(false));
+    {
+        let showing_fallback = showing_fallback.clone();
+        view.connect_load_failed(move |view, _, uri, error| {
+            tracing::error!("the shell page failed to load from {uri}: {error}");
+            if load_failure_action(uri, FALLBACK_URI, showing_fallback.get())
+                == LoadFailureAction::ShowFallback
+            {
+                showing_fallback.set(true);
+                view.load_html(FALLBACK_HTML, Some(FALLBACK_URI));
+                // True: handled. The fallback page is on its way, and
+                // WebKit's own error page would only cover it.
+                true
+            } else {
+                // False: let WebKit show its own error page. The fallback
+                // already failed once; loading it again in a loop helps
+                // nothing, and a blank page says even less than its does.
+                false
+            }
+        });
+    }
     // WebKit's web process can die without taking this one with it, and when
     // it does the window keeps showing the last frame it painted — a desktop
     // that is a photograph. So: relaunch it by reloading, which is what the
@@ -291,7 +374,7 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
         );
     }
 
-    bridge(&view, &manager, options, app)?;
+    bridge(&view, &manager, options, app, &showing_fallback)?;
 
     view.load_uri(&options.url);
     window.present();
@@ -324,6 +407,7 @@ fn bridge(
     manager: &webkit6::UserContentManager,
     options: &Options,
     app: &gtk::Application,
+    showing_fallback: &Rc<std::cell::Cell<bool>>,
 ) -> Result<()> {
     // Bounded like the outbound queue: a UI thread that is busy with a
     // relayout or a reload must not let the reader thread grow this for the
@@ -434,6 +518,8 @@ fn bridge(
     {
         let view = view.clone();
         let app = app.clone();
+        let showing_fallback = showing_fallback.clone();
+        let shell_url = options.url.clone();
         gtk::glib::spawn_future_local(async move {
             while let Ok(line) = in_rx.recv().await {
                 match line {
@@ -443,16 +529,31 @@ fn bridge(
                         // to be a call into the engine it owned; out of
                         // process it has to travel like everything else.
                         if viewport_shell_bridge::is_reload(&json) {
-                            let allowed = view
-                                .uri()
-                                .is_some_and(|uri| viewport_ipc::js::shell_url_allowed(&uri));
-                            if allowed {
-                                tracing::info!("reloading the shell");
-                                view.reload_bypass_cache();
+                            // From the fallback page a plain reload would
+                            // reload the fallback, not the shell, so recovery
+                            // loads the real URL afresh. That covers the
+                            // `shell.reload` the compositor sends after the
+                            // shell server comes back, and the web-process
+                            // crash handler's reloads land here too. Clear the
+                            // fallback state first, so a failure of the retry
+                            // may show the fallback again rather than being
+                            // mistaken for a failure of it.
+                            if showing_fallback.get() {
+                                showing_fallback.set(false);
+                                tracing::info!("reloading the shell from the fallback page");
+                                view.load_uri(&shell_url);
                             } else {
-                                tracing::warn!(
-                                    "refusing to reload a page that left the allowed shell origin"
-                                );
+                                let allowed = view
+                                    .uri()
+                                    .is_some_and(|uri| viewport_ipc::js::shell_url_allowed(&uri));
+                                if allowed {
+                                    tracing::info!("reloading the shell");
+                                    view.reload_bypass_cache();
+                                } else {
+                                    tracing::warn!(
+                                        "refusing to reload a page that left the allowed shell origin"
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -505,6 +606,50 @@ fn post(view: &webkit6::WebView, json: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_shell_load_shows_the_fallback_once() {
+        // The real page failed, the fallback is not on screen yet: show it.
+        assert_eq!(
+            load_failure_action(
+                "file:///usr/share/viewport/shell/index.html",
+                FALLBACK_URI,
+                false
+            ),
+            LoadFailureAction::ShowFallback
+        );
+        assert_eq!(
+            load_failure_action("http://127.0.0.1:8080/", FALLBACK_URI, false),
+            LoadFailureAction::ShowFallback
+        );
+    }
+
+    #[test]
+    fn a_failed_fallback_load_does_not_loop() {
+        // The fallback itself failed, reported under its own URI: leave
+        // WebKit's error page alone rather than reloading it forever.
+        assert_eq!(
+            load_failure_action(FALLBACK_URI, FALLBACK_URI, false),
+            LoadFailureAction::ShowWebKitError
+        );
+        // …and likewise any failure while the fallback is already showing,
+        // whatever URI it is reported under.
+        assert_eq!(
+            load_failure_action("file:///shell/index.html", FALLBACK_URI, true),
+            LoadFailureAction::ShowWebKitError
+        );
+    }
+
+    #[test]
+    fn the_fallback_origin_is_allowed_so_the_bridge_survives_it() {
+        // The fallback speaks IPC to stay useful while the shell is down, so
+        // its URI must pass the same origin gate the bridge enforces. This is
+        // the property `about:blank` (no base URI) would have broken.
+        assert!(viewport_ipc::js::shell_url_allowed(FALLBACK_URI));
+        // …and the embedded page is the shipped one, not an empty string or a
+        // placeholder that drifted from `data/fallback.html`.
+        assert!(FALLBACK_HTML.contains("Shell unavailable"));
+    }
 
     #[test]
     fn a_full_queue_drops_an_event_but_waits_for_the_close() {
