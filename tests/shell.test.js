@@ -11674,6 +11674,183 @@ emit({ type: 'view.removed', id: 2 });
 emit({ type: 'view.removed', id: 3 });
 emit({ type: 'view.removed', id: 4 });
 
+/* ------------------------------------------------------------------------
+ * Malformed inbound messages (t_b1880212)
+ *
+ * The compositor is a peer, not this page, and one bad message has to cost
+ * exactly that message: an unknown type is ignored, a known type whose members
+ * are missing or of the wrong type is a no-op rather than an exception, a
+ * handler that throws does not stop the rest of its batch, and a number that
+ * arrives out of range is snapped rather than trusted. Anything that escapes
+ * here is the desktop itself wedging, because this page *is* the desktop.
+ *
+ * One block, at the end of this file, because it is shared with other cards in
+ * flight: an addition here merges where an edit in the middle of another
+ * section would not.
+ * --------------------------------------------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const out = sh.outputs.get('DP-1');
+  const focusBefore = sh.focusedIdForTest;
+
+  /* The shell reports a message it could not use on console; checks that a
+     malformed message was *refused* have to see that it did not go down the
+     throw-and-log path instead. */
+  const quiet = (fn) => {
+    const errors = [];
+    const warnings = [];
+    const realError = console.error;
+    const realWarn = console.warn;
+    console.error = (...args) => errors.push(args.join(' '));
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      fn();
+    } finally {
+      console.error = realError;
+      console.warn = realWarn;
+    }
+    return { errors, warnings };
+  };
+
+  /* 1. A type the page has never heard of is ignored. A shell one release
+   * behind the compositor meets one eventually, and the desktop keeps
+   * working. */
+  {
+    const before = JSON.stringify([...sh.outputs].map(([name, o]) => [name, o.workspace]));
+    let threw = null;
+    const log = quiet(() => {
+      try {
+        emit({ type: 'viewport.something.new', id: 1, width: 'x' });
+        /* And one that looks like a view message without being one: the queue
+           in front of the first config must not fill with it either. */
+        for (const fn of windowListeners.viewport ?? []) {
+          fn({ detail: { type: 'view.not.a.thing', id: 1 } });
+        }
+      } catch (error) {
+        threw = error;
+      }
+    });
+    check('an unknown message type is ignored, not thrown', !threw);
+    check('and it changes nothing and is not queued',
+      log.errors.length === 0 && log.warnings.length === 0
+        && sh.pendingViewReplayForTest.length === 0
+        && JSON.stringify([...sh.outputs].map(([name, o]) => [name, o.workspace])) === before);
+  }
+
+  /* 2. A known type with a member that is missing or of the wrong type is a
+   * no-op: the handler is never reached with a shape it cannot survive. */
+  {
+    /* `args` is a list of arguments. A string is a list of characters, and
+       `args[0]` on it is one character — the command would run with the first
+       digit of the workspace somebody asked for. */
+    const ws = out.workspace;
+    const log = quiet(() => emit({
+      type: 'shell.command', command: 'workspace.switch', args: String(ws === 3 ? 4 : 3),
+    }));
+    check('a shell.command whose args are not an array does not run',
+      out.workspace === ws && log.errors.length === 0);
+
+    /* `output.layout` without a list is read by syncOutputs as "no outputs",
+       which tears down every output — and every window with them. */
+    const outputsBefore = sh.outputs.size;
+    quiet(() => emit({ type: 'output.layout' }));
+    check('output.layout with no outputs list leaves the desktop alone',
+      sh.outputs.size === outputsBefore && sh.outputs.has('DP-1'));
+
+    /* A usage report is a list of per-provider samples; a string is not one. */
+    const usage = quiet(() => emit({ type: 'ai.usage', usage: 'not-a-list' }));
+    check('a known type with a wrong-typed member is dropped, not thrown',
+      usage.errors.length === 0);
+
+    /* A window id is an identity, so an object is not one: it must not become
+       the focus, where every later layout would look it up and find nothing. */
+    quiet(() => emit({ type: 'view.focused', id: {} }));
+    check('a non-numeric window id does not become the focus',
+      sh.focusedIdForTest === focusBefore);
+  }
+
+  /* 3. The batch: the messages held in front of the first config, replayed in
+   * one loop. A handler made to throw must cost its own message and no other,
+   * and a malformed message queued before the good ones must not become a
+   * window of its own. */
+  {
+    const realReapply = globalThis.reapplyWindowRule;
+    let threw = null;
+    const log = quiet(() => {
+      try {
+        emit({
+          type: 'view.added', id: 1999, title: 'anchor', app_id: 'anchor',
+          tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+          floating: false, width: 400, height: 300,
+        });
+        sh.initialConfigReadyForTest = false;
+        /* Queued, in this order: one that throws from its handler, one the
+           gate must refuse outright, then two ordinary windows. */
+        emit({ type: 'view.props', id: 1999, title: 'boom', app_id: 'anchor' });
+        emit({ type: 'view.added', id: 'not-an-id', title: 'junk', app_id: 'junk' });
+        emit({
+          type: 'view.added', id: 1997, title: 'first', app_id: 'first',
+          tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+          floating: false, width: 400, height: 300,
+        });
+        emit({
+          type: 'view.added', id: 1998, title: 'second', app_id: 'second',
+          tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+          floating: false, width: 400, height: 300,
+        });
+        globalThis.reapplyWindowRule = (id) => {
+          if (id === 1999) throw new Error('props exploded');
+        };
+        emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+      } catch (error) {
+        threw = error;
+      } finally {
+        globalThis.reapplyWindowRule = realReapply;
+      }
+    });
+    check('a handler that throws does not stop the next message in the batch',
+      !threw && sh.views.has(1997) && sh.views.has(1998));
+    check('and the throw is what happened, not a message that never ran',
+      log.errors.some((line) => line.includes('viewport: view.props:')));
+    check('a malformed message queued with the batch is never replayed',
+      !sh.views.has('not-an-id') && sh.pendingViewReplayForTest.length === 0);
+  }
+
+  /* 4. Out-of-range numbers are snapped into the range they can mean. A
+   * minimum or a size the compositor could not have meant is not an error —
+   * it is a number to bring back inside the world the layout draws in. */
+  {
+    quiet(() => emit({
+      type: 'view.added', id: 1996, title: 'huge', app_id: 'huge',
+      tag: null, output: 'DP-1', min_width: 1e9, min_height: -40,
+      floating: false, width: 1e9, height: 1e9,
+    }));
+    const view = sh.views.get(1996);
+    check('an out-of-range minimum is snapped into range, not trusted',
+      view?.minWidth === (1 << 20) && view?.minHeight === 0);
+    check('and a natural size beyond any output is snapped too',
+      view?.naturalWidth === (1 << 20) && view?.naturalHeight === (1 << 20));
+
+    quiet(() => {
+      emit({
+        type: 'view.added', id: 1995, title: 'floaty', app_id: 'floaty',
+        tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+        floating: true, width: 400, height: 300,
+      });
+      emit({ type: 'view.configured', id: 1995, width: 1e9, height: 3e8 });
+    });
+    check('a configure above the page maximum is snapped before it reaches the tree',
+      sh.views.get(1995)?.minWidth === (1 << 20)
+        && sh.views.get(1995)?.minHeight === (1 << 20));
+  }
+
+  for (const id of [1995, 1996, 1997, 1998, 1999]) emit({ type: 'view.removed', id });
+  if (Number.isInteger(focusBefore) && sh.views.has(focusBefore)) {
+    emit({ type: 'view.focused', id: focusBefore });
+  }
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+}
+
 (async () => {
   /* Runtime layout_extensions added after initialConfigReady must still load
      their script and activate, and an unrelated broken layout_extensions entry

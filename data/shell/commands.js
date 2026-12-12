@@ -535,6 +535,302 @@ function cancelLiveGesture() {
 }
 
 /* ------------------------------------------------------------------------
+ * Inbound message checks
+ *
+ * The compositor is a peer on the other end of a socket, not this page: a
+ * message can arrive that the shell's model of the protocol never described —
+ * a newer compositor, a truncated line, a peer that got the shape wrong. None
+ * of it may take the desktop down with it.
+ *
+ * Three rules, and the reason for each:
+ *
+ *  - A type the shell does not handle is ignored. A shell one release behind
+ *    the compositor has to survive the first thing it has never heard of, and
+ *    `dispatchViewport`'s default case does nothing for exactly that reason.
+ *  - A message of a type the shell does handle, whose members are missing or
+ *    of the wrong JSON type, is dropped before its handler runs — and dropped
+ *    while it is still *queued*, before the config gate, so a bad message
+ *    cannot be replayed later either. A throwing handler is already contained;
+ *    a handler that half-applied something because `args` was a string has
+ *    already damaged the desktop by the time the throw happens. `output.layout`
+ *    with no list is the clearest of these: read as "no outputs", it tears
+ *    every output down, and every window with them.
+ *  - A number is snapped into the range it can mean, not trusted. Identities
+ *    are the exception: rounding 7.4 onto window 7 would address a *different*
+ *    window, so an id that is not a whole number the shell could have been
+ *    given is refused rather than rounded.
+ * --------------------------------------------------------------------- */
+
+/* Wider than any output anyone will plug in, and the bound for every
+   coordinate and length taken off the wire: 1 MiB is two 8K-wide screens. */
+const MAX_INBOUND_PX = 1 << 20;
+
+/* A u32 identity, or null. Never rounded; see above. */
+function inboundId(value) {
+  return typeof value === 'number' && Number.isInteger(value)
+    && value >= 0 && value <= 0xffffffff ? value : null;
+}
+
+/* A whole number in [min, max], or null when it is not a number at all. */
+function inboundAmount(value, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/* A delta or ratio in [min, max], where the fraction is the whole point. */
+function inboundRatio(value, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(max, Math.max(min, value));
+}
+
+/* Whether an optional member is absent (fine) or of the given shape. */
+function inboundOptional(message, field, test) {
+  const value = message[field];
+  return value === undefined || value === null || test(value);
+}
+
+/* A workspace reference from an external bar: the protocol spells one as a
+   string, and a number is read the same way by `workspaceRequested`. */
+function inboundWorkspaceRef(value) {
+  if (typeof value === 'string') return true;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+/* The message as the handlers may see it, or null when it is not one the page
+ * can act on. A type this does not name is passed straight through: whether
+ * the shell handles it is the dispatch's question, and the dispatch ignores
+ * what it does not know. */
+function sanitizeInbound(message) {
+  switch (message.type) {
+    case 'view.added': {
+      const id = inboundId(message.id);
+      if (id === null) return null;
+      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'output', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
+        return null;
+      }
+      const out = { ...message, id };
+      /* A size or a minimum is a quantity: an absurd one is snapped into the
+         range it can mean, because the layout would carry it into every
+         rectangle computed from it. One that is not a number at all is not a
+         window's size either, so the field goes and `addView`'s own default
+         answers — the window is still a window, which is the difference
+         between a bad member and a bad message. */
+      for (const field of ['width', 'height', 'min_width', 'min_height']) {
+        if (out[field] === undefined) continue;
+        const amount = inboundAmount(out[field], 0, MAX_INBOUND_PX);
+        if (amount === null) delete out[field];
+        else out[field] = amount;
+      }
+      if (out.parent !== undefined && out.parent !== null) {
+        const parent = inboundId(out.parent);
+        if (parent === null) return null;
+        out.parent = parent;
+      }
+      if (out.ancestors !== undefined && out.ancestors !== null) {
+        if (!Array.isArray(out.ancestors)) return null;
+        const ancestors = out.ancestors.map(inboundId);
+        if (ancestors.includes(null)) return null;
+        out.ancestors = ancestors;
+      }
+      return out;
+    }
+
+    case 'view.removed':
+    case 'view.anr_resolved':
+    case 'notification.close': {
+      const id = inboundId(message.id);
+      return id === null ? null : { ...message, id };
+    }
+
+    /* Focus is allowed to be cleared, which the wire spells as no id at all;
+       `dispatchViewport` reads that as null. */
+    case 'view.focused': {
+      if (message.id === undefined || message.id === null) return message;
+      const id = inboundId(message.id);
+      return id === null ? null : { ...message, id };
+    }
+
+    case 'view.props': {
+      const id = inboundId(message.id);
+      if (id === null) return null;
+      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'icon', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
+        return null;
+      }
+      return { ...message, id };
+    }
+
+    case 'view.parent': {
+      const id = inboundId(message.id);
+      if (id === null) return null;
+      if (message.parent === undefined || message.parent === null) {
+        return { ...message, id };
+      }
+      const parent = inboundId(message.parent);
+      return parent === null ? null : { ...message, id, parent };
+    }
+
+    case 'view.configured': {
+      const id = inboundId(message.id);
+      if (id === null) return null;
+      const width = inboundAmount(message.width, 0, MAX_INBOUND_PX);
+      const height = inboundAmount(message.height, 0, MAX_INBOUND_PX);
+      if (width === null || height === null) return null;
+      return { ...message, id, width, height };
+    }
+
+    case 'view.anr': {
+      const id = inboundId(message.id);
+      if (id === null) return null;
+      if (!inboundOptional(message, 'app_id', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'title', (v) => typeof v === 'string')) {
+        return null;
+      }
+      return { ...message, id };
+    }
+
+    case 'notification.add': {
+      const id = inboundId(message.id);
+      return id === null ? null : { ...message, id };
+    }
+
+    /* The output list is what the desktop is built from: a message without one
+       empties the screen, so it is refused rather than read as "no outputs". */
+    case 'output.layout':
+      return Array.isArray(message.outputs) ? message : null;
+
+    case 'workspace.request':
+      if (typeof message.action !== 'string' || message.action === '') return null;
+      if (!inboundOptional(message, 'id', inboundWorkspaceRef)
+          || !inboundOptional(message, 'name', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'output', (v) => typeof v === 'string')) {
+        return null;
+      }
+      return message;
+
+    case 'status.update':
+      /* The sample is drawn, not measured, and showStatusOsd already matches
+         `osd` against the three kinds it knows. A wrong-typed one is a sample
+         with no OSD in it, not a reason to throw. */
+      return inboundOptional(message, 'osd', (v) => typeof v === 'string')
+        ? message : null;
+
+    case 'ai.usage':
+      if (message.usage === undefined || message.usage === null) {
+        return { ...message, usage: [] };
+      }
+      return Array.isArray(message.usage) ? message : null;
+
+    case 'ai.auth': {
+      if (typeof message.provider !== 'string' || message.provider === '') return null;
+      if (!inboundOptional(message, 'state', (v) => typeof v === 'string')
+          || !inboundOptional(message, 'url', (v) => typeof v === 'string')) {
+        return null;
+      }
+      return message;
+    }
+
+    case 'clipboard.history':
+    case 'notification.history':
+      return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
+
+    case 'launcher.list': {
+      if (!inboundOptional(message, 'apps', Array.isArray)) return null;
+      if (message.generation === undefined) return message;
+      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
+      return generation === null ? null : { ...message, generation };
+    }
+
+    case 'tray.update':
+      return !inboundOptional(message, 'items', Array.isArray) ? null : message;
+
+    case 'tray.menu': {
+      if (!inboundOptional(message, 'items', Array.isArray)) return null;
+      const out = { ...message };
+      for (const field of ['x', 'y']) {
+        if (out[field] === undefined) continue;
+        const at = inboundAmount(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
+        if (at === null) return null;
+        out[field] = at;
+      }
+      return out;
+    }
+
+    case 'extensions.list':
+    case 'extensions.changed': {
+      if (!Array.isArray(message.extensions)) return null;
+      if (!inboundOptional(message, 'changed', Array.isArray)
+          || !inboundOptional(message, 'removed', Array.isArray)) {
+        return null;
+      }
+      return message;
+    }
+
+    /* The session file is text the page parses; anything else is not a file. */
+    case 'session.restore':
+      return typeof message.state === 'string' ? message : null;
+
+    case 'session.lock':
+    case 'session.lock.error': {
+      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
+      if (generation === null) return null;
+      if (!inboundOptional(message, 'message', (v) => typeof v === 'string')) {
+        return null;
+      }
+      return { ...message, generation };
+    }
+
+    /* A command is a verb and a list of arguments. `args` arriving as the
+       string "3" would otherwise be indexed as if it were an array — the
+       command runs with a character of it — so both members are checked. */
+    case 'shell.command': {
+      if (typeof message.command !== 'string' || message.command === '') return null;
+      if (message.args === undefined || message.args === null) {
+        return { ...message, args: [] };
+      }
+      if (!Array.isArray(message.args)) return null;
+      const args = message.args.filter((arg) => typeof arg === 'string'
+        || typeof arg === 'number' || typeof arg === 'boolean');
+      return args.length === message.args.length ? { ...message, args } : null;
+    }
+
+    case 'gesture.begin': {
+      if (typeof message.kind !== 'string') return null;
+      if (message.fingers === undefined) return message;
+      /* A finger count is a count: snapped, never rounded onto a gesture the
+         page would then run. */
+      return Number.isInteger(message.fingers) && message.fingers >= 0
+        && message.fingers <= 10 ? message : null;
+    }
+
+    case 'gesture.update': {
+      const out = { ...message };
+      for (const field of ['dx', 'dy', 'scale']) {
+        if (out[field] === undefined) continue;
+        const amount = inboundRatio(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
+        if (amount === null) return null;
+        out[field] = amount;
+      }
+      return out;
+    }
+
+    case 'mpris.update':
+      return inboundOptional(message, 'player', (v) => typeof v === 'object')
+        ? message : null;
+
+    default:
+      return message;
+  }
+}
+
+/* ------------------------------------------------------------------------
  * Inbound
  * --------------------------------------------------------------------- */
 
@@ -1317,17 +1613,26 @@ function dispatchViewport(message) {
          the log, as they have no surface of their own. */
       if (message.context === 'config.save') settingsSaveFailed(message.message);
       break;
+
+    default:
+      /* A type this page has never heard of, from a newer compositor or a peer
+         that got the wire wrong. Ignoring it is the whole of the contract: the
+         desktop keeps working, and the message costs nothing. */
+      break;
   }
 }
 
-/* The one listener for every message the compositor sends the page.
+/* One message, from the wire to whatever handles it.
  *
- * Nothing about a message can be assumed: `detail` may be missing entirely and
- * `type` may not be a string, so the dispatch is entered only after both are
- * checked — `message.type.startsWith` on a message with no type is a TypeError
- * that silently drops the message and spams uncaught errors. And the dispatch
- * is contained: this page *is* the desktop, so a throw must cost the one
- * message it came with, never the shell.
+ * Called by the single 'viewport' listener below, and by the replay loop in
+ * finishLayoutConfig through the same event, so every message the page acts on
+ * has been through sanitizeInbound first — including the ones that waited for
+ * the first config and are only now being replayed.
+ *
+ * Returns true when the message was taken (dispatched or queued) and false
+ * when it was refused. Nothing here throws: a handler's own throw is caught
+ * and logged, and the caller — the listener, or the loop that replays a batch
+ * — may go straight on to the next message.
  *
  * The config case is the one where containment is not enough. It runs
  * third-party widget extension code inline, and if it throws before
@@ -1336,33 +1641,56 @@ function dispatchViewport(message) {
  * come up with no windows, and the next config would throw at the same place.
  * So a config that fails part-way is finished anyway: the gate opens and the
  * queued windows come through, however the rest of the config went. */
-window.addEventListener('viewport', (event) => {
-  const message = event?.detail;
+function deliverViewportMessage(message) {
   if (!message || typeof message.type !== 'string') {
     console.error('viewport: dropping a message with no string type');
-    return;
+    return false;
   }
 
-  if (!initialConfigReady && message.type.startsWith('view.')) {
-    pendingViewReplay.push(message);
-    return;
+  const clean = sanitizeInbound(message);
+  if (clean === null) {
+    /* Only a type the page handles reaches here: an unknown one is passed
+       through by sanitizeInbound and ignored by the dispatch, which is the
+       quieter half of the same rule. One line, naming the type, because a
+       message refused this way is a message somebody has to be able to find. */
+    console.warn(`viewport: ignoring a malformed ${message.type}`);
+    return false;
+  }
+
+  if (!initialConfigReady && clean.type.startsWith('view.')) {
+    pendingViewReplay.push(clean);
+    return true;
   }
 
   try {
-    dispatchViewport(message);
+    dispatchViewport(clean);
   } catch (error) {
-    console.error(`viewport: ${message.type}: ${error?.message ?? error}`);
-    if (message.type === 'config' && !initialConfigReady) {
+    console.error(`viewport: ${clean.type}: ${error?.message ?? error}`);
+    if (clean.type === 'config' && !initialConfigReady) {
       try {
         /* Loaded as if the extensions were all in: the ones that did load are
            registered, and finishLayoutConfig falls back to tiling for a layout
            that never got as far as registering itself. */
-        finishLayoutConfig(message);
+        finishLayoutConfig(clean);
       } catch (recoveryError) {
         console.error(`viewport: config recovery: ${recoveryError?.message ?? recoveryError}`);
       }
     }
   }
+  return true;
+}
+
+/* The one listener for every message the compositor sends the page.
+ *
+ * Nothing about a message can be assumed: `detail` may be missing entirely and
+ * `type` may not be a string, so the delivery is entered only after both are
+ * checked — `message.type.startsWith` on a message with no type is a TypeError
+ * that silently drops the message and spams uncaught errors. Everything after
+ * that is deliverViewportMessage's: the shape check, the queue in front of the
+ * first config, and the containment that keeps one bad message to one
+ * message. */
+window.addEventListener('viewport', (event) => {
+  deliverViewportMessage(event?.detail);
 });
 
 window.addEventListener('resize', relayoutAll);
