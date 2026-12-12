@@ -13391,6 +13391,134 @@ emit({ type: 'view.removed', id: 4 });
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   }
 
+  /* --- vpdebug gate & formatting (t_62b1c469) ---------------------------
+   * The debug overlay must be impossible to enable by accident: tracing is
+   * on only for exactly `?vpdebug=1`, a traced line never contains a bare
+   * undefined/NaN/Infinity (the words a placement bug would hide behind),
+   * and clearing the gate mid-run silences both vpdbg() and the heartbeat.
+   * The URL parse is exercised in fresh vm contexts because the gate is
+   * decided once at load from location.search; the live toggles and the
+   * heartbeat run against the shell already loaded above. */
+
+  {
+    const sh = globalThis.__shell;
+    const realInfo = console.info;
+    const dbgLines = [];
+    console.info = (...args) => dbgLines.push(args.join(' '));
+    const savedVPDBG = globalThis.VPDBG;
+    const realLocation = globalThis.location;
+    /* A quoted "NaN" is a formatted value; a bare one is the leak. The tag
+     * is data a caller chose, not a value the formatter produced, so it is
+     * stripped before the check (fmt-undefined carries the word itself). */
+    const bareBadToken = (line) =>
+      /(^|[^"A-Za-z])(undefined|NaN|Infinity)([^"A-Za-z]|$)/.test(
+        line.replace(/^\[vpdbg\] \S+ /, ''));
+
+    /* The gate parse, per URL, in an isolated context. */
+    const vm = require('vm');
+    const vpdebugSrc = fs.readFileSync(`${shellDir}/vpdebug.js`, 'utf8');
+    const loadGate = (search) => {
+      const ctx = { console: { info: () => {} },
+        performance: { now: () => 0 },
+        setTimeout: () => 0, setInterval: () => 0,
+        URLSearchParams };
+      ctx.globalThis = ctx;
+      ctx.window = ctx;
+      if (search !== undefined) ctx.location = { search };
+      vm.createContext(ctx);
+      vm.runInContext(vpdebugSrc, ctx);
+      return ctx;
+    };
+    const gateOff = ['', '?vpdebug=0', '?vpdebug', '?vpdebug=true',
+      '?vpdebug=2', '?x=1'].every((s) => loadGate(s).VPDBG !== true);
+    const gateOn = loadGate('?vpdebug=1').VPDBG === true
+      && loadGate('?a=2&vpdebug=1').VPDBG === true
+      && loadGate(undefined).VPDBG !== true;
+    check('vpdebug gate is on only for exactly ?vpdebug=1 and off for ?vpdebug=0, bare, other values, and no URL',
+      gateOff && gateOn);
+
+    /* The live gate as this harness loaded it: no location, so silent --
+     * and a truthy string gate value is not "on" either. */
+    globalThis.vpdbg('offtag', { a: 1 });
+    const silentAsLoaded = globalThis.VPDBG !== true && dbgLines.length === 0;
+    globalThis.VPDBG = 'off';
+    globalThis.vpdbg('offtag', { a: 1 });
+    check('vpdbg is a no-op in a normal run and for a non-true gate value',
+      silentAsLoaded && dbgLines.length === 0);
+
+    /* Formatting: finite numbers exact, null kept, missing and non-finite
+     * values present but never as a bare undefined/NaN/Infinity token. */
+    globalThis.VPDBG = true;
+    globalThis.vpdbg('fmt-undefined', undefined);
+    globalThis.vpdbg('fmt-nan', Number.NaN);
+    globalThis.vpdbg('fmt-mix', { a: undefined, b: Number.NaN, c: Infinity,
+      d: () => 1, f: null, g: 2.5 });
+    const fmtLines = dbgLines.slice();
+    dbgLines.length = 0;
+    const mixLine = fmtLines[2] ?? '';
+    check('vpdbg formats numbers and missing/non-finite values with no bare undefined/NaN/Infinity token',
+      fmtLines.length === 3
+      && fmtLines.every((l) => !bareBadToken(l))
+      && mixLine.includes('"g":2.5') && mixLine.includes('"f":null')
+      && mixLine.includes('"a":') && mixLine.includes('"b":')
+      && mixLine.includes('"c":') && mixLine.includes('"d":'));
+
+    const rectEl = { isConnected: true,
+      getBoundingClientRect: () => ({ left: 1.4, top: 2.6, width: 3.5, height: 4.4 }) };
+    const nanRectEl = { isConnected: true,
+      getBoundingClientRect: () => ({ left: Number.NaN, top: 0, width: 10, height: 10 }) };
+    check('vpdbgRect rounds a measured rect and is null for detached, missing, or NaN-measured elements',
+      JSON.stringify(globalThis.vpdbgRect(rectEl)) === '[1,3,4,4]'
+      && globalThis.vpdbgRect(nanRectEl) === null
+      && globalThis.vpdbgRect({ isConnected: false,
+        getBoundingClientRect: rectEl.getBoundingClientRect }) === null
+      && globalThis.vpdbgRect(null) === null);
+
+    /* The heartbeat against a view whose last-sent box and entrance
+     * measured to NaN, as a mid-teardown window can: still one clean line,
+     * with the finite numbers kept. Views are swapped out and back so no
+     * other check in this file notices. */
+    const savedViews = [...sh.views.entries()];
+    sh.views.clear();
+    sh.views.set(424242, {
+      el: { hidden: false }, viewport: rectEl, floating: null,
+      box: { x: Number.NaN, y: 10, width: 100, height: 50 },
+      clip: undefined,
+      entrance: { x: Number.NaN, y: 5, scale: Number.NaN },
+      entranceTween: false,
+    });
+    globalThis.vpdbgBeat?.();
+    const beatLines = dbgLines.slice();
+    dbgLines.length = 0;
+    sh.views.delete(424242);
+    for (const [id, v] of savedViews) sh.views.set(id, v);
+    check('heartbeat snapshot formats a NaN-measured view as one clean beat line with numbers kept',
+      typeof globalThis.vpdbgBeat === 'function'
+      && beatLines.length === 1
+      && beatLines[0].startsWith('[vpdbg] beat ')
+      && beatLines[0].includes('"t":')
+      && beatLines[0].includes('"id":424242')
+      && beatLines[0].includes('"width":100')
+      && !bareBadToken(beatLines[0]));
+
+    /* Toggling the gate off mid-run stops further output -- vpdbg and the
+     * heartbeat alike -- and back on resumes it. */
+    const beforeOff = dbgLines.length;
+    globalThis.VPDBG = false;
+    globalThis.vpdbg('offtag', { a: 1 });
+    globalThis.vpdbgBeat?.();
+    const offCount = dbgLines.length;
+    globalThis.VPDBG = true;
+    globalThis.vpdbg('ontag', { a: 1 });
+    check('toggling the gate off mid-run stops vpdbg and heartbeat output and back on resumes it',
+      offCount === beforeOff && dbgLines.length === offCount + 1);
+
+    globalThis.VPDBG = savedVPDBG;
+    if (realLocation === undefined) delete globalThis.location;
+    else globalThis.location = realLocation;
+    console.info = realInfo;
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without
