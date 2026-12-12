@@ -22,6 +22,20 @@ function snapI32(value) {
 }
 
 function edgeSnapRect(left, top, width, height) {
+  /* The span is read off the snapped edges, so a far edge that clamps shrinks
+     the rect to what fits. The origin must not clamp, though: an origin past
+     the i32 edge would snap onto the corner and report a fabricated
+     zero-sized rect there, indistinguishable from a real one at the corner.
+     A rect pushed wholly past the edge is not drawn anywhere, so it is
+     dropped instead — callers already treat null as "nothing here". */
+  if (!Number.isFinite(left) || !Number.isFinite(top)
+      || !Number.isFinite(width) || !Number.isFinite(height)) {
+    return null;
+  }
+  if (Math.round(left) < I32_MIN || Math.round(left) > I32_MAX
+      || Math.round(top) < I32_MIN || Math.round(top) > I32_MAX) {
+    return null;
+  }
   const x = snapI32(left);
   const y = snapI32(top);
   const right = snapI32(left + width);
@@ -115,7 +129,16 @@ function send(message) {
     console.warn('not running under viewport:', safe);
     return;
   }
-  bridge.postMessage(JSON.stringify(safe));
+  /* The handler is the shell's only way out, and a throwing one — a torn-down
+     web view, a handler unregistered mid-send — must not take the caller with
+     it: `send` is called from layout paths all over the shell, and one failed
+     message there would wedge the render that asked for it. Warn and drop,
+     exactly as the no-bridge path above drops. */
+  try {
+    bridge.postMessage(JSON.stringify(safe));
+  } catch (err) {
+    console.warn('viewport bridge send failed:', err, safe);
+  }
 }
 
 /* ------------------------------------------------------------------------
