@@ -10598,6 +10598,224 @@ if (mode === 'scrolling') {
   }
 
 if (mode === 'scrolling') {
+  /* Consume/expel round-trips, resize clamps, whole-column moves and the
+   * overview coming back down. The block at 3513 only counts columns after
+   * one consume and one expel; a count cannot see a window appended in the
+   * wrong order, an expelled window handed its neighbour's width, focus left
+   * on the window that stayed behind, or a column clamp drifting off
+   * [0.1, 1] — so these pin order, widths, focus and the strip's scroll
+   * offset rather than the count alone. */
+  const sh = globalThis.__shell;
+  const homeWs = sh.workspaceOfForTest(1) ?? 1;
+  const A = 4601, B = 4602, C = 4603;
+
+  emit({ type: 'shell.command', command: 'workspace.switch', args: ['44'] });
+  for (const id of [A, B, C]) {
+    emit({ type: 'view.added', id, title: `col ${id}`, app_id: 'scroll-roundtrip',
+      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 800, height: 600 });
+  }
+
+  const root44 = () => sh.workspaces.get(44);
+  const leaf = (id, width) => ({ type: 'leaf', id, weight: 1, width });
+  const stack = (width, children) => ({ type: 'split', dir: 'vertical',
+    layout: 'split', active: 0, weight: 1, width, children });
+  const plant44 = (children) => sh.workspaces.set(44, {
+    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
+    children,
+  });
+  const colIds = (i) => {
+    const c = root44().children[i];
+    return c.type === 'leaf' ? `${c.id}` : c.children.map((k) => k.id).join(',');
+  };
+  const colW = (i) => root44().children[i].width;
+  const focusedCls = (id) => sh.views.get(id)?.el.classList.contains('focused');
+  const focus44 = (id) => emit({ type: 'view.focused', id });
+  const cmd44 = (command, args = []) =>
+    emit({ type: 'shell.command', command, args });
+
+  /* --- consume then expel is a round trip, twice over --- */
+  plant44([leaf(A, 1 / 2), leaf(B, 1 / 3), leaf(C, 2 / 3)]);
+
+  focus44(A);
+  cmd44('layout.consume');
+  check('consume stacks the next column\'s window below the focused one',
+    root44().children.length === 2 && root44().children[0].type === 'split'
+    && colIds(0) === '4601,4602' && colIds(1) === '4603');
+  check('and the new stack keeps the focused column\'s width', colW(0) === 1 / 2);
+
+  focus44(B);
+  cmd44('layout.expel');
+  check('expelling the window consume took restores the three columns in order',
+    root44().children.length === 3
+    && root44().children.every((c) => c.type === 'leaf')
+    && colIds(0) === '4601' && colIds(1) === '4602' && colIds(2) === '4603');
+  /* Expel is the structural inverse, not a width one: the window gets the
+   * width of the column it left (1/2), not the width it arrived with (1/3),
+   * and the window that stayed behind collapses back to that same width. */
+  check('and the expelled window takes its old column\'s width',
+    colW(0) === 1 / 2 && colW(1) === 1 / 2 && colW(2) === 2 / 3);
+
+  focus44(A);
+  cmd44('layout.consume');
+  focus44(B);
+  cmd44('layout.expel');
+  check('a second consume/expel round trip lands in the same place',
+    root44().children.length === 3 && colIds(0) === '4601'
+    && colIds(1) === '4602' && colIds(2) === '4603'
+    && colW(0) === 1 / 2 && colW(1) === 1 / 2 && colW(2) === 2 / 3);
+
+  /* Expelling the top window of a stack: it becomes its own column to the
+   * right of the one it left, and focus stays on it — nobody else is asked
+   * for, because the compositor already has it. */
+  plant44([leaf(A, 1 / 2), leaf(B, 1 / 3), leaf(C, 2 / 3)]);
+  focus44(A);
+  cmd44('layout.consume');
+  const expelAt = sent.length;
+  cmd44('layout.expel');
+  check('expelling the top window puts it in its own column to the right',
+    root44().children.length === 3 && root44().children[0].type === 'leaf'
+    && colIds(0) === '4602' && colIds(1) === '4601' && colIds(2) === '4603');
+  check('and focus stays on the expelled window',
+    sh.focusedIdForTest === A && focusedCls(A) && !focusedCls(B)
+    && !sent.slice(expelAt).some((m) => m.type === 'view.focus' && m.id !== A));
+
+  /* Consume from a stacked neighbour takes its first window only; the rest
+   * of that column stays exactly where it was. */
+  plant44([leaf(A, 1 / 2), stack(1 / 4, [leaf(B, 1 / 2), leaf(C, 1 / 2)])]);
+  focus44(A);
+  cmd44('layout.consume');
+  check('consume from a stacked column takes its first window only',
+    root44().children.length === 2 && colIds(0) === '4601,4602'
+    && colIds(1) === '4603' && root44().children[1].type === 'split'
+    && root44().children[1].children.length === 1);
+
+  /* That remainder is a one-window column split; expelling its last window
+   * replaces the split with the leaf in place rather than leaving an empty
+   * split for focus to step onto. */
+  const emptyAt = sent.length;
+  focus44(C);
+  cmd44('layout.expel');
+  check('expelling the last window of a column leaves its leaf in place',
+    root44().children.length === 2 && root44().children[1].type === 'leaf'
+    && colIds(1) === '4603' && colIds(0) === '4601,4602'
+    && !sent.slice(emptyAt).some((m) => m.type === 'view.focus' && m.id !== C));
+  check('and focus follows it into the new column',
+    sh.focusedIdForTest === C && focusedCls(C));
+
+  /* The two ends of the strip are no-ops, not errors: there is no next
+   * column to consume on the right, and a lone window is already expelled. */
+  plant44([leaf(A, 1 / 2), leaf(B, 1 / 2), leaf(C, 2 / 3)]);
+  focus44(C);
+  const endsSnap = JSON.stringify(root44());
+  cmd44('layout.consume');
+  check('consume on the last column does nothing', JSON.stringify(root44()) === endsSnap);
+  cmd44('layout.expel');
+  check('expel on a lone window does nothing', JSON.stringify(root44()) === endsSnap);
+
+  /* The strip scrolls just enough to show the focused column in full. */
+  const out44 = sh.outputs.get(sh.activeOutput);
+  const strip44 = () => [...out44.windowsEl.children]
+    .find((el) => el?.classList?.contains('strip')) ?? null;
+  const stripWidths = () => (strip44()?.children ?? [])
+    .filter((c) => c.classList.contains('column'))
+    .map((c) => parseInt(c.style.width, 10));
+  focus44(C);
+  const [w0, w1, w2] = stripWidths();
+  /* The stub reports a 1920-wide windows area and the fallback gap is 8px,
+   * so the strip's area is 1904 — the same arithmetic the case at 4994 pins. */
+  const areaW44 = out44.windowsEl.getBoundingClientRect().width - 16;
+  const settledScroll = w0 + 8 + w1 + 8 + w2 - areaW44;
+  check('the strip scrolls just enough to show the focused column',
+    settledScroll > 0 && sh.scrollOffsetsForTest.get(44) === settledScroll);
+
+  /* --- column resize clamps at both ends, by drag and by divider --- */
+  focus44(A);
+  for (let i = 0; i < 20; i++) {
+    cmd44('layout.resize.delta', [String(A), '192', '0']);
+  }
+  check('repeated widening stops at a full-width column', colW(0) === 1);
+  check('and the neighbour has not given anything up', colW(1) === 1 / 2);
+
+  for (let i = 0; i < 40; i++) {
+    cmd44('layout.resize.delta', [String(A), '-192', '0']);
+  }
+  check('repeated shrinking stops at the minimum column width', colW(0) === 0.1);
+
+  /* The west edge: dragging the left edge left is a widening too, which is
+   * the only way the first column can be grown from its left side at all. */
+  plant44([leaf(A, 1 / 2), leaf(B, 1 / 2), leaf(C, 2 / 3)]);
+  focus44(A);
+  cmd44('layout.resize.delta', [String(A), '-192', '0', 'left']);
+  check('pulling the left edge left widens the column',
+    Math.abs(colW(0) - 0.6) < 1e-9);
+
+  /* The divider between columns is a drag handle for the column on its
+   * left only: the one on the right keeps its width however far it goes. */
+  const divider44 = out44.windowsEl.querySelector('.divider');
+  check('the strip draws a grabbable divider between columns', divider44 !== null);
+  if (divider44) {
+    const rightKept = colW(1);
+    for (const fn of divider44.listeners.mousedown ?? []) {
+      fn({ preventDefault() {}, stopPropagation() {},
+        currentTarget: divider44, clientX: 100, clientY: 100 });
+    }
+    for (const fn of windowListeners.mousemove ?? []) {
+      fn({ clientX: 100000, clientY: 100 });
+    }
+    check('dragging the divider right widens only the column on its left',
+      colW(0) === 1 && colW(1) === rightKept);
+    for (const fn of windowListeners.mouseup ?? []) {
+      fn({ clientX: 100000, clientY: 100 });
+    }
+    check('and the drag ends clamped at full width', colW(0) === 1);
+  }
+
+  /* --- moving a window moves its column whole, not the window out of it --- */
+  plant44([leaf(A, 1 / 2), stack(1 / 2, [leaf(B, 1), leaf(C, 1)])]);
+  focus44(C);
+  cmd44('window.move', ['left']);
+  check('moving left carries the whole column, stack and all',
+    root44().children.length === 2 && root44().children[0].type === 'split'
+    && colIds(0) === '4602,4603' && colIds(1) === '4601');
+
+  focus44(C);
+  cmd44('window.move', ['up']);
+  check('moving up inside a column swaps the windows but keeps the column',
+    root44().children.length === 2 && colIds(0) === '4603,4602');
+
+  /* --- the overview opens over the strip and gives it back untouched --- */
+  plant44([leaf(A, 1 / 2), leaf(B, 1 / 2), leaf(C, 2 / 3)]);
+  focus44(C);
+  const beforeOpen44 = JSON.stringify(root44());
+  const offsetBefore44 = sh.scrollOffsetsForTest.get(44);
+  cmd44('layout.overview');
+  check('the overview is up over the scrolling workspace',
+    sh.overviewActiveForTest === true);
+  check('and draws this workspace\'s strip in its thumbnail',
+    sh.overviewThumbs.get(44)?.querySelector('.strip') !== null
+    && sh.overviewThumbs.get(44)?.querySelector('.strip') !== undefined);
+  check('while its windows carry the overview scale',
+    [A, B, C].every((id) => {
+      const s = sh.overviewStateForTest(id).scale;
+      return s > 0 && s < 1;
+    }));
+  cmd44('layout.overview');
+  check('leaving the overview clears every window\'s overview state',
+    [A, B, C].every((id) => sh.overviewStateForTest(id).scale === undefined));
+  check('and forgets the thumbnails', sh.overviewThumbs.size === 0);
+  check('and hands the strip back where it was',
+    sh.scrollOffsetsForTest.get(44) === offsetBefore44
+    && JSON.stringify(root44()) === beforeOpen44);
+  check('with focus where it was',
+    sh.focusedIdForTest === C && focusedCls(C));
+
+  for (const id of [A, B, C]) emit({ type: 'view.removed', id });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(homeWs)] });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+}
+
+if (mode === 'scrolling') {
   const sh = globalThis.__shell;
   const ws = sh.workspaceOfForTest(1);
 
