@@ -90,6 +90,18 @@ if (motionReady) {
 const motionTimings = new Map();
 
 function motionSeconds(property) {
+  /* Under reduced motion the cascade reads zero — where the engine can
+     answer the query at all — so the zero is answered here rather than
+     read, and not cached: the setting can move under a running page, and
+     a cached value on either side of it would outlive the move. Checked
+     before the cache, or a pace read while motion was allowed would be
+     handed back under the setting until the next config message cleared
+     it. Every caller checks reducedMotion() first, so this is the belt to
+     that braces's suspenders, for the one caller that asks anyway. */
+  if (reducedMotion() &&
+      (property === '--anim' || property === '--anim-slow')) {
+    return 0;
+  }
   if (motionTimings.has(property)) return motionTimings.get(property);
 
   let seconds = 0.18;
@@ -142,11 +154,26 @@ function motionEase() {
    reducedMotion() reads the flag for the tweens. The system setting wins over
    a configured duration either way — an inline `--anim` would otherwise
    override the media query that is there to protect it. */
+
+/* The last motion block applyMotion saw, kept so the system setting moving
+   under a running page can be re-applied without a new config message:
+   reducedMotion() already answers live for the tweens, but the inline
+   properties this function wrote are read by the stylesheet, and a live
+   flip left them standing at the configured pace over the media query's
+   zero. A game-mode application ({enabled: false} from applyGameMode) is
+   recorded like any other; the next real config re-applies over it. */
+let lastAppliedMotion = null;
+
+function systemReducedMotion() {
+  return typeof matchMedia === 'function' &&
+    matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 function applyMotion(motion) {
   if (motion === undefined || motion === null) return;
+  lastAppliedMotion = motion;
   const root = document.documentElement;
-  const systemReduced = typeof matchMedia === 'function' &&
-    matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const systemReduced = systemReducedMotion();
   if (typeof motion.enabled === 'boolean') motionEnabled = motion.enabled;
 
   if (motion.enabled === false || systemReduced) {
@@ -293,8 +320,16 @@ function motionLeaf(name) {
 }
 
 /* A leaf's pace in milliseconds, falling back to the stylesheet property it
-   replaces so an unconfigured tree keeps the old timing exactly. */
+   replaces so an unconfigured tree keeps the old timing exactly.
+   Under reduced motion every leaf collapses to zero, configured duration
+   and spring alike: a leaf's own number is read from the config, not the
+   cascade, so zeroing --anim alone would leave a configured 200ms leaf —
+   and any tween or FLIP driven from it — running at its configured pace
+   under a setting whose whole point is that no configured pace may move.
+   Callers check reducedMotion() first, so this is the same belt-and-
+   suspenders as motionSeconds, for the callers that ask anyway. */
 function leafDurationMs(leaf, fallbackProperty = '--anim') {
+  if (reducedMotion()) return 0;
   if (leaf && leaf.enabled === false) return 0;
   if (leaf && typeof leaf.duration === 'number' && Number.isFinite(leaf.duration)) {
     return Math.max(0, leaf.duration);
@@ -469,6 +504,35 @@ function springAdvance(state, spring, dt) {
    takes effect without a reload — see the note there. */
 function motionAllowed() {
   return motionReady && !reducedMotion();
+}
+
+/* The system setting moving under a running page, re-applied live.
+
+   reducedMotion() already answers the query at every point of use, so for
+   the tweens and the FLIP a flip needs no help. What it cannot reach is
+   what applyMotion wrote inline: a configured `--anim` on the document
+   element outranks the media query's zero in the cascade, so the CSS
+   transitions would keep their configured pace — and the read-once timing
+   caches would keep theirs — until the next config message happened to
+   arrive. Re-applying the last block puts both back: the class and the
+   zeroed category properties while the setting holds, the configured pace
+   when it lifts. The layout itself is untouched either way; only durations
+   move.
+
+   Registered once, at load, on the query this file already asks. Engines
+   without addEventListener on the list get the legacy addListener; an
+   engine with neither simply never re-applies, and reducedMotion() still
+   answers at every use. */
+if (typeof matchMedia === 'function') {
+  const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+  const onReducedMotionChange = () => {
+    if (lastAppliedMotion !== null) applyMotion(lastAppliedMotion);
+  };
+  if (typeof reducedMotionQuery.addEventListener === 'function') {
+    reducedMotionQuery.addEventListener('change', onReducedMotionChange);
+  } else if (typeof reducedMotionQuery.addListener === 'function') {
+    reducedMotionQuery.addListener(onReducedMotionChange);
+  }
 }
 
 /* ------------------------------------------------------------------------

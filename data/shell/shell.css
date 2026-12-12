@@ -1392,7 +1392,7 @@ html.behind .desktop {
    sent as disabled is one it will not act on. */
 .tray-menu-row.disabled { color: var(--muted); cursor: default; }
 .tray-menu-row.disabled:hover { background: transparent; }
-.tray-menu-chevron { color: var(--muted); transition: transform .12s ease; }
+.tray-menu-chevron { color: var(--muted); transition: transform var(--anim) var(--ease); }
 .tray-menu-row.open .tray-menu-chevron { transform: rotate(90deg); }
 .tray-menu-separator {
   height: 1px;
@@ -2526,12 +2526,27 @@ html.no-tutorial .empty .tutorial { display: none; }
    reducedMotion() first. */
 @media (prefers-reduced-motion: reduce) {
   .overview, .window.focus-flare { animation: none; }
+  /* The tray pulse is the same case — a literal 1.6s the variables above
+     cannot zero — and the chevron's turn with it, so a theme that
+     restates either duration still cannot move under the setting. These
+     sit beside the other named kills rather than up by the variables
+     because equal specificity is settled by source order, and both rules
+     they switch off are further down the file. */
+  .tray-item.needs-attention, .tray-menu-chevron { animation: none; transition: none; }
 }
 /* Motion off from the config file has the same need for the same reason:
    zeroing --anim-slow leaves the animation running for 0ms, which still
    paints its from-state for the frame it occupies. */
 :root.motion-off .overview,
 :root.motion-off .window.focus-flare { animation: none; }
+/* The tray pulse is the same case: zeroing --anim-slow does not reach a
+   literal 1.6s, and a zero-length animation would still paint its
+   dimmed middle frame for the frame it occupies. The chevron's turn is
+   the same case in miniature — its transition is written against --anim,
+   which the motion-off variables above do zero, but a theme may restate
+   the duration literally, and under the class that must not move either. */
+:root.motion-off .tray-item.needs-attention { animation: none; }
+:root.motion-off .tray-menu-chevron { transition: none; }
 
 /* Low urgency recedes; critical asks to be dealt with and, per the
    specification, never expires on its own. */
