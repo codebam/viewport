@@ -24,7 +24,7 @@
 
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 
 use viewport_ipc::event::{AccessPoint, NetworkSnapshot};
@@ -105,6 +105,13 @@ impl Network {
     }
 
     /// Join a network, with a passphrase for one that is not already known.
+    ///
+    /// Validation happens on the worker (see `validate_ssid`): an empty SSID
+    /// is reported through the next snapshot's `error` rather than sent to
+    /// NetworkManager as a connection named nothing. Quotes, backslashes,
+    /// spaces and non-ASCII names are legitimate SSIDs and travel as D-Bus
+    /// variants — never through a shell or formatted command line — so no
+    /// escaping is applied or needed.
     pub fn connect(&mut self, ssid: String, passphrase: Option<String>) {
         self.send(Command::Connect { ssid, passphrase });
     }
@@ -298,8 +305,21 @@ impl Worker {
                 _ if !self.watching => {}
                 Command::Refresh => self.refresh(),
                 Command::Connect { ssid, passphrase } => {
+                    // An empty SSID is a usage error from the caller, not a
+                    // NetworkManager failure: report it the same way (next
+                    // snapshot's `error`) without touching the daemon, so a
+                    // hidden network that publishes "" cannot be "joined"
+                    // into a connection named nothing.
+                    if let Err(e) = validate_ssid(&ssid) {
+                        self.error = Some(e);
+                        self.refresh();
+                        continue;
+                    }
                     let security = self.security.get(&ssid).cloned().unwrap_or_default();
-                    self.error = self.connect(&ssid, passphrase.as_deref(), &security).err();
+                    self.error = self
+                        .connect(&ssid, passphrase.as_deref(), &security)
+                        .err()
+                        .map(connect_error);
                     if let Some(e) = self.error.as_ref() {
                         tracing::info!("network: joining {ssid:?} failed: {e}");
                     }
@@ -412,7 +432,7 @@ impl Worker {
         // joining the network; three rows that all say "kitchen" is a choice
         // that is not one. The strongest of them is the one whose strength the
         // row shows, because that is the one the radio would use.
-        let mut merged: Vec<AccessPoint> = Vec::new();
+        let mut observations: Vec<Observed> = Vec::with_capacity(points.len());
         for point in points {
             let Some(proxy) =
                 self.proxy(point.as_str(), "org.freedesktop.NetworkManager.AccessPoint")
@@ -430,54 +450,25 @@ impl Worker {
                 continue;
             }
 
-            let strength = proxy.property::<u8>("Strength").unwrap_or(0);
-            let security = security_of(
-                proxy.property::<u32>("Flags").unwrap_or(0),
-                proxy.property::<u32>("WpaFlags").unwrap_or(0),
-                proxy.property::<u32>("RsnFlags").unwrap_or(0),
-            );
-            let is_active = !active.is_empty() && active != "/" && active == point.as_str();
-
-            match merged.iter_mut().find(|row| row.ssid == ssid) {
-                Some(row) => {
-                    // The strongest AP's classification, not the
-                    // first-encountered one: a WPA2 radio seen
-                    // before a stronger WPA3-only one under the
-                    // same SSID must not yield `wpa-psk` against
-                    // an SAE-only network.
-                    if strength > row.strength {
-                        row.security = security.to_owned();
-                    }
-                    row.strength = row.strength.max(strength);
-                    row.active |= is_active;
-                }
-                None => merged.push(AccessPoint {
-                    known: known.contains_key(&ssid),
-                    ssid,
-                    strength,
-                    security: security.to_owned(),
-                    active: is_active,
-                }),
-            }
+            observations.push(Observed {
+                ssid,
+                strength: proxy.property::<u8>("Strength").unwrap_or(0),
+                security: security_of(
+                    proxy.property::<u32>("Flags").unwrap_or(0),
+                    proxy.property::<u32>("WpaFlags").unwrap_or(0),
+                    proxy.property::<u32>("RsnFlags").unwrap_or(0),
+                ),
+                active: !active.is_empty() && active != "/" && active == point.as_str(),
+            });
         }
-
-        // Strongest first, and the one in use above everything: the row a
-        // picker opens on is the network it is already on, and the rest are in
-        // the order somebody would try them.
-        merged.sort_by(|a, b| {
-            b.active
-                .cmp(&a.active)
-                .then(b.strength.cmp(&a.strength))
-                .then(a.ssid.cmp(&b.ssid))
-        });
+        let merged = merge_access_points(observations, known);
 
         // Remembered for the join: what each network advertised is what the
         // connection document has to ask for. See `new_connection`. Pruned
         // to the current scan — networks that have gone away should not
         // linger for the session, only to be joined by a name the picker
         // no longer shows.
-        let current: std::collections::HashSet<&str> =
-            merged.iter().map(|row| row.ssid.as_str()).collect();
+        let current: HashSet<&str> = merged.iter().map(|row| row.ssid.as_str()).collect();
         self.security
             .retain(|ssid, _| current.contains(ssid.as_str()));
         for row in &merged {
@@ -642,6 +633,7 @@ impl Worker {
         passphrase: Option<&str>,
         security: &str,
     ) -> Result<(), String> {
+        validate_ssid(ssid)?;
         let manager = self
             .proxy(MANAGER_PATH, NM)
             .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
@@ -721,6 +713,110 @@ impl Worker {
             .build_blocking()
             .ok()
     }
+}
+
+/// One access point as the radio reported it, before de-duplication.
+///
+/// Kept separate from [`AccessPoint`] (the snapshot row) so that
+/// [`merge_access_points`] can be tested without a bus: the read path
+/// collects these from D-Bus and the merge is pure.
+struct Observed {
+    ssid: String,
+    strength: u8,
+    security: &'static str,
+    active: bool,
+}
+
+/// Merge raw scan observations into one row per SSID.
+///
+/// A mesh publishes the same SSID from several access points and joining it
+/// is joining the network, so the picker shows one row: the strongest
+/// radio's strength and security classification (a WPA2 radio seen before a
+/// stronger WPA3-only one under the same SSID must not yield `wpa-psk`
+/// against an SAE-only network), `active` if any radio is the one in use,
+/// and `known` if NetworkManager has a saved connection for the name.
+/// Sorted strongest-first with the active row above everything, then by
+/// SSID, so the order is deterministic for equal strengths.
+fn merge_access_points(
+    observations: Vec<Observed>,
+    known: &HashMap<String, zbus::OwnedObjectPath>,
+) -> Vec<AccessPoint> {
+    let mut merged: Vec<AccessPoint> = Vec::new();
+    for observed in observations {
+        let Observed {
+            ssid,
+            strength,
+            security,
+            active,
+        } = observed;
+        match merged.iter_mut().find(|row| row.ssid == ssid) {
+            Some(row) => {
+                if strength > row.strength {
+                    row.security = security.to_owned();
+                }
+                row.strength = row.strength.max(strength);
+                row.active |= active;
+            }
+            None => merged.push(AccessPoint {
+                known: known.contains_key(&ssid),
+                ssid,
+                strength,
+                security: security.to_owned(),
+                active,
+            }),
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.strength.cmp(&a.strength))
+            .then(a.ssid.cmp(&b.ssid))
+    });
+    merged
+}
+
+/// Whether `ssid` may be joined at all.
+///
+/// Only the empty name is refused, and it is refused as a usage error: a
+/// hidden network publishes an empty SSID, the read path already drops
+/// those rows, and a caller that sends one back has nothing to join — an
+/// `AddAndActivateConnection` named "" would create a nameless connection.
+/// Everything else is a legitimate SSID however hostile it looks: spaces,
+/// quotes, backslashes and non-ASCII all travel as D-Bus variant bytes /
+/// strings (see `new_connection`), never through a shell, so no quoting or
+/// escaping is applied on the way out.
+fn validate_ssid(ssid: &str) -> Result<(), String> {
+    if ssid.is_empty() {
+        return Err("no network name given: an SSID is required to join a network".to_owned());
+    }
+    Ok(())
+}
+
+/// Map a join failure to the sentence the picker shows.
+///
+/// NetworkManager's own messages already name the cause ("Secrets were
+/// required…", `InvalidArgument` descriptions from `complaint`); what the
+/// picker needs beyond them is a stable prefix so a usage error and a bus
+/// error read differently, and the daemon's text preserved verbatim when it
+/// has one. An empty complaint (a method error with no message) still says
+/// something happened rather than showing a blank row.
+fn connect_error(message: String) -> String {
+    let message = message.trim();
+    if message.is_empty() {
+        return "failed to join the network".to_owned();
+    }
+    // Already-mapped sentences (our own errors above) pass through; daemon
+    // text is prefixed so the picker can tell "you sent something wrong"
+    // from "NetworkManager refused".
+    if message.starts_with("no network name")
+        || message.starts_with("NetworkManager is not answering")
+        || message.starts_with("NetworkManager refused")
+        || message.starts_with("there is no wireless device")
+        || message.starts_with("failed to join")
+    {
+        return message.to_owned();
+    }
+    format!("NetworkManager refused: {message}")
 }
 
 /// The connection document `AddAndActivateConnection` takes for a network
@@ -937,5 +1033,235 @@ mod tests {
     fn an_open_network_carries_no_security_section() {
         let document = new_connection("cafe", "", "wpa2");
         assert!(!document.contains_key("802-11-wireless-security"));
+    }
+
+    /// SSIDs are bytes on the wire and a string in the connection id, never
+    /// a quoted command line: a name with spaces, quotes, a backslash or
+    /// non-ASCII must round-trip byte-for-byte, with nothing escaped,
+    /// stripped or re-quoted. This is the injection regression test — the
+    /// old failure mode would be a formatted `nmcli ... connect "<ssid>"`
+    /// where a quote ends the argument; the D-Bus variant has no such
+    /// surface, and these names pin that it stays that way.
+    #[test]
+    fn ssids_with_spaces_quotes_backslashes_and_non_ascii_survive_verbatim() {
+        for ssid in [
+            "my home wifi",
+            " leading and trailing ",
+            "say \"hi\"",
+            "back\\slash",
+            "C:\\path\\to\\net",
+            "café ☕",
+            "日本語ネットワーク",
+            "emoji 🔐 net",
+            "\"; rm -rf /; echo \"",
+            "$(touch /tmp/pwned)",
+        ] {
+            let document = new_connection(ssid, "hunter2", "wpa2");
+            assert_eq!(
+                document["802-11-wireless"]["ssid"],
+                zbus::Variant::from(ssid.as_bytes().to_vec()),
+                "ssid bytes for {ssid:?}"
+            );
+            assert_eq!(
+                document["connection"]["id"],
+                zbus::Variant::from(ssid),
+                "connection id for {ssid:?}"
+            );
+            // And the bytes decode back to exactly the name that went in,
+            // including through JSON (the picker's round-trip back to a
+            // `network.connect` request).
+            let json = serde_json::to_string(ssid).expect("json");
+            assert_eq!(
+                serde_json::from_str::<String>(&json).expect("round-trip"),
+                ssid
+            );
+        }
+    }
+
+    /// A passphrase with the same characters is a secret, not a command:
+    /// it travels as a D-Bus string variant and must not be escaped or
+    /// truncated at a quote or backslash.
+    #[test]
+    fn passphrases_with_special_characters_survive_verbatim() {
+        let passphrase = "p@ss \"word\" \\ with spaces ☕";
+        let document = new_connection("kitchen", passphrase, "wpa2");
+        assert_eq!(
+            document["802-11-wireless-security"]["psk"],
+            zbus::Variant::from(passphrase)
+        );
+    }
+
+    /// The missing-SSID usage error: joining nothing is refused before
+    /// NetworkManager is asked, with a message that names the problem.
+    /// (The IPC layer separately refuses a request with no `ssid` field at
+    /// all; this is the empty string that field can still carry.)
+    #[test]
+    fn an_empty_ssid_is_a_usage_error() {
+        let err = validate_ssid("").expect_err("empty ssid must be refused");
+        assert!(
+            err.contains("SSID is required"),
+            "usage error names the missing name: {err}"
+        );
+        // Everything else — even a single space, which is a legal (if odd)
+        // SSID — is accepted: validation is emptiness, not politeness.
+        for ssid in [" ", "\"", "\\", "café", "a b"] {
+            assert!(validate_ssid(ssid).is_ok(), "{ssid:?} must be accepted");
+        }
+    }
+
+    /// Scan de-duplication: a mesh publishing one SSID from three radios is
+    /// one picker row, showing the strongest radio's strength and security
+    /// (not the first encountered), active if any radio is in use, and
+    /// known if a saved connection exists for the name.
+    #[test]
+    fn scan_results_deduplicate_by_ssid_keeping_the_strongest_radio() {
+        let known: HashMap<String, zbus::OwnedObjectPath> = [(
+            "kitchen".to_owned(),
+            zbus::OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/1")
+                .expect("path"),
+        )]
+        .into_iter()
+        .collect();
+        let merged = merge_access_points(
+            vec![
+                Observed {
+                    ssid: "kitchen".to_owned(),
+                    strength: 40,
+                    security: "wpa2",
+                    active: false,
+                },
+                Observed {
+                    ssid: "kitchen".to_owned(),
+                    strength: 85,
+                    security: "wpa3",
+                    active: false,
+                },
+                Observed {
+                    ssid: "kitchen".to_owned(),
+                    strength: 60,
+                    security: "wpa2",
+                    active: true,
+                },
+                Observed {
+                    ssid: "cafe".to_owned(),
+                    strength: 70,
+                    security: "",
+                    active: false,
+                },
+            ],
+            &known,
+        );
+        assert_eq!(merged.len(), 2, "one row per SSID: {merged:?}");
+        let kitchen = merged
+            .iter()
+            .find(|row| row.ssid == "kitchen")
+            .expect("row");
+        assert_eq!(kitchen.strength, 85, "the strongest radio's strength");
+        assert_eq!(kitchen.security, "wpa3", "the strongest radio's scheme");
+        assert!(kitchen.active, "any radio in use marks the row active");
+        assert!(kitchen.known, "a saved connection marks the row known");
+        let cafe = merged.iter().find(|row| row.ssid == "cafe").expect("row");
+        assert!(!cafe.known && !cafe.active);
+    }
+
+    /// Ordering: the active network first regardless of strength, then
+    /// strongest-first, SSID as the tiebreak so equal strengths are stable.
+    #[test]
+    fn merged_rows_sort_active_first_then_strongest() {
+        let merged = merge_access_points(
+            vec![
+                Observed {
+                    ssid: "weak".to_owned(),
+                    strength: 10,
+                    security: "",
+                    active: false,
+                },
+                Observed {
+                    ssid: "strong".to_owned(),
+                    strength: 95,
+                    security: "",
+                    active: false,
+                },
+                Observed {
+                    ssid: "current".to_owned(),
+                    strength: 30,
+                    security: "",
+                    active: true,
+                },
+                Observed {
+                    ssid: "also-strong".to_owned(),
+                    strength: 95,
+                    security: "",
+                    active: false,
+                },
+            ],
+            &HashMap::new(),
+        );
+        let order: Vec<&str> = merged.iter().map(|row| row.ssid.as_str()).collect();
+        assert_eq!(order, ["current", "also-strong", "strong", "weak"]);
+    }
+
+    /// Distinct SSIDs that differ only in case, whitespace or quoting are
+    /// distinct networks: de-duplication is by exact name, never by a
+    /// normalised one (a normalising merge would join the wrong network).
+    #[test]
+    fn similarly_named_ssids_are_not_merged() {
+        let merged = merge_access_points(
+            vec![
+                Observed {
+                    ssid: "Kitchen".to_owned(),
+                    strength: 50,
+                    security: "wpa2",
+                    active: false,
+                },
+                Observed {
+                    ssid: "kitchen".to_owned(),
+                    strength: 60,
+                    security: "wpa2",
+                    active: false,
+                },
+                Observed {
+                    ssid: "kitchen ".to_owned(),
+                    strength: 70,
+                    security: "wpa2",
+                    active: false,
+                },
+            ],
+            &HashMap::new(),
+        );
+        assert_eq!(merged.len(), 3);
+    }
+
+    /// Connect error mapping: the daemon's sentence is preserved (prefixed
+    /// so the picker can tell a refusal from a usage error), our own
+    /// sentences pass through un-prefixed, and an empty complaint still
+    /// produces a sentence rather than a blank picker error row.
+    #[test]
+    fn connect_errors_map_daemon_text_and_own_errors() {
+        assert_eq!(
+            connect_error("Secrets were required, but not provided".to_owned()),
+            "NetworkManager refused: Secrets were required, but not provided"
+        );
+        assert_eq!(
+            connect_error("NetworkManager is not answering".to_owned()),
+            "NetworkManager is not answering"
+        );
+        assert_eq!(
+            connect_error("there is no wireless device".to_owned()),
+            "there is no wireless device"
+        );
+        assert_eq!(
+            connect_error(
+                "no network name given: an SSID is required to join a network".to_owned()
+            ),
+            "no network name given: an SSID is required to join a network"
+        );
+        assert_eq!(connect_error(String::new()), "failed to join the network");
+        assert_eq!(connect_error("  ".to_owned()), "failed to join the network");
+        // Idempotent: mapping an already-mapped error does not stack prefixes.
+        assert_eq!(
+            connect_error(connect_error("Secrets were required".to_owned())),
+            "NetworkManager refused: Secrets were required"
+        );
     }
 }
