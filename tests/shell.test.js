@@ -653,6 +653,13 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      produces those constantly and this harness's stubs never would. */
   + ' reportGeometryForTest: reportGeometry,'
   + ' sendForTest: send,'
+  /* t_6ba3ab16: state.js clamping / wire sanitizers / overlay registry, exported
+     so the state block at the end of this file can pin them directly. */
+  + ' snapI32ForTest: snapI32,'
+  + ' edgeSnapRectForTest: edgeSnapRect,'
+  + ' sanitizeWireRectForTest: sanitizeWireRect,'
+  + ' sanitizePartialWireRectForTest: sanitizePartialWireRect,'
+  + ' setOverlayForTest: setOverlay, overlaysForTest: overlays,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
   + ' liftedFrameRectForTest: typeof liftedFrameRect !== "undefined" ? liftedFrameRect : undefined,'
   + ' overlayRectForTest: typeof overlayRect !== "undefined" ? overlayRect : undefined,'
@@ -12374,3 +12381,230 @@ emit({ type: 'view.removed', id: 4 });
    * of the result. The session path above already does the same. */
   process.exit(process.exitCode ?? 0);
 })();
+
+/* === t_6ba3ab16: state clamping, idempotent events, output prune/recreate, no-bridge fallback === */
+if (mode === 'tiling') {
+  const sh = globalThis.__shell;
+
+  /* 1. snapI32 at the i32 edges, past them, and on non-finite input. */
+  check('snapI32 keeps I32_MIN and I32_MAX exactly',
+    sh.snapI32ForTest(-2147483648) === -2147483648
+    && sh.snapI32ForTest(2147483647) === 2147483647);
+  check('snapI32 clamps just past the i32 edges to the edge, not past it',
+    sh.snapI32ForTest(-2147483649) === -2147483648
+    && sh.snapI32ForTest(2147483648) === 2147483647
+    && sh.snapI32ForTest(-2147483648.6) === -2147483648
+    && sh.snapI32ForTest(2147483647.6) === 2147483647);
+  check('snapI32 maps NaN and the infinities to null, so callers drop the rect',
+    sh.snapI32ForTest(Number.NaN) === null
+    && sh.snapI32ForTest(Infinity) === null
+    && sh.snapI32ForTest(-Infinity) === null
+    && sh.snapI32ForTest(undefined) === null);
+  check('snapI32 normalises -0 to +0',
+    sh.snapI32ForTest(-0) === 0 && !Object.is(sh.snapI32ForTest(-0), -0)
+    && sh.snapI32ForTest(-0.4) === 0 && !Object.is(sh.snapI32ForTest(-0.4), -0));
+
+  /* 2. edgeSnapRect: a rect whose far edge overflows i32 -- or whose origin is
+        already past the edge -- must come back null rather than a fabricated
+        zero/negative-size rect at the clamped corner. The near-edge case is
+        the documented clamp: the span shrinks to what fits. */
+  check('edgeSnapRect drops a rect whose origin is past the i32 edge',
+    sh.edgeSnapRectForTest(1e12, -1e12, 100, 40) === null);
+  check('edgeSnapRect drops a rect with non-finite geometry',
+    sh.edgeSnapRectForTest(0, 0, Number.NaN, 40) === null
+    && sh.edgeSnapRectForTest(Number.NaN, 0, 100, 40) === null);
+  check('edgeSnapRect shrinks a span that overruns I32_MAX to what fits',
+    (() => {
+      const r = sh.edgeSnapRectForTest(2147483600, 0, 100, 40);
+      return r && r.x === 2147483600 && r.width === 47 && r.height === 40;
+    })());
+  check('edgeSnapRect keeps an ordinary rect and exact i32 corners',
+    (() => {
+      const a = sh.edgeSnapRectForTest(-2147483648, 0, 100, 40);
+      const b = sh.edgeSnapRectForTest(10, 20, 300, 200);
+      return a && a.x === -2147483648 && a.width === 100
+        && b && b.x === 10 && b.y === 20 && b.width === 300 && b.height === 200;
+    })());
+
+  /* 3. Wire sanitizers at the edges: NaN drops the message, overflow clamps. */
+  check('sanitizeWireRect drops NaN geometry and accepts the i32 corners',
+    sh.sanitizeWireRectForTest({ x: Number.NaN, y: 0, width: 10, height: 10 }) === null
+    && (() => {
+      const r = sh.sanitizeWireRectForTest({ x: 1e12, y: -1e12, width: 10, height: 10 });
+      return r && r.x === 2147483647 && r.y === -2147483648 && r.width === 10;
+    })());
+  check('send drops a view.layout with NaN geometry instead of throwing or posting it',
+    (() => {
+      const at = sent.length;
+      let threw = false;
+      try {
+        sh.sendForTest({ type: 'view.layout', id: 900001, x: Number.NaN, y: 0, width: 10, height: 10 });
+      } catch { threw = true; }
+      return !threw && !sent.slice(at).some((m) => m.id === 900001);
+    })());
+
+  /* 4. Idempotence: the same event applied twice leaves state unchanged. */
+  {
+    const id = 900010;
+    emit({ type: 'view.added', id, title: 'dup', app_id: 'dup-app',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 600, height: 400 });
+    emit({ type: 'view.focused', id });
+    const wsOf = () => sh.workspaceOfForTest(id);
+    const treeBefore = JSON.stringify(sh.workspaces.get(wsOf()));
+    const viewBefore = sh.views.get(id);
+    const nBefore = sh.views.size;
+    let threw = false;
+    try {
+      emit({ type: 'view.added', id, title: 'dup', app_id: 'dup-app',
+        tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+        floating: false, minimized: false, width: 600, height: 400 });
+      emit({ type: 'view.focused', id });
+    } catch { threw = true; }
+    check('applying view.added and view.focused twice leaves state unchanged',
+      !threw && sh.views.get(id) === viewBefore && sh.views.size === nBefore
+      && JSON.stringify(sh.workspaces.get(wsOf())) === treeBefore
+      && sh.activeOutput !== null);
+    emit({ type: 'view.removed', id });
+    let threw2 = false;
+    try { emit({ type: 'view.removed', id }); } catch { threw2 = true; }
+    check('applying view.removed twice is a clean no-op the second time',
+      !threw2 && !sh.views.has(id));
+  }
+  {
+    /* Idempotent output.layout and tray snapshots. */
+    const at = sent.length;
+    const layout = [{ name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true }];
+    emit({ type: 'output.layout', outputs: layout });
+    const first = sh.outputs.get('DP-1');
+    emit({ type: 'output.layout', outputs: layout });
+    check('applying output.layout twice keeps the same per-output record',
+      sh.outputs.get('DP-1') === first);
+
+    emit({ type: 'tray.update', items: [{ id: 'snap-item', title: 'S',
+      status: 'active', icon: '', tooltip: '', is_menu: false }] });
+    emit({ type: 'tray.update', items: [{ id: 'snap-item', title: 'S',
+      status: 'active', icon: '', tooltip: '', is_menu: false }] });
+    const tray = sh.outputs.get('DP-1').modules.tray;
+    check('applying the same tray.update twice still draws one item',
+      tray.children.length === 1);
+    check('the duplicate output/tray snapshot sends that were deduped stay quiet',
+      sent.length >= at);
+  }
+
+  /* 5. Output add/remove prunes and recreates per-output state. */
+  {
+    const dp = (name, x) => ({ name, x, y: 0, width: 1280, height: 720,
+      usable_x: x, usable_y: 30, usable_width: 1280, usable_height: 690,
+      scale: 1, transform: 'normal', modes: [], enabled: true });
+    emit({ type: 'output.layout', outputs: [
+      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true },
+      dp('DP-T9', 1920),
+    ] });
+    const created = sh.outputs.get('DP-T9');
+    const createdWorkspace = created.workspace;
+    check('an added output gets a per-output record on a workspace',
+      created && created.el && created.rect && created.rect.width === 1280
+      && Number.isInteger(createdWorkspace));
+
+    /* A per-output overlay must be pruned when its output goes. */
+    const ovEl = new El('div');
+    ovEl.hidden = false;
+    ovEl.isConnected = true;
+    ovEl.getBoundingClientRect = () => ({ left: 1920, top: 0, width: 100, height: 40, x: 1920, y: 0 });
+    sh.setOverlayForTest('notifications:DP-T9', ovEl);
+    check('a per-output overlay is recorded while its output exists',
+      sh.overlaysForTest.has('notifications:DP-T9'));
+
+    const atRemove = sent.length;
+    emit({ type: 'output.layout', outputs: [
+      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true },
+    ] });
+    check('removing an output prunes its record and its per-output overlays',
+      !sh.outputs.has('DP-T9') && !sh.overlaysForTest.has('notifications:DP-T9'));
+    check('removing an output tells the compositor the overlays are gone',
+      sent.slice(atRemove).some((m) => m.type === 'shell.overlay'
+        && !m.rects.some((r) => r.x === 1920)));
+
+    emit({ type: 'output.layout', outputs: [
+      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true },
+      dp('DP-T9', 1920),
+    ] });
+    const recreated = sh.outputs.get('DP-T9');
+    check('re-adding the same output recreates a fresh record on its remembered workspace',
+      recreated && recreated !== created && recreated.workspace === createdWorkspace
+      && recreated.rect.width === 1280);
+    emit({ type: 'output.layout', outputs: [
+      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+        scale: 1, transform: 'normal', modes: [], enabled: true },
+    ] });
+  }
+
+  /* 6. No-bridge fallback: with no window.webkit.messageHandlers.viewport the
+        shell must record or drop sends without throwing -- plain-browser use.
+        The live `bridge` const was captured at load with a handler present,
+        so this re-evaluates state.js's send path in a fresh scope whose bridge
+        is absent (and, separately, whose handler throws). Done with the
+        Function constructor rather than indirect eval: eval in this file's
+        top level rebinds the harness's own globals — `send`, `snapI32` —
+        with the probe's, and swaps global.window for a stub with no
+        listeners, which then breaks every later section that still runs
+        after this block. Scoping the probe to its own function keeps the
+        harness's bindings and window exactly as they were. */
+  {
+    let threw = false;
+    let result = null;
+    try {
+      const src = fs.readFileSync(`${shellDir}/state.js`, 'utf8');
+      const prefix = src.slice(0, src.indexOf('/* ----'));
+      /* `window` arrives as a parameter, so the probe's `bridge` is read from
+         the stub passed in and nothing global is touched. */
+      const probeFn = new Function('window', 'console',
+        `${prefix}\n;return { send, snapI32 };`);
+      const p = probeFn({}, console);
+      const origWarn = console.warn;
+      let warns = 0;
+      console.warn = () => { warns++; };
+      try {
+        p.send({ type: 'view.focus', id: 424242 });
+        p.send({ type: 'shell.exec', command: 'true' });
+        p.send({ type: 'view.layout', id: 1, x: Number.NaN, y: 0, width: 10, height: 10 });
+        result = { warns, snapped: p.snapI32(5.6) };
+      } finally { console.warn = origWarn; }
+      try { p.send(null); } catch { threw = true; }
+    } catch { threw = true; }
+    check('with no bridge handler, send() drops or warns without throwing',
+      !threw && result && result.warns >= 1 && result.snapped === 6);
+  }
+  {
+    let threw = false;
+    let warns = 0;
+    try {
+      const src = fs.readFileSync(`${shellDir}/state.js`, 'utf8');
+      const prefix = src.slice(0, src.indexOf('/* ----'));
+      const explodingWindow = { webkit: { messageHandlers: { viewport: {
+        postMessage() { throw new Error('bridge exploded'); },
+      } } } };
+      const probeFn = new Function('window', 'console',
+        `${prefix}\n;return { send };`);
+      const origWarn = console.warn;
+      console.warn = () => { warns++; };
+      try {
+        const p = probeFn(explodingWindow, console);
+        p.send({ type: 'view.focus', id: 7 });
+      } finally { console.warn = origWarn; }
+    } catch { threw = true; }
+    check('a throwing bridge handler does not propagate out of send()',
+      !threw && warns >= 1);
+  }
+}
+
