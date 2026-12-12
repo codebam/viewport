@@ -24,7 +24,7 @@ use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::{
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::ClientId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 
 use crate::state::trusted_native;
@@ -69,6 +69,19 @@ pub trait ForeignToplevelHandler {
     fn minimize_toplevel(&mut self, id: u32, minimized: bool);
 }
 
+/// One handle a client holds for one window, and the manager that made it.
+///
+/// The manager is kept with the handle because a manager can go away before
+/// its handles do: after `stop` the protocol says nothing else is sent on
+/// them, and a client is only asked to destroy them at its leisure. Writing
+/// to a finished manager is a protocol error, and keeping the handle would
+/// leak one per window for every taskbar restart.
+#[derive(Debug, Clone)]
+struct Handle {
+    manager: ZwlrForeignToplevelManagerV1,
+    resource: ZwlrForeignToplevelHandleV1,
+}
+
 /// The global, the windows, and the handles each client holds for them.
 #[derive(Debug, Default)]
 pub struct ForeignToplevelState {
@@ -76,7 +89,7 @@ pub struct ForeignToplevelState {
     /// Keyed by view id, which is what every request comes back as.
     toplevels: HashMap<u32, Toplevel>,
     /// One handle per manager per window.
-    handles: HashMap<u32, Vec<ZwlrForeignToplevelHandleV1>>,
+    handles: HashMap<u32, Vec<Handle>>,
 }
 
 impl ForeignToplevelState {
@@ -117,10 +130,35 @@ impl ForeignToplevelState {
             fullscreen,
             outputs,
         };
-        self.toplevels.insert(id, toplevel.clone());
+        self.prune();
+        let previous = self.toplevels.insert(id, toplevel.clone());
         self.handles.entry(id).or_default();
 
-        self.managers.retain(|manager| manager.is_alive());
+        if let Some(previous) = previous {
+            // The same window, announced again. Publishing a handle per
+            // manager would list one window twice in every taskbar, and the
+            // vec would gain an entry that nothing reclaims; refresh what the
+            // handles that already exist say instead.
+            let (entered, left) = output_delta(&previous.outputs, &toplevel.outputs);
+            let handles = self.handles.get(&id).cloned().unwrap_or_default();
+            for entry in &handles {
+                let Some(client) = entry.resource.client() else {
+                    continue;
+                };
+                entry.resource.title(toplevel.title.clone());
+                entry.resource.app_id(toplevel.app_id.clone());
+                announce_outputs(&entry.resource, &client, &entered, &left);
+                entry.resource.state(state_bytes(
+                    toplevel.activated,
+                    toplevel.maximized,
+                    toplevel.minimized,
+                    toplevel.fullscreen,
+                ));
+                entry.resource.done();
+            }
+            return;
+        }
+
         let managers = self.managers.clone();
         for manager in managers {
             self.publish::<D>(dh, &manager, id, &toplevel);
@@ -129,6 +167,7 @@ impl ForeignToplevelState {
 
     /// Its title or app id changed.
     pub fn update(&mut self, id: u32, title: &str, app_id: &str) {
+        self.prune();
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -138,10 +177,10 @@ impl ForeignToplevelState {
         toplevel.title = title.to_owned();
         toplevel.app_id = app_id.to_owned();
 
-        for handle in self.handles.get(&id).into_iter().flatten() {
-            handle.title(title.to_owned());
-            handle.app_id(app_id.to_owned());
-            handle.done();
+        for entry in self.handles.get(&id).into_iter().flatten() {
+            entry.resource.title(title.to_owned());
+            entry.resource.app_id(app_id.to_owned());
+            entry.resource.done();
         }
     }
 
@@ -154,6 +193,7 @@ impl ForeignToplevelState {
         minimized: bool,
         fullscreen: bool,
     ) {
+        self.prune();
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -168,11 +208,13 @@ impl ForeignToplevelState {
         toplevel.maximized = maximized;
         toplevel.minimized = minimized;
         toplevel.fullscreen = fullscreen;
+        // The whole state is one array, so an empty one is how a state goes
+        // away: a client that is sent nothing keeps the last one for ever.
         let states = state_bytes(activated, maximized, minimized, fullscreen);
 
-        for handle in self.handles.get(&id).into_iter().flatten() {
-            handle.state(states.clone());
-            handle.done();
+        for entry in self.handles.get(&id).into_iter().flatten() {
+            entry.resource.state(states.clone());
+            entry.resource.done();
         }
     }
 
@@ -181,9 +223,10 @@ impl ForeignToplevelState {
     /// `closed` rather than a silent destroy: a client that is not told keeps
     /// the window in its list for ever, and clicking it does nothing.
     pub fn remove(&mut self, id: u32) {
+        self.prune();
         self.toplevels.remove(&id);
-        for handle in self.handles.remove(&id).into_iter().flatten() {
-            handle.closed();
+        for entry in self.handles.remove(&id).into_iter().flatten() {
+            entry.resource.closed();
         }
     }
 
@@ -195,44 +238,50 @@ impl ForeignToplevelState {
     /// [`ForeignToplevelState::add`]: announce says where a window starts,
     /// this keeps that true as the shell re-layouts.
     pub fn set_outputs(&mut self, id: u32, outputs: Vec<Output>) {
+        self.prune();
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
-        let previous = std::mem::take(&mut toplevel.outputs);
-        if previous == outputs {
-            // Put it back rather than storing the caller's fresh list: equal
-            // or not is all this needs to know about it.
-            toplevel.outputs = previous;
+        if toplevel.outputs == outputs {
             return;
         }
-        let entered: Vec<Output> = outputs
-            .iter()
-            .filter(|o| !previous.contains(o))
-            .cloned()
-            .collect();
-        let left: Vec<Output> = previous
-            .iter()
-            .filter(|o| !outputs.contains(o))
-            .cloned()
-            .collect();
-        toplevel.outputs = outputs;
+        let previous = std::mem::replace(&mut toplevel.outputs, outputs);
+        let (entered, left) = output_delta(&previous, &toplevel.outputs);
 
-        for handle in self.handles.get(&id).into_iter().flatten() {
-            let Some(client) = handle.client() else {
+        for entry in self.handles.get(&id).into_iter().flatten() {
+            let Some(client) = entry.resource.client() else {
                 continue;
             };
-            for output in &left {
-                for resource in output.client_outputs(&client) {
-                    handle.output_leave(&resource);
-                }
-            }
-            for output in &entered {
-                for resource in output.client_outputs(&client) {
-                    handle.output_enter(&resource);
-                }
-            }
-            handle.done();
+            announce_outputs(&entry.resource, &client, &entered, &left);
+            entry.resource.done();
         }
+    }
+
+    /// Forget what no handle can be written to any more.
+    ///
+    /// A handle whose client destroyed it, and every handle of a manager that
+    /// is gone: keeping those leaks a handle per window per taskbar restart,
+    /// and writing to them after `finished` is a protocol error.
+    fn prune(&mut self) {
+        self.managers.retain(|manager| manager.is_alive());
+        let managers = &self.managers;
+        self.handles.retain(|_, entries| {
+            entries.retain(|entry| entry.resource.is_alive() && managers.contains(&entry.manager));
+            !entries.is_empty()
+        });
+    }
+
+    /// A manager stopped or died: its handles are not ours to remember.
+    ///
+    /// The resources themselves stay alive until the client destroys them —
+    /// the protocol asks for that after `finished` — so this only stops the
+    /// events, which is what the client has been told to expect.
+    fn forget_manager(&mut self, manager: &ZwlrForeignToplevelManagerV1) {
+        self.managers.retain(|other| other != manager);
+        self.handles.retain(|_, entries| {
+            entries.retain(|entry| entry.manager != *manager);
+            !entries.is_empty()
+        });
     }
 
     fn publish<D>(
@@ -257,11 +306,7 @@ impl ForeignToplevelState {
         manager.toplevel(&handle);
         handle.title(toplevel.title.clone());
         handle.app_id(toplevel.app_id.clone());
-        for output in &toplevel.outputs {
-            for resource in output.client_outputs(&client) {
-                handle.output_enter(&resource);
-            }
-        }
+        announce_outputs(&handle, &client, &toplevel.outputs, &[]);
         handle.state(state_bytes(
             toplevel.activated,
             toplevel.maximized,
@@ -272,7 +317,44 @@ impl ForeignToplevelState {
         // batches, and a taskbar that acted on a half-described window would
         // show one with no title.
         handle.done();
-        self.handles.entry(id).or_default().push(handle);
+        self.handles.entry(id).or_default().push(Handle {
+            manager: manager.clone(),
+            resource: handle,
+        });
+    }
+}
+
+/// What a handle has to be told about a move: the screens the window has left,
+/// and the ones it has arrived on.
+fn output_delta(previous: &[Output], now: &[Output]) -> (Vec<Output>, Vec<Output>) {
+    let entered: Vec<Output> = now
+        .iter()
+        .filter(|output| !previous.contains(output))
+        .cloned()
+        .collect();
+    let left: Vec<Output> = previous
+        .iter()
+        .filter(|output| !now.contains(output))
+        .cloned()
+        .collect();
+    (entered, left)
+}
+
+fn announce_outputs(
+    handle: &ZwlrForeignToplevelHandleV1,
+    client: &Client,
+    entered: &[Output],
+    left: &[Output],
+) {
+    for output in left {
+        for resource in output.client_outputs(client) {
+            handle.output_leave(&resource);
+        }
+    }
+    for output in entered {
+        for resource in output.client_outputs(client) {
+            handle.output_enter(&resource);
+        }
     }
 }
 
@@ -363,10 +445,19 @@ where
             return;
         }
         manager.finished();
-        state
-            .foreign_toplevel_state()
-            .managers
-            .retain(|other| other != manager);
+        state.foreign_toplevel_state().forget_manager(manager);
+    }
+
+    /// A manager that went away without asking. Its handles are as finished as
+    /// if it had: nothing may be written to them, and remembering them would
+    /// keep a handle per window alive for the life of the compositor.
+    fn destroyed(
+        state: &mut D,
+        _client: ClientId,
+        manager: &ZwlrForeignToplevelManagerV1,
+        _data: &(),
+    ) {
+        state.foreign_toplevel_state().forget_manager(manager);
     }
 }
 
@@ -422,13 +513,15 @@ where
 
     fn destroyed(
         state: &mut D,
-        _client: smithay::reexports::wayland_server::backend::ClientId,
+        _client: ClientId,
         handle: &ZwlrForeignToplevelHandleV1,
-        data: &HandleData,
+        _data: &HandleData,
     ) {
-        if let Some(handles) = state.foreign_toplevel_state().handles.get_mut(&data.id) {
-            handles.retain(|other| other != handle);
-        }
+        let managed = state.foreign_toplevel_state();
+        managed.handles.retain(|_, entries| {
+            entries.retain(|entry| entry.resource != *handle);
+            !entries.is_empty()
+        });
     }
 }
 
@@ -451,6 +544,23 @@ macro_rules! delegate_foreign_toplevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::collections::HashMap;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::backend::{ObjectId, WaylandError};
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch as ClientDispatch, EventQueue, Proxy, QueueHandle};
+    use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1::{
+            self as handle_events, ZwlrForeignToplevelHandleV1 as ClientHandle,
+        },
+        zwlr_foreign_toplevel_manager_v1::{
+            self as manager_events, ZwlrForeignToplevelManagerV1 as ClientManager,
+        },
+    };
 
     #[test]
     fn the_state_array_is_a_list_of_u32s() {
@@ -486,5 +596,507 @@ mod tests {
     fn minimized_is_published() {
         let bytes = state_bytes(false, false, true, false);
         assert_eq!(bytes, (HandleState::Minimized as u32).to_ne_bytes());
+    }
+
+    /// Everything a taskbar would have to remember about one handle.
+    #[derive(Debug, Default, Clone)]
+    struct HandleLog {
+        title: String,
+        app_id: String,
+        /// The last state array, as the protocol carries it.
+        states: Vec<u32>,
+        state_events: usize,
+        done_events: usize,
+        closed: bool,
+        entered: usize,
+        left: usize,
+    }
+
+    /// The client half: one connection that binds the manager and records what
+    /// arrives on the handles the compositor makes for it.
+    #[derive(Debug, Default)]
+    struct TestClient {
+        globals: HashMap<String, (u32, u32)>,
+        /// The manager that made each handle, with what that handle was told.
+        toplevels: Vec<(ObjectId, ObjectId, HandleLog)>,
+        proxies: HashMap<ObjectId, ClientHandle>,
+        finished: usize,
+    }
+
+    impl TestClient {
+        fn log_mut(&mut self, handle: ObjectId) -> &mut HandleLog {
+            let index = self
+                .toplevels
+                .iter()
+                .position(|(_, other, _)| *other == handle)
+                .expect("an event for a handle that was never announced");
+            &mut self.toplevels[index].2
+        }
+    }
+
+    impl ClientDispatch<wl_registry::WlRegistry, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            _queue: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                state.globals.insert(interface, (name, version));
+            }
+        }
+    }
+
+    impl ClientDispatch<ClientManager, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            manager: &ClientManager,
+            event: manager_events::Event,
+            _data: &(),
+            _conn: &Connection,
+            _queue: &QueueHandle<Self>,
+        ) {
+            match event {
+                manager_events::Event::Toplevel { toplevel } => {
+                    let handle = toplevel.id();
+                    state.proxies.insert(handle.clone(), toplevel);
+                    state
+                        .toplevels
+                        .push((manager.id(), handle, HandleLog::default()));
+                }
+                manager_events::Event::Finished => state.finished += 1,
+                _ => {}
+            }
+        }
+
+        wayland_client::event_created_child!(TestClient, ClientManager, [
+            manager_events::EVT_TOPLEVEL_OPCODE => (ClientHandle, ()),
+        ]);
+    }
+
+    impl ClientDispatch<ClientHandle, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            handle: &ClientHandle,
+            event: handle_events::Event,
+            _data: &(),
+            _conn: &Connection,
+            _queue: &QueueHandle<Self>,
+        ) {
+            let id = handle.id();
+            match event {
+                handle_events::Event::Title { title } => state.log_mut(id).title = title,
+                handle_events::Event::AppId { app_id } => state.log_mut(id).app_id = app_id,
+                handle_events::Event::State { state: bytes } => {
+                    let states = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_ne_bytes(*word))
+                        .collect();
+                    let log = state.log_mut(id);
+                    log.states = states;
+                    log.state_events += 1;
+                }
+                handle_events::Event::Done => state.log_mut(id).done_events += 1,
+                handle_events::Event::Closed => state.log_mut(id).closed = true,
+                handle_events::Event::OutputEnter { .. } => state.log_mut(id).entered += 1,
+                handle_events::Event::OutputLeave { .. } => state.log_mut(id).left += 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// The compositor half: the state under test, and a record of what the
+    /// handles asked it to do.
+    #[derive(Default)]
+    struct TestCompositor {
+        foreign: ForeignToplevelState,
+        activated: Vec<u32>,
+        closed: Vec<u32>,
+        fullscreen: Vec<(u32, bool)>,
+        maximized: Vec<(u32, bool)>,
+        minimized: Vec<(u32, bool)>,
+    }
+
+    impl ForeignToplevelHandler for TestCompositor {
+        fn foreign_toplevel_state(&mut self) -> &mut ForeignToplevelState {
+            &mut self.foreign
+        }
+
+        fn activate_toplevel(&mut self, id: u32) {
+            self.activated.push(id);
+        }
+
+        fn close_toplevel(&mut self, id: u32) {
+            self.closed.push(id);
+        }
+
+        fn fullscreen_toplevel(&mut self, id: u32, fullscreen: bool) {
+            self.fullscreen.push((id, fullscreen));
+        }
+
+        fn maximize_toplevel(&mut self, id: u32, maximized: bool) {
+            self.maximized.push((id, maximized));
+        }
+
+        fn minimize_toplevel(&mut self, id: u32, minimized: bool) {
+            self.minimized.push((id, minimized));
+        }
+    }
+
+    smithay::delegate_dispatch2!(TestCompositor);
+    delegate_foreign_toplevel!(TestCompositor);
+
+    struct Harness {
+        display: Display<TestCompositor>,
+        dh: DisplayHandle,
+        state: TestCompositor,
+        connection: Connection,
+        queue: EventQueue<TestClient>,
+        client: TestClient,
+        registry: wl_registry::WlRegistry,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let display = Display::<TestCompositor>::new().expect("display");
+            let mut dh = display.handle();
+            let foreign = ForeignToplevelState::new::<TestCompositor>(&dh);
+            let state = TestCompositor {
+                foreign,
+                ..Default::default()
+            };
+
+            let (server, client) = UnixStream::pair().expect("unix stream pair");
+            // No `ClientState` here, which `trusted_native` reads as a client
+            // from outside a sandbox — the only kind that may bind this.
+            dh.insert_client(server, Arc::new(()))
+                .expect("insert client");
+
+            let connection = Connection::from_socket(client).expect("client connection");
+            let queue = connection.new_event_queue::<TestClient>();
+            let qh = queue.handle();
+            let registry = connection.display().get_registry(&qh, ());
+
+            let mut harness = Self {
+                display,
+                dh,
+                state,
+                connection,
+                queue,
+                client: TestClient::default(),
+                registry,
+            };
+            harness.pump();
+            harness
+        }
+
+        /// Drive both ends until neither has anything left to say.
+        fn pump(&mut self) {
+            for _ in 0..16 {
+                let _ = self.connection.flush();
+                let _ = self.display.dispatch_clients(&mut self.state);
+                let _ = self.display.flush_clients();
+                if let Some(guard) = self.connection.prepare_read() {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(error))
+                            if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("client read failed: {error}"),
+                    }
+                }
+                let _ = self.queue.dispatch_pending(&mut self.client);
+            }
+        }
+
+        fn bind_manager(&mut self) -> ClientManager {
+            let (name, version) = self.client.globals["zwlr_foreign_toplevel_manager_v1"];
+            let qh = self.queue.handle();
+            let manager =
+                self.registry
+                    .bind::<ClientManager, (), TestClient>(name, version.min(3), &qh, ());
+            self.pump();
+            manager
+        }
+
+        fn add(&mut self, id: u32, title: &str, app_id: &str, state: (bool, bool, bool, bool)) {
+            let dh = self.dh.clone();
+            self.state
+                .foreign
+                .add::<TestCompositor>(&dh, id, title, app_id, state, Vec::new());
+            self.pump();
+        }
+
+        fn logs(&self) -> impl Iterator<Item = &HandleLog> {
+            self.client.toplevels.iter().map(|(_, _, log)| log)
+        }
+
+        fn log(&self) -> &HandleLog {
+            &self.client.toplevels[0].2
+        }
+
+        fn log_for(&self, title: &str) -> &HandleLog {
+            self.client
+                .toplevels
+                .iter()
+                .find(|(_, _, log)| log.title == title)
+                .map(|(_, _, log)| log)
+                .expect("a handle with that title")
+        }
+    }
+
+    #[test]
+    fn minimize_and_fullscreen_transitions_reach_the_handle() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Terminal", "foot", (true, false, false, false));
+
+        assert_eq!(h.client.toplevels.len(), 1);
+        assert_eq!(h.log().title, "Terminal");
+        assert_eq!(h.log().app_id, "foot");
+        assert_eq!(h.log().states, vec![HandleState::Activated as u32]);
+        assert_eq!(h.log().done_events, 1);
+
+        h.state.foreign.set_state(1, false, false, true, false);
+        h.pump();
+        assert_eq!(h.log().states, vec![HandleState::Minimized as u32]);
+        assert!(h.state.foreign.toplevels[&1].minimized);
+        assert!(!h.state.foreign.toplevels[&1].activated);
+
+        h.state.foreign.set_state(1, false, false, true, true);
+        h.pump();
+        assert_eq!(
+            h.log().states,
+            vec![
+                HandleState::Minimized as u32,
+                HandleState::Fullscreen as u32
+            ]
+        );
+        assert!(h.state.foreign.toplevels[&1].fullscreen);
+
+        // The state array is the whole state, so an empty one is how a state
+        // goes away; a client sent nothing keeps the last one for ever.
+        h.state.foreign.set_state(1, false, false, false, false);
+        h.pump();
+        assert!(h.log().states.is_empty());
+        let toplevel = &h.state.foreign.toplevels[&1];
+        assert!(!toplevel.minimized && !toplevel.fullscreen && !toplevel.activated);
+    }
+
+    #[test]
+    fn an_unchanged_state_is_not_sent_again() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Terminal", "foot", (true, false, false, false));
+        let (done, states) = (h.log().done_events, h.log().state_events);
+
+        h.state.foreign.set_state(1, true, false, false, false);
+        h.pump();
+        assert_eq!(h.log().state_events, states);
+        assert_eq!(h.log().done_events, done);
+    }
+
+    #[test]
+    fn activation_moves_from_one_window_to_the_other() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (true, false, false, false));
+        h.add(2, "Two", "b", (false, false, false, false));
+        assert_eq!(h.client.toplevels.len(), 2);
+
+        h.state.foreign.set_state(1, false, false, false, false);
+        h.state.foreign.set_state(2, true, false, false, false);
+        h.pump();
+
+        assert!(h.log_for("One").states.is_empty());
+        assert_eq!(h.log_for("Two").states, vec![HandleState::Activated as u32]);
+        assert!(!h.state.foreign.toplevels[&1].activated);
+        assert!(h.state.foreign.toplevels[&2].activated);
+    }
+
+    #[test]
+    fn a_closed_window_is_told_and_forgotten() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (true, false, false, false));
+        h.add(2, "Two", "b", (false, false, false, false));
+
+        h.state.foreign.remove(1);
+        h.pump();
+
+        assert!(
+            h.log_for("One").closed,
+            "a client that is not told lists a dead window for ever"
+        );
+        assert!(!h.log_for("Two").closed);
+        assert!(!h.state.foreign.toplevels.contains_key(&1));
+        assert!(!h.state.foreign.handles.contains_key(&1));
+
+        // Everything that used to describe it is a no-op now.
+        let done = h.log_for("Two").done_events;
+        h.state.foreign.set_state(1, true, true, true, true);
+        h.state.foreign.update(1, "Ghost", "ghost");
+        h.state.foreign.set_outputs(1, Vec::new());
+        h.state.foreign.remove(1);
+        h.pump();
+        assert_eq!(h.log_for("Two").done_events, done);
+        assert!(!h.state.foreign.toplevels.contains_key(&1));
+
+        // And the id may be given to a new window, which starts clean.
+        h.add(1, "Again", "a", (false, false, false, false));
+        assert_eq!(h.client.toplevels.len(), 3);
+        assert!(!h.log_for("Again").closed);
+        assert!(h.log_for("Again").states.is_empty());
+    }
+
+    #[test]
+    fn a_title_change_replaces_what_the_handle_says() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Untitled", "foot", (false, false, false, false));
+        let done = h.log().done_events;
+
+        // The same title and app id are not a change.
+        h.state.foreign.update(1, "Untitled", "foot");
+        h.pump();
+        assert_eq!(h.log().done_events, done);
+
+        h.state.foreign.update(1, "~/src · vim", "foot");
+        h.pump();
+        assert_eq!(h.log().title, "~/src · vim");
+        assert_eq!(
+            h.log().app_id,
+            "foot",
+            "the app id is kept when only the title moved"
+        );
+        assert_eq!(h.log().done_events, done + 1);
+        assert_eq!(h.state.foreign.toplevels[&1].title, "~/src · vim");
+
+        h.state.foreign.update(1, "~/src · vim", "neovim");
+        h.pump();
+        assert_eq!(h.log().app_id, "neovim");
+        assert_eq!(h.log().done_events, done + 2);
+
+        // An update for a window nobody announced changes nothing.
+        h.state.foreign.update(9, "x", "y");
+        h.pump();
+        assert_eq!(h.log().done_events, done + 2);
+        assert!(!h.state.foreign.toplevels.contains_key(&9));
+    }
+
+    #[test]
+    fn announcing_the_same_window_twice_does_not_duplicate_its_handle() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (true, false, false, false));
+        assert_eq!(h.client.toplevels.len(), 1);
+
+        // The same view id announced again — which is what a remap looks like
+        // if the removal was missed. A second handle would be a second row for
+        // one window in every taskbar, and one nothing ever reclaims.
+        h.add(1, "One (renamed)", "a", (false, false, false, true));
+
+        assert_eq!(h.client.toplevels.len(), 1, "a window is listed once");
+        assert_eq!(h.state.foreign.handles[&1].len(), 1);
+        assert_eq!(h.log().title, "One (renamed)");
+        assert_eq!(h.log().states, vec![HandleState::Fullscreen as u32]);
+    }
+
+    #[test]
+    fn a_second_manager_from_the_same_client_gets_its_own_handle() {
+        let mut h = Harness::new();
+        let first = h.bind_manager();
+        let second = h.bind_manager();
+        h.add(1, "One", "a", (true, false, false, false));
+
+        assert_eq!(h.client.toplevels.len(), 2, "one handle per manager");
+        assert_eq!(h.client.toplevels[0].0, first.id());
+        assert_eq!(h.client.toplevels[1].0, second.id());
+
+        h.state.foreign.set_state(1, false, false, true, false);
+        h.pump();
+        for log in h.logs() {
+            assert_eq!(log.states, vec![HandleState::Minimized as u32]);
+        }
+
+        // Destroying one of them leaves the other alone: one taskbar throwing
+        // its own list away does not blank every other.
+        let handle = h.client.toplevels[0].1.clone();
+        h.client.proxies[&handle].clone().destroy();
+        h.pump();
+        assert_eq!(h.state.foreign.handles[&1].len(), 1);
+
+        h.state.foreign.set_state(1, false, false, false, false);
+        h.pump();
+        assert_eq!(
+            h.client.toplevels[0].2.states,
+            vec![HandleState::Minimized as u32]
+        );
+        assert!(h.client.toplevels[1].2.states.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_manager_is_not_written_to_again() {
+        let mut h = Harness::new();
+        let manager = h.bind_manager();
+        h.add(1, "One", "a", (false, false, false, false));
+        assert_eq!(h.state.foreign.handles[&1].len(), 1);
+
+        manager.stop();
+        h.pump();
+        assert_eq!(h.client.finished, 1);
+        assert!(h.state.foreign.managers.is_empty());
+        assert!(
+            h.state
+                .foreign
+                .handles
+                .get(&1)
+                .is_none_or(|handles| handles.is_empty()),
+            "the handles of a stopped manager are forgotten"
+        );
+
+        // The client is still holding its handle — the protocol asks it to
+        // destroy it in its own time — and must not be sent anything after
+        // `finished`.
+        let (done, states) = (
+            h.client.toplevels[0].2.done_events,
+            h.client.toplevels[0].2.state_events,
+        );
+        h.state.foreign.set_state(1, true, false, false, false);
+        h.state.foreign.update(1, "Renamed", "a");
+        h.pump();
+        assert_eq!(h.client.toplevels[0].2.done_events, done);
+        assert_eq!(h.client.toplevels[0].2.state_events, states);
+        assert_eq!(h.client.toplevels[0].2.title, "One");
+    }
+
+    #[test]
+    fn requests_from_the_client_reach_the_compositor() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (false, false, false, false));
+        let proxy = h.client.proxies[&h.client.toplevels[0].1].clone();
+
+        proxy.set_fullscreen(None);
+        proxy.set_maximized();
+        proxy.set_minimized();
+        proxy.unset_minimized();
+        proxy.close();
+        h.pump();
+
+        assert_eq!(h.state.fullscreen, vec![(1, true)]);
+        assert_eq!(h.state.maximized, vec![(1, true)]);
+        assert_eq!(h.state.minimized, vec![(1, true), (1, false)]);
+        assert_eq!(h.state.closed, vec![1]);
+        // Activation names a seat, which this test does not have.
+        assert!(h.state.activated.is_empty());
     }
 }
