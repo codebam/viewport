@@ -437,15 +437,24 @@ const CALENDAR_WIDTH = 238;
  * wrong day of the week every week of the year, which is precisely the failure
  * the hardcoded 'en-US' was.
  *
+ * A region whose week starts on Monday belongs in neither list, and that is
+ * not a detail: the same locale takes its week start from `getWeekInfo()` on a
+ * full engine and from these two lists on a trimmed one, so a region filed
+ * under the wrong answer draws one week on a desktop with `Intl.Locale` and
+ * another on a desktop without it. China and the United Arab Emirates are
+ * Monday-first in the data `getWeekInfo()` answers from, so neither list names
+ * them; see tests/shell.test.js, which pins every entry below against the
+ * engine's own answer for exactly this reason.
+ *
  * Engines that answer `getWeekInfo()` never reach this; see
  * calendarFirstDay(). */
 const CALENDAR_SUNDAY_FIRST = new Set([
   'US', 'CA', 'MX', 'BR', 'CO', 'PE', 'VE', 'DO', 'GT', 'PA', 'JM', 'PR',
-  'JP', 'KR', 'TW', 'HK', 'MO', 'CN', 'SG', 'TH', 'ID', 'IN', 'PK', 'BD',
+  'JP', 'KR', 'TW', 'HK', 'MO', 'SG', 'TH', 'ID', 'IN', 'PK', 'BD',
   'PH', 'IL', 'SA', 'YE', 'ZA', 'KE', 'ZW', 'MZ', 'PT', 'MT',
 ]);
 const CALENDAR_SATURDAY_FIRST = new Set([
-  'AE', 'AF', 'BH', 'DZ', 'EG', 'IQ', 'IR', 'JO', 'KW', 'LY', 'OM', 'QA',
+  'AF', 'BH', 'DZ', 'EG', 'IQ', 'IR', 'JO', 'KW', 'LY', 'OM', 'QA',
   'SD', 'SY',
 ]);
 
