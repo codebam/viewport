@@ -252,7 +252,7 @@ impl Appearance {
             .serve_at(OBJECT_PATH, input_capture)
             .serve_at(OBJECT_PATH, screenshot)
             .serve_at(OBJECT_PATH, inhibit)
-            .serve_at(OBJECT_PATH, shortcuts)
+            .serve_at(OBJECT_PATH, shortcuts.clone())
             .build_blocking()?;
 
         // Asked for with `crate::dbus::name_flags` rather than the builder's
@@ -270,6 +270,11 @@ impl Appearance {
         }
 
         crate::screencast::portal::watch_frontend(connection.clone(), sessions, closer);
+        // And the shortcuts sessions a dead frontend created, which the
+        // screencast watcher cannot see: it only knows the sessions in its
+        // own table, and these live in the shortcuts table beside it.
+        shortcuts.set_connection(connection.clone());
+        crate::shortcuts::watch_frontend_departures(shortcuts);
 
         self.connection = Some(connection);
         tracing::info!(
