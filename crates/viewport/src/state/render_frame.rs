@@ -1019,13 +1019,22 @@ impl ViewportState {
                 crate::render::Cursor::Surface(surface, cursor_surface_offset(hotspot, scale, at))
             }
             CursorImageStatus::Named(shape) => {
-                let millis = self.start_time.elapsed().as_millis() as u32;
+                let millis = self.start_time.elapsed().as_millis() as u64;
                 match self.cursor_theme.image(
                     shape.name(),
                     scale.ceil().clamp(1.0, f64::from(i32::MAX)) as i32,
                     millis,
                 ) {
-                    Some(image) => {
+                    Some(step) => {
+                        // Ask for the frame that replaces this one. A themed
+                        // cursor is the only thing on the desktop that changes
+                        // with nothing behind it — a spinner has no client
+                        // committing and no damage to draw it — so the
+                        // compositor has to be the one keeping time. Nothing
+                        // is armed for a still cursor, or for one that is
+                        // about to be hidden.
+                        self.arm_cursor_frame(step.next);
+                        let image = step.image;
                         let at: Point<i32, Physical> = local.to_i32_round();
                         let at = Point::from((
                             at.x.saturating_sub(image.hotspot.x),

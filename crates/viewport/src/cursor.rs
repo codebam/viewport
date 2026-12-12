@@ -32,39 +32,95 @@ pub struct Image {
     pub hotspot: Point<i32, Physical>,
 }
 
-/// One frame of a themed cursor.
-struct Frame {
-    image: Image,
-    /// How long this frame lasts, for an animated cursor.
-    delay: u32,
+/// When each frame of an animation is due.
+///
+/// A theme stores a delay per frame and the compositor has to answer two
+/// questions from it: which frame a presentation time lands in, and when the
+/// next one comes due. Both come out of one walk, so the image a render draws
+/// and the deadline it arms cannot disagree about where a boundary is.
+///
+/// Kept apart from the images because this is arithmetic over a handful of
+/// millisecond counts — the part worth testing without a renderer, and the
+/// part an animated cursor on a quiet desktop is entirely made of.
+#[derive(Default)]
+pub(crate) struct Timeline {
+    /// How long each frame lasts, in the theme's order.
+    delays: Vec<u32>,
+    /// The sum of `delays`, so the frame for a time is a modulo. Zero when the
+    /// theme shipped no timing data at all.
+    total: u32,
+}
+
+impl Timeline {
+    fn new(delays: Vec<u32>) -> Self {
+        let total = delays
+            .iter()
+            .fold(0u32, |sum, delay| sum.saturating_add(*delay));
+        Self { delays, total }
+    }
+
+    /// Whether there is anything to advance: more than one frame, and some
+    /// time to spend on them.
+    ///
+    /// One frame with a delay is a still cursor, not a slow one, and an
+    /// animation whose every delay is zero has no timing data to go on. The
+    /// first frame is the honest reading of both, and it is what keeps the
+    /// render loop from scheduling frames for a cursor that never changes.
+    fn animates(&self) -> bool {
+        self.delays.len() > 1 && self.total > 0
+    }
+
+    /// The frame on screen `millis` after the compositor started, and how long
+    /// until the next one replaces it.
+    ///
+    /// `None` for the second value is a still cursor: nothing is due, and the
+    /// caller must not ask for a frame on its behalf.
+    fn at(&self, millis: u64) -> (usize, Option<Duration>) {
+        if !self.animates() {
+            return (0, None);
+        }
+        let mut at = (millis % u64::from(self.total)) as u32;
+        for (index, delay) in self.delays.iter().enumerate() {
+            if at < *delay {
+                // Inside this frame, with `delay - at` left of it.
+                return (index, Some(Duration::from_millis(u64::from(delay - at))));
+            }
+            at -= *delay;
+        }
+        // Only reachable through a delay that sums past `u32` or a zero-length
+        // frame at the very end: restart rather than show a frame no delay
+        // named.
+        (0, Some(Duration::from_millis(u64::from(self.total))))
+    }
 }
 
 /// A loaded theme, one cursor at a time.
 pub struct Cursor {
-    frames: Vec<Frame>,
-    /// Total animation length, so the frame for a timestamp is a modulo.
-    duration: u32,
+    /// Every image of one shape, in the order the theme animates them.
+    frames: Vec<Image>,
+    timeline: Timeline,
 }
 
 impl Cursor {
-    /// The frame to draw at `millis` since the compositor started.
-    ///
-    /// A still cursor is one frame with a zero delay, which lands on index 0
-    /// for every timestamp without a special case.
-    fn frame(&self, millis: u32) -> &Frame {
-        if self.duration == 0 {
-            return &self.frames[0];
-        }
-        let mut at = millis % self.duration;
-        for frame in &self.frames {
-            if at < frame.delay {
-                return frame;
-            }
-            at -= frame.delay;
-        }
-        // Only reachable if the delays do not sum to the duration.
-        &self.frames[self.frames.len() - 1]
+    /// The image to draw at `millis` since the compositor started, and how long
+    /// until the next one is due.
+    fn frame_at(&self, millis: u64) -> (&Image, Option<Duration>) {
+        let (index, next) = self.timeline.at(millis);
+        // A timeline is built from the same delay list as the frames, and the
+        // clamp is only here so a subtraction that somehow disagreed with the
+        // frame list cannot index past it.
+        let index = index.min(self.frames.len().saturating_sub(1));
+        (&self.frames[index], next)
     }
+}
+
+/// What a themed cursor shows at one moment, and when to ask for the next.
+pub struct Step {
+    /// The image to draw now.
+    pub image: Image,
+    /// How long until the frame on screen is replaced. `None` for a still
+    /// cursor, and the render loop arms nothing for one.
+    pub next: Option<Duration>,
 }
 
 /// Every cursor that has been asked for, loaded once.
@@ -250,7 +306,11 @@ impl Theme {
             .map(|image| image.size)
             .min_by_key(|size| (*size as i32 - wanted as i32).abs())?;
 
-        let frames: Vec<Frame> = images
+        // Images and their delays in one pass, so a frame list and the timing
+        // that drives it cannot get out of step. A theme that ships one frame,
+        // or several with no delays between them, is a still cursor rather than
+        // a broken one — the timeline is what decides that.
+        let loaded: Vec<(Image, u32)> = images
             .iter()
             .filter(|image| image.size == best)
             .map(|image| {
@@ -269,31 +329,32 @@ impl Theme {
                     Transform::Normal,
                     None,
                 );
-                Frame {
-                    image: Image {
-                        buffer,
-                        src: Rectangle::from_size((image.width as f64, image.height as f64).into()),
-                        size: (
-                            logical(image.width, best, wanted, scale),
-                            logical(image.height, best, wanted, scale),
-                        )
-                            .into(),
-                        hotspot: (
-                            rescale(image.xhot, best, wanted),
-                            rescale(image.yhot, best, wanted),
-                        )
-                            .into(),
-                    },
-                    delay: image.delay,
-                }
+                let drawn = Image {
+                    buffer,
+                    src: Rectangle::from_size((image.width as f64, image.height as f64).into()),
+                    size: (
+                        logical(image.width, best, wanted, scale),
+                        logical(image.height, best, wanted, scale),
+                    )
+                        .into(),
+                    hotspot: (
+                        rescale(image.xhot, best, wanted),
+                        rescale(image.yhot, best, wanted),
+                    )
+                        .into(),
+                };
+                (drawn, image.delay)
             })
             .collect();
 
-        if frames.is_empty() {
+        if loaded.is_empty() {
             return None;
         }
-        let duration = frames.iter().map(|f| f.delay).sum();
-        Some(Cursor { frames, duration })
+        let (frames, delays): (Vec<Image>, Vec<u32>) = loaded.into_iter().unzip();
+        Some(Cursor {
+            frames,
+            timeline: Timeline::new(delays),
+        })
     }
 
     /// A cursor from the hyprcursor theme, at `wanted` physical pixels.
@@ -329,11 +390,11 @@ impl Theme {
         // the pixels the theme (or the resampler) produced, drawn at that
         // physical size by the renderer.
         let logical = ((f64::from(drawn) / f64::from(scale.max(1))).round() as i32).max(1);
-        let frames: Vec<Frame> = loaded
+        let loaded: Vec<(Image, u32)> = loaded
             .frames
             .into_iter()
-            .map(|frame| Frame {
-                image: Image {
+            .map(|frame| {
+                let picture = Image {
                     buffer: MemoryRenderBuffer::from_slice(
                         &premultiplied_bgra(&frame.pixels),
                         Fourcc::Argb8888,
@@ -345,21 +406,33 @@ impl Theme {
                     src: Rectangle::from_size((f64::from(drawn), f64::from(drawn_height)).into()),
                     size: (logical, logical).into(),
                     hotspot: loaded.hotspot.into(),
-                },
-                delay: frame.delay,
+                };
+                (picture, frame.delay)
             })
             .collect();
-        if frames.is_empty() {
+        if loaded.is_empty() {
             return None;
         }
-        let duration = frames.iter().map(|frame| frame.delay).sum();
-        Some(Cursor { frames, duration })
+        let (frames, delays): (Vec<Image>, Vec<u32>) = loaded.into_iter().unzip();
+        Some(Cursor {
+            frames,
+            timeline: Timeline::new(delays),
+        })
     }
 
-    /// What to draw for `name` at `scale` and `millis`.
-    pub fn image(&mut self, name: &str, scale: i32, millis: u32) -> Option<Image> {
+    /// What to draw for `name` at `scale` and `millis`, and when that changes.
+    ///
+    /// The second half of the answer is what the render loop schedules its
+    /// next frame from: a spinner the theme animated has nothing else to ask
+    /// for a redraw on a desktop where nothing is moving. `None` there is a
+    /// still cursor and schedules nothing.
+    pub fn image(&mut self, name: &str, scale: i32, millis: u64) -> Option<Step> {
         let cursor = self.load(name, scale)?;
-        Some(cursor.frame(millis).image.clone())
+        let (image, next) = cursor.frame_at(millis);
+        Some(Step {
+            image: image.clone(),
+            next,
+        })
     }
 }
 
@@ -1055,5 +1128,118 @@ mod tests {
         );
         assert!(clamped.x.is_finite() && clamped.y.is_finite());
         assert_eq!(clamped, Point::from((100.0, 1279.0)));
+    }
+
+    /// An animation of three frames of 100ms each, the shape a theme's
+    /// `delay` list is read into.
+    fn hundreds() -> Timeline {
+        Timeline::new(vec![100, 100, 100])
+    }
+
+    #[test]
+    fn the_frame_and_the_deadline_it_arms_agree() {
+        // One walk answers both halves of the question, so a render cannot draw
+        // the frame after the one it timed. The boundaries are the whole
+        // contract: a millisecond before the switch is still this frame, and
+        // the millisecond of it is the next.
+        let timeline = hundreds();
+        assert_eq!(
+            timeline.at(0),
+            (0, Some(Duration::from_millis(100))),
+            "the first frame runs its whole delay"
+        );
+        assert_eq!(timeline.at(99), (0, Some(Duration::from_millis(1))));
+        assert_eq!(timeline.at(100), (1, Some(Duration::from_millis(100))));
+        assert_eq!(timeline.at(250), (2, Some(Duration::from_millis(50))));
+        assert_eq!(timeline.at(299), (2, Some(Duration::from_millis(1))));
+        // And around: an animation loops for as long as the cursor is up.
+        assert_eq!(timeline.at(300), (0, Some(Duration::from_millis(100))));
+        assert_eq!(timeline.at(360), (0, Some(Duration::from_millis(40))));
+    }
+
+    #[test]
+    fn each_frame_keeps_its_own_delay() {
+        // A spinner is not uniform: the theme spends longer on some frames than
+        // others, and a fixed frame rate would run the slow ones past their
+        // deadline and skip the fast ones entirely.
+        let timeline = Timeline::new(vec![10, 250, 40]);
+        assert_eq!(timeline.at(0), (0, Some(Duration::from_millis(10))));
+        assert_eq!(timeline.at(10), (1, Some(Duration::from_millis(250))));
+        assert_eq!(timeline.at(259), (1, Some(Duration::from_millis(1))));
+        assert_eq!(timeline.at(260), (2, Some(Duration::from_millis(40))));
+        // 300ms is the whole loop, so the next 10ms frame is the last one.
+        assert_eq!(timeline.at(300), (0, Some(Duration::from_millis(10))));
+    }
+
+    #[test]
+    fn a_still_cursor_schedules_nothing() {
+        // Every ordinary arrow is one frame. A delay beside it — themes ship
+        // these — is not an animation, and arming a deadline for it would have
+        // the compositor redrawing the same picture at the theme's leisure for
+        // the life of the session.
+        let one = Timeline::new(vec![25]);
+        assert_eq!(one.at(0), (0, None));
+        assert_eq!(one.at(12_345), (0, None));
+    }
+
+    #[test]
+    fn a_theme_with_no_timing_data_falls_back_to_a_static_frame() {
+        // Several frames and no delays between them is a theme that shipped no
+        // timing data: there is no rate to run at, so the first frame is drawn
+        // and nothing is scheduled. The alternative — dividing by a zero
+        // duration — is a panic in the render path.
+        let undated = Timeline::new(vec![0, 0, 0, 0]);
+        assert_eq!(undated.at(0), (0, None));
+        assert_eq!(undated.at(90_000), (0, None));
+
+        let empty = Timeline::default();
+        assert_eq!(empty.at(0), (0, None), "and an empty one is not a panic");
+    }
+
+    #[test]
+    fn a_zero_delay_frame_inside_an_animation_is_never_shown() {
+        // Frames with no time are skipped rather than flashed: a frame that
+        // lasts no time cannot appear in a picture that is sampled.
+        let timeline = Timeline::new(vec![0, 100]);
+        assert_eq!(timeline.at(0), (1, Some(Duration::from_millis(100))));
+        assert_eq!(timeline.at(50), (1, Some(Duration::from_millis(50))));
+    }
+
+    #[test]
+    fn a_delay_list_that_sums_past_u32_does_not_panic() {
+        // The delays come off disk, so a hostile pair of enormous frames must
+        // saturate rather than wrap. Every sane theme is nowhere near this.
+        let huge = Timeline::new(vec![u32::MAX, u32::MAX]);
+        let (index, next) = huge.at(u64::MAX);
+        assert!(index < 2, "an index into the frames that exist");
+        assert!(next.is_some(), "and something still to wait for");
+    }
+
+    #[test]
+    fn the_render_path_asks_for_the_frame_after_the_one_it_drew() {
+        // A themed cursor makes no damage of its own — nothing commits, nothing
+        // moves — so without this the desktop stopped rendering and a spinner
+        // froze until some unrelated input forced a frame. The render path is
+        // where the delay is known, so it is where the next frame is asked for.
+        let render = include_str!("state/render_frame.rs");
+        assert!(
+            render.contains("self.arm_cursor_frame(step.next)"),
+            "drawing an animated cursor must schedule the frame that replaces it"
+        );
+
+        // And the tick has to stop when the pointer is off the screen, or a
+        // hidden cursor keeps the compositor drawing frames for nothing.
+        let state = include_str!("state.rs");
+        let start = state
+            .find("fn cursor_frame_tick(")
+            .expect("cursor_frame_tick");
+        let body = &state[start..];
+        let end = body
+            .find("\n    }\n")
+            .expect("the end of cursor_frame_tick");
+        assert!(
+            body[..end].contains("self.cursor_hide.hidden()"),
+            "a hidden pointer must stop the animation rather than redraw nothing"
+        );
     }
 }
