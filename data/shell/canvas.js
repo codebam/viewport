@@ -134,6 +134,24 @@ function clampCanvasCoord(value) {
   return clamped === 0 ? 0 : clamped;
 }
 
+/* A coordinate plus a step, held inside the plane instead of being thrown back
+ * to its origin.
+ *
+ * clampCanvasCoord treats a non-finite number as garbage and answers zero,
+ * which is right for a coordinate read off a session file and wrong for one
+ * that arrived as arithmetic. Panning and dragging divide the delta by the
+ * zoom, and at 0.25 that multiplies it by four: a delta that is merely large
+ * on the wire becomes Infinity here, and the view would jump to the plane's
+ * origin — losing the whole plane to one oversized step. An overflow past the
+ * edge of the plane stops at the edge, like every other clamp in this file. */
+function canvasShiftCoord(value, delta) {
+  const next = value + delta;
+  /* NaN is the one case that is not a step to anywhere: there is no edge to
+     stop at, so the coordinate stays where it is. */
+  if (Number.isNaN(next)) return clampCanvasCoord(value);
+  return Math.max(-MAX_CANVAS_COORD, Math.min(MAX_CANVAS_COORD, next));
+}
+
 /* Every viewport write goes through one sanitizer: `session.sanitizeCanvasState`
  * bounds the session path, but `restoreCanvas` is also callable with
  * unsanitized input, and a finite 1e308 coordinate through `Number.isFinite`
@@ -932,8 +950,8 @@ function canvasPan(dx, dy, byHand = false) {
   if (!target) return;
   const viewport = canvasViewportOf(target.workspace);
   if (!(viewport.zoom > 0)) return;
-  viewport.x = clampCanvasCoord(viewport.x + dx / viewport.zoom);
-  viewport.y = clampCanvasCoord(viewport.y + dy / viewport.zoom);
+  viewport.x = canvasShiftCoord(viewport.x, dx / viewport.zoom);
+  viewport.y = canvasShiftCoord(viewport.y, dy / viewport.zoom);
   /* A pan key is one step and animates; a pan drag is a stream of deltas and
      must not. See gestureRelayout in geometry.js. */
   if (byHand) gestureRelayout();
@@ -955,9 +973,15 @@ function canvasZoom(arg) {
   if (!target) return;
   const viewport = canvasViewportOf(target.workspace);
 
+  /* A number is an exact zoom, held inside the range every other viewport
+     write is held inside. Asking for zero or less is a request to go further
+     out than the plane goes, not a request to step *in* — which is where a
+     plain `exact > 0` test sent it, so a malformed factor zoomed the wrong
+     way. Only a non-number ('in', 'out', or nothing at all) is a step. */
   const exact = Number(arg);
-  const next = Number.isFinite(exact) && exact > 0
-    ? canvasZoomed(viewport, exact / viewport.zoom, target.area)
+  const next = Number.isFinite(exact)
+    ? canvasZoomed(viewport, canvasClampZoom(exact) / viewport.zoom,
+      target.area)
     : canvasZoomed(viewport,
       arg === 'out' ? 1 / CANVAS.zoomStep : CANVAS.zoomStep, target.area);
 
@@ -1115,8 +1139,8 @@ function canvasDragBy(id, dx, dy) {
 
   const zoom = canvasViewportOf(ws).zoom;
   if (!(zoom > 0)) return false;
-  rect.x = clampCanvasCoord(rect.x + dx / zoom);
-  rect.y = clampCanvasCoord(rect.y + dy / zoom);
+  rect.x = canvasShiftCoord(rect.x, dx / zoom);
+  rect.y = canvasShiftCoord(rect.y, dy / zoom);
   /* Put here by a person, so a late message from a client does not get to
      move it again. See canvasReparented. */
   markCanvasMoved(id);

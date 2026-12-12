@@ -581,6 +581,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + '   sanitize: sanitizeCanvasState,'
   + '   follow: canvasFollow, zoomed: canvasZoomed, bounds: canvasBounds,'
   + '   clamp: canvasClampZoom, places: canvasPlaces,'
+  + '   maxCoord: MAX_CANVAS_COORD,'
   + '   viewport: canvasViewportOf, area: canvasAreaOf,'
   + '   recalculate: recalculateCanvasLayout,'
   /* The reload path: what goes into the session file and what comes back out
@@ -4088,6 +4089,248 @@ if (mode === 'tiling') {
       canvas.places.get(4).x === place.x + canvas.CANVAS.moveStep);
     check('and leaves the tree alone',
       JSON.stringify(globalThis.__shell.workspaces.get(workspace)) === tree);
+  }
+
+  {
+    /* The plane is bounded, because a coordinate has to survive the trip to
+       the compositor as an i32. A pan into the edge stops at the edge; a pan
+       whose arithmetic overflows stops there too, rather than snapping the
+       view back to the plane's origin — one oversized delta would otherwise
+       lose everything on the plane.
+     *
+     * Driven through `canvas.pan.delta` because that is the wire path a drag
+     * takes: the compositor sends screen pixels and the layout divides by the
+     * zoom. At 0.25 that multiplies the delta by four, which is what turns a
+     * finite number on the wire into Infinity here. */
+    const workspace = globalThis.__shell.workspaceOfForTest(1);
+    const MAX = canvas.maxCoord;
+    const view = () => canvas.viewport(workspace);
+    const setView = (x, y, zoom) => Object.assign(view(), { x, y, zoom });
+
+    setView(1000, 1000, 1);
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['-1e308', '0'] });
+    check('a pan past the edge of the plane stops at the edge',
+      view().x === MAX);
+    check('and leaves the other axis where it was', view().y === 1000);
+
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['-240', '0'] });
+    check('and one more step at the edge moves nothing', view().x === MAX);
+
+    /* The case a plain finite-number clamp gets wrong: clampCanvasCoord
+       answers zero to a non-finite number, which for arithmetic is the
+       *opposite* edge of the plane. */
+    setView(1000, 0, canvas.CANVAS.minZoom);
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['-1e308', '0'] });
+    check('an overflowing pan saturates instead of returning to the origin',
+      view().x === MAX);
+
+    setView(0, 500, canvas.CANVAS.minZoom);
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['0', '-1e308'] });
+    check('the same on the vertical axis',
+      view().y === MAX && view().x === 0);
+
+    setView(0, 0, canvas.CANVAS.minZoom);
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['1e308', '0'] });
+    check('and the far side of the plane saturates at its own bound',
+      view().x === -MAX);
+
+    setView(500, 500, 1);
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['abc', '0'] });
+    check('a pan of something that is not a number moves nothing',
+      view().x === 500 && view().y === 500);
+
+    /* A dragged window is a coordinate on the same plane and holds at the
+       same bound. */
+    const dragged = canvas.places.get(3);
+    const wasAt = { x: dragged.x, y: dragged.y };
+    setView(0, 0, canvas.CANVAS.minZoom);
+    emit({ type: 'shell.command',
+      command: 'layout.move.delta', args: ['3', '-1e308', '0'] });
+    check('and a window dragged past it stops at the bound too',
+      dragged.x === -MAX);
+    dragged.x = wasAt.x;
+    dragged.y = wasAt.y;
+
+    emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
+    setView(0, 0, 1);
+  }
+
+  {
+    /* Zoom lives inside [minZoom, maxZoom]. The floor is where a window stops
+       being something you could act on and the ceiling is where the compositor
+       would be enlarging a buffer the client painted smaller — so both ends
+       are hard, and neither drifts when pressed again. */
+    const workspace = globalThis.__shell.workspaceOfForTest(1);
+    const MIN = canvas.CANVAS.minZoom;
+    const MAX = canvas.CANVAS.maxZoom;
+    const view = () => canvas.viewport(workspace);
+    const setView = (x, y, zoom) => Object.assign(view(), { x, y, zoom });
+
+    setView(500, 400, 1);
+    for (let i = 0; i < 12; i++) {
+      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
+    }
+    check('zooming out stops at the floor', view().zoom === MIN);
+
+    const atFloor = { x: view().x, y: view().y };
+    for (let i = 0; i < 4; i++) {
+      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
+    }
+    check('and pressing out again at the floor moves nothing',
+      view().x === atFloor.x && view().y === atFloor.y
+      && view().zoom === MIN);
+
+    for (let i = 0; i < 12; i++) {
+      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['in'] });
+    }
+    check('zooming in stops at 1:1', view().zoom === MAX);
+
+    /* An exact factor is clamped the same way, and one asked for below the
+       floor lands on the floor rather than stepping *in* — which is where
+       reading a non-positive number as "not an exact zoom" sent it. */
+    setView(500, 400, 0.5);
+    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['0'] });
+    check('a zoom asked below the floor goes out, not in', view().zoom === MIN);
+
+    setView(500, 400, 0.5);
+    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['-2'] });
+    check('and so does a negative one', view().zoom === MIN);
+
+    setView(500, 400, 0.5);
+    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['99'] });
+    check('and one asked past the ceiling stops at 1:1', view().zoom === MAX);
+
+    check('the clamp itself holds both ends',
+      canvas.clamp(0.0001) === MIN && canvas.clamp(4) === MAX
+      && canvas.clamp(NaN) === 1);
+
+    /* A restored viewport is clamped too: a session file written by an older
+       build can carry a zoom that is not one. */
+    canvas.restore({ places: [],
+      viewports: { [workspace]: { x: 0, y: 0, zoom: 8 } } });
+    check('a restored zoom above the ceiling comes back at 1:1',
+      canvas.viewport(workspace).zoom === MAX);
+    canvas.restore({ places: [],
+      viewports: { [workspace]: { x: 0, y: 0, zoom: 0.01 } } });
+    check('and one below the floor comes back on it',
+      canvas.viewport(workspace).zoom === MIN);
+
+    setView(0, 0, 1);
+  }
+
+  {
+    /* Focusing a window that is off the plane pans the view onto it, and no
+       further: the plane moves only as far as the window needs, on each axis
+       independently, and the zoom the user chose is not touched. */
+    const off = canvas.follow({ x: 4000, y: 3000, width: 400, height: 300 },
+      at(0, 0), AREA);
+    const [onto] = canvas.project([item(1, 4000, 3000)], off, AREA);
+    check('a window off the bottom right is followed into view',
+      !onto.offscreen
+      && onto.x >= AREA.x && onto.y >= AREA.y
+      && onto.x + onto.width <= AREA.x + AREA.width
+      && onto.y + onto.height <= AREA.y + AREA.height);
+    check('flush against the edges it came in from, not centred',
+      near(onto.x + onto.width, AREA.x + AREA.width)
+      && near(onto.y + onto.height, AREA.y + AREA.height));
+    check('and the zoom it was being looked at with is kept',
+      off.zoom === 1);
+
+    /* Minimal: a window one pixel over the right edge moves the view one
+       pixel, which is what stops every focus change sliding the plane. */
+    const nudge = canvas.follow(
+      { x: AREA.width - 399, y: 0, width: 400, height: 300 }, at(0, 0), AREA);
+    check('and a window one pixel over the edge moves the view one pixel',
+      nudge.x === 1);
+
+    /* The same through the live shell, where the follow is driven by the
+       focus event rather than called. */
+    const workspace = globalThis.__shell.workspaceOfForTest(1);
+    const place = canvas.places.get(2);
+    const wasAt = { x: place.x, y: place.y };
+    const before = { ...canvas.viewport(workspace) };
+    place.x = before.x + 100000;
+    place.y = before.y + 100000;
+
+    emit({ type: 'view.focused', id: 2 });
+    const after = canvas.viewport(workspace);
+    const area = canvas.area(globalThis.__shell.outputs.get(S_NAME));
+    const [shown] = canvas.project([{ id: 2, rect: place }], after, area);
+    check('focusing a window nobody can see pans the plane onto it',
+      after.x > before.x && after.y > before.y);
+    check('and it is drawn, flush with the edges it came in from',
+      !shown.offscreen
+      && near(shown.x + shown.width, area.x + area.width)
+      && near(shown.y + shown.height, area.y + area.height));
+    check('and following focus leaves the zoom alone',
+      after.zoom === before.zoom);
+
+    place.x = wasAt.x;
+    place.y = wasAt.y;
+    emit({ type: 'view.focused', id: 1 });
+  }
+
+  {
+    /* Two planes, two views. Each workspace's origin is its own and nothing
+       relates one to another, which has to hold for the viewport as well as
+       for the places: panning, zooming or fitting one plane must leave every
+       other plane exactly where its user left it, and the session file has to
+       keep them apart. */
+    const workspace = globalThis.__shell.workspaceOfForTest(1);
+    const other = workspace === 9 ? 8 : 9;
+    /* Read through the accessor rather than holding the object: a zoom
+       replaces the viewport in the map rather than mutating it, as a write to
+       the plane should not be reachable by a stale reference. */
+    const here = () => canvas.viewport(workspace);
+    const there = () => canvas.viewport(other);
+
+    Object.assign(here(), { x: 0, y: 0, zoom: 1 });
+    Object.assign(there(), { x: 2500, y: 1200, zoom: 0.5 });
+
+    emit({ type: 'shell.command', command: 'canvas.pan.delta',
+      args: ['-480', '-240'] });
+    check('panning one plane does not move another',
+      there().x === 2500 && there().y === 1200 && there().zoom === 0.5);
+    check('and the plane that was panned did move', here().x !== 0);
+
+    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
+    check('nor does zooming one plane zoom another', there().zoom === 0.5);
+    check('while the one being looked at did zoom', here().zoom < 1);
+
+    emit({ type: 'shell.command', command: 'canvas.fit', args: [] });
+    check('nor does fitting one plane fit another',
+      there().x === 2500 && there().y === 1200 && there().zoom === 0.5);
+
+    /* And the session keeps the two apart in both directions: each plane's
+       view is written under its own key, and restoring one does not put the
+       other back to the origin. */
+    Object.assign(here(), { x: 0, y: 0, zoom: 1 });
+    Object.assign(there(), { x: 700, y: 900, zoom: 0.5 });
+    const saved = canvas.serialise();
+    check('the session writes each plane\'s view under its own key',
+      saved.viewports[workspace]?.x === 0
+      && saved.viewports[workspace]?.zoom === 1
+      && saved.viewports[other]?.x === 700
+      && saved.viewports[other]?.zoom === 0.5);
+
+    canvas.restore({ places: [],
+      viewports: { [other]: { x: 40, y: 60, zoom: 0.5 } } });
+    check('restoring one plane puts it back where the session had it',
+      canvas.viewport(other).x === 40 && canvas.viewport(other).y === 60);
+    check('and leaves the plane the session said nothing about alone',
+      canvas.viewport(workspace).x === 0
+      && canvas.viewport(workspace).y === 0
+      && canvas.viewport(workspace).zoom === 1);
+
+    emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
+    Object.assign(canvas.viewport(workspace), { x: 0, y: 0, zoom: 1 });
+    Object.assign(canvas.viewport(other), { x: 0, y: 0, zoom: 1 });
   }
 
   {
