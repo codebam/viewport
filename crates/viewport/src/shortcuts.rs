@@ -33,7 +33,7 @@
 // over a channel, an answer over a one-shot reply channel, and the chooser in
 // between.
 
-use crate::dbus::sync::EmitSignalExt as _;
+use crate::dbus::sync::{EmitSignalExt as _, ObjectServerExt as _};
 use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
@@ -318,8 +318,15 @@ impl Store {
     }
 
     /// Write down what was just agreed to.
+    ///
+    /// An empty list is no agreement at all, and leaves what was there
+    /// alone: the picker-confirm path reaches this only with what truly
+    /// entered the table, which is empty when every chord was refused as a
+    /// duplicate. Remembering that as the application's set would erase a
+    /// grant the person gave earlier and turn a refusal meant for one
+    /// session into a revoked consent.
     pub fn remember(&mut self, app_id: &str, shortcuts: &[Granted]) {
-        if app_id.is_empty() {
+        if app_id.is_empty() || shortcuts.is_empty() {
             return;
         }
         // BindShortcuts describes what the application wants now. Replace the
@@ -387,17 +394,36 @@ pub fn count(n: usize) -> String {
     }
 }
 
+/// One session's bus-side bookkeeping.
+///
+/// `app_id` is what `BindShortcuts` needs and does not carry; `owner` is
+/// who created the session — the portal frontend's connection — and is what
+/// the departure watcher matches against, for the same two reasons
+/// `screencast::portal::Session.owner` exists: a frontend that crashes
+/// never calls `Close`, and a session whose owner is gone has nobody left
+/// to hear its chords.
+#[derive(Debug, Default)]
+struct SessionInfo {
+    app_id: String,
+    owner: Option<String>,
+}
+
 /// The object on the bus.
+#[derive(Clone)]
 pub struct GlobalShortcuts {
     sender: smithay::reexports::calloop::channel::Sender<Message>,
     /// Only to answer the one question this interface shares with the others:
     /// whether a call came from the portal frontend. The session table itself
     /// is the compositor's, because the compositor is what a chord reaches.
     sessions: Sessions,
-    /// Which application each session belongs to, as the frontend named it.
-    /// Kept here because `BindShortcuts` does not carry the app id and
-    /// `CreateSession` does.
-    apps: Arc<Mutex<HashMap<OwnedObjectPath, String>>>,
+    /// Which application each session belongs to, as the frontend named it,
+    /// beside which frontend connection created it. Kept here because
+    /// `BindShortcuts` does not carry the app id and `CreateSession` does.
+    infos: Arc<Mutex<HashMap<OwnedObjectPath, SessionInfo>>>,
+    /// The connection the session objects are served on, once there is one,
+    /// so a session abandoned by a dead frontend can be taken off the bus as
+    /// well as out of this table.
+    connection: Arc<Mutex<Option<crate::dbus::sync::Connection>>>,
 }
 
 impl GlobalShortcuts {
@@ -408,8 +434,59 @@ impl GlobalShortcuts {
         Self {
             sender,
             sessions,
-            apps: Arc::new(Mutex::new(HashMap::new())),
+            infos: Arc::new(Mutex::new(HashMap::new())),
+            connection: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Remember the connection this object is served on, so a session left
+    /// behind by a dead frontend can be taken off the bus as well as out of
+    /// the table. Set once the portal object is actually on the bus.
+    pub fn set_connection(&self, connection: crate::dbus::sync::Connection) {
+        *crate::dbus_util::lock_unpoisoned(&self.connection) = Some(connection);
+    }
+
+    /// Drop every session a departed bus name created, and tell the
+    /// compositor each one ended.
+    ///
+    /// The frontend is what calls `Close`, so a frontend that crashed never
+    /// will: its chords would go on firing into a seat bus nobody is
+    /// listening on, and the session objects would accumulate on the bus
+    /// for as long as the compositor is up. Returns the paths taken down so
+    /// the watcher can remove their objects from the bus.
+    fn drop_owner(&self, name: &str) -> Vec<OwnedObjectPath> {
+        let mut infos = crate::dbus_util::lock_unpoisoned(&self.infos);
+        let dead: Vec<OwnedObjectPath> = infos
+            .iter()
+            .filter(|(_, info)| info.owner.as_deref() == Some(name))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &dead {
+            infos.remove(path);
+        }
+        drop(infos);
+        for path in &dead {
+            tracing::info!("shortcuts: {name} went away, closing session {path}");
+            let _ = self.sender.send(Message::Close {
+                session: path.clone(),
+            });
+        }
+        dead
+    }
+
+    /// Which application a session belongs to, if this compositor has one.
+    ///
+    /// `None` for a handle nobody created — or one already closed, collected
+    /// after its frontend departed, or replaced by a newer session. A
+    /// `BindShortcuts` naming such a handle is refused before it reaches the
+    /// compositor: without this check the empty default would grant chords
+    /// to a session path nothing owns, which no `Close` will ever unregister
+    /// because no session object was published for it, or the one there was
+    /// has already come down.
+    fn app_id_for(&self, session: &OwnedObjectPath) -> Option<String> {
+        crate::dbus_util::lock_unpoisoned(&self.infos)
+            .get(session)
+            .map(|info| info.app_id.clone())
     }
 
     fn called_by_frontend(&self, header: &zbus::message::Header<'_>) -> bool {
@@ -476,18 +553,43 @@ impl GlobalShortcuts {
             return (RESPONSE_FAILED, HashMap::new());
         }
         let path = OwnedObjectPath::from(session_handle);
+        let owner = header.sender().map(|name| name.to_string());
         tracing::debug!("shortcuts: session {path} for {app_id:?}");
-        crate::dbus_util::lock_unpoisoned(&self.apps).insert(path.clone(), app_id.to_owned());
+        // A handle coming back is a conversation being replaced, not resumed.
+        // The displaced row dies here rather than silently: `insert` alone
+        // would drop it with its chords still registered on the compositor,
+        // firing for a session nobody holds. The old object also has to come
+        // off the bus, so the new one can take the path — publishing over an
+        // interface that is already there is quietly refused, and a `Close`
+        // from the frontend would then be answered by the previous
+        // conversation's object. Same shape as `screencast::portal`.
+        let displaced = crate::dbus_util::lock_unpoisoned(&self.infos)
+            .insert(
+                path.clone(),
+                SessionInfo {
+                    app_id: app_id.to_owned(),
+                    owner,
+                },
+            )
+            .map(|_| ());
+        if displaced.is_some() {
+            let _ = self.sender.send(Message::Close {
+                session: path.clone(),
+            });
+            if let Err(e) = server.remove::<SessionObject, _>(&path).await {
+                tracing::warn!("shortcuts: could not take a replaced session off the bus: {e}");
+            }
+        }
 
         let session = SessionObject {
             path: path.clone(),
             sender: self.sender.clone(),
-            apps: self.apps.clone(),
+            infos: self.infos.clone(),
             sessions: self.sessions.clone(),
         };
         if let Err(e) = server.at(&path, session).await {
             tracing::warn!("shortcuts: could not publish session {path}: {e}");
-            crate::dbus_util::lock_unpoisoned(&self.apps).remove(&path);
+            crate::dbus_util::lock_unpoisoned(&self.infos).remove(&path);
             return (RESPONSE_FAILED, HashMap::new());
         }
         (RESPONSE_SUCCESS, HashMap::new())
@@ -511,10 +613,15 @@ impl GlobalShortcuts {
             return (RESPONSE_FAILED, HashMap::new());
         }
         let session = OwnedObjectPath::from(session_handle);
-        let app_id = crate::dbus_util::lock_unpoisoned(&self.apps)
-            .get(&session)
-            .cloned()
-            .unwrap_or_default();
+        // A session this compositor never created — or already closed — has
+        // nobody to grant to. The chords would sit in the key table under a
+        // path no `Close` can reach, firing for a session object that is not
+        // on the bus. Refused here, at the door, rather than answered with an
+        // empty app id on the compositor thread.
+        let Some(app_id) = self.app_id_for(&session) else {
+            tracing::warn!("shortcuts: BindShortcuts for unknown session {session}");
+            return (RESPONSE_FAILED, HashMap::new());
+        };
 
         let mut requested: Vec<Requested> = shortcuts
             .iter()
@@ -626,7 +733,7 @@ fn string(options: &HashMap<String, OwnedVariant>, key: &str) -> String {
 struct SessionObject {
     path: OwnedObjectPath,
     sender: smithay::reexports::calloop::channel::Sender<Message>,
-    apps: Arc<Mutex<HashMap<OwnedObjectPath, String>>>,
+    infos: Arc<Mutex<HashMap<OwnedObjectPath, SessionInfo>>>,
     /// The session table, only to check who is closing. The session bus is
     /// reachable by every process in the session, and a peer that knows the
     /// path must not be able to revoke another application's shortcuts.
@@ -644,7 +751,7 @@ impl SessionObject {
             return;
         }
         tracing::debug!("shortcuts: the frontend closed session {}", self.path);
-        crate::dbus_util::lock_unpoisoned(&self.apps).remove(&self.path);
+        crate::dbus_util::lock_unpoisoned(&self.infos).remove(&self.path);
         let _ = self.sender.send(Message::Close {
             session: self.path.clone(),
         });
@@ -660,6 +767,80 @@ impl SessionObject {
     fn version(&self) -> u32 {
         2
     }
+}
+
+/// Close every shortcuts session a frontend connection created, when that
+/// connection goes.
+///
+/// The frontend is what calls `Close`, so a frontend that crashed never
+/// will: its chords would go on being matched by the key path and firing
+/// into a bus nobody is listening on, and the session objects would
+/// accumulate on the bus for as long as the compositor is up. Same shape
+/// as `screencast::portal::watch_frontend` and `inhibit::watch_owners`:
+/// subscribe to `NameOwnerChanged` first, learn who has the well-known
+/// name, then drop a session only when its owner loses its name with no
+/// successor — a name that moved to a new owner is a service restarting,
+/// not one that went away, and its current sessions' `Close` arrives by
+/// the ordinary path once the new frontend is up.
+pub fn watch_frontend_departures(shortcuts: GlobalShortcuts) {
+    // A clone to keep the watcher, separate from the one the interface
+    // keeps: the thread outlives this call, and so must the tables it
+    // drops rows from.
+    let watcher = shortcuts.clone();
+    std::thread::Builder::new()
+        .name("viewport-shortcuts-watch".to_owned())
+        .spawn(move || {
+            let Some(connection) = crate::dbus_util::lock_unpoisoned(&watcher.connection).clone()
+            else {
+                tracing::warn!("shortcuts: no portal connection to watch for departures on");
+                return;
+            };
+            let proxy = match crate::dbus::sync::bus_proxy(&connection) {
+                Ok(proxy) => proxy,
+                Err(e) => {
+                    tracing::warn!("shortcuts: could not watch for departures: {e}");
+                    return;
+                }
+            };
+            let changes = match crate::dbus::sync::block_on(proxy.receive_name_owner_changed()) {
+                Ok(changes) => changes,
+                Err(e) => {
+                    tracing::warn!("shortcuts: could not watch for departures: {e}");
+                    return;
+                }
+            };
+            let mut changes = changes;
+
+            while let Some(change) = crate::dbus::sync::next_signal(&mut changes) {
+                let Ok(args) = change.args() else { continue };
+                // A name that moved to a new owner is a service restarting,
+                // not one that went away.
+                if args.new_owner().is_some() {
+                    continue;
+                }
+                let gone = args.name().to_string();
+                // Only unique names create sessions here; a well-known
+                // name leaving comes and goes all session and holds none.
+                if !gone.starts_with(':') {
+                    continue;
+                }
+                let dead = watcher.drop_owner(&gone);
+                for path in dead {
+                    if let Err(e) = connection
+                        .object_server()
+                        .remove_blocking::<SessionObject>(path.clone())
+                    {
+                        tracing::warn!(
+                            "shortcuts: could not take abandoned session {path} off the bus: {e}"
+                        );
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            tracing::warn!("shortcuts: could not start the departure watcher: {e}")
+        });
 }
 
 #[cfg(test)]
@@ -845,6 +1026,19 @@ mod tests {
         assert!(!store.covers("", &shortcuts));
     }
 
+    /// Nothing surviving a picker is no agreement: remembering an empty set
+    /// would replace the application's earlier consent with nothing, so one
+    /// session refused for a duplicate chord would revoke every other chord
+    /// that application had been given.
+    #[test]
+    fn an_empty_grant_leaves_an_earlier_agreement_alone() {
+        let mut store = Store::default();
+        let shortcuts = [granted("talk", "Mod4+grave")];
+        store.remember("discord", &shortcuts);
+        store.remember("discord", &[]);
+        assert!(store.covers("discord", &shortcuts));
+    }
+
     /// The grant is written beside its file and renamed into place, so what is
     /// on disk is always a whole record — and nothing of the staging is left
     /// behind to be wondered about.
@@ -877,5 +1071,111 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A session path under the portal object. Path elements are
+    /// `[A-Za-z0-9_]` only, so the names below cannot carry a hyphen.
+    fn session_path(name: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/org/freedesktop/portal/desktop/{name}").as_str())
+            .expect("a session path")
+    }
+
+    fn bus_table() -> (
+        GlobalShortcuts,
+        smithay::reexports::calloop::channel::Channel<Message>,
+    ) {
+        let (sender, receiver) = smithay::reexports::calloop::channel::channel::<Message>();
+        (
+            GlobalShortcuts::new(sender, Arc::new(Mutex::new(Default::default()))),
+            receiver,
+        )
+    }
+
+    fn register(table: &GlobalShortcuts, name: &str, app_id: &str, owner: &str) {
+        crate::dbus_util::lock_unpoisoned(&table.infos).insert(
+            session_path(name),
+            SessionInfo {
+                app_id: app_id.to_owned(),
+                owner: Some(owner.to_owned()),
+            },
+        );
+    }
+
+    /// A frontend that goes away takes every session it created with it:
+    /// each is told to the compositor as closed and out of the bus table, so
+    /// no chord goes on firing for a session nobody holds. Another
+    /// frontend's sessions are untouched.
+    #[test]
+    fn a_departed_frontend_closes_its_sessions() {
+        let (table, receiver) = bus_table();
+        register(&table, "mine", "discord", ":1.7");
+        register(&table, "also_mine", "obs", ":1.7");
+        register(&table, "theirs", "firefox", ":1.9");
+
+        let dead = table.drop_owner(":1.7");
+
+        let mut closed: Vec<_> = dead.iter().map(|path| path.to_string()).collect();
+        closed.sort();
+        assert_eq!(
+            closed,
+            [
+                "/org/freedesktop/portal/desktop/also_mine",
+                "/org/freedesktop/portal/desktop/mine"
+            ],
+            "both of the departed frontend's sessions are dropped"
+        );
+        let infos = crate::dbus_util::lock_unpoisoned(&table.infos);
+        assert_eq!(infos.len(), 1, "the other frontend's session survives");
+        assert!(infos.contains_key(&session_path("theirs")));
+        drop(infos);
+
+        // And the compositor is told, once per dropped session.
+        let mut messages = Vec::new();
+        while let Ok(Message::Close { session }) = receiver.try_recv() {
+            messages.push(session.to_string());
+        }
+        messages.sort();
+        assert_eq!(messages, closed);
+    }
+
+    /// Dropping an owner nobody created a session under is a no-op: the
+    /// watcher sees every departure on the bus, and most of them hold no
+    /// shortcuts at all.
+    #[test]
+    fn a_departure_holding_no_sessions_closes_nothing() {
+        let (table, _receiver) = bus_table();
+        register(&table, "mine", "discord", ":1.7");
+        assert!(table.drop_owner(":1.99").is_empty());
+        assert_eq!(crate::dbus_util::lock_unpoisoned(&table.infos).len(), 1);
+    }
+
+    /// A session handle nobody created has no application, so a
+    /// `BindShortcuts` naming it is refused rather than granted chords under
+    /// an empty app id to a path no `Close` can ever unregister. Before this
+    /// the lookup fell back to `""` and the bind went ahead: the chords sat
+    /// in the table firing for a session object that was never published.
+    #[test]
+    fn a_session_nobody_created_has_no_application() {
+        let (table, _receiver) = bus_table();
+        assert_eq!(table.app_id_for(&session_path("never_created")), None);
+    }
+
+    /// Closing a session takes its application with it, so a late
+    /// `BindShortcuts` on the same handle is refused too — the same hole,
+    /// reached by the ordinary close path instead of a vanished frontend.
+    #[test]
+    fn a_closed_session_has_no_application_left() {
+        let (table, _receiver) = bus_table();
+        register(&table, "mine", "discord", ":1.7");
+        assert_eq!(
+            table.app_id_for(&session_path("mine")).as_deref(),
+            Some("discord")
+        );
+
+        // The departing frontend's sessions are dropped from the table, which
+        // is also what `SessionObject::close` does row by row.
+        table.drop_owner(":1.7");
+
+        assert_eq!(table.app_id_for(&session_path("mine")), None);
     }
 }

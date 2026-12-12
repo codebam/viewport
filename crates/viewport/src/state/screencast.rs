@@ -1524,20 +1524,66 @@ impl ViewportState {
                     })
                     .collect();
 
+                // A chord already granted to another session is refused, not
+                // shared. Two sessions holding the same chord would both be
+                // told about one press — or worse, the later grant would
+                // silently shadow the first — and the person who agreed to
+                // "Discord may hear Mod4+grave" never agreed to a second
+                // application hearing it too. The refusal happens before the
+                // picker is raised, so nothing is asked about a chord that
+                // cannot be given. A session re-binding its own chords is
+                // replacing them (see `grant_shortcuts`), so its own rows do
+                // not count.
+                let (duplicate, surviving): (Vec<_>, Vec<_>) =
+                    wanted.into_iter().partition(|shortcut| {
+                        self.shortcuts.iter().any(|grant| {
+                            grant.session != session
+                                && grant.shortcut.keysym == shortcut.keysym
+                                && grant.shortcut.modifiers == shortcut.modifiers
+                        })
+                    });
+                for taken in &duplicate {
+                    tracing::info!(
+                        "shortcuts: {app_id:?} asked for {:?}, which is already granted elsewhere",
+                        taken.id
+                    );
+                }
+                let wanted = surviving;
                 if wanted.is_empty() {
+                    // Either every chord was already taken, or nothing could
+                    // be matched at all — the application is told it got
+                    // nothing, which is a refusal rather than an empty
+                    // success.
                     let _ = reply.try_send(Err("no shortcut here could be matched".to_owned()));
+                    return;
+                }
+
+                if self.pending_shortcuts.is_some() {
+                    // A picker is already up for a shortcuts request. A
+                    // second Bind would overwrite `pending_shortcuts`, and
+                    // confirming the first dialogue would then grant the
+                    // second session's chords under the first's name — or
+                    // grant a session that already closed. Refuse outright:
+                    // the frontend retries after the dialogue comes down.
+                    let _ =
+                        reply.try_send(Err("something else is already being chosen".to_owned()));
                     return;
                 }
 
                 // Already agreed to, so not asked again. The record is by
                 // application and by chord; see `shortcuts::Store`.
+                //
+                // Checked against what is left after the duplicate filter
+                // above: a remembered grant cannot resurrect a chord that
+                // another live session already holds, so the remembered-
+                // chord fast path goes through the same refusal.
                 if self.shortcuts_store.covers(&app_id, &wanted) {
                     tracing::info!(
                         "shortcuts: {app_id:?} keeps {} it was already given",
                         crate::shortcuts::count(wanted.len())
                     );
-                    self.grant_shortcuts(&session, &app_id, &wanted);
-                    let _ = reply.try_send(Ok(wanted));
+                    let granted = self.grant_shortcuts(&session, &app_id, &wanted);
+                    let _ = reply.try_send(Ok(granted));
                     return;
                 }
 
@@ -1590,8 +1636,50 @@ impl ViewportState {
                 // And anything of this session's that was held down when it
                 // went. Nothing will ever release it otherwise, and the key it
                 // is on would go on being swallowed from every window.
-                self.shortcuts_held
-                    .retain(|(_, fired)| fired.session != session);
+                //
+                // Drained into the announce queue rather than dropped: the
+                // session that is holding the key down is told it came up,
+                // which is what a push-to-talk application needs to release
+                // its microphone. Dropping the record would leave the other
+                // end believing the key is still down for ever.
+                let mut held: Vec<_> = Vec::new();
+                let mut rest: Vec<_> = Vec::new();
+                for (code, fired) in std::mem::take(&mut self.shortcuts_held) {
+                    if fired.session == session {
+                        held.push((code, fired));
+                    } else {
+                        rest.push((code, fired));
+                    }
+                }
+                self.shortcuts_held = rest;
+                for (_, fired) in held {
+                    self.shortcuts_to_announce.push((false, fired));
+                }
+                // The press was also kept out of `suppressed_keys`, and that
+                // record stays: the physical release is still in flight, and
+                // it pairs with the suppression (`take_suppressed` swallows
+                // it) while `finish_key_hold` finds no hold left to end. Pop
+                // it here and the release would be forwarded to whichever
+                // client has focus now — a key-up for a key that client
+                // never saw go down. The announce above is what tells the
+                // vanished session the key came up; the suppression record
+                // is what keeps its release from leaking onward.
+                self.flush_shortcuts();
+                // A session that closes while its picker is still up takes
+                // the pending request with it. Leaving `pending_shortcuts`
+                // set would let a later confirm grant chords to a dead
+                // session — and would block every later Bind behind a
+                // dialogue nobody is answering. The picker itself is
+                // cancelled, which refuses the waiting reply; the frontend
+                // that closed the session is gone, so nothing is waiting on
+                // the other end of that channel in any case.
+                let picking_this = self
+                    .pending_shortcuts
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == session);
+                if picking_this {
+                    self.cancel_screencast_pick();
+                }
                 if self.shortcuts.len() != before {
                     tracing::debug!("shortcuts: session {session} closed");
                 }
@@ -1605,20 +1693,51 @@ impl ViewportState {
     /// accumulating: `BindShortcuts` describes the shortcuts the application
     /// wants *now*, and a shortcut it has stopped asking for should stop being
     /// taken from the window under it.
+    ///
+    /// A chord another live session already holds is not granted a second
+    /// time. `Bind` refuses duplicates before the picker ever comes up, but
+    /// this is the last writer on the table — the remembered-grant fast path
+    /// and the picker confirm both land here — so the refusal is enforced
+    /// where it cannot be bypassed: a duplicate never enters `shortcuts`,
+    /// and `shortcut_for` therefore never has two sessions to choose between.
+    /// The guard matters most for the confirm path, where the chord was only
+    /// checked against the table as it stood when the picker went up; a
+    /// second session can take it through the remembered fast path while the
+    /// dialogue is still open (that path never raises a picker). What
+    /// survived is returned, so the caller answers with exactly what entered
+    /// the table — an application told it holds a chord another session
+    /// holds would wait for activations `shortcut_for` gives to the first.
     pub fn grant_shortcuts(
         &mut self,
         session: &zbus::OwnedObjectPath,
         app_id: &str,
         shortcuts: &[crate::shortcuts::Granted],
-    ) {
+    ) -> Vec<crate::shortcuts::Granted> {
         self.shortcuts.retain(|grant| &grant.session != session);
+        let mut granted = Vec::with_capacity(shortcuts.len());
         for shortcut in shortcuts {
+            // Another session's row for the same chord wins: the first
+            // grant is the one the person agreed to, and a second session
+            // holding the same chord would make `shortcut_for` pick by
+            // table order — silently, and differently every restart.
+            if self.shortcuts.iter().any(|grant| {
+                grant.shortcut.keysym == shortcut.keysym
+                    && grant.shortcut.modifiers == shortcut.modifiers
+            }) {
+                tracing::info!(
+                    "shortcuts: not granting {:?} to {app_id:?} — another session holds that chord",
+                    shortcut.id
+                );
+                continue;
+            }
             self.shortcuts.push(crate::shortcuts::Grant {
                 session: session.clone(),
                 app_id: app_id.to_owned(),
                 shortcut: shortcut.clone(),
             });
+            granted.push(shortcut.clone());
         }
+        granted
     }
 
     /// Which granted shortcut a key press is, if it is one.
@@ -2012,15 +2131,31 @@ impl ViewportState {
                 shortcuts_answered = true;
                 match self.pending_shortcuts.take() {
                     Some((session, app_id)) => {
+                        // The picker outlived its session only if the
+                        // session closed without the `Close` arm seeing it —
+                        // the arm above now cancels the picker in that case,
+                        // so this is a belt-and-braces check on the same
+                        // invariant: never grant to a session that is no
+                        // longer the pending one, and never remember a grant
+                        // nobody is left to hold. `pending_shortcuts` was
+                        // taken, so a stale confirm cannot grant twice.
                         tracing::info!(
                             "{app_id:?} may hear {}",
                             crate::shortcuts::count(picker.shortcuts.len())
                         );
-                        self.grant_shortcuts(&session, &app_id, &picker.shortcuts);
+                        let granted = self.grant_shortcuts(&session, &app_id, &picker.shortcuts);
                         // Written down only now, so a refusal leaves no trace
-                        // and the next launch asks again.
-                        self.shortcuts_store.remember(&app_id, &picker.shortcuts);
-                        let _ = reply.try_send(Ok(picker.shortcuts));
+                        // and the next launch asks again. What is written is
+                        // what truly entered the table: remembering a chord
+                        // another session claimed while this dialogue was up
+                        // would resurrect it on the fast path forever.
+                        self.shortcuts_store.remember(&app_id, &granted);
+                        if granted.is_empty() {
+                            let _ =
+                                reply.try_send(Err("no shortcut here could be matched".to_owned()));
+                        } else {
+                            let _ = reply.try_send(Ok(granted));
+                        }
                     }
                     // The request went away while the dialogue was up. Nothing
                     // to grant it to, and nothing to write down.
@@ -2044,6 +2179,10 @@ impl ViewportState {
     /// Agree to nothing, which the application is told is a refusal.
     pub fn cancel_screencast_pick(&mut self) {
         let Some(mut picker) = self.picker.take() else {
+            // No picker up. A shortcuts request can still be pending only if
+            // its dialogue was taken down by something other than this path
+            // — clear it so a later confirm cannot grant to it.
+            self.pending_shortcuts = None;
             return;
         };
         if let Some(token) = picker.timeout_token.take() {
@@ -2312,5 +2451,400 @@ mod screencast_pace_tests {
         assert!(ViewportState::should_pace(false, true, false));
         assert!(ViewportState::should_pace(false, false, true));
         assert!(ViewportState::should_pace(true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod shortcuts_teardown_tests {
+    use super::*;
+
+    fn session_path(name: &str) -> zbus::OwnedObjectPath {
+        zbus::OwnedObjectPath::try_from(format!("/org/freedesktop/portal/desktop/{name}").as_str())
+            .expect("a session path")
+    }
+
+    fn granted(id: &str, chord: &str) -> crate::shortcuts::Granted {
+        crate::shortcuts::Granted::from_request(&crate::shortcuts::Requested {
+            id: id.to_owned(),
+            description: "talk".to_owned(),
+            trigger: chord.to_owned(),
+        })
+        .expect("a grantable chord")
+    }
+
+    fn modifiers(granted: &crate::shortcuts::Granted) -> smithay::input::keyboard::ModifiersState {
+        smithay::input::keyboard::ModifiersState {
+            shift: granted.modifiers.shift,
+            ctrl: granted.modifiers.ctrl,
+            alt: granted.modifiers.alt,
+            caps_lock: false,
+            logo: granted.modifiers.logo,
+            num_lock: false,
+            ..Default::default()
+        }
+    }
+
+    fn harness_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        // No control socket: these paths never touch IPC, and a `None` path
+        // keeps the state constructible whatever `TMPDIR` the test runner
+        // points at — a `temp_dir()` socket path is rejected once the joined
+        // staging path outgrows `sun_path` (107 bytes), which a deep scratch
+        // directory does.
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        // No grant is remembered between tests, and no picker timeout is
+        // needed for these paths: the store is in-memory and the picker is
+        // driven by hand through confirm/cancel.
+        state.shortcuts_store = crate::shortcuts::Store::default();
+        state
+    }
+
+    /// A chord another session already holds is refused at pickup: the
+    /// second application is told it got nothing rather than being granted a
+    /// key that fires for somebody else — or, worse, shadowing the first
+    /// grant so the first application stops hearing its own shortcut.
+    #[test]
+    fn a_chord_already_granted_elsewhere_is_refused_at_pickup() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let second = session_path("second");
+        let talk = granted("talk", "LOGO+q");
+
+        state.grant_shortcuts(&first, "discord", std::slice::from_ref(&talk));
+
+        let (reply, answer) = async_channel::bounded(1);
+        state.handle_shortcuts(crate::shortcuts::Message::Bind {
+            app_id: "obs".to_owned(),
+            session: second.clone(),
+            shortcuts: vec![crate::shortcuts::Requested {
+                id: "talk".to_owned(),
+                description: "talk".to_owned(),
+                trigger: "LOGO+q".to_owned(),
+            }],
+            reply,
+        });
+
+        let refused = answer
+            .try_recv()
+            .expect("the second binder is answered at once, with no dialogue")
+            .expect_err("a duplicate chord is a refusal, not an empty success");
+        assert!(
+            refused.contains("could be matched") || refused.contains("already"),
+            "the refusal says why: {refused}"
+        );
+        assert!(
+            state.shortcuts.iter().all(|grant| grant.session == first),
+            "the second session holds nothing"
+        );
+        assert!(
+            state.picker.is_none() && state.pending_shortcuts.is_none(),
+            "no dialogue was raised for a chord that cannot be given"
+        );
+    }
+
+    /// `grant_shortcuts` is the last writer on the table, so it refuses a
+    /// duplicate chord itself: a confirm that lands after another session
+    /// took the chord must not put two rows for one key into the table,
+    /// where `shortcut_for` would pick by order.
+    #[test]
+    fn a_duplicate_chord_never_enters_the_table() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let second = session_path("second");
+        let talk = granted("talk", "LOGO+q");
+
+        state.grant_shortcuts(&first, "discord", std::slice::from_ref(&talk));
+        state.grant_shortcuts(&second, "obs", &[talk]);
+
+        let rows: Vec<_> = state
+            .shortcuts
+            .iter()
+            .filter(|grant| grant.shortcut.id == "talk")
+            .collect();
+        assert_eq!(rows.len(), 1, "one row for the chord, not two");
+        assert_eq!(rows[0].session, first, "the first grant is the one kept");
+    }
+
+    /// Closing a session unregisters its bindings: the chord stops matching,
+    /// `List` answers empty, and another session may then take the chord.
+    #[test]
+    fn closing_a_session_unregisters_its_bindings() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let talk = granted("talk", "LOGO+q");
+        state.grant_shortcuts(&first, "discord", std::slice::from_ref(&talk));
+
+        let mods = modifiers(&talk);
+        assert!(
+            state.shortcut_for(&mods, talk.keysym).is_some(),
+            "granted before the close"
+        );
+
+        state.handle_shortcuts(crate::shortcuts::Message::Close {
+            session: first.clone(),
+        });
+
+        assert!(
+            state.shortcuts.is_empty(),
+            "the registration is gone with the session"
+        );
+        assert!(
+            state.shortcut_for(&mods, talk.keysym).is_none(),
+            "the chord no longer fires for a dead session"
+        );
+
+        let (reply, answer) = async_channel::bounded(1);
+        state.handle_shortcuts(crate::shortcuts::Message::List {
+            session: first,
+            reply,
+        });
+        let held = answer
+            .try_recv()
+            .expect("List is answered")
+            .expect("List succeeds");
+        assert!(held.is_empty(), "a closed session lists nothing");
+
+        // And the chord is free for the next session to ask about.
+        let second = session_path("second");
+        state.grant_shortcuts(&second, "obs", std::slice::from_ref(&talk));
+        assert_eq!(state.shortcuts.len(), 1);
+        assert_eq!(state.shortcuts[0].session, second);
+    }
+
+    /// A binding whose key is still held when its session closes is
+    /// announced deactivated, not silently dropped: the other end is holding
+    /// a microphone open on that key and has to hear that it came up.
+    #[test]
+    fn a_held_binding_is_announced_deactivated_when_its_session_closes() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let other = session_path("other");
+        let talk = granted("talk", "LOGO+q");
+        state.grant_shortcuts(&first, "discord", std::slice::from_ref(&talk));
+        state.shortcuts_held.push((
+            talk.keysym,
+            crate::shortcuts::Fired {
+                session: first.clone(),
+                id: "talk".to_owned(),
+            },
+        ));
+        state.shortcuts_held.push((
+            talk.keysym + 1,
+            crate::shortcuts::Fired {
+                session: other.clone(),
+                id: "other-talk".to_owned(),
+            },
+        ));
+        // The presses that fired both were kept out of the focused client.
+        state
+            .suppressed_keys
+            .push(smithay::input::keyboard::Keysym::new(talk.keysym));
+        state
+            .suppressed_keys
+            .push(smithay::input::keyboard::Keysym::new(talk.keysym + 1));
+
+        state.handle_shortcuts(crate::shortcuts::Message::Close {
+            session: first.clone(),
+        });
+
+        assert!(
+            state
+                .shortcuts_held
+                .iter()
+                .all(|(_, fired)| fired.session != first),
+            "the dead session holds nothing down"
+        );
+        assert_eq!(
+            state.shortcuts_held.len(),
+            1,
+            "another session's hold is untouched"
+        );
+        assert!(
+            state.shortcuts_to_announce.is_empty(),
+            "the deactivation was flushed, not left queued for a key that will never come"
+        );
+        // Both suppressions stay: the physical release of each press is
+        // still in flight. Dropping the dead session's would forward its
+        // key-up to whichever client has focus by then — a release for a
+        // press that client never saw — while the deactivation announced
+        // above is what tells the vanished session the key came up.
+        assert_eq!(
+            state.suppressed_keys.len(),
+            2,
+            "the dead session's press stays suppressed until its physical release arrives"
+        );
+        assert_eq!(
+            state.suppressed_keys[0].raw(),
+            talk.keysym,
+            "the dead session's suppression is still paired with the release"
+        );
+        assert_eq!(
+            state.suppressed_keys[1].raw(),
+            talk.keysym + 1,
+            "the other session's suppression is untouched"
+        );
+    }
+
+    /// A confirm landing after another session took the chord while the
+    /// picker was up must not resurrect it: the table keeps the first grant,
+    /// the reply names only what survived, and the remembered set does not
+    /// claim a chord the answering session never held.
+    #[test]
+    fn a_confirm_after_another_session_took_the_chord_keeps_the_first_grant() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let second = session_path("second");
+        let talk = granted("talk", "LOGO+q");
+
+        // `second` asked first and the dialogue went up for it.
+        let (reply, answer) = async_channel::bounded(1);
+        state.pending_shortcuts = Some((second.clone(), "obs".to_owned()));
+        state.picker = Some(crate::screencast::Picker {
+            id: 9,
+            sources: Vec::new(),
+            selected: 0,
+            restore: 0,
+            devices: 0,
+            shortcuts: vec![talk.clone()],
+            app: "obs".to_owned(),
+            reply: crate::screencast::Reply::Shortcuts(reply),
+            timeout_token: None,
+        });
+
+        // Meanwhile `first` took the same chord through the remembered
+        // fast path, which never raises a picker.
+        state.grant_shortcuts(&first, "discord", std::slice::from_ref(&talk));
+
+        // The person confirms the dialogue that is still up.
+        state.confirm_screencast_pick();
+
+        let refused = answer
+            .try_recv()
+            .expect("the picker is answered on confirm")
+            .expect_err("nothing survived, so the answer is a refusal");
+        assert!(
+            refused.contains("could be matched"),
+            "the refusal says why: {refused}"
+        );
+        let rows: Vec<_> = state
+            .shortcuts
+            .iter()
+            .filter(|grant| grant.shortcut.keysym == talk.keysym)
+            .collect();
+        assert_eq!(rows.len(), 1, "one row for the chord, not two");
+        assert_eq!(rows[0].session, first, "the first grant is the one kept");
+        assert!(
+            !state.shortcuts_store.covers("obs", &[talk]),
+            "a chord the session never held is not remembered for it"
+        );
+    }
+
+    /// Activation after the picking session closes must not grant: the
+    /// dialogue is taken down with the session, the waiting reply is
+    /// refused, and a confirm afterwards — a late keystroke landing on
+    /// whatever picker is up next — grants nothing and remembers nothing.
+    #[test]
+    fn confirming_after_the_picking_session_closes_grants_nothing() {
+        let mut state = harness_state();
+        let session = session_path("picker");
+        let talk = granted("talk", "LOGO+q");
+
+        // The picker a Bind would raise: pending session, chords on the
+        // picker, and the reply the bus thread is waiting on.
+        let (reply, answer) = async_channel::bounded(1);
+        state.pending_shortcuts = Some((session.clone(), "discord".to_owned()));
+        state.picker = Some(crate::screencast::Picker {
+            id: 7,
+            sources: Vec::new(),
+            selected: 0,
+            restore: 0,
+            devices: 0,
+            shortcuts: vec![talk.clone()],
+            app: "discord".to_owned(),
+            reply: crate::screencast::Reply::Shortcuts(reply),
+            timeout_token: None,
+        });
+
+        // The application goes away while the person is deciding.
+        state.handle_shortcuts(crate::shortcuts::Message::Close { session });
+
+        assert!(
+            state.picker.is_none(),
+            "the dialogue comes down with its session"
+        );
+        assert!(
+            state.pending_shortcuts.is_none(),
+            "no pending request is left for a later confirm to grant"
+        );
+        assert!(
+            state.shortcuts.is_empty(),
+            "nothing was granted to a dead session"
+        );
+        let refused = answer
+            .try_recv()
+            .expect("the waiting reply is answered, not left hanging")
+            .expect_err("a closed picker is a refusal");
+        assert!(!refused.is_empty());
+
+        // A confirm arriving now — the keystroke that would have answered —
+        // grants nothing and writes nothing down.
+        state.confirm_screencast_pick();
+        assert!(state.shortcuts.is_empty());
+        assert!(
+            !state.shortcuts_store.covers("discord", &[talk]),
+            "a grant to a dead session is not remembered"
+        );
+    }
+
+    /// A second Bind while a shortcuts picker is up is refused rather than
+    /// queued behind it: overwriting `pending_shortcuts` would grant the
+    /// second session's chords when the first dialogue is confirmed.
+    #[test]
+    fn a_second_bind_is_refused_while_a_picker_is_up() {
+        let mut state = harness_state();
+        let first = session_path("first");
+        let second = session_path("second");
+
+        let (reply, _answer) = async_channel::bounded(1);
+        state.pending_shortcuts = Some((first.clone(), "discord".to_owned()));
+        state.picker = Some(crate::screencast::Picker {
+            id: 3,
+            sources: Vec::new(),
+            selected: 0,
+            restore: 0,
+            devices: 0,
+            shortcuts: vec![granted("talk", "LOGO+q")],
+            app: "discord".to_owned(),
+            reply: crate::screencast::Reply::Shortcuts(reply),
+            timeout_token: None,
+        });
+
+        let (reply2, answer2) = async_channel::bounded(1);
+        state.handle_shortcuts(crate::shortcuts::Message::Bind {
+            app_id: "obs".to_owned(),
+            session: second.clone(),
+            shortcuts: vec![crate::shortcuts::Requested {
+                id: "mute".to_owned(),
+                description: "mute".to_owned(),
+                trigger: "LOGO+m".to_owned(),
+            }],
+            reply: reply2,
+        });
+
+        let refused = answer2
+            .try_recv()
+            .expect("the second binder is answered at once")
+            .expect_err("a second bind under a live picker is a refusal");
+        assert!(refused.contains("already being chosen"), "{refused}");
+        // The first request is untouched: still pending, still the picker.
+        assert_eq!(
+            state.pending_shortcuts.as_ref().map(|(path, _)| path),
+            Some(&first)
+        );
+        assert!(state.picker.is_some());
+        assert!(state.shortcuts.is_empty(), "nothing was granted");
     }
 }
