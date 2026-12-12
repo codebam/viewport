@@ -399,7 +399,7 @@ impl ViewportState {
         test_only: bool,
     ) -> bool {
         use crate::output_management::{
-            custom_mode_size_ok, layout_coord_ok, layout_rect_ok, output_scale_ok,
+            custom_mode_size_ok, layout_coord_ok, layout_rect_ok, logical_size, output_scale_ok,
         };
         use std::collections::HashSet;
 
@@ -429,11 +429,10 @@ impl ViewportState {
             if !output_scale_ok(scale) {
                 return None;
             }
-            let size = transform
-                .transform_size(mode.size)
-                .to_f64()
-                .to_logical(scale)
-                .to_i32_ceil();
+            // `logical_size` is `Space::output_geometry`'s arithmetic named
+            // once, so the rectangle validated here is the one the layout
+            // will use — ceiling at a fractional scale, not rounding.
+            let size = logical_size(mode.size, transform, scale)?;
             Some((size.w, size.h))
         };
 
