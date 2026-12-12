@@ -1184,9 +1184,13 @@ impl ViewportState {
     ) {
         self.notifications
             .set_default_sound(crate::sound::Sound::from_config(sound_file, sound_name));
+        let limit = history.unwrap_or(crate::notification::DEFAULT_HISTORY);
+        // The bus-side claim follows the history: a limit of zero keeps
+        // nothing, so `persistence` goes with it rather than outliving the
+        // setting that turned retention off.
+        self.notifications.set_history_limit(limit);
         let before = self.notification_history.entries().len();
-        self.notification_history
-            .set_limit(history.unwrap_or(crate::notification::DEFAULT_HISTORY));
+        self.notification_history.set_limit(limit);
         if self.notification_history.entries().len() != before {
             self.publish_notification_history();
         }
