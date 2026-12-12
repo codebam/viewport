@@ -943,6 +943,7 @@ impl ViewportState {
             // in the same space as those is the whole reason nothing else has
             // to be told about it.
             magnify: self.magnified_view(output_geometry),
+            output_geometry,
             scale,
             // Nothing is locked on nearly every frame this compositor ever
             // draws, and `output.name()` allocates a `String` to ask — so the

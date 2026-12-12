@@ -309,6 +309,13 @@ pub struct Frame {
     /// this output. See [`crate::magnify`] — the short version is that this
     /// changes what is drawn and changes nothing about where the pointer is.
     pub magnify: Option<crate::magnify::View>,
+    /// This output's own rectangle in the layout, in logical coordinates.
+    ///
+    /// The rest of this frame is output-local and physical, which is what the
+    /// renderer wants. A text input's popup is not: the caret an input method
+    /// is told about is a logical surface coordinate, and the screen it has to
+    /// stay on is this rectangle. See `crate::text::text_input_popup_origin`.
+    pub output_geometry: Rectangle<i32, Logical>,
     pub scale: f64,
     /// The lock screen for this output, if the session is locked.
     ///
@@ -491,7 +498,15 @@ where
     push_cursor(&mut elements, frame, renderer, scale, effects);
 
     for layer in &frame.layers_above {
-        push_layer(&mut elements, layer, renderer, scale, capture, effects);
+        push_layer(
+            &mut elements,
+            layer,
+            renderer,
+            frame.output_geometry,
+            scale,
+            capture,
+            effects,
+        );
     }
 
     // A dialog the shell put up, above every window.
@@ -617,17 +632,28 @@ where
         use smithay::reexports::wayland_server::Resource as _;
         use smithay::wayland::seat::WaylandFocus as _;
         if let Some(surface) = window.wl_surface() {
+            let geometry = window.geometry();
             for (popup, offset) in PopupManager::popups_for_surface(&surface) {
                 // The same arithmetic Smithay uses inside
                 // `Window::render_elements`, including the window's own
                 // geometry offset — a client with shadows draws its window
                 // inside a larger surface, and a menu is anchored to the
                 // window.
-                let at = *location
-                    + (window.geometry().loc + offset - popup.geometry().loc)
+                let asked = *location
+                    + (geometry.loc + offset - popup.geometry().loc)
                         .to_f64()
                         .to_physical(scale)
                         .to_i32_round();
+                // An input method's candidate list is the one popup with no
+                // positioner: `popups_for_surface` reports the caret as its
+                // offset and `PopupKind::geometry` reports the caret again, so
+                // the arithmetic above cancels and the list lands at the
+                // window's corner — off the screen when the window's corner is
+                // near an edge. `crate::text` places it at the caret and holds
+                // it inside this output instead.
+                let at =
+                    input_method_popup_location(&popup, *location, frame.output_geometry, scale)
+                        .unwrap_or(asked);
                 // fadePopups: a popup eases in over its leaf's duration. The
                 // alpha was worked out by the frame builder, which is where
                 // the state the fade reads lives.
@@ -789,7 +815,15 @@ where
     }
 
     for layer in &frame.layers_below {
-        push_layer(&mut elements, layer, renderer, scale, capture, effects);
+        push_layer(
+            &mut elements,
+            layer,
+            renderer,
+            frame.output_geometry,
+            scale,
+            capture,
+            effects,
+        );
     }
 
     // The shell itself, under everything. Every window is a hole in it.
@@ -832,10 +866,14 @@ where
     elements
 }
 
+// The frame's own geometry joins the renderer and the frame's policy here;
+// splitting the tail into a struct would only rename the argument list.
+#[allow(clippy::too_many_arguments)]
 fn push_layer<R>(
     elements: &mut Vec<OutputElement<R>>,
     frame: &LayerFrame,
     renderer: &mut R,
+    output: Rectangle<i32, Logical>,
     scale: f64,
     capture: bool,
     effects: &mut BackgroundEffectBudget,
@@ -860,6 +898,7 @@ fn push_layer<R>(
             renderer,
             &frame.layer,
             frame.location,
+            output,
             scale,
             frame.policy.opacity.clamp(0.0, 1.0),
             frame.policy.blur,
@@ -1001,12 +1040,54 @@ where
     CropRenderElement::from_element(element, scale, crop)
 }
 
+/// Where an input method's popup goes, in this output's physical coordinates.
+///
+/// `None` for every popup with a positioner of its own, and for one whose
+/// output has no area — the caller then keeps Smithay's arithmetic, which is
+/// right for a menu and is also what an input method popup got before this
+/// existed.
+///
+/// An input method popup is positioned by the compositor: `text_input_rectangle`
+/// is the caret, already in the parent surface's own coordinates — the protocol
+/// says "surface local", so a client's geometry inset is not subtracted a second
+/// time — and the placement decision is left here. `parent_at` is where that
+/// surface is drawn, and the answer is held inside `output` by
+/// [`crate::text::text_input_popup_origin`].
+fn input_method_popup_location(
+    popup: &smithay::desktop::PopupKind,
+    parent_at: Point<i32, Physical>,
+    output: Rectangle<i32, Logical>,
+    scale: f64,
+) -> Option<Point<i32, Physical>> {
+    use smithay::backend::renderer::utils::with_renderer_surface_state;
+
+    let smithay::desktop::PopupKind::InputMethod(text_input) = popup else {
+        return None;
+    };
+    if output.size.w <= 0 || output.size.h <= 0 {
+        return None;
+    }
+    // A popup with no buffer yet has no size to hold inside the screen; the
+    // caret still does, so the list opens where the text is on the frame it
+    // arrives rather than at the window's corner and then jumping.
+    let size = with_renderer_surface_state(text_input.wl_surface(), |state| state.surface_size())
+        .flatten()
+        .unwrap_or_default();
+    let caret = text_input.text_input_rectangle();
+    let parent_origin = parent_at.to_f64().to_logical(scale).to_i32_round();
+    let caret = Rectangle::new(parent_origin + caret.loc, caret.size);
+    let at = crate::text::text_input_popup_origin(Rectangle::from_size(output.size), caret, size);
+    Some(at.to_f64().to_physical(scale).to_i32_round())
+}
+
 /// A layer surface uses the same tree as a window, plus its native popups in
 /// front. Kept local so both pieces retain background-effect requests.
+#[allow(clippy::too_many_arguments)] // Mirrors `push_layer`'s inputs plus the effect budget.
 fn layer_elements<R>(
     renderer: &mut R,
     layer: &LayerSurface,
     location: Point<i32, Physical>,
+    output: Rectangle<i32, Logical>,
     scale: f64,
     alpha: f32,
     force_blur: bool,
@@ -1023,10 +1104,14 @@ where
             .to_f64()
             .to_physical(scale)
             .to_i32_round();
+        // A layer surface's input method popup is placed the same way a
+        // toplevel's is: from the caret, inside the output.
+        let at = input_method_popup_location(&popup, location, output, scale)
+            .unwrap_or(location + offset);
         elements.extend(render_surface_tree_with_effect(
             renderer,
             popup.wl_surface(),
-            location + offset,
+            at,
             scale,
             alpha,
             Kind::Unspecified,
