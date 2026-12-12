@@ -416,6 +416,51 @@ impl ViewportState {
         });
     }
 
+    /// The page that draws the built-in lock screen is not there any more.
+    ///
+    /// Called from every place the page on screen stops being the page that
+    /// drew it: its process exited, its toplevel went away, its control
+    /// connection dropped. One entry point, so the three cannot answer
+    /// differently — and the answer is always the same three things.
+    ///
+    /// The session stays locked, and stays the shell's: `locked` and
+    /// `lock_owned_by_shell` are read and never written here. A page that
+    /// crashes, hangs or loses its socket is not a password, and the only way
+    /// out of a lock is a verdict from PAM through [`Self::unlock_session`] —
+    /// a shell that could unlock by dying would be a lock screen anything with
+    /// a signal could dismiss.
+    ///
+    /// What it drew is withdrawn, so the renderer's `shell_lock` gate
+    /// (`render_frame.rs`) falls to black rather than composing whatever that
+    /// page paints next. Both facts are needed for the fall-through this
+    /// guards: with the lock kept and the drawn record dropped, the frame is
+    /// black; with only the lock kept, the last thing the page said was that
+    /// it had drawn a lock screen, and its next frames — a desktop, after a
+    /// crash its page reloaded from — would be put on screen as one.
+    ///
+    /// And said once, naming the cause: a black screen with nothing in the log
+    /// is indistinguishable from a slow page, and the person's next move is to
+    /// hold the power button. `lock_shell_drawn` is the once — it is taken
+    /// here, so a second loss of the same lock has nothing to withdraw and
+    /// nothing new to report, and a fresh lock restarts the story.
+    pub(crate) fn lock_shell_gone(&mut self, why: &str) {
+        if !shell_owns_lock(self.locked, self.lock_owned_by_shell) {
+            // Not this compositor's lock screen: an external locker draws its
+            // own surfaces and an unlocked session has none to lose.
+            return;
+        }
+        if self.lock_shell_drawn.is_some() {
+            tracing::error!(
+                "lock: {why} while the session was locked. The session stays locked \
+                 and the screen goes black until a page draws a lock screen of its \
+                 own and says so; if none does, the way out is another VT \
+                 (Ctrl+Alt+F1..F12)."
+            );
+        }
+        self.forget_lock_screen();
+        self.needs_render = true;
+    }
+
     /// Take the built-in lock screen down.
     ///
     /// Only ever called with a verdict behind it. There is no other caller and
@@ -523,6 +568,101 @@ mod lock_power_tests {
         assert!(!lock_frame_has_landed(10, 10), "the message is not a frame");
         assert!(lock_frame_has_landed(10, 11), "the next frame is");
         assert!(lock_frame_has_landed(0, 1));
+    }
+
+    /// A lost shell screen never releases the lock.
+    ///
+    /// `lock_shell_gone` is the whole of what a shell that crashes, hangs,
+    /// drops its socket or loses its toplevel does to a lock, and the one
+    /// thing it must not do is let go: killing the shell is the obvious way
+    /// past a lock screen this compositor draws itself, so the only writer of
+    /// `locked = false` is `unlock_session`, and the only caller of that is a
+    /// verdict PAM said was right.
+    ///
+    /// A `ViewportState` cannot be built in a unit test — this file's
+    /// `every_builtin_lock_gate_asks_ownership_not_the_configured_mode` has
+    /// the same problem and answers it the same way — so the invariant is
+    /// checked against the sources it is written in.
+    #[test]
+    fn only_a_verified_password_releases_a_lock() {
+        let power = include_str!("lock_power.rs");
+        let power = power.split("#[cfg(test)]").next().unwrap_or(power);
+
+        // One assignment, in one function.
+        assert_eq!(
+            power.matches("self.locked = false;").count(),
+            1,
+            "the lock must have exactly one way out"
+        );
+        let unlock = power.find("fn unlock_session(").expect("unlock_session");
+        let unlock_body = &power[unlock..];
+        let unlock_body = &unlock_body[..unlock_body
+            .find("fn blank_screens(")
+            .expect("the end of unlock_session")];
+        assert!(
+            unlock_body.contains("self.locked = false;"),
+            "the only way out of a lock is `unlock_session`"
+        );
+        assert!(
+            unlock_body.contains("self.lock_owned_by_shell = false;"),
+            "and it takes the ownership with it"
+        );
+
+        // The loss path reads the lock and writes none of it.
+        let gone = power.find("fn lock_shell_gone(").expect("lock_shell_gone");
+        let gone_body = &power[gone..];
+        let gone_body = &gone_body[..gone_body
+            .find("fn unlock_session(")
+            .expect("the end of lock_shell_gone")];
+        assert!(
+            gone_body.contains("shell_owns_lock(self.locked, self.lock_owned_by_shell)"),
+            "the loss path must ask whose lock it is, not the configured mode"
+        );
+        assert!(
+            !gone_body.contains("self.locked ="),
+            "a shell that goes away is not a password"
+        );
+        assert!(
+            !gone_body.contains("self.lock_owned_by_shell ="),
+            "and it does not take the lock's ownership either"
+        );
+        assert!(
+            gone_body.contains("self.forget_lock_screen();"),
+            "what it drew has to be withdrawn, or a locked desk shows its next frame"
+        );
+
+        // `unlock_session` is reached from the verdict, behind its gates.
+        assert_eq!(
+            power.matches("self.unlock_session();").count(),
+            1,
+            "nothing but the verdict may unlock"
+        );
+        let verdict = power
+            .find("fn handle_lock_verdict(")
+            .expect("handle_lock_verdict");
+        let verdict_body = &power[verdict..];
+        let verdict_body = &verdict_body[..verdict_body
+            .find("fn lock_shell_gone(")
+            .expect("the end of handle_lock_verdict")];
+        assert!(
+            verdict_body.contains("if !shell_lock_message_applies("),
+            "a verdict for an older, or somebody else's, lock is dropped"
+        );
+        assert!(
+            verdict_body.contains("if verdict.ok {")
+                && verdict_body.contains("self.unlock_session();"),
+            "the accepted verdict is what unlocks"
+        );
+
+        // And the shell's own `session.unlock` cannot get there: nothing in
+        // the request path calls it, and every built-in message gate asks
+        // ownership first (see the test above).
+        let apply = include_str!("../apply.rs");
+        let apply = apply.split("#[cfg(test)]").next().unwrap_or(apply);
+        assert!(
+            !apply.contains("unlock_session("),
+            "no IPC request reaches the unlock path directly"
+        );
     }
 
     /// Every built-in-lock-screen gate asks ownership, not the configured
