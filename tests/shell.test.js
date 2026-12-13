@@ -11262,6 +11262,27 @@ if (mode === 'scrolling') {
     dialog().querySelector('.settings-hint').textContent ===
       'Saved to /home/me/.config/viewport/settings.json');
 
+  /* A runtime setter the compositor refused. `output.configure` and
+     `config.wallpaper` answer with an `error` bearing their own context;
+     drawn only in the console, a refused rotation looked applied until the
+     panel's 13 s mirror retired the Keep bar, and a refused Arrange left half
+     the desk moved with no word. The footer carries it the same way a refused
+     save already does, saying what kind of thing did not happen. */
+  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
+  emit({ type: 'error', context: 'output.configure',
+    message: 'DP-1: no such mode' });
+  const refusedChange = dialog().querySelector('.settings-hint');
+  check('a refused display change is drawn in the panel footer',
+    refusedChange?.textContent.includes('no such mode'));
+  check('and says it was not applied rather than not saved',
+    refusedChange?.textContent.startsWith('Not applied:'));
+
+  emit({ type: 'error', context: 'config.wallpaper',
+    message: 'the wallpaper could not be set' });
+  check('a refused wallpaper is drawn there too',
+    dialog().querySelector('.settings-hint')?.textContent
+      .includes('the wallpaper could not be set'));
+
   /* And a config message from anywhere — an editor saving the config file,
      another client on the socket — redraws the switches under the hand. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES,

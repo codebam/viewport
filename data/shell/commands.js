@@ -1648,10 +1648,18 @@ function dispatchViewport(message) {
 
     case 'error':
       console.error(`viewport: ${message.context}: ${message.message}`);
-      /* A refused save is not a console line: the settings panel asked for it
-         and is where somebody is looking for the answer. Other errors stay in
-         the log, as they have no surface of their own. */
-      if (message.context === 'config.save') settingsSaveFailed(message.message);
+      /* A refusal of something the panel asked for is not a console line: the
+         panel is where somebody is looking for the answer. `config.save` was
+         never written down; `output.configure` and `config.wallpaper` were
+         not applied, which used to look like success until the panel's own
+         mirror retired the Keep bar over a screen that never changed, or a
+         half-arranged desk stayed overlapped with no explanation. Other
+         errors stay in the log, as they have no surface of their own. */
+      if (message.context === 'config.save'
+          || message.context === 'output.configure'
+          || message.context === 'config.wallpaper') {
+        settingsRefused(message.context, message.message);
+      }
       break;
 
     default:
