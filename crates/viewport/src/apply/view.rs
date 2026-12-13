@@ -572,6 +572,16 @@ pub(super) fn view_layout(
             view.visible,
             view.placed,
         );
+    // The two facts a layout can change that automatic HDR decides from: where
+    // the window is — `output_covering` looks the output up under the box's
+    // centre, so a window moved onto another monitor belongs to another screen
+    // — and whether it is shown at all. `view.layout` is the path that does
+    // both: it is what re-lays a fullscreen window out after a hotplug, and it
+    // is what un-hides one after a workspace switch, without a `view.visible`
+    // of its own (see the note above). Neither asked for the re-decision, so a
+    // fullscreen HDR game whose old head went kept the SDR the release had
+    // given it, on the monitor the shell had just moved it to.
+    let moved_for_hdr = (was.0, was.6) != (view.box_, view.visible);
 
     // And say so when that is not the size the shell asked for.
     //
@@ -776,6 +786,14 @@ pub(super) fn view_layout(
     // gets no mark.
     if redraw {
         state.needs_render = true;
+    }
+
+    // And the same mark for the screen-side decision, on the facts it reads
+    // rather than all of `redraw`: a re-decision costs a connector read per
+    // output that could claim a screen, and a shell resending the same
+    // rectangle on every frame of an animation changes none of them.
+    if moved_for_hdr {
+        state.auto_hdr_pending = true;
     }
 }
 
@@ -1009,5 +1027,39 @@ mod tests {
 
         let resized = configure_size((1270, 1390), (6, 39));
         assert_ne!(first, resized, "a real resize must still be seen");
+    }
+
+    /// A layout is where the auto-HDR decision reads a window's place from —
+    /// `output_covering` finds the output under the box's centre — and it is
+    /// also what un-hides a window, since the shell shows one back up by
+    /// laying it out. Neither asked for a re-decision, so after a hotplug the
+    /// shell re-laid a fullscreen HDR game onto the surviving monitor and
+    /// nothing switched it: the dead head's record had been released, and no
+    /// `view.visible` or `view.fullscreen` followed to mark the move.
+    ///
+    /// The function cannot be driven from a test — it needs a `ViewportState`
+    /// — so its shape is pinned on the source, as the auto-HDR decision test
+    /// pins `sync_auto_hdr`: the mark, and the two facts it is made on.
+    #[test]
+    fn a_layout_that_moves_or_shows_a_window_asks_for_the_hdr_re_decision() {
+        let source = include_str!("view.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub(super) fn view_layout(")
+            .expect("view_layout in view.rs");
+        let rest = &source[start..];
+        let end = rest.find("\npub fn focus_view").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("state.auto_hdr_pending = true;"),
+            "a layout that moves a fullscreen window onto another monitor has to ask \
+             whether a screen should follow it into HDR"
+        );
+        assert!(
+            body.contains("(was.0, was.6) != (view.box_, view.visible)"),
+            "the mark belongs on the box and the visibility, the facts the decision \
+             reads — not on every layout, which the shell sends sixty times a second \
+             during an animation"
+        );
     }
 }

@@ -347,6 +347,16 @@ impl ViewportState {
             self.needs_render = true;
         }
         self.auto_hdr.remove(name);
+        // The head's record goes with the head, and that record was the whole
+        // of what stopped the switch being made again — but for a screen, not
+        // for a window. A fullscreen HDR window that was on it is still
+        // fullscreen, and the shell is about to lay it out on whichever
+        // monitor takes the place: anonymously, without a `view.visible` and
+        // without a `view.fullscreen`, so this is the last turn that knows
+        // anything moved. Ask the loop whether a screen should follow it
+        // into HDR; the layout that settles it asks again only if it lands on
+        // a different box (see `view_layout`).
+        self.auto_hdr_pending = true;
         // And the policy a client pinned on that panel. The per-head VRR mode
         // is a statement about the display that was on the connector, not
         // about the connector: the settings that legitimately outlive an
@@ -1244,6 +1254,34 @@ mod output_mode_tests {
             body.contains("self.output_vrr_wanted.remove(name)")
                 && body.contains("self.output_vrr_effective.remove(name)"),
             "output_removed must drop the VRR bookkeeping for the name too"
+        );
+    }
+
+    /// Removing a head drops its auto-HDR record, and that record was the only
+    /// thing that kept the switch from being made again — for a screen. A
+    /// fullscreen HDR window the head was showing is still fullscreen, and the
+    /// shell re-lays it onto whichever monitor takes the place, with no
+    /// `view.visible` and no `view.fullscreen` to mark the move. Dropping the
+    /// entry without arming the re-decision left it in SDR on the new monitor
+    /// for good, so the removal asks for the same turn the layout does.
+    #[test]
+    fn head_removal_asks_for_the_hdr_re_decision_it_invalidated() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn output_removed(")
+            .expect("output_removed in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("self.auto_hdr.remove(name);"),
+            "the dead head's record still goes with it"
+        );
+        assert!(
+            body.contains("self.auto_hdr_pending = true;"),
+            "a head going takes the record of the switch made for it, so the \
+             fullscreen window it was showing has to be re-decided"
         );
     }
 
