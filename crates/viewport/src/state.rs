@@ -3504,7 +3504,7 @@ impl ViewportState {
         if !self.idle_settings.wanted() {
             return;
         }
-        let elapsed = self.idle.since.elapsed();
+        let elapsed = self.idle.elapsed();
         // The idle dim: ramp the brightness down across the idle window so the
         // panel spends it at falling drive rather than full-then-off. Applied
         // every tick while the policy is on; any input resets it to 1.0.
