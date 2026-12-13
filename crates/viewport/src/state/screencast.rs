@@ -1008,6 +1008,14 @@ impl ViewportState {
 
         // Both taken out for the duration: compositing needs the whole state,
         // and the stream being drawn into is part of it.
+        // What each frame says about itself. Nothing, today: every composite
+        // below draws the whole picture into a buffer it has not drawn into
+        // before, so there is no part of it that is *not* new and no region
+        // that could be named honestly. A stream told nothing sends the whole
+        // frame as its damage — the reading that repaints everything — which is
+        // what a consumer does with a frame it was told nothing about anyway.
+        // See `screencast::stream::write_damage`.
+        let damaged: &[smithay::utils::Rectangle<i32, smithay::utils::Physical>] = &[];
         let mut casts = std::mem::take(&mut self.casts);
         let pipewire = self.pipewire.take();
         if let Some(pipewire) = pipewire.as_ref() {
@@ -1023,7 +1031,7 @@ impl ViewportState {
                             None => continue,
                         };
                         cast.stream
-                            .with_target(size, &pipewire.thread_loop, |target| {
+                            .with_target(size, damaged, &pipewire.thread_loop, |target| {
                                 // The cursor is drawn in: this is a picture of
                                 // a screen rather than a screenshot of one, and
                                 // a share without a pointer is hard to follow.
@@ -1049,7 +1057,7 @@ impl ViewportState {
                         };
                         let size = (geometry.size.w, geometry.size.h).into();
                         cast.stream
-                            .with_target(size, &pipewire.thread_loop, |target| {
+                            .with_target(size, damaged, &pipewire.thread_loop, |target| {
                                 self.render_window_into(id, target.clone(), renderer)
                                     .map_err(|e| e.to_string())
                             });
@@ -1061,7 +1069,7 @@ impl ViewportState {
                             continue;
                         };
                         cast.stream
-                            .with_target(size, &pipewire.thread_loop, |target| {
+                            .with_target(size, damaged, &pipewire.thread_loop, |target| {
                                 self.render_desk_into(target.clone(), renderer)
                                     .map_err(|e| e.to_string())
                             });
@@ -1112,7 +1120,11 @@ impl ViewportState {
         for (cast, target) in casts.iter_mut().zip(targets.iter()) {
             let feed = !cast.stream.uses_dmabuf() && target.as_ref().is_some_and(&matches);
             if feed {
-                cast.stream.push(pixels, size, &pipewire.thread_loop);
+                // Every pixel of this frame is new: the readback composited the
+                // whole region into a buffer that held something else before
+                // it, and there is no smaller set of rectangles that would be
+                // true. An empty hint is the whole frame — see `draw_into_casts`.
+                cast.stream.push(pixels, size, &[], &pipewire.thread_loop);
             }
         }
     }

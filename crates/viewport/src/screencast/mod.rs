@@ -14,6 +14,10 @@ pub mod stream;
 
 pub mod portal;
 
+// What changed in a frame, as the frame's metadata says it. Beside the stream
+// because it is the stream's to send — see `stream::write_damage`.
+pub mod damage;
+
 // The other interface served on the same bus name, out of the same session
 // table: the screen share plus the input that drives it. It lives here rather
 // than beside it because it is not a second portal so much as the same one
