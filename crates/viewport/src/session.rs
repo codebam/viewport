@@ -8,11 +8,12 @@
 // hands the text back unread.
 //
 // Unread, but not unchecked. The layout model belongs to the shell, so
-// nothing here parses it into its parts, but a *complete JSON object* is the
-// one thing every version of that format has in common and the one thing a
-// half-finished write cannot fake. [`check_layout`] is the boundary: a blob
-// that is not one is never written over a good layout and is never handed
-// back as one.
+// nothing here parses it into its parts, but the shape the restore path reads
+// off the top level — a `version` of 1 and a `workspaces` object — is the one
+// thing every version of that format has in common and the one thing a
+// half-finished write or a page that never built a layout cannot fake.
+// [`check_layout`] is the boundary: a blob that is not one is never written
+// over a good layout and is never handed back as one.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -108,9 +109,13 @@ fn create_state_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// The one layout version the shell restores: `data/shell/session.js` returns
+/// from `restoreSessionImpl` unless the top-level `version` is this.
+const LAYOUT_VERSION: u64 = 1;
+
 /// Whether a blob is a layout the shell could restore.
 ///
-/// Three refusals, and each one is a desktop that would otherwise come back
+/// Four refusals, and each one is a desktop that would otherwise come back
 /// empty with the previous arrangement already overwritten:
 ///
 ///   * empty — a client that had nothing to say, or a page torn down before
@@ -121,6 +126,15 @@ fn create_state_dir(dir: &Path) -> std::io::Result<()> {
 ///   * JSON that is not an object — `null`, `[]`, `"layout"`. The restore
 ///     path reads `version` and `workspaces` off the top level, so anything
 ///     else is a document from something that is not this format.
+///   * an object without the top-level keys the restore path reads — `{}`, a
+///     `version` other than [`LAYOUT_VERSION`], or a `workspaces` that is not
+///     an object. `data/shell/session.js` returns unless `version` is `1` and
+///     takes its trees from `saved.workspaces`, so `session.save --state
+///     '{}'` — a page that serialised the wrong thing, or a script — wrote
+///     over a good layout with a document the shell restores as nothing: the
+///     file kept its bytes and the desktop came back empty, which is the loss
+///     the two refusals above already exist to prevent. `{}` in particular is
+///     the shape a client that never built a layout sends.
 ///
 /// What it does *not* do is look inside. Keys this version has never heard of
 /// are the next version's, and they survive a rewrite untouched because the
@@ -129,10 +143,26 @@ fn check_layout(state: &str) -> Result<(), String> {
     if state.trim().is_empty() {
         return Err("the state is empty".to_owned());
     }
-    match serde_json::from_str::<serde_json::Value>(state) {
-        Ok(serde_json::Value::Object(_)) => Ok(()),
-        Ok(_) => Err("the state is not a JSON object".to_owned()),
-        Err(e) => Err(format!("the state is not complete JSON: {e}")),
+    let layout = match serde_json::from_str::<serde_json::Value>(state) {
+        Ok(layout) => layout,
+        Err(e) => return Err(format!("the state is not complete JSON: {e}")),
+    };
+    let serde_json::Value::Object(layout) = layout else {
+        return Err("the state is not a JSON object".to_owned());
+    };
+    match layout.get("version") {
+        Some(serde_json::Value::Number(version)) if version.as_u64() == Some(LAYOUT_VERSION) => {}
+        Some(_) => {
+            return Err(format!(
+                "the state's version is not {LAYOUT_VERSION}, the only one the shell restores"
+            ))
+        }
+        None => return Err("the state has no version".to_owned()),
+    }
+    match layout.get("workspaces") {
+        Some(serde_json::Value::Object(_)) => Ok(()),
+        Some(_) => Err("the state's workspaces is not a JSON object".to_owned()),
+        None => Err("the state has no workspaces".to_owned()),
     }
 }
 
@@ -709,7 +739,7 @@ mod tests {
     fn a_stale_temp_from_a_dead_save_is_replaced_not_appended_to() {
         let dir = scratch_dir("stale-temp");
         let path = dir.join("session.json");
-        save_at(&path, r#"{"version":1}"#).expect("a session");
+        save_at(&path, r#"{"version":1,"workspaces":{}}"#).expect("a session");
 
         let temp = temp_path(&path);
         std::fs::write(
@@ -736,12 +766,12 @@ mod tests {
     fn a_session_past_the_cap_is_refused_without_touching_the_stored_one() {
         let dir = scratch_dir("cap");
         let path = dir.join("session.json");
-        save_at(&path, r#"{"version":1}"#).expect("a session");
+        save_at(&path, r#"{"version":1,"workspaces":{}}"#).expect("a session");
 
         let oversized = "x".repeat(MAX_SESSION_BYTES + 1);
         let err = save_at(&path, &oversized).expect_err("a layout past the cap");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(load_at(&path), r#"{"version":1}"#);
+        assert_eq!(load_at(&path), r#"{"version":1,"workspaces":{}}"#);
         assert!(!temp_path(&path).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -873,6 +903,48 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&file).expect("the previous layout"),
             LAYOUT
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A JSON object is not yet a layout. The restore path reads `version` and
+    /// `workspaces` off the top level and restores only a document whose
+    /// `version` is `1` with an object under `workspaces`
+    /// (`data/shell/session.js`), so saving anything else over a good layout
+    /// loses the arrangement exactly as saving an empty blob does — `{}` is the
+    /// shape a client that never built a layout sends.
+    #[test]
+    fn session_recovery_refuses_a_document_without_the_keys_the_restore_reads() {
+        let dir = scratch("no-restore-keys");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        for blob in [
+            "{}",
+            r#"{"version":1}"#,
+            r#"{"workspaces":{}}"#,
+            r#"{"version":1,"workspaces":[]}"#,
+            r#"{"version":1,"workspaces":"all"}"#,
+            r#"{"version":2,"workspaces":{}}"#,
+            r#"{"version":"1","workspaces":{}}"#,
+            r#"{"layout":"tiling","workspaces":{}}"#,
+        ] {
+            let err = save_at(&file, blob).expect_err(blob);
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{blob} is not a layout the restore path could read"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the previous layout"),
+            LAYOUT,
+            "the last good layout survives a refused save"
+        );
+        assert!(
+            !temp_path(&file).exists(),
+            "a refused save leaves no temp behind"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

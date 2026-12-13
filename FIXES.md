@@ -1063,3 +1063,17 @@ against a real client. Base `e1b95a6d`.
   `handlers::selection::tests::a_paste_is_served_the_live_offers_text`: the
   first two fail on the unmodified logic (`left: None, right: Some("older")` —
   the offer had nothing of its own left to serve) and pass on the fix.
+
+- [x] **98. A layout with none of the keys the restore path reads replaced a
+  good one.** `session::check_layout` accepted any JSON object, so
+  `viewport msg session.save --state '{}'` — a page that serialised the wrong
+  thing, or a script — wrote over the stored layout with a document
+  `data/shell/session.js` restores as nothing: `restoreSessionImpl` returns
+  unless the top-level `version` is `1` and takes its trees from
+  `saved.workspaces`. The file kept its bytes and the desktop came back empty,
+  which is the loss the empty and truncated refusals beside it already exist to
+  prevent. `check_layout` now requires a top-level `version` of `1` and a
+  `workspaces` object; the rest of the document is still not looked into, so
+  unknown keys survive a rewrite untouched. Pinned by
+  `session::tests::session_recovery_refuses_a_document_without_the_keys_the_restore_reads`,
+  which fails on the unmodified check (`{}` saved) and passes on the fix.

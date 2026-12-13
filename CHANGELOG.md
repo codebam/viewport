@@ -26,6 +26,13 @@ to summarise rather than to duplicate.
   Smithay refuses because the earlier one is still unanswered now keeps the
   window watched too, which is what makes a quiet window asked about again on a
   later round rather than silently dropped from the watchdog.
+- `session.save` refuses a layout the shell could not restore. `check_layout`
+  accepted any JSON object, so a client that sent `{}` — a page that never
+  built a layout, or a script — replaced a good layout with a document the
+  shell restores as nothing: `data/shell/session.js` returns unless the
+  top-level `version` is `1` and reads its trees from `workspaces`. Both keys
+  are now required, and the previous layout is kept otherwise. Keys this
+  version has never heard of are still stored byte for byte.
 - `viewport msg` fails when the compositor never confirms the message was taken,
   instead of exiting 0. A message nothing answers is followed by a synthetic
   `viewport.msg.barrier` — a type no build dispatches, refused before dispatch on
