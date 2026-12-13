@@ -292,7 +292,7 @@ impl ViewportState {
     ///
     /// Sorted so a page replaying several dialogs gets them in a stable order.
     pub fn replay_anr(&mut self) {
-        let mut flagged: Vec<u32> = self.anr_flagged.iter().copied().collect();
+        let mut flagged: Vec<u32> = self.anr_flagged.keys().copied().collect();
         flagged.sort_unstable();
         for id in flagged {
             self.notify_anr(id);
