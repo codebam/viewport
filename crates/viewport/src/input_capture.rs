@@ -1091,7 +1091,19 @@ impl crate::state::ViewportState {
         {
             self.deactivate_input_capture();
         }
-        self.input_capture_connections.live.remove(session);
+        if let Some(live) = self.input_capture_connections.live.remove(session) {
+            // The source owns the EI socket and its callback is bound to this
+            // session path, so leaving it in the loop keeps the fd open and
+            // lets the dead connection's events be dispatched into whatever
+            // `live` entry a reconnect for the same path creates next. Every
+            // teardown funnels through here — the flush failures in
+            // `deactivate_input_capture`, the input path, the modifier prime and
+            // the modifier broadcast — so the removal belongs here, next to
+            // `revoke_input_capture`'s and `connect_input_capture_eis`'s.
+            // From the source's own callback calloop has already scheduled the
+            // removal itself; removing it again is a no-op.
+            self.loop_handle.remove(live.token);
+        }
         // Whatever press the dead session was holding will never get its
         // release from the device that made it, and a suppression left behind
         // is not scoped to that device: it is keyed by keycode, so the *next*
@@ -2890,6 +2902,63 @@ mod tests {
             state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
             CaptureRoute::Local
         );
+    }
+
+    /// A teardown has to take the EI source with it, whatever route reached
+    /// it. The source owns the socket: a teardown that only drops the `live`
+    /// entry leaves the fd open in the loop, and the source's callback still
+    /// carries the dead session's path — so a reconnect for that path would
+    /// dispatch the old connection's events into the new entry.
+    #[test]
+    fn a_disconnect_removes_the_ei_source_from_the_loop() {
+        let mut state = test_state();
+        let session = test_session();
+        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
+            .sessions
+            .insert(
+                session.clone(),
+                Session {
+                    generation: 1,
+                    app_id: "org.example.App".into(),
+                    started: true,
+                    capabilities: SUPPORTED_CAPABILITIES,
+                    enabled: true,
+                    eis: true,
+                    barriers: Vec::new(),
+                },
+            );
+        let (compositor, mut client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        state.connect_input_capture_eis(session.clone(), 1, compositor, SUPPORTED_CAPABILITIES);
+        assert!(state.input_capture_connections.live.contains_key(&session));
+
+        client.set_nonblocking(true).expect("nonblocking");
+        assert!(
+            !ei_peer_closed(&mut client),
+            "the socket is open while the session lives"
+        );
+
+        state.input_capture_disconnected(&session);
+
+        assert!(!state.input_capture_connections.live.contains_key(&session));
+        assert!(
+            ei_peer_closed(&mut client),
+            "the source left the loop, so the dead session's socket is closed"
+        );
+    }
+
+    /// Drains a non-blocking EI socket and reports whether the peer closed it.
+    /// `false` means the fd is still open and merely idle — the source that
+    /// owns it is still sitting in the loop.
+    fn ei_peer_closed(socket: &mut std::os::unix::net::UnixStream) -> bool {
+        let mut buf = [0u8; 64];
+        loop {
+            match std::io::Read::read(socket, &mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                Err(e) => panic!("read from the EI peer failed: {e}"),
+            }
+        }
     }
 
     #[test]
