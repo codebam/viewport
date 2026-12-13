@@ -505,11 +505,10 @@ pub fn device_feedback(
 
     let formats: Vec<_> =
         crate::with_gpu!(renderer, |r| r.dmabuf_formats().iter().copied().collect());
-    if formats.is_empty() {
-        return None;
-    }
-    let node = render_node.dev_id();
-    match smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(node, formats).build() {
+    // The table is the renderer's own list, so `None` here is a renderer that
+    // samples nothing — a global naming no format is worse than none.
+    let table = crate::handlers::dmabuf::Table::for_device(render_node.dev_id(), &formats)?;
+    match table.build() {
         Ok(feedback) => Some(feedback),
         Err(e) => {
             tracing::warn!("{render_node:?}: no per-surface dmabuf feedback ({e})");
@@ -538,34 +537,18 @@ pub(super) fn output_feedback(
     render_formats: &[smithay::backend::allocator::Format],
     plane_formats: &smithay::backend::allocator::format::FormatSet,
 ) -> Option<smithay::wayland::dmabuf::DmabufFeedback> {
-    use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
+    use smithay::backend::allocator::Format;
 
-    if render_formats.is_empty() {
-        return None;
-    }
-    let scanout: Vec<_> = plane_formats
-        .iter()
-        .filter(|format| render_formats.contains(format))
-        .copied()
-        .collect();
-
-    let builder = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
+    // The plane's own order is a preference order and is kept; the table drops
+    // whatever the renderer cannot sample and collapses repeats.
+    let plane: Vec<Format> = plane_formats.iter().copied().collect();
+    let table = crate::handlers::dmabuf::Table::for_output(
         render_node.dev_id(),
-        render_formats.to_vec(),
-    );
-    let builder = if scanout.is_empty() {
-        builder
-    } else {
-        builder.add_preference_tranche(
-            device_node.dev_id(),
-            TrancheFlags::Scanout,
-            scanout,
-            // Every protocol version: the tranche is useful to anything that
-            // understands feedback at all.
-            0..=u32::MAX,
-        )
-    };
-    match builder.build() {
+        render_formats,
+        device_node.dev_id(),
+        &plane,
+    )?;
+    match table.build() {
         Ok(feedback) => Some(feedback),
         Err(e) => {
             tracing::warn!("{device_node:?}: no per-output dmabuf feedback ({e})");

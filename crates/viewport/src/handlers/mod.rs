@@ -7,7 +7,7 @@
 
 mod capture;
 pub(crate) mod compositor;
-mod dmabuf;
+pub(crate) mod dmabuf;
 mod drm_lease;
 mod pointer;
 mod selection;

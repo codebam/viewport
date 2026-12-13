@@ -716,8 +716,6 @@ impl ViewportState {
         render_node: Option<u64>,
         formats: Vec<smithay::backend::allocator::Format>,
     ) {
-        use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
-
         if formats.is_empty() {
             tracing::warn!("the renderer imports no dmabuf format; not advertising linux-dmabuf");
             return;
@@ -727,8 +725,18 @@ impl ViewportState {
             return;
         };
 
+        // The table for a device with no per-output answer: this global's
+        // default feedback, and the one a surface on an output whose plane
+        // formats could not be read falls back to. See
+        // [`crate::handlers::dmabuf::Table`].
         let count = formats.len();
-        match DmabufFeedbackBuilder::new(node, formats).build() {
+        let Some(table) = crate::handlers::dmabuf::Table::for_device(node, &formats) else {
+            // Unreachable past the check above, which is the only list
+            // `for_device` refuses. Advertising nothing would be worse than
+            // returning.
+            return;
+        };
+        match table.build() {
             Ok(feedback) => {
                 self.dmabuf_state
                     .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
