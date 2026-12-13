@@ -1216,15 +1216,41 @@ mod tests {
     }
 
     #[test]
-    fn the_render_path_asks_for_the_frame_after_the_one_it_drew() {
+    fn a_presented_frame_asks_for_the_frame_after_the_one_it_drew() {
         // A themed cursor makes no damage of its own — nothing commits, nothing
         // moves — so without this the desktop stopped rendering and a spinner
-        // froze until some unrelated input forced a frame. The render path is
-        // where the delay is known, so it is where the next frame is asked for.
+        // froze until some unrelated input forced a frame. The delay is
+        // resolved where the theme's timeline is read, but it rides on the
+        // frame and is armed by the backend that presents it: a screencopy
+        // builds that same frame and shows nothing, so arming it while the
+        // frame was built had a screenshot driving the desktop's animation.
         let render = include_str!("state/render_frame.rs");
         assert!(
-            render.contains("self.arm_cursor_frame(step.next)"),
-            "drawing an animated cursor must schedule the frame that replaces it"
+            render.contains("step.next"),
+            "drawing an animated cursor must carry the delay for the frame that replaces it"
+        );
+        assert!(
+            include_str!("render.rs").contains("pub cursor_deadline: Option<std::time::Duration>"),
+            "the deadline must ride on the frame, not be applied while it is built"
+        );
+        assert!(
+            !render.contains("arm_cursor_frame"),
+            "building a frame must not arm presentation timing — a screencopy builds one too"
+        );
+        assert!(
+            !include_str!("state/capture.rs").contains("arm_cursor_frame"),
+            "a screencopy must not start the desktop's cursor animation"
+        );
+
+        // And the two backends that put a frame on a display are where it is
+        // armed, from the deadline the frame carried.
+        assert!(
+            include_str!("udev.rs").contains("arm_cursor_frame(cursor_deadline)"),
+            "the DRM backend presents frames, so it must arm the next cursor frame"
+        );
+        assert!(
+            include_str!("winit.rs").contains("arm_cursor_frame(cursor_deadline)"),
+            "the nested backend presents frames, so it must arm the next cursor frame"
         );
 
         // And the tick has to stop when the pointer is off the screen, or a

@@ -2679,6 +2679,10 @@ impl ViewportState {
             }
         }
         let elements = crate::render::build(&frame, renderer);
+        // The cursor theme's delay for the frame after this one. Carried by the
+        // frame; armed below only when this pass actually queues it for the
+        // screen, because presenting it is what makes the next frame due.
+        let cursor_deadline = frame.cursor_deadline;
 
         // Which views this pass carries. A submitted frame is the only proof a
         // window reached the screen, and it is what `settle_undrawn_views` is
@@ -2878,6 +2882,13 @@ impl ViewportState {
                         surface.drawn = true;
                         tracing::info!("{}: first frame queued", output.name());
                     }
+                    // The theme's delay for the frame that replaces the one
+                    // just queued, now that there is one on its way to the
+                    // screen. Armed here rather than where the cursor image was
+                    // chosen: a screencopy builds the same frame and shows
+                    // nothing, so arming there let a screenshot drive the
+                    // desktop's animation.
+                    self.arm_cursor_frame(cursor_deadline);
                 }
             }
             // Nothing changed, so nothing is submitted — and with no frame

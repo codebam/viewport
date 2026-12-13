@@ -305,6 +305,14 @@ pub struct Frame {
     /// rectangle rather than in a list of its own so the two cannot come apart.
     pub overlay: Vec<OverlayElement>,
     pub cursor: Cursor,
+    /// The delay the cursor theme asked for before the frame that replaces the
+    /// one drawn here, when that pointer image is animated.
+    ///
+    /// Carried on the frame rather than applied while it is built: a frame is
+    /// built for a screencopy or a portal capture as well as for a screen, and
+    /// a capture must not start the desktop's animation. Only a backend that
+    /// actually hands the frame to a display arms this.
+    pub cursor_deadline: Option<std::time::Duration>,
     /// The magnified region, when the magnifier is on and the pointer is on
     /// this output. See [`crate::magnify`] — the short version is that this
     /// changes what is drawn and changes nothing about where the pointer is.

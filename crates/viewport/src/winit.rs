@@ -254,6 +254,11 @@ pub fn init(
                 #[cfg(feature = "wpe")]
                 state.import_shell_frame();
                 let mut frame = state.frame_for(&output);
+                // The cursor theme's delay for the frame after this one. Armed
+                // only after the submit below, because presenting is what makes
+                // it due — a screencopy builds the same frame and shows
+                // nothing.
+                let cursor_deadline = frame.cursor_deadline;
                 // Not an unwrap. This is the development backend, and the thing
                 // that takes the context away — a driver reset, a mesa crash,
                 // the host compositor going out from under the window — is the
@@ -399,6 +404,11 @@ pub fn init(
                 }
                 if let Err(e) = backend.submit(Some(&[damage])) {
                     tracing::error!("submit failed: {e}");
+                } else {
+                    // The frame is on the host's window, so the next cursor
+                    // frame is due when the theme says. A themed cursor makes
+                    // no damage of its own, so nothing else would ask.
+                    state.arm_cursor_frame(cursor_deadline);
                 }
 
                 // The frame is on the host's screen, near enough. Say so.

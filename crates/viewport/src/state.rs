@@ -3620,14 +3620,18 @@ impl ViewportState {
     /// has no client committing and makes no damage, and on a still desktop the
     /// desktop simply stopped rendering. A spinner therefore sat frozen until
     /// some unrelated input forced a frame, and then jumped several frames at
-    /// once. Called from the render path with the delay the timeline gave for
-    /// the frame it just drew.
+    /// once.
+    ///
+    /// Called by a backend after the frame it built is on its way to a display,
+    /// with [`crate::render::Frame::cursor_deadline`]. Never from the frame
+    /// builder itself: a screencopy builds the same frame and shows nothing, so
+    /// arming there had a screenshot drive the desktop's animation.
     ///
     /// Never sooner than one refresh: the delay is what the theme asked for,
     /// but a frame cannot be shown sooner than the screen can present it, and a
     /// theme with a 1ms delay would otherwise have the compositor build frames
     /// it throws away.
-    fn arm_cursor_frame(&mut self, next: Option<std::time::Duration>) {
+    pub(crate) fn arm_cursor_frame(&mut self, next: Option<std::time::Duration>) {
         let Some(next) = next else {
             // A still cursor: one frame, or a theme that shipped no timing
             // data. Nothing is due and nothing should be scheduled.
@@ -3641,9 +3645,10 @@ impl ViewportState {
     ///
     /// The image itself is selected in the render path from the time the frame
     /// is built, so there is no frame counter to keep here — this only has to
-    /// make sure a frame gets built, and the one it builds arms the next
-    /// deadline. A pointer that went away in the meantime draws nothing and
-    /// schedules nothing, which is what stops the animation.
+    /// make sure a frame gets built, and the backend that presents it arms the
+    /// next deadline from the frame it handed to the display. A pointer that
+    /// went away in the meantime draws nothing and schedules nothing, which is
+    /// what stops the animation.
     fn cursor_frame_tick(&mut self) {
         if self.cursor_hide.hidden() {
             return;
