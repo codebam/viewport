@@ -2464,11 +2464,7 @@ impl ViewportState {
         // one — the honest result of that renderer not having the transforms.
         if let Gpu::Vulkan(renderer) = &mut gpu {
             let description = if udev.surface(id).map(|surface| surface.hdr).unwrap_or(false) {
-                viewport_vulkan::color::Description {
-                    primaries: viewport_vulkan::color::Primaries::BT2020,
-                    transfer: viewport_vulkan::color::TransferFunction::Pq,
-                    reference_luminance: 203.0,
-                }
+                crate::hdr::HDR_DESCRIPTION
             } else {
                 viewport_vulkan::color::Description::default()
             };
