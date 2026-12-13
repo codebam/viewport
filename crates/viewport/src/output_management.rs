@@ -18,6 +18,7 @@
 // a layout that no longer exists, which is exactly what happens when a monitor
 // is unplugged while its settings dialogue is open.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::state::trusted_native;
@@ -1270,6 +1271,283 @@ pub(crate) fn custom_mode_ok(width: i32, height: i32, refresh: i32) -> bool {
             .is_some_and(|pixels| pixels <= MAX_MODE_PIXELS)
 }
 
+/// What [`validate_output_configuration`] needs to know about one output.
+///
+/// The rule is about numbers — rectangles, scales, the modes a connector
+/// offers — but every one of those lives behind a Smithay `Output` or a
+/// `ViewportState`, so for as long as the checks sat in
+/// `ViewportState::apply_output_configuration` they could only be checked by
+/// matching the text of the function that contained them. Read once into these
+/// facts, the rule takes data in and gives an answer out, which is a thing a
+/// test can drive.
+#[derive(Debug, Clone)]
+pub(crate) struct HeadFacts {
+    /// The name a configuration names the head by.
+    pub name: String,
+    /// Whether the head is switched on. A switched-off head keeps its CRTC and
+    /// its modes but has no rectangle in the layout.
+    pub enabled: bool,
+    /// A mirror sink: it shows another head's mode, so it has no rectangle and
+    /// no independent position. It is still a screen that is scanning out, so
+    /// it counts towards the session staying lit.
+    pub mirrored: bool,
+    /// Where an enabled head sits in the logical layout, out of `Space`'s
+    /// geometry. Unused for a disabled head, which has no rectangle.
+    pub position: Point<i32, Logical>,
+    /// The modes the display advertises, in `Output::modes()` order.
+    pub modes: Vec<OutputMode>,
+    pub current_mode: Option<OutputMode>,
+    pub current_transform: Transform,
+    pub current_scale: f64,
+}
+
+impl HeadFacts {
+    /// Read the facts off a live output.
+    pub(crate) fn read(
+        output: &Output,
+        enabled: bool,
+        mirrored: bool,
+        position: Point<i32, Logical>,
+    ) -> Self {
+        Self {
+            name: output.name(),
+            enabled,
+            mirrored,
+            position,
+            modes: output.modes(),
+            current_mode: output.current_mode(),
+            current_transform: output.current_transform(),
+            current_scale: output.current_scale().fractional_scale(),
+        }
+    }
+}
+
+/// Whether a client's configuration may be carried out, decided from the
+/// heads' current facts alone.
+///
+/// Everything is validated before anything is changed: a configuration is one
+/// operation to the client that sent it, and half of it applied is a layout
+/// nobody asked for — the monitor moved and the resolution refused.
+///
+/// `heads` is every output the compositor knows
+/// (`ViewportState::physical_outputs`), of which only the enabled, non-mirror
+/// ones are rectangles in the layout. A change may name any of them, including
+/// one that is switched off: that is how a head comes back. `remembered` is
+/// where a head that is off will be put back when it comes on without naming a
+/// position. `hardware` is whether the head is programmed through DRM/KMS,
+/// where only a mode the connector advertises can be set — nested and headless
+/// can invent one.
+///
+/// What is judged is both each rectangle and the desk they make together: the
+/// shell paints the whole layout into one buffer, so the span the projected
+/// rectangles cover has to fit a frame the compositor can carry
+/// ([`layout_extent_ok`]) even when every coordinate in it is legal on its own.
+pub(crate) fn validate_output_configuration(
+    heads: &[HeadFacts],
+    changes: &[HeadChange],
+    remembered: &HashMap<String, crate::state::RememberedOutput>,
+    hardware: bool,
+) -> bool {
+    // Which screens are lit now, and which a configuration leaves lit. Not the
+    // advertised heads: a mirror sink is lit without being a head of its own,
+    // and turning off the source of a mirroring pair promotes the sink rather
+    // than darkening the desk — which is exactly the disable `output.configure`
+    // accepts (`has_surviving_mirror`). Counting only non-mirror heads left
+    // the one surviving screen out and the protocol refused a disable the
+    // control socket allowed.
+    let mut still_on: HashSet<String> = heads
+        .iter()
+        .filter(|head| head.enabled)
+        .map(|head| head.name.clone())
+        .collect();
+
+    // The logical size a head has, or would have, under a change. Mirrors
+    // `Space::output_geometry`: the transformed mode size divided by the
+    // scale, rounded up. The pointer clamp sums exactly this rectangle later,
+    // so these are the numbers that have to be safe.
+    let projected_size = |head: &HeadFacts, change: Option<&HeadChange>| -> Option<(i32, i32)> {
+        let mode = change
+            .and_then(|change| change.mode)
+            .or(head.current_mode)?;
+        let transform = change
+            .and_then(|change| change.transform)
+            .unwrap_or(head.current_transform);
+        let scale = change
+            .and_then(|change| change.scale)
+            .unwrap_or(head.current_scale);
+        if !output_scale_ok(scale) {
+            return None;
+        }
+        // `logical_size` is `Space::output_geometry`'s arithmetic named once,
+        // so the rectangle validated here is the one the layout will use —
+        // ceiling at a fractional scale, not rounding.
+        let size = logical_size(mode.size, transform, scale)?;
+        Some((size.w, size.h))
+    };
+
+    // Every enabled rectangle as the configuration would leave it. The
+    // combined extent is what matters: one output inside the bound can still
+    // be pushed past it by a change to another, and the pointer clamp is only
+    // safe when every rectangle is.
+    let mut projected: Vec<(String, i32, i32, i32, i32)> = Vec::new();
+    for head in heads.iter().filter(|head| head.enabled && !head.mirrored) {
+        // No mode, no `Space::output_geometry` and so nothing the pointer
+        // clamp can be given; there is no extent to validate yet.
+        let Some((width, height)) = projected_size(head, None) else {
+            continue;
+        };
+        if !layout_rect_ok(head.position.x, head.position.y, width, height) {
+            tracing::warn!(
+                "{}: the current layout is outside the accepted bound",
+                head.name
+            );
+            return false;
+        }
+        projected.push((
+            head.name.clone(),
+            head.position.x,
+            head.position.y,
+            width,
+            height,
+        ));
+    }
+
+    for change in changes {
+        let Some(head) = heads.iter().find(|head| head.name == change.name) else {
+            tracing::warn!("output configuration names {}, which is gone", change.name);
+            return false;
+        };
+        if change.enabled {
+            still_on.insert(change.name.clone());
+        } else {
+            still_on.remove(&change.name);
+            projected.retain(|entry| entry.0 != change.name);
+        }
+
+        if let Some(position) = change.position {
+            if !layout_coord_ok(position.x) || !layout_coord_ok(position.y) {
+                tracing::warn!(
+                    "{}: position ({}, {}) is outside the accepted layout",
+                    change.name,
+                    position.x,
+                    position.y
+                );
+                return false;
+            }
+        }
+
+        if let Some(mode) = change.mode {
+            if mode.size.w <= 0 || mode.size.h <= 0 {
+                return false;
+            }
+            if change.custom_mode && !custom_mode_size_ok(mode.size.w, mode.size.h) {
+                tracing::warn!(
+                    "{}: refusing custom mode {}x{}",
+                    change.name,
+                    mode.size.w,
+                    mode.size.h
+                );
+                return false;
+            }
+            // A mode the display never offered cannot be programmed on real
+            // hardware: the kernel takes a modeline from the connector's own
+            // list. Nested has no such constraint, so a custom mode is only
+            // refused where it would actually fail.
+            let known = head.modes.contains(&mode);
+            if !known && hardware {
+                tracing::warn!(
+                    "{}: {}x{}@{} is not a mode this display offers",
+                    change.name,
+                    mode.size.w,
+                    mode.size.h,
+                    mode.refresh
+                );
+                return false;
+            }
+        }
+        if change.scale.is_some_and(|scale| !output_scale_ok(scale)) {
+            return false;
+        }
+
+        if !change.enabled {
+            continue;
+        }
+
+        // A head that is on without a mode has no geometry for the layout to
+        // validate; setting one later validates it then.
+        let Some((width, height)) = projected_size(head, Some(change)) else {
+            continue;
+        };
+        let (x, y) = if let Some(position) = change.position {
+            (position.x, position.y)
+        } else if let Some(existing) = projected.iter().find(|entry| entry.0 == change.name) {
+            (existing.1, existing.2)
+        } else if let Some(remembered) = remembered.get(&change.name) {
+            // `set_output_enabled` puts a returning output back where it was
+            // remembered first; validate the position it will store.
+            (remembered.x, remembered.y)
+        } else {
+            // Otherwise it goes to the right of everything, as
+            // `set_output_enabled` does. This is i64 so a layout already at
+            // the bound is rejected rather than wrapped.
+            let x = projected
+                .iter()
+                .map(|(_, x, _, width, _)| i64::from(*x).saturating_add(i64::from(*width)))
+                .max()
+                .unwrap_or(0);
+            (i32::try_from(x).unwrap_or(i32::MAX), 0)
+        };
+        if !layout_rect_ok(x, y, width, height) {
+            tracing::warn!(
+                "{}: refusing {}x{} at ({x}, {y}), outside the accepted layout",
+                change.name,
+                width,
+                height
+            );
+            return false;
+        }
+        if let Some(existing) = projected.iter_mut().find(|entry| entry.0 == change.name) {
+            *existing = (change.name.clone(), x, y, width, height);
+        } else {
+            projected.push((change.name.clone(), x, y, width, height));
+        }
+    }
+
+    // The rectangles are each inside the pointer bound; the desk they make
+    // together is the shell's buffer, and that is one allocation. A layout
+    // spanning more than a mode's own largest edge is not a desk any GPU
+    // can paint, so it is refused here rather than left for the shell to
+    // fail to allocate — `x = 20000` beside a screen at zero asked for a
+    // 21920-pixel-wide surface while every coordinate was legal.
+    //
+    // No extent at all is not a refusal: a head that is on without a mode
+    // has no rectangle yet, and it is validated when it gets one.
+    if let Some(extent) = layout_extent(
+        projected
+            .iter()
+            .map(|(_, x, y, width, height)| (*x, *y, *width, *height)),
+    ) {
+        if !layout_extent_ok(extent) {
+            tracing::warn!(
+                "refusing a layout spanning {}x{}: larger than the largest frame the \
+                 compositor can carry",
+                extent.0,
+                extent.1
+            );
+            return false;
+        }
+    }
+
+    // A session with every screen off cannot be turned back on from inside it.
+    // Refusing is the only thing that leaves the user a way back.
+    if still_on.is_empty() {
+        tracing::warn!("refusing a configuration that would turn every output off");
+        return false;
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,6 +1688,313 @@ mod tests {
             state.configured_vrr(&output.name()),
             VrrMode::Fullscreen,
             "the revert restores the policy it snapshotted, not `always` from the bit"
+        );
+    }
+
+    // The configurations below are what `ViewportState::apply_output_configuration`
+    // used to validate inline, in a function that needs a compositor to call.
+    // The rule is now `validate_output_configuration`, which is given the heads'
+    // facts, so these exercise it directly.
+
+    /// The mode the helper heads advertise, and are driven at.
+    fn hd() -> OutputMode {
+        OutputMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        }
+    }
+
+    /// One head's facts, as `apply_output_configuration` reads them off a live
+    /// output: a 1920x1080 panel at its layout position.
+    fn head(name: &str, enabled: bool, x: i32, y: i32) -> HeadFacts {
+        HeadFacts {
+            name: name.to_owned(),
+            enabled,
+            mirrored: false,
+            position: Point::from((x, y)),
+            modes: vec![hd()],
+            current_mode: Some(hd()),
+            current_transform: Transform::Normal,
+            current_scale: 1.0,
+        }
+    }
+
+    /// A change that turns a head on and leaves its size alone.
+    fn wanting(name: &str) -> HeadChange {
+        HeadChange {
+            name: name.to_owned(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// A remembered placement for a head that is switched off.
+    fn remembered(x: i32, y: i32) -> crate::state::RememberedOutput {
+        crate::state::RememberedOutput {
+            x,
+            y,
+            transform: Transform::Normal,
+            scale: 1.0,
+            mode: None,
+        }
+    }
+
+    /// Validate against heads and no memory, as the nested backend does: a mode
+    /// the display never advertised is allowed there.
+    fn validate(heads: &[HeadFacts], changes: &[HeadChange]) -> bool {
+        validate_output_configuration(heads, changes, &HashMap::new(), false)
+    }
+
+    /// The bound the pointer clamp depends on is the rectangle's far edge, not
+    /// its origin. A head placed at a coordinate inside `MAX_LAYOUT_COORD`
+    /// whose width carries it past the bound is refused; one whose rectangle
+    /// exactly reaches the bound is not.
+    #[test]
+    fn a_configuration_that_pushes_a_far_edge_past_the_bound_is_refused() {
+        let heads = [head("DP-1", true, 0, 0)];
+        assert!(
+            validate(&heads, &[wanting("DP-1")]),
+            "a head left where it already is must be accepted"
+        );
+
+        let mut at_bound = wanting("DP-1");
+        at_bound.position = Some(Point::from((MAX_LAYOUT_COORD - 1920, 0)));
+        assert!(
+            validate(&heads, &[at_bound]),
+            "the rectangle that exactly reaches the bound is inside it"
+        );
+
+        let mut past = wanting("DP-1");
+        past.position = Some(Point::from((MAX_LAYOUT_COORD - 100, 0)));
+        assert!(
+            !validate(&heads, &[past]),
+            "a position inside the coordinate bound whose far edge is past it must be refused"
+        );
+
+        // Same for the negative edge, which the bound is symmetric about.
+        let mut past_negative = wanting("DP-1");
+        past_negative.position = Some(Point::from((-(MAX_LAYOUT_COORD - 100), 0)));
+        assert!(!validate(&heads, &[past_negative]));
+    }
+
+    /// The rules do not each stand alone: every head's current rectangle and
+    /// every change are bounded together, and a configuration is refused whole
+    /// if any part of it would land outside the layout. Turning the second
+    /// screen off is fine on its own; moving the remaining one past the bound
+    /// is refused on its own; both together are refused.
+    #[test]
+    fn a_configuration_is_judged_as_a_whole() {
+        let heads = [head("eDP-1", true, 0, 0), head("DP-1", true, 1920, 0)];
+
+        let mut off = wanting("DP-1");
+        off.enabled = false;
+        assert!(
+            validate(&heads, &[off.clone()]),
+            "one of two screens going off leaves the other on"
+        );
+
+        let mut past = wanting("eDP-1");
+        past.position = Some(Point::from((MAX_LAYOUT_COORD - 100, 0)));
+        assert!(
+            !validate(&heads, &[past.clone()]),
+            "the moved head's rectangle has to fit"
+        );
+
+        assert!(
+            !validate(&heads, &[off, past]),
+            "a configuration whose other half is outside the layout is refused whole"
+        );
+    }
+
+    /// A head that is already outside the bound is refused before any change is
+    /// read, so a client cannot move a broken layout into place one head at a
+    /// time.
+    #[test]
+    fn a_head_already_outside_the_bound_refuses_the_configuration() {
+        let heads = [
+            head("eDP-1", true, 0, 0),
+            head("DP-1", true, MAX_LAYOUT_COORD - 100, 0),
+        ];
+        assert!(
+            !validate(&heads, &[wanting("eDP-1")]),
+            "the layout as it stands has to be inside the bound before a change is judged"
+        );
+    }
+
+    /// The last screen on is the one thing a session cannot undo from inside
+    /// itself, so a configuration that would leave none is refused even though
+    /// each change in it is acceptable on its own.
+    #[test]
+    fn a_configuration_that_turns_every_output_off_is_refused() {
+        let heads = [head("eDP-1", true, 0, 0), head("DP-1", true, 1920, 0)];
+        let mut e_dp = wanting("eDP-1");
+        e_dp.enabled = false;
+        let mut dp = wanting("DP-1");
+        dp.enabled = false;
+        assert!(validate(&heads, &[e_dp.clone()]), "one of two may go");
+        assert!(
+            !validate(&heads, &[e_dp.clone(), dp]),
+            "turning off every output leaves nothing to turn one back on from"
+        );
+
+        // And a head that is off cannot come on in the same configuration that
+        // turns the only live one off, unless it really is named as coming on.
+        let heads = [head("eDP-1", true, 0, 0), head("DP-1", false, 1920, 0)];
+        assert!(!validate(&heads, &[e_dp]), "the disabled head is not live");
+        let heads = [head("eDP-1", true, 0, 0), head("DP-1", false, 0, 0)];
+        let mut e_dp = wanting("eDP-1");
+        e_dp.enabled = false;
+        assert!(
+            validate(&heads, &[e_dp.clone(), wanting("DP-1")]),
+            "a configuration that swaps which screen is on leaves one on"
+        );
+    }
+
+    /// A mirror sink has no rectangle of its own: it follows its source's mode
+    /// and position, so a stale placement cannot refuse a configuration. It is
+    /// still a screen that is scanning out, though — turning off its source
+    /// promotes it, which is why `output.configure` accepts that disable — so
+    /// it keeps the session lit.
+    #[test]
+    fn a_mirror_sink_has_no_rectangle_but_still_counts_as_a_screen() {
+        let mut sink = head("DP-2", true, MAX_LAYOUT_COORD, MAX_LAYOUT_COORD);
+        sink.mirrored = true;
+        let heads = [head("eDP-1", true, 0, 0), sink];
+
+        assert!(
+            validate(&heads, &[wanting("eDP-1")]),
+            "a sink's stale position is not in the layout, so it cannot refuse a configuration"
+        );
+
+        let mut off = wanting("eDP-1");
+        off.enabled = false;
+        assert!(
+            validate(&heads, &[off.clone()]),
+            "a sink still scanning out keeps the desk lit when its source goes off"
+        );
+
+        // Turning both off really does leave nothing lit.
+        let mut sink_off = wanting("DP-2");
+        sink_off.enabled = false;
+        assert!(
+            !validate(&heads, &[off, sink_off]),
+            "a sink that is also turned off is not a screen left on"
+        );
+    }
+
+    /// A configuration names heads by name, and a name that is not a head any
+    /// more is refused rather than skipped: the client configured a layout that
+    /// no longer exists.
+    #[test]
+    fn a_configuration_naming_an_output_that_is_gone_is_refused() {
+        let heads = [head("eDP-1", true, 0, 0)];
+        assert!(!validate(&heads, &[wanting("HDMI-A-1")]));
+    }
+
+    /// A mode the connector never advertised cannot be programmed on real
+    /// hardware; nested and headless invent modes, so the same change is
+    /// accepted there. This is the one answer that depends on the backend,
+    /// which is why the backend is an argument of the rule.
+    #[test]
+    fn a_mode_the_display_never_offered_is_refused_only_on_hardware() {
+        let heads = [head("DP-1", true, 0, 0)];
+        let mut change = wanting("DP-1");
+        change.mode = Some(OutputMode {
+            size: (2560, 1440).into(),
+            refresh: 59_000,
+        });
+        assert!(!validate_output_configuration(
+            &heads,
+            &[change.clone()],
+            &HashMap::new(),
+            true
+        ));
+        assert!(validate_output_configuration(
+            &heads,
+            &[change],
+            &HashMap::new(),
+            false
+        ));
+
+        // A mode with no area is not a mode on either backend.
+        let mut empty = wanting("DP-1");
+        empty.mode = Some(OutputMode {
+            size: (0, 1080).into(),
+            refresh: 60_000,
+        });
+        assert!(!validate(&heads, &[empty]));
+    }
+
+    /// A custom mode is a framebuffer and a modeline, so its size is bounded
+    /// whatever the backend: a size-only check belongs to the request, not to
+    /// whether a display might have offered it.
+    #[test]
+    fn a_custom_mode_larger_than_the_compositor_carries_is_refused() {
+        let heads = [head("DP-1", true, 0, 0)];
+        let mut change = wanting("DP-1");
+        change.custom_mode = true;
+        change.mode = Some(OutputMode {
+            size: (MAX_MODE_DIM + 1, 1080).into(),
+            refresh: 60_000,
+        });
+        assert!(!validate(&heads, &[change]));
+    }
+
+    /// A scale is refused before it reaches the renderer, and the projected
+    /// size refuses it as well rather than validating a rectangle that does not
+    /// exist.
+    #[test]
+    fn an_unusable_scale_in_a_change_is_refused() {
+        let heads = [head("DP-1", true, 0, 0)];
+        for bad in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            MAX_OUTPUT_SCALE + 0.5,
+        ] {
+            let mut change = wanting("DP-1");
+            change.scale = Some(bad);
+            assert!(!validate(&heads, &[change]), "scale {bad} must be refused");
+        }
+    }
+
+    /// A head coming back on without naming a position lands where it is
+    /// remembered, so that is the rectangle that has to be inside the bound —
+    /// not the placeholder the head was read with while it was off.
+    #[test]
+    fn a_returning_head_is_bounded_where_it_will_be_put_back() {
+        let heads = [head("DP-1", false, 0, 0)];
+        let mut memory = HashMap::new();
+        memory.insert("DP-1".to_owned(), remembered(MAX_LAYOUT_COORD - 100, 0));
+        assert!(
+            !validate_output_configuration(&heads, &[wanting("DP-1")], &memory, false),
+            "the remembered placement is the rectangle the layout will use"
+        );
+
+        memory.insert("DP-1".to_owned(), remembered(0, 0));
+        assert!(validate_output_configuration(
+            &heads,
+            &[wanting("DP-1")],
+            &memory,
+            false
+        ));
+    }
+
+    /// A head with no memory and no named position is appended to the right of
+    /// everything, as `set_output_enabled` places it, and that rectangle is
+    /// validated too — so the last head a full layout can no longer accept is
+    /// refused instead of being wrapped or placed off the edge.
+    #[test]
+    fn a_new_head_is_bounded_where_it_will_be_placed() {
+        let heads = [
+            head("eDP-1", true, MAX_LAYOUT_COORD - 1920, 0),
+            head("DP-1", false, 0, 0),
+        ];
+        assert!(
+            !validate(&heads, &[wanting("DP-1")]),
+            "a head appended past the bound must be refused"
         );
     }
 
