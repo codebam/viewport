@@ -460,6 +460,18 @@ impl Frontend {
     }
 }
 
+#[cfg(test)]
+impl Frontend {
+    /// Say who the frontend is, for a test with no bus to tell us.
+    ///
+    /// `owner` is learned from `NameOwnerChanged` and starts as `None`, and
+    /// both portal interfaces refuse every call while it is: a test of what a
+    /// method *does* has to be able to look like the frontend first.
+    pub(crate) fn frontend_is(&mut self, owner: &str) {
+        self.owner = Some(owner.to_owned());
+    }
+}
+
 /// The shared state, between the object on the bus and the watcher that
 /// notices a frontend arriving or disappearing.
 pub type Sessions = Arc<Mutex<Frontend>>;

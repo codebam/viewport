@@ -1827,6 +1827,14 @@ impl ViewportState {
                 self.display_handle.remove_global::<Self>(global);
             }
             self.space.unmap_output(&output);
+            // A portal screenshot request names the head it wants, and the
+            // render pass that would answer it runs only for a head that is
+            // being drawn. Answered here rather than left to the housekeeping
+            // tick: the tick closes them a second later, and until then the
+            // application waits on a screen that is already gone. After the
+            // unmap on purpose — a request that named no head is served by
+            // whichever head is still first in the space.
+            self.drop_pending_screenshots_for(&output);
             self.output_removed(&output.name());
 
             // Whatever named this screen has to stop naming it.

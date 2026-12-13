@@ -367,6 +367,11 @@ pub fn remove(state: &mut ViewportState, name: Option<&str>) -> bool {
     }
 
     state.space.unmap_output(&output);
+    // A screenshot request for this virtual output has no render pass left to
+    // answer it, so it is failed now instead of waiting out the housekeeping
+    // tick — the same answer as an unplugged monitor, see `finish_unplugged`
+    // in `udev.rs`.
+    state.drop_pending_screenshots_for(&output);
     if let Some(global) = state
         .headless
         .as_mut()
