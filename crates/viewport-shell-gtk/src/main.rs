@@ -73,6 +73,26 @@ const RETRY_WITHOUT_DMABUF: i32 = 87;
 /// WebKitWebProcess spawn storm wearing a shell as a coat.
 const DEGRADED_RELOAD_LIMIT: u32 = 5;
 
+/// How long the shell has to have stayed up for a web-process death to be
+/// read as starting a new run rather than continuing the last one.
+///
+/// Both limits above are budgets for one *run* of deaths, not for the life of
+/// the process: a desktop up for a week that has lost its web process eight
+/// times over that week is healthy, and one that loses it eight times in eight
+/// seconds is not. Without this the counters only ever climbed, so the crash
+/// limit was really "eighty-eight deaths, ever" — and 88 is what the
+/// compositor reads as a shell that gave up (`shell_client::gave_up`): it
+/// stops restarting that slot and the desktop stays blank, which is the exact
+/// failure these limits exist to avoid.
+///
+/// The same number as the compositor's `shell_client::RESTART_WINDOW`, and
+/// measured the way `restart_backoff` measures it — from the previous death,
+/// not from the start of the run — because a run that began a minute ago and
+/// has died every few seconds since is one fault, not a healthy week. Defined
+/// on both sides of the fork like the exit codes above; `crate::shell::budget`
+/// is the in-process backend's half of the same decision.
+const STABLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The first degraded reload's wait, doubled for each one after it.
 ///
 /// The same shape as the compositor's own restart backoff
@@ -179,6 +199,15 @@ enum TerminationAction {
 }
 
 /// How many times, and in which way, this run's web process has died.
+///
+/// The counters are per run, not per process lifetime: [`STABLE_WINDOW`] of
+/// the shell staying up between two deaths is what separates a week of
+/// unrelated mishaps from a fault, so a death that arrives after such a quiet
+/// spell starts the run over and both budgets come back in full.
+///
+/// Kept out of the signal handler because that is otherwise only reachable by
+/// crashing a real WebKit, and this judgement is the whole point of the
+/// handler — the same reason `load_failure_action` above is a plain function.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TerminationCounts {
     /// Deaths that count against [`WEB_PROCESS_CRASH_LIMIT`].
@@ -188,12 +217,57 @@ struct TerminationCounts {
     /// The spread-out reloads spent so far, by a degraded shell or by a page
     /// that keeps eating the memory limit.
     slow_reloads: u32,
+    /// When the last death was; `None` before the first, and cleared when a
+    /// quiet spell ends the run.
+    last: Option<std::time::Instant>,
+}
+
+impl TerminationCounts {
+    /// Record one death at `now`, and answer its place in the run.
+    ///
+    /// A death a full [`STABLE_WINDOW`] after the last one begins a new run,
+    /// which is what gives both budgets back to a shell that has stayed up
+    /// since.
+    fn died(&mut self, now: std::time::Instant) -> u32 {
+        self.forget_quiet_run(now);
+        self.last = Some(now);
+        self.died = self.died.saturating_add(1);
+        self.died
+    }
+
+    /// Record one renderer crash, and answer its place in the run's budget.
+    fn crash(&mut self) -> u32 {
+        self.crashes = self.crashes.saturating_add(1);
+        self.crashes
+    }
+
+    /// Record one spread-out reload, and answer its place in the run.
+    fn slow_reload(&mut self) -> u32 {
+        self.slow_reloads = self.slow_reloads.saturating_add(1);
+        self.slow_reloads
+    }
+
+    /// Start a new run if the previous death is too old to belong to this one.
+    ///
+    /// Measured from the previous death rather than from the start of the run,
+    /// the way the compositor's `restart_backoff` and the WPE backend's
+    /// `shell::budget` measure theirs: a burst that began a minute ago and has
+    /// died every few seconds since is still one fault.
+    fn forget_quiet_run(&mut self, now: std::time::Instant) {
+        let quiet = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= STABLE_WINDOW);
+        if quiet {
+            *self = Self::default();
+        }
+    }
 }
 
 fn termination_action(
     reason: webkit6::WebProcessTerminationReason,
     counts: &mut TerminationCounts,
     degraded: bool,
+    now: std::time::Instant,
 ) -> TerminationAction {
     use webkit6::WebProcessTerminationReason::{ExceededMemoryLimit, TerminatedByApi};
 
@@ -207,7 +281,7 @@ fn termination_action(
     if reason == TerminatedByApi {
         return TerminationAction::Ignore;
     }
-    counts.died += 1;
+    counts.died(now);
 
     // A page that ran out of memory is a failure, but not the renderer failure
     // exit 87 exists for: turning WebKit's DMA-BUF renderer off does nothing
@@ -223,7 +297,7 @@ fn termination_action(
     // unknown would leave the desktop showing a photograph of itself (the same
     // rule `viewport_web::webkit::Termination::from_raw` follows). This is the
     // budget the exit-87 remedy is spent against.
-    counts.crashes += 1;
+    counts.crash();
     if counts.crashes < WEB_PROCESS_CRASH_LIMIT {
         return TerminationAction::ReloadNow;
     }
@@ -240,8 +314,7 @@ fn termination_action(
 /// minute instead of one busy loop; past the limit the process gives up rather
 /// than reload forever.
 fn slow_reload(counts: &mut TerminationCounts) -> TerminationAction {
-    let attempt = counts.slow_reloads + 1;
-    counts.slow_reloads = attempt;
+    let attempt = counts.slow_reload();
     if attempt > DEGRADED_RELOAD_LIMIT {
         return TerminationAction::Exit(DEGRADED_EXHAUSTED);
     }
@@ -459,6 +532,14 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     // are counted and spread out, and when they run out the process says so
     // loudly and exits — see `DEGRADED_RELOAD_LIMIT` and `DEGRADED_EXHAUSTED`.
     //
+    // Both counts are per run, and a run ends after `STABLE_WINDOW` of the
+    // shell staying up — see `TerminationCounts`. A finished load is not the
+    // evidence that earns a fresh run: the reload that follows a crash commits
+    // in well under a second too, so resetting on it would let a page that
+    // dies immediately after every commit reload for as long as the session
+    // lasted, which is the storm above. Time spent up is the only measure that
+    // tells that apart from a week of unrelated deaths.
+    //
     // Which of those answers a given death gets is `termination_action`'s to
     // decide, from WebKit's own `WebProcessTerminationReason` — the signal's
     // second argument, which used to be logged and then ignored, so every
@@ -473,7 +554,8 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
         let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
         view.connect_web_process_terminated(move |view, reason| {
             let mut state = counts.get();
-            let action = termination_action(reason, &mut state, degraded);
+            let action =
+                termination_action(reason, &mut state, degraded, std::time::Instant::now());
             counts.set(state);
 
             match action {
@@ -984,6 +1066,62 @@ mod tests {
         assert!(FALLBACK_HTML.contains("Shell unavailable"));
     }
 
+    /// Eight deaths over a week is a healthy shell, and must not add up to
+    /// the crash limit — which is what the counters did before the window, so
+    /// the shell eventually exited 88 and the compositor left the desktop
+    /// blank for the rest of the session.
+    #[test]
+    fn deaths_a_window_apart_do_not_accumulate() {
+        let start = std::time::Instant::now();
+        let mut run = TerminationCounts::default();
+        for day in 0..8u32 {
+            let at = start + std::time::Duration::from_secs(u64::from(day) * 86_400);
+            run.died(at);
+            assert_eq!(
+                run.crash(),
+                1,
+                "day {day}: a death after a day up begins a new run"
+            );
+        }
+    }
+
+    /// …while a burst still adds up to the limit, including one that arrives
+    /// just inside the window of the death before it.
+    #[test]
+    fn deaths_inside_the_window_accumulate_to_the_limit() {
+        let start = std::time::Instant::now();
+        let mut run = TerminationCounts::default();
+        run.died(start);
+        assert_eq!(run.crash(), 1);
+        run.died(start + std::time::Duration::from_secs(1));
+        assert_eq!(run.crash(), 2);
+        run.died(start + std::time::Duration::from_secs(2));
+        assert_eq!(run.crash(), WEB_PROCESS_CRASH_LIMIT);
+        // A second short of a full window: still the same run, so still
+        // counted, and still past the limit.
+        run.died(start + STABLE_WINDOW - std::time::Duration::from_secs(1));
+        assert_eq!(run.crash(), WEB_PROCESS_CRASH_LIMIT + 1);
+    }
+
+    /// The degraded reloads are a budget for the same run, so the quiet spell
+    /// that ends one gives the shell all of them back.
+    #[test]
+    fn a_quiet_window_gives_the_degraded_reloads_back() {
+        let start = std::time::Instant::now();
+        let mut run = TerminationCounts::default();
+        for spent in 1..=DEGRADED_RELOAD_LIMIT {
+            run.died(start);
+            assert_eq!(run.slow_reload(), spent);
+        }
+        assert_eq!(run.slow_reload(), DEGRADED_RELOAD_LIMIT + 1);
+
+        // A death a full window after the last one starts over: the death
+        // count is back to one and the slow reloads to none.
+        assert_eq!(run.died(start + STABLE_WINDOW), 1);
+        assert_eq!(run.slow_reloads, 0);
+        assert_eq!(run.slow_reload(), 1);
+    }
+
     #[test]
     fn a_full_queue_drops_an_event_but_waits_for_the_close() {
         let (tx, rx) = async_channel::bounded::<Line>(1);
@@ -1002,11 +1140,16 @@ mod tests {
     /// The decision for one death of a shell that is *not* degraded, with the
     /// run's counters, so the assertions below read as the reason they are
     /// about rather than as a signature.
+    ///
+    /// Every call is dated to the instant it is made: these tests are about
+    /// the reason and the counts, and a burst of deaths within microseconds is
+    /// exactly the "no quiet spell between them" case. The window itself is
+    /// tested on its own above.
     fn died(
         reason: webkit6::WebProcessTerminationReason,
         counts: &mut TerminationCounts,
     ) -> TerminationAction {
-        termination_action(reason, counts, false)
+        termination_action(reason, counts, false, std::time::Instant::now())
     }
 
     #[test]
@@ -1074,12 +1217,22 @@ mod tests {
         let mut degraded_counts = TerminationCounts::default();
         for _ in 0..DEGRADED_RELOAD_LIMIT {
             assert!(matches!(
-                termination_action(ExceededMemoryLimit, &mut degraded_counts, true),
+                termination_action(
+                    ExceededMemoryLimit,
+                    &mut degraded_counts,
+                    true,
+                    std::time::Instant::now()
+                ),
                 TerminationAction::ReloadAfter(_)
             ));
         }
         assert_eq!(
-            termination_action(ExceededMemoryLimit, &mut degraded_counts, true),
+            termination_action(
+                ExceededMemoryLimit,
+                &mut degraded_counts,
+                true,
+                std::time::Instant::now()
+            ),
             TerminationAction::Exit(DEGRADED_EXHAUSTED)
         );
     }
@@ -1108,7 +1261,7 @@ mod tests {
             ..TerminationCounts::default()
         };
         assert_eq!(
-            termination_action(Crashed, &mut kept, false),
+            termination_action(Crashed, &mut kept, false, std::time::Instant::now()),
             TerminationAction::Exit(RETRY_WITHOUT_DMABUF)
         );
         assert_eq!(kept.slow_reloads, 3, "the exit-87 ask spent slow reloads");
@@ -1119,8 +1272,10 @@ mod tests {
         use webkit6::WebProcessTerminationReason::Crashed;
 
         let mut counts = TerminationCounts::default();
-        let degraded_died =
-            |counts: &mut TerminationCounts| termination_action(Crashed, counts, true);
+        let degraded_died = |counts: &mut TerminationCounts| {
+            termination_action(Crashed, counts, true, std::time::Instant::now())
+        };
+
         assert_eq!(degraded_died(&mut counts), TerminationAction::ReloadNow);
         assert_eq!(degraded_died(&mut counts), TerminationAction::ReloadNow);
 
