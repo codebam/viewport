@@ -657,13 +657,23 @@ impl Worker {
         let passphrase = passphrase.unwrap_or_default();
         let settings = new_connection(ssid, passphrase, security);
         let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
+        // The `Ok` here is the daemon storing a connection for this network.
         manager
             .method::<_, (zbus::OwnedObjectPath, zbus::OwnedObjectPath)>(
                 "AddAndActivateConnection",
                 &(settings, device.as_ref(), root),
             )
-            .map(|_| ())
-            .map_err(crate::dbus_util::complaint)
+            .map_err(crate::dbus_util::complaint)?;
+        // ...and the map this join was decided from was read before that, so
+        // for `KNOWN_TTL` it keeps saying the network is not saved: the row
+        // the join was clicked from would still read `known: false`, and a
+        // second click would come back here and call
+        // `AddAndActivateConnection` again, leaving two profiles for one
+        // network. Dropped rather than patched by hand so that the next read
+        // takes the daemon's answer — including whatever name it gave the
+        // connection it just created.
+        self.known_at = None;
+        Ok(())
     }
 
     /// Leave the network in use.
