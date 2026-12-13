@@ -17,7 +17,7 @@ mod spawn;
 mod tablet_touch;
 
 pub use constraints::RememberedConfinement;
-pub use gestures::{parse_gesture, GestureBinding, GestureState};
+pub use gestures::{parse_gesture, GestureBinding, GestureState, HoldArm, HOLD_DRAG_DEFAULT_MS};
 pub use spawn::spawn_with_env;
 
 use smithay::backend::input::{

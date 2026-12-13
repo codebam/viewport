@@ -581,6 +581,18 @@ pub struct ViewportState {
     /// Gesture kinds the shell currently owns as live sequences.
     pub live_gestures: Vec<viewport_ipc::GestureCaptureSpec>,
     pub gesture: Option<crate::input::GestureState>,
+    /// Three fingers resting on the touchpad, and when they went down.
+    ///
+    /// A three-finger swipe is reported by libinput as a hold that was
+    /// cancelled once the fingers moved, so the only way to tell a swipe from
+    /// a hold-and-drag is to remember the hold and time what follows: see
+    /// [`crate::input::HoldArm`].
+    pub hold_arm: Option<crate::input::HoldArm>,
+    /// Milliseconds three fingers must rest before the motion that follows
+    /// drags the focused window rather than running a swipe. Zero disables
+    /// the gesture. Absent in the config is
+    /// [`crate::input::HOLD_DRAG_DEFAULT_MS`].
+    pub hold_drag_ms: u32,
     /// The newest cumulative live-gesture update, waiting for the end of the
     /// event-loop turn.
     ///
@@ -2058,6 +2070,8 @@ impl ViewportState {
             gestures: Vec::new(),
             live_gestures: Vec::new(),
             gesture: None,
+            hold_arm: None,
+            hold_drag_ms: crate::input::HOLD_DRAG_DEFAULT_MS,
             pending_gesture: None,
             #[cfg(feature = "wpe")]
             shell_ping: None,

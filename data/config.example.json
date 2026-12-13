@@ -446,7 +446,9 @@
     "Discrete touchpad gestures use ordinary binding actions. A configured",
     "type and finger count is captured from begin to end; all others are",
     "forwarded to clients unchanged. Swipe threshold is 120 on the dominant",
-    "axis; pinch thresholds are 1.2 out and 0.8 in. Cancelled gestures do nothing."
+    "axis; pinch thresholds are 1.2 out and 0.8 in. Cancelled gestures do nothing.",
+    "Three fingers that rest before they move drag the focused window;",
+    "hold_drag_ms is how long they must rest first, and 0 turns that off."
   ],
   "gestures": {
     "swipe:3:left": "shell workspace.next",
@@ -454,6 +456,7 @@
     "pinch:2:out": "magnify in",
     "pinch:2:in": "magnify out"
   },
+  "hold_drag_ms": 180,
 
   "_adaptive_sync": [
     "Variable refresh rate. Off by default because it depends on the monitor",

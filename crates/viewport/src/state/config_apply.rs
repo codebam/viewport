@@ -1018,6 +1018,20 @@ impl ViewportState {
                 );
             }
         }
+        if let Some(hold) = file.hold_drag_ms {
+            // A cap rather than a range: five seconds is well past any hand
+            // that meant to hold, so a larger number is a typo and not a
+            // preference. Zero is legal and means off.
+            const MAX_HOLD_MS: u32 = 5_000;
+            if hold <= MAX_HOLD_MS {
+                self.hold_drag_ms = hold;
+            } else {
+                tracing::warn!(
+                    "hold_drag_ms {hold} is beyond {MAX_HOLD_MS} ms; keeping {}",
+                    self.hold_drag_ms
+                );
+            }
+        }
     }
 
     /// How many empty ticks before the barrier clock stops. A second at sixty

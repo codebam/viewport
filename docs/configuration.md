@@ -535,6 +535,28 @@ partial gesture. With no matching configuration, the complete gesture is
 forwarded through `pointer-gestures-v1` as before. Desktop gesture actions are
 disabled while locked.
 
+Three fingers that rest on the touchpad and *then* move drag the focused window
+instead of running a swipe. The two are the same events — libinput reports every
+three-finger swipe as a hold it cancelled when the motion began, so the hold has
+to be claimed before it is known which one it is, and only how long the hand
+rested separates them:
+
+```json
+"hold_drag_ms": 180
+```
+
+Milliseconds three fingers must rest before the motion that follows drags.
+Absent is `180`, libinput's own hold timeout for three or more fingers: a flick
+is over before it counts, and a hand that meant to drag has visibly stopped.
+`0` turns the gesture off, leaving every three-finger swipe to the `gestures`
+bindings and the shell. The motion is sent to the shell as
+`layout.move.delta` for the focused window and the release as `layout.drag.end`,
+so the layout decides where the window may go — exactly as a `Mod4` drag does.
+Nothing is dragged while locked, in the overview, or with no window focused: in
+those cases the hold begins no drag and the gesture stays a swipe. A three-finger
+hold that is claimed this way is not forwarded to the client, and neither is the
+cancelled end that follows it — a client is never given half a gesture.
+
 The reference shell also claims live gestures only while a layout uses them:
 three-finger swipes move the scrolling strip one screen pixel per gesture
 pixel, and two-finger pinches zoom the canvas continuously. A configured
