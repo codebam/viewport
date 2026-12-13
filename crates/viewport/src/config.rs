@@ -297,6 +297,17 @@ pub struct NotificationsConfig {
     /// The setting applies on reload, so lowering it drops the oldest entries
     /// there and then rather than at the next restart.
     pub history: Option<usize>,
+
+    /// Whether notification popups are suppressed by hand — the same switch
+    /// the bar draws and `Mod4+Shift+i` presses, persisted so it survives a
+    /// restart.
+    ///
+    /// The shell draws the popups, so this is carried to it in the `config`
+    /// event rather than acted on here; what the compositor keeps it for is
+    /// `config.save`, which writes the runtime copy into `settings.json`.
+    /// Absent is off, and a fullscreen window or an active screencast
+    /// suppresses popups on its own without touching this choice.
+    pub dnd: Option<bool>,
 }
 
 /// The `gaps` block.
@@ -2694,6 +2705,27 @@ mod tests {
             Some(true)
         );
         assert_eq!(file.gestures.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_notifications_block_carries_the_manual_dnd_switch() {
+        // The bar toggle's state has to come back on the next start, and the
+        // only thing that makes that true is this key parsing — the shell is
+        // handed the value from the `config` event, and `config.save` writes
+        // it back out as the same key.
+        let absent: File = serde_json::from_str("{}").expect("should parse");
+        assert_eq!(absent.notifications.dnd, None);
+
+        let file: File = serde_json::from_str(r#"{"notifications": {"history": 20, "dnd": true}}"#)
+            .expect("should parse");
+        assert_eq!(file.notifications.dnd, Some(true));
+        assert_eq!(file.notifications.history, Some(20));
+
+        // And off is an answer, not an omission: somebody who turned it off
+        // wants the next start to stay quiet about nothing.
+        let off: File =
+            serde_json::from_str(r#"{"notifications": {"dnd": false}}"#).expect("should parse");
+        assert_eq!(off.notifications.dnd, Some(false));
     }
 
     #[test]

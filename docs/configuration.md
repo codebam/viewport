@@ -2274,7 +2274,8 @@ no notification daemon left to configure.
   "notifications": {
     "sound_file": "/run/current-system/sw/share/sounds/…/message.oga",
     "sound_name": "message-new-instant",  // ignored when sound_file is set
-    "history": 50                         // 0 keeps no record at all
+    "history": 50,                        // 0 keeps no record at all
+    "dnd": false                          // true starts with popups suppressed
   }
 }
 ```
@@ -2291,16 +2292,19 @@ freedesktop sound theme every distribution installs has no notification event
 of its own, so a name chosen here would be one desktop's taste imposed on
 every other.
 
-**At runtime.** `config.notifications` on the control socket sets the sound
-and the history without touching the file. The sound player is re-read, and
-a lowered history drops the oldest entries there and then:
+**At runtime.** `config.notifications` on the control socket sets the sound,
+the history and the popup switch without touching the file. The sound player is
+re-read, and a lowered history drops the oldest entries there and then:
 
 ```console
 viewport msg -t config.notifications --sound_file /sounds/notify.ogg --history 20
+viewport msg -t config.notifications --dnd true
 ```
 
 Only the fields given change. Blanking the sound file is silence, the same
-as leaving the key out.
+as leaving the key out. `dnd` is the same switch the bar draws and
+`Mod4+Shift+i` presses: the shell is handed it in the re-sent `config`, and
+`config.save` writes it into `settings.json` so the next start comes up quiet.
 
 **What a sender asks for wins.** The specification gives programs three hints
 and all three are honoured. `sound-file` and `sound-name` mean the same as the
@@ -2411,9 +2415,14 @@ the stylesheet already open in the editor, like the popups themselves. A row's
 application offered buttons still has them: pressing one tells the application
 exactly what pressing it on the popup would have.
 
-`Mod4+Shift+i` toggles popup do-not-disturb. The `notifications.dnd on|off`
-shell command makes the state explicit for custom bindings or `shell.command`
-IPC. The manual choice is stored in the existing shell session.
+`Mod4+Shift+i` toggles popup do-not-disturb, and the bar carries a switch for
+the same state — a bell that is drawn struck through while it is on, because a
+desktop that has gone quiet with nothing on screen saying why is the thing that
+looks broken. The `notifications.dnd on|off` shell command makes the state
+explicit for custom bindings or `shell.command` IPC. The choice is written to
+`settings.json` by `config.save` and comes back in the `config` event on the
+next start; the existing shell session still carries it too, for a session file
+written before the key existed.
 Fullscreen windows and active screencasts enable the same suppression
 automatically, without changing that manual choice. Existing popups are removed
 immediately; new notifications still enter history, and lifting suppression

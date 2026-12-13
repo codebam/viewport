@@ -803,9 +803,9 @@ pub(super) const TYPES: &[Type] = &[
     },
     Type {
         name: "config.notifications",
-        fields: &["sound_file", "sound_name", "history"],
+        fields: &["sound_file", "sound_name", "history", "dnd"],
         strings: &[],
-        hint: "[--sound_file FILE --sound_name NAME --history N]   (set the notification sound and how many the centre keeps; each is optional)",
+        hint: "[--sound_file FILE --sound_name NAME --history N --dnd BOOL]   (set the notification sound, how many the centre keeps, and whether popups are suppressed; each is optional)",
     },
     Type {
         name: "config.magnify",

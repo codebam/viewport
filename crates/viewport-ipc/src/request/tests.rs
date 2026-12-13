@@ -1054,13 +1054,17 @@ fn config_setters_with_machinery_carry_their_fields() {
         sound_file,
         sound_name,
         history,
-    } = parse(r#"{"type":"config.notifications","sound_file":"/sounds/notify.ogg","history":20}"#)
+        dnd,
+    } = parse(
+        r#"{"type":"config.notifications","sound_file":"/sounds/notify.ogg","history":20,"dnd":true}"#,
+    )
     else {
         panic!("not a config.notifications message");
     };
     assert_eq!(sound_file.as_deref(), Some("/sounds/notify.ogg"));
     assert_eq!(sound_name, None);
     assert_eq!(history, Some(20));
+    assert_eq!(dnd, Some(true));
 
     let Request::ConfigMagnify { step, max } =
         parse(r#"{"type":"config.magnify","step":0.25,"max":6.0}"#)

@@ -1230,6 +1230,12 @@ function applyConfigMessage(message) {
      it is the locale the engine is running under, which is what the
      session already said with LANG. */
   applyClock(message.clock);
+  /* Whether notification popups have been silenced by hand, as
+     `notifications.dnd` — the config file's, the runtime setter's, and what
+     `config.save` writes down. Read here rather than kept only in the session,
+     because the bar toggle is a switch and a switch that forgets it was on
+     after a restart is the bug this key exists to fix. */
+  applyNotificationConfig(message.notifications);
   /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
      changing it does to a keyboard already on screen. */
   applyOskMode(message.osk);

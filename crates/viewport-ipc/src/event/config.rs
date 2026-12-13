@@ -764,6 +764,13 @@ pub struct Notifications {
     pub sound_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<usize>,
+    /// Whether notification popups are kept off the screen by hand, as
+    /// `notifications.dnd`. The shell draws the popups and owns the choice;
+    /// the compositor carries it here so it survives a restart and so the
+    /// settings panel and `config.save` can see it. Fullscreen windows and
+    /// screencasts suppress popups of their own accord and never change this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnd: Option<bool>,
 }
 
 /// The screen magnifier's step and ceiling, as `magnify` in the config file,

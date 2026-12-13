@@ -192,6 +192,7 @@ function syncOutputs(list) {
         modeEl: el.querySelector('.mode'),
         modules: {
           tray: el.querySelector('.tray'),
+          dnd: el.querySelector('.dnd'),
           clock: el.querySelector('.clock'),
           cpu: el.querySelector('.cpu'),
           memory: el.querySelector('.memory'),

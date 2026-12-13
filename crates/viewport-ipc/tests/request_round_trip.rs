@@ -683,6 +683,7 @@ fn representatives() -> Vec<(&'static str, Request)> {
                 sound_file: Some("/tmp/n.wav".into()),
                 sound_name: Some("message".into()),
                 history: Some(20),
+                dnd: Some(true),
             },
         ),
         (

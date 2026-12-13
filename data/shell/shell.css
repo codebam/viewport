@@ -590,6 +590,43 @@ html.behind .desktop {
 }
 .module .panel-sparkline polyline { stroke: currentColor; stroke-width: 1; }
 
+/* The do-not-disturb toggle.
+ *
+ * A button, because it is one — the markup is a button and a `bar_items`
+ * override's span is given the same role — so it needs the chrome taken off
+ * the way the tray's own buttons do. Off is the muted colour every module
+ * already is; on is the urgent colour, which is the only thing on the bar that
+ * is a state rather than a reading and the one thing that has to be visible
+ * from across the room. */
+.module.dnd {
+  padding: 0 .35rem;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.module.dnd:hover { color: var(--text); }
+.module.dnd.active { color: var(--urgent); }
+
+/* Where the toggle says what it did, for a reader that is not looking at the
+ * bar. Hidden from the page rather than from a screen reader — the standard
+ * clip, since `display: none` would take it out of the accessibility tree and
+ * an announcement from nowhere is not one. */
+.dnd-announcer {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* The system tray.
  *
  * A row of buttons rather than a string, so it is styled here rather than

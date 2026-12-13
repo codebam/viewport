@@ -345,9 +345,78 @@ function suppressNotificationPopups(output = null) {
   return removed;
 }
 
-function setNotificationDnd(value) {
-  notificationDndManual = value;
+/* The user's own silence, which fullscreen windows and screencasts add to but
+ * never change. Three things happen on a change and only on one:
+ *
+ *  - the popups already on screen leave, because a strip left standing over a
+ *    window is exactly what the toggle was pressed to stop seeing;
+ *  - the bar toggles are redrawn, since the state is theirs to show;
+ *  - the state is announced and written to the compositor's runtime
+ *    `notifications.dnd`, which is what `config.save` puts in settings.json and
+ *    what the next start hands back. `fromConfig` is the compositor already
+ *    saying it — adopting that must not echo a setter back at it, or every
+ *    `config` message would be answered with one, and adopting it at startup
+ *    must not read out "do not disturb on" to somebody who has not asked for
+ *    anything this session.
+ *
+ * Setting the state it already had is a no-op: the chord and the bar button
+ * both reach this, and neither should send a message for a press that changed
+ * nothing. */
+function setNotificationDnd(value, options = {}) {
+  const on = value === true;
+  const changed = notificationDndManual !== on;
+  if (!changed) return;
+  notificationDndManual = on;
   if (notificationPopupsSuppressedEverywhere()) suppressNotificationPopups();
+  if (typeof renderDndToggles === 'function') renderDndToggles();
+  if (options.fromConfig) return;
+  announceNotificationDnd(on);
+  send({ type: 'config.notifications', dnd: on });
+}
+
+/* The `notifications` block of a `config` message, as the compositor holds it:
+ * a config file's `notifications.dnd`, a reload that changed it, or the echo
+ * of the setter above. Absent leaves the choice this session has — that is a
+ * compositor that does not know the key, and its shell keeps the session's
+ * answer. */
+function applyNotificationConfig(notifications) {
+  if (!notifications || typeof notifications !== 'object') return;
+  if (typeof notifications.dnd === 'boolean') {
+    setNotificationDnd(notifications.dnd, { fromConfig: true });
+  }
+}
+
+/* Where a change of state is said in words.
+ *
+ * The toggle is a glyph that changes and an `aria-pressed` that changes with
+ * it, and neither is heard by a reader that is not sitting on the button —
+ * which, after a chord, it is not. A polite live region is the one thing on
+ * this page that is announced wherever the reader happens to be. It is built
+ * on first use and lives for the session: a status region that is replaced
+ * between messages is not one a reader reliably watches. */
+let dndAnnouncerEl = null;
+
+function dndAnnouncerElement() {
+  if (dndAnnouncerEl) return dndAnnouncerEl;
+  const el = document.createElement('div');
+  el.className = 'dnd-announcer';
+  el.setAttribute('role', 'status');
+  el.setAttribute('aria-live', 'polite');
+  el.setAttribute('aria-atomic', 'true');
+  const host = document.body ?? document.documentElement;
+  if (!host) return null;
+  host.append(el);
+  dndAnnouncerEl = el;
+  return el;
+}
+
+function announceNotificationDnd(on) {
+  const el = dndAnnouncerElement();
+  if (el) el.textContent = on ? 'Do not disturb on' : 'Do not disturb off';
+}
+
+function toggleNotificationDnd() {
+  setNotificationDnd(!notificationDndManual);
 }
 
 function setScreencastActive(value) {

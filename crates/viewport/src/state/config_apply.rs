@@ -726,6 +726,7 @@ impl ViewportState {
             sound_file: file.notifications.sound_file.clone(),
             sound_name: file.notifications.sound_name.clone(),
             history: file.notifications.history,
+            dnd: file.notifications.dnd,
         });
 
         // The tray, on unless the file turns it off. Applied on every load, so

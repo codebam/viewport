@@ -1665,6 +1665,12 @@ pub enum Request {
         /// `notifications.history`. Zero keeps nothing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history: Option<usize>,
+        /// Whether notification popups are kept off the screen by hand, as
+        /// `notifications.dnd`. The shell draws them, so it is handed the
+        /// change through the re-sent `config`; the compositor carries the
+        /// value so `config.save` writes it down.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dnd: Option<bool>,
     },
 
     /// Set the screen magnifier's step and ceiling at runtime, as the

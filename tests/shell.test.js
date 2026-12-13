@@ -233,8 +233,8 @@ function buildDesktop() {
   barEnd.className = 'bar-end';
   const barRight = new El('div');
   barRight.className = 'bar-right';
-  for (const c of ['mode', 'tray', 'clock', 'cpu', 'memory', 'load', 'disk',
-    'net']) {
+  for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
+    'disk', 'net']) {
     const child = new El('div');
     child.className = `${c} module`;
     barRight.append(child);
@@ -684,6 +684,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' notificationAgeForTest: notificationAge,'
   + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
+  + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
   + ' get powerEl() { return powerEl; },'
   /* The power picker's two pure helpers: the duration the battery line is
      drawn from and the sentence each profile gets. The mapping and the
@@ -3351,6 +3352,90 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     summary: 'critical', body: '', urgency: 2, timeout: -1, actions: [] });
   check('a critical notification is kept', true);
   emit({ type: 'notification.close', id: 8 });
+}
+
+/* The bar's do-not-disturb switch, and the config key behind it.
+ *
+ * The chord existed before this; what these cases hold is the part that was
+ * missing: a control on the bar that shows the state without being asked, a
+ * `config` answer that survives a restart, and a change that is said in words
+ * rather than only drawn. The suppression itself is checked above — what is
+ * checked here is that both ways into it arrive at the same state, and that
+ * neither the history nor the centre is any of a popup's business. */
+{
+  const out = () => globalThis.__shell.outputs.get('DP-1');
+  const toggle = () => out().modules.dnd;
+  const strip = () => out().notificationsEl;
+  const centreRows = () => globalThis.__shell.notificationCentreEl.children[0]
+    ?.children[0]?.children ?? [];
+
+  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
+    disk_free: 0, net_rx: 0, net_tx: 0 });
+
+  check('the bar carries a do-not-disturb toggle', !!toggle());
+  check('and draws it as off, named and unpressed',
+    toggle().attrs['aria-pressed'] === 'false'
+    && toggle().attrs['aria-label'] === 'Do not disturb, off');
+
+  const before = sent.length;
+  toggle().click();
+  check('clicking the bar toggle turns manual DND on',
+    globalThis.__shell.notificationDndForTest === true);
+  check('the drawn toggle says it is on',
+    toggle().attrs['aria-pressed'] === 'true'
+    && toggle().attrs['aria-label'] === 'Do not disturb, on'
+    && toggle()._classes.has('active'));
+
+  emit({ type: 'notification.add', id: 91, app_name: 'test',
+    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [] });
+  check('a popup raised while the bar toggle is on is suppressed',
+    strip().children.length === 0);
+
+  check('the bar toggle writes the runtime config key that config.save persists',
+    sent.slice(before).some((m) => m.type === 'config.notifications'
+      && m.dnd === true));
+  check('and says the state out loud for a reader that is not on the button',
+    globalThis.__shell.dndAnnouncerForTest?.textContent === 'Do not disturb on');
+
+  emit({ type: 'notification.history', entries: [{ id: 91, app_name: 'test',
+    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
+  emit({ type: 'shell.command', command: 'notifications', args: [] });
+  check('a suppressed notification is still kept in the centre',
+    centreRows().some((el) => el._classes.has('notification-centre-row')
+      && el.children[1]?.textContent === 'bar quiet'));
+  check('and the centre itself is intact', !globalThis.__shell.notificationCentreEl.hidden);
+  emit({ type: 'shell.command', command: 'notifications', args: [] });
+
+  /* The compositor's answer: a reload or the next start hands the same key
+     back. Adopting it is the state moving, not the shell deciding — so it must
+     not be echoed at the compositor as a setter, which on a reload would be a
+     message arriving from each page it just sent one to. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    notifications: { dnd: true } });
+  check('a config carrying the key turns the toggle on',
+    globalThis.__shell.notificationDndForTest === true
+    && toggle().attrs['aria-pressed'] === 'true');
+
+  const adopting = sent.length;
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    notifications: { dnd: false } });
+  check('a later config turns it off again',
+    globalThis.__shell.notificationDndForTest === false
+    && toggle().attrs['aria-pressed'] === 'false');
+  check('and adopting the compositor\'s own answer sends no setter back',
+    !sent.slice(adopting).some((m) => m.type === 'config.notifications'));
+
+  /* Absent is a compositor that does not know the key — an older one, or a
+     config file that never set it — and it must leave the session's answer
+     alone rather than silently turning the switch off. */
+  globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
+    notification_dnd: true }));
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('a config without the key leaves the session\'s choice standing',
+    globalThis.__shell.notificationDndForTest === true);
+  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
+  check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
 }
 
 /* Between the cards. Each popup is a card of its own with a gap under it, and
