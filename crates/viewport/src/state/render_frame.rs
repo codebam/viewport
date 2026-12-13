@@ -896,8 +896,15 @@ impl ViewportState {
         // is offset by where the output starts in it. There is a terminal per
         // screen, each configured to that screen's size, so each one begins at
         // the corner of the screen it belongs to.
+        //
+        // `alive` like every other walk over a client surface: the destroy
+        // handler drops the terminal's toplevel as it goes, but that is
+        // bookkeeping — this is the direct check, and a dead `WlSurface`
+        // handed to the renderer's surface-tree walk panics in Smithay rather
+        // than drawing nothing.
         let background = self
             .background_surface_for(output)
+            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
             .cloned()
             .map(|surface| (surface, Point::from((0, 0))));
 
