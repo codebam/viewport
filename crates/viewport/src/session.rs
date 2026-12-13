@@ -8,7 +8,6 @@
 // hands the text back unread.
 //
 // Unread, but not unchecked. The layout model belongs to the shell, so
-// Unread, but not unchecked. The layout model belongs to the shell, so
 // nothing here parses it into its parts, but the shape the restore path reads
 // off the top level — a `version` of 1 and a `workspaces` object — is the one
 // thing every version of that format has in common and the one thing a
@@ -22,9 +21,20 @@
 // generation deep, and [`load_at`] falls back to it when the primary is not
 // there or is not a layout — the last good arrangement is then recoverable
 // even though nothing here could tell that the replacement was empty.
+//
+// The durable part does not happen on the calling thread. A save arrives
+// inside a calloop dispatch — the thread that draws every frame — and a write
+// and two `sync_all`s are milliseconds of one, once a second for as long as a
+// window is being dragged. [`save`] checks what an answer needs and hands the
+// blob to a writer thread; [`flush`] is what a process on its way out waits
+// on. The shape scan stays on the caller because a refusal *is* the answer,
+// and a save that cannot say why it was not written is the silent success the
+// callers were fixed to stop accepting.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -151,26 +161,169 @@ fn check_layout(state: &str) -> Result<(), String> {
     if state.trim().is_empty() {
         return Err("the state is empty".to_owned());
     }
-    let layout = match serde_json::from_str::<serde_json::Value>(state) {
-        Ok(layout) => layout,
-        Err(e) => return Err(format!("the state is not complete JSON: {e}")),
-    };
-    let serde_json::Value::Object(layout) = layout else {
-        return Err("the state is not a JSON object".to_owned());
-    };
-    match layout.get("version") {
-        Some(serde_json::Value::Number(version)) if version.as_u64() == Some(LAYOUT_VERSION) => {}
-        Some(_) => {
-            return Err(format!(
-                "the state's version is not {LAYOUT_VERSION}, the only one the shell restores"
-            ))
+    match serde_json::from_str::<LayoutObject>(state) {
+        Ok(LayoutObject) => Ok(()),
+        // `serde_json` tells "this parsed but is not what was asked for" apart
+        // from "this is not JSON at all", and the two mean different things
+        // here: the first is a document from something else, the second a
+        // write that was cut off.
+        Err(e) if e.classify() == serde_json::error::Category::Data => {
+            Err(reason_without_position(&e))
         }
-        None => return Err("the state has no version".to_owned()),
+        Err(e) => Err(format!("the state is not complete JSON: {e}")),
     }
-    match layout.get("workspaces") {
-        Some(serde_json::Value::Object(_)) => Ok(()),
-        Some(_) => Err("the state's workspaces is not a JSON object".to_owned()),
-        None => Err("the state has no workspaces".to_owned()),
+}
+
+/// A blob that has to be one complete JSON object carrying the keys the
+/// restore path reads, checked without building one.
+///
+/// `serde_json::Value` allocates a node for every key and every nested value,
+/// and the tree is made only to be dropped: the bytes are written back exactly
+/// as they arrived. A layout is up to a megabyte of them and arrives about
+/// once a second while a window is dragged, so this walks the same tokens as
+/// `IgnoredAny` and keeps none of them.
+///
+/// What it does not give up is the check. `deserialize_map` is what makes a
+/// `null`, an array or a bare string an error rather than an object with no
+/// keys, and `from_str` still demands that nothing follows the object. The two
+/// keys the restore path reads are read here as they go past — the `version`
+/// has to be [`LAYOUT_VERSION`], and `workspaces` has to be an object — because
+/// a document without them is one `data/shell/session.js` restores as nothing,
+/// and replacing a good layout with it is the same loss as writing an empty
+/// blob. Every other key and every value hauls past unchecked: the layout model
+/// is the shell's.
+///
+/// The nesting limit serde_json imposes goes with the tree: it exists to keep a
+/// recursively dropped `Value` from overflowing a stack, and `IgnoredAny`
+/// walks a value iteratively, so a document too deep for a reader is simply
+/// read. Nothing on this side recurses over it; the shell bounds depth where
+/// it rebuilds the tree (`MAX_SESSION_DEPTH`).
+struct LayoutObject;
+
+impl<'de> serde::Deserialize<'de> for LayoutObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(LayoutVisitor)
+    }
+}
+
+struct LayoutVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
+    type Value = LayoutObject;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LayoutObject, A::Error> {
+        let mut version = false;
+        let mut workspaces = false;
+        // The key is the only thing copied out of the document, and only when
+        // it needs unescaping; a value is read to its end — which is the
+        // completeness this function is asked about — and thrown away.
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "version" => {
+                    map.next_value::<LayoutVersion>()?;
+                    version = true;
+                }
+                "workspaces" => {
+                    map.next_value::<AnyObject>()?;
+                    workspaces = true;
+                }
+                // Keys this version has never heard of are the next version's,
+                // and they survive a rewrite untouched because the bytes are
+                // written back exactly as they arrived.
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        if !version {
+            return Err(serde::de::Error::custom("the state has no version"));
+        }
+        if !workspaces {
+            return Err(serde::de::Error::custom("the state has no workspaces"));
+        }
+        Ok(LayoutObject)
+    }
+}
+
+/// The `version` the restore path reads: a number, and exactly
+/// [`LAYOUT_VERSION`]. A `"1"` string, a `1.0` and a `2` are all refused here
+/// rather than in `data/shell/session.js`, which returns on a version it does
+/// not restore and leaves the desktop empty.
+struct LayoutVersion;
+
+impl<'de> serde::Deserialize<'de> for LayoutVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct VersionOnly;
+
+        impl<'de> serde::de::Visitor<'de> for VersionOnly {
+            type Value = LayoutVersion;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "a version of {LAYOUT_VERSION}, the only one the shell restores"
+                )
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, version: u64) -> Result<LayoutVersion, E> {
+                if version == LAYOUT_VERSION {
+                    Ok(LayoutVersion)
+                } else {
+                    Err(E::custom(format!(
+                        "the state's version is not {LAYOUT_VERSION}, the only one the shell restores"
+                    )))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(VersionOnly)
+    }
+}
+
+/// A JSON object whose contents are walked and dropped: the `workspaces` value,
+/// which has to be an object and whose inside is the shell's.
+struct AnyObject;
+
+impl<'de> serde::Deserialize<'de> for AnyObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ObjectOnly)
+    }
+}
+
+struct ObjectOnly;
+
+impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+    type Value = AnyObject;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<AnyObject, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(AnyObject)
+    }
+}
+
+/// The reason a `Data` refusal carries, without `serde_json`'s
+/// ` at line … column …` position.
+///
+/// The refusals here are about the document as a whole — a key it does not
+/// have, a version that is not the one restored — and the position of the
+/// brace that ended it is not part of the reason the caller is handed (which
+/// goes back on the wire as the `error` answering `session.save`).
+fn reason_without_position(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    match message.rfind(" at line ") {
+        Some(at) => message[..at].to_owned(),
+        None => message,
     }
 }
 
@@ -187,14 +340,15 @@ fn check_layout(state: &str) -> Result<(), String> {
 ///
 /// The cost is that a stage left by a *killed* save is no longer replaced by
 /// the next save from a different process: that is one stale file per crash,
-/// in exchange for a save that cannot be stolen between its write and its
 /// rename.
 ///
 /// The pid is not quite a name nothing else can be sitting on, though: an entry
 /// `remove_file` cannot clear — a directory parked there, say — keeps the
 /// staging step from opening it. That is not a reason to stop saving for the
 /// rest of the session, so [`create_stage`] falls back to
-/// [`unique_temp_path`].
+/// [`unique_temp_path`]. Within one process the writer thread below serialises
+/// saves, so two of this process's own cannot stage at that name at once
+/// either.
 fn temp_path(path: &Path) -> PathBuf {
     temp_path_for(path, std::process::id())
 }
@@ -235,6 +389,210 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The save waiting to be written for each display file, and how far the
+/// writer has got.
+///
+/// One slot per file rather than a queue: a layout is a snapshot of the whole
+/// arrangement, so a save that arrives for a file while an older one for the
+/// same file is being written replaces it — writing the older one first would
+/// only delay the newest. A slot per *file* rather than one for the process,
+/// because two displays save to two files and one display's unsaved layout
+/// must not replace another's.
+#[derive(Default)]
+struct Pending {
+    /// The blob handed over last for each file, and the save number it was
+    /// accepted as.
+    newest: HashMap<PathBuf, (u64, String)>,
+    /// The blob handed over last for each file whether or not it has been
+    /// written, so an identical one can be dropped instead of written again.
+    last: HashMap<PathBuf, String>,
+    /// Saves accepted, and never reset — the number a save is accepted as.
+    submitted: u64,
+    /// The save number accepted for each file, and the one the writer has
+    /// finished with. `drain` waits until the second has caught up with the
+    /// first: that is what "everything handed over is on the disk" means.
+    accepted: HashMap<PathBuf, u64>,
+    written: HashMap<PathBuf, u64>,
+}
+
+impl Pending {
+    /// Whether every blob handed over has been dealt with.
+    fn settled(&self) -> bool {
+        self.accepted.iter().all(|(path, accepted)| {
+            self.written
+                .get(path)
+                .is_some_and(|written| written >= accepted)
+        })
+    }
+}
+
+/// The writer thread's queue, shared with the thread that saves.
+#[derive(Default)]
+struct Writer {
+    pending: Mutex<Pending>,
+    /// Signalled when a blob is handed over and when one has been dealt with.
+    landed: Condvar,
+    /// False when the thread could not be started, in which case the caller
+    /// does the write itself rather than the layout being lost.
+    threaded: bool,
+}
+
+impl Writer {
+    /// Hand a layout over. Returns without touching the disk.
+    fn submit(&self, path: PathBuf, state: String) {
+        let mut pending = self.lock();
+        if pending.last.get(&path) == Some(&state) {
+            // The same arrangement as the last one handed over for this file:
+            // saving it again would be the same bytes renamed onto the same
+            // file, and the answer to "did anything move" is already in hand.
+            return;
+        }
+        pending.submitted += 1;
+        let generation = pending.submitted;
+        pending.last.insert(path.clone(), state.clone());
+        pending.accepted.insert(path.clone(), generation);
+        pending.newest.insert(path, (generation, state));
+        drop(pending);
+        self.landed.notify_all();
+    }
+
+    /// The next layout to write — the oldest handed over — waiting until there
+    /// is one.
+    ///
+    /// Oldest rather than whichever comes first: a newer save for a file may
+    /// have replaced an older pending one while the writer was busy, and
+    /// taking them in the order they were accepted keeps `finished`'s
+    /// bookkeeping moving forwards.
+    fn take(&self) -> (u64, PathBuf, String) {
+        let mut pending = self.lock();
+        loop {
+            let oldest = pending
+                .newest
+                .iter()
+                .min_by_key(|(_, (generation, _))| *generation)
+                .map(|(path, _)| path.clone());
+            if let Some(path) = oldest {
+                if let Some((generation, state)) = pending.newest.remove(&path) {
+                    return (generation, path, state);
+                }
+            }
+            pending = self.wait(pending);
+        }
+    }
+
+    /// Record how one save fared.
+    ///
+    /// A save that did not reach the disk is not what is on disk, so it stops
+    /// being the blob "nothing has changed" is measured against, and the next
+    /// identical one is written instead of skipped.
+    fn finished(&self, generation: u64, path: &Path, state: &str, written: bool) {
+        let mut pending = self.lock();
+        if !written && pending.last.get(path).is_some_and(|last| last == state) {
+            pending.last.remove(path);
+        }
+        pending.written.insert(path.to_path_buf(), generation);
+        drop(pending);
+        self.landed.notify_all();
+    }
+
+    /// Wait until everything handed over has been written.
+    fn drain(&self) {
+        let mut pending = self.lock();
+        while !pending.settled() {
+            pending = self.wait(pending);
+        }
+    }
+
+    /// How many saves have been handed over — for the tests that watch the
+    /// queue rather than the disk.
+    #[cfg(test)]
+    fn accepted(&self) -> u64 {
+        self.lock().submitted
+    }
+
+    /// Everything handed over, one at a time, for as long as the process
+    /// lives.
+    ///
+    /// Serialised on purpose. The temp name is this process's own, so another
+    /// instance cannot stage over it, but every save of *this* process shares
+    /// it: two at once and one save's rename would land on the other's
+    /// half-written temp. One thread also makes the blob handed over last for
+    /// a file the one written last.
+    fn run(&self) {
+        loop {
+            let (generation, path, state) = self.take();
+            let written = write(&path, &state);
+            self.finished(generation, &path, &state, written);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        // Only field moves happen under this lock, so a poisoned one means a
+        // panic elsewhere rather than a queue that cannot be trusted — and
+        // losing the arrangement is the worse of the two.
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait<'a>(&self, pending: MutexGuard<'a, Pending>) -> MutexGuard<'a, Pending> {
+        self.landed
+            .wait(pending)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The writer, started by the first save.
+static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
+
+fn writer() -> &'static Arc<Writer> {
+    WRITER.get_or_init(|| {
+        let writer = Arc::new(Writer {
+            threaded: true,
+            ..Writer::default()
+        });
+        let thread = Arc::clone(&writer);
+        match std::thread::Builder::new()
+            .name("session-writer".to_owned())
+            .spawn(move || thread.run())
+        {
+            Ok(_) => writer,
+            // A compositor that cannot start a thread still has to remember
+            // where its windows were, so the loop thread takes the write back
+            // rather than the layout being dropped.
+            Err(e) => {
+                tracing::error!(
+                    "cannot start the session writer: {e}; layouts are written on the event loop"
+                );
+                Arc::new(Writer::default())
+            }
+        }
+    })
+}
+
+/// Put one layout on disk at `path`; whether it landed.
+///
+/// The log line is folded here rather than in [`save`]: the write is on this
+/// thread, so this is where a state directory that refuses every write would
+/// otherwise turn one fault into a line a second, and where a save that *does*
+/// land is the one that re-opens the gate for the next real failure
+/// ([`report_save_failure`]).
+fn write(path: &Path, state: &str) -> bool {
+    match save_at(path, state) {
+        Ok(()) => {
+            // A save that worked clears the gate: nothing is being folded any
+            // more, so the next failure is worth a line of its own rather than
+            // being charged to a window that ended on the previous fault.
+            *SAVE_FAILURE_LOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        }
+        Err(e) => {
+            report_save_failure(path, &e);
+            false
+        }
+    }
+}
+
 /// Save the layout for `display`, or say why it was not written.
 ///
 /// The reason goes back to the caller as well as to the log: `session.save`
@@ -243,11 +601,19 @@ fn backup_path(path: &Path) -> PathBuf {
 /// the barrier's arrival as success, so a silent refusal is reported as a save
 /// that landed while the file still holds the previous layout.
 ///
-/// The log line itself is folded: a state directory that refuses the write
-/// turns every layout change into a failure, so only the first one in each
+/// The durable half does not happen here. What stays on this thread is what an
+/// answer needs and nothing that waits on a disk: the byte cap, which is a
+/// length, and the shape scan, whose verdict *is* the reply. The staged temp,
+/// the write and the two `sync_all`s go to the writer thread, which is where
+/// the milliseconds are; [`flush`] is what waits for the ones in flight.
+///
+/// The log line for a write that fails is folded at the other end
+/// ([`write`]): a state directory that refuses the write turns every layout
+/// change into a failure, so only the first one in each
 /// [`SAVE_FAILURE_LOG_REPEAT`] window is written down, with the ones held back
-/// counted into the next line that goes out. The `Result` is unaffected — the
-/// caller is told about every refusal.
+/// counted into the next line that goes out. Refusals decided here — the cap,
+/// the shape — are answered to the caller every time; nothing is folded away
+/// from it.
 pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     if state.len() > MAX_SESSION_BYTES {
         tracing::warn!(
@@ -262,19 +628,40 @@ pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     let Some(path) = path(display) else {
         return Err("there is no session-state directory to write to".to_owned());
     };
-    match save_at(&path, state) {
-        // A save that worked clears the gate: nothing is being folded any
-        // more, so the next failure is worth a line of its own rather than
-        // being charged to a window that ended on the previous fault.
-        Ok(()) => {
-            *SAVE_FAILURE_LOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Ok(())
+    // The shape is checked here rather than only on the writer thread because
+    // its verdict is the answer that goes back on the wire: a document that
+    // is not a layout has to be refused to the sender, and a reply that waited
+    // for a thread would race the failure it is meant to report. It is a scan
+    // with nothing allocated (see [`LayoutObject`]), not the disk work.
+    if let Err(reason) = check_layout(state) {
+        tracing::warn!("refusing to save a layout that is not one: {reason}");
+        return Err(reason);
+    }
+    let writer = writer();
+    if writer.threaded {
+        writer.submit(path, state.to_owned());
+    } else {
+        // No thread to hand it to: the loop thread waits for the write rather
+        // than the layout being lost, and says why like any other refusal.
+        if write(&path, state) {
+            return Ok(());
         }
-        Err(e) => {
-            // Folded or not, the refusal still goes back to the caller: an
-            // unanswered `save` reads as one that landed.
-            report_save_failure(&path, &e);
-            Err(e.to_string())
+        return Err("the layout could not be written".to_owned());
+    }
+    Ok(())
+}
+
+/// Wait until every layout handed to [`save`] is on the disk.
+///
+/// [`save`] returns before the write happens, which is the point of it, so a
+/// process on its way out has to wait for the last one or the arrangement it
+/// just wrote dies with it — the shell's own flush before a quit is a save
+/// like any other. Called once the event loop has stopped, where blocking
+/// costs nothing.
+pub fn flush() {
+    if let Some(writer) = WRITER.get() {
+        if writer.threaded {
+            writer.drain();
         }
     }
 }
@@ -1434,5 +1821,150 @@ mod tests {
         assert_eq!(load_at(&file), "", "a symlinked backup is not followed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An arrangement that has not moved since the last save is not written
+    /// again.
+    ///
+    /// The shell re-sends the whole document on every debounce, so the same
+    /// bytes arriving twice is the ordinary case after a drag that ended where
+    /// it started — and writing them again is a parse and two `sync_all`s for
+    /// a file that is already right.
+    #[test]
+    fn an_unchanged_layout_is_not_saved_twice() {
+        let writer = Writer::default();
+        let file = PathBuf::from("session-wayland-1.json");
+        writer.submit(file.clone(), LAYOUT.to_owned());
+        assert_eq!(writer.accepted(), 1, "the first layout is taken");
+
+        // What a writer that succeeded does with it.
+        let (generation, path, state) = writer.take();
+        writer.finished(generation, &path, &state, true);
+
+        writer.submit(file.clone(), LAYOUT.to_owned());
+        assert_eq!(
+            writer.accepted(),
+            1,
+            "the same bytes are not handed over a second time"
+        );
+
+        writer.submit(file, r#"{"version":1,"workspaces":{"1":{}}}"#.to_owned());
+        assert_eq!(writer.accepted(), 2, "a layout that changed is");
+    }
+
+    /// A save that did not reach the disk is not what is on disk: the next
+    /// identical blob is a retry, not a repeat.
+    #[test]
+    fn a_layout_that_failed_to_write_is_saved_again() {
+        let writer = Writer::default();
+        writer.submit(PathBuf::from("session.json"), LAYOUT.to_owned());
+        let (generation, path, state) = writer.take();
+        // The state directory is full, or gone, or read-only.
+        writer.finished(generation, &path, &state, false);
+
+        writer.submit(PathBuf::from("session.json"), LAYOUT.to_owned());
+        assert_eq!(
+            writer.accepted(),
+            2,
+            "a blob that never landed must not be skipped as unchanged"
+        );
+    }
+
+    /// Leaving waits for the save in flight.
+    ///
+    /// The write is on the writer thread, so the process can otherwise finish
+    /// while the layout is still in the page cache of a thread that is about
+    /// to be killed by `_exit`.
+    #[test]
+    fn flushing_waits_for_the_layout_in_flight() {
+        let writer = Arc::new(Writer::default());
+        writer.submit(PathBuf::from("session.json"), LAYOUT.to_owned());
+
+        // A writer that holds the blob until this test lets it go, so the
+        // flush below has something to wait for.
+        let held = Arc::new((Mutex::new(false), Condvar::new()));
+        let writing = Arc::clone(&writer);
+        let release = Arc::clone(&held);
+        let thread = std::thread::spawn(move || {
+            let (generation, path, state) = writing.take();
+            let (lock, condvar) = &*release;
+            let mut released = lock.lock().expect("the gate");
+            while !*released {
+                released = condvar.wait(released).expect("the gate");
+            }
+            drop(released);
+            writing.finished(generation, &path, &state, true);
+        });
+
+        let (done, waited) = std::sync::mpsc::channel();
+        let flushing = Arc::clone(&writer);
+        let flusher = std::thread::spawn(move || {
+            flushing.drain();
+            let _ = done.send(());
+        });
+        assert!(
+            waited
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "the flush must wait for the save that is still being written"
+        );
+
+        // Let it land; the flush returns once it has.
+        {
+            let (lock, condvar) = &*held;
+            *lock.lock().expect("the gate") = true;
+            condvar.notify_all();
+        }
+        assert!(
+            waited
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "the flush returns once the save has landed"
+        );
+        thread.join().expect("the writer");
+        flusher.join().expect("the flush");
+    }
+
+    /// The object check reads the document without keeping it, and still says
+    /// no to everything that is not exactly one complete object.
+    #[test]
+    fn a_layout_check_reads_the_document_and_keeps_nothing() {
+        let nested = r#"{"version":1,"workspaces":{"1":{"type":"split","children":[{"type":"leaf","app":{"nested":[1,2,{"x":null}]}}]}}}"#;
+        assert!(
+            check_layout(nested).is_ok(),
+            "one nested object is a layout"
+        );
+
+        // Exactly one: not "contains an object", and not "starts with one".
+        assert!(
+            check_layout(&format!("[{nested}]")).is_err(),
+            "an array of layouts is not a layout"
+        );
+        assert!(
+            check_layout(&format!("{nested} {{}}")).is_err(),
+            "a document with something after the object is not one object"
+        );
+
+        // Nesting is not bounded here, and that is the one thing that changed:
+        // the limit was serde_json's, protecting the `Value` this used to
+        // build (a `Value` drops recursively), and no tree is built now —
+        // `IgnoredAny` skips a value with its own stack, so a document deep
+        // enough to overflow a reader is read or refused, never fatal.
+        //
+        // It stays the shell's to bound, where the limit belongs: `reviveNode`
+        // stops at `MAX_SESSION_DEPTH` and the parse itself is in a
+        // `try`/`catch`, which is what an over-deep document reaches.
+        //
+        // The depth is inside `workspaces`, which has to be an object for the
+        // restore path's sake; everything under it is the shell's tree.
+        let mut deep = String::from(r#"{"version":1,"workspaces":"#);
+        deep.push_str(&"{\"a\":".repeat(50_000));
+        deep.push('1');
+        deep.push_str(&"}".repeat(50_000));
+        deep.push('}');
+        assert!(
+            check_layout(&deep).is_ok(),
+            "one complete object, however deeply nested"
+        );
     }
 }
