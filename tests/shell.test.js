@@ -11060,6 +11060,35 @@ if (mode === 'scrolling') {
   check('and Revert takes it back without waiting out the deadline',
     sent.slice(before).some((m) => m.type === 'output.revert'));
 
+  /* The click that is not a change. Every `output.configure` is a display
+     change to the compositor: it applies it and arms the 12 s revert, even
+     when the value it was handed is the one already on the screen. So
+     clicking the option that is already marked current used to raise the
+     Keep bar and hold Save off for 13 s, asking about a change that never
+     happened. A choice that is already the value is not an edit. */
+  before = sent.length;
+  const activeRotation = controls('Rotation')[0].children
+    .find((o) => o._classes.has('active'));
+  check('the rotation the desktop is using is the one marked current',
+    activeRotation?.textContent === 'Normal');
+  click(activeRotation);
+  check('clicking it sends no configure, because nothing would change',
+    !sent.slice(before).some((m) => m.type === 'output.configure'));
+  check('and raises no Keep bar, because there is nothing to keep',
+    all(dialog(), 'settings-confirm').length === 0);
+  check('and leaves Save enabled, because the panel is not waiting on anything',
+    dialog().querySelector('.settings-save')?.disabled === false);
+
+  before = sent.length;
+  const activeScale = controls('Scale')[0].children
+    .find((o) => o._classes.has('active'));
+  check('the scale the desktop is using is the one marked current',
+    activeScale?.textContent === '1×');
+  click(activeScale);
+  check('clicking it sends no configure either',
+    !sent.slice(before).some((m) => m.type === 'output.configure') &&
+      all(dialog(), 'settings-confirm').length === 0);
+
   /* The expiry half, end to end in the stubbed DOM. `settingsPending`
      arms a 13 s mirror of the compositor's 12 s deadline: when it lapses
      with no answer, the Keep bar and the disabled Save must retire
