@@ -12698,6 +12698,48 @@ if (mode === 'scrolling') {
       globalThis.__shell.powerEl.hidden === true &&
       !sent.slice(before).some((m) => m.type === 'power.action'));
 
+    /* Opening the power menu takes the two radio pickers down with it, the
+       way each of them takes the other down: all three dock to the same
+       output, and the newest taking the keyboard would strand the older
+       listed and scanning, reachable by neither the arrows nor Escape.
+       What is checked is the whole close, not only the hidden flag — the
+       scan stops are what make a stranded picker harmless rather than
+       merely invisible, and the hand-back must not arrive after the power
+       menu's own request for the keyboard. */
+    emit({ type: 'shell.focus', accepted: true });
+    emit({ type: 'view.focused', id: 90 });
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('the network picker is up, for the strand below to strand',
+      globalThis.__shell.networkEl.hidden === false);
+    before = sent.length;
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const opened = sent.slice(before);
+    const focusAt = opened.findIndex((m) => m.type === 'shell.focus');
+    check('opening the power menu takes the network picker down',
+      globalThis.__shell.networkEl.hidden === true &&
+      opened.some((m) => m.type === 'network.scan' && m.enabled === false) &&
+      focusAt >= 0 &&
+      opened.findIndex((m) => m.type === 'network.scan' && m.enabled === false) < focusAt);
+    check('and the power menu is the one left up',
+      globalThis.__shell.powerEl.hidden === false);
+    emit({ type: 'shell.command', command: 'power', args: [] });
+
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('and the Bluetooth picker is up, for the same strand',
+      globalThis.__shell.bluetoothEl.hidden === false);
+    before = sent.length;
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const openedBt = sent.slice(before);
+    const btFocusAt = openedBt.findIndex((m) => m.type === 'shell.focus');
+    check('opening the power menu takes the Bluetooth picker down',
+      globalThis.__shell.bluetoothEl.hidden === true &&
+      openedBt.some((m) => m.type === 'bluetooth.scan' && m.enabled === false) &&
+      btFocusAt >= 0 &&
+      openedBt.findIndex((m) => m.type === 'bluetooth.scan' && m.enabled === false) < btFocusAt);
+    check('and the power menu is still the one left up',
+      globalThis.__shell.powerEl.hidden === false);
+    emit({ type: 'shell.command', command: 'power', args: [] });
+
     /* Quitting with an arrangement change still inside the one-second save
        debounce. Nothing flushes it at quit, so the last second of arrangement
        is lost: a window closed in it comes back as an unclaimed slot, one
