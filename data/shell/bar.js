@@ -491,6 +491,24 @@ function wireDndToggle(el) {
     e.stopPropagation?.();
     toggleNotificationDnd();
   });
+  /* A `bar_items` override builds a plain span where the shipped markup has
+     a button, and `updateDndToggle` gives it `role="button"` and
+     `tabindex="0"` — so it is announced as a button and can take the
+     keyboard, but a span has no native activation and Enter/Space would do
+     nothing. Answer them here, the way a button does (the keys `keyNavKey`
+     activates on): toggle, and stop the press doing anything else — Space
+     would otherwise scroll. A real `<button>` already activates on these
+     keys and fires the click above, so wiring them there too would toggle
+     twice, once on the press and once on the click. A held key repeats;
+     one press is one toggle. */
+  if (String(el.tagName ?? '').toLowerCase() !== 'button') {
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (isRepeatKeydown(e)) return;
+      e.preventDefault?.();
+      toggleNotificationDnd();
+    });
+  }
 }
 
 /* Guarded like every other write in this file: this runs on every status

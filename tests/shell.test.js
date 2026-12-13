@@ -243,7 +243,11 @@ function buildDesktop() {
   barRight.className = 'bar-right';
   for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
     'disk', 'net']) {
-    const child = new El('div');
+    /* The shipped dnd toggle is a `<button>` in index.html — the one bar
+       module that is — and `wireDndToggle` keys its keyboard handling off
+       that, so the stub has to build the same tag or the test would wire a
+       keydown handler onto a div the real page never shows. */
+    const child = new El(c === 'dnd' ? 'button' : 'div');
     child.className = `${c} module`;
     barRight.append(child);
   }
@@ -3571,6 +3575,47 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
   check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
+
+  /* The `bar_items` override builds the toggle as a span and `updateDndToggle`
+     gives it `role="button"` and `tabindex="0"`, so a reader announces a button
+     and the keyboard can land on it — but a span has no native activation, so
+     without a key handler Enter and Space would do nothing while the shipped
+     `<button>` toggles. The span must answer the keys the way the button does. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_items: ['dnd', 'clock'] });
+  const spanToggle = () => out().modules.dnd;
+  check('a bar_items override draws the toggle as a span named a button',
+    spanToggle() !== undefined
+    && spanToggle().tagName === 'span'
+    && spanToggle().attrs.role === 'button'
+    && spanToggle().attrs.tabindex === '0');
+  const keyOn = (el, key, extra = {}) => {
+    let prevented = false;
+    (el.listeners.keydown ?? []).forEach((fn) =>
+      fn({ key, preventDefault: () => { prevented = true; },
+        stopPropagation() {}, ...extra }));
+    return prevented;
+  };
+  keyOn(spanToggle(), 'Enter');
+  check('Enter on the override span toggles DND on',
+    globalThis.__shell.notificationDndForTest === true);
+  keyOn(spanToggle(), ' ');
+  check('and Space on it toggles DND back off',
+    globalThis.__shell.notificationDndForTest === false);
+  keyOn(spanToggle(), 'x');
+  check('an unrelated key on the override span does nothing',
+    globalThis.__shell.notificationDndForTest === false);
+  keyOn(spanToggle(), 'Enter', { repeat: true });
+  check('and a held Enter (auto-repeat) does not toggle again',
+    globalThis.__shell.notificationDndForTest === false);
+
+  /* Back to the shipped markup: its toggle is a real `<button>`, whose
+     activation the engine supplies, so it must not also carry a keydown
+     toggle — the keydown would toggle on the press and the engine's click
+     on the release, landing back where it started. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('the shipped toggle carries no keydown toggle of its own',
+    (toggle().listeners.keydown ?? []).length === 0);
 }
 
 /* The disk module draws the root filesystem's free space from `disk_free`. A
