@@ -804,6 +804,141 @@ mod configure_commit_tests;
 #[cfg(test)]
 pub(crate) mod test_client;
 
+/// The version every global in `PROTOCOL_VERSIONS` is advertised at, checked
+/// against the XML shipped by the crates `Cargo.lock` pins —
+/// `wayland-protocols` 0.32.13 and `wayland-protocols-wlr` 0.3.12.
+///
+/// An advertised version is a contract: it decides which requests and events
+/// exist on the object a client gets back, and `wayland-info` prints it. A
+/// global bumped in its module but not here (or in `docs/protocols.md`, which
+/// carries the same table for readers) has changed that contract with nobody
+/// recording it — which is exactly how a client ends up offered a request it
+/// cannot make.
+///
+/// The numbers are literals rather than references to the modules' constants
+/// on purpose: the point is to compare the audited answer against what the
+/// code does, and comparing a constant with itself would not catch a bump.
+///
+/// `zwlr_layer_shell_v1` is Smithay's global rather than one this crate
+/// creates, and it is here because the copy under `protocols/` that the
+/// integration client is generated from has to say what the server serves.
+#[cfg(test)]
+const PROTOCOL_VERSIONS: &[(&str, u32)] = &[
+    ("wp_color_manager_v1", 3),
+    ("wp_color_representation_manager_v1", 1),
+    ("zwlr_foreign_toplevel_manager_v1", 3),
+    ("zwlr_gamma_control_manager_v1", 1),
+    ("zwlr_layer_shell_v1", 5),
+    ("zwlr_output_manager_v1", 4),
+    ("zwlr_output_power_manager_v1", 1),
+    ("zwlr_screencopy_manager_v1", 3),
+    ("ext_workspace_manager_v1", 1),
+];
+
+#[cfg(test)]
+mod protocol_version_tests {
+    use super::PROTOCOL_VERSIONS;
+
+    /// The XML copies under `protocols/`, and the interface whose version each
+    /// one declares. These are the only XMLs the repository carries: every
+    /// other protocol comes from the pinned crates through Smithay.
+    const VENDORED: &[(&str, &str)] = &[
+        (
+            "zwlr_layer_shell_v1",
+            include_str!("../../../../protocols/wlr-layer-shell-unstable-v1.xml"),
+        ),
+        (
+            "zwlr_foreign_toplevel_manager_v1",
+            include_str!("../../../../protocols/wlr-foreign-toplevel-management-unstable-v1.xml"),
+        ),
+        (
+            "zwlr_output_manager_v1",
+            include_str!("../../../../protocols/wlr-output-management-unstable-v1.xml"),
+        ),
+        (
+            "zwlr_output_power_manager_v1",
+            include_str!("../../../../protocols/wlr-output-power-management-unstable-v1.xml"),
+        ),
+    ];
+
+    fn advertised(interface: &str) -> u32 {
+        PROTOCOL_VERSIONS
+            .iter()
+            .find(|(name, _)| *name == interface)
+            .unwrap_or_else(|| panic!("{interface} is advertised but has no entry in the table"))
+            .1
+    }
+
+    /// The `version` attribute on `<interface name="...">`, which is the
+    /// highest version the XML defines for that interface.
+    fn xml_interface_version(xml: &str, interface: &str) -> u32 {
+        let needle = format!("<interface name=\"{interface}\" version=\"");
+        let start = xml
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{interface} is not in the vendored XML"))
+            + needle.len();
+        let rest = &xml[start..];
+        let end = rest
+            .find('"')
+            .unwrap_or_else(|| panic!("{interface}'s version attribute is unterminated"));
+        rest[..end]
+            .parse()
+            .unwrap_or_else(|_| panic!("{interface}'s version is not a number"))
+    }
+
+    #[test]
+    fn the_globals_this_crate_creates_match_the_table() {
+        assert_eq!(
+            advertised("wp_color_manager_v1"),
+            crate::color_management::VERSION
+        );
+        assert_eq!(
+            advertised("wp_color_representation_manager_v1"),
+            crate::color_representation::VERSION
+        );
+        assert_eq!(
+            advertised("zwlr_foreign_toplevel_manager_v1"),
+            crate::foreign_toplevel::VERSION
+        );
+        assert_eq!(
+            advertised("zwlr_gamma_control_manager_v1"),
+            crate::gamma::VERSION
+        );
+        assert_eq!(
+            advertised("zwlr_output_manager_v1"),
+            crate::output_management::VERSION
+        );
+        assert_eq!(
+            advertised("zwlr_output_power_manager_v1"),
+            crate::output_power::VERSION
+        );
+        assert_eq!(
+            advertised("zwlr_screencopy_manager_v1"),
+            crate::screencopy::VERSION
+        );
+        assert_eq!(
+            advertised("ext_workspace_manager_v1"),
+            crate::workspace::VERSION
+        );
+    }
+
+    #[test]
+    fn the_vendored_xml_declares_the_version_the_table_pins() {
+        // The integration client is generated from these files, so a stale
+        // copy is a client built against a different contract than the one
+        // the compositor serves. `wlr-layer-shell` drifted that way once: the
+        // vendored XML sat at version 4 while the pinned crate, and the
+        // global Smithay creates from it, had moved to 5.
+        for (interface, xml) in VENDORED {
+            assert_eq!(
+                xml_interface_version(xml, interface),
+                advertised(interface),
+                "the vendored {interface} XML disagrees with the version the compositor advertises"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod grab_focus_tests {
     use super::*;

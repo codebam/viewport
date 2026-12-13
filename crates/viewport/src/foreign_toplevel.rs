@@ -31,7 +31,7 @@ use crate::state::trusted_native;
 
 /// Version 3: `parent` arrived there, and a taskbar that cannot see which
 /// window a dialogue belongs to lists it as though it were its own program.
-const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 3;
 
 /// One window, as the outside sees it.
 #[derive(Debug, Clone, Default)]

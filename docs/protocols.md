@@ -697,6 +697,94 @@ load-bearing rather than optional, each for a non-obvious reason:
 | `virtual-keyboard` | `wtype`, accessibility tools, and injecting keystrokes in tests |
 | `primary-selection` | middle-click paste |
 
+### Versions
+
+An advertised version is a promise about which requests and events exist on the
+object a client gets back, and `wayland-info` prints it. It has to be the
+version the XML declares in the crate `Cargo.lock` pins — `wayland-protocols`
+0.32.13 and `wayland-protocols-wlr` 0.3.12, which is what the bindings on both
+sides of the socket were generated from. Bound lower, a client is denied a
+request that exists; bound higher, it is offered one the object does not have,
+which the server answers with a protocol error and a dropped connection rather
+than a missing feature.
+
+Every wayland-protocols interface this compositor advertises, and the version
+each is bound at. The core Wayland interfaces (`wl_compositor` at 5,
+`wl_seat` at 10, `wl_output`, `wl_shm`, `wl_data_device_manager`) are not
+listed: they are the protocol itself rather than wayland-protocols, and
+Smithay's state objects create them.
+
+| Interface | Version | Global created by |
+| --- | --- | --- |
+| `ext-background-effect-v1` | 1 | Smithay, when the renderer can blur |
+| `ext-data-control-v1` | 1 | Smithay |
+| `ext-foreign-toplevel-list-v1` | 1 | Smithay |
+| `ext-idle-notify-v1` | 2 | Smithay |
+| `ext-image-copy-capture-v1` | 1 | Smithay |
+| `ext-image-capture-source-v1` | 1 | Smithay, output and foreign-toplevel sources |
+| `ext-session-lock-v1` | 1 | Smithay |
+| `ext-workspace-v1` | 1 | this crate, `workspace.rs` |
+| `linux-dmabuf-v1` | 6 | Smithay, with default feedback |
+| `org-kde-kwin-server-decoration` | 1 | Smithay |
+| `wp-alpha-modifier-v1` | 1 | Smithay |
+| `wp-color-management-v1` | 3 | this crate, `color_management.rs` |
+| `wp-color-representation-v1` | 1 | this crate, `color_representation.rs` |
+| `wp-commit-timing-v1` | 1 | Smithay |
+| `wp-content-type-v1` | 1 | Smithay |
+| `wp-cursor-shape-v1` | 2 | Smithay |
+| `wp-drm-lease-v1` | 1 | Smithay, one per card, DRM backend only |
+| `wp-fifo-v1` | 1 | Smithay |
+| `wp-fractional-scale-v1` | 1 | Smithay |
+| `wp-pointer-warp-v1` | 1 | Smithay |
+| `wp-presentation` | 2 | Smithay |
+| `wp-security-context-v1` | 1 | Smithay |
+| `wp-single-pixel-buffer-v1` | 1 | Smithay |
+| `wp-tearing-control-v1` | 1 | Smithay |
+| `wp-viewporter` | 1 | Smithay |
+| `xdg-activation-v1` | 1 | Smithay |
+| `xdg-decoration` | 2 | Smithay |
+| `xdg-dialog-v1` | 1 | Smithay |
+| `xdg-foreign-v2` | 1 | Smithay |
+| `xdg-output` | 3 | Smithay |
+| `xdg-system-bell-v1` | 1 | Smithay |
+| `xdg-toplevel-icon-v1` | 1 | Smithay |
+| `xdg-toplevel-tag-v1` | 1 | Smithay |
+| `xdg-shell` | 7 | Smithay |
+| `xwayland-shell-v1` | 1 | Smithay, Xwayland only |
+| `xwayland-keyboard-grab-v1` | 1 | Smithay, Xwayland only |
+| `wlr-data-control` | 2 | Smithay |
+| `wlr-foreign-toplevel-management` | 3 | this crate, `foreign_toplevel.rs` |
+| `wlr-gamma-control` | 1 | this crate, `gamma.rs` |
+| `wlr-layer-shell` | 5 | Smithay |
+| `wlr-output-management` | 4 | this crate, `output_management.rs` |
+| `wlr-output-power-management` | 1 | this crate, `output_power.rs` |
+| `wlr-screencopy` | 3 | this crate, `screencopy.rs` |
+| `wl-idle-inhibit` | 1 | Smithay |
+| `input-method-v2` | 1 | Smithay |
+| `keyboard-shortcuts-inhibit-v1` | 1 | Smithay |
+| `pointer-constraints-v1` | 1 | Smithay |
+| `pointer-gestures-v1` | 3 | Smithay |
+| `primary-selection` | 1 | Smithay |
+| `relative-pointer-v1` | 1 | Smithay |
+| `tablet-v2` | 1 of 2 | Smithay |
+| `text-input-v3` | 1 | Smithay |
+| `virtual-keyboard-v1` | 1 | Smithay |
+
+`tablet-v2` is the one entry below its XML, and deliberately so: version 2 adds
+`zwp_tablet_tool_v2.bustype` and the pad's `dial`, neither of which this seat
+produces, and a client told it may wait for events that never come waits for
+them. The rest of the table is what the pinned XML declares.
+
+The eight globals this crate creates are pinned by a test in
+`crates/viewport/src/handlers/mod.rs`: it holds the version each module creates
+its global at against the audited number, so a bump that changes one without
+the other fails rather than shipping. The same test holds the XML copies under
+`protocols/` — the ones `scripts/integration.sh` generates its client from —
+against the version the server serves. `wlr-layer-shell` had drifted there:
+the copy sat at version 4 while the pinned `wayland-protocols-wlr` crate, and
+the global Smithay creates from it, had moved to 5, so the integration client
+was being compiled against a contract the compositor no longer served.
+
 ## ext-workspace-v1
 
 Implemented in `crates/viewport/src/workspace.rs`, and a relay rather than a
@@ -1014,8 +1102,8 @@ window as it crosses a monitor edge, which the client is never told about.
 
 **What was rejected, and why.**
 
-- **Xwayland's own `-scale`.** Not in the pinned Xwayland (24.1.13, in the
-  flake and in nixpkgs both — the option list has `-dpi` and `-hidpi` and no
+- **Xwayland's own `-scale`.** Not in the pinned Xwayland (24.1.14, the same
+  in the flake and in nixpkgs — the option list has `-dpi` and `-hidpi` and no
   `-scale`), so it cannot be the mechanism here. It also moves the whole X
   coordinate space, which every compositor that uses it has to compensate for
   in its window manager. The client scale above is the same idea implemented
