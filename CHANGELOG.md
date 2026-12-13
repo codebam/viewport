@@ -82,6 +82,17 @@ to summarise rather than to duplicate.
   finally receive anything, and the disallowed-origin discard that empties the
   queue reports what it discarded instead of leaving the tally behind.
 
+- A CDP shell whose page session dies mid-`evaluate` keeps the events it was
+  delivering. `drain_queued` put the refused event back, but left `ready`
+  true and returned the error — and the caller's `?` exits the process — so a
+  renderer crash or detached page lost the very queue the disconnect path
+  exists to preserve, instead of holding those events for the next page. A
+  refused evaluate, whether draining the queue or dispatching one live
+  compositor event, is now logged and routed into the disconnect state
+  (`handle_disconnect`): the session id is forgotten, the load gate shuts, and
+  the undelivered events wait for a fresh page to attach and load rather than
+  being shed with the process.
+
 - A dialogue opened by another window is listed under it rather than as its own
   program. The foreign-toplevel global has advertised version 3 — whose only
   addition is the `parent` event — since it was written and never sent one, so a
