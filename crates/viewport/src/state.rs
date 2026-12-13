@@ -1215,7 +1215,13 @@ pub struct ViewportState {
     pub auto_hdr: std::collections::HashMap<String, u32>,
     /// Whether the set of fullscreen windows has moved since the last
     /// `sync_auto_hdr`, so the ordinary loop turn does not scan for nothing.
+    /// Also set by the retry timer, because a switch the connector refused is
+    /// owed another attempt and no window change is coming to ask for one.
     pub auto_hdr_pending: bool,
+    /// How many of `AUTO_HDR_RETRIES` attempts a refused switch has had. Reset
+    /// by a turn that refuses nothing, so the bound is on one run of refusals
+    /// rather than on the session.
+    pub auto_hdr_retries: u32,
     /// Hyprland's `render:cm_sdr_eotf`: what a surface's buffers are assumed
     /// to contain when the client declared no image description. An output
     /// with an ICC profile always assumes sRGB — see `render_pass`.
@@ -1403,6 +1409,11 @@ pub struct ViewportState {
     /// Whether that watchdog is already armed, so a flip on every output does
     /// not arm a timer per output.
     pub gpu_watch: bool,
+    /// The timer a refused auto-HDR switch is retried on.
+    pub auto_hdr_timer: crate::timer::DeadlineTimer<Self>,
+    /// Whether a retry is already on that timer, so a turn refused twice in a
+    /// row arms one attempt for the one that is owed.
+    pub auto_hdr_watch: bool,
     /// The path to the active configuration file, if any.
     pub config_file_path: Option<std::path::PathBuf>,
     /// Which top-level settings have been changed at runtime or loaded from
@@ -2198,6 +2209,7 @@ impl ViewportState {
             cm_auto_hdr: 1,
             auto_hdr: std::collections::HashMap::new(),
             auto_hdr_pending: false,
+            auto_hdr_retries: 0,
             cm_sdr_eotf: viewport_vulkan::color::SdrEotf::Srgb,
             icc_cubes: std::collections::HashMap::new(),
             next_icc_cube_token: 1,
@@ -2255,6 +2267,11 @@ impl ViewportState {
             cast_timer: crate::timer::DeadlineTimer::new("screen share", Self::cast_tick),
             gpu_timer: crate::timer::DeadlineTimer::new("gpu watchdog", Self::gpu_tick),
             gpu_watch: false,
+            auto_hdr_timer: crate::timer::DeadlineTimer::new(
+                "auto-hdr retry",
+                Self::auto_hdr_retry_tick,
+            ),
+            auto_hdr_watch: false,
             config_file_path: None,
             settings_touched: std::collections::HashSet::new(),
             input_settings_touched: std::collections::HashSet::new(),
