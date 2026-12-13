@@ -125,6 +125,15 @@ pub struct Notifications {
     /// server thread reads it on the next notification, rather than the
     /// setting being fixed at the moment the bus name was claimed.
     default_sound: Arc<Mutex<Option<crate::sound::Sound>>>,
+    /// Whether notifications are retained after the popup goes.
+    ///
+    /// The history limit is the authoritative switch: a limit of zero means
+    /// nothing is kept, so claiming `persistence` then would promise a
+    /// client the one thing this session turned off. Behind a lock and
+    /// shared with the D-Bus thread, like `default_sound`, because the
+    /// configuration is reloadable: `set_history_limit` writes it here and
+    /// `GetCapabilities` reads it on the next call.
+    retained: Arc<Mutex<bool>>,
 }
 
 impl Default for Notifications {
@@ -135,6 +144,7 @@ impl Default for Notifications {
             next: Arc::new(AtomicU32::new(1)),
             owners: Arc::new(Mutex::new(HashMap::new())),
             default_sound: Arc::new(Mutex::new(None)),
+            retained: Arc::new(Mutex::new(true)),
         }
     }
 }
@@ -158,6 +168,7 @@ impl Notifications {
             next: next.clone(),
             owners,
             default_sound: self.default_sound.clone(),
+            retained: self.retained.clone(),
             // A headless run, or one with no sound server, gets no sounds and
             // every other part of a notification unchanged; see
             // `sound::Player::for_run`.
@@ -200,6 +211,18 @@ impl Notifications {
     pub fn set_default_sound(&self, sound: Option<crate::sound::Sound>) {
         if let Ok(mut default) = self.default_sound.lock() {
             *default = sound;
+        }
+    }
+
+    /// Whether notifications are retained after the popup goes.
+    ///
+    /// Applied on every configuration load, alongside the history limit
+    /// itself: a limit of zero drops the claim with it, so a reload that
+    /// turned the centre off stops promising `persistence` on the next
+    /// `GetCapabilities` rather than at the next restart.
+    pub fn set_history_limit(&self, limit: usize) {
+        if let Ok(mut retained) = self.retained.lock() {
+            *retained = limit > 0;
         }
     }
 
@@ -285,6 +308,8 @@ struct Server {
     /// Which connection owns which id; see `Notifications::owners`.
     owners: Arc<Mutex<HashMap<u32, String>>>,
     default_sound: Arc<Mutex<Option<crate::sound::Sound>>>,
+    /// Whether notifications are retained; see `Notifications::set_history_limit`.
+    retained: Arc<Mutex<bool>>,
     /// Absent when there is no sound server to play through.
     player: Option<crate::sound::Player>,
 }
@@ -538,15 +563,29 @@ impl Server {
 
     /// What this implementation supports. A sender checks these before using
     /// them, so claiming something absent is worse than claiming nothing.
+    ///
+    /// The two conditional claims mirror the two switches that turn the
+    /// behaviour off: `sound` needs a player to play through, and
+    /// `persistence` needs a history that keeps anything. Each is dropped
+    /// the moment its switch goes off, so the answer tracks the session
+    /// rather than the binary.
     fn get_capabilities(&self) -> Vec<String> {
         let mut capabilities = vec![
             "actions".to_owned(),
             "body".to_owned(),
-            // No "body-markup": the shell decides how a body is rendered, and
-            // promising markup the stylesheet may not honour would show tags
-            // as text.
-            "persistence".to_owned(),
+            // No "body-markup": the shell draws the body with `textContent`
+            // (see `showNotification` in `data/shell/notifications.js`), so
+            // promising markup would show tags as text rather than render
+            // them. The `body` above is plain text, which is what the shell
+            // does render.
         ];
+        // Retained only when the history keeps anything. A client that
+        // trusts `persistence` drops its own reminding function; with
+        // `notifications.history: 0` this session keeps no record at all,
+        // so the claim would be the one the note above warns against.
+        if *crate::dbus_util::lock_unpoisoned(&self.retained) {
+            capabilities.push("persistence".to_owned());
+        }
         // Only when there is something to play through. A session with no
         // sound server claiming "sound" is exactly the absent capability the
         // note above warns about: a sender that sets `suppress-sound` and
@@ -667,6 +706,9 @@ impl History {
     ///
     /// Applied on reload as well as at startup, so lowering it takes the
     /// oldest entries away rather than waiting for them to age out.
+    ///
+    /// `retained` is the same fact from the bus side: a history that keeps
+    /// nothing must not claim `persistence`.
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
         self.trim();
@@ -1102,6 +1144,7 @@ mod tests {
             next: Arc::new(AtomicU32::new(1)),
             owners: Arc::new(Mutex::new(HashMap::new())),
             default_sound: Arc::new(Mutex::new(None)),
+            retained: Arc::new(Mutex::new(true)),
             // No sound server under a test runner, and none wanted: these
             // cover id allocation. What plays is [`sound`]'s, tested directly.
             player: None,
@@ -1464,5 +1507,178 @@ mod tests {
         // Newest first: the cap takes the oldest away, not the new one.
         assert_eq!(history.entries().first().map(|n| n.id), Some(1000));
         assert!(history.entries().last().is_some_and(|n| n.id > 1));
+    }
+
+    // -- Capabilities -----------------------------------------------------
+    //
+    // `GetCapabilities` is a promise a sender acts on before sending: it
+    // strips markup it otherwise would have sent, drops its own reminding
+    // icon when `persistence` is claimed, and stays silent when `sound` is
+    // claimed and `suppress-sound` is set. Each test below pins one answer
+    // to the behaviour behind it.
+
+    /// The unconditional claims: `actions` because `parse_actions` turns the
+    /// flat list into buttons the shell draws and `invoke_action` answers
+    /// them; `body` because the shell draws the body text. No
+    /// `body-markup`: both popup and centre assign `textContent`, so markup
+    /// would arrive as literal tags.
+    #[test]
+    fn capabilities_claim_actions_and_plain_text_body_only() {
+        let (server, _channel) = server();
+        let capabilities = server.get_capabilities();
+        assert!(capabilities.contains(&"actions".to_owned()));
+        assert!(capabilities.contains(&"body".to_owned()));
+        assert!(
+            !capabilities.contains(&"body-markup".to_owned()),
+            "the shell renders the body with textContent, never markup"
+        );
+        assert!(
+            !capabilities.contains(&"body-images".to_owned()),
+            "there is nowhere an image in a body could be drawn"
+        );
+        assert!(
+            !capabilities.contains(&"body-hyperlinks".to_owned()),
+            "body text is drawn, not linked"
+        );
+        assert!(
+            !capabilities.contains(&"action-icons".to_owned()),
+            "action buttons are labelled with text"
+        );
+        assert!(
+            !capabilities.contains(&"icon-static".to_owned())
+                && !capabilities.contains(&"icon-multi".to_owned()),
+            "the app icon is carried to the shell but never drawn"
+        );
+    }
+
+    /// A server with no player must not claim `sound`: a sender that sets
+    /// `suppress-sound` on that claim and plays its own would go silent on
+    /// a machine with no sound server at all.
+    #[test]
+    fn capabilities_omit_sound_without_a_player() {
+        let (server, _channel) = server();
+        assert!(
+            !server.get_capabilities().contains(&"sound".to_owned()),
+            "no player, no sound claim"
+        );
+    }
+
+    /// A server whose history keeps nothing must not claim `persistence`:
+    /// a client that trusts it drops its own reminding function, and with
+    /// `notifications.history: 0` nothing here is retained after the popup.
+    #[test]
+    fn capabilities_omit_persistence_when_the_history_keeps_nothing() {
+        let notifications = Notifications::default();
+        notifications.set_history_limit(0);
+        assert!(
+            !*crate::dbus_util::lock_unpoisoned(&notifications.retained),
+            "a zero limit turns retention off"
+        );
+
+        let (sender, _channel) = smithay::reexports::calloop::channel::sync_channel::<Message>(64);
+        let server = Server {
+            sender,
+            next: Arc::new(AtomicU32::new(1)),
+            owners: Arc::new(Mutex::new(HashMap::new())),
+            default_sound: Arc::new(Mutex::new(None)),
+            retained: notifications.retained.clone(),
+            player: None,
+        };
+        assert!(
+            !server
+                .get_capabilities()
+                .contains(&"persistence".to_owned()),
+            "retention off means no persistence claim"
+        );
+
+        // And the claim comes back with the history.
+        notifications.set_history_limit(DEFAULT_HISTORY);
+        assert!(server
+            .get_capabilities()
+            .contains(&"persistence".to_owned()));
+    }
+
+    /// The default session retains: with the default limit the history
+    /// keeps notifications past the popup, which is what `persistence`
+    /// promises.
+    #[test]
+    fn capabilities_claim_persistence_by_default() {
+        let (server, _channel) = server();
+        assert!(
+            server
+                .get_capabilities()
+                .contains(&"persistence".to_owned()),
+            "the default history retains what was notified"
+        );
+        // And it is real retention, not only the claim: the same history
+        // keeps the record the centre shows.
+        let mut history = History::default();
+        assert!(history.record(&kept(1, "kept")));
+        assert_eq!(history.entries().len(), 1);
+    }
+
+    /// `sound` is claimed exactly when a player exists, which is also the
+    /// condition under which `notify` plays `sound-file`/`sound-name` and
+    /// honours `suppress-sound`. A `Server` holding a `Some` player is the
+    /// claim's premise; the hints behind it are pinned here directly.
+    #[test]
+    fn capabilities_claim_sound_only_with_a_player() {
+        // `Player::for_run(true)` is `None` by construction, and a headless
+        // session is exactly one with nothing to play through: the claim
+        // and the player stand or fall together.
+        assert!(crate::sound::Player::for_run(true).is_none());
+        let (server, _channel) = server();
+        assert!(
+            !server.get_capabilities().contains(&"sound".to_owned()),
+            "no player, no sound claim"
+        );
+        // The hints behind the claim, directly: a file is played, a name is
+        // played, and suppress silences even a sender-named sound.
+        let file = hints(&[(
+            "sound-file",
+            zbus::OwnedVariant::from(zbus::Str::from("/sounds/chime.ogg")),
+        )]);
+        assert_eq!(
+            sound(&file, None),
+            Some(crate::sound::Sound::File("/sounds/chime.ogg".to_owned()))
+        );
+        let suppressed = hints(&[
+            (
+                "sound-file",
+                zbus::OwnedVariant::from(zbus::Str::from("/sounds/chime.ogg")),
+            ),
+            ("suppress-sound", zbus::OwnedVariant::from(true)),
+        ]);
+        assert_eq!(sound(&suppressed, None), None);
+    }
+
+    /// Every claim is a standard capability or an `x-` vendor extension:
+    /// the specification allows nothing else, and a stray word would be a
+    /// capability no client understands.
+    #[test]
+    fn every_capability_is_a_standard_name() {
+        const STANDARD: &[&str] = &[
+            "action-icons",
+            "actions",
+            "body",
+            "body-hyperlinks",
+            "body-images",
+            "body-markup",
+            "icon-multi",
+            "icon-static",
+            "persistence",
+            "sound",
+        ];
+        let (server, _channel) = server();
+        for capability in server.get_capabilities() {
+            assert!(
+                STANDARD.contains(&capability.as_str()) || capability.starts_with("x-"),
+                "{capability:?} is not a standard capability"
+            );
+            assert!(
+                !capability.contains(' '),
+                "capability names contain no spaces"
+            );
+        }
     }
 }
