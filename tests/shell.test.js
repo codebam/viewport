@@ -9569,6 +9569,7 @@ if (mode === 'scrolling') {
   const highlighted = () => rows().findIndex((r) => r._classes.has('selected'));
   const label = (row) => row.children[0].textContent;
 
+  const beforeOpen = sent.length;
   emit({ type: 'screencast.pick', id: 7, selected: 0, sources: [
     { kind: 'window', label: 'a terminal', detail: 'foot' },
     { kind: 'window', label: '', detail: 'firefox' },
@@ -9578,6 +9579,46 @@ if (mode === 'scrolling') {
   check('the chooser is up', screencastEl.hidden === false);
   check('one row per source', rows().length === 3);
   check('the first is highlighted', highlighted() === 0);
+
+  /* The compositor intercepts every key while the chooser is up, so the
+     page never sees an arrow and does not ask for the keyboard. What it can
+     still get wrong is everything a screen reader or a switch reads: whether
+     the question is a dialog, which row is the answer, and where the page's
+     own focus is. Those are the parts checked here — the keys are somebody
+     else's and are proved by the compositor's own tests. */
+  const openDialog = screencastEl.children[0];
+  const openList = openDialog.children
+    .find((c) => c._classes.has('screencast-list'));
+  check('the chooser says it is a dialog',
+    openDialog.getAttribute('role') === 'dialog'
+      && openDialog.getAttribute('aria-modal') === 'true');
+  check('and is named by its title',
+    openDialog.getAttribute('aria-labelledby') === 'screencast-title'
+      && openDialog.querySelector('.screencast-title').id === 'screencast-title');
+  check('and described by what is being asked',
+    openDialog.getAttribute('aria-describedby') === 'screencast-help'
+      && openDialog.querySelector('.screencast-help').id === 'screencast-help');
+  check('the choices are a listbox of options',
+    openList.getAttribute('role') === 'listbox'
+      && rows().every((r) => r.getAttribute('role') === 'option'));
+  /* A row with the page's focus is one an assistive client can read out and
+     a switch can activate; a row that only has a class is drawn but not
+     reachable. */
+  check('the first choice is focused when the dialog opens',
+    rows()[0]._focused === true);
+  check('and only it would be a Tab stop',
+    rows()[0].tabIndex === 0
+      && rows()[1].tabIndex === -1 && rows()[2].tabIndex === -1);
+  check('the screen reader is told which choice is current',
+    rows()[0].getAttribute('aria-selected') === 'true'
+      && rows()[1].getAttribute('aria-selected') === 'false');
+  /* The one thing the page must *not* do: ask for the keyboard. That move
+     would take focus off the desktop for a chooser the compositor is
+     already steering, and shell.md calls it out as the exception. */
+  check('opening the chooser leaves the desktop keyboard alone',
+    !sent.slice(beforeOpen).some((m) => m.type === 'shell.focus'));
+  check('because the page deliberately has no key handler for it',
+    (openDialog.listeners.keydown ?? []).length === 0);
   check('a window is named by its title', label(rows()[0]) === 'a terminal');
   /* A row with no text in it reads as a bug rather than as a choice. */
   check('an untitled window still says something',
@@ -9624,6 +9665,18 @@ if (mode === 'scrolling') {
   check('the highlight moved', highlighted() === 2);
   check('and only one row has it',
     rows().filter((r) => r._classes.has('selected')).length === 1);
+  /* The compositor re-sends the whole list on every arrow, which builds new
+     rows and drops the focus the page had put on the old one. Putting it
+     back on the highlighted row is what makes the arrows audible: a screen
+     reader follows the focused option, and an option that is only coloured
+     is a selection nobody using one can hear move. */
+  check('the page focus followed the step',
+    rows()[2]._focused === true && rows()[0]._focused === false);
+  check('and the accessible selection moved with it',
+    rows()[2].getAttribute('aria-selected') === 'true'
+      && rows().filter((r) => r.getAttribute('aria-selected') === 'true').length === 1);
+  check('with the Tab stop on the new row',
+    rows()[2].tabIndex === 0 && rows()[0].tabIndex === -1);
 
   /* An answer for a request that is already dealt with must not take down the
      chooser that replaced it. */
@@ -9665,6 +9718,12 @@ if (mode === 'scrolling') {
   check('input capture says local events leave the compositor',
     captureDialog.children.find((c) => c._classes.has('screencast-devices')).textContent
       === 'It would receive events from the keyboard and mouse. Press Ctrl+Alt+Escape to stop capture.');
+  /* Nothing to choose between, so the question itself is what holds the
+     page's focus. A dialog nobody can reach is one a screen reader reads as
+     a stray sentence over the desktop. */
+  check('a yes-or-no remote question focuses the dialog',
+    captureDialog._focused === true && captureDialog.tabIndex === -1);
+  check('and has no rows to offer as choices', rows().length === 0);
   emit({ type: 'screencast.pick.done', id: 8 });
 
   /* A remote request that wants only the pointer — the shape Xwayland's
@@ -9708,6 +9767,31 @@ if (mode === 'scrolling') {
   ] });
   check('the shortcut dialog is up', screencastEl.hidden === false);
   check('one row per shortcut', rows().length === 2);
+  /* The same accessibility tree as the chooser, with the difference the
+     question has: this one is a yes or no to the whole list, so the list is
+     a list rather than a listbox and no row claims to be the selection.
+     Enter allows the lot and Escape refuses it — both keys the compositor
+     routes here, as the line under the list says. */
+  const shortcutDialog = screencastEl.children[0];
+  const shortcutList = shortcutDialog.children
+    .find((c) => c._classes.has('screencast-list'));
+  check('the shortcut question says it is a dialog',
+    shortcutDialog.getAttribute('role') === 'dialog'
+      && shortcutDialog.getAttribute('aria-modal') === 'true');
+  check('and is named by its title',
+    shortcutDialog.getAttribute('aria-labelledby') === 'screencast-title'
+      && shortcutDialog.querySelector('.screencast-title').id === 'screencast-title');
+  check('the question itself holds the page focus',
+    shortcutDialog._focused === true);
+  check('the chords are a plain list, not a listbox of choices',
+    shortcutList.getAttribute('role') === 'list'
+      && rows().every((r) => r.getAttribute('role') === 'listitem'));
+  check('and no chord pretends to be the selected one',
+    rows().every((r) => r.getAttribute('aria-selected') === null
+      && r.tabIndex !== 0));
+  check('the answer is yes or no to the whole list',
+    shortcutDialog.children.find((c) => c._classes.has('screencast-keys'))
+      .textContent === 'Enter allow · Esc cancel');
   /* The chord is what the person compares against their own keyboard, so it
      is the row's headline rather than the description. */
   check('a row is headed by the chord', label(rows()[0]) === 'Mod4+grave');

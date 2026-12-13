@@ -24,6 +24,62 @@
  * load order and shell.md for what the whole is meant to do.
  */
 
+/* What a chooser owes a screen reader, and what it must not do.
+ *
+ * The compositor owns the keys while one of these is up — it intercepts every
+ * press before the page sees one, which is why there is no `keydown` here and
+ * no `shell.focus` (shell.md names this chooser as the exception to `keys.js`).
+ * What the page does own is its own focus and what an assistive client is
+ * told: that the question is a dialog, which row is the answer, and where the
+ * document's focus is so a reader follows the arrows the compositor is
+ * pressing. A row with only a highlight is drawn but unreachable; a dialog
+ * with no role is a stray sentence over the desktop.
+ *
+ * Moving the document's focus does not move the desktop's: it is the page's
+ * internal caret, not the Wayland keyboard, so it takes nothing from the
+ * window that had it.
+ */
+
+/* Make a chooser one dialog to the accessibility tree, named by its title
+ * and described by the sentence underneath it. `-1` rather than `0` because
+ * it is reachable by script but not a Tab stop: there is one dialog and it
+ * goes away when answered, and a Tab stop left behind is a place the caret
+ * could land in an empty page. */
+function markScreencastDialog(dialog, title, help) {
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.tabIndex = -1;
+  title.id = 'screencast-title';
+  help.id = 'screencast-help';
+  dialog.setAttribute('aria-labelledby', 'screencast-title');
+  dialog.setAttribute('aria-describedby', 'screencast-help');
+}
+
+/* Mark a row as one of the things being chosen between.
+ *
+ * `aria-selected` is the same statement as the `selected` class, said in the
+ * tree a screen reader walks, and it is redrawn on every arrow because the
+ * compositor re-sends the whole list rather than moving anything here. */
+function markScreencastSource(row, index, selected) {
+  const here = index === selected;
+  if (here) row.classList.add('selected');
+  row.setAttribute('role', 'option');
+  row.setAttribute('aria-selected', here ? 'true' : 'false');
+  /* A roving Tab stop: the list is entered once and the arrows do the rest,
+     as on every other list the shell draws. */
+  row.tabIndex = here ? 0 : -1;
+}
+
+/* Put the document's focus on the row the compositor has highlighted.
+ *
+ * Called after the dialog is in the page, because focusing a detached element
+ * does nothing in a real document. A question with no rows — the remote
+ * session that only wants to drive, the yes-or-no shortcut list — focuses the
+ * dialog itself, which is the whole of what is being asked. */
+function focusScreencastChoice(dialog, row) {
+  (row ?? dialog).focus?.();
+}
+
 /* A list of words as somebody would say it: 'a', 'a and b', 'a, b and c'.
  *
  * Written out rather than joined with commas because this line is a sentence
@@ -136,6 +192,7 @@ function renderScreencastPicker() {
     ? 'An application is asking to use this desktop as if it were sitting here.'
     : 'An application is asking for a picture of this desktop.';
   dialog.append(help);
+  markScreencastDialog(dialog, title, help);
 
   /* The device set, spelled out and marked as the warning it is.
    *
@@ -155,6 +212,8 @@ function renderScreencastPicker() {
 
   const list = document.createElement('div');
   list.className = 'screencast-list';
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', 'What to share');
 
   const sources = Array.isArray(screencastPick.sources)
     ? screencastPick.sources
@@ -171,7 +230,9 @@ function renderScreencastPicker() {
   sources.forEach((source, index) => {
     const row = document.createElement('div');
     row.className = 'screencast-source';
-    if (index === screencastPick.selected) row.classList.add('selected');
+    /* The highlight the compositor is holding, said as a class for the eye
+       and as `aria-selected` for the tree a screen reader walks. */
+    markScreencastSource(row, index, screencastPick.selected);
     row.dataset.kind = source.kind;
 
     const label = document.createElement('div');
@@ -219,6 +280,13 @@ function renderScreencastPicker() {
   if (selected && selected.scrollIntoView) {
     selected.scrollIntoView({ block: 'nearest' });
   }
+
+  /* The page's own focus goes where the compositor's highlight is, after the
+     append so the element is really in the document. This is what a screen
+     reader follows when an arrow key moves the highlight: the compositor
+     re-sends the list, the old row is destroyed, and without this the focus
+     falls back to the page body and the selection is only a colour. */
+  focusScreencastChoice(dialog, selected);
 
   reportScreencastRect(dialog);
 }
@@ -281,17 +349,25 @@ function renderShortcutsPicker() {
     `${app} is asking to be told when these keys are pressed, `
     + 'even while you are working in another window.';
   dialog.append(help);
+  /* The same dialog to a screen reader, and the one difference the question
+     has: there is nothing to choose between, so the list below is a plain
+     list and the focus goes on the question rather than on a row. */
+  markScreencastDialog(dialog, title, help);
 
   const list = document.createElement('div');
   list.className = 'screencast-list';
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', 'Shortcuts it would hear');
   const shortcuts = Array.isArray(shortcutsPick.shortcuts)
     ? shortcutsPick.shortcuts
     : [];
   shortcuts.forEach((shortcut) => {
     const row = document.createElement('div');
     /* No 'selected' on any of them: nothing here is being chosen between, and
-       a highlight would say otherwise. */
+       a highlight would say otherwise. So no `aria-selected` either: a screen
+       reader that heard one would offer a choice that does not exist. */
     row.className = 'screencast-source';
+    row.setAttribute('role', 'listitem');
     row.dataset.kind = 'shortcut';
 
     const label = document.createElement('div');
@@ -317,6 +393,10 @@ function renderShortcutsPicker() {
 
   screencastEl.append(dialog);
   if (!wasUp) animateScreencastIn(dialog, [...list.children]);
+  /* The question has no row to stand on, so it is the dialog that holds the
+     page's focus: Enter allows the whole list and Escape refuses it, and both
+     of those are said in the line under it. */
+  focusScreencastChoice(dialog);
   reportScreencastRect(dialog);
 }
 
