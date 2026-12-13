@@ -563,6 +563,26 @@ pub fn capable(device: &impl ControlDevice, connector: connector::Handle) -> boo
     enum_value(device, handle, "BT2020_RGB").is_some()
 }
 
+/// Whether this connector is in HDR now: its `Colorspace` names the BT.2020
+/// variant this file switches to.
+///
+/// Asked of the connector rather than remembered, because what was committed is
+/// not what the panel necessarily holds. A VT switch and a GPU reset both hand
+/// every connector back at its reset state — `Colorspace` back to its default
+/// and `HDR_OUTPUT_METADATA` cleared, in the same pass that resets the gamma
+/// ramps — so an answer recorded before either is wrong after it, and a
+/// compositor that goes on believing it draws an SDR panel as though it were
+/// lit in PQ while telling every client and the shell the screen is in HDR.
+///
+/// `false` when the property cannot be read, which is the answer that leaves
+/// the panel alone: an unknown state is not one to switch out of blindly.
+pub fn enabled(device: &impl ControlDevice, connector: connector::Handle) -> bool {
+    let Some((handle, _, value)) = find_property(device, connector, "Colorspace") else {
+        return false;
+    };
+    enum_value(device, handle, "BT2020_RGB").is_some_and(|hdr| value == hdr)
+}
+
 /// The colorspace to name and the frame to send for a request to be in or out
 /// of HDR.
 ///
