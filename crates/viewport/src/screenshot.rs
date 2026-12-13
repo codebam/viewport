@@ -365,6 +365,12 @@ fn join_screenshot_file(dir: &Path, name: &Path) -> Result<PathBuf, String> {
 /// planted stays planted; the screenshot simply takes the next free one.
 const MAX_SCREENSHOT_COLLISIONS: usize = 100;
 
+/// The leaf under `base` that screenshots and the temporaries they are
+/// published through live in, whether or not it exists yet.
+fn screenshot_dir(base: &Path) -> PathBuf {
+    base.join("viewport-screenshots")
+}
+
 /// The directory named by `base`/`viewport-screenshots`, created if it is
 /// missing and refused if it is there but is not a real directory.
 ///
@@ -384,7 +390,7 @@ const MAX_SCREENSHOT_COLLISIONS: usize = 100;
 /// silently reuses a directory that appeared between the stat and the
 /// create: the decision has to be the same either way.
 pub(crate) fn ensure_screenshot_dir(base: &Path) -> Result<PathBuf, String> {
-    let dir = base.join("viewport-screenshots");
+    let dir = screenshot_dir(base);
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) => vet_screenshot_leaf(&dir, &meta)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -779,6 +785,106 @@ pub(crate) fn remove_screenshot_file(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// How long a staging temporary has to sit untouched before the housekeeping
+/// tick treats it as the leftover of a writer that never finished.
+///
+/// A publish writes the whole PNG and `sync_all`s it before the rename, so a
+/// healthy temporary lives for well under a second even at 4K. The grace is
+/// far above that because taking back a temporary a live writer still holds
+/// would fail that screenshot outright — the rename would have nothing left
+/// to publish. It only has to outlast the write, not the portal's read, so
+/// it is the same minute the handed-out files get.
+pub(crate) const ORPHANED_TEMP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `name` is a staging temporary of an atomic write in this
+/// directory: hidden, and ending in `.tmp`. See [`write_file_atomically`],
+/// which is the only thing that names one.
+fn is_screenshot_temp_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
+/// Take back the staging temporaries a writer that died mid-publish left in
+/// the screenshot directory, and report how many went.
+///
+/// [`write_file_atomically`] publishes through a hidden `.tmp` sibling and
+/// takes it back on every failure it can see — a failed write, a failed
+/// rename. What it cannot see is its own process leaving in between, which
+/// is what a killed or crashed compositor does: the pixels are already
+/// written, so the leftover is a full-size PNG nothing holds a name for.
+/// [`remove_screenshot_file`] only knows the reserved *final* names that
+/// were handed out, and a lost temporary never had one, so without this
+/// sweep it outlives the session — for ever under the `/tmp` fallback (no
+/// `$XDG_RUNTIME_DIR`) until somebody clears the directory by hand.
+///
+/// The directory is not created here: a session that never took a
+/// screenshot should not grow one just to have it swept. A leaf that is
+/// missing, or a link or a file planted in place of the real directory, has
+/// nothing of ours behind it and is never `read_dir`'d through.
+pub(crate) fn remove_orphaned_screenshot_temps() -> usize {
+    // An environment this module refuses to write a screenshot into is one
+    // it will not sweep either: there is no directory of ours behind it.
+    let Ok(base) = screenshot_base_dir() else {
+        return 0;
+    };
+    let dir = screenshot_dir(&base);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return 0,
+    }
+    sweep_orphaned_temps_in(&dir, ORPHANED_TEMP_GRACE)
+}
+
+/// [`remove_orphaned_screenshot_temps`] over one directory whose leaf the
+/// caller has already vetted.
+///
+/// Only a regular file directly in the directory, and only once it has sat
+/// untouched for `grace`, is taken back. `symlink_metadata` never follows a
+/// link, so one planted under a temporary's name is left exactly where it
+/// lies and its target keeps its bytes — the discipline
+/// [`remove_screenshot_file`] keeps for the final names.
+fn sweep_orphaned_temps_in(dir: &Path, grace: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !is_screenshot_temp_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        // A temporary a writer is still filling is not stale, and its mtime
+        // moves with it. An age the filesystem will not report is left alone
+        // rather than guessed at.
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|written| written.elapsed().ok())
+            .is_some_and(|age| age >= grace);
+        if !stale {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "could not take back the staged screenshot at {}: {e}",
+                path.display()
+            ),
+        }
+    }
+    if removed > 0 {
+        tracing::debug!("swept {removed} orphaned screenshot temporary(s)");
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -1691,5 +1797,67 @@ mod tests {
             base_dir_from(None, Path::new("tmp")).is_err(),
             "a relative temp directory is refused"
         );
+    }
+
+    /// A staging temporary whose writer died is swept once it is stale, and
+    /// nothing else in the directory is: a temporary a live writer still
+    /// holds, a published screenshot, a name that is not one of these
+    /// temporaries, and a link planted under a temporary's name.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_staged_temporary_is_swept_and_a_live_one_is_kept() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = ScratchDir::new("sweep");
+        let dir = scratch.path().join("shots");
+        std::fs::create_dir_all(&dir).expect("shots dir");
+
+        // Named exactly as `write_file_atomically` names one.
+        let stale = dir.join(".viewport-screenshot-1-2.3.0-0.tmp");
+        // Not one of these temporaries: visible, so not hidden, and hidden
+        // but not `.tmp`. Neither is the sweep's to take.
+        let visible = dir.join("shot.png.tmp");
+        let hidden_other = dir.join(".viewport-screenshot-1-2.png");
+        for path in [&stale, &visible, &hidden_other] {
+            std::fs::write(path, b"\x89PNG staged").expect("staged file");
+        }
+        // A link under a temporary's name points out of the directory: the
+        // sweep must neither follow it nor take the entry.
+        let victim = scratch.path().join("victim.png");
+        std::fs::write(&victim, b"victim").expect("victim file");
+        let linked = dir.join(".viewport-screenshot-1-2.3.2-0.tmp");
+        symlink(&victim, &linked).expect("planted link");
+
+        // A zero grace makes the one temporary there is stale: exactly it
+        // goes, and nothing that is not one of these temporaries does.
+        assert_eq!(
+            sweep_orphaned_temps_in(&dir, std::time::Duration::ZERO),
+            1,
+            "exactly the orphaned temporary went"
+        );
+        assert!(!stale.exists(), "the orphaned temporary is gone");
+        for path in [&visible, &hidden_other, &linked] {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "{} was left alone",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact"),
+            b"victim".to_vec(),
+            "the link was not followed"
+        );
+
+        // A temporary younger than the grace may be a write in progress, so
+        // the real grace keeps it.
+        let live = dir.join(".viewport-screenshot-1-2.3.1-0.tmp");
+        std::fs::write(&live, b"\x89PNG staged").expect("staged file");
+        assert_eq!(
+            sweep_orphaned_temps_in(&dir, ORPHANED_TEMP_GRACE),
+            0,
+            "a fresh temporary is not old enough to be an orphan"
+        );
+        assert!(live.exists(), "the live temporary survived the tick");
     }
 }

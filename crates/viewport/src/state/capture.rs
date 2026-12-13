@@ -1124,12 +1124,25 @@ impl ViewportState {
     ///
     /// The window counts from the publish, not from the reservation; see
     /// `ScreenshotTemps`.
+    ///
+    /// The hidden temporaries each write publishes through are swept here
+    /// too — see `crate::screenshot::remove_orphaned_screenshot_temps`.
+    /// Nothing holds an entry for those, so a writer that died mid-publish
+    /// is known only to the directory itself.
     pub fn reap_screenshot_temps(&mut self) {
         // Long enough for the portal to answer and the application to open
         // what it was handed, short enough that a session taking screenshots
         // in a loop does not pile up a minute of them.
         const GRACE: std::time::Duration = std::time::Duration::from_secs(60);
         self.screenshot_temps.reap(GRACE);
+        // And the staging temporaries no entry in `screenshot_temps` ever
+        // knew about. A writer killed between creating its `.tmp` sibling
+        // and renaming it over the reserved name — a crashed compositor, a
+        // process reaped mid-write — leaves a full-size PNG under a hidden
+        // name that nothing else would ever collect, and the entries above
+        // are keyed by the final names only. See
+        // `remove_orphaned_screenshot_temps` for what it will not touch.
+        crate::screenshot::remove_orphaned_screenshot_temps();
     }
 
     /// Drop screencopy requests that can no longer be served.
