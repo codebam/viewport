@@ -2463,6 +2463,22 @@ mod tests {
         assert_eq!(items.len(), MAX_ITEMS);
     }
 
+    /// Repro: one connection registering distinct paths in a loop takes the
+    /// whole tray and closes it to the session.
+    #[test]
+    fn repro_one_owner_takes_the_whole_tray() {
+        let mut items = Vec::new();
+        for n in 0..MAX_ITEMS {
+            let path = format!("/item{n}");
+            admit(&mut items, &key(":1.7", &path), ":1.7", &path);
+        }
+        assert!(
+            items.len() < MAX_ITEMS,
+            "one connection holds {} of {MAX_ITEMS} slots",
+            items.len()
+        );
+    }
+
     #[test]
     fn signals_from_unique_sender_resolve_well_known_tray_registrations() {
         let mut items = Vec::new();
