@@ -115,13 +115,35 @@ impl Screenshot {
         }
 
         match reply_rx.recv().await {
-            Ok(Ok(uri)) => {
-                let mut results = HashMap::new();
-                results.insert("uri".to_owned(), OwnedVariant::from(zbus::Str::from(uri)));
-                (RESPONSE_SUCCESS, results)
-            }
-            Ok(Err(_)) => (RESPONSE_CANCELLED, HashMap::new()),
+            Ok(answer) => portal_response(answer),
+            // The channel closed without an answer: the request was reaped
+            // because the output it waited on went away or was powered off
+            // (`reap_pending_screenshots`), or the compositor loop stopped.
+            // There is no reason string to log, but it is still a failure.
             Err(_) => (RESPONSE_FAILED, HashMap::new()),
+        }
+    }
+}
+
+/// The portal answer for a capture the compositor finished with.
+///
+/// `Err` carries the reason the capture could not be served: a locked
+/// session, the encoder budget, a failed read-back, a directory or file the
+/// screenshot could not be written to. None of those is a user's
+/// cancellation — there is no picker behind this method for the user to say
+/// no to — so reporting them as `RESPONSE_CANCELLED` told the application
+/// the user had declined and left the actual reason nowhere at all. A
+/// failure plus the reason that caused it is the honest pair.
+fn portal_response(reply: Result<String, String>) -> (u32, HashMap<String, OwnedVariant>) {
+    match reply {
+        Ok(uri) => {
+            let mut results = HashMap::new();
+            results.insert("uri".to_owned(), OwnedVariant::from(zbus::Str::from(uri)));
+            (RESPONSE_SUCCESS, results)
+        }
+        Err(reason) => {
+            tracing::warn!("screenshot: {reason}");
+            (RESPONSE_FAILED, HashMap::new())
         }
     }
 }
@@ -489,6 +511,39 @@ mod tests {
             capture_options(&options(&[("interactive", OwnedVariant::from(1u32))])),
             Some((false, false))
         );
+    }
+
+    /// A capture the compositor could serve answers with the URI.
+    #[test]
+    fn a_served_capture_answers_with_its_uri() {
+        let (code, results) = portal_response(Ok("file:///tmp/shot.png".to_owned()));
+        assert_eq!(code, RESPONSE_SUCCESS);
+        let uri = results.get("uri").expect("success carries a uri");
+        assert_eq!(
+            <&str>::try_from(uri).ok(),
+            Some("file:///tmp/shot.png"),
+            "the answer names the file it wrote"
+        );
+    }
+
+    /// Every failure the compositor can name — a locked session, the encoder
+    /// budget, a failed read-back or write — arrives here as its reason. None
+    /// of those is the user cancelling (this method has no picker to cancel
+    /// through), so none may be reported as `RESPONSE_CANCELLED`: the
+    /// application would show "cancelled" and the reason would be lost.
+    #[test]
+    fn a_failed_capture_reports_failed_and_not_cancelled() {
+        for reason in [
+            "the session is locked",
+            "the compositor is already encoding 4 screenshots",
+            "could not write screenshot file: no space left on device",
+            "failed to read the output pixels: the renderer melted",
+        ] {
+            let (code, results) = portal_response(Err(reason.to_owned()));
+            assert_eq!(code, RESPONSE_FAILED, "{reason:?} is a failure");
+            assert_ne!(code, RESPONSE_CANCELLED, "{reason:?} is not a cancellation");
+            assert!(results.is_empty(), "{reason:?} carries no uri");
+        }
     }
 
     /// A unique scratch directory under the system temp dir, removed on
