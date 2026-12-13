@@ -1244,3 +1244,73 @@ fn a_rebuilt_confinement_keeps_the_cursor_held_mid_capture() {
         "the client was told the cursor left the region"
     );
 }
+
+/// `game-or-video` VRR follows the content type a window declares, and the
+/// declaration is not always on the toplevel: `View::content_type` walks the
+/// whole tree because the painting surface is the one that carries it. The
+/// commit that carries it can be the painting surface's alone — a desynced
+/// subsurface commits without its parent — so the cached value the frame path
+/// reads has to be resolved through the tree, not through the surface that
+/// happened to commit.
+#[test]
+fn game_content_type_on_a_desynced_subsurface_reaches_the_view_cache_and_vrr() {
+    use wayland_protocols::wp::content_type::v1::client::wp_content_type_v1::Type;
+
+    let mut h = Harness::new("content-sub");
+    let (id, root_surface, _xdg_surface, _toplevel, _root_buf) =
+        h.create_and_map(200, 150, "content-sub");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let subcomp = h
+        .client
+        .subcompositor
+        .as_ref()
+        .expect("subcompositor")
+        .clone();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let content_type_manager = h
+        .client
+        .content_type_manager
+        .as_ref()
+        .expect("wp_content_type_manager_v1")
+        .clone();
+
+    // On the unit output under `game-or-video`, the answer is the content
+    // type and nothing else.
+    h.layout(id, 200, 150, false);
+    h.state.output_vrr.insert(
+        "UNIT-1".to_owned(),
+        viewport_ipc::event::VrrMode::GameOrVideo,
+    );
+    h.pump();
+    assert!(
+        !h.state.desired_vrr(&h._output),
+        "a window with no content type must not ask for VRR"
+    );
+
+    // A subsurface paints the game, desynced so its own commit is the only
+    // commit the compositor sees for it.
+    let sub_surface = compositor.create_surface(&qh, ());
+    let sub = subcomp.get_subsurface(&sub_surface, &root_surface, &qh, ());
+    sub.set_position(0, 0);
+    sub.set_desync();
+    let sub_buf = make_shm_buffer(&shm, &qh, 200, 150, "content-sub-child");
+    sub_surface.attach(Some(&sub_buf), 0, 0);
+    sub_surface.commit();
+    h.pump();
+
+    let content_type = content_type_manager.get_surface_content_type(&sub_surface, &qh, ());
+    content_type.set_content_type(Type::Game);
+    sub_surface.commit();
+    h.pump();
+
+    assert_eq!(
+        h.state.views.get(id).expect("view").content,
+        "game",
+        "a content type declared inside the window must reach the view's cache"
+    );
+    assert!(
+        h.state.desired_vrr(&h._output),
+        "game-or-video VRR must follow a content type the subsurface declared"
+    );
+}

@@ -600,8 +600,22 @@ impl ViewportState {
     /// other callers: it changes on a commit, so a window that starts playing
     /// a video is noticed here. The whole props event is sent, which is what
     /// makes the shell re-run its rules and resolve a `content` matcher.
+    ///
+    /// The commit can be a surface inside the window rather than the window
+    /// itself — the type is declared on the surface that paints, and a
+    /// desynced subsurface commits without its parent — so the surface is
+    /// resolved to the tree it belongs to before the view is looked up. Keyed
+    /// on the surface that committed, a declaration made inside the window
+    /// reached no view at all, and the cached value the frame path reads would
+    /// have gone stale against the walk above it.
     pub(crate) fn notify_content_change(&mut self, surface: &WlSurface) {
-        let Some(view) = self.views.find_by_surface(surface) else {
+        // `get_parent` unwraps a destroyed surface's removed private data, so
+        // a surface that is already gone cannot be resolved to its tree.
+        if !surface.is_alive() {
+            return;
+        }
+        let root = crate::handlers::compositor::owning_root_surface(surface);
+        let Some(view) = self.views.find_by_surface(&root) else {
             return;
         };
         let content = view.content_type();
@@ -612,7 +626,7 @@ impl ViewportState {
         if let Some(view) = self.views.get_mut(id) {
             view.content = content.to_owned();
         }
-        self.notify_props(surface);
+        self.notify_props(&root);
     }
 
     /// Set the state a client asked for and tell the shell.

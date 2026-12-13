@@ -31,6 +31,9 @@ use wayland_protocols::wp::color_management::v1::client::{
 use wayland_protocols::wp::color_representation::v1::client::{
     wp_color_representation_manager_v1, wp_color_representation_surface_v1,
 };
+use wayland_protocols::wp::content_type::v1::client::{
+    wp_content_type_manager_v1, wp_content_type_v1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_confined_pointer_v1, zwp_pointer_constraints_v1,
 };
@@ -70,6 +73,7 @@ pub(crate) struct TestClient {
     pub(crate) color_manager: Option<wp_color_manager_v1::WpColorManagerV1>,
     pub(crate) color_rep_manager:
         Option<wp_color_representation_manager_v1::WpColorRepresentationManagerV1>,
+    pub(crate) content_type_manager: Option<wp_content_type_manager_v1::WpContentTypeManagerV1>,
     pub(crate) configure_serials: Vec<u32>,
     pub(crate) decoration_modes: Vec<zxdg_toplevel_decoration_v1::Mode>,
     pub(crate) toplevel_sizes: Vec<(i32, i32)>,
@@ -136,6 +140,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                 }
                 "wp_color_representation_manager_v1" => {
                     state.color_rep_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_content_type_manager_v1" => {
+                    state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -354,6 +361,8 @@ delegate_noop!(TestClient: ignore wl_shm::WlShm);
 delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
+delegate_noop!(TestClient: ignore wp_content_type_manager_v1::WpContentTypeManagerV1);
+delegate_noop!(TestClient: ignore wp_content_type_v1::WpContentTypeV1);
 impl Dispatch<xdg_popup::XdgPopup, ()> for TestClient {
     fn event(
         state: &mut Self,
