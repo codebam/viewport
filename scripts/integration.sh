@@ -219,6 +219,13 @@ run clipboard "$root/tests/clipboard.test.sh" "$VIEWPORT"
 # for the shell process. Skips (77) without python3.
 run shell-stop "$root/tests/shell-stop.test.sh" "$VIEWPORT"
 
+# The shell-pacing contract between the compositor's log line and
+# scripts/bench-shell.py: no compositor, no session, just the parse — a
+# marker or field rename on either side fails here rather than silently
+# emptying the pacing columns of the next bench run. Skips (77) without
+# python3.
+run bench-shell-parse "$root/tests/bench-shell-parse.test.sh"
+
 # What is kept after a popup has gone: the notification on the bus, and the
 # history read back the way the shell's centre reads it. The helper makes two
 # Notify calls on one connection so the second is allowed to replace the first;
