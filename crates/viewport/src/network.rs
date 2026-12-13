@@ -16,9 +16,11 @@
 // them. A compositor that did that on its own loop would drop a second of
 // frames every time somebody walked past a router.
 //
-// Idle until the shell asks. Nothing here runs until a picker opens: the
-// worker is started by the first request and stops reading the list the moment
-// the picker says it has gone away. That matters more than it does for the
+// Idle until something asks. The worker is started by the first request and the
+// reads NetworkManager's own signals ask for stop the moment the picker says it
+// has gone away; only a verb somebody sent by name — a connect, a disconnect, a
+// radio toggle, from a picker's button or from `viewport msg` with no picker
+// open at all — is still acted on. That matters more than it does for the
 // battery — a scan is the radio transmitting, and a scan nobody is looking at
 // is a battery cost with nothing on screen to show for it.
 
@@ -180,6 +182,21 @@ enum Command {
     Radio(Option<bool>),
 }
 
+impl Command {
+    /// Whether this is the read the worker asks for on its own behalf.
+    ///
+    /// The signal pump turns every NetworkManager property change into a
+    /// [`Command::Refresh`], and while no picker is up those are dropped
+    /// rather than reading a list nobody is looking at. Nothing else in this
+    /// enum arrives that way: a connect, a disconnect and a radio toggle are
+    /// named requests — from a picker's button or from `viewport msg
+    /// network.connect|disconnect|radio`, which has no picker to open — so
+    /// they are acted on whether or not anything is watching.
+    fn is_signal_read(&self) -> bool {
+        matches!(self, Command::Refresh)
+    }
+}
+
 fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc::Sender<Command> {
     let (commands, inbox) = mpsc::channel();
 
@@ -255,7 +272,9 @@ struct Worker {
     events: smithay::reexports::calloop::channel::Sender<Message>,
     last: NetworkSnapshot,
     /// Whether a picker is up. While it is not, a signal is still received —
-    /// the match rule stays — but nothing is read and nothing is sent.
+    /// the match rule stays — and the refresh it asks for is dropped; a
+    /// command somebody sent by name is still acted on, and reports itself in
+    /// the snapshot that follows it.
     watching: bool,
     /// What the last attempt to join something said, carried on the next
     /// snapshot. Kept here rather than read back off the daemon because
@@ -352,7 +371,14 @@ impl Worker {
                         self.cache.scan_asked = None;
                     }
                 }
-                _ if !self.watching => {}
+                // Only the read the signal pump asks for is dropped while no
+                // picker is up: a property changing on the daemon is not a
+                // reason to read a list nobody can see. Everything below it
+                // is a named request — a picker's button, or the documented
+                // `viewport msg network.connect|disconnect|radio` verbs — and
+                // gating those on `watching`, which starts false, made the
+                // CLI silently inert unless a picker happened to be open.
+                command if !self.watching && command.is_signal_read() => {}
                 Command::Refresh => self.refresh(),
                 Command::Connect { ssid, passphrase } => {
                     // An empty SSID is a usage error from the caller, not a
@@ -1412,5 +1438,37 @@ mod tests {
             connect_error(connect_error("Secrets were required".to_owned())),
             "NetworkManager refused: Secrets were required"
         );
+    }
+
+    /// The gate that keeps a NetworkManager property change from reading a
+    /// list nobody is looking at must not swallow the verbs somebody sent by
+    /// name.
+    ///
+    /// `watching` starts `false` and only a picker sets it, so gating Connect,
+    /// Disconnect and Radio on it along with Refresh made every `viewport msg
+    /// network.connect|disconnect|radio` silently do nothing unless a picker
+    /// happened to be open — the shell's own buttons worked, and the CLI was
+    /// inert with no sign that it had been ignored.
+    #[test]
+    fn only_the_signal_driven_refresh_waits_for_a_picker() {
+        let connect = |passphrase: Option<&str>| Command::Connect {
+            ssid: "kitchen".to_owned(),
+            passphrase: passphrase.map(str::to_owned),
+        };
+        assert!(
+            Command::Refresh.is_signal_read(),
+            "a property change is the read that waits for a picker"
+        );
+        assert!(
+            !connect(None).is_signal_read(),
+            "joining a saved network is a request by name"
+        );
+        assert!(
+            !connect(Some("hunter2")).is_signal_read(),
+            "so is joining a new one"
+        );
+        assert!(!Command::Disconnect.is_signal_read());
+        assert!(!Command::Radio(None).is_signal_read());
+        assert!(!Command::Radio(Some(false)).is_signal_read());
     }
 }
