@@ -549,11 +549,14 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             }
         }
 
-        Request::SessionSave { state: saved } => session::save(&saved),
+        // The display name is what tells this instance's saved layout from
+        // another's: a nested compositor of the same user must not write over
+        // the desktop's arrangement, nor read it back as its own.
+        Request::SessionSave { state: saved } => session::save(&state.socket_name, &saved),
 
         Request::SessionQuery => {
             let event = Event::SessionRestore {
-                state: session::load(),
+                state: session::load(&state.socket_name),
             };
             state.notify(&event);
 

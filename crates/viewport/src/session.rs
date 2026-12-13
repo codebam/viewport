@@ -14,17 +14,34 @@
 // that is not one is never written over a good layout and is never handed
 // back as one.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
-/// `$XDG_STATE_HOME/viewport/session.json`, falling back to
-/// `~/.local/state/viewport/session.json`.
+/// `$XDG_STATE_HOME/viewport/session-<display>.json`, falling back to
+/// `~/.local/state/viewport/session-<display>.json`.
 ///
 /// State rather than config: it is something the compositor writes, not
 /// something the user edits.
-pub fn path() -> Option<PathBuf> {
+///
+/// One file per instance, keyed by `display` — the compositor's own Wayland
+/// socket name. Two compositors of the same user share the state directory and
+/// are told apart by nothing else, and one file between them is not a
+/// last-writer-wins nuisance but a lost layout: the nested instance would
+/// replace the desktop's arrangement with its own the first time one of its
+/// windows moved, and each save's staging step would clear the other's staged
+/// file from under it (see [`temp_path`]). [`file_name`] says what the name may
+/// contain.
+pub fn path(display: &OsStr) -> Option<PathBuf> {
+    let dir = state_dir()?;
+    Some(dir.join(file_name(display)))
+}
+
+/// `$XDG_STATE_HOME/viewport`, or `~/.local/state/viewport`, created if it is
+/// missing.
+fn state_dir() -> Option<PathBuf> {
     let dir = match std::env::var("XDG_STATE_HOME") {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("viewport"),
         _ => PathBuf::from(std::env::var("HOME").ok()?).join(".local/state/viewport"),
@@ -37,7 +54,31 @@ pub fn path() -> Option<PathBuf> {
         );
         return None;
     }
-    Some(dir.join("session.json"))
+    Some(dir)
+}
+
+/// The name [`path`] stores the layout of the instance on `display` under.
+///
+/// `session-<display>.json`, with anything outside letters, digits, `-` and `_`
+/// replaced by `_`. The name comes from the process's socket name, and one
+/// containing `/` would otherwise put the file somewhere other than the state
+/// directory — and a name of `.` or `..` is not a name either. An empty one is
+/// spelled `unnamed` rather than dropped, so that no instance falls back to
+/// sharing the file it was told to keep to itself.
+fn file_name(display: &OsStr) -> OsString {
+    let display = display.to_string_lossy();
+    let mut key = String::with_capacity(display.len());
+    for c in display.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            key.push(c);
+        } else {
+            key.push('_');
+        }
+    }
+    if key.is_empty() {
+        key.push_str("unnamed");
+    }
+    OsString::from(format!("session-{key}.json"))
 }
 
 /// The largest layout that will be written to disk.
@@ -88,16 +129,34 @@ fn check_layout(state: &str) -> Result<(), String> {
     }
 }
 
-/// The name `state` is staged under before the rename. Fixed rather than
-/// unique-per-save: saves are serialised on the compositor's own thread, and a
-/// leftover from a save that died is found and replaced by the next one.
+/// The name `state` is staged under before the rename: beside the session file
+/// and named for this process.
+///
+/// Not one fixed `.tmp` for the whole machine. Staging starts by removing
+/// whatever is at the temp name, so a fixed one is a name every save shares:
+/// a second instance's save would unlink the staged file of a save that had not
+/// renamed it yet, and that save either fails outright at the rename or
+/// publishes the other instance's bytes under its own name. Either way one of
+/// the two layouts is silently lost. A name of this process's own cannot be
+/// reached by another's staging step.
+///
+/// The cost is that a stage left by a *killed* save is no longer replaced by
+/// the next save from a different process: that is one stale file per crash,
+/// in exchange for a save that cannot be stolen between its write and its
+/// rename.
 fn temp_path(path: &Path) -> PathBuf {
+    temp_path_for(path, std::process::id())
+}
+
+/// [`temp_path`] for a named process, so the two-instance case can be exercised
+/// without starting one.
+fn temp_path_for(path: &Path, pid: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".{pid}.tmp"));
     path.with_file_name(name)
 }
 
-pub fn save(state: &str) {
+pub fn save(display: &OsStr, state: &str) {
     if state.len() > MAX_SESSION_BYTES {
         tracing::warn!(
             "refusing to save a {} byte layout to session state (limit {MAX_SESSION_BYTES} bytes)",
@@ -105,7 +164,7 @@ pub fn save(state: &str) {
         );
         return;
     }
-    let Some(path) = path() else {
+    let Some(path) = path(display) else {
         return;
     };
     if let Err(e) = save_at(&path, state) {
@@ -270,8 +329,8 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-pub fn load() -> String {
-    let Some(path) = path() else {
+pub fn load(display: &OsStr) -> String {
+    let Some(path) = path(display) else {
         return String::new();
     };
     load_at(&path)
@@ -314,6 +373,100 @@ fn load_at(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two instances of the same user save into files of their own, so neither
+    /// reads the other's arrangement back and neither save is a write over the
+    /// other's.
+    #[test]
+    fn two_instances_keep_their_layouts_in_files_of_their_own() {
+        let dir = scratch("two-instances");
+        let desktop = dir.join(file_name(OsStr::new("wayland-1")));
+        let nested = dir.join(file_name(OsStr::new("wayland-2")));
+        assert_ne!(desktop, nested, "each instance has a file of its own");
+
+        let desk_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"desktop"}}}"#;
+        let nested_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"nested"}}}"#;
+        save_at(&desktop, desk_layout).expect("the desktop's layout");
+        save_at(&nested, nested_layout).expect("the nested instance's layout");
+
+        assert_eq!(
+            load_at(&desktop),
+            desk_layout,
+            "a nested instance's save leaves the desktop's layout alone"
+        );
+        assert_eq!(load_at(&nested), nested_layout);
+        assert!(!temp_path(&desktop).exists() && !temp_path(&nested).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reason the temp name carries a pid: staging a save starts by clearing
+    /// whatever is at that name, so a name shared with another process is that
+    /// process's staged file removed between its write and its rename. The save
+    /// it belongs to then either fails at the rename — losing a layout the
+    /// compositor believed it had stored — or renames the other instance's
+    /// bytes into place.
+    #[test]
+    fn one_process_staging_a_save_does_not_unlink_another_s() {
+        use std::io::Write as _;
+
+        let dir = scratch("two-stages");
+        let path = dir.join(file_name(OsStr::new("wayland-1")));
+        let first = temp_path_for(&path, 4101);
+        let second = temp_path_for(&path, 4102);
+        assert_ne!(first, second, "a stage is named for its own process");
+
+        let first_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"first"}}}"#;
+        let second_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"second"}}}"#;
+        write_durable(&first, |file| file.write_all(first_layout.as_bytes()))
+            .expect("the first process stages its save");
+        write_durable(&second, |file| file.write_all(second_layout.as_bytes()))
+            .expect("the second process stages its save");
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("the first process's stage"),
+            first_layout,
+            "the second process's staging must leave it alone"
+        );
+
+        // Both renames land, so neither save is lost.
+        std::fs::rename(&first, &path).expect("the first process's rename");
+        assert_eq!(load_at(&path), first_layout);
+        std::fs::rename(&second, &path).expect("the second process's rename");
+        assert_eq!(load_at(&path), second_layout);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is named for the instance, and the display name it is keyed by
+    /// cannot name a path outside the state directory or collapse to one that
+    /// every instance shares.
+    #[test]
+    fn a_session_is_named_after_its_display() {
+        let dir = PathBuf::from("/state/viewport");
+        assert_eq!(
+            dir.join(file_name(OsStr::new("wayland-1"))),
+            dir.join("session-wayland-1.json")
+        );
+
+        for hostile in ["../../etc/passwd", "a/b", "..", "", "wäyland\n"] {
+            let file = dir.join(file_name(OsStr::new(hostile)));
+            assert_eq!(
+                file.parent(),
+                Some(dir.as_path()),
+                "{hostile:?} must not name a file outside the state directory"
+            );
+            assert_ne!(
+                file.file_name(),
+                Some(OsStr::new("session.json")),
+                "{hostile:?} must not fall back to the one name every instance shares"
+            );
+        }
+        assert_eq!(
+            dir.join(file_name(OsStr::new(""))),
+            dir.join("session-unnamed.json"),
+            "an instance with no name of its own does not share one"
+        );
+    }
 
     /// A directory of this test's own under the temporary directory, unique per
     /// call so the tests can run in parallel.
