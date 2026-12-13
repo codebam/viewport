@@ -1717,7 +1717,13 @@ window nobody can see — minimized, hidden, one whose rule forbids capture, or 
 locked session — is removed without a ghost, and `motion.enabled: false` (or the
 system reduced-motion setting) removes every window at once, as before. A
 surface that dies before the compositor can photograph it falls back to that
-instant removal rather than fading a blank.
+instant removal rather than fading a blank. Photographing a window costs an
+offscreen composite and a full-window readback, so a burst of closes is bounded:
+only a couple of windows are photographed per frame, and the kept frames are
+capped by count and by total pixels. A workspace that closes a dozen windows in
+one frame therefore fades them a few frames at a time, and any still waiting for
+their turn when their motion has run out disappear without a fade — rather than
+pinning a copy of every one of them while the frame stalls.
 
 `fade_dim` and `fade_popups` are the compositor's too, for the same reason:
 inactive-window dimming is an opacity multiplier the compositor applies, and
