@@ -234,13 +234,19 @@ function solarPlacements({ ids, sun, area, hot = true, spin = 0,
   const offset = ((spin % n) + n) % n;
   const ordered = satellites.slice(offset).concat(satellites.slice(0, offset));
 
-  const innerWidth = Math.round(SOLAR.innerRatio * sunRect.width);
-  const innerHeight = Math.round(SOLAR.innerRatio * sunRect.height);
+  /* Sizes are floored at 1px here, not left to solarPlacement's clamp:
+   * on a 1px-wide area ρ·sunWidth rounds to 0, and a window placed for a
+   * zero-size rectangle but then clamped to 1px starts entirely off the
+   * output — its corner, computed from the zero, plus its clamped width
+   * lands past the far edge. Flooring first keeps the radius arithmetic
+   * honest: (area.width - 1)/2 is the room a 1px window actually has. */
+  const innerWidth = Math.max(1, Math.round(SOLAR.innerRatio * sunRect.width));
+  const innerHeight = Math.max(1, Math.round(SOLAR.innerRatio * sunRect.height));
   const innerRx = SOLAR.innerClearance * (area.width - innerWidth) / 2;
   const innerRy = SOLAR.innerClearance * (area.height - innerHeight) / 2;
 
-  const outerWidth = Math.round(SOLAR.outerScale * innerWidth);
-  const outerHeight = Math.round(SOLAR.outerScale * innerHeight);
+  const outerWidth = Math.max(1, Math.round(SOLAR.outerScale * innerWidth));
+  const outerHeight = Math.max(1, Math.round(SOLAR.outerScale * innerHeight));
 
   const capacity = SOLAR.innerSlots.length;
 
@@ -296,10 +302,14 @@ function solarLagrangePlacements(ids, area) {
   }
 
   const sunRect = solarSunRect(area, SOLAR.sunArea);
-  const width = Math.round(SOLAR.innerRatio * sunRect.width);
-  const height = Math.round(SOLAR.innerRatio * sunRect.height);
-  const drawnWidth = Math.round(SOLAR.lagrangeScale * width);
-  const drawnHeight = Math.round(SOLAR.lagrangeScale * height);
+  /* Floored at 1px for the same reason as the satellites in
+   * solarPlacements: at 1px the raw size rounds to zero, and the drawn
+   * offset computed from a zero-sized rectangle then places a clamped
+   * 1px window past the edge. */
+  const width = Math.max(1, Math.round(SOLAR.innerRatio * sunRect.width));
+  const height = Math.max(1, Math.round(SOLAR.innerRatio * sunRect.height));
+  const drawnWidth = Math.max(1, Math.round(SOLAR.lagrangeScale * width));
+  const drawnHeight = Math.max(1, Math.round(SOLAR.lagrangeScale * height));
   const cx = area.x + area.width / 2;
   const cy = area.y + area.height / 2;
 

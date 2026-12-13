@@ -6561,6 +6561,215 @@ if (mode === 'tiling') {
         .every((p) => [p.x, p.y, p.width, p.height].every(Number.isFinite)));
   }
 
+  /* --- orbit placement across window counts -------------------------------
+   *
+   * The cases above pin the sun alone and a full inner orbit spilling cold.
+   * These pin the counts in between as structure rather than as pixels:
+   * which tier each window is in, which slot it sits in, and that the
+   * arithmetic's one promise — nothing ever leaves the output — holds where
+   * the sizes are small enough for rounding to matter. */
+
+  const inside = (p, a) => p.x >= a.x && p.y >= a.y
+    && p.x + p.width * p.scale <= a.x + a.width + 0.6
+    && p.y + p.height * p.scale <= a.y + a.height + 0.6;
+  const tierOf = (list, id) => by(list, id)?.tier;
+  const centre = { cx: AREA.x + AREA.width / 2, cy: AREA.y + AREA.height / 2 };
+  /* The drawn centre a placement reports, which is what ray-cast focus
+   * scores against — the centre of what is on screen, not of the client's
+   * rectangle on a scaled tier. */
+  const rel = (p) => ({ dx: p.cx - centre.cx, dy: p.cy - centre.cy });
+
+  {
+    /* Two windows: a sun and a single satellite at the first inner slot,
+     * 45 degrees — down and to the right, the bottom-right corner. No
+     * redistribution to balance the pair: the slot table is the table. */
+    const two = place([1, 2], 1);
+    check('two windows are a sun and one satellite', two.length === 2
+      && tierOf(two, 1) === 'sun' && tierOf(two, 2) === 'inner');
+    const sat = by(two, 2);
+    const d = rel(sat);
+    check('and the satellite sits at the first slot, down-right',
+      d.dx > 0 && d.dy > 0);
+    check('at a corner, so both offsets reach their inset edge',
+      Math.abs(rel(sat).dx) > 0.9 * (AREA.width - sat.width) / 2 * solar.SOLAR.innerClearance
+      && Math.abs(rel(sat).dy) > 0.9 * (AREA.height - sat.height) / 2 * solar.SOLAR.innerClearance);
+    check('drawn at full size', sat.scale === 1 && sat.lift === false);
+    check('and the sun stays centred with its satellite out',
+      Math.abs(by(two, 1).cx - centre.cx) <= 1
+      && Math.abs(by(two, 1).cy - centre.cy) <= 1);
+  }
+
+  {
+    /* Three windows: the first two satellites take the first two slots —
+     * bottom-right (45) then top-right (315) — directly above one another on
+     * the right-hand side. */
+    const three = place([1, 2, 3], 1);
+    check('three windows are a sun and two satellites',
+      three.length === 3
+      && three.filter((p) => p.tier === 'inner').length === 2);
+    const [a, b] = [by(three, 2), by(three, 3)];
+    check('the satellites stack on the right, first below the sun',
+      rel(a).dx > 0 && rel(a).dy > 0 && rel(b).dx > 0 && rel(b).dy < 0
+      && a.cx === b.cx);
+    check('and above it at the same distance out',
+      Math.abs(Math.abs(rel(a).dy) - Math.abs(rel(b).dy)) <= 2);
+  }
+
+  {
+    /* Seven windows: six satellites fill the four corners first, then the
+     * right and left edges — the top slot (270) is still empty, because the
+     * bar is there. Every satellite is a distinct slot, and none repeats the
+     * sun's rectangle. */
+    const seven = place([1, 2, 3, 4, 5, 6, 7], 1);
+    const sats = seven.filter((p) => p.tier === 'inner');
+    check('seven windows are a sun and six inner satellites',
+      seven.length === 7 && sats.length === 6);
+    check('in six distinct slots', new Set(sats.map((p) => `${p.x},${p.y}`)).size === 6);
+    const signs = sats.map((p) => `${Math.sign(rel(p).dx)},${Math.sign(rel(p).dy)}`);
+    check('the four corners come first',
+      signs.slice(0, 4).join(' ') === '1,1 1,-1 -1,1 -1,-1');
+    check('then the right and left edges, level with the sun',
+      rel(by(seven, 6)).dy === 0 || Math.abs(rel(by(seven, 6)).dy) <= 1);
+    check('neither edge satellite is above the centre',
+      rel(by(seven, 6)).dx > 0 && rel(by(seven, 7)).dx < 0
+      && Math.abs(rel(by(seven, 7)).dy) <= 1);
+    /* All six share one size: the satellite size is ρ of the sun and does
+     * not depend on the slot. */
+    check('and every satellite is the same size',
+      new Set(sats.map((p) => `${p.width}x${p.height}`)).size === 1);
+    check('at ρ of the sun, within rounding',
+      Math.abs(sats[0].width - solar.SOLAR.innerRatio * by(seven, 1).width) <= 1
+      && Math.abs(sats[0].height - solar.SOLAR.innerRatio * by(seven, 1).height) <= 1);
+  }
+
+  {
+    /* Focus change re-centering, through the pure kernel and through the
+     * shell. Focusing a satellite promotes it to the sun's rectangle; the
+     * old sun re-enters the order at the head, so it takes the first
+     * satellite slot, and the windows after the swap point do not move. */
+    const before = place([1, 2, 3, 4, 5, 6, 7], 1);
+    const after = place([1, 2, 3, 4, 5, 6, 7], 3);
+    check('focusing a satellite makes it the sun',
+      tierOf(after, 3) === 'sun' && by(after, 3).x === by(before, 1).x
+      && by(after, 3).y === by(before, 1).y
+      && by(after, 3).width === by(before, 1).width);
+    /* Removing the new sun from the order and the old sun's slot is the
+     * first slot, so the old sun takes it — and the windows that were
+     * between them in tree order (2, before 3) step one slot earlier,
+     * while the windows after the swap point do not move at all. */
+    check('and the old sun takes the first satellite slot',
+      tierOf(after, 1) === 'inner' && by(after, 1).x === by(before, 2).x
+      && by(after, 1).y === by(before, 2).y);
+    check('while the windows after the swap point stay exactly where they were',
+      [4, 5, 6, 7].every((id) => by(after, id).x === by(before, id).x
+        && by(after, id).y === by(before, id).y));
+    check('and there is still exactly one sun, still lifted',
+      after.filter((p) => p.tier === 'sun').length === 1
+      && after.filter((p) => p.lift).length === 1);
+
+    /* The shell agrees: a view.focused for a satellite re-centres the
+     * desktop on it, and focusing back re-centres on the first window.
+     * sunOf is the shell's own answer rather than the kernel's, so this
+     * checks the wiring and not just the arithmetic. */
+    emit({ type: 'view.focused', id: 2 });
+    check('focusing a satellite through the shell makes it the sun',
+      globalThis.__shell.solarForTest.sunOf(1) === 2);
+    const sunView = globalThis.__shell.views.get(2);
+    check('and it is drawn as the sun',
+      sunView?.solar?.tier === 'sun' && sunView?.solar?.lift === true);
+    emit({ type: 'view.focused', id: 1 });
+    check('and focusing the first window re-centres on it again',
+      globalThis.__shell.solarForTest.sunOf(1) === 1);
+  }
+
+  {
+    /* Window close reflow. Closing a satellite frees its slot and the
+     * satellites after it step one slot earlier in the table — the windows
+     * before it do not move, and the sun does not move. Closing the sun
+     * re-centres the system on the next window rather than leaving a hole
+     * at the centre with no sun at all. */
+    const seven = place([1, 2, 3, 4, 5, 6, 7], 1);
+    const six = place([1, 2, 4, 5, 6, 7], 1);
+    check('closing a satellite leaves the sun and earlier satellites put',
+      by(six, 1).x === by(seven, 1).x && by(six, 1).y === by(seven, 1).y
+      && by(six, 2).x === by(seven, 2).x && by(six, 2).y === by(seven, 2).y);
+    check('and the satellites after it step into the freed slot',
+      by(six, 4).x === by(seven, 3).x && by(six, 4).y === by(seven, 3).y
+      && by(six, 5).x === by(seven, 4).x && by(six, 5).y === by(seven, 4).y);
+    check('with no window placed twice and none lost',
+      six.length === 6 && new Set(six.map((p) => p.id)).size === 6
+      && new Set(six.map((p) => `${p.x},${p.y}`)).size === 6);
+
+    const withoutSun = place([2, 3, 4], 2);
+    check('closing the sun re-centres on the next window',
+      tierOf(withoutSun, 2) === 'sun'
+      && by(withoutSun, 2).x === by(seven, 1).x
+      && by(withoutSun, 2).y === by(seven, 1).y);
+
+    /* Through the shell: closing the sun reflows the rest, the closed
+     * window is forgotten, and the desktop still has a centre. A fresh
+     * window (910) is used rather than one of the harness's own four: it is
+     * focused so it is the sun when it closes — the case with no remembered
+     * centre to fall back on — and closing it leaves the harness tree, and
+     * therefore every later section, exactly as it found them. */
+    emit({ type: 'view.added', id: 910, title: 'close-me', app_id: 'closer2',
+      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 800, height: 600 });
+    emit({ type: 'view.focused', id: 910 });
+    const touched = sent.length;
+    emit({ type: 'view.removed', id: 910 });
+    check('closing the sun through the shell drops it from the system',
+      !globalThis.__shell.views.has(910));
+    check('and the workspace still has a centre',
+      [1, 2, 3, 4].includes(globalThis.__shell.solarForTest.sunOf(1)));
+    check('and the survivors are laid out again',
+      /* Under the stubbed DOM every element measures the same fixed rect, so
+       * reportGeometry only re-sends the window whose rect actually changed
+       * — the new sun. The satellites' reflow onto their new slots is the
+       * kernel case above; here the shell-level facts are that the
+       * survivors still carry solar tiers and the new sun was laid out. */
+      sent.slice(touched).some((m) => m.type === 'view.layout'
+        && globalThis.__shell.solarForTest.sunOf(1) === m.id)
+      && [1, 2, 3, 4].every((id) => globalThis.__shell.views.get(id)?.solar?.tier != null));
+    emit({ type: 'view.focused', id: 1 });
+    check('and focus is back on the first window afterwards',
+      globalThis.__shell.solarForTest.sunOf(1) === 1);
+  }
+
+  {
+    /* A very small work area. The projection promises containment by
+     * construction at every size, and the sizes that break a promise made
+     * of rounding are the small ones: a 1px-wide area rounds a satellite's
+     * size to zero, and a window placed for a zero-size rectangle but then
+     * clamped to 1px starts entirely off the output. The sun is clamped
+     * the same way and must stay inside too. */
+    const tinyAreas = [
+      { x: 0, y: 0, width: 1, height: 1 },
+      { x: 0, y: 0, width: 1, height: 1050 },
+      { x: 0, y: 0, width: 1920, height: 1 },
+      { x: 0, y: 0, width: 2, height: 2 },
+      { x: 0, y: 0, width: 3, height: 3 },
+      { x: 0, y: 0, width: 320, height: 200 },
+      { x: 100, y: 50, width: 20, height: 15 },
+    ];
+    for (const area of tinyAreas) {
+      const ids = [1, 2, 3, 4, 5, 6, 7];
+      const placed = solar.placements({ ids, sun: 1, area }).here;
+      check(`no window leaves a ${area.width}x${area.height} area`,
+        placed.length === ids.length && placed.every((p) => inside(p, area)));
+      check(`and every rect on a ${area.width}x${area.height} area is positive`,
+        placed.every((p) => p.width >= 1 && p.height >= 1
+          && Number.isInteger(p.x) && Number.isInteger(p.y)));
+    }
+    /* The sun itself on a 1px area: clamped to 1x1, at the area's corner,
+     * not pushed a pixel past it by the centring arithmetic. */
+    const onePxSun = solar.placements({ ids: [1], sun: 1,
+      area: { x: 0, y: 0, width: 1, height: 1 } }).here[0];
+    check('the sun on a 1px area is 1x1 inside it',
+      onePxSun.width === 1 && onePxSun.height === 1
+      && onePxSun.x === 0 && onePxSun.y === 0);
+  }
+
   /* --- driven through the shell, rather than called --- */
 
   const root = () => globalThis.__shell.workspaces.get(1);
