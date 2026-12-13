@@ -600,8 +600,10 @@ impl Worker {
                 .map_err(crate::dbus_util::complaint);
         }
 
+        // A secured network with no passphrase is refused here rather than
+        // handed to NetworkManager as an open profile (see `new_connection`).
         let passphrase = passphrase.unwrap_or_default();
-        let settings = new_connection(ssid, passphrase, security);
+        let settings = new_connection(ssid, passphrase, security)?;
         let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
         // The `Ok` here is the daemon storing a connection for this network.
         manager
@@ -1100,11 +1102,39 @@ fn connect_error(message: String) -> String {
 /// from `security_of`, by way of the snapshot the picker drew its rows from;
 /// anything it did not see falls through as `wpa-psk`, which is what the
 /// overwhelming majority of networks ask for.
+///
+/// A **secured network with no passphrase is refused** rather than given a
+/// document. The security section is what carries the secret, so leaving it
+/// out for a network that advertised one builds an *open* profile under a
+/// secured name; `AddAndActivateConnection` stores the connection even when
+/// the activation that follows cannot associate, the next read then marks the
+/// row `known` from that stored profile, and every later join takes the
+/// `ActivateConnection` path instead of asking for the passphrase again — the
+/// real join is shadowed for that name until somebody deletes the profile by
+/// hand. Refusing here, before anything is sent, leaves NetworkManager with
+/// nothing to mis-store.
 fn new_connection<'a>(
     ssid: &'a str,
     passphrase: &'a str,
     security: &str,
-) -> HashMap<&'a str, HashMap<&'a str, zbus::Variant<'a>>> {
+) -> Result<HashMap<&'a str, HashMap<&'a str, zbus::Variant<'a>>>, String> {
+    // Empty `security` is an open network, and also a name this compositor has
+    // no classification for (a network joined by name rather than from a scan
+    // row); an open profile is the only thing there is to try for either, so
+    // only a classification is refused. Enhanced Open is classified and wants
+    // no secret — the key is exchanged in the association — so it is not a
+    // network whose passphrase is missing either.
+    if passphrase.is_empty() && !security.is_empty() && security != "owe" {
+        let what = if security == "enterprise" {
+            // A passphrase is not what an 802.1X network is missing, so telling
+            // somebody to type one sends them to a secret that cannot work.
+            "that network needs an enterprise profile; set it up with nmcli"
+        } else {
+            "a secured network needs its passphrase"
+        };
+        return Err(format!("failed to join {ssid:?}: {what}"));
+    }
+
     let mut connection: HashMap<&str, zbus::Variant> = HashMap::new();
     connection.insert("id", zbus::Variant::from(ssid));
     connection.insert("type", zbus::Variant::from("802-11-wireless"));
@@ -1121,7 +1151,9 @@ fn new_connection<'a>(
     // Enhanced Open has no secret to carry, but it does need its section:
     // without one NetworkManager reads the connection as an open network and
     // associates to an access point that will not accept that. Every other
-    // scheme below is chosen by the passphrase.
+    // scheme below is chosen by the passphrase, and a secure one with no
+    // passphrase was refused above, so an empty passphrase here means the
+    // profile genuinely has no secret to record.
     if !passphrase.is_empty() || security == "owe" {
         let mut security_section: HashMap<&str, zbus::Variant> = HashMap::new();
         match security {
@@ -1152,7 +1184,7 @@ fn new_connection<'a>(
         }
         document.insert("802-11-wireless-security", security_section);
     }
-    document
+    Ok(document)
 }
 
 /// What an access point wants, from the three flag words that say it.
@@ -1302,7 +1334,7 @@ mod tests {
     /// WPA2-style network asks for `wpa-psk`.
     #[test]
     fn a_new_connection_names_the_network_twice_and_the_secret_once() {
-        let document = new_connection("kitchen", "hunter2", "wpa2");
+        let document = new_connection("kitchen", "hunter2", "wpa2").expect("a wpa2 join");
         assert_eq!(document["connection"]["id"], zbus::Variant::from("kitchen"));
         assert_eq!(
             document["802-11-wireless"]["ssid"],
@@ -1323,7 +1355,7 @@ mod tests {
     /// right, which is worse than not offering the join at all.
     #[test]
     fn a_wpa3_network_is_joined_with_sae() {
-        let document = new_connection("kitchen", "hunter2", "wpa3");
+        let document = new_connection("kitchen", "hunter2", "wpa3").expect("a wpa3 join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("sae"));
         assert_eq!(security["psk"], zbus::Variant::from("hunter2"));
@@ -1334,7 +1366,7 @@ mod tests {
     /// the access point refuses — and it must not carry a `psk` nobody typed.
     #[test]
     fn an_enhanced_open_network_is_joined_with_owe_and_no_secret() {
-        let document = new_connection("library", "", "owe");
+        let document = new_connection("library", "", "owe").expect("an enhanced open join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("owe"));
         assert!(
@@ -1347,7 +1379,7 @@ mod tests {
     /// is what a hidden network joined by name gets too.
     #[test]
     fn an_unclassified_network_is_joined_as_wpa2() {
-        let document = new_connection("hidden", "hunter2", "");
+        let document = new_connection("hidden", "hunter2", "").expect("a hidden network join");
         assert_eq!(
             document["802-11-wireless-security"]["key-mgmt"],
             zbus::Variant::from("wpa-psk")
@@ -1358,7 +1390,7 @@ mod tests {
     /// with the secret under its own key rather than `psk`.
     #[test]
     fn a_wep_network_takes_the_passphrase_as_a_wep_key() {
-        let document = new_connection("ancient", "hunter2", "wep");
+        let document = new_connection("ancient", "hunter2", "wep").expect("a wep join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("none"));
         assert_eq!(security["wep-key0"], zbus::Variant::from("hunter2"));
@@ -1370,8 +1402,45 @@ mod tests {
     /// exist and the activation fails with a prompt nothing can answer.
     #[test]
     fn an_open_network_carries_no_security_section() {
-        let document = new_connection("cafe", "", "wpa2");
+        let document = new_connection("cafe", "", "").expect("an open network join");
         assert!(!document.contains_key("802-11-wireless-security"));
+    }
+
+    /// A secured network with no passphrase is refused before a document
+    /// exists. Handed over anyway it went out with no security section, so
+    /// NetworkManager stored an *open* profile under a secured SSID; the next
+    /// read then marks that row `known` and every later join activates the
+    /// passphrase-less profile instead of asking again (see `new_connection`).
+    #[test]
+    fn a_secured_network_with_no_passphrase_is_refused() {
+        for security in ["wpa", "wpa2", "wpa3", "wep"] {
+            let refused = new_connection("kitchen", "", security)
+                .expect_err("a secured network must not be persisted without its secret");
+            assert!(
+                refused.contains("passphrase"),
+                "the refusal for {security} names the missing secret: {refused}"
+            );
+            // Shown as written: the picker's mapping passes our own sentences
+            // through rather than crediting NetworkManager with a refusal it
+            // was never asked to make.
+            assert_eq!(
+                connect_error(refused.clone()),
+                refused,
+                "the picker shows the refusal un-prefixed"
+            );
+        }
+        // Enterprise is refused as well, but not by asking for a passphrase:
+        // it wants a certificate and an identity, and a secret typed into the
+        // passphrase box cannot work.
+        let refused = new_connection("corp", "", "enterprise").expect_err("an enterprise network");
+        assert!(
+            refused.contains("enterprise profile"),
+            "the refusal names what the network needs: {refused}"
+        );
+        assert!(
+            !refused.contains("passphrase"),
+            "it must not ask for a passphrase it cannot use: {refused}"
+        );
     }
 
     /// SSIDs are bytes on the wire and a string in the connection id, never
@@ -1395,7 +1464,7 @@ mod tests {
             "\"; rm -rf /; echo \"",
             "$(touch /tmp/pwned)",
         ] {
-            let document = new_connection(ssid, "hunter2", "wpa2");
+            let document = new_connection(ssid, "hunter2", "wpa2").expect("a wpa2 join");
             assert_eq!(
                 document["802-11-wireless"]["ssid"],
                 zbus::Variant::from(ssid.as_bytes().to_vec()),
@@ -1423,7 +1492,7 @@ mod tests {
     #[test]
     fn passphrases_with_special_characters_survive_verbatim() {
         let passphrase = "p@ss \"word\" \\ with spaces ☕";
-        let document = new_connection("kitchen", passphrase, "wpa2");
+        let document = new_connection("kitchen", passphrase, "wpa2").expect("a wpa2 join");
         assert_eq!(
             document["802-11-wireless-security"]["psk"],
             zbus::Variant::from(passphrase)
