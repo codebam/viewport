@@ -24,8 +24,19 @@
 pub const ALLOW_REMOTE_SHELL_ENV: &str = "VIEWPORT_ALLOW_REMOTE_SHELL";
 
 /// Whether this process was told it may load its shell from a remote origin.
+///
+/// Cached on first use: the bridge calls [`shell_url_allowed`] on every
+/// layout message, and the variable cannot change in-process — these
+/// processes set their environment at startup (the compositor applies the
+/// config file's `env` entries to itself before the event loop exists and
+/// before the first origin check), and nothing writes it afterwards. A
+/// session that wants the override restarts with it, the same as every
+/// other startup switch. Reading it per message would be a lock plus an
+/// allocation to learn what the process was told at birth.
 pub fn remote_shell_allowed() -> bool {
-    matches!(std::env::var(ALLOW_REMOTE_SHELL_ENV), Ok(value) if value == "1")
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED
+        .get_or_init(|| matches!(std::env::var(ALLOW_REMOTE_SHELL_ENV), Ok(value) if value == "1"))
 }
 
 /// Whether the bridge may speak for a document at `url`.

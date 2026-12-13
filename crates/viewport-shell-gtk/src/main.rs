@@ -731,18 +731,36 @@ fn bridge(
         }
     })?;
 
-    // The signal says nothing about the sending frame, so the view's main
-    // frame URI is re-read for every message: a navigation away from an
-    // allowed origin revokes the bridge immediately, and the subframe guard
-    // script above keeps subframes from installing their own.
-    let policy_view = view.clone();
+    // The origin answer for the document currently showing, recomputed only
+    // when the main frame's URI changes. The signal says nothing about the
+    // sending frame, so the view's main frame URI is the thing being checked
+    // — but between navigations it cannot change, and re-reading `view.uri()`
+    // and re-parsing it on every layout message is a GObject string copy plus
+    // a classifier run to learn what the last navigation already decided.
+    // Because the answer is invalidated by the URI's own `notify` emission
+    // rather than by a load event, a navigation away from an allowed origin
+    // revokes the bridge at the same moment it did when the URI was re-read
+    // per message, and the subframe guard script above keeps subframes from
+    // installing their own handler in the first place.
+    //
+    // `None` (no URI known) is refused, exactly as a `None` URI was per
+    // message before: no document has named an allowed origin yet.
+    let origin_allowed: Rc<std::cell::Cell<Option<bool>>> = Rc::new(std::cell::Cell::new(None));
+    {
+        let origin_allowed = origin_allowed.clone();
+        view.connect_notify_local(Some("uri"), move |view, _| {
+            origin_allowed.set(
+                view.uri()
+                    .map(|uri| viewport_ipc::js::shell_url_allowed(&uri)),
+            );
+        });
+    }
     let warned = Rc::new(std::cell::Cell::new(false));
+    let inbound = OriginGate {
+        allowed: origin_allowed.clone(),
+    };
     manager.connect_script_message_received(Some("viewport"), move |_, value| {
-        let allowed = match policy_view.uri() {
-            Some(uri) => viewport_ipc::js::shell_url_allowed(&uri),
-            None => false,
-        };
-        if !allowed {
+        if !inbound.allows() {
             if !warned.replace(true) {
                 tracing::warn!(
                     "dropping a page-to-compositor message: the main frame's URI is not \
@@ -795,6 +813,9 @@ fn bridge(
         let queue = queue.clone();
         let loaded = loaded.clone();
         let drain = drain.clone();
+        let gate = OriginGate {
+            allowed: origin_allowed.clone(),
+        };
         view.connect_load_changed(move |view, event| match event {
             webkit6::LoadEvent::Committed => {
                 // Committed, not Finished: the document and its scripts exist
@@ -802,7 +823,14 @@ fn bridge(
                 // desktop's state back behind a slow image.
                 loaded.set(true);
                 let dropped = queue.borrow_mut().take_dropped();
-                drain_queue(view.clone(), &queue, &drain);
+                drain_queue(
+                    WebViewPage {
+                        view: view.clone(),
+                        gate: gate.clone(),
+                    },
+                    &queue,
+                    &drain,
+                );
                 // Said here rather than per drop: a busy desktop behind a page
                 // that never commits sheds hundreds of events a second, and
                 // each line would be the same line.
@@ -826,6 +854,10 @@ fn bridge(
         let view = view.clone();
         let app = app.clone();
         let showing_fallback = showing_fallback.clone();
+        let origin_allowed = origin_allowed.clone();
+        let reload_gate = OriginGate {
+            allowed: origin_allowed.clone(),
+        };
         let shell_url = options.url.clone();
         gtk::glib::spawn_future_local(async move {
             while let Ok(line) = in_rx.recv().await {
@@ -850,10 +882,11 @@ fn bridge(
                                 tracing::info!("reloading the shell from the fallback page");
                                 view.load_uri(&shell_url);
                             } else {
-                                let allowed = view
-                                    .uri()
-                                    .is_some_and(|uri| viewport_ipc::js::shell_url_allowed(&uri));
-                                if allowed {
+                                // The cached answer for the document
+                                // showing, refreshed on every URI change
+                                // (see the inbound gate above): no fresh
+                                // read or parse for this one message either.
+                                if reload_gate.allows() {
                                     tracing::info!("reloading the shell");
                                     view.reload_bypass_cache();
                                 } else {
@@ -869,7 +902,7 @@ fn bridge(
                             // that went away in between reports the failure
                             // here. The events behind it queue meanwhile, as
                             // `loaded` flips on the next `Started`.
-                            post(&view, &json, |result| {
+                            post(&view, &reload_gate, &json, |result| {
                                 if let Err(error) = result {
                                     tracing::warn!("the page refused an event: {error}");
                                 }
@@ -913,10 +946,38 @@ trait Page {
     fn deliver(&self, json: &str, done: Answerer) -> bool;
 }
 
-impl Page for webkit6::WebView {
-    fn deliver(&self, json: &str, done: Answerer) -> bool {
-        post(self, json, done)
+/// The cached origin-policy answer for one bridge.
+///
+/// `allowed` is the answer for the document currently showing, refreshed by
+/// the view's `uri` notify handler (see `bridge`) whenever the main frame's
+/// URI changes, and `None` before any URI is known — which is refused,
+/// exactly as a `None` URI was when the answer was recomputed per message.
+/// Reading the cell per message instead of re-reading and re-parsing the URI
+/// is the whole cache: between navigations the URI cannot change, so the
+/// answer cannot either.
+#[derive(Clone)]
+struct OriginGate {
+    allowed: Rc<std::cell::Cell<Option<bool>>>,
+}
+
+impl OriginGate {
+    /// Whether the document currently showing passed the origin policy.
+    fn allows(&self) -> bool {
+        self.allowed.get().unwrap_or(false)
     }
+}
+
+impl Page for WebViewPage {
+    fn deliver(&self, json: &str, done: Answerer) -> bool {
+        post(&self.view, &self.gate, json, done)
+    }
+}
+
+/// The real page, with the origin gate its deliveries are checked against.
+#[derive(Clone)]
+struct WebViewPage {
+    view: webkit6::WebView,
+    gate: OriginGate,
 }
 
 /// Deliver one event to the page.
@@ -936,17 +997,18 @@ impl Page for webkit6::WebView {
 /// Returns `false` when nothing was attempted because the document is not one
 /// events are handed to: it navigated away from a shell origin. `done` is never
 /// called in that case.
-fn post<F>(view: &webkit6::WebView, json: &str, done: F) -> bool
+fn post<F>(view: &webkit6::WebView, gate: &OriginGate, json: &str, done: F) -> bool
 where
     F: FnOnce(Answer) + 'static,
 {
-    // The inbound half checks the current URI on every message; the outbound
-    // half needs the same check, because a page that navigated to a remote
-    // origin would otherwise be handed the desktop's private events.
-    let allowed = view
-        .uri()
-        .is_some_and(|uri| viewport_ipc::js::shell_url_allowed(&uri));
-    if !allowed {
+    // The inbound half reads the same cached answer on every message; the
+    // outbound half needs it too, because a page that navigated to a remote
+    // origin would otherwise be handed the desktop's private events. The
+    // answer is the one the view's `uri` notify handler computed for the
+    // document showing — not a fresh read of the URI — so a delivery at
+    // layout rate costs a cell read rather than a GObject string copy and a
+    // classifier run.
+    if !gate.allows() {
         // Once, not per event: a page on the wrong origin refuses every event,
         // and the same line at event rate is not more informative.
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
