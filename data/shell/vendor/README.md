@@ -14,7 +14,7 @@ and commit the result.
 
 | File | Package | Version | License |
 | --- | --- | --- | --- |
-| `gsap.min.js` | [gsap](https://www.npmjs.com/package/gsap) | 3.15.0 | GreenSock Standard "no charge" — <https://gsap.com/standard-license> |
+| `gsap.min.js` | [gsap](https://www.npmjs.com/package/gsap) | 3.15.1 | GreenSock Standard "no charge" — <https://gsap.com/standard-license> |
 
 **The GSAP licence is not the MIT licence the rest of this repository is
 under.** It permits use and redistribution at no charge, including in
