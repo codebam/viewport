@@ -792,6 +792,7 @@ impl ViewportState {
                 fullscreen,
             ),
             outputs,
+            parent,
         );
 
         // Watch for the shell answering. A window that maps and is never given
