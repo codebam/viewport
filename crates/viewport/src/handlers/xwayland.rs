@@ -378,7 +378,9 @@ impl XwmHandler for ViewportState {
 
     /// An X client copied something: offer it to Wayland clients.
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-        use smithay::wayland::selection::data_device::set_data_device_selection;
+        use smithay::wayland::selection::data_device::{
+            current_data_device_selection_userdata, set_data_device_selection,
+        };
         use smithay::wayland::selection::primary_selection::set_primary_selection;
 
         let dh = self.display_handle.clone();
@@ -387,6 +389,23 @@ impl XwmHandler for ViewportState {
             // answered by asking the XWM rather than by handing it a
             // clipboard entry that has nothing to do with this selection.
             SelectionTarget::Clipboard => {
+                // Who holds the selection now decides what this claim may do
+                // with it. An X client that offers no target at all is offering
+                // nothing — X allows that, and the empty type list is how it
+                // arrives here — so it does not take the clipboard from a paste
+                // out of the history, which is still the text the user chose
+                // and still something a client can be served. An X client with
+                // types really copied something and owns the selection; that is
+                // the direction Xwayland exists for.
+                let claim = {
+                    let holder = crate::clipboard::Holder::of(
+                        current_data_device_selection_userdata(&self.seat).as_deref(),
+                    );
+                    super::selection::x11_claim(holder, &mime_types)
+                };
+                if claim == super::selection::Claim::Keep {
+                    return;
+                }
                 // The X client holds the selection now, and this path does
                 // not go through `SelectionHandler::new_selection` (smithay's
                 // compositor-side setter stands outside the Wayland one), so
@@ -429,20 +448,22 @@ impl XwmHandler for ViewportState {
             // Only when the selection is still the X side's. The old test was
             // "any owner at all", and an X client exiting after the user had
             // pasted from the history — which makes the compositor itself the
-            // owner — wiped a live selection it had never owned.
+            // owner — wiped a live selection it had never owned. That question
+            // is `x11_may_retract`'s, and it answers "no" for a holder the
+            // compositor cannot name as well.
             SelectionTarget::Clipboard => {
-                if current_data_device_selection_userdata(&self.seat)
-                    .map(|owner| *owner == crate::clipboard::Owner::Xwayland)
-                    .unwrap_or(false)
-                {
+                let holder = crate::clipboard::Holder::of(
+                    current_data_device_selection_userdata(&self.seat).as_deref(),
+                );
+                if super::selection::x11_may_retract(holder) {
                     clear_data_device_selection(&dh, &self.seat);
                 }
             }
             SelectionTarget::Primary => {
-                if current_primary_selection_userdata(&self.seat)
-                    .map(|owner| *owner == crate::clipboard::Owner::Xwayland)
-                    .unwrap_or(false)
-                {
+                let holder = crate::clipboard::Holder::of(
+                    current_primary_selection_userdata(&self.seat).as_deref(),
+                );
+                if super::selection::x11_may_retract(holder) {
                     clear_primary_selection(&dh, &self.seat);
                 }
             }
