@@ -183,9 +183,24 @@ fn display_percent(value: Option<f64>) -> Option<i64> {
 
 /// The volume and mic widgets: `Math.round(volume * 100)` plus the mute glyph,
 /// hidden until the compositor can report a volume.
+///
+/// The widget's range is `0..=100` percent, and anything outside it is
+/// hidden rather than clamped: `Sample.volume` is `None` until measured, the
+/// wire spells that as `-1.0` (see `state::publish_status`), and `display_percent`
+/// above already treats every negative as "draw nothing". A finite level past
+/// unity — `wpctl` can report above `1.0` when amplification is allowed — is
+/// clamped to 100 rather than drawn as 140%, and a non-finite level draws
+/// nothing rather than saturating the `i64` cast (Rust's `NaN as i64` is 0 and
+/// `inf as i64` is `i64::MAX`). Clamping a negative to `0.0` here would turn
+/// "could not say" into a visible 0% with a mute glyph: the exactly-once
+/// comparison in `should_publish_periodic` would then publish that phantom
+/// whenever the wire sentinel showed up as a sample value.
 fn display_audio(volume: Option<f64>, muted: Option<bool>) -> Option<(i64, bool)> {
-    let volume = volume.filter(|volume| *volume >= 0.0)?;
-    Some(((volume * 100.0).round() as i64, muted.unwrap_or(false)))
+    let volume = volume.filter(|volume| volume.is_finite() && *volume >= 0.0)?;
+    Some((
+        (volume.clamp(0.0, 1.0) * 100.0).round() as i64,
+        muted.unwrap_or(false),
+    ))
 }
 
 /// Totals from `/proc/stat`, which are cumulative and only useful as a delta.
@@ -990,11 +1005,23 @@ fn audio_args(node: &str, delta: Option<i32>, mute: bool) -> Vec<Vec<String>> {
     set
 }
 
+/// The largest relative step one message may spell, in percentage points.
+///
+/// The delta arrives from a page, a key binding, or a scroll; nothing stops
+/// a sender asking for a hundred thousand. `wpctl` takes the magnitude with
+/// the sign after the unit and has no bound of its own, so the clamp belongs
+/// here. One full-range step is the most any one message may ask for.
+const MAX_RELATIVE_STEP: i32 = 100;
+
+/// Spell a relative step for `wpctl` and `brightnessctl`: the magnitude
+/// first, then the unit, then the sign (`5%+` up, `5%-` down), clamped to
+/// [`MAX_RELATIVE_STEP`] so an out-of-range delta cannot reach the command.
 fn relative_percent(delta: i32) -> String {
-    if delta > 0 {
-        format!("{delta}%+")
+    let clamped = delta.clamp(-MAX_RELATIVE_STEP, MAX_RELATIVE_STEP);
+    if clamped > 0 {
+        format!("{clamped}%+")
     } else {
-        format!("{}%-", delta.unsigned_abs())
+        format!("{}%-", clamped.unsigned_abs())
     }
 }
 
@@ -1072,11 +1099,24 @@ fn parse_sink(text: &str) -> (Option<f64>, Option<bool>) {
                 muted = Some(true);
             }
             // Take the leading number, discarding any trailing annotation so
-            // `0.60 [MUTED]` still reads as a volume.
+            // `0.60 [MUTED]` still reads as a volume. Clamp it into the
+            // `0.0..=1.0` contract with the shell and refuse a non-finite
+            // parse (`NaN`/`inf` parse as `f64`): a level above unity from an
+            // amplifying sink must not render as 140%, a negative bogus level
+            // must not be handed on where `None` means "could not say" (the
+            // wire spells `None` as `-1.0`, and a real `-0.20` reading would
+            // otherwise survive into the bar as a level), and a word where a
+            // number belongs is absent, not a level. Clamping a negative to
+            // `0.0` is a deliberate choice, distinct from `display_audio`:
+            // here the line was seen, so the sink exists and does have a
+            // (bogus) level; `0` is the least-wrong reading of it, whereas a
+            // sample that never measured is `None` and stays hidden.
             volume = rest
                 .split_whitespace()
                 .next()
-                .and_then(|v| v.parse::<f64>().ok());
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|level| level.is_finite())
+                .map(|level| level.clamp(0.0, 1.0));
         } else if let Some(rest) = line.strip_prefix("Muted:") {
             muted = match rest.trim() {
                 "yes" => Some(true),
@@ -1613,7 +1653,202 @@ Inter-|   Receive                                                |  Transmit
     fn relative_steps_handle_the_full_signed_range() {
         assert_eq!(relative_percent(5), "5%+");
         assert_eq!(relative_percent(-5), "5%-");
-        assert_eq!(relative_percent(i32::MIN), "2147483648%-");
+        // A step past one full range is clamped at the spelling (see
+        // `an_out_of_range_delta_is_clamped_before_it_reaches_wpctl`);
+        // `i32::MIN` must not overflow the magnitude.
+        assert_eq!(relative_percent(i32::MIN), "100%-");
+    }
+
+    #[test]
+    fn a_volume_above_one_is_clamped_to_one_and_below_zero_to_zero() {
+        // `wpctl` can report above unity (every WirePlumber allows >100%
+        // until `-l` clamps it) and a malformed reply can say anything at
+        // all. The contract with the shell is `0.0..=1.0`, or absent: a
+        // 1.40 must not render as 140%, and a negative bogus level must not
+        // survive as one either — the line was seen, so clamping to 0 is the
+        // least-wrong reading, distinct from a sample that never measured.
+        assert_eq!(parse_sink("Volume: 1.40\n"), (Some(1.0), None));
+        assert_eq!(
+            parse_sink("Volume: 2.00\nMuted: no\n"),
+            (Some(1.0), Some(false))
+        );
+        assert_eq!(parse_sink("Volume: -0.20\n"), (Some(0.0), None));
+        assert_eq!(parse_sink("Volume: 0.00\n"), (Some(0.0), None));
+        assert_eq!(parse_sink("Volume: 1.00\n"), (Some(1.0), None));
+    }
+
+    #[test]
+    fn a_malformed_volume_reply_is_absent_rather_than_a_number() {
+        // Every flavour of nonsense `wpctl` (or a future version) might
+        // print in place of a level: no number, a word, NaN/infinity that
+        // `f64::from_str` happily accepts, and an empty reply. All of
+        // these must come back as "could not say", never as a level the
+        // bar then rounds and draws.
+        for reply in [
+            "Volume: \n",
+            "Volume: loud\n",
+            "Volume: NaN\n",
+            "Volume: inf\n",
+            "Volume: -inf\n",
+            "",
+            "Volume:0.45x\n",
+        ] {
+            let (volume, _) = parse_sink(reply);
+            assert_eq!(volume, None, "reply {reply:?} must have no volume");
+        }
+        // The mute half is independent: an unparseable volume beside a
+        // readable mute still reports the mute.
+        assert_eq!(parse_sink("Volume: loud\nMuted: yes\n"), (None, Some(true)));
+    }
+
+    #[test]
+    fn a_muted_sink_restores_its_volume_when_unmuted() {
+        // Mute and level are independent facts (`parse_sink` already says
+        // so): the volume a muted sink reports is the one it comes back
+        // at. Pin both directions so a future "0.00 when muted" reading
+        // cannot silently zero the restore.
+        assert_eq!(
+            parse_sink("Volume: 0.45 [MUTED]\n"),
+            (Some(0.45), Some(true))
+        );
+        assert_eq!(parse_sink("Volume: 0.45\n"), (Some(0.45), None));
+        assert_eq!(
+            parse_sink("Volume: 0.45\nMuted: yes\n"),
+            (Some(0.45), Some(true))
+        );
+        assert_eq!(
+            parse_sink("Volume: 0.45\nMuted: no\n"),
+            (Some(0.45), Some(false))
+        );
+    }
+
+    #[test]
+    fn a_displayed_volume_is_clamped_to_the_hundred_percent_the_widget_draws() {
+        // `display_audio` is the reduction the periodic tick publishes on;
+        // it must not hand the shell a percent past the bar's own range,
+        // and a non-finite level draws nothing rather than every percent.
+        // A negative is the wire's absent sentinel (`-1.0`, see
+        // `state::publish_status`), so it draws nothing too: clamping it to
+        // 0 would publish a phantom 0% muted widget for "could not say".
+        assert_eq!(display_audio(Some(1.40), Some(false)), Some((100, false)));
+        assert_eq!(display_audio(Some(-0.20), Some(true)), None);
+        assert_eq!(display_audio(Some(-1.0), Some(true)), None);
+        assert_eq!(display_audio(Some(f64::NAN), None), None);
+        assert_eq!(display_audio(Some(f64::INFINITY), None), None);
+        assert_eq!(display_audio(Some(f64::NEG_INFINITY), None), None);
+        // The boundary itself is a real reading and still draws.
+        assert_eq!(display_audio(Some(0.0), Some(true)), Some((0, true)));
+    }
+
+    #[test]
+    fn an_out_of_range_delta_is_clamped_before_it_reaches_wpctl() {
+        // The delta is percentage points from a page, a binding, or a
+        // scroll: nothing stops a sender asking for +-100000. `wpctl`
+        // takes the sign after the unit and has no bound of its own on
+        // what it accepts, so the clamp belongs here, at the spelling of
+        // the command. One full-range step is the most a single message
+        // may ask for.
+        assert_eq!(
+            audio_args(SINK, Some(150), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "100%+".to_owned()
+            ]]
+        );
+        assert_eq!(
+            audio_args(SINK, Some(-150), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "100%-".to_owned()
+            ]]
+        );
+        assert_eq!(
+            audio_args(SINK, Some(i32::MAX), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "100%+".to_owned()
+            ]]
+        );
+        assert_eq!(
+            audio_args(SINK, Some(i32::MIN), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "100%-".to_owned()
+            ]]
+        );
+        // In-range steps pass through untouched.
+        assert_eq!(
+            audio_args(SINK, Some(5), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "5%+".to_owned()
+            ]]
+        );
+        assert_eq!(
+            audio_args(SINK, Some(-5), false),
+            vec![vec![
+                "set-volume".to_owned(),
+                SINK.to_owned(),
+                "5%-".to_owned()
+            ]]
+        );
+        // And `relative_percent` itself, which brightness shares, carries
+        // the same bound so no caller can spell an unbounded step.
+        assert_eq!(relative_percent(150), "100%+");
+        assert_eq!(relative_percent(-150), "100%-");
+        assert_eq!(relative_percent(i32::MAX), "100%+");
+        assert_eq!(relative_percent(i32::MIN), "100%-");
+    }
+
+    #[test]
+    fn a_missing_wpctl_is_absent_rather_than_an_error_or_a_level() {
+        // The backend-fallback case, for the only backend this path uses:
+        // `wpctl` not installed (or not on PATH). `audio_state` must say
+        // `(None, None)` — the widget hides — and `wpctl` (the setter)
+        // must report failure without panicking, so the measurement that
+        // follows simply reports whatever is true. Point PATH at an empty
+        // directory: neither `wpctl` nor a shell to fall back on can be
+        // found there. (`paplay` was the PulseAudio-era spelling of this;
+        // there is no paplay fallback in this tree — playback is in-process
+        // PipeWire in `sound.rs` — so the missing-backend pin is on wpctl.)
+        //
+        // The restore is a guard, not a trailing statement, so a panic in
+        // either call below cannot leave PATH empty for the rest of the
+        // suite (the shape `ipc::tests` uses for its env var). PATH is
+        // process-global while tests run on threads, so another test
+        // spawning a process in the window would also see no backend —
+        // which is why the window is kept to exactly the two calls pinned.
+        struct RestorePath(Option<std::ffi::OsString>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => unsafe { std::env::set_var("PATH", previous) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+            }
+        }
+
+        let empty = std::env::temp_dir().join(format!(
+            "viewport-no-wpctl-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).expect("an empty PATH directory");
+        // SAFETY: restored by the guard on drop, including panic; see above.
+        let _restore = RestorePath(std::env::var_os("PATH"));
+        unsafe { std::env::set_var("PATH", &empty) };
+        let state = audio_state(SINK);
+        let ran = wpctl(&["get-volume", SINK]);
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&empty);
+        assert_eq!(state, (None, None), "no wpctl, no level to report");
+        assert!(!ran, "no wpctl, nothing ran");
     }
 
     /// A `Status` whose worker is held: the receiver stays in the test, so
