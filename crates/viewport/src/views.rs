@@ -201,7 +201,9 @@ pub struct View {
     /// the client is entitled to be remembered by it.
     pub tag: Option<String>,
     /// The `wp_content_type_v1` value last announced to the shell, so a commit
-    /// that did not change it costs nothing. See [`Self::content_type`].
+    /// that did not change it costs nothing. See [`Self::content_type`] — this
+    /// is the same answer, kept for the frame path, which asks once per output
+    /// per frame and must not walk the tree to do it.
     pub content: String,
     /// The frame the shell drew, when it has to be drawn above the windows
     /// underneath this one — see `ViewLayout::frame`.
@@ -350,10 +352,14 @@ impl View {
     /// What the client says it is showing, from `wp_content_type_v1`.
     ///
     /// `"game"`, `"video"`, `"photo"` or `"none"`, as the protocol spells
-    /// them. A game is the one that changes what the compositor should do —
-    /// VRR, tearing — and a window rule can match it. The whole surface tree
-    /// is walked because the type is set on the surface that paints, which is
-    /// not always the toplevel.
+    /// them. Game wins over the rest, then video, then photo: a tree can carry
+    /// more than one declaration and the most demanding one is the one the
+    /// answer is for. The whole surface tree is walked because the type is set
+    /// on the surface that paints, which is not always the toplevel.
+    ///
+    /// The walk belongs to a commit, not to a frame: `notify_content_change`
+    /// calls this once for the commit that could change the answer and keeps it
+    /// in [`Self::content`], which is what the per-frame readers use.
     pub fn content_type(&self) -> &'static str {
         use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type;
         use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};

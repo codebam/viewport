@@ -57,14 +57,10 @@ impl ViewportState {
     }
 
     pub fn desired_vrr(&self, target: &Output) -> bool {
-        use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type;
-        use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
-        use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
-
-        // The configured mode alone answers for these two, so the surface
-        // tree is not walked at all. That matters because this runs once per
-        // output per frame: on the default `Off` desktop every window's whole
-        // surface tree — popups and subsurfaces included — was locked and read
+        // The configured mode alone answers for these two, so no window is
+        // looked at. That matters because this runs once per output per
+        // frame: on the default `Off` desktop every window's whole surface
+        // tree — popups and subsurfaces included — was locked and read
         // sixty times a second for a boolean that could not change the answer.
         let configured = self.configured_vrr(&target.name());
         if matches!(
@@ -87,19 +83,12 @@ impl ViewportState {
             }
             fullscreen |=
                 view.wants_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
-            if let Some(surface) = view.surface() {
-                with_surface_tree_downward(
-                    &surface,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |_, states, _| {
-                        let mut state = states.cached_state.get::<ContentTypeSurfaceCachedState>();
-                        game_or_video |=
-                            matches!(state.current().content_type(), Type::Game | Type::Video);
-                    },
-                    |_, _, _| true,
-                );
-            }
+            // The same answer the tree walk in `View::content_type` gives,
+            // cached on the view when the commit that could change it arrived
+            // (`notify_content_change`). Walking here instead locked every
+            // node of every window on this output once per output per frame,
+            // to re-read a value that only a commit can move.
+            game_or_video |= matches!(view.content.as_str(), "game" | "video");
         }
         crate::output_topology::vrr_effective(configured, fullscreen, game_or_video)
     }
@@ -1619,6 +1608,29 @@ mod output_mode_tests {
         assert!(
             refused.contains("tracing::debug!"),
             "the surface cannot do this is worth a line in the log, once"
+        );
+    }
+
+    /// `desired_vrr` is asked once per output per frame. The content type it
+    /// answers with is worked out by the commit (`notify_content_change`), so
+    /// the frame path must read the cached value instead of locking every node
+    /// of every window's surface tree again for an answer that only a commit
+    /// can move.
+    #[test]
+    fn the_per_frame_vrr_answer_reads_the_cached_content_type() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn desired_vrr(")
+            .expect("desired_vrr in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+        assert!(
+            body.contains("view.content.as_str()"),
+            "desired_vrr must read the content type the commit cached on the view"
+        );
+        assert!(
+            !body.contains("with_surface_tree_downward"),
+            "desired_vrr must not walk a surface tree once per output per frame"
         );
     }
 
