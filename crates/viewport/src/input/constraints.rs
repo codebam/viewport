@@ -100,6 +100,15 @@ pub struct RememberedConfinement {
     pub origin: Point<f64, Logical>,
     pub scale: f64,
     pub region: Vec<Rectangle<i32, Logical>>,
+    /// Where the window the region belongs to sat in the space when the region
+    /// was resolved.
+    ///
+    /// The region's rectangles are surface-local, so they travel with the
+    /// window; `origin` does not. Keeping the two apart is what lets
+    /// `pointer::still_anchored` notice a window that has been moved out from
+    /// under a held pointer — otherwise the memory confines the cursor to a
+    /// box the window has left.
+    pub window: Option<Point<i32, Logical>>,
 }
 
 fn sanitize_view_scale(scale: f64) -> f64 {
@@ -512,11 +521,15 @@ impl ViewportState {
                     && (rem.scale - *scale).abs() < f64::EPSILON
             });
             if !remembered {
+                // Which window the region belongs to, so a later motion can
+                // tell that the window has been moved out from under it.
+                let window = root_view.and_then(|view| self.space.element_location(&view.window));
                 self.remembered_confinement = Some(RememberedConfinement {
                     surface: surface.clone(),
                     origin: *screen_origin,
                     scale: *scale,
                     region: region.to_vec(),
+                    window,
                 });
             }
             (locked, confine)
@@ -559,7 +572,14 @@ impl ViewportState {
         {
             return (false, None);
         }
-        if !crate::pointer::region_contains(&rem.region, rem.origin, rem.scale, from) {
+        if !crate::pointer::still_anchored(rem.window, self.space.element_location(&view.window))
+            || !crate::pointer::region_contains(&rem.region, rem.origin, rem.scale, from)
+        {
+            // The window has moved out from under the region, or the pointer
+            // has left it. Either way the memory is a box nothing is in any
+            // more, and holding it would trap the cursor where the window used
+            // to be. The client's live constraint, if it still exists, is
+            // resolved afresh at the window's new origin on the next motion.
             return (false, None);
         }
         // The memory is the answer the client last agreed to. A locked

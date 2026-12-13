@@ -99,6 +99,37 @@ pub fn region_contains(
     region.iter().any(|rect| contains(*rect, local))
 }
 
+/// Whether a remembered confinement is still anchored where it was resolved.
+///
+/// A confinement's rectangles are surface-local, so they travel with the
+/// window; the layout origin they were resolved against does not. The
+/// compositor remembers the last resolved region to bridge the few
+/// milliseconds in which Xwayland destroys and rebuilds its grab mirror, and
+/// during that window it holds the pointer inside the remembered region.
+///
+/// The trap this exists for: a lock holds the pointer still, the window is
+/// moved out from under it (a relayout, a monitor unplug, the shell's own
+/// stacking), and the constraint is then ended. The remembered region still
+/// contains the pointer — it is the region's own old position, after all — so
+/// asking only "is the pointer inside?" keeps the cursor pinned to a box the
+/// window has already left, with no chord that gives it back. Comparing the
+/// window's place in the space drops the memory the moment it stops
+/// describing where the window is; the client's own live constraint, if it
+/// still exists, resolves afresh on the next motion at its new origin.
+///
+/// `None` on either side is not-anchored: a region resolved for a surface
+/// that is not in the space has no window to follow, and one whose window has
+/// gone has nothing left to confine to.
+pub fn still_anchored(
+    remembered: Option<Point<i32, Logical>>,
+    current: Option<Point<i32, Logical>>,
+) -> bool {
+    match (remembered, current) {
+        (Some(then), Some(now)) => then == now,
+        _ => false,
+    }
+}
+
 /// Whether `at` falls in something the shell drew above the windows.
 ///
 /// The shell names these rectangles so the compositor can draw its buffer
@@ -333,5 +364,187 @@ mod tests {
             0.5,
             (200.0, 125.0).into()
         ));
+    }
+
+    #[test]
+    fn every_window_edge_clamps() {
+        // Confinement is what keeps a game's cursor on its monitor, and the
+        // failure is at whichever edge was never exercised — a window whose
+        // left and right hold but whose bottom lets the cursor out is a
+        // capture that stops working halfway down the screen.
+        let window = [rect(100, 300, 100, 100)]; // [100..200) x [300..400)
+        let cases: [((f64, f64), (f64, f64)); 8] = [
+            ((50.0, 350.0), (100.0, 350.0)),  // left
+            ((250.0, 350.0), (199.0, 350.0)), // right
+            ((150.0, 250.0), (150.0, 300.0)), // above
+            ((150.0, 450.0), (150.0, 399.0)), // below
+            ((50.0, 250.0), (100.0, 300.0)),  // near corner, both axes
+            ((250.0, 450.0), (199.0, 399.0)), // far corner, both axes
+            ((200.0, 350.0), (199.0, 350.0)), // exactly on the far edge
+            ((150.0, 400.0), (150.0, 399.0)),
+        ];
+        for ((x, y), (snapped_x, snapped_y)) in cases {
+            let snapped = confine(&window, (x, y).into())
+                .unwrap_or_else(|| panic!("({x}, {y}) escaped the window"));
+            assert_eq!(
+                snapped,
+                Point::from((snapped_x, snapped_y)),
+                "({x}, {y}) snapped to the wrong edge"
+            );
+            // The landing spot has to be inside, or the next event clamps
+            // again from outside and the cursor shivers along the edge.
+            assert!(
+                region_contains(&window, (0.0, 0.0).into(), 1.0, snapped),
+                "({x}, {y}) landed outside the window"
+            );
+        }
+
+        // Everything inside, near edges included, is the client's to move.
+        for (x, y) in [(100.0, 300.0), (199.9, 399.9), (100.5, 300.5)] {
+            assert_eq!(confine(&window, (x, y).into()), None, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_zero_sized_window_confines_nothing_instead_of_pinning_the_cursor() {
+        // A window with no area draws nowhere, so there is no edge to snap to.
+        // Snapping to the nearest point of an empty rectangle would strand the
+        // cursor on the rectangle's corner — a window the user cannot even see
+        // holding the pointer.
+        let empty = [rect(400, 300, 0, 0)];
+        assert_eq!(confine(&empty, (500.0, 500.0).into()), None);
+        assert_eq!(
+            confine(&empty, (400.0, 300.0).into()),
+            None,
+            "not even the empty rectangle's own corner is inside it"
+        );
+        assert!(!region_contains(
+            &empty,
+            (0.0, 0.0).into(),
+            1.0,
+            (400.0, 300.0).into()
+        ));
+
+        // Degenerate rectangles a client may legally send: zero width, and a
+        // zero-area one beside a real one. Neither may panic the clamp or
+        // steal the point from the rectangle that does have area.
+        let mixed = [
+            rect(400, 300, 0, 60),
+            rect(100, 100, 0, 0),
+            rect(100, 100, 50, 50),
+        ];
+        assert_eq!(
+            confine(&mixed, (500.0, 500.0).into()),
+            Some(Point::from((149.0, 149.0)))
+        );
+        assert_eq!(
+            confine(&mixed, (0.0, 0.0).into()),
+            Some(Point::from((100.0, 100.0))),
+            "a point with nothing under it snaps to the real rectangle, not the empty ones"
+        );
+        assert_eq!(
+            confine(&mixed, (120.0, 120.0).into()),
+            None,
+            "inside the real one"
+        );
+        assert_eq!(
+            confine(&[rect(0, 0, 0, 10)], (500.0, 500.0).into()),
+            None,
+            "a region with no area at all is nothing to confine to"
+        );
+    }
+
+    #[test]
+    fn a_window_at_the_far_edge_of_the_coordinate_space_does_not_wrap() {
+        // `loc + size` in i32 wraps, and a wrapped far edge lands *behind* the
+        // rectangle: the point beyond it reads as inside, so the cursor
+        // escapes exactly where the arithmetic broke. Widened on purpose.
+        let far = [rect(i32::MAX - 1, i32::MAX - 1, i32::MAX, i32::MAX)];
+        let snapped = confine(&far, (0.0, 0.0).into()).expect("clamped");
+        assert_eq!(
+            snapped,
+            Point::from(((i32::MAX - 1) as f64, (i32::MAX - 1) as f64))
+        );
+        assert!(region_contains(&far, (0.0, 0.0).into(), 1.0, snapped));
+        assert!(
+            !region_contains(
+                &far,
+                (0.0, 0.0).into(),
+                1.0,
+                snapped + Point::from((-1.0, 0.0))
+            ),
+            "one pixel left of the rectangle is outside it"
+        );
+    }
+
+    #[test]
+    fn a_remembered_confinement_stops_applying_once_its_window_moves() {
+        // The stuck cursor, in geometry: a lock (or a confinement) holds the
+        // pointer still, the window is moved out from under it, and the
+        // constraint then ends. The remembered region still contains the
+        // pointer — it is the region's own old position — so asking only "is
+        // the pointer inside?" keeps the cursor trapped in a box the window
+        // has already left, and nothing on the desk gives it back.
+        let region = [rect(0, 0, 400, 300)];
+        let was: Point<f64, Logical> = (100.0, 500.0).into();
+        let now: Point<f64, Logical> = (100.0, 100.0).into();
+        let at: Point<f64, Logical> = (250.0, 600.0).into(); // where the lock left it
+
+        assert!(
+            region_contains(&region, was, 1.0, at),
+            "still inside the window's old box — this is the trap"
+        );
+        // What holding the memory now asks: anchored, and inside. It said yes
+        // before the window moved and no after, which is the whole fix.
+        assert!(
+            !(still_anchored(Some((100, 500).into()), Some((100, 100).into()))
+                && region_contains(&region, was, 1.0, at))
+        );
+        assert!(
+            !still_anchored(Some((100, 500).into()), Some((100, 100).into())),
+            "the window moved, so the memory no longer describes it"
+        );
+        assert!(
+            !still_anchored(Some((100, 500).into()), None),
+            "a window that left the space has nothing to confine to"
+        );
+        assert!(
+            still_anchored(Some((100, 500).into()), Some((100, 500).into())),
+            "a rebuild in place is what the memory is for"
+        );
+        assert!(
+            !still_anchored(None, Some((100, 500).into())),
+            "a region resolved with no window to follow never anchors"
+        );
+
+        // Against the window's *new* origin the same point is outside, so a
+        // live constraint resolves to nothing and the pointer is free.
+        assert!(!region_contains(&region, now, 1.0, at));
+    }
+
+    #[test]
+    fn a_constraint_destroyed_while_the_pointer_is_outside_releases_it() {
+        // A client that ends its constraint mid-capture leaves the pointer
+        // wherever it was. Nothing may drag it back to the region's edge: the
+        // memory of the region is allowed to hold only while the pointer is
+        // still inside it, and with the constraint gone there is no region at
+        // all to confine to.
+        let region = [rect(0, 0, 100, 100)];
+        let outside: Point<f64, Logical> = (400.0, 400.0).into();
+        assert!(!region_contains(&region, (0.0, 0.0).into(), 1.0, outside));
+        assert_eq!(confine(&[], outside), None);
+        // And the border case: a point one pixel past the far edge is outside,
+        // which is where escape starts, not inside.
+        assert!(!region_contains(
+            &region,
+            (0.0, 0.0).into(),
+            1.0,
+            (100.0, 50.0).into()
+        ));
+        assert_eq!(
+            confine(&region, (400.0, 400.0).into()),
+            Some(Point::from((99.0, 99.0))),
+            "a live region still clamps — only the memory lets go"
+        );
     }
 }
