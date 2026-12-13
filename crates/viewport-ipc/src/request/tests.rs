@@ -1404,3 +1404,76 @@ fn request_ignores_unknown_fields_and_resolves_frame_and_scale_bounds() {
         1.0
     );
 }
+
+/// The one-pass decoder's view of the message, or `None` when the tagged enum
+/// refuses it — the oracle these two tests measure the fast path against.
+fn enum_path(raw: &str) -> Option<ViewLayout> {
+    match serde_json::from_str::<Request>(raw) {
+        Ok(Request::ViewLayout(layout)) => Some(layout),
+        Ok(other) => panic!("{raw} is not a layout message: {other:?}"),
+        Err(_) => None,
+    }
+}
+
+/// Every message the fast path accepts has to land on exactly the value the
+/// tagged enum produces, or the two decoders have drifted apart.
+#[test]
+fn the_one_pass_layout_decoder_reads_what_the_enum_reads() {
+    let cases = [
+        // The ordinary message: an id and the four coordinates.
+        r#"{"type":"view.layout","id":3,"x":10,"y":20,"width":800,"height":600}"#,
+        // Everything set, including the nested clip and frame rectangles.
+        r#"{"type":"view.layout","id":3,"x":10,"y":20,"width":800,"height":600,"scale":0.5,"clip":{"height":40},"frame":{"x":0,"y":0,"width":804,"height":604},"floating":true,"square":true}"#,
+        // Nothing but the id: every coordinate keeps the view's current value.
+        r#"{"type":"view.layout","id":3}"#,
+        // A present zero, which is not the same as an absent coordinate.
+        r#"{"type":"view.layout","id":3,"x":0,"width":0}"#,
+        // A key no layout message has ever carried, which is tolerated.
+        r#"{"type":"view.layout","id":3,"width":800,"from_newer_shell":1}"#,
+        // The tag written after the fields it names. A JSON object has no
+        // order, and the message is not the fast path's to reject for that.
+        r#"{"id":3,"width":800,"type":"view.layout"}"#,
+    ];
+
+    for raw in cases {
+        let fast = decode_view_layout(raw.as_bytes());
+        assert!(fast.is_some(), "{raw} did not take the one-pass path");
+        assert_eq!(fast, enum_path(raw), "{raw}");
+    }
+}
+
+/// Declining is not refusing: a message the fast path will not vouch for goes
+/// to the enum, which is what decides — and reports — in the end.
+#[test]
+fn the_one_pass_layout_decoder_declines_what_it_cannot_vouch_for() {
+    for raw in [
+        // Another type, including one whose payload names this one.
+        r#"{"type":"view.focus","id":3}"#,
+        r#"{"type":"shell.command","command":"view.layout","args":[]}"#,
+        // A tag the JSON parser has to unescape: it still parses, it just does
+        // not borrow, and the fast path only reads what borrows.
+        r#"{"type":"view.la\u0079out","id":3,"width":800}"#,
+        // Bodies the enum refuses, which is where their error text comes from.
+        r#"{"type":"view.layout","id":"three"}"#,
+        r#"{"type":"view.layout","id":4294967297}"#,
+        r#"{"type":"view.layout","id":3,"width":800,"width":900}"#,
+        // Not JSON at all, and JSON that is not an object.
+        "{ nope",
+        "[]",
+    ] {
+        assert!(
+            decode_view_layout(raw.as_bytes()).is_none(),
+            "{raw} was accepted by the one-pass decoder"
+        );
+    }
+
+    // The escaped tag is the case worth pinning: the fast path gives up on it,
+    // and the message is a layout message all the same.
+    assert!(enum_path(r#"{"type":"view.la\u0079out","id":3,"width":800}"#).is_some());
+    // And a declined message is still decoded by the enum.
+    assert_eq!(
+        enum_path(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#),
+        None,
+        "a duplicate field is a bad body"
+    );
+}

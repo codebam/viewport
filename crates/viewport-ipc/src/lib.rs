@@ -83,6 +83,15 @@ impl ParseError {
 /// tests a usable oracle. A plain `serde_json::from_str::<Request>` error would
 /// collapse all four failures into one unrecognisable serde string.
 pub fn parse(bytes: &[u8]) -> Result<Request, ParseError> {
+    // The hot message first: `view.layout` is sent once per window per frame
+    // while a layout is moving, and it carries no heap at all — but the tagged
+    // enum buffers it twice before the body is read. Reading the tag and then
+    // the body directly keeps it off the allocator; every other message, and
+    // any layout body this cannot decode, carries on below.
+    if let Some(layout) = request::decode_view_layout(bytes) {
+        return Ok(Request::ViewLayout(layout));
+    }
+
     // Fast path: the common case is a valid request, and it can be decoded
     // straight into what dispatch needs. The staged checks below are the
     // error-message oracle, so they can wait for a failure — which is what
@@ -573,6 +582,30 @@ mod tests {
                 square: false,
             })
         );
+    }
+
+    /// `parse` has to reach the same value the enum does, and reach it on the
+    /// direct path: this is the message the shell sends for every window on
+    /// every frame while a layout moves, and the tagged enum buffers it twice
+    /// before the body is read.
+    #[test]
+    fn a_layout_message_parses_the_same_way_on_both_paths() {
+        let raw = br#"{"type":"view.layout","id":3,"x":10,"y":20,"width":800,"height":600,"scale":0.5,"clip":{"height":40},"floating":true}"#;
+        let expected: Request = serde_json::from_slice(raw).expect("the enum reads it");
+        assert_eq!(parse(raw).unwrap(), expected);
+        assert!(
+            request::decode_view_layout(raw).is_some(),
+            "the fast path declined the message it exists for"
+        );
+    }
+
+    /// The direct path does not get to invent its own way of refusing a body:
+    /// a layout the enum would reject is still reported against `view.layout`.
+    #[test]
+    fn a_malformed_layout_is_still_a_bad_body() {
+        let error = parse(br#"{"type":"view.layout","id":"three"}"#).unwrap_err();
+        assert_eq!(error.context(), "view.layout");
+        assert!(matches!(error, ParseError::BadBody { .. }), "{error:?}");
     }
 
     /// The `| message | payload |` rows of `docs/ipc.md`, keyed by the message
