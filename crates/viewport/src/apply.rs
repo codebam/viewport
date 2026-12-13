@@ -552,7 +552,17 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // The display name is what tells this instance's saved layout from
         // another's: a nested compositor of the same user must not write over
         // the desktop's arrangement, nor read it back as its own.
-        Request::SessionSave { state: saved } => session::save(&state.socket_name, &saved),
+        //
+        // A save that was not written is answered with an `error` rather than
+        // silence. `msg` sends a no-reply message behind a barrier and reads
+        // the barrier's answer as success, so a silent refusal is reported as
+        // a save that landed — and the next `session.query` hands back the
+        // layout that is still on disk.
+        Request::SessionSave { state: saved } => {
+            if let Err(reason) = session::save(&state.socket_name, &saved) {
+                reject(state, "session.save", &reason);
+            }
+        }
 
         Request::SessionQuery => {
             let event = Event::SessionRestore {
