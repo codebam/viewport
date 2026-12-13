@@ -85,8 +85,8 @@ jobs:
       - name: Verify vendored GSAP
         run: scripts/vendor-shell-deps.sh --check
 
-      # The version is written in six places because four of them cannot
-      # inherit it from the fifth; this is what ties them together.
+      # The version is written in more places than a bump remembers
+      # (manifests, flake, lockfile, AUR recipes); this ties them together.
       - name: Verify versions agree
         run: scripts/check-versions.sh
 
