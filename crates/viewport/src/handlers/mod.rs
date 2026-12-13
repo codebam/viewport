@@ -223,7 +223,7 @@ impl crate::foreign_toplevel::ForeignToplevelHandler for ViewportState {
             tracing::debug!("ignoring foreign-toplevel activation {id} while locked");
             return;
         }
-        // Only a window that is actually on screen, as in `src/foreign.c:53`:
+        // Only a window that is actually on screen:
         // focusing one the shell has parked on another workspace would move
         // the keyboard somewhere the user cannot see.
         if self.views.get(id).map(|view| view.mapped).unwrap_or(false) {

@@ -13,8 +13,10 @@
 // here. Both describe the same windows, because a client that binds only one
 // of them must not see a different desktop from a client that binds the other.
 //
-// Minimize and set_rectangle are deliberately not implemented. Maximize and
-// fullscreen are forwarded to the shell because it owns the layout.
+// Activate and close act on the window here; fullscreen, maximize and minimize
+// go through the same apply path as the shell's requests and tell the shell the
+// new state, because it owns the layout. set_rectangle is deliberately ignored:
+// it says where a taskbar drew the entry, which matters only for an animation.
 
 use std::collections::HashMap;
 
@@ -52,7 +54,7 @@ pub trait ForeignToplevelHandler {
     fn foreign_toplevel_state(&mut self) -> &mut ForeignToplevelState;
 
     /// Focus a window. The request names a seat, but there is only one here,
-    /// so any request is for ours (`src/foreign.c:50`).
+    /// so any request is for ours.
     fn activate_toplevel(&mut self, id: u32);
 
     /// Ask it to close. Asking is all a compositor may do: a client is
