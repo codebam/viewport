@@ -248,6 +248,20 @@ function calculateLayout(windows, screen, options = {}) {
   const totalWidth = snappedScreen.width;
   const totalHeight = snappedScreen.height;
 
+  /* The gap the layout actually uses, clamped against the area it has to
+     fit in before anything is placed. `gap` arrives from the configured
+     inner gap, which the compositor accepts up to 1<<20 — wider than any
+     screen — and a gap wider than the area put the column clean off it:
+     `primaryWidth` was clamped to a pixel but `columnX` and every slot
+     height were built from the raw gap, so a 200px gap on a 100px screen
+     placed the column at x=201. Clamping here, once, against both axes
+     keeps every consumer below — the primary/column split, the capacity
+     and the halving — on the same gap, and leaves a gap wider than the
+     screen to degrade to no gap on that axis rather than to no windows.
+     A single window never reads the gap either way. */
+  const effectiveGap = Math.max(0, Math.min(gap,
+    Math.max(0, totalWidth - 2), Math.max(0, totalHeight - 2)));
+
   /* One window is the whole screen. Sixty per cent of it with nothing beside
      it would be a window with a hole next to it, and no model wants that. */
   if (ids.length === 1) {
@@ -258,16 +272,19 @@ function calculateLayout(windows, screen, options = {}) {
 
   /* The column is what is left after the primary and the gap between them.
      Clamped so that a screen too narrow for both still gives each of them a
-     pixel to be in rather than a negative width. */
-  const primaryWidth = Math.max(1,
-    Math.min(totalWidth - 1, Math.round((totalWidth - gap) * ratio)));
-  const columnX = x + primaryWidth + gap;
-  const columnWidth = Math.max(1, totalWidth - primaryWidth - gap);
+     pixel to be in rather than a negative width. On a one-pixel axis there
+     is no room for a second column beside a one-pixel primary, so the
+     column takes the primary's pixel (the last column-clamp below) rather
+     than sitting past the far edge. */
+  const primaryWidth = totalWidth <= 1 ? 1 : Math.max(1,
+    Math.min(totalWidth - 1, Math.round((totalWidth - effectiveGap) * ratio)));
+  const columnX = totalWidth <= 1 ? x : x + primaryWidth + effectiveGap;
+  const columnWidth = Math.max(1, totalWidth - primaryWidth - effectiveGap);
 
   out.push(matrixGeometry(ids[0], 'primary', -1,
     { x, y, width: primaryWidth, height: totalHeight }));
 
-  const capacity = matrixCapacity(totalHeight, gap, minimum);
+  const capacity = matrixCapacity(totalHeight, effectiveGap, minimum);
   const secondaries = ids.length - 1;
 
   let top = y;
@@ -280,7 +297,7 @@ function calculateLayout(windows, screen, options = {}) {
        end in dead space below the final window, which is space the window it
        belongs to could have had. */
     const last = slot === capacity - 1 || slot === secondaries - 1;
-    const height = last ? remaining : Math.round((remaining - gap) / 2);
+    const height = last ? remaining : Math.round((remaining - effectiveGap) / 2);
     const rect = { x: columnX, y: top, width: columnWidth, height };
 
     if (!last || secondaries <= capacity) {
@@ -296,8 +313,8 @@ function calculateLayout(windows, screen, options = {}) {
       }
     }
 
-    top += height + gap;
-    remaining -= height + gap;
+    top += height + effectiveGap;
+    remaining -= height + effectiveGap;
   }
 
   return out;
@@ -324,11 +341,23 @@ function calculateLayout(windows, screen, options = {}) {
  * border box, which includes it too. Both halves of the outer gap therefore
  * have to come off by hand, or the layout runs to the edge of the screen and
  * the desktop the stylesheet describes is not the one that is drawn. The
- * scrolling strip subtracts the same padding for the same reason. */
+ * scrolling strip subtracts the same padding for the same reason.
+ *
+ * The edge is clamped to the rect before it comes off, for the same reason
+ * the layout clamps its gap: the configured edge gap (`inner + outer`, each
+ * accepted up to 1<<20 by the compositor) can exceed a whole output, and an
+ * edge that wide left `width`/`height` at or below zero, which read here as
+ * "no area" and blanked every workspace on the output rather than drawing
+ * it with the gap shrunk to fit. Clamping to half the smaller side keeps at
+ * least a pixel in each axis, so a positive rect always yields an area. */
 function matrixAreaOf(output) {
   const rect = output?.windowsEl?.getBoundingClientRect();
   if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
-  const edge = Math.max(0, edgeGapPx(output?.workspace));
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const rawEdge = Math.max(0, edgeGapPx(output?.workspace));
+  const edge = Number.isFinite(rawEdge)
+    ? Math.min(rawEdge, Math.max(0, (Math.min(rect.width, rect.height) - 1) / 2))
+    : 0;
   const width = rect.width - edge * 2;
   const height = rect.height - edge * 2;
   if (width <= 0 || height <= 0) return null;

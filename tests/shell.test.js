@@ -5510,6 +5510,43 @@ if (mode === 'tiling') {
   }
 
   {
+    /* A gap wider than the screen. The compositor accepts a gap up to
+       1<<20, so `gapPx` can hand the kernel a number no output can hold;
+       building `columnX` and the halving from it unclamped placed the
+       column clean off the screen (gap 200 on 100px put it at x=201) and
+       left every secondary window drawn nowhere. The effective gap is
+       clamped against the area before anything is placed, so the column
+       stays inside and a too-wide gap degrades to a narrow one. */
+    const tiny = { x: 0, y: 0, width: 100, height: 100 };
+    const squeezed = matrix.calculate([1, 2], tiny, { gap: 200 });
+    check('a gap wider than the screen still places the column on it',
+      squeezed.length === 2
+      && squeezed.every((g) => g.x >= 0 && g.x + g.width <= tiny.width
+        && g.y >= 0 && g.y + g.height <= tiny.height));
+    check('and the column reaches the far edge rather than past it',
+      squeezed[1].x + squeezed[1].width === tiny.width);
+
+    const huge = matrix.calculate([1, 2, 3], SCREEN, { gap: 1 << 20 });
+    check('the largest gap the compositor accepts fits a real screen',
+      huge.length === 3
+      && huge.every((g) => g.x >= 0 && g.x + g.width <= SCREEN.width
+        && g.y >= 0 && g.y + g.height <= SCREEN.height
+        && g.width >= 1 && g.height >= 1));
+
+    /* The edge gap is the other half: `inner + outer` past the output made
+       matrixAreaOf answer null, which planMatrix reads as an empty plan and
+       blanks the workspace. The live path now yields a one-pixel area
+       instead, inset by as much of the edge as the output can hold. */
+    emit({ type: 'config', layout: 'matrix', gaps: { inner: 4000, outer: 4000, smart: false } });
+    const blanked = matrix.recalculate(globalThis.__shell.workspaceOfForTest(1));
+    check('an edge gap wider than the output does not blank the workspace',
+      blanked.length > 0
+      && blanked.every((g) => g.x >= 0 && g.y >= 0
+        && g.x + g.width <= 1920 && g.y + g.height <= 1050));
+    emit({ type: 'config', layout: 'matrix', gaps: { inner: 8, outer: 0, smart: false } });
+  }
+
+  {
     /* Deterministic, which is the whole claim: the same two arguments give the
        same rectangles, and nothing about when it was called reaches them. */
     check('the layout is a function of its arguments and nothing else',
