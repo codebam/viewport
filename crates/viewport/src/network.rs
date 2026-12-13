@@ -79,6 +79,17 @@ const AP_PRIVACY: u32 = 0x1;
 const KEY_MGMT_PSK: u32 = 0x100;
 const KEY_MGMT_802_1X: u32 = 0x200;
 const KEY_MGMT_SAE: u32 = 0x400;
+/// Enhanced Open: encryption with no credential at all, so the passphrase box
+/// is as wrong a question as it is for enterprise. The transition-mode bit
+/// names the same scheme from an access point that also serves open clients.
+const KEY_MGMT_OWE: u32 = 0x800;
+const KEY_MGMT_OWE_TM: u32 = 0x1000;
+/// EAP Suite B 192: the same identity and certificate as plain enterprise
+/// with a stronger cipher. Key management says how to authenticate, and it
+/// is not with a passphrase. Any other bit — FILS, FT, or one this does not
+/// know by name — is still encrypted, so it falls through to the locked
+/// default below rather than to an open row.
+const KEY_MGMT_SUITE_B_192: u32 = 0x2000;
 
 /// `NMState`, as the whole machine rather than one device. Only the four
 /// answers a picker draws differently are named.
@@ -1006,11 +1017,12 @@ fn connect_error(message: String) -> String {
 /// The key management is chosen from what the access point advertised rather
 /// than guessed, because getting it wrong is a passphrase that is rejected
 /// without ever being tried: WPA3 wants `sae`, WPA and WPA2 want `wpa-psk`,
-/// and WEP is a different key entirely — `none` with the passphrase as
-/// `wep-key0`, which is what "no key management" has meant since 1999. The
-/// classification comes from `security_of`, by way of the snapshot the picker
-/// drew its rows from; anything it did not see falls through as `wpa-psk`,
-/// which is what the overwhelming majority of networks ask for.
+/// WEP is a different key entirely — `none` with the passphrase as
+/// `wep-key0`, which is what "no key management" has meant since 1999 — and
+/// Enhanced Open wants `owe` and no secret at all. The classification comes
+/// from `security_of`, by way of the snapshot the picker drew its rows from;
+/// anything it did not see falls through as `wpa-psk`, which is what the
+/// overwhelming majority of networks ask for.
 fn new_connection<'a>(
     ssid: &'a str,
     passphrase: &'a str,
@@ -1029,9 +1041,18 @@ fn new_connection<'a>(
     document.insert("connection", connection);
     document.insert("802-11-wireless", wireless);
 
-    if !passphrase.is_empty() {
+    // Enhanced Open has no secret to carry, but it does need its section:
+    // without one NetworkManager reads the connection as an open network and
+    // associates to an access point that will not accept that. Every other
+    // scheme below is chosen by the passphrase.
+    if !passphrase.is_empty() || security == "owe" {
         let mut security_section: HashMap<&str, zbus::Variant> = HashMap::new();
         match security {
+            // Enhanced Open: encryption with a key exchanged in the
+            // association, so there is nothing to record but the scheme.
+            "owe" => {
+                security_section.insert("key-mgmt", zbus::Variant::from("owe"));
+            }
             // A WPA3-only network. `wpa-psk` here would be SAE refused at
             // association — which reads to the user as "wrong passphrase"
             // when the passphrase is right.
@@ -1064,13 +1085,17 @@ fn new_connection<'a>(
 /// advertise SAE alongside PSK so that older radios can still associate, and a
 /// WPA2 network with an enterprise profile sets both key management bits — so
 /// this reports the strongest thing offered rather than the first bit found.
-/// The one a picker acts on is `enterprise`, which is the only answer that
-/// means a passphrase is the wrong question.
+/// The two a picker acts on are `enterprise` and `owe`, which are the answers
+/// that mean a passphrase is the wrong question — one wants a certificate and
+/// an identity, the other wants nothing.
 pub fn security_of(flags: u32, wpa: u32, rsn: u32) -> &'static str {
+    let key_mgmt = wpa | rsn;
     // Enterprise comes first: a transition radio can advertise 802.1X and SAE
     // together, and 802.1X is the answer that means a passphrase is the wrong
-    // question rather than merely a different authentication method.
-    if (wpa | rsn) & KEY_MGMT_802_1X != 0 {
+    // question rather than merely a different authentication method. The
+    // 802.1X suites belong here for the same reason: the identity and the
+    // certificate are what they want, not a key.
+    if key_mgmt & (KEY_MGMT_802_1X | KEY_MGMT_SUITE_B_192) != 0 {
         return "enterprise";
     }
     if rsn & KEY_MGMT_SAE != 0 {
@@ -1082,9 +1107,24 @@ pub fn security_of(flags: u32, wpa: u32, rsn: u32) -> &'static str {
     if wpa & KEY_MGMT_PSK != 0 {
         return "wpa";
     }
+    // Enhanced Open: encrypted, and keyed by nothing at all. It gets the lock
+    // of a secured network and none of the questions, which is a distinction
+    // the picker acts on — see `network.js` and `new_connection`.
+    if key_mgmt & (KEY_MGMT_OWE | KEY_MGMT_OWE_TM) != 0 {
+        return "owe";
+    }
     // Privacy with nothing else: see the note on the constants above.
-    if flags & AP_PRIVACY != 0 && wpa == 0 && rsn == 0 {
+    if flags & AP_PRIVACY != 0 && key_mgmt == 0 {
         return "wep";
+    }
+    // Privacy, or a scheme this does not recognise by name. The network is
+    // still encrypted, and `""` would draw it as an open one and join it with
+    // no security section at all — an association an access point that set
+    // the privacy bit refuses. A classification this does not know is joined
+    // by the documented `wpa-psk` fallback, so it reads as the value that
+    // asks for the passphrase that join takes.
+    if flags & AP_PRIVACY != 0 || key_mgmt != 0 {
+        return "wpa2";
     }
     ""
 }
@@ -1146,6 +1186,39 @@ mod tests {
         );
     }
 
+    /// An encrypted network is never classified as open.
+    ///
+    /// `""` is what the picker draws without a lock and joins with no security
+    /// section at all, so anything that set the privacy bit and named a key
+    /// management scheme this does not know has to come back as something
+    /// else. Enhanced Open is the case that matters most: it is encrypted, and
+    /// it has no passphrase to ask for.
+    #[test]
+    fn security_never_calls_an_encrypted_network_open() {
+        assert_eq!(
+            security_of(AP_PRIVACY, 0, KEY_MGMT_OWE),
+            "owe",
+            "enhanced open is encrypted, and a passphrase is not what it wants"
+        );
+        assert_eq!(
+            security_of(AP_PRIVACY, 0, KEY_MGMT_OWE_TM),
+            "owe",
+            "the transition-mode bit names the same encryption"
+        );
+        assert_eq!(
+            security_of(AP_PRIVACY, 0, KEY_MGMT_SUITE_B_192),
+            "enterprise",
+            "suite-b authenticates 802.1X, so a passphrase is the wrong question"
+        );
+        assert_ne!(
+            // A key management bit this classifies no further (the FT and
+            // FILS families are real ones), so the row must still be locked.
+            security_of(AP_PRIVACY, 0, 0x40000),
+            "",
+            "an unrecognised scheme is still encrypted, so the row must be locked"
+        );
+    }
+
     /// A network nobody has joined before, as NetworkManager is asked to
     /// create it. The three sections are what `nmcli device wifi connect`
     /// produces, the SSID is bytes in both places it appears, and a plain
@@ -1177,6 +1250,20 @@ mod tests {
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("sae"));
         assert_eq!(security["psk"], zbus::Variant::from("hunter2"));
+    }
+
+    /// Enhanced Open is joined with the scheme named and no secret. The
+    /// section has to be there — an absent one is an open connection, which
+    /// the access point refuses — and it must not carry a `psk` nobody typed.
+    #[test]
+    fn an_enhanced_open_network_is_joined_with_owe_and_no_secret() {
+        let document = new_connection("library", "", "owe");
+        let security = &document["802-11-wireless-security"];
+        assert_eq!(security["key-mgmt"], zbus::Variant::from("owe"));
+        assert!(
+            !security.contains_key("psk"),
+            "there is no passphrase to record"
+        );
     }
 
     /// And an unknown classification falls through to the common case, which
