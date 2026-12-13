@@ -143,6 +143,31 @@ pub fn over_overlay(overlays: &[Rectangle<i32, Logical>], at: Point<f64, Logical
     overlays.iter().any(|rect| contains(*rect, at))
 }
 
+/// Pull a client warp (`wp-pointer-warp-v1`) back onto the desk.
+///
+/// The client names a point *in its own surface*, and a surface is not
+/// obliged to be entirely on a screen: a window dragged half past the right
+/// edge keeps its overhang, and a multi-monitor layout can have a seam two
+/// monitors do not meet across. The arithmetic then lands the cursor where
+/// nothing is drawn, and it disappears until the mouse is moved again.
+///
+/// Clamping to the layout slides the warp along the edge of the output the
+/// pointer is on instead, so a warp always leaves the cursor somewhere the
+/// user can see and click. It deliberately reuses [`crate::cursor::clamp`],
+/// the same rule ordinary motion obeys: if the two disagreed about where the
+/// desk ends, an edge would produce one position under the mouse and another
+/// under a warp.
+///
+/// No outputs — a headless or nested run before the first output is mapped —
+/// leaves the target alone, because there is no desk to clamp to.
+pub fn clamp_warp(
+    outputs: &[Rectangle<i32, Logical>],
+    from: Point<f64, Logical>,
+    to: Point<f64, Logical>,
+) -> Point<f64, Logical> {
+    crate::cursor::clamp(outputs.iter().copied(), from, to)
+}
+
 fn contains(rect: Rectangle<i32, Logical>, at: Point<f64, Logical>) -> bool {
     // i64 for the far edge: these rectangles are client- or shell-supplied,
     // and an i32 `loc + size` that wraps would move the edge to the wrong
@@ -455,6 +480,23 @@ mod tests {
     }
 
     #[test]
+    fn a_warp_onto_the_desk_is_left_where_the_client_named_it() {
+        // Two 1920-wide monitors side by side. A warp on either one is a warp
+        // the client is entitled to; crossing the seam is not teleporting.
+        let outputs = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
+        let on_first = Point::from((400.0, 300.0));
+        assert_eq!(
+            clamp_warp(&outputs, (100.0, 100.0).into(), on_first),
+            on_first
+        );
+        let on_second = Point::from((2500.0, 300.0));
+        assert_eq!(
+            clamp_warp(&outputs, (1900.0, 300.0).into(), on_second),
+            on_second
+        );
+    }
+
+    #[test]
     fn a_window_at_the_far_edge_of_the_coordinate_space_does_not_wrap() {
         // `loc + size` in i32 wraps, and a wrapped far edge lands *behind* the
         // rectangle: the point beyond it reads as inside, so the cursor
@@ -474,6 +516,24 @@ mod tests {
                 snapped + Point::from((-1.0, 0.0))
             ),
             "one pixel left of the rectangle is outside it"
+        );
+    }
+
+    #[test]
+    fn a_warp_into_the_seam_between_monitors_stays_on_the_one_the_pointer_is_on() {
+        // Monitors that do not touch. x 1920..1930 is on no output, and a
+        // surface hung over the edge can name a point there. Honour it as-is
+        // and the cursor is teleported off the desk and vanishes.
+        let outputs = [rect(0, 0, 1920, 1080), rect(1930, 0, 1920, 1080)];
+        assert_eq!(
+            clamp_warp(&outputs, (100.0, 500.0).into(), (1925.0, 500.0).into()),
+            Point::from((1919.0, 500.0)),
+            "from the left monitor it slides back to its right edge"
+        );
+        assert_eq!(
+            clamp_warp(&outputs, (2000.0, 500.0).into(), (1925.0, 500.0).into()),
+            Point::from((1930.0, 500.0)),
+            "from the right monitor it lands on that monitor's left edge"
         );
     }
 
@@ -546,5 +606,25 @@ mod tests {
             Some(Point::from((99.0, 99.0))),
             "a live region still clamps — only the memory lets go"
         );
+    }
+
+    #[test]
+    fn a_warp_beside_a_stacked_output_stays_on_the_output_the_pointer_is_on() {
+        // A second monitor offset below and to the right: the empty quadrant
+        // beside it is inside neither output.
+        let outputs = [rect(0, 0, 1920, 1080), rect(1920, 1080, 1920, 1080)];
+        assert_eq!(
+            clamp_warp(&outputs, (100.0, 100.0).into(), (3000.0, 500.0).into()),
+            Point::from((1919.0, 500.0))
+        );
+    }
+
+    #[test]
+    fn a_warp_before_any_output_is_mapped_is_not_moved() {
+        // Headless or nested before the first output: there is no desk to
+        // clamp against, so the target has to pass through untouched rather
+        // than be refused.
+        let at = Point::from((5000.0, 5000.0));
+        assert_eq!(clamp_warp(&[], (0.0, 0.0).into(), at), at);
     }
 }

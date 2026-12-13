@@ -309,6 +309,23 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
         if self.locked {
             return;
         }
+        // Not while the pointer is captured either. An active constraint is
+        // what holds the cursor still for a game; a warp arriving through it
+        // is the client fighting its own capture, and honouring it would move
+        // a cursor the client has been told is pinned. Check the surface the
+        // request names and its toplevel, because the constraint is usually
+        // taken out on the root while the warp may name a popup.
+        let owning_root = crate::handlers::compositor::owning_root_surface(&surface);
+        let captured = |target: &WlSurface| {
+            smithay::wayland::pointer_constraints::with_pointer_constraint(
+                target,
+                &pointer,
+                |constraint| constraint.is_some_and(|constraint| constraint.is_active()),
+            )
+        };
+        if captured(&surface) || captured(&owning_root) {
+            return;
+        }
 
         // The client's position is a point in its own surface, at `screen_origin`
         // (scaled by the owning view's `scale`) in the layout. All surfaces —
@@ -317,7 +334,6 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
         // committed `surface_size`, and targets that land outside `clip` or are
         // occluded by another surface/overlay are refused rather than teleporting
         // onto whatever sits underneath.
-        let owning_root = crate::handlers::compositor::owning_root_surface(&surface);
         let scale = self
             .views
             .find_by_surface(&owning_root)
@@ -336,6 +352,19 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
             tracing::debug!("a pointer warp outside its surface is refused");
             return;
         };
+        // The target is inside the surface, but the surface is not obliged to
+        // be entirely on a screen: half a window dragged past an edge keeps
+        // its overhang, and a multi-monitor desk can have seams its monitors
+        // do not meet across. Clamping the target to the output layout slides
+        // the warp along the edge of the output the pointer is on instead of
+        // teleporting the cursor into a band where nothing is drawn — where it
+        // would vanish until the mouse moved again.
+        let outputs: Vec<_> = self
+            .space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .collect();
+        let to = crate::pointer::clamp_warp(&outputs, at, to);
         let under = self.surface_under(to);
         if !under.as_ref().is_some_and(|(hit, _)| hit == &surface) {
             tracing::debug!("a pointer warp onto clipped or occluded target is refused");
@@ -400,7 +429,7 @@ fn warp_target(
 #[cfg(test)]
 mod warp_tests {
     use super::*;
-    use smithay::utils::{Point, Size};
+    use smithay::utils::{Point, Rectangle, Size};
 
     /// The client's position is a point in its own surface, and the surface
     /// sits at `origin`. Adding the other way — taking the pointer's current
@@ -477,6 +506,32 @@ mod warp_tests {
             ),
             None,
             "degenerate surface bounds must refuse warp"
+        );
+    }
+
+    #[test]
+    fn a_warp_onto_a_dead_seam_lands_on_the_output_the_pointer_is_on() {
+        // Two monitors 10px apart, so the band x 1920..1930 is on no screen.
+        // A window at x=1500, 800 wide overhangs the first monitor, and its
+        // surface-local (425, 300) is layout (1925, 300) — inside the
+        // surface, inside no output. Honoured as-is the cursor is teleported
+        // into the gap and disappears.
+        let outputs = [
+            Rectangle::new((0, 0).into(), (1920, 1080).into()),
+            Rectangle::new((1930, 0).into(), (1920, 1080).into()),
+        ];
+        let to = warp_target(
+            Point::from((1500.0, 0.0)),
+            Point::from((425.0, 300.0)),
+            Some(Size::from((800, 600))),
+            1.0,
+        )
+        .expect("inside the surface");
+        assert_eq!(to, Point::from((1925.0, 300.0)));
+        assert_eq!(
+            crate::pointer::clamp_warp(&outputs, Point::from((1600.0, 300.0)), to),
+            Point::from((1919.0, 300.0)),
+            "the warp slides back onto the monitor it came from"
         );
     }
 }
