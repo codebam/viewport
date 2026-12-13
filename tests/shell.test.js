@@ -9184,6 +9184,16 @@ if (mode === 'scrolling') {
       rows[1].attrs['aria-label'] ===
         'balanced, A balance of speed and battery' &&
         rows[1].attrs['aria-checked'] === 'true');
+    check('t_cb0d37f1: the profiles are a radiogroup of radios, not a listbox '
+      + 'of options carrying a checked state they cannot validly hold',
+      list.getAttribute('role') === 'radiogroup' &&
+        rows.every((r) => r.getAttribute('role') === 'radio') &&
+        rows.every((r) => r.getAttribute('aria-selected') === null));
+    check('t_cb0d37f1: exactly the in-force profile is checked, '
+      + 'and a profile with no sentence still carries its row',
+      rows[1].getAttribute('aria-checked') === 'true' &&
+        rows[0].getAttribute('aria-checked') === 'false' &&
+        rows[3].getAttribute('aria-checked') === 'false');
     check('an unknown profile draws no description',
       rows[3].children.length === 1 &&
         rows[3].children[0].textContent === 'vendor-boost' &&
@@ -9350,6 +9360,17 @@ if (mode === 'scrolling') {
         'Power Off Reboot Quit' &&
         !actions[0]._classes.has('danger') &&
         !actions[1]._classes.has('danger'));
+    /* Verbs are commands, not choices between options: they sit outside the
+       profile listbox and must not carry the list-shaped role the keyboard
+       helper puts on every row it touches. A reader told "Suspend, option
+       4 of 8" has been told a thing the markup contradicts. */
+    check('t_cb0d37f1: the action rows are plain buttons, not options '
+      + 'outside any listbox',
+      actions.every((r) => r.getAttribute('role') === null) &&
+        actions.every((r) => r.getAttribute('aria-selected') === null) &&
+        actions.every((r) => r.getAttribute('aria-checked') === null));
+    check('t_cb0d37f1: the action rows are still keyboard stops',
+      actions.every((r) => r._classes.has('kbd-row')));
 
     /* Lock is not a logind verb. What locking means is the compositor's
        answer — a locker named in the config file, or the shell's own lock
@@ -12532,10 +12553,38 @@ if (mode === 'scrolling') {
     key(dialog(), 'ArrowDown');
     before = sent.length;
     key(dialog(), 'Enter');
-    check('Enter on a profile row asks for that profile',
-      sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'balanced'));
-    check('and the menu goes', globalThis.__shell.powerEl.hidden === true);
+    /* `balanced` is the profile in force in this snapshot, and Enter on it
+       is now a no-op close rather than a re-send (t_cb0d37f1) — so this
+       check names the behaviour it can still prove through the keyboard:
+       the row is reached, activated, and the menu goes. The live send on a
+       non-current row is proved by the pointer check above (`power-saver`
+       is not in force) and by Settings' equivalent skip. */
+    check('Enter on the in-force profile row reaches its handler and the menu goes',
+      !sent.slice(before).some((m) => m.type === 'power.profile' &&
+        m.profile === 'balanced') &&
+      globalThis.__shell.powerEl.hidden === true);
+
+    /* The profile already in force is not a change, whichever finger asks:
+       a re-send would tell the daemon to set what it already has set, and
+       the keyboard reaches the same handler the pointer does, so the skip
+       is in the row's click and both inputs inherit it. */
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    key(dialog(), 'ArrowDown');
+    before = sent.length;
+    key(dialog(), 'Enter');
+    check('t_cb0d37f1: Enter on the in-force profile sends no power.profile',
+      !sent.slice(before).some((m) => m.type === 'power.profile'));
+    check('t_cb0d37f1: and the menu goes anyway',
+      globalThis.__shell.powerEl.hidden === true);
+
+    /* The pointer travels the same row handler, so it inherits the skip. */
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    before = sent.length;
+    (rows()[1].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+    check('t_cb0d37f1: clicking the in-force profile sends no power.profile',
+      !sent.slice(before).some((m) => m.type === 'power.profile'));
+    check('t_cb0d37f1: and the menu goes anyway',
+      globalThis.__shell.powerEl.hidden === true);
 
     emit({ type: 'shell.command', command: 'power', args: [] });
     key(dialog(), 'End');
@@ -18079,15 +18128,44 @@ emit({ type: 'view.removed', id: 4 });
       && trayOnly?._focused === true
       && trayOnly._classes.has('kbd-here'));
     pressOn(trayMenu(), { key: 'ArrowDown' });
+    /* A `menuitem` (not an `option`) carries no `aria-selected`: that
+       attribute is the listbox's, and `keyNavRefresh` now stamps it only
+       on `option` rows (t_cb0d37f1). The ring and the focus are what a
+       wrap on a one-item menu has to preserve; the checked state of a
+       toggle would be said by `aria-checked`, and this row has none to
+       argue with. */
     check('t_418dcc4e: ArrowDown wraps the one-item menu onto the same row, focus inside',
       trayRows().length === 1 && trayOnly._focused === true
       && trayOnly._classes.has('kbd-here')
-      && trayOnly.getAttribute('aria-selected') === 'true');
+      && trayOnly.getAttribute('aria-selected') === null);
     pressOn(trayMenu(), { key: 'ArrowUp' });
     check('t_418dcc4e: ArrowUp does the same on a one-item menu',
       trayOnly._focused === true && trayOnly._classes.has('kbd-here'));
     pressOn(trayMenu(), { key: 'Escape' });
     check('t_418dcc4e: Escape closes the one-item menu',
+      trayMenu().hidden === true);
+
+    /* A radio row is chosen by `aria-checked`, not by the keyboard ring:
+       `aria-selected` belongs to `option` rows and stamping it on a
+       `radio` would say two different things about which row is
+       current. The tray menu's one-item radio is the canary: the ring
+       and the focus still move, the attribute stays off. */
+    emit({ type: 'tray.menu', id: ':1.418/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 419, label: 'Only choice', kind: 'standard', enabled: true,
+        toggle: 'radio', checked: true }] });
+    const trayRadio = trayRows()[0];
+    check('t_cb0d37f1: a menuitemradio is focused but carries no aria-selected',
+      trayRadio?._focused === true &&
+        trayRadio.getAttribute('role') === 'menuitemradio' &&
+        trayRadio.getAttribute('aria-checked') === 'true' &&
+        trayRadio.getAttribute('aria-selected') === null);
+    pressOn(trayMenu(), { key: 'ArrowDown' });
+    check('t_cb0d37f1: wrapping onto the same radio still claims no selection',
+      trayRadio._focused === true &&
+        trayRadio._classes.has('kbd-here') &&
+        trayRadio.getAttribute('aria-selected') === null);
+    pressOn(trayMenu(), { key: 'Escape' });
+    check('t_cb0d37f1: Escape closes the one-item radio menu',
       trayMenu().hidden === true);
 
     /* Cleanup so the teardown below starts from closed surfaces. */

@@ -361,8 +361,24 @@ function keyNavRefresh(name) {
        sighted user sees and this is what a screen reader is read from: an
        assistive client walks the accessibility tree and asks which item is
        current, and a class name is not in that tree. Cheap to set here and
-       impossible to remember at five call sites. */
-    row.setAttribute?.('aria-selected', here ? 'true' : 'false');
+       impossible to remember at five call sites.
+       Only on the rows whose chosen-ness this attribute owns. `option`
+       carries it; `radio`/`switch`/`menuitem*` already say whether they are
+       on with `aria-checked`, and stamping `aria-selected` on one of those
+       (the power profiles, the tray menu's radio toggles) is a second,
+       contradictory statement about which row is current — the ring says
+       "the keyboard is here", the checked state says "this is in force",
+       and conflating the two is how a reader ends up told the wrong row
+       is both. A row with no list-shaped role at all (the power verbs)
+       carries neither: it is a command, and neither attribute is its to
+       make a claim with. Such rows have the attribute removed rather than
+       set false, so a rebuild that changed a row's role cannot leave a
+       stale claim behind. */
+    if (row.getAttribute?.('role') === 'option') {
+      row.setAttribute?.('aria-selected', here ? 'true' : 'false');
+    } else {
+      row.removeAttribute?.('aria-selected');
+    }
     row.tabIndex = inField ? -1 : (here ? 0 : -1);
     if (here) {
       /* On a surface whose keyboard lives in a text field, the row is
@@ -601,10 +617,19 @@ function keyNavClick(row) {
  * out of glyphs — a Wi-Fi row's strength is four bars in a private-use
  * codepoint, and "󰤨 home connected" read aloud is a nonsense syllable
  * followed by the useful part. Where a row's text already says what it is,
- * the caller passes nothing and the text stands. */
-function keyNavRowEl(el, label) {
+ * the caller passes nothing and the text stands.
+ *
+ * `role` is the caller's to name, defaulting to `option` because most
+ * surfaces here are list-shaped. A row that is not an option — a radio in
+ * a radiogroup (the power profiles), a menu item (the tray menu, which
+ * overwrites the role after this call), a plain command button (the power
+ * verbs, Lock/Suspend/…) — passes its own or `null` for none: `option`
+ * outside a listbox is a role with no container to be an option of, and a
+ * reader announces it as one anyway. */
+function keyNavRowEl(el, label, role = 'option') {
   el.classList?.add?.(KEY_NAV_ROW);
-  el.setAttribute?.('role', 'option');
+  if (role) el.setAttribute?.('role', role);
+  else el.removeAttribute?.('role');
   el.tabIndex = -1;
   if (label) el.setAttribute?.('aria-label', label);
   return el;

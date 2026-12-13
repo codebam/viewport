@@ -125,7 +125,13 @@ function renderPowerPicker() {
 
   const list = document.createElement('div');
   list.className = 'power-list';
-  list.setAttribute('role', 'listbox');
+  /* A radiogroup, not a listbox: the profiles are a single choice with one
+     in force, which is what `radio`/`aria-checked` say and what `option`
+     cannot — an `option` has no checked state to carry, so the previous
+     `listbox` + `aria-checked` pairing was a role contradicting its own
+     attribute, and a reader that honoured the role would stay silent about
+     the one fact the row exists to say. */
+  list.setAttribute('role', 'radiogroup');
   list.setAttribute('aria-label', 'Power profiles');
 
   const profiles = powerState?.profiles ?? [];
@@ -139,7 +145,11 @@ function renderPowerPicker() {
   for (const name of profiles) {
     const row = document.createElement('button');
     row.className = 'power-row';
-    if (name === powerState?.profile) row.classList.add('active');
+    /* One comparison, read once: it paints `.active`, it sets the checked
+       state, and it decides whether the click below is a change — so the
+       row that looks current is the row that does nothing. */
+    const isCurrent = name === powerState?.profile;
+    if (isCurrent) row.classList.add('active');
     /* Name and its one-line explanation, as network.js splits a row into a
        label and a detail. The name stays the row's own text — a keyboard
        reader given only the bare button text would hear the explanation and
@@ -158,12 +168,25 @@ function renderPowerPicker() {
       detail.textContent = description;
       row.append(detail);
     }
-    keyNavRowEl(row, description ? `${name}, ${description}` : name);
+    keyNavRowEl(row, description ? `${name}, ${description}` : name, 'radio');
     /* Which profile is in force, said rather than only coloured: `.active`
-       paints a row and nothing in the accessibility tree carries a class. */
-    row.setAttribute('aria-checked', name === powerState?.profile ? 'true' : 'false');
+       paints a row and nothing in the accessibility tree carries a class.
+       `aria-checked` is the radio's own state attribute — valid here in a
+       way it never was on an `option` — and `keyNavRefresh` leaves it alone,
+       stamping `aria-selected` only on the `option` rows whose chosen-ness
+       that attribute owns. */
+    row.setAttribute('aria-checked', isCurrent ? 'true' : 'false');
     row.addEventListener('click', (e) => {
       e.stopPropagation?.();
+      /* Already in force is not a change: re-sending `power.profile` would
+         tell the daemon to set what it already has set, for no reason but
+         that somebody clicked the row they were already on. The picker
+         still comes down — closing on a no-op choice is not a failure to
+         act, it is the answer being "yes, that one". */
+      if (isCurrent) {
+        closePowerPicker();
+        return;
+      }
       send({ type: 'power.profile', profile: name });
       closePowerPicker();
     });
@@ -214,7 +237,10 @@ function renderPowerPicker() {
     const row = document.createElement('button');
     row.className = 'power-row' + (danger ? ' danger' : '');
     row.textContent = label;
-    keyNavRowEl(row);
+    /* No role: these are commands on their own, below the radiogroup and
+       outside any list. `keyNavRowEl`'s default `option` would announce
+       them as choices in a list that does not contain them. */
+    keyNavRowEl(row, undefined, null);
     row.addEventListener('click', (e) => {
       e?.stopPropagation?.();
       if (verb === 'lock') {
