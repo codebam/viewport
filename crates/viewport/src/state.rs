@@ -2621,19 +2621,26 @@ impl ViewportState {
         let Some(udev) = self.udev.as_mut() else {
             return;
         };
+        // Found by identity: a head that is being removed has no surface left,
+        // so a request still in flight for it commits nothing and announces
+        // nothing rather than switching the replacement (or a name) that is
+        // no longer this monitor.
         let Some(surface) = udev
             .surfaces_mut()
             .find(|surface| surface.output == *output)
         else {
             return;
         };
-        if surface.powered == on {
+        let step = crate::output_power::power_step(surface.powered, on);
+        if !step.commits() {
+            // The head is already where the request wants it. Committing again
+            // would reset buffers and announce a mode the watcher already has.
             return;
         }
         surface.powered = on;
         surface.pending = false;
 
-        if on {
+        if step.turns_on() {
             // Everything that was on screen went with the blanking and the
             // damage history does not know it.
             surface.drm_output.reset_buffers();

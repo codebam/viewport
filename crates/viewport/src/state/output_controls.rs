@@ -234,13 +234,17 @@ impl ViewportState {
         let Some(udev) = self.udev.as_mut() else {
             return;
         };
-        if udev.blanked == !enabled {
+        let step = crate::output_power::blank_step(udev.blanked, enabled);
+        if !step.commits() {
+            // Already in the requested state: a second wake (two input events
+            // in one burst) must not reset every buffer and tell every watcher
+            // a second time.
             return;
         }
         udev.blanked = !enabled;
         tracing::info!("outputs {}", if enabled { "on" } else { "off" });
 
-        if enabled {
+        if step.turns_on() {
             // Nothing to undo explicitly: `clear` re-enables on the next
             // queued frame. But vblank cannot provide one — nothing has been
             // queued since the screens went off — so the frame has to be asked
