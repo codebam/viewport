@@ -400,12 +400,14 @@ The sink stays a physical head in `output.layout`, with `role: "mirror-sink"`
 and `mirror_source`, but the shell creates no desktop for it. Self mirrors,
 missing heads, chains/cycles and cross-GPU pairs are refused. This first renderer
 path requires source and sink to have the same transformed physical mode and
-scale; configure those first, then mirror them. Mode, scale and transform
-changes to an attached group require detaching it first. The sink is rendered
-from the source's real scene into its own CRTC, transform and colour target; no
-overlapping fake layout rectangle is created. If a source disappears or is
-disabled, the lexicographically first surviving sink is promoted and remaining
-sinks follow it.
+scale; configure those first, then mirror them. Mode, scale, transform and
+power (`enabled`) changes to an attached group require detaching it first — a
+sink's own power cannot be changed while it follows a source, because it has
+no layout position and no `wl_output` global of its own to come back to. The
+sink is rendered from the source's real scene into its own CRTC, transform and
+colour target; no overlapping fake layout rectangle is created. If a source
+disappears or is disabled, the lexicographically first surviving sink is
+promoted and remaining sinks follow it.
 
 `vrr` is per physical target. `off` never enables VRR, `always` requests it,
 `fullscreen` requests it only while the source desktop has a fullscreen window,
