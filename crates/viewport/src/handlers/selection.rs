@@ -54,6 +54,29 @@ pub(crate) fn x11_claim(holder: Holder, mimes: &[String]) -> Claim {
     }
 }
 
+/// The types to put back on the X11 selection after an X client's claim has
+/// been answered with [`Claim::Keep`], or `None` when there is nothing to put
+/// back.
+///
+/// Keeping the compositor's offer is only half of that answer, because the two
+/// sides do not agree about who owns the clipboard any more. The X server
+/// handed CLIPBOARD to the claimant, and the claimant has nothing behind it: an
+/// X application pasting from there reads nothing at all, while a Wayland one
+/// still reads the entry the compositor is offering. Handing Xwayland the types
+/// the compositor is serving takes the X11 selection back on its behalf — the
+/// same call `offer_clipboard` makes when it puts the entry on the clipboard in
+/// the first place — so both sides are offering the same thing again.
+///
+/// An X client that really copied something owns the X11 selection already and
+/// needs no help, and a claim with no types to put back is not a selection to
+/// assert.
+pub(crate) fn x11_reassert(claim: Claim, offered: &[String]) -> Option<Vec<String>> {
+    match claim {
+        Claim::Take => None,
+        Claim::Keep => Some(offered.to_vec()).filter(|mimes| !mimes.is_empty()),
+    }
+}
+
 /// Whether Xwayland's news — its selection is gone — applies to the selection
 /// the seat holds.
 ///
@@ -348,6 +371,30 @@ mod tests {
         assert_eq!(
             x11_claim(Holder::Xwayland, &mimes(&["STRING"])),
             Claim::Take
+        );
+    }
+
+    /// Keeping the compositor's offer is half the answer to an empty X claim.
+    /// The X server believes the claimant owns CLIPBOARD, so the types the
+    /// history is serving have to go back to Xwayland or an X application
+    /// pasting reads nothing while the Wayland side still holds the entry.
+    #[test]
+    fn a_kept_claim_puts_the_compositors_types_back_on_the_x11_selection() {
+        let offered = mimes(&["text/plain;charset=utf-8", "UTF8_STRING"]);
+        assert_eq!(
+            x11_reassert(Claim::Keep, &offered),
+            Some(offered.clone()),
+            "the X11 selection goes back to the offer the compositor is making"
+        );
+        assert_eq!(
+            x11_reassert(Claim::Take, &offered),
+            None,
+            "an X client that really copied something owns the X11 selection already"
+        );
+        assert_eq!(
+            x11_reassert(Claim::Keep, &[]),
+            None,
+            "nothing to put back is not a selection to assert"
         );
     }
 

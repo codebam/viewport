@@ -404,6 +404,23 @@ impl XwmHandler for ViewportState {
                     super::selection::x11_claim(holder, &mime_types)
                 };
                 if claim == super::selection::Claim::Keep {
+                    // Keeping the offer is not the whole answer: the X server
+                    // believes the empty claimant owns CLIPBOARD, and it has
+                    // nothing to give — so an X application pasting reads
+                    // nothing while a Wayland one still reads the history.
+                    // Handing Xwayland the types the compositor is serving
+                    // takes the X11 selection back on its behalf.
+                    let reassert =
+                        super::selection::x11_reassert(claim, &crate::clipboard::offered_mimes());
+                    if let Some(mimes) = reassert {
+                        if let Some(xwm) = self.xwm.as_mut() {
+                            if let Err(e) =
+                                xwm.new_selection(SelectionTarget::Clipboard, Some(mimes))
+                            {
+                                tracing::warn!("could not re-assert the X11 clipboard: {e}");
+                            }
+                        }
+                    }
                     return;
                 }
                 // The X client holds the selection now, and this path does
@@ -688,6 +705,29 @@ mod drag_tests {
         assert!(!x11_button_matches(4, 0x113));
         assert!(!x11_button_matches(1, 0x111));
         assert!(!x11_button_matches(u32::MAX, 0x110));
+    }
+
+    #[test]
+    fn an_empty_claim_gets_the_x11_selection_back() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn new_selection(")
+            .expect("the X selection handler in xwayland.rs");
+        let end = src[start..]
+            .find("fn cleared_selection(")
+            .expect("cleared_selection after it");
+        let body = &src[start..start + end];
+
+        assert!(
+            body.contains("x11_reassert"),
+            "a kept claim has to hand the compositor's types back to Xwayland, \
+             or the X side is left owned by a claimant with nothing behind it"
+        );
+        assert!(
+            body.contains("new_selection(SelectionTarget::Clipboard"),
+            "which is the call that takes the X11 selection back"
+        );
     }
 
     #[test]
