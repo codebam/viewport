@@ -88,6 +88,13 @@ fn file_name(display: &OsStr) -> OsString {
 /// string written to the compositor's state directory is a way to fill it up.
 /// Refusing is deliberate where truncating is not: half a JSON document is
 /// not a layout either, and keeping the previous one is the better failure.
+///
+/// This is the state-file cap, not the wire cap. The shell sends the same blob
+/// inside a JSON field, where every quote is escaped a second time, so a state
+/// this size can be nearly twice that on the wire — past `framing::MAX_PENDING`,
+/// where the control socket drops the client rather than the line. The shell
+/// therefore measures the frame and refuses before sending it
+/// (`data/shell/session.js`).
 const MAX_SESSION_BYTES: usize = 1 << 20;
 
 /// Create the state directory if it is missing, and with no group or other

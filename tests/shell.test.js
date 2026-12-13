@@ -11910,6 +11910,60 @@ if (mode === 'scrolling') {
     check('and the page going away flushes it too',
       sent.slice(before).some((m) => m.type === 'session.save'));
 
+    /* The layout is JSON inside a JSON field, so every quote in it is escaped
+       again on the way out: a layout the compositor's own 1 MiB state-file cap
+       would accept can still be nearly twice that on the wire, and the control
+       socket answers a line past MAX_PENDING by dropping the whole shell
+       connection rather than the one message. A save that cannot be framed
+       must therefore be refused in the shell, where the previous layout
+       survives, instead of sent and paid for with the desktop.
+     *
+     * The probe is sized from what the state actually charges for a quote
+     * rather than from a guess, because that price is not the same on every
+     * layout: a window's application name is written once in the tiling tree,
+     * and in the canvas layout a second time as its place on the plane. A
+     * probe that fits the cap on a canvas desktop would be only half as large
+     * on a tiling one — not far enough past the socket's line cap to test the
+     * refusal — and a probe sized for a tiling desktop is over the state cap
+     * on a canvas one, which is the other refusal entirely. So save a
+     * throwaway window, read the price per quote off the state, take it back
+     * out, and spend the cap on the real probe. */
+    const stateLen = () =>
+      JSON.stringify(globalThis.__shell.sessionForTest.serialise()).length;
+    const SAMPLE_QUOTES = 10000;
+    const probeWindow = (id, name) => emit({ type: 'view.added', id, title: name,
+      app_id: name, output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 300, height: 200 });
+    const baseLen = stateLen();
+    const sample = '"'.repeat(SAMPLE_QUOTES);
+    probeWindow(7903, sample);
+    const statePerQuote = (stateLen() - baseLen) / SAMPLE_QUOTES;
+    emit({ type: 'view.removed', id: 7903 });
+
+    /* Three-quarters of the cap: comfortably inside it as state, and nearly
+     * twice that once the same layout is framed as a message. */
+    const STATE_CAP = 1 << 20;
+    const quoted = '"'.repeat(Math.floor((STATE_CAP * 0.75 - baseLen) / statePerQuote));
+    probeWindow(7903, quoted);
+    const stateText = JSON.stringify(globalThis.__shell.sessionForTest.serialise());
+    const frameText = JSON.stringify({ type: 'session.save', state: stateText });
+    before = sent.length;
+    const warned = [];
+    const realWarn = console.warn;
+    console.warn = (msg) => { warned.push(String(msg)); };
+    try {
+      for (const fn of windowListeners.pagehide ?? []) fn({ type: 'pagehide' });
+    } finally {
+      console.warn = realWarn;
+    }
+    const oversizedSaves = sent.slice(before).filter((m) => m.type === 'session.save');
+    check('the state fits the compositor state-file cap', stateText.length <= (1 << 20));
+    check('but its framed message does not fit the socket', frameText.length > (1 << 20));
+    check('so the oversized layout is never put on the wire', oversizedSaves.length === 0);
+    check('and the shell says it is too large instead of losing the connection',
+      warned.some((line) => /too large/.test(line)));
+    emit({ type: 'view.removed', id: 7903 });
+
     emit({ type: 'view.removed', id: 7901 });
     emit({ type: 'view.removed', id: 7902 });
   }
