@@ -759,6 +759,22 @@ html.behind .desktop {
    merely lies it down. Their colour is on at rest, not on hover: a touch
    desk never points, and what it cannot point at it should still tell apart. */
 .power-row.danger { color: var(--urgent); }
+/* The filter field, above the list rather than below it: what is typed
+   narrows what is drawn under it, and a field at the bottom would read as a
+   footer. Styled on the launcher field's terms — it is the same thing in a
+   different dialog. */
+.clipboard-input {
+  margin: .6rem .7rem .3rem;
+  padding: .5rem .7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.clipboard-input:focus { border-color: var(--border-focus); }
+.clipboard-input::placeholder { color: var(--muted); }
 .clipboard-list { overflow-y: auto; padding: .35rem; }
 .clipboard-row {
   display: flex;

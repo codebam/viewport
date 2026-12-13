@@ -1429,7 +1429,8 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
      comment for why. Everything actually drawn is one level in, inside the
      `.clipboard-dialog` that box holds. */
   const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[0]?.children ?? [])
+  const list = () => dialog()?.querySelector('.clipboard-list');
+  const rows = () => (list()?.children ?? [])
     .filter((el) => el._classes.has('clipboard-row'));
   const click = (el, event = {}) => (el.listeners.click ?? [])
     .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
@@ -1477,8 +1478,8 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('and forgetting one leaves the picker open', picker().hidden === false);
 
   before = sent.length;
-  const footer = dialog().children[1];
-  click(footer.children[0]);
+  const forgetAll = dialog().querySelector('.clipboard-clear');
+  click(forgetAll);
   check('and forgetting everything names no entry at all',
     sent.slice(before).some((m) => m.type === 'clipboard.forget' &&
       m.id === undefined));
@@ -1494,6 +1495,185 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'clipboard', args: [] });
   check('and the binding closes it again when it is already open',
     picker().hidden === true);
+}
+
+/* Filtering the history. Sixty-four entries is not a list anybody reads down;
+ * it is a list somebody remembers a word of, and the field is where they say
+ * the word. What is checked here is that the rows are narrowed by it, that the
+ * keyboard steers the narrowed list rather than the whole one, and that the
+ * two keys which already meant something in this picker — Delete and Escape —
+ * still mean it with a filter typed. */
+{
+  const picker = () => globalThis.__shell.clipboardEl;
+  const dialog = () => picker().children[0];
+  const field = () => dialog()?.querySelector('.clipboard-input');
+  const list = () => dialog()?.querySelector('.clipboard-list');
+  const rows = () => (list()?.children ?? [])
+    .filter((el) => el._classes.has('clipboard-row'));
+  const texts = () => rows().map((row) => row.children[0].textContent);
+  const here = () => rows().findIndex((row) => row._classes.has('kbd-here'));
+  const key = (el, k) => (el.listeners.keydown ?? [])
+    .forEach((fn) => fn({ key: k, preventDefault() {}, stopPropagation() {} }));
+  /* Typing, as the engine delivers it: the field's value changes and an
+     `input` event follows. Nothing here synthesises keydowns for characters —
+     a real field turns those into text itself, and a test that typed one
+     character and one keydown would be testing its own stub. */
+  const type = (value) => {
+    field().value = value;
+    (field().listeners.input ?? []).forEach((fn) => fn());
+  };
+  const overlayRects = () => sent.filter((m) => m.type === 'shell.overlay')
+    .at(-1)?.rects ?? [];
+
+  const history = [
+    { id: 5, text: 'git push --force-with-lease' },
+    { id: 4, text: 'SELECT * FROM notes' },
+    { id: 3, text: 'git status' },
+    { id: 2, text: 'a\nmulti\nline entry' },
+    { id: 1, text: 'the oldest thing' },
+  ];
+
+  emit({ type: 'clipboard.history', entries: history });
+  emit({ type: 'shell.command', command: 'clipboard', args: [] });
+
+  check('the picker has a filter field, with the caret in it',
+    field() !== null && field()._focused === true && field().value === '');
+  check('and nothing is narrowed before anything is typed', rows().length === 5);
+
+  let before = sent.length;
+  type('GIT');
+  check('typing narrows the list to the entries containing it, ignoring case',
+    texts().length === 2 &&
+    texts()[0] === 'git push --force-with-lease' &&
+    texts()[1] === 'git status');
+  check('and filtering costs no round trip — the history is already here',
+    !sent.slice(before).some((m) => m.type === 'clipboard.query'));
+  check('the highlight goes back to the top of the narrowed list', here() === 0);
+
+  key(dialog(), 'ArrowDown');
+  check('the arrows step over the narrowed list alone', here() === 1);
+  key(dialog(), 'ArrowDown');
+  /* The stop after the last matching row is the footer's own button — what is
+     not a match is not a stop, and the footer is not an entry. */
+  check('and the footer is the stop after its last row', here() === -1);
+  key(dialog(), 'ArrowDown');
+  check('stepping past it wraps to the first matching row', here() === 0);
+  key(dialog(), 'ArrowDown');
+  before = sent.length;
+  key(dialog(), 'Enter');
+  check('Enter pastes the highlighted entry of the narrowed list',
+    sent.slice(before).some((m) => m.type === 'clipboard.paste' && m.id === 3));
+  check('and the picker goes', picker().hidden === true);
+
+  emit({ type: 'shell.command', command: 'clipboard', args: [] });
+  check('reopening starts from the whole history again',
+    field().value === '' && rows().length === 5 && here() === 0);
+
+  type('from');
+  check('a filter matches the middle of an entry too',
+    texts().length === 1 && texts()[0] === 'SELECT * FROM notes');
+  before = sent.length;
+  key(dialog(), 'Delete');
+  check('Delete forgets the entry the highlight is on, in the narrowed list',
+    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
+  check('and pastes nothing', !sent.slice(before)
+    .some((m) => m.type === 'clipboard.paste'));
+
+  /* Backspace in a text field is a character of what is being typed. The
+     shared binding cannot tell the two apart — it treats Delete and Backspace
+     alike — so this is the case that would quietly forget an entry instead. */
+  before = sent.length;
+  key(dialog(), 'Backspace');
+  check('Backspace is a character of the filter, not a row being forgotten',
+    !sent.slice(before).some((m) => m.type === 'clipboard.forget'));
+
+  /* A copy that lands while a filter is typed: the list is redrawn under the
+     filter, and the field keeps the word in it. */
+  before = sent.length;
+  emit({ type: 'clipboard.history', entries: [
+    { id: 6, text: 'git commit -m wip' }, ...history,
+  ] });
+  check('a copy arriving under a filter is narrowed by it too',
+    field().value === 'from' && texts().length === 1);
+
+  type('git');
+  check('and the filter keeps working across the redraw',
+    field().value === 'git' && texts().length === 3 &&
+    texts()[0] === 'git commit -m wip');
+
+  /* Matched against the line the row draws, not the raw entry: an entry copied
+     as three lines is found by the sentence it reads as. */
+  type('a multi line');
+  check('a multi-line entry is found by the text the row draws',
+    texts().length === 1 && texts()[0] === 'a multi line entry');
+
+  /* A space belongs to the filter. keys.js reads Space as activation for every
+     surface it steers — right for a list of buttons, wrong for a field whose
+     filter is full of phrases somebody has typed two words of — so the field
+     stops that one press before the dialog's handler sees it, and nothing
+     else, or the arrows and Enter would stop working. */
+  const fieldKey = (k) => {
+    const e = { key: k, stopped: false, preventDefault() {},
+      stopPropagation() { e.stopped = true; } };
+    (field().listeners.keydown ?? []).forEach((fn) => fn(e));
+    return e;
+  };
+  check('a space in the filter is typed rather than activating the row',
+    fieldKey(' ').stopped === true);
+  check('and the keys that do steer are still let through',
+    fieldKey('Enter').stopped === false &&
+    fieldKey('ArrowDown').stopped === false);
+
+  type('oldest');
+  check('a filter narrower still leaves the one entry',
+    texts().length === 1 && texts()[0] === 'the oldest thing');
+  before = sent.length;
+  key(dialog(), 'Escape');
+  check('Escape sets a typed filter aside rather than closing the picker',
+    picker().hidden === false && field().value === '' && rows().length === 6);
+  check('and pastes and forgets nothing on the way',
+    !sent.slice(before).some((m) => m.type === 'clipboard.paste' ||
+      m.type === 'clipboard.forget'));
+
+  before = sent.length;
+  key(dialog(), 'Escape');
+  check('a second Escape, with nothing typed, is the picker going',
+    picker().hidden === true && !sent.slice(before)
+      .some((m) => m.type === 'clipboard.paste'));
+
+  /* Nothing matches. The footer's own button forgets the whole history, and it
+     is the only stop a filter that matches nothing leaves — so Enter there must
+     not be the keystroke that erases what the picker was opened to find. */
+  emit({ type: 'shell.command', command: 'clipboard', args: [] });
+  type('nothing like this');
+  check('a filter that matches nothing says so, rather than claiming the history is empty',
+    rows().length === 0 &&
+    list().children[0].textContent === 'Nothing matches “nothing like this”.');
+  before = sent.length;
+  key(dialog(), 'Enter');
+  check('and Enter on the one stop left does not erase the history',
+    !sent.slice(before).some((m) => m.type === 'clipboard.forget') &&
+    !sent.slice(before).some((m) => m.type === 'clipboard.paste') &&
+    picker().hidden === false);
+
+  /* The rectangle the compositor crops the page to follows the list, and the
+     list now gets shorter without the dialog being rebuilt. A rectangle left
+     at the height of the unfiltered list is a band of the shell's own
+     background drawn over the window below the picker. */
+  dialog().__rect = { left: 100, top: 200, width: 512, height: 400 };
+  type('git');
+  check('the dialog is reported where it is drawn',
+    overlayRects().some((r) => r.width === 512 && r.height === 400));
+  dialog().__rect = { left: 100, top: 200, width: 512, height: 180 };
+  before = sent.length;
+  type('git commit');
+  check('and reported again when a filter makes the list shorter',
+    sent.slice(before).some((m) => m.type === 'shell.overlay' &&
+      (m.rects ?? []).some((r) => r.width === 512 && r.height === 180)));
+  check('so the taller rectangle is not still drawn over the window',
+    !overlayRects().some((r) => r.height === 400));
+
+  emit({ type: 'shell.command', command: 'clipboard', args: [] });
 }
 
 /* The launcher. The compositor scans the .desktop directories — the page
