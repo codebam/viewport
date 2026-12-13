@@ -139,7 +139,7 @@ fn check_layout(state: &str) -> Result<(), String> {
 /// The name `state` is staged under before the rename: beside the session file
 /// and named for this process.
 ///
-/// Not one fixed `.tmp` for the whole machine. Staging starts by removing
+/// Not one fixed `.tmp` for the whole machine. Staging starts by clearing
 /// whatever is at the temp name, so a fixed one is a name every save shares:
 /// a second instance's save would unlink the staged file of a save that had not
 /// renamed it yet, and that save either fails outright at the rename or
@@ -151,6 +151,12 @@ fn check_layout(state: &str) -> Result<(), String> {
 /// the next save from a different process: that is one stale file per crash,
 /// in exchange for a save that cannot be stolen between its write and its
 /// rename.
+///
+/// The pid is not quite a name nothing else can be sitting on, though: an entry
+/// `remove_file` cannot clear — a directory parked there, say — keeps the
+/// staging step from opening it. That is not a reason to stop saving for the
+/// rest of the session, so [`create_stage`] falls back to
+/// [`unique_temp_path`].
 fn temp_path(path: &Path) -> PathBuf {
     temp_path_for(path, std::process::id())
 }
@@ -163,6 +169,23 @@ fn temp_path_for(path: &Path, pid: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// A staging name nothing else can be holding, for when [`temp_path`] is in the
+/// way.
+///
+/// [`temp_path`] already carries this process's pid, so no other instance's
+/// staging step can reach it; the counter is what keeps a fallback stage from
+/// colliding with one this process left earlier. A stage left at this name by a
+/// killed save is not replaced by the next one the way the pid name's would be:
+/// that is litter, once per crash, in exchange for a save that cannot be
+/// stopped for the rest of the session by a single entry it does not own.
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}.{serial}", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Save the layout for `display`, or say why it was not written.
 ///
 /// The reason goes back to the caller as well as to the log: `session.save`
@@ -170,6 +193,12 @@ fn temp_path_for(path: &Path, pid: u32) -> PathBuf {
 /// cannot give — the CLI sends a no-reply message behind a barrier and reads
 /// the barrier's arrival as success, so a silent refusal is reported as a save
 /// that landed while the file still holds the previous layout.
+///
+/// The log line itself is folded: a state directory that refuses the write
+/// turns every layout change into a failure, so only the first one in each
+/// [`SAVE_FAILURE_LOG_REPEAT`] window is written down, with the ones held back
+/// counted into the next line that goes out. The `Result` is unaffected — the
+/// caller is told about every refusal.
 pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     if state.len() > MAX_SESSION_BYTES {
         tracing::warn!(
@@ -185,13 +214,83 @@ pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
         return Err("there is no session-state directory to write to".to_owned());
     };
     match save_at(&path, state) {
-        Ok(()) => Ok(()),
+        // A save that worked clears the gate: nothing is being folded any
+        // more, so the next failure is worth a line of its own rather than
+        // being charged to a window that ended on the previous fault.
+        Ok(()) => {
+            *SAVE_FAILURE_LOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Ok(())
+        }
         Err(e) => {
-            tracing::error!(
-                "saving layout to {}: {e}; the previous layout is kept",
-                path.display()
-            );
+            // Folded or not, the refusal still goes back to the caller: an
+            // unanswered `save` reads as one that landed.
+            report_save_failure(&path, &e);
             Err(e.to_string())
+        }
+    }
+}
+
+/// How often a save that keeps failing is allowed to say so.
+///
+/// The shell asks for a save whenever the layout settles and again when it
+/// flushes, so a state directory that will not take the write turns one fault
+/// into a line every second or so for the rest of the session — and a log like
+/// that hides every other fault in it. The first failure is always reported;
+/// the ones inside the window after it are counted and named in the next line
+/// that does go out.
+const SAVE_FAILURE_LOG_REPEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`SAVE_FAILURE_LOG_REPEAT`]'s bookkeeping: when a failure was last
+/// reported, and how many have been held back since.
+static SAVE_FAILURE_LOG: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
+    std::sync::Mutex::new(None);
+
+/// Report a failed save, unless one was reported too recently.
+fn report_save_failure(path: &Path, error: &std::io::Error) {
+    let mut gate = SAVE_FAILURE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(folded) = fold_save_failure(&mut gate, std::time::Instant::now()) else {
+        return;
+    };
+    drop(gate);
+
+    if folded == 0 {
+        tracing::error!(
+            "saving layout to {}: {error}; the previous layout is kept",
+            path.display()
+        );
+    } else {
+        // The folded count is the point of the delay: the line says the fault
+        // is still there, and how many times it has been seen since the last
+        // one that was written down.
+        tracing::error!(
+            "saving layout to {}: {error}; the previous layout is kept \
+             ({folded} more failures since the last line)",
+            path.display()
+        );
+    }
+}
+
+/// Whether this failure gets a line, and how many earlier ones folded into it.
+///
+/// `None` means the previous line is still recent enough to stand for this
+/// one. Split out from the statics above — and given the clock rather than
+/// reading it — so the rule can be tested without sleeping through its window.
+fn fold_save_failure(
+    gate: &mut Option<(std::time::Instant, u32)>,
+    now: std::time::Instant,
+) -> Option<u32> {
+    match *gate {
+        None => {
+            *gate = Some((now, 0));
+            Some(0)
+        }
+        Some((last, folded)) if now.saturating_duration_since(last) < SAVE_FAILURE_LOG_REPEAT => {
+            *gate = Some((last, folded.saturating_add(1)));
+            None
+        }
+        Some((_, folded)) => {
+            *gate = Some((now, 0));
+            Some(folded)
         }
     }
 }
@@ -246,50 +345,87 @@ fn save_at(path: &Path, state: &str) -> std::io::Result<()> {
     })
 }
 
-/// Stage `fill`'s output at the temp name and rename it into place, cleaning
-/// the temp up on any failure so a half-layout is never left in the state
+/// Stage `fill`'s output at a temp name and rename it into place, cleaning the
+/// temp up on any failure so a half-layout is never left in the state
 /// directory for the next save to wonder about.
 fn publish(
     path: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let temp = temp_path(path);
-    let staged = write_durable(&temp, fill).and_then(|()| std::fs::rename(&temp, path));
+    let (temp, file) = create_stage(path)?;
+    let staged = write_durable(&temp, file, fill).and_then(|()| std::fs::rename(&temp, path));
     if staged.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     staged
 }
 
-/// Write a file that did not exist, all the way out to the disk.
+/// Open the staging file at the temp name, falling back to a unique name when
+/// that one is taken by something this save cannot clear.
+///
+/// [`temp_path`] is tried first because it is the name a stage left by a killed
+/// save can be found and replaced at. It is a single entry, though, and the
+/// cleanup is `remove_file`, which cannot clear a directory and which has no
+/// business deleting a tree the compositor did not create. A directory parked
+/// there — an interrupted save, a `mkdir` at the wrong moment, an archive
+/// unpacked into the state directory — used to fail every later save for the
+/// rest of the session, once a second, with the layout never written again. So
+/// an entry in the way is left exactly as it is and the save goes to a name
+/// nothing can be holding: losing the replaceability of one entry is a far
+/// smaller thing than losing the save.
+fn create_stage(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let temp = temp_path(path);
+    let occupied = match create_new(&temp) {
+        Ok(file) => return Ok((temp, file)),
+        Err(e) => e,
+    };
+    let unique = unique_temp_path(path);
+    match create_new(&unique) {
+        Ok(file) => Ok((unique, file)),
+        // The fixed name's error is the one worth reporting: it is the name
+        // the next save will reach for first too.
+        Err(_) => Err(occupied),
+    }
+}
+
+/// Create `path` fresh, failing rather than truncating if it is there.
 ///
 /// Fail-if-exists rather than truncate: a temp left by a save that died
-/// mid-write is removed and replaced rather than appended into. `sync_all`
-/// before the rename is what makes the rename worth anything — rename(2)
-/// orders the name change against this process's writes, but without the sync
-/// the data can still be in page cache when it lands, so a power cut after a
-/// *successful* save could leave the layout file renaming onto nothing.
-///
-/// `fill` is where the caller's bytes go; it is split out so the write itself
-/// can be made to fail part way in a test, which is the case the rename
-/// discipline exists for.
-fn write_durable(
-    path: &Path,
-    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+/// mid-write is removed and replaced rather than appended into. The removal is
+/// best effort on purpose — an entry `remove_file` will not clear has to show
+/// up as "this name is taken" at the `create_new`, which is what sends
+/// [`create_stage`] to the unique name, rather than as an error of its own.
+fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
     let _ = std::fs::remove_file(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(path)?;
+    options.open(path)
+}
+
+/// Fill the staged file, all the way out to the disk.
+///
+/// `sync_all` before the rename is what makes the rename worth anything —
+/// rename(2) orders the name change against this process's writes, but without
+/// the sync the data can still be in page cache when it lands, so a power cut
+/// after a *successful* save could leave the layout file renaming onto nothing.
+///
+/// `fill` is where the caller's bytes go; it is split out so the write itself
+/// can be made to fail part way in a test, which is the case the rename
+/// discipline exists for.
+fn write_durable(
+    temp: &Path,
+    mut file: std::fs::File,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     fill(&mut file)?;
     file.sync_all()?;
     drop(file);
     // And the directory entry too, best effort: ext4 and its kin journal
     // metadata on their own schedule, and the parent's entry is the part that
     // says the new layout exists at all.
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = temp.parent() {
         if let Ok(dir) = std::fs::File::open(dir) {
             let _ = dir.sync_all();
         }
@@ -439,10 +575,14 @@ mod tests {
 
         let first_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"first"}}}"#;
         let second_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"second"}}}"#;
-        write_durable(&first, |file| file.write_all(first_layout.as_bytes()))
+        let first_file = create_new(&first).expect("the first process's stage");
+        write_durable(&first, first_file, |file| file.write_all(first_layout.as_bytes()))
             .expect("the first process stages its save");
-        write_durable(&second, |file| file.write_all(second_layout.as_bytes()))
-            .expect("the second process stages its save");
+        let second_file = create_new(&second).expect("the second process's stage");
+        write_durable(&second, second_file, |file| {
+            file.write_all(second_layout.as_bytes())
+        })
+        .expect("the second process stages its save");
         assert_eq!(
             std::fs::read_to_string(&first).expect("the first process's stage"),
             first_layout,
@@ -863,22 +1003,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A write that cannot be finished leaves the destination alone: the
+    /// A save that fails to stage its temp leaves the destination alone: the
     /// failure is reported, and what was there before is what is there after.
     #[test]
     fn session_recovery_keeps_the_old_layout_when_the_write_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Root ignores the directory's mode, so there is no way to make the
+        // staging write fail for it.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
         let dir = scratch("write-fails");
         let file = dir.join("session.json");
         save_at(&file, LAYOUT).expect("a complete layout saves");
 
-        // A temp that cannot be replaced by the staging file, which is the
-        // shape a read-only or full state directory takes from here.
-        std::fs::create_dir(temp_path(&file)).expect("a temp that cannot be written");
+        // A state directory that takes no new entries, which is the shape a
+        // read-only or full one takes from here: neither the fixed temp name
+        // nor any fallback can be opened.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+            .expect("a state directory nothing can be written into");
 
-        assert!(
-            save_at(&file, r#"{"version":1,"workspaces":{}}"#).is_err(),
-            "a save that cannot stage its temp fails"
-        );
+        let staged = save_at(&file, r#"{"version":1,"workspaces":{}}"#);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("the directory mode back");
+
+        assert!(staged.is_err(), "a save that cannot stage its temp fails");
         assert_eq!(
             std::fs::read_to_string(&file).expect("the previous layout"),
             LAYOUT,
@@ -886,5 +1037,101 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory parked on the fixed temp name is not a reason to stop
+    /// saving: `remove_file` cannot clear it, and a compositor saving a layout
+    /// has no business deleting a tree it did not create.
+    ///
+    /// Found in the state directory by a save that was killed in the wrong
+    /// instant, by a package that unpacked something into it, or by a
+    /// `mkdir` at the wrong moment — after which every save used to fail for
+    /// the rest of the session, a line a second, and the layout was never
+    /// written again.
+    #[test]
+    fn session_recovery_saves_past_a_name_that_cannot_be_cleared() {
+        let dir = scratch("squatter");
+        let path = dir.join("session.json");
+        save_at(&path, LAYOUT).expect("the previous session");
+
+        let squatter = temp_path(&path);
+        std::fs::create_dir(&squatter).expect("a directory on the temp name");
+        std::fs::write(squatter.join("keep"), b"not ours").expect("its contents");
+
+        let next = r#"{"version":1,"workspaces":{}}"#;
+        save_at(&path, next).expect("a save past a temp name that cannot be cleared");
+        assert_eq!(load_at(&path), next, "the layout is written anyway");
+
+        // The entry in the way is left exactly as it was.
+        assert_eq!(
+            std::fs::read(squatter.join("keep")).expect("its contents"),
+            b"not ours",
+            "nothing inside the entry in the way is touched"
+        );
+
+        // And the staging name used instead is renamed away like any other.
+        let session_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let squatter_name = squatter
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("the state directory")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| *name != session_name && *name != squatter_name)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a save must not leave its stage behind: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One fault that repeats is one line a minute, not a line a second: the
+    /// shell asks for a save on every layout change, so a state directory that
+    /// refuses the write would otherwise own the log.
+    #[test]
+    fn a_save_that_keeps_failing_is_reported_once_a_minute() {
+        let start = std::time::Instant::now();
+        let minute = SAVE_FAILURE_LOG_REPEAT;
+        let mut gate = None;
+
+        assert_eq!(
+            fold_save_failure(&mut gate, start),
+            Some(0),
+            "the first failure is reported at once"
+        );
+
+        for second in 1..minute.as_secs() {
+            assert_eq!(
+                fold_save_failure(&mut gate, start + std::time::Duration::from_secs(second)),
+                None,
+                "a repeat inside the window is not a line of its own"
+            );
+        }
+
+        assert_eq!(
+            fold_save_failure(&mut gate, start + minute),
+            Some(minute.as_secs() as u32 - 1),
+            "the next line says how many were folded into it"
+        );
+
+        // What `save` does after a save that worked: the gate is cleared, so
+        // the next failure is not made to wait out a window that ended on a
+        // different fault.
+        gate = None;
+        assert_eq!(
+            fold_save_failure(&mut gate, start + minute),
+            Some(0),
+            "a failure after a successful save is reported at once"
+        );
     }
 }
