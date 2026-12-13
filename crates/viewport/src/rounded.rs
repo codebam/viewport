@@ -1020,6 +1020,59 @@ mod tests {
         }
     }
 
+    /// The same fake, but drawn at an output scale: its geometry is its
+    /// logical size times the scale.
+    ///
+    /// That is the only way a scale above 1 reaches the rounding.
+    /// `from_element` is handed the rectangle in physical pixels and asks the
+    /// element for its geometry at the same scale, so the two only agree for
+    /// an element that honours it — `Fake` deliberately does not.
+    #[derive(Debug)]
+    struct ScaledFake {
+        id: Id,
+        logical: Rectangle<i32, Physical>,
+    }
+
+    impl ScaledFake {
+        fn new(logical: Rectangle<i32, Physical>) -> Self {
+            Self {
+                id: Id::new(),
+                logical,
+            }
+        }
+    }
+
+    impl Element for ScaledFake {
+        fn id(&self) -> &Id {
+            &self.id
+        }
+        fn current_commit(&self) -> CommitCounter {
+            CommitCounter::default()
+        }
+        fn src(&self) -> Rectangle<f64, BufferCoord> {
+            Rectangle::from_size(
+                (
+                    f64::from(self.logical.size.w),
+                    f64::from(self.logical.size.h),
+                )
+                    .into(),
+            )
+        }
+        fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+            Rectangle::new(
+                self.logical.loc,
+                (
+                    (f64::from(self.logical.size.w) * scale.x).round() as i32,
+                    (f64::from(self.logical.size.h) * scale.y).round() as i32,
+                )
+                    .into(),
+            )
+        }
+        fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+            std::iter::once(Rectangle::from_size(self.geometry(scale).size)).collect()
+        }
+    }
+
     /// A rounded element must not offer its buffer for direct scanout, and a
     /// square one must.
     ///
@@ -1226,6 +1279,122 @@ mod tests {
         }
     }
 
+    /// Which corner of the box a cut-away wedge belongs to.
+    ///
+    /// Every wedge is one band's strip on one side of one corner group, so it
+    /// is wholly inside exactly one of the four corner squares.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Corner {
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    /// The corner `wedge` was cut from, judged by which side of the rectangle
+    /// its centre lies on.
+    ///
+    /// By the centre rather than by an edge: a wedge's outer edge is the
+    /// rectangle's and says nothing about which end of the row it is at.
+    fn corner_of(wedge: Rectangle<i32, Physical>, rect: Rectangle<i32, Physical>) -> Corner {
+        let centre_x = 2 * i64::from(wedge.loc.x) + i64::from(wedge.size.w);
+        let centre_y = 2 * i64::from(wedge.loc.y) + i64::from(wedge.size.h);
+        let middle_x = 2 * i64::from(rect.loc.x) + i64::from(rect.size.w);
+        let middle_y = 2 * i64::from(rect.loc.y) + i64::from(rect.size.h);
+        match (centre_x < middle_x, centre_y < middle_y) {
+            (true, true) => Corner::TopLeft,
+            (false, true) => Corner::TopRight,
+            (true, false) => Corner::BottomLeft,
+            (false, false) => Corner::BottomRight,
+        }
+    }
+
+    /// The square of `radius` by `radius` that holds one corner.
+    fn corner_square(
+        corner: Corner,
+        rect: Rectangle<i32, Physical>,
+        radius: i32,
+    ) -> Rectangle<i32, Physical> {
+        let x = match corner {
+            Corner::TopLeft | Corner::BottomLeft => rect.loc.x,
+            Corner::TopRight | Corner::BottomRight => rect.loc.x + rect.size.w - radius,
+        };
+        let y = match corner {
+            Corner::TopLeft | Corner::TopRight => rect.loc.y,
+            Corner::BottomLeft | Corner::BottomRight => rect.loc.y + rect.size.h - radius,
+        };
+        Rectangle::new((x, y).into(), (radius, radius).into())
+    }
+
+    /// Each corner's mask cuts its own corner and no other.
+    ///
+    /// The wedges are the part of the rectangle the rounding removes, and they
+    /// have to come out as four disjoint groups — one per corner, each wholly
+    /// inside that corner's square — with the same area in all four, because
+    /// all four corners are drawn with the same radius. A wedge that landed in
+    /// the neighbouring corner would be a bite out of an edge the page draws
+    /// straight, and one that leaked into the middle would be a notch in the
+    /// client.
+    #[test]
+    fn each_corner_mask_excludes_exactly_its_own_corner() {
+        let rect = rect(20, 30, 120, 80);
+        let radius = 12;
+        let cut = cutaway(rect, radius);
+        assert!(!cut.is_empty(), "a radius of 12 cuts something");
+
+        let corners = [
+            Corner::TopLeft,
+            Corner::TopRight,
+            Corner::BottomLeft,
+            Corner::BottomRight,
+        ];
+        let mut areas = [0i64; 4];
+        for wedge in &cut {
+            let corner = corner_of(*wedge, rect);
+            let index = corners
+                .iter()
+                .position(|known| *known == corner)
+                .expect("every wedge is one of the four");
+            let square = corner_square(corner, rect, radius);
+            assert_eq!(
+                wedge.intersection(square),
+                Some(*wedge),
+                "{wedge:?} is not wholly inside {corner:?}"
+            );
+            areas[index] += i64::from(wedge.size.w) * i64::from(wedge.size.h);
+        }
+
+        for (corner, area) in corners.iter().zip(areas) {
+            assert!(area > 0, "{corner:?} cuts nothing");
+        }
+        assert!(
+            areas.windows(2).all(|pair| pair[0] == pair[1]),
+            "the four corners take the same number of pixels: {areas:?}"
+        );
+
+        // The pixel in the rectangle's own corner is cut, every one of the
+        // four; the middle of it never is.
+        let covers = |x: i32, y: i32| {
+            cut.iter().any(|wedge| {
+                x >= wedge.loc.x
+                    && x < wedge.loc.x + wedge.size.w
+                    && y >= wedge.loc.y
+                    && y < wedge.loc.y + wedge.size.h
+            })
+        };
+        assert!(covers(rect.loc.x, rect.loc.y));
+        assert!(covers(rect.loc.x + rect.size.w - 1, rect.loc.y));
+        assert!(covers(rect.loc.x, rect.loc.y + rect.size.h - 1));
+        assert!(covers(
+            rect.loc.x + rect.size.w - 1,
+            rect.loc.y + rect.size.h - 1
+        ));
+        assert!(!covers(
+            rect.loc.x + rect.size.w / 2,
+            rect.loc.y + rect.size.h / 2
+        ));
+    }
+
     /// The wedges sit in the corners and nowhere else: nothing is cut from the
     /// middle of an edge, which would be a bite out of the border.
     #[test]
@@ -1326,6 +1495,89 @@ mod tests {
         }
     }
 
+    /// A scale above 1 must not leave a degenerate mask.
+    ///
+    /// The rectangle a window is rounded inside is in physical pixels — at 2x
+    /// it is twice the logical size — while the radius the shell sends is in
+    /// physical pixels too. A rounding done before the scale, or against the
+    /// logical size, would come back one pixel wide or with no corner at all;
+    /// so this pins that every band is a real rectangle inside the box, that
+    /// the pieces tile the destination's rows exactly, and that the hostile
+    /// radius still clamps to something rather than inverting.
+    #[test]
+    fn an_output_scale_above_one_still_rounds() {
+        let logical = rect(0, 0, 80, 50);
+        for scale in [1.25f64, 1.5, 2.0, 3.0] {
+            let physical = ScaledFake::new(logical).geometry(scale.into());
+            assert!(
+                physical.size.w > logical.size.w && physical.size.h > logical.size.h,
+                "scale {scale} is a larger physical box"
+            );
+            let element =
+                RoundedRenderElement::from_element(ScaledFake::new(logical), scale, physical, 12)
+                    .expect("a rounded window on a scaled output");
+
+            assert!(
+                !element.is_rectangular(),
+                "scale {scale}: a radius of 12 still cuts corners"
+            );
+            assert!(
+                element.bands.len() > 1,
+                "scale {scale}: a corner is still a staircase"
+            );
+            for band in element.bands.iter() {
+                assert!(
+                    band.size.w > 0 && band.size.h > 0,
+                    "scale {scale}: {band:?}"
+                );
+                assert_eq!(
+                    band.intersection(physical),
+                    Some(*band),
+                    "scale {scale}: {band:?} left the box"
+                );
+            }
+            for solid in element.solid.iter() {
+                assert!(
+                    solid.size.w > 0 && solid.size.h > 0,
+                    "scale {scale}: {solid:?}"
+                );
+            }
+
+            // Every band is damaged in full, so every band is a piece, and the
+            // pieces cover the destination's rows exactly once.
+            let damage = [Rectangle::from_size(physical.size)];
+            let pieces = element.pieces(element.element.src(), physical, &damage, &[]);
+            assert_eq!(
+                pieces.len(),
+                element.bands.len(),
+                "scale {scale}: every band of a fully damaged window is drawn"
+            );
+            let rows: i32 = pieces.iter().map(|piece| piece.dst.size.h).sum();
+            assert_eq!(
+                rows, physical.size.h,
+                "scale {scale}: the pieces tile the destination"
+            );
+            for piece in &pieces {
+                assert!(
+                    piece.dst.size.w > 0 && piece.dst.size.h > 0,
+                    "scale {scale}: {piece:?}"
+                );
+            }
+        }
+
+        // The hostile radius at 2x: half of the short side is a circle, and it
+        // is still drawn as whole pixels rather than as nothing.
+        let physical = ScaledFake::new(logical).geometry(2.0.into());
+        let hostile =
+            RoundedRenderElement::from_element(ScaledFake::new(logical), 2.0, physical, 400)
+                .expect("a window rounded past its own size");
+        assert!(!hostile.bands.is_empty());
+        for band in hostile.bands.iter() {
+            assert!(band.size.w > 0 && band.size.h > 0, "{band:?}");
+            assert_eq!(band.intersection(physical), Some(*band), "{band:?}");
+        }
+    }
+
     /// A band nothing has damaged is not drawn at all — the point of the
     /// tracker is that an unchanged corner costs nothing.
     #[test]
@@ -1388,9 +1640,23 @@ mod tests {
 
     /// The whole rectangle, once, and no arithmetic: square corners are the
     /// old behaviour and have to cost nothing.
+    ///
+    /// Nothing at all, at any size or position: the very same rectangle back,
+    /// field for field, from both directions round the corner and with nothing
+    /// to cut away. A zero radius is not a shape that happens to be empty —
+    /// it is the absence of a shape.
     #[test]
     fn no_radius_is_one_band() {
         assert_eq!(bands(rect(0, 0, 100, 50), 0), vec![rect(0, 0, 100, 50)]);
+        for boxed in [rect(0, 0, 100, 50), rect(-30, 17, 7, 3), rect(0, 0, 1, 1)] {
+            assert_eq!(bands(boxed, 0), vec![boxed]);
+            assert_eq!(bands_within(boxed, 0), vec![boxed]);
+            assert!(cutaway(boxed, 0).is_empty());
+            // A negative radius is the same statement, not a wrap-around.
+            assert_eq!(bands(boxed, -12), vec![boxed]);
+            assert_eq!(bands_within(boxed, -12), vec![boxed]);
+            assert!(cutaway(boxed, -12).is_empty());
+        }
     }
 
     /// A radius too small to inset anything is no radius at all. `inset` works
@@ -1490,12 +1756,37 @@ mod tests {
     /// side is a circle and there is nothing past it.
     #[test]
     fn a_radius_larger_than_the_box_is_clamped() {
-        let bands = bands(rect(0, 0, 20, 10), 400);
-        assert!(!bands.is_empty());
-        for band in &bands {
+        let clamped = bands(rect(0, 0, 20, 10), 400);
+        assert!(!clamped.is_empty());
+        for band in &clamped {
             assert!(band.size.w > 0 && band.size.h > 0);
             assert!(band.loc.x >= 0 && band.loc.x + band.size.w <= 20);
             assert!(band.loc.y >= 0 && band.loc.y + band.size.h <= 10);
+        }
+
+        // Clamped, and clamped to *that* radius and no other: a thin window
+        // asked for 400 has to round exactly like one asked for half its own
+        // short side, and like one asked for the largest `i32` there is. If
+        // the clamp were missing, half of these would come back with negative
+        // widths — a window turned inside out rather than a corner.
+        for (w, h) in [(20, 10), (10, 20), (40, 40), (200, 3)] {
+            let boxed = rect(7, 11, w, h);
+            let limit = (w / 2).min(h / 2);
+            assert_eq!(
+                bands(boxed, 400),
+                bands(boxed, limit),
+                "{w}x{h}: the radius clamps to half the short side"
+            );
+            assert_eq!(
+                bands(boxed, i32::MAX),
+                bands(boxed, limit),
+                "{w}x{h}: and so does the largest radius there is"
+            );
+            assert_eq!(
+                cutaway(boxed, 400),
+                cutaway(boxed, limit),
+                "{w}x{h}: the cutaway is the same clamped shape"
+            );
         }
     }
 
