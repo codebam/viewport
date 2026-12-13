@@ -230,11 +230,22 @@ fn slow_reload(counts: &mut TerminationCounts) -> TerminationAction {
     if attempt > DEGRADED_RELOAD_LIMIT {
         return TerminationAction::Exit(DEGRADED_EXHAUSTED);
     }
-    let delay = DEGRADED_RELOAD_BACKOFF
-        .checked_mul(1u32 << (attempt - 1))
+    TerminationAction::ReloadAfter(degraded_backoff(attempt))
+}
+
+/// The wait before degraded reload number `attempt`, counting from one.
+///
+/// `DEGRADED_RELOAD_BACKOFF` doubled `attempt - 1` times and clamped to
+/// `DEGRADED_RELOAD_CAP`. The cap is what a raised [`DEGRADED_RELOAD_LIMIT`]
+/// would run into, and `checked_*` is what keeps even a nonsensical attempt
+/// from panicking on the shift or wrapping a `Duration`.
+fn degraded_backoff(attempt: u32) -> std::time::Duration {
+    let doublings = attempt.saturating_sub(1);
+    let factor = 1u32.checked_shl(doublings).unwrap_or(u32::MAX);
+    DEGRADED_RELOAD_BACKOFF
+        .checked_mul(factor)
         .unwrap_or(DEGRADED_RELOAD_CAP)
-        .min(DEGRADED_RELOAD_CAP);
-    TerminationAction::ReloadAfter(delay)
+        .min(DEGRADED_RELOAD_CAP)
 }
 
 /// Read one of the boolean switches this process is configured by.
@@ -422,7 +433,8 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     // that: `TerminatedByApi` is the engine tearing the web process down (and
     // exiting 87 for it asks the compositor to restart a shell that is already
     // going away), and `ExceededMemoryLimit` is a failure that respawning at
-    // once cannot fix.
+    // once cannot fix, so both are spent on the counted, doubling ladder that
+    // `degraded_backoff` gives its waits.
     {
         let counts = std::cell::Cell::new(TerminationCounts::default());
         let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
@@ -1029,6 +1041,20 @@ mod tests {
             TerminationAction::Exit(RETRY_WITHOUT_DMABUF)
         );
         assert_eq!(counts.crashes, WEB_PROCESS_CRASH_LIMIT);
+
+        // Past the budget with WebKit still holding its renderer on, the answer
+        // stays the same ask: there is no slower ladder to spend while the
+        // renderer this process blamed is still in use.
+        let mut kept = TerminationCounts {
+            crashes: WEB_PROCESS_CRASH_LIMIT + 1,
+            slow_reloads: 3,
+            ..TerminationCounts::default()
+        };
+        assert_eq!(
+            termination_action(Crashed, &mut kept, false),
+            TerminationAction::Exit(RETRY_WITHOUT_DMABUF)
+        );
+        assert_eq!(kept.slow_reloads, 3, "the exit-87 ask spent slow reloads");
     }
 
     #[test]
@@ -1059,6 +1085,13 @@ mod tests {
             "the degraded waits no longer double"
         );
 
+        assert_eq!(
+            degraded_died(&mut counts),
+            TerminationAction::Exit(DEGRADED_EXHAUSTED)
+        );
+        // …and it stays given up if it is somehow asked again, rather than
+        // wrapping back into another round of reloads.
+        counts.slow_reloads = DEGRADED_RELOAD_LIMIT + 7;
         assert_eq!(
             degraded_died(&mut counts),
             TerminationAction::Exit(DEGRADED_EXHAUSTED)
@@ -1196,5 +1229,27 @@ mod tests {
         assert_eq!(queue.borrow().len(), 2);
         assert_eq!(queue.borrow_mut().take_dropped(), 0);
         assert_eq!(contents(&queue), ["first", "second"]);
+    }
+
+    #[test]
+    fn the_degraded_backoff_doubles_from_one_second_and_stops_at_the_cap() {
+        // 1s, 2s, 4s, 8s, 16s: five tries spread over about half a minute
+        // instead of a spawn storm.
+        assert_eq!(degraded_backoff(1), std::time::Duration::from_secs(1));
+        assert_eq!(degraded_backoff(2), std::time::Duration::from_secs(2));
+        assert_eq!(degraded_backoff(3), std::time::Duration::from_secs(4));
+        assert_eq!(degraded_backoff(4), std::time::Duration::from_secs(8));
+        assert_eq!(degraded_backoff(5), std::time::Duration::from_secs(16));
+        // The cap is what the doubling is clamped to rather than left to run;
+        // the sixth wait would be 32s uncapped.
+        assert_eq!(degraded_backoff(6), DEGRADED_RELOAD_CAP);
+        assert_eq!(degraded_backoff(64), DEGRADED_RELOAD_CAP);
+        // An attempt is one-based, so zero is not a real wait: it answers with
+        // the first one rather than panicking or counting down.
+        assert_eq!(degraded_backoff(0), DEGRADED_RELOAD_BACKOFF);
+        // A shift past the width of the factor saturates into the cap instead
+        // of panicking, which is what keeps a raised limit from being a crash
+        // in the crash handler.
+        assert_eq!(degraded_backoff(u32::MAX), DEGRADED_RELOAD_CAP);
     }
 }
