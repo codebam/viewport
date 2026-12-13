@@ -5546,6 +5546,20 @@ impl ViewportState {
                 continue;
             };
             let window = view.window.clone();
+            // Mapped is not the same as on the desk: `view.minimized` and
+            // `view.visible false` both unmap a window from the `Space` without
+            // closing it, which is how a workspace switch and the shell's
+            // put-away take it away. The protocol has no "on no output" state —
+            // a put-away window is still on the outputs it was on and says it is
+            // not visible with `minimized` — and the list is what a per-monitor
+            // taskbar sorts its windows by. Asking `outputs_for_element` about a
+            // window the Space does not hold answers empty, which would send
+            // `output_leave` for every monitor on the next layout change and drop
+            // the window from every one of those taskbars until it is laid out
+            // again. It keeps the list it had instead.
+            if self.space.element_geometry(&window).is_none() {
+                continue;
+            }
             let outputs = self.space.outputs_for_element(&window);
             self.foreign_management_state.set_outputs(id, outputs);
         }
