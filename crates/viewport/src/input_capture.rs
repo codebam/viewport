@@ -1249,6 +1249,56 @@ impl crate::state::ViewportState {
         }
     }
 
+    /// Let go, in the peer, of every key and button the capture is still
+    /// holding, and bring its modifier state up to date, before it is told to
+    /// stop emulating.
+    ///
+    /// The state that stays latched is the peer's, and the protocol puts the
+    /// job of clearing it on this side: `stop_emulating` only marks the end of
+    /// a sequence, and "a client should send the corresponding events before
+    /// stop_emulating to avoid any ambiguity on event interpretation". A
+    /// capture that ends mid-chord — the barrier crossed back through,
+    /// `Ctrl+Alt+Escape`, the session suspended or disabled — otherwise leaves
+    /// the remote session convinced the key is still down, repeating it into
+    /// whatever has focus there.
+    fn release_peer_input(live: &Connection, active: &Active) {
+        let Some(connection) = live.connection.as_ref() else {
+            // Nothing this capture sent ever reached the wire: the connection
+            // is set before the peer's first device, so an absent one means
+            // there was no device to send to either.
+            return;
+        };
+        let mut modifiers = active.modifiers.serialized;
+        modifiers.depressed = 0;
+        let time = smithay::backend::input::InputTime::now().micros();
+        for device in &live.ready {
+            if device.has_capability(DeviceCapability::Keyboard) {
+                if let Some(keyboard) = device.interface::<eis::Keyboard>() {
+                    for code in &active.captured_keys {
+                        keyboard.key(*code, eis::keyboard::KeyState::Released);
+                    }
+                    // Not the seat's state: the local keyboard has already let
+                    // go and its release is the capture's to swallow, but the
+                    // peer was never told the modifiers the capture held came
+                    // up. Locked, latched and the group are the desk's, not the
+                    // capture's — a Caps Lock lit before the session stays lit.
+                    send_keyboard_modifiers(Some(connection), &keyboard, modifiers);
+                    device.frame(time);
+                }
+            }
+            if !active.captured_buttons.is_empty()
+                && device.has_capability(DeviceCapability::Button)
+            {
+                if let Some(button) = device.interface::<eis::Button>() {
+                    for code in &active.captured_buttons {
+                        button.button(*code, eis::button::ButtonState::Released);
+                    }
+                    device.frame(time);
+                }
+            }
+        }
+    }
+
     pub fn deactivate_input_capture(&mut self) {
         let Some(active) = self.input_capture_connections.active.take() else {
             return;
@@ -1270,10 +1320,10 @@ impl crate::state::ViewportState {
         self.release_seat_keys(active.captured_keys.iter().copied());
         self.input_capture_connections
             .suppressed_keys
-            .extend(active.captured_keys);
+            .extend(active.captured_keys.iter().copied());
         self.input_capture_connections
             .suppressed_buttons
-            .extend(active.captured_buttons);
+            .extend(active.captured_buttons.iter().copied());
         let mut flush_failed = false;
         if let Some(live) = self
             .input_capture_connections
@@ -1281,6 +1331,9 @@ impl crate::state::ViewportState {
             .get(&active.session)
             .filter(|live| live.generation == active.generation)
         {
+            // Before the stop: what the peer is still holding has no release
+            // coming, and `stop_emulating` does not clear it.
+            Self::release_peer_input(live, &active);
             for device in &live.ready {
                 device.stop_emulating();
             }
@@ -2257,6 +2310,8 @@ mod tests {
     const SUPER: u32 = 125;
     /// The key every `allow_input_capture` test chord ends on.
     const Q: u32 = 16;
+    /// The left mouse button, as `input-event-codes.h` numbers it.
+    const BTN_LEFT: u32 = 0x110;
 
     /// A key event from a backend the tests invent: the real ones wrap FFI
     /// handles nobody can fabricate, and everything under test reads only the
@@ -2287,6 +2342,33 @@ mod tests {
 
         fn count(&self) -> u32 {
             1
+        }
+    }
+
+    /// A button event from the same invented backend, for the same reason: the
+    /// capture reads only the code and the state.
+    struct FakeButton {
+        button: u32,
+        state: ButtonState,
+    }
+
+    impl Event<FakeBackend> for FakeButton {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl smithay::backend::input::PointerButtonEvent<FakeBackend> for FakeButton {
+        fn button_code(&self) -> u32 {
+            self.button
+        }
+
+        fn state(&self) -> ButtonState {
+            self.state
         }
     }
 
@@ -2382,6 +2464,59 @@ mod tests {
 
     fn test_session() -> OwnedObjectPath {
         OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1").expect("path")
+    }
+
+    /// A state with the event loop that owns its sources kept alive beside it,
+    /// for the tests that have to dispatch (the EI ones: the peer's requests
+    /// only reach the compositor through it).
+    fn dispatchable_state() -> (
+        smithay::reexports::calloop::EventLoop<'static, ViewportState>,
+        ViewportState,
+    ) {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        (event_loop, state)
+    }
+
+    /// Records what the other end of an input-capture connection is sent.
+    type PeerEvents = Arc<Mutex<Vec<reis::event::EiEvent>>>;
+
+    /// The peer of an input-capture session, as the portal hands it one: a
+    /// receiver-context EI client that binds every capability and
+    /// acknowledges every device, collecting what Viewport sends until the
+    /// socket closes.
+    fn ei_peer(
+        stream: std::os::unix::net::UnixStream,
+        received: PeerEvents,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let Ok(context) = reis::ei::Context::new(stream) else {
+                return;
+            };
+            let Ok((_connection, events)) = context.handshake_blocking(
+                "viewport-input-capture-test",
+                reis::ei::handshake::ContextType::Receiver,
+            ) else {
+                return;
+            };
+            for event in events {
+                let Ok(event) = event else { break };
+                match &event {
+                    reis::event::EiEvent::SeatAdded(added) => added.seat.bind_capabilities(
+                        DeviceCapability::Keyboard
+                            | DeviceCapability::Pointer
+                            | DeviceCapability::Button,
+                    ),
+                    reis::event::EiEvent::DeviceAdded(added) => added.device.device().ready(),
+                    _ => {}
+                }
+                let _ = context.flush();
+                received.lock().unwrap().push(event);
+            }
+        })
     }
 
     fn capture(session: &OwnedObjectPath) -> Active {
@@ -3011,5 +3146,168 @@ mod tests {
                 .unwrap();
         }
         client.join().unwrap().unwrap();
+    }
+
+    /// A capture that ends with keys and buttons still held has to let go of
+    /// them in the peer, before it is told to stop emulating.
+    ///
+    /// The peer's own input state is the one that stays latched: the press went
+    /// out over EI, and `stop_emulating` only marks the end of a sequence. The
+    /// protocol's own note is that "a client should send the corresponding
+    /// events before stop_emulating to avoid any ambiguity", so a capture that
+    /// ends mid-chord — the barrier crossed back through, `Ctrl+Alt+Escape`, the
+    /// session being suspended — otherwise leaves the remote session convinced
+    /// Ctrl is down and repeating it into whatever has focus there.
+    #[test]
+    fn a_capture_that_ends_mid_chord_releases_its_keys_over_ei() {
+        let (peer_stream, our_stream) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let received: PeerEvents = Arc::new(Mutex::new(Vec::new()));
+        let peer = ei_peer(peer_stream, Arc::clone(&received));
+
+        let (mut event_loop, mut state) = dispatchable_state();
+        let session = test_session();
+        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
+            .sessions
+            .insert(
+                session.clone(),
+                Session {
+                    generation: 1,
+                    app_id: "org.example.App".into(),
+                    started: true,
+                    capabilities: SUPPORTED_CAPABILITIES,
+                    enabled: true,
+                    eis: true,
+                    barriers: Vec::new(),
+                },
+            );
+        state.connect_input_capture_eis(session.clone(), 1, our_stream, SUPPORTED_CAPABILITIES);
+
+        // Nothing can be captured until the peer has bound its devices and
+        // acknowledged them; that conversation only moves on dispatch.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state
+            .input_capture_connections
+            .live
+            .get(&session)
+            .is_none_or(|live| live.ready.len() < 2)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the peer never bound its devices"
+            );
+            event_loop
+                .dispatch(std::time::Duration::from_millis(20), &mut state)
+                .expect("dispatch");
+        }
+
+        assert!(state.activate_input_capture(session.clone(), 1, (10.0, 10.0).into(), None));
+        // A chord typed into the capture: a modifier and a button, both still
+        // down when the session ends.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Pressed)),
+            CaptureRoute::Intercepted
+        );
+        assert_eq!(
+            state.intercept_input_capture(&button_event(BTN_LEFT, ButtonState::Pressed)),
+            CaptureRoute::Intercepted
+        );
+        {
+            let active = state
+                .input_capture_connections
+                .active
+                .as_ref()
+                .expect("active");
+            assert!(active.captured_keys.contains(&LEFT_CTRL));
+            assert!(active.captured_buttons.contains(&BTN_LEFT));
+        }
+
+        state.deactivate_input_capture();
+        assert!(state.input_capture_connections.active.is_none());
+
+        // Everything the fix sends is written before `stop_emulating`, so once
+        // the peer has seen the stop it has seen the releases as well.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stop = loop {
+            if let Some(index) = received
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|event| matches!(event, reis::event::EiEvent::DeviceStopEmulating(_)))
+            {
+                break index;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the peer was never told the capture stopped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let received = received.lock().unwrap();
+        let before_stop = &received[..stop];
+
+        let position =
+            |wanted: &dyn Fn(&reis::event::EiEvent) -> bool| before_stop.iter().position(wanted);
+        let pressed = position(&|event| {
+            matches!(
+                event,
+                reis::event::EiEvent::KeyboardKey(key)
+                    if key.key == LEFT_CTRL && key.state == eis::keyboard::KeyState::Press
+            )
+        })
+        .expect("the peer was sent the Ctrl press");
+        let released = position(&|event| {
+            matches!(
+                event,
+                reis::event::EiEvent::KeyboardKey(key)
+                    if key.key == LEFT_CTRL && key.state == eis::keyboard::KeyState::Released
+            )
+        })
+        .expect("the peer was sent the release of the key the capture held");
+        assert!(
+            pressed < released,
+            "the release follows the press it closes"
+        );
+        let button_pressed = position(&|event| {
+            matches!(
+                event,
+                reis::event::EiEvent::Button(button)
+                    if button.button == BTN_LEFT && button.state == eis::button::ButtonState::Press
+            )
+        })
+        .expect("the peer was sent the button press");
+        let button_released = position(&|event| {
+            matches!(
+                event,
+                reis::event::EiEvent::Button(button)
+                    if button.button == BTN_LEFT
+                        && button.state == eis::button::ButtonState::Released
+            )
+        })
+        .expect("the peer was sent the release of the button the capture held");
+        assert!(button_pressed < button_released);
+
+        // And its idea of the modifiers is brought up to date first: the peer
+        // was holding the capture's Ctrl, and the last word it gets about
+        // modifiers before the stop has nothing depressed.
+        assert!(
+            before_stop.iter().any(
+                |event| matches!(event, reis::event::EiEvent::KeyboardModifiers(mods) if mods.depressed != 0)
+            ),
+            "the peer was holding the capture's Ctrl"
+        );
+        let last = before_stop.iter().rev().find_map(|event| match event {
+            reis::event::EiEvent::KeyboardModifiers(mods) => Some(mods.depressed),
+            _ => None,
+        });
+        assert_eq!(
+            last,
+            Some(0),
+            "the peer is told no modifier is depressed before it stops emulating"
+        );
+
+        drop(received);
+        drop(state);
+        drop(event_loop);
+        peer.join().expect("peer thread");
     }
 }
