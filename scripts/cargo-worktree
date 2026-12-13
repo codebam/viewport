@@ -19,6 +19,15 @@
 # The target directory is this checkout's `target/`, which `.gitignore`
 # already covers. An inherited CARGO_TARGET_DIR outside this checkout is
 # refused rather than followed, because following it is the failure above.
+# A `--target-dir` on the command line is refused on the same terms: cargo
+# gives the flag precedence over the CARGO_TARGET_DIR exported below, so
+# checking only the environment left that path open. The flag is only
+# recognized before a `--` separator; after one it belongs to the test
+# binary (or `cargo run`'s program), not to cargo. A value is also taken
+# from `--config build.target-dir=...` in either `--config=...` or
+# `--config ...` form, plain or quoted, reported once on stderr and
+# refused only when it points outside: a `--config` override would change
+# the effective target directory without the export below noticing.
 # CARGO_WORKTREE_ALLOW_SHARED=1 runs anyway.
 
 set -euo pipefail
@@ -50,6 +59,170 @@ MSG
             fi
             ;;
     esac
+fi
+
+# A --target-dir on the command line overrides the export below, so it
+# needs the same check. Cargo defines it on the build subcommands only,
+# after the subcommand; a global --target-dir is rejected by cargo itself.
+# Scan only up to a literal -- separator: past one, --target-dir belongs
+# to the test binary (cargo test -- ...) or to the program cargo run
+# launches, not to cargo. Cargo options that take a value (--config,
+# --color, ...) are skipped with their value so a value that happens to
+# read --target-dir is not mistaken for the flag; options with an
+# optional value (--bin, --test, ...) are not skipped, because cargo
+# only takes their value in = form.
+if [ "${CARGO_WORKTREE_ALLOW_SHARED:-0}" != 1 ]; then
+    prev=""
+    for arg in "$@"; do
+        if [ "$arg" = "--" ]; then
+            break
+        fi
+        case "$prev" in
+            --config | --color | --explain | -C | -Z)
+                prev=""
+                continue
+                ;;
+        esac
+        case "$arg" in
+            --target-dir=*)
+                val=${arg#--target-dir=}
+                if [ -z "$val" ]; then
+                    cat >&2 <<MSG
+cargo-worktree: --target-dir with an empty value.
+An empty target directory is not this checkout's target/; a shared
+directory would let this checkout run and report another checkout's test
+binaries as its own (docs/worktrees.md). Refusing.
+
+  use this checkout's directory:  --target-dir $want
+  or drop the flag:               (this script sets CARGO_TARGET_DIR=$want)
+  or override deliberately:       CARGO_WORKTREE_ALLOW_SHARED=1
+MSG
+                    exit 2
+                fi
+                got=$(realpath -m -- "$val")
+                case "$got" in
+                    "$root" | "$root"/*) ;;
+                    *)
+                        cat >&2 <<MSG
+cargo-worktree: --target-dir=$val is outside this checkout.
+Cargo gives one crate in two checkouts the same artifact name, so a shared
+target directory lets this checkout run and report another checkout's test
+binaries as its own (docs/worktrees.md). The flag overrides the
+CARGO_TARGET_DIR this script exports, so it is refused on the same terms.
+
+  use this checkout's directory:  --target-dir=$want
+  or drop the flag:               (this script sets CARGO_TARGET_DIR=$want)
+  or override deliberately:       CARGO_WORKTREE_ALLOW_SHARED=1
+MSG
+                        exit 2
+                        ;;
+                esac
+                ;;
+        esac
+        if [ "$prev" = "--target-dir" ]; then
+            got=$(realpath -m -- "$arg")
+            case "$got" in
+                "$root" | "$root"/*) ;;
+                *)
+                    cat >&2 <<MSG
+cargo-worktree: --target-dir $arg is outside this checkout.
+Cargo gives one crate in two checkouts the same artifact name, so a shared
+target directory lets this checkout run and report another checkout's test
+binaries as its own (docs/worktrees.md). The flag overrides the
+CARGO_TARGET_DIR this script exports, so it is refused on the same terms.
+
+  use this checkout's directory:  --target-dir $want
+  or drop the flag:               (this script sets CARGO_TARGET_DIR=$want)
+  or override deliberately:       CARGO_WORKTREE_ALLOW_SHARED=1
+MSG
+                    exit 2
+                    ;;
+            esac
+            prev=""
+            continue
+        fi
+        if [ "$arg" = "--target-dir" ]; then
+            prev="--target-dir"
+        else
+            case "$arg" in
+                --config | --color | --explain | -C | -Z) prev="$arg" ;;
+                *) prev="" ;;
+            esac
+        fi
+    done
+fi
+
+# --config build.target-dir=... can also move the target directory past
+# the exported CARGO_TARGET_DIR. Cargo precedence: env beats --config,
+# and --target-dir beats both (verified with cargo 1.99), so a --config
+# target-dir only takes effect when neither is set -- which is why this
+# is only reported once on stderr and refused only outside this checkout,
+# rather than rejected outright like the flag.
+if [ "${CARGO_WORKTREE_ALLOW_SHARED:-0}" != 1 ]; then
+    prev=""
+    for arg in "$@"; do
+        if [ "$arg" = "--" ]; then
+            break
+        fi
+        case "$prev" in
+            --color | --explain | -C | -Z)
+                prev=""
+                continue
+                ;;
+        esac
+        cval=""
+        case "$arg" in
+            --config=*) cval=${arg#--config=} ;;
+        esac
+        if [ "$prev" = "--config" ]; then
+            cval=$arg
+        fi
+        if [ -n "$cval" ]; then
+            # The value cargo parses is the part after '='; surrounding
+            # quotes belong to the TOML-ish syntax, not to the path, so
+            # trim them from the extracted directory rather than from the
+            # whole --config argument (a path like '/tmp/cfg' would
+            # otherwise be seen with its quotes still attached).
+            case "$cval" in
+                build.target-dir=*)
+                    val=${cval#build.target-dir=}
+                    case "$val" in
+                        \"*\") val=${val#\"}; val=${val%\"} ;;
+                        \'*\') val=${val#\'}; val=${val%\'} ;;
+                    esac
+                    got=$(realpath -m -- "$val")
+                    case "$got" in
+                        "$root" | "$root"/*)
+                            echo "cargo-worktree: note: --config build.target-dir=$val is inside this checkout; CARGO_TARGET_DIR=$want still wins under cargo precedence (env > --config)." >&2
+                            ;;
+                        *)
+                            cat >&2 <<MSG
+cargo-worktree: --config build.target-dir=$val is outside this checkout.
+Cargo gives one crate in two checkouts the same artifact name, so a shared
+target directory lets this checkout run and report another checkout's test
+binaries as its own (docs/worktrees.md). CARGO_TARGET_DIR beats --config
+under cargo precedence, so this only takes effect when neither the
+environment nor --target-dir is set -- but it is refused on the same terms.
+
+  use this checkout's directory:  CARGO_TARGET_DIR=$want
+  or drop the --config:           (this script sets CARGO_TARGET_DIR=$want)
+  or override deliberately:       CARGO_WORKTREE_ALLOW_SHARED=1
+MSG
+                            exit 2
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
+        if [ "$arg" = "--config" ]; then
+            prev="--config"
+        else
+            case "$arg" in
+                --color | --explain | -C | -Z) prev="$arg" ;;
+                *) prev="" ;;
+            esac
+        fi
+    done
 fi
 
 export CARGO_TARGET_DIR="$want"
