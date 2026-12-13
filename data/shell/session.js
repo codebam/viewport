@@ -126,9 +126,25 @@ const MAX_SAVE_FRAME_BYTES = (1 << 20) - (4 << 10);
  * therefore a parser for untrusted data — a tree deeper than any layout this
  * shell makes or wider than any desktop has is malformed or hostile, and
  * recursing into it until the page dies is the failure this file must not
- * have. */
-const MAX_SESSION_DEPTH = 64;
+ * have.
+ *
+ * Depth is not a second, independent cap: it is derived from the node
+ * budget. A nest of any shape holds depth <= nodes - 1, because every level
+ * on the path to a leaf is a node — so the deepest tree the budget allows
+ * is 9999 levels, and `MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1` is
+ * exactly that bound. It has to be: spiral and bsp build a right-leaning
+ * nest whose depth is N-1 for N windows (dynamic.js `nest`), so an
+ * independent depth cap of 64 truncated every such workspace past 64
+ * windows on restore, silently losing the tail. The node budget alone is
+ * what keeps the walk finite — a chain deeper than the budget spends it
+ * on the way down and comes back as nothing — and `reviveNode` walks with
+ * an explicit stack rather than recursion, so a tree the budget allows
+ * cannot overflow the call stack on the way back up either. (What stops a
+ * hostile file at the door is unchanged: a document nested past the
+ * engine's JSON.parse stack throws there, where `restoreSessionImpl`
+ * already catches it.) */
 const MAX_SESSION_NODES = 10000;
+const MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1;
 const MAX_SESSION_WEIGHT = 1000000;
 
 /* A saved number only becomes layout state if it is a finite number; NaN and
@@ -250,58 +266,121 @@ function flushSessionSave() {
 
 /* Rebuild the tree from a saved one, as slots waiting to be claimed.
  *
- * What comes in is data from a file, not a tree this shell just made. `depth`
- * and `budget` bound the walk so a hostile or corrupt file cannot recurse the
- * page to death or build a tree no renderer can finish, and every number is
- * checked before it becomes layout state. */
-function reviveNode(node, depth = 0, budget = { nodes: 0 }) {
-  if (!node || typeof node !== 'object' || Array.isArray(node)
-      || depth > MAX_SESSION_DEPTH || budget.nodes >= MAX_SESSION_NODES) {
-    return null;
-  }
-  budget.nodes += 1;
+ * What comes in is data from a file, not a tree this shell just made.
+ * `budget` bounds the walk so a hostile or corrupt file cannot build a tree
+ * no renderer can finish, and every number is checked before it becomes
+ * layout state.
+ *
+ * The walk is iterative, on an explicit stack, rather than recursive. Depth
+ * is derived from the node budget (see `MAX_SESSION_DEPTH` above), so a
+ * nest the budget allows can run to 9999 levels — past the call stack a
+ * recursive walk would need to come back up. Each stack frame carries the
+ * incoming node, the split being built for it, and the split frame it
+ * belongs to, so children are revived in file order and attached to their
+ * parent exactly as the recursion attached them: a child that comes back
+ * null, or as a split left empty, is dropped, and `active` is clamped once
+ * the real children are known.
+ *
+ * Counting is the recursion's, moved to the visit: a node is charged when
+ * it is first seen, a node the budget refuses (or one past the derived
+ * depth) is never descended into, and a split's remaining children are
+ * skipped once the budget is spent, exactly as the `break` in the loop
+ * did. */
+function reviveNode(root, budget = { nodes: 0 }) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
 
-  const weight = safeSessionWeight(node.weight);
+  let revivedRoot = null;
+  /* One frame per node on the current path. `split` is the node being
+   * built for a split (null until the visit creates it, and for leaves);
+   * `todo` is the parent frame holding the list this subtree's result
+   * belongs in, or null for the root. */
+  const rootFrame = { node: root, depth: 0, split: null, todo: null,
+    entered: false, active: 0, next: 0 };
+  const stack = [rootFrame];
 
-  if (node.type === 'leaf') {
-    const leaf = newLeaf(nextSlotId--);
-    if (typeof node.app === 'string') leaf.app = node.app;
-    if (typeof node.tag === 'string' && node.tag) leaf.tag = node.tag;
-    leaf.weight = weight;
-    const width = safeSessionColumnWidth(node.width);
-    if (width !== null) leaf.width = width;
-    const pseudo = safePseudoDimensions(node.pseudotile);
-    if (pseudo) leaf.pseudotile = pseudo;
-    slotsPending++;
-    return leaf;
-  }
-
-  /* Anything that is neither a leaf nor a split was not written by this
-     shell; it is dropped instead of being read as a split by default. */
-  if (node.type !== 'split') return null;
-
-  const split = newSplit(node.dir === 'vertical' ? 'vertical' : 'horizontal');
-  split.layout = typeof node.layout === 'string' ? node.layout : 'split';
-  split.weight = weight;
-  const active = Number.isInteger(node.active) && node.active >= 0 ? node.active : 0;
-
-  split.children = [];
-  if (Array.isArray(node.children)) {
-    for (const child of node.children) {
-      if (budget.nodes >= MAX_SESSION_NODES) break;
-      const revived = reviveNode(child, depth + 1, budget);
-      if (!revived) continue;
-      /* A split with no children is a tree nothing can walk: it has no leaf to
-         focus, so a hand-edited or truncated session file that contains one
-         crashed the scrolling layout's firstOf/gestureSettle. */
-      if (revived.type === 'split' && revived.children.length === 0) continue;
-      split.children.push(revived);
+  /* A finished subtree joins its parent's children — or, at the root,
+   * becomes the result. An empty split joins nothing: a split with no
+   * children is a tree nothing can walk, it has no leaf to focus, so a
+   * hand-edited or truncated session file that contains one crashed the
+   * scrolling layout's firstOf/gestureSettle. */
+  const attach = (todo, revived) => {
+    if (!todo) {
+      /* An empty root earns no workspace: the caller leaves the workspace
+       * unset and `workspaceRoot` builds the usual empty one. */
+      if (revived.type === 'split' && revived.children.length === 0) return;
+      revivedRoot = revived;
+      return;
     }
+    if (revived.type === 'split' && revived.children.length === 0) return;
+    todo.split.children.push(revived);
+  };
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const { node } = frame;
+
+    if (frame.split === null && !frame.entered) {
+      frame.entered = true;
+      if (frame.depth > MAX_SESSION_DEPTH || budget.nodes >= MAX_SESSION_NODES) {
+        stack.pop();
+        continue;
+      }
+      budget.nodes += 1;
+
+      const weight = safeSessionWeight(node.weight);
+
+      if (node.type === 'leaf') {
+        const leaf = newLeaf(nextSlotId--);
+        if (typeof node.app === 'string') leaf.app = node.app;
+        if (typeof node.tag === 'string' && node.tag) leaf.tag = node.tag;
+        leaf.weight = weight;
+        const width = safeSessionColumnWidth(node.width);
+        if (width !== null) leaf.width = width;
+        const pseudo = safePseudoDimensions(node.pseudotile);
+        if (pseudo) leaf.pseudotile = pseudo;
+        slotsPending++;
+        stack.pop();
+        attach(frame.todo, leaf);
+        continue;
+      }
+
+      /* Anything that is neither a leaf nor a split was not written by this
+         shell; it is dropped instead of being read as a split by default. */
+      if (node.type !== 'split') {
+        stack.pop();
+        continue;
+      }
+
+      const split = newSplit(node.dir === 'vertical' ? 'vertical' : 'horizontal');
+      split.layout = typeof node.layout === 'string' ? node.layout : 'split';
+      split.weight = weight;
+      frame.split = split;
+      frame.active = Number.isInteger(node.active) && node.active >= 0 ? node.active : 0;
+      frame.next = 0;
+    }
+
+    /* Descend into children in file order, one frame at a time. A split
+     * with no children array has none to descend into and finishes empty;
+     * its parent drops it. */
+    const children = Array.isArray(frame.node.children) ? frame.node.children : [];
+    if (frame.next < children.length && budget.nodes < MAX_SESSION_NODES) {
+      const child = children[frame.next++];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        stack.push({ node: child, depth: frame.depth + 1, split: null,
+          todo: frame, entered: false, active: 0, next: 0 });
+      }
+      continue;
+    }
+
+    /* `active` is an index into the children; a stale one is clamped rather
+     * than left to make whichever child is picked undefined. */
+    const split = frame.split;
+    split.active = Math.min(frame.active, Math.max(0, split.children.length - 1));
+    stack.pop();
+    attach(frame.todo, split);
   }
-  /* `active` is an index into the children; a stale one is clamped rather
-     than left to make whichever child is picked undefined. */
-  split.active = Math.min(active, Math.max(0, split.children.length - 1));
-  return split;
+
+  return revivedRoot;
 }
 
 function restoreSession(text) {
@@ -364,7 +443,7 @@ function restoreSessionImpl(text) {
        leaf. Restoring that put a leaf where a split was assumed, and the shell
        threw on the next window opened there — a crash on startup, which is
        when nothing is left to recover it. */
-    let revived = reviveNode(tree, 0, budget);
+    let revived = reviveNode(tree, budget);
     if (revived && revived.type !== 'split') {
       const root = newSplit('horizontal');
       root.children = [revived];

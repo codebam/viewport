@@ -25,6 +25,15 @@ to summarise rather than to duplicate.
   discover nothing had changed; the last build is now keyed on its whole
   input, the aspect memo keeps the pair it last returned, and the shape
   comparison still decides adoption, so divider-drag weights survive.
+- A spiral or bsp workspace with more than 64 windows lost its tail on
+  restart. Both arrangements build a right-leaning nest whose depth is
+  N−1 for N windows, but the session restore capped tree depth at an
+  independent 64, so `reviveNode` dropped everything past it and the
+  windows beyond simply never came back. The depth bound is now derived
+  from the node budget (`MAX_SESSION_DEPTH = MAX_SESSION_NODES − 1`:
+  depth can never exceed nodes − 1), which refuses nothing the budget
+  would have allowed, and the walk is iterative so a nest the budget
+  allows deep cannot overflow the call stack on the way back up.
 - `VIEWPORT_SHELL_INSPECTOR` now requires exactly `1` to enable the inspector.
   The check was presence-only, so `0`, empty, or any other value opened
   Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector
