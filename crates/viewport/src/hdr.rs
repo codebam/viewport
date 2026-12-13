@@ -40,7 +40,10 @@
 // and every client and the shell are told the same, so the state has to be the
 // one the connector actually states.
 
-use smithay::reexports::drm::control::{connector, property, Device as ControlDevice};
+use smithay::reexports::drm::control::atomic::AtomicModeReq;
+use smithay::reexports::drm::control::{
+    connector, property, AtomicCommitFlags, Device as ControlDevice,
+};
 use viewport_vulkan::color::{Description, Primaries, TransferFunction};
 
 /// What an output driven in HDR is drawn in: BT.2020 primaries and the PQ
@@ -408,34 +411,139 @@ fn find_property(
     None
 }
 
-/// The value of an enum property by the name of its variant.
+/// A connector property, as the decisions in this file read one.
 ///
-/// Enum values are not fixed across drivers, so the name is what has to be
-/// matched — hardcoding a number works on one kernel and picks something else
-/// on the next.
-fn enum_value(
-    device: &impl ControlDevice,
+/// `find_property` hands back the driver's `ValueType`, whose enum contents
+/// only an ioctl can build (`EnumValues`' fields belong to the drm crate), so
+/// the variants are named once, here, and everything above works on names and
+/// handles. That is also what lets the decisions below run against a fixture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Prop {
+    /// The property's own handle, which a commit names.
     handle: property::Handle,
-    want: &str,
-) -> Option<property::RawValue> {
-    let info = device.get_property(handle).ok()?;
-    let property::ValueType::Enum(values) = info.value_type() else {
-        return None;
-    };
-    let (raw, named) = values.values();
-    raw.iter()
-        .zip(named.iter())
-        .find(|(_, entry)| entry.name().to_str().map(|n| n == want).unwrap_or(false))
-        .map(|(value, _)| *value)
+    /// Its value as the connector holds it now.
+    value: property::RawValue,
+    /// Name and value of each variant, for an enum property. Empty for any
+    /// other type, whose values are not a choice between names.
+    variants: Vec<(String, property::RawValue)>,
+}
+
+impl Prop {
+    /// The value of the variant with this name, or `None` when the property
+    /// does not offer it.
+    ///
+    /// Enum values are not fixed across drivers, so the name is what has to be
+    /// matched — hardcoding a number works on one kernel and picks something
+    /// else on the next.
+    fn variant(&self, want: &str) -> Option<property::RawValue> {
+        self.variants
+            .iter()
+            .find(|(name, _)| name == want)
+            .map(|(_, value)| *value)
+    }
+}
+
+/// Everything these decisions ask of the card a connector is on.
+///
+/// Split out because a `ControlDevice` cannot stand in for a card: `Info` and
+/// `EnumValues` are built by the drm crate from an ioctl and by nothing else,
+/// so the connector path — what a display offers, what is committed, what is
+/// read back — had no way to run where the tests could see it. `Connector` is
+/// the card in the compositor; the tests' `Fixture` is the same interface with
+/// no kernel behind it.
+trait Card {
+    /// A connector property by name, as it stands now.
+    fn property(&self, name: &str) -> Option<Prop>;
+
+    /// Create the blob holding a frame, and hand back its id.
+    fn create_blob(&self, frame: &[u8; FRAME_BYTES]) -> anyhow::Result<u64>;
+
+    /// The bytes behind a blob the connector holds.
+    fn blob(&self, id: property::RawValue) -> anyhow::Result<Vec<u8>>;
+
+    /// Destroy a blob this file created.
+    fn destroy_blob(&self, id: u64);
+
+    /// Commit these property assignments under these flags.
+    fn commit(
+        &self,
+        flags: AtomicCommitFlags,
+        assignments: &[(property::Handle, property::RawValue)],
+    ) -> anyhow::Result<()>;
+}
+
+/// The card in the compositor, through one of its connectors.
+struct Connector<'a, D> {
+    device: &'a D,
+    connector: connector::Handle,
+}
+
+impl<D: ControlDevice> Card for Connector<'_, D> {
+    fn property(&self, name: &str) -> Option<Prop> {
+        let (handle, value_type, value) = find_property(self.device, self.connector, name)?;
+        let mut variants = Vec::new();
+        if let property::ValueType::Enum(values) = value_type {
+            let (raw, named) = values.values();
+            variants.extend(raw.iter().zip(named.iter()).filter_map(|(value, entry)| {
+                entry
+                    .name()
+                    .to_str()
+                    .ok()
+                    .map(|name| (name.to_owned(), *value))
+            }));
+        }
+        Some(Prop {
+            handle,
+            value,
+            variants,
+        })
+    }
+
+    fn create_blob(&self, frame: &[u8; FRAME_BYTES]) -> anyhow::Result<u64> {
+        match self.device.create_property_blob(frame) {
+            Ok(property::Value::Blob(id)) => Ok(id),
+            Ok(_) => anyhow::bail!("the kernel returned something that is not a blob"),
+            Err(e) => anyhow::bail!("creating the HDR metadata blob: {e}"),
+        }
+    }
+
+    fn blob(&self, id: property::RawValue) -> anyhow::Result<Vec<u8>> {
+        self.device
+            .get_property_blob(id)
+            .map_err(|e| anyhow::anyhow!("reading the HDR metadata back: {e}"))
+    }
+
+    fn destroy_blob(&self, id: u64) {
+        // The blob is the kernel's now if the commit landed, and ours to drop if
+        // it did not; destroying it after a successful commit is correct either
+        // way, because the kernel holds its own reference.
+        let _ = self.device.destroy_property_blob(id);
+    }
+
+    fn commit(
+        &self,
+        flags: AtomicCommitFlags,
+        assignments: &[(property::Handle, property::RawValue)],
+    ) -> anyhow::Result<()> {
+        let mut request = AtomicModeReq::new();
+        for (property, value) in assignments {
+            request.add_raw_property(self.connector.into(), *property, *value);
+        }
+        // The reason is named by the caller, which knows whether HDR was being
+        // entered or left; this only carries the kernel's refusal.
+        self.device
+            .atomic_commit(flags, request)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
 }
 
 /// The connector's state as the kernel holds it now, rather than as it was
 /// asked to be.
 struct Current {
-    /// The `Colorspace` property, so a variant's value can be resolved against
-    /// the same driver that resolved the one that was written.
-    colorspace_handle: property::Handle,
-    colorspace: property::RawValue,
+    /// The `Colorspace` property as the connector states it, variants and all,
+    /// so a variant's value is resolved against the same driver that resolved
+    /// the one that was written.
+    colorspace: Prop,
     /// The `HDR_OUTPUT_METADATA` slot: zero cleared, anything else a blob.
     metadata: property::RawValue,
     /// The bytes behind it, or `None` when the slot is cleared or could not be
@@ -443,7 +551,7 @@ struct Current {
     frame: Option<Vec<u8>>,
 }
 
-/// Read the two connector properties back from the kernel.
+/// Read the two connector properties back from the card.
 ///
 /// Both have to be there: without them the connector cannot state either half
 /// of an HDR switch, and a state it cannot state is one this compositor must
@@ -451,30 +559,24 @@ struct Current {
 /// because the difference between a connector that says SDR and one that says
 /// nothing is the difference between a screen a person can fix and one that is
 /// lying to everything downstream.
-fn read_back(device: &impl ControlDevice, connector: connector::Handle) -> anyhow::Result<Current> {
-    let Some((colorspace_handle, _, colorspace)) = find_property(device, connector, "Colorspace")
-    else {
+fn read_back(card: &impl Card) -> anyhow::Result<Current> {
+    let Some(colorspace) = card.property("Colorspace") else {
         anyhow::bail!("the connector no longer lists a Colorspace property");
     };
-    let Some((_, _, metadata)) = find_property(device, connector, "HDR_OUTPUT_METADATA") else {
+    let Some(metadata) = card.property("HDR_OUTPUT_METADATA") else {
         anyhow::bail!("the connector no longer lists an HDR_OUTPUT_METADATA property");
     };
     // Zero is the cleared slot; anything else is a blob the connector holds.
     // Reading it is what turns "a blob is set" into "the frame it states",
     // which is the only form a driver's own bytes can be compared in.
-    let frame = if metadata == 0 {
+    let frame = if metadata.value == 0 {
         None
     } else {
-        Some(
-            device
-                .get_property_blob(metadata)
-                .map_err(|e| anyhow::anyhow!("reading the HDR metadata back: {e}"))?,
-        )
+        Some(card.blob(metadata.value)?)
     };
     Ok(Current {
-        colorspace_handle,
         colorspace,
-        metadata,
+        metadata: metadata.value,
         frame,
     })
 }
@@ -537,13 +639,18 @@ fn committed_mismatch(
 /// compositor sets, and a display that was never in HDR may well name its own
 /// default colorspace rather than `Default`.
 pub fn states(device: &impl ControlDevice, connector: connector::Handle, enabled: bool) -> bool {
-    let Ok(now) = read_back(device, connector) else {
+    states_on(&Connector { device, connector }, enabled)
+}
+
+/// `states`, against whatever answers for the card.
+fn states_on(card: &impl Card, enabled: bool) -> bool {
+    let Ok(now) = read_back(card) else {
         return false;
     };
     if !enabled {
         return now.metadata == 0;
     }
-    let Some(want) = enum_value(device, now.colorspace_handle, "BT2020_RGB") else {
+    let Some(want) = now.colorspace.variant("BT2020_RGB") else {
         return false;
     };
     let Some(frame) = hdr_metadata_bytes() else {
@@ -551,7 +658,7 @@ pub fn states(device: &impl ControlDevice, connector: connector::Handle, enabled
     };
     committed_mismatch(
         want,
-        now.colorspace,
+        now.colorspace.value,
         Some(frame),
         now.metadata,
         now.frame.as_deref(),
@@ -565,16 +672,19 @@ pub fn states(device: &impl ControlDevice, connector: connector::Handle, enabled
 /// `HDR_OUTPUT_METADATA` would take the primaries and none of the curve, which
 /// is worse than staying in SDR.
 pub fn capable(device: &impl ControlDevice, connector: connector::Handle) -> bool {
-    let colorspace = find_property(device, connector, "Colorspace");
-    let metadata = find_property(device, connector, "HDR_OUTPUT_METADATA");
-    let Some((handle, _, _)) = colorspace else {
+    capable_on(&Connector { device, connector })
+}
+
+/// `capable`, against whatever answers for the card.
+fn capable_on(card: &impl Card) -> bool {
+    let Some(colorspace) = card.property("Colorspace") else {
         return false;
     };
-    if metadata.is_none() {
+    if card.property("HDR_OUTPUT_METADATA").is_none() {
         return false;
     }
     // And it has to offer the BT.2020 variant, not merely have the property.
-    enum_value(device, handle, "BT2020_RGB").is_some()
+    colorspace.variant("BT2020_RGB").is_some()
 }
 
 /// Whether this connector is in HDR now: its `Colorspace` names the BT.2020
@@ -591,10 +701,17 @@ pub fn capable(device: &impl ControlDevice, connector: connector::Handle) -> boo
 /// `false` when the property cannot be read, which is the answer that leaves
 /// the panel alone: an unknown state is not one to switch out of blindly.
 pub fn enabled(device: &impl ControlDevice, connector: connector::Handle) -> bool {
-    let Some((handle, _, value)) = find_property(device, connector, "Colorspace") else {
+    enabled_on(&Connector { device, connector })
+}
+
+/// `enabled`, against whatever answers for the card.
+fn enabled_on(card: &impl Card) -> bool {
+    let Some(colorspace) = card.property("Colorspace") else {
         return false;
     };
-    enum_value(device, handle, "BT2020_RGB").is_some_and(|hdr| value == hdr)
+    colorspace
+        .variant("BT2020_RGB")
+        .is_some_and(|hdr| colorspace.value == hdr)
 }
 
 /// The colorspace to name and the frame to send for a request to be in or out
@@ -615,9 +732,9 @@ fn request(
     }
 }
 
-/// What `properties` hands back: the property handles, the values that go with
-/// them — the metadata slot still zero, for the caller's blob — and the frame to
-/// place in that blob, or `None` to leave it cleared.
+/// What `properties_on` hands back: the property handles, the values that go
+/// with them — the metadata slot still zero, for the caller's blob — and the
+/// frame to place in that blob, or `None` to leave it cleared.
 type Request = (
     Vec<property::Handle>,
     Vec<property::RawValue>,
@@ -630,14 +747,11 @@ type Request = (
 /// caller can put them in the same atomic commit as everything else — and so
 /// this is testable without a display. The frame that belongs in the metadata
 /// slot comes back with them: the caller creates the blob for it, or leaves the
-/// slot cleared when there is no frame.
-pub fn properties(
-    device: &impl ControlDevice,
-    connector: connector::Handle,
-    enabled: bool,
-) -> Option<Request> {
-    let (colorspace, _, _) = find_property(device, connector, "Colorspace")?;
-    let (metadata, _, _) = find_property(device, connector, "HDR_OUTPUT_METADATA")?;
+/// slot cleared when there is no frame. Against whatever answers for the card,
+/// which is what the tests drive.
+fn properties_on(card: &impl Card, enabled: bool) -> Option<Request> {
+    let colorspace = card.property("Colorspace")?;
+    let metadata = card.property("HDR_OUTPUT_METADATA")?;
 
     // Leaving HDR names the default rather than sRGB: that hands the output
     // back to whatever its default is, which is not necessarily sRGB and is
@@ -645,9 +759,13 @@ pub fn properties(
     // either — the metadata slot is cleared — so none is built.
     let frame = if enabled { hdr_metadata_bytes() } else { None };
     let (want, frame) = request(enabled, frame);
-    let colorspace_value = enum_value(device, colorspace, want)?;
+    let colorspace_value = colorspace.variant(want)?;
 
-    Some((vec![colorspace, metadata], vec![colorspace_value, 0], frame))
+    Some((
+        vec![colorspace.handle, metadata.handle],
+        vec![colorspace_value, 0],
+        frame,
+    ))
 }
 
 /// Switch a connector into or out of HDR.
@@ -662,10 +780,16 @@ pub fn set(
     connector: connector::Handle,
     enabled: bool,
 ) -> anyhow::Result<()> {
-    use smithay::reexports::drm::control::atomic::AtomicModeReq;
-    use smithay::reexports::drm::control::AtomicCommitFlags;
+    set_on(&Connector { device, connector }, enabled)
+}
 
-    let Some((handles, values, frame)) = properties(device, connector, enabled) else {
+/// `set`, against whatever answers for the card.
+///
+/// Both commits, the blob's lifetime and the read-back are here rather than
+/// behind the device, so what a switch actually does is exercised by the tests
+/// instead of only being checked against the source.
+fn set_on(card: &impl Card, enabled: bool) -> anyhow::Result<()> {
+    let Some((handles, values, frame)) = properties_on(card, enabled) else {
         anyhow::bail!("this display has no Colorspace or HDR_OUTPUT_METADATA property");
     };
 
@@ -683,26 +807,20 @@ pub fn set(
 
     // Zero clears the metadata, which is what leaving HDR wants.
     let blob = match frame {
-        Some(bytes) => match device.create_property_blob(&bytes) {
-            Ok(property::Value::Blob(id)) => Some(id),
-            Ok(_) => anyhow::bail!("the kernel returned something that is not a blob"),
-            Err(e) => anyhow::bail!("creating the HDR metadata blob: {e}"),
-        },
+        Some(bytes) => Some(card.create_blob(&bytes)?),
         None => None,
     };
 
-    let mut request = AtomicModeReq::new();
-    request.add_raw_property(connector.into(), handles[0], values[0]);
-    request.add_raw_property(connector.into(), handles[1], blob.unwrap_or(0));
+    let assignments = [(handles[0], values[0]), (handles[1], blob.unwrap_or(0))];
 
     // Tested first, and only committed if the test passed. A change the
     // hardware will not take must leave the monitor alone.
-    let result = device
-        .atomic_commit(
+    let result = card
+        .commit(
             AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
-            request.clone(),
+            &assignments,
         )
-        .and_then(|()| device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request));
+        .and_then(|()| card.commit(AtomicCommitFlags::ALLOW_MODESET, &assignments));
 
     // And then read back what the connector states. The return code says the
     // kernel took the request; it does not say the connector is holding it. A
@@ -712,10 +830,10 @@ pub fn set(
     // successful commit is read: a refused one leaves the connector showing
     // what it was showing, which is the state that is correct.
     let committed = match result {
-        Ok(()) => match read_back(device, connector) {
+        Ok(()) => match read_back(card) {
             Ok(now) => match committed_mismatch(
                 values[0],
-                now.colorspace,
+                now.colorspace.value,
                 frame,
                 now.metadata,
                 now.frame.as_deref(),
@@ -735,7 +853,7 @@ pub fn set(
     // it did not; destroying it after a successful commit is correct either
     // way, because the kernel holds its own reference.
     if let Some(id) = blob {
-        let _ = device.destroy_property_blob(id);
+        card.destroy_blob(id);
     }
 
     committed
@@ -1125,33 +1243,390 @@ mod tests {
         );
     }
 
-    /// `set` is the only place a display is programmed and it cannot run without
-    /// hardware, so the shape of the one function that has to read the connector
-    /// back is checked against the source, as the blank-path guard in
-    /// `output_controls` is. A commit's return code alone is the defect.
-    #[test]
-    fn set_reads_the_connector_back_before_reporting_success() {
-        let source = include_str!("hdr.rs");
-        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
-        let start = source.find("pub fn set(").expect("set in the source");
-        let body = &source[start..];
+    /// Which assignments a commit writes through to the connector — a kernel
+    /// writes all of them, and the variants are the drivers this file has to
+    /// survive: one that resolved `Colorspace` somewhere else, one that dropped
+    /// the blob, and one that took the request and wrote nothing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Writes {
+        All,
+        ColorspaceOnly,
+        MetadataOnly,
+        None,
+    }
 
-        let commit = body.find("atomic_commit").expect("set commits");
-        let read = body
-            .find("read_back(device, connector)")
-            .expect("set has to read the connector back");
-        assert!(read > commit, "the read-back has to follow the commit");
-        assert!(
-            body.contains("let committed = match result {"),
-            "and it is the commit's result that decides whether it is read"
+    /// One commit as it was handed to the card: the flags, and the property
+    /// assignments that went with them.
+    type RecordedCommit = (
+        AtomicCommitFlags,
+        Vec<(property::Handle, property::RawValue)>,
+    );
+
+    /// A connector that answers without a kernel.
+    ///
+    /// `property::Info` and the contents of an enum are built by the drm crate
+    /// from an ioctl and by nothing else, so there is no way to hand `find_property`
+    /// a fake — the whole connector path was unreachable from a test. This is
+    /// the other side of `Card`: the same three answers (`property`, blobs,
+    /// `commit`), held in memory, and a commit that writes through to the values
+    /// a read-back sees, as a kernel does.
+    struct Fixture {
+        properties: std::cell::RefCell<Vec<(String, Prop)>>,
+        /// The blobs a commit handed to the connector, by id. A destroyed blob
+        /// stays readable: the kernel holds its own reference, which is why
+        /// destroying it after the commit is safe.
+        blobs: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
+        commits: std::cell::RefCell<Vec<RecordedCommit>>,
+        created: std::cell::RefCell<Vec<u64>>,
+        destroyed: std::cell::RefCell<Vec<u64>>,
+        writes: std::cell::Cell<Writes>,
+        refuse: std::cell::Cell<bool>,
+    }
+
+    /// Handles are device-local numbers; these two only have to be distinct.
+    const COLORSPACE_HANDLE: u32 = 1;
+    const METADATA_HANDLE: u32 = 2;
+    const BT2020: property::RawValue = 11;
+    const DEFAULT: property::RawValue = 0;
+    /// The first blob a fixture creates, so a test can name the id a commit is
+    /// expected to carry without hunting for it.
+    const FIRST_BLOB: u64 = 7;
+
+    fn handle(raw: u32) -> property::Handle {
+        smithay::reexports::drm::control::from_u32(raw).expect("a non-zero handle")
+    }
+
+    impl Fixture {
+        /// A connector with both properties, `Colorspace` offering `named` and
+        /// sitting on `current`, and an empty metadata slot.
+        fn new(named: &[(&str, property::RawValue)], current: property::RawValue) -> Fixture {
+            Fixture {
+                properties: std::cell::RefCell::new(vec![
+                    (
+                        "Colorspace".to_owned(),
+                        Prop {
+                            handle: handle(COLORSPACE_HANDLE),
+                            value: current,
+                            variants: named
+                                .iter()
+                                .map(|(name, value)| ((*name).to_owned(), *value))
+                                .collect(),
+                        },
+                    ),
+                    (
+                        "HDR_OUTPUT_METADATA".to_owned(),
+                        Prop {
+                            handle: handle(METADATA_HANDLE),
+                            value: 0,
+                            variants: Vec::new(),
+                        },
+                    ),
+                ]),
+                blobs: std::cell::RefCell::new(Vec::new()),
+                commits: std::cell::RefCell::new(Vec::new()),
+                created: std::cell::RefCell::new(Vec::new()),
+                destroyed: std::cell::RefCell::new(Vec::new()),
+                writes: std::cell::Cell::new(Writes::All),
+                refuse: std::cell::Cell::new(false),
+            }
+        }
+
+        /// Without this property — the connector a display claims to be when the
+        /// kernel does not offer one half of the switch.
+        fn remove(&self, name: &str) {
+            self.properties.borrow_mut().retain(|(n, _)| n != name);
+        }
+
+        /// Put a value into a property the way a kernel or an earlier commit
+        /// would have.
+        fn set(&self, name: &str, value: property::RawValue) {
+            if let Some((_, prop)) = self
+                .properties
+                .borrow_mut()
+                .iter_mut()
+                .find(|(n, _)| n == name)
+            {
+                prop.value = value;
+            }
+        }
+
+        /// A blob the connector already holds, as a previous commit left it.
+        fn hold_blob(&self, id: u64, bytes: &[u8]) {
+            self.blobs.borrow_mut().push((id, bytes.to_vec()));
+        }
+
+        fn writes(&self, how: Writes) {
+            self.writes.set(how);
+        }
+
+        fn refuse(&self) {
+            self.refuse.set(true);
+        }
+
+        fn commits(&self) -> Vec<RecordedCommit> {
+            self.commits.borrow().clone()
+        }
+
+        fn created(&self) -> Vec<u64> {
+            self.created.borrow().clone()
+        }
+
+        fn destroyed(&self) -> Vec<u64> {
+            self.destroyed.borrow().clone()
+        }
+    }
+
+    impl Card for Fixture {
+        fn property(&self, name: &str) -> Option<Prop> {
+            self.properties
+                .borrow()
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, prop)| prop.clone())
+        }
+
+        fn create_blob(&self, frame: &[u8; FRAME_BYTES]) -> anyhow::Result<u64> {
+            let id = FIRST_BLOB + self.created.borrow().len() as u64;
+            self.created.borrow_mut().push(id);
+            self.hold_blob(id, frame);
+            Ok(id)
+        }
+
+        fn blob(&self, id: property::RawValue) -> anyhow::Result<Vec<u8>> {
+            self.blobs
+                .borrow()
+                .iter()
+                .find(|(blob, _)| *blob == id)
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or_else(|| anyhow::anyhow!("the connector holds no blob {id}"))
+        }
+
+        fn destroy_blob(&self, id: u64) {
+            self.destroyed.borrow_mut().push(id);
+        }
+
+        fn commit(
+            &self,
+            flags: AtomicCommitFlags,
+            assignments: &[(property::Handle, property::RawValue)],
+        ) -> anyhow::Result<()> {
+            self.commits
+                .borrow_mut()
+                .push((flags, assignments.to_vec()));
+            if self.refuse.get() {
+                anyhow::bail!("the hardware will not take it");
+            }
+            for (property, value) in assignments {
+                let name = if *property == handle(COLORSPACE_HANDLE) {
+                    "Colorspace"
+                } else {
+                    "HDR_OUTPUT_METADATA"
+                };
+                let lands = match self.writes.get() {
+                    Writes::All => true,
+                    Writes::ColorspaceOnly => name == "Colorspace",
+                    Writes::MetadataOnly => name == "HDR_OUTPUT_METADATA",
+                    Writes::None => false,
+                };
+                if lands {
+                    self.set(name, *value);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn capable_needs_both_properties_and_the_bt2020_variant() {
+        let both = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        assert!(capable_on(&both));
+
+        // A display with `Colorspace` and no `HDR_OUTPUT_METADATA` would take
+        // the primaries and none of the curve, which is worse than SDR.
+        let no_metadata = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        no_metadata.remove("HDR_OUTPUT_METADATA");
+        assert!(!capable_on(&no_metadata), "no metadata property");
+
+        let no_colorspace = Fixture::new(&[("BT2020_RGB", BT2020)], DEFAULT);
+        no_colorspace.remove("Colorspace");
+        assert!(!capable_on(&no_colorspace), "no colorspace property");
+
+        // Both properties, but not the variant this switch writes: there is no
+        // BT.2020 mode to put the display in.
+        let sdr_only = Fixture::new(&[("Default", DEFAULT), ("sRGB", 1)], DEFAULT);
+        assert!(!capable_on(&sdr_only), "no BT2020_RGB variant");
+    }
+
+    #[test]
+    fn properties_names_the_variant_the_request_asks_for() {
+        let card = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+
+        let (handles, values, frame) =
+            properties_on(&card, true).expect("both properties are listed");
+        assert_eq!(
+            handles,
+            vec![handle(COLORSPACE_HANDLE), handle(METADATA_HANDLE)],
+            "the commit names both properties"
         );
-        assert!(
-            body.contains("Ok(()) => match read_back(device, connector)"),
-            "only a commit that reported success is read back"
+        assert_eq!(
+            values,
+            vec![BT2020, 0],
+            "the metadata slot is left for the blob"
         );
-        assert!(
-            body.trim_end().ends_with("committed\n}"),
-            "the read-back is what set returns, not the commit's return code"
+        assert_eq!(
+            frame,
+            hdr_metadata_bytes(),
+            "entering HDR sends the PQ frame"
         );
+
+        let (_, values, frame) = properties_on(&card, false).expect("both properties are listed");
+        assert_eq!(values, vec![DEFAULT, 0], "leaving HDR names Default");
+        assert_eq!(frame, None, "and clears the metadata slot");
+
+        // A display that cannot name the variant cannot be switched at all, and
+        // a missing property is the same answer.
+        let unnamed = Fixture::new(&[("sRGB", 1)], DEFAULT);
+        assert_eq!(properties_on(&unnamed, false), None, "no Default variant");
+        let missing = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        missing.remove("HDR_OUTPUT_METADATA");
+        assert!(
+            properties_on(&missing, true).is_none(),
+            "a missing property is not switchable"
+        );
+    }
+
+    #[test]
+    fn set_commits_the_colorspace_and_the_blob_and_reads_them_back() {
+        let card = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        set_on(&card, true).expect("a card that takes the commit");
+
+        let commits = card.commits();
+        assert_eq!(commits.len(), 2, "tested first, then committed");
+        assert_eq!(
+            commits[0].0,
+            AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
+            "the first commit is the test, and it may modeset"
+        );
+        assert_eq!(
+            commits[1].0,
+            AtomicCommitFlags::ALLOW_MODESET,
+            "the second is the commit itself"
+        );
+
+        let blob = card.created()[0];
+        let wanted = [
+            (handle(COLORSPACE_HANDLE), BT2020),
+            (handle(METADATA_HANDLE), blob),
+        ];
+        assert_eq!(commits[0].1, wanted);
+        assert_eq!(
+            commits[1].1, wanted,
+            "the test and the commit are the same request"
+        );
+        assert_eq!(
+            card.property("HDR_OUTPUT_METADATA")
+                .expect("it is listed")
+                .value,
+            blob,
+            "the connector ended up holding the blob"
+        );
+        assert_eq!(
+            card.destroyed(),
+            vec![blob],
+            "the blob is dropped once the connector holds its own reference"
+        );
+    }
+
+    #[test]
+    fn set_is_refused_when_the_connector_does_not_settle_where_it_committed() {
+        // A driver that resolved Colorspace to something else: the panel is not
+        // in the colour space this compositor is converting for.
+        let elsewhere = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        elsewhere.writes(Writes::MetadataOnly);
+        let why = set_on(&elsewhere, true).expect_err("a resolved-elsewhere colorspace");
+        assert!(
+            format!("{why:#}").contains("did not end up in the state it was committed to"),
+            "{why:#}"
+        );
+        assert_eq!(
+            elsewhere.destroyed().len(),
+            1,
+            "the blob is dropped whether or not the commit was taken"
+        );
+
+        // A driver that took the commit and dropped the blob: the panel is in
+        // SDR while the caller is about to record it as HDR and tell every
+        // client so. This is the case a return code cannot see.
+        let dropped = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        dropped.writes(Writes::ColorspaceOnly);
+        let why = set_on(&dropped, true).expect_err("a dropped blob");
+        assert!(
+            format!("{why:#}").contains("metadata slot reads back empty"),
+            "{why:#}"
+        );
+    }
+
+    #[test]
+    fn set_reports_a_refused_commit_and_does_not_read_back_a_refused_one() {
+        let card = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], DEFAULT);
+        card.refuse();
+        // Nothing lands, so a read-back would also find a mismatch; the error
+        // has to be the refusal, which is only possible if the read-back is
+        // gated on the commit reporting success.
+        card.writes(Writes::None);
+        let why = set_on(&card, true).expect_err("a card that will not take it");
+        assert!(
+            format!("{why:#}").contains("the display refused HDR"),
+            "{why:#}"
+        );
+        assert_eq!(
+            card.commits().len(),
+            1,
+            "the real commit is not sent after a failed test"
+        );
+    }
+
+    #[test]
+    fn leaving_hdr_names_default_and_clears_the_slot() {
+        // A screen this file switched, as the connector holds it: BT.2020 and a
+        // blob.
+        let card = Fixture::new(&[("BT2020_RGB", BT2020), ("Default", DEFAULT)], BT2020);
+        let frame = hdr_metadata_bytes().expect("the frame this file sends reads back");
+        card.hold_blob(FIRST_BLOB, &frame);
+        card.set("HDR_OUTPUT_METADATA", FIRST_BLOB);
+        assert!(enabled_on(&card), "Colorspace names BT2020_RGB");
+        assert!(
+            states_on(&card, true),
+            "the slot holds the frame this file sends, so the connector states HDR"
+        );
+
+        set_on(&card, false).expect("leaving HDR");
+        assert_eq!(
+            card.created(),
+            Vec::<u64>::new(),
+            "leaving HDR builds no frame"
+        );
+        let commits = card.commits();
+        let wanted = [
+            (handle(COLORSPACE_HANDLE), DEFAULT),
+            (handle(METADATA_HANDLE), 0),
+        ];
+        assert_eq!(commits[0].1, wanted, "Default colorspace, slot cleared");
+        assert_eq!(commits[1].1, wanted);
+        assert!(!enabled_on(&card), "and the connector says so afterwards");
+        assert!(
+            states_on(&card, false),
+            "an SDR request is stated by the slot"
+        );
+    }
+
+    #[test]
+    fn a_connector_that_lists_no_colorspace_is_never_in_hdr() {
+        let card = Fixture::new(&[("BT2020_RGB", BT2020)], BT2020);
+        card.remove("Colorspace");
+        assert!(!enabled_on(&card));
+        // And an unknown state is not one to switch out of blindly.
+        assert!(!states_on(&card, false));
+        assert!(!states_on(&card, true));
     }
 }
