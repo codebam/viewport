@@ -1333,7 +1333,9 @@ pub enum Request {
     /// the file's map with the URLs already resolved, which is the form
     /// the shell loads them in. An empty list clears the registry; if the
     /// layout in use then names something no longer registered, it falls
-    /// back to `"tiling"`, as a reload faced with a typo does.
+    /// back to `"tiling"`, as a reload faced with a typo does. An explicit
+    /// `"extensions": null` is refused rather than read as absent — absent
+    /// leaves the registry alone, and the clear is the empty list.
     #[serde(rename = "config.layout_extensions")]
     ConfigLayoutExtensions {
         /// The complete new registry, in name order.
@@ -1755,7 +1757,9 @@ pub enum Request {
     },
 
     /// Adjust user shell extension policy at runtime without editing the config
-    /// file. Omitted fields keep their current value.
+    /// file. Omitted fields keep their current value. An explicit
+    /// `"enable": null` / `"disable": null` is refused rather than read as
+    /// absent; the empty list is the value that empties a policy list.
     #[serde(rename = "config.extensions")]
     ConfigExtensions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2249,6 +2253,12 @@ where
     bounded_seq::<D, String, MAX_SHELL_COMMAND_ARGS>(deserializer, "arguments")
 }
 
+/// Deserialize a bounded optional sequence, refusing an explicit JSON `null`
+/// rather than treating it as absent — absent is handled by `#[serde(default)]`,
+/// and `null` is not a missing field. The same rule `id_not_null` applies to
+/// the forget/reload ids: reading `null` as “leave it alone” would silently
+/// swallow a malformed message, and for the whole-list setters the clear is
+/// spelled with an empty array, never with `null`.
 fn bounded_opt_seq<'de, D, T, const MAX: usize>(
     deserializer: D,
     noun: &'static str,
@@ -2261,13 +2271,19 @@ where
     impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for OptBounded<T, MAX> {
         type Value = Option<Vec<T>>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "null or at most {MAX} {}", self.0)
+            write!(f, "at most {MAX} {}", self.0)
         }
         fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
+            Err(<E as serde::de::Error>::custom(format!(
+                "explicit null is not absent: omit the {} field or send an array",
+                self.0
+            )))
         }
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
+            Err(<E as serde::de::Error>::custom(format!(
+                "explicit null is not absent: omit the {} field or send an array",
+                self.0
+            )))
         }
         fn visit_some<D2: serde::Deserializer<'de>>(
             self,
