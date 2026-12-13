@@ -975,12 +975,14 @@ function settingsOptionControl(opt, value, setOption) {
     input.className = 'settings-text';
     const fallback = value !== undefined ? String(value) : '';
     input.value = fallback;
-    /* One edit, one commit — see settingsNumber. This one has no equality
-       guard, so an Enter followed by blur used to write the same option
-       back (and remount the widget) twice. */
+    /* One edit, one commit — see settingsNumber. The latch is set only by a
+       commit that sent something, so blurring (or Enter on) a box nobody
+       touched sends nothing: the setter it would fire re-announces the
+       config and rebuilds the panel, taking the caret from the next field. */
     let committed = false;
     const commit = () => {
       if (committed) return;
+      if (input.value === fallback) return;
       committed = true;
       setOption(opt.key, input.value);
     };
