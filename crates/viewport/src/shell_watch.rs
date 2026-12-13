@@ -173,6 +173,13 @@ impl ViewportState {
         // the bar and the windows and no lock screen at all, would be drawn.
         // `--watch-shell` on a locked session is the way somebody finds that.
         self.forget_lock_screen();
+        // And any picker it had open, for the same reason: the document that
+        // had it is being thrown away, and the one that loads starts with no
+        // picker open — so nothing would ever send the `bluetooth.scan
+        // enabled=false` that ends discovery, and the radio would go on
+        // transmitting for a list nobody is looking at. See
+        // `Bluetooth::forget_picker`.
+        self.bluetooth.forget_picker();
         #[cfg(feature = "wpe")]
         for page in &self.shells {
             page.engine.reload();
