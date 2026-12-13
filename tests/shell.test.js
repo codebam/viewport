@@ -9415,6 +9415,25 @@ if (mode === 'scrolling') {
     power(3, 'discharging', 120);
     check('further ticks below 5% stay quiet', cards().length === 2);
 
+    /* Recovering past one threshold takes only that threshold's toast: at
+       10% the 5% card leaves and the 15% card — still truthfully low — stays
+       on screen with its own percentage. */
+    power(10, 'discharging', 1500);
+    check('recovering past 5% alone drops only the critical toast',
+      cards().length === 1);
+    check('and the low toast is the one left standing',
+      text().some((t) => t.includes('15%')) && !text().some((t) => t.includes('3%')));
+
+    /* Recovering above a threshold takes its toast away: charging back past
+       16% leaves neither the 15% nor the 5% card, and no stale percentage
+       anywhere in the strip. It was timeout 0, so nothing else would ever
+       have taken it off, and its slot in the popup cap was spent for good. */
+    power(16, 'charging');
+    check('recovering above both thresholds dismisses both toasts',
+      cards().length === 0);
+    check('and no stale charge is left on screen',
+      !text().some((t) => t.includes('3%') || t.includes('5%')));
+
     /* Charging above a threshold re-arms it; discharging back below warns
        again. The toasts are cleared first so the new one is visible as a
        count rather than stacked behind the old two. */
@@ -9444,13 +9463,15 @@ if (mode === 'scrolling') {
 
     /* No battery at all forgets every threshold even while a threshold is
        spent: spend the low one, take the battery away, bring it back
-       already low, and it warns again. */
+       already low, and it warns again. The toast is left standing through
+       the gap on purpose, so the going-away sample is what has to take it
+       down. */
     power(90, 'charging');
     power(12, 'discharging', 2100);
     check('a fresh discharge below 15% warns again', cards().length === 1);
-    closeToasts();
     emit({ type: 'power.update', batteries: [], on_battery: false,
       lid_closed: false });
+    check('a battery going away takes its low toast with it', cards().length === 0);
     power(12, 'discharging', 2100);
     check('a battery that returns already low warns once', cards().length === 1);
     closeToasts();

@@ -1722,8 +1722,12 @@ function batteryText() {
   if (!bat || !(bat.percentage >= 0)) {
     /* No battery to warn about: forget every threshold, so a battery that
        comes back — a DisplayDevice that went away and returned — starts
-       unfired rather than carrying warnings from a previous device. */
+       unfired rather than carrying warnings from a previous device. The
+       toasts those warnings fired go with them, for the same reason a
+       recovery above a threshold takes its own down: a device that is gone
+       has no charge left to warn about. */
     lowBatteryWarned.clear();
+    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
     return '';
   }
   checkLowBattery(bat);
@@ -1767,6 +1771,15 @@ const LOW_BATTERY_THRESHOLDS = [
   { pct: 5, state: 'critical', summary: 'Battery critical' },
 ];
 const lowBatteryWarned = new Set();
+/* The card each threshold's toast is on screen in, by threshold state — the
+   id `warnLowBattery` handed `showNotification`, remembered so recovering
+   above the threshold can take that toast away. Without it the id was
+   thrown away when the toast fired, and the `timeout: 0` toast could
+   never be reached again: it stayed on screen after the charge came back,
+   stale percentage and all, permanently holding its slot under the popup
+   cap. An id whose toast was suppressed or dismissed by hand is simply
+   absent, see dropLowBatteryToast. */
+const lowBatteryToastIds = new Map();
 let lowBatteryToastId = -1;
 
 /* UPower's seconds-to-empty as a short phrase: "about 42 minutes", "about
@@ -1790,13 +1803,53 @@ function checkLowBattery(bat) {
   const discharging = bat.state === 'discharging';
   for (const t of LOW_BATTERY_THRESHOLDS) {
     if (bat.percentage > t.pct) {
-      /* Back above the line: re-arm, so the next crossing warns again. */
+      /* Back above the line: re-arm, so the next crossing warns again, and
+         take the toast that crossing fired off the screen — it is a
+         `timeout: 0` card, so nothing else would ever remove it, and it
+         would go on reporting the percentage it fired at long after the
+         charge had recovered. */
       lowBatteryWarned.delete(t.state);
+      dropLowBatteryToast(t.state);
       continue;
     }
     if (!discharging || lowBatteryWarned.has(t.state)) continue;
     lowBatteryWarned.add(t.state);
     warnLowBattery(bat, t);
+  }
+}
+
+/* Take one threshold's toast off the screen, if it is still there.
+
+   The shell-local twin of `dropNotification` (notifications.js): that is the
+   call that removes the card and frees its popup-cap slot, and it answers
+   nothing to a sender — `expired: false`, so no `notification.expire` goes
+   back for an id nobody owns. It is a no-op for an id already gone — a toast
+   the user dismissed by hand, one suppression took while DND or a fullscreen
+   window was up, or one a grouped card left with early — so it can be called
+   on every recovery sample without knowing which. Guarded like
+   `warnLowBattery`: notifications.js loads after bar.js, so the lookup is at
+   call time, and a bar drawn before it exists drops nothing rather than
+   throwing into the sample that paints it. */
+function dropLowBatteryToast(state) {
+  const id = lowBatteryToastIds.get(state);
+  if (id === undefined) return;
+  lowBatteryToastIds.delete(state);
+  if (typeof dropNotification === 'function') dropNotification(id, false);
+}
+
+/* `dropLowBatteryToast`, for a removal notifications.js drove itself: a
+   threshold's toast dismissed by hand, taken off by suppression, or evicted
+   under the popup cap must not leave its id in `lowBatteryToastIds` for a
+   later recovery to drop again. A recovery calling `dropNotification` on an
+   id already gone is a no-op, so this is tidiness rather than correctness —
+   but it keeps the map to toasts actually on screen, and it is what lets
+   `dropNotification`'s own bookkeeping stay in one place. Called from the
+   removal routes in notifications.js, which is why it is defined down here
+   with the other battery state rather than beside them: notifications.js
+   loads after bar.js, so the lookup is at call time either way. */
+function forgetLowBatteryToast(id) {
+  for (const [state, toastId] of lowBatteryToastIds) {
+    if (toastId === id) lowBatteryToastIds.delete(state);
   }
 }
 
@@ -1810,8 +1863,15 @@ function warnLowBattery(bat, threshold) {
   const pct = Math.round(bat.percentage);
   const left = batteryTimeRemaining(bat.time_to_empty);
   const body = left ? `${pct}% — ${left} remaining` : `${pct}% remaining`;
+  /* Remembered under the threshold, so recovering above it can take this
+     card down (see dropLowBatteryToast). Even when the toast ends up
+     suppressed or filtered, the id is kept: dropNotification on an id that
+     is not on screen is a no-op, and the map entry is forgotten on the
+     first recovery sample either way. */
+  const id = lowBatteryToastId--;
+  lowBatteryToastIds.set(threshold.state, id);
   showNotification({
-    id: lowBatteryToastId--,
+    id,
     app_name: 'Viewport',
     icon: '',
     summary: threshold.summary,
