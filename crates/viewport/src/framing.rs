@@ -9,6 +9,10 @@
 /// The point at which a client that never sends a newline is disconnected
 /// rather than allowed to grow the compositor's heap without bound
 /// (`src/ipc.c:1552`).
+///
+/// This bounds one message body, not the accumulator: the newline that
+/// terminates a message is not part of it, so a `MAX_PENDING`-byte message
+/// arrives as `MAX_PENDING + 1` bytes. See [`Framer::push`].
 pub const MAX_PENDING: usize = 1 << 20;
 
 /// Accumulates bytes from one client and yields complete lines.
@@ -51,8 +55,27 @@ impl Framer {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Framed {
-        if self.buf.len() + chunk.len() > MAX_PENDING {
-            return Framed::Overrun;
+        // The cap is on the length of a message body, so the newline that ends
+        // one does not count against it. Measuring the buffer after the
+        // append instead charged the terminator to the message and refused a
+        // legal `MAX_PENDING`-byte frame by one byte — the client that sent it
+        // was disconnected rather than dispatched.
+        //
+        // Counted here, before anything is buffered, so an over-cap chunk
+        // leaves the accumulator where it was: nothing is retained for a
+        // message that can never be delivered.
+        let mut line = self.buf.len();
+        for &byte in chunk {
+            if byte == b'\n' {
+                // Terminator: the line it ends is complete, and the next byte
+                // starts a new one.
+                line = 0;
+            } else {
+                line += 1;
+                if line > MAX_PENDING {
+                    return Framed::Overrun;
+                }
+            }
         }
         self.buf.extend_from_slice(chunk);
 
@@ -148,6 +171,48 @@ mod tests {
 
         let done = messages(framer.push(b"\n"));
         assert_eq!(done, vec![body]);
+        assert_eq!(framer.pending(), 0);
+    }
+
+    #[test]
+    fn the_cap_is_a_message_length_so_its_newline_still_fits() {
+        // The largest legal message is `MAX_PENDING` bytes, and it reaches the
+        // framer as `MAX_PENDING` bytes of body plus the newline that ends it.
+        // Charging that newline to the cap cut the message off by one byte and
+        // had the client killed for sending it.
+        let body = vec![b'x'; MAX_PENDING];
+        let mut framer = Framer::new();
+        for piece in body.chunks(4096) {
+            assert!(messages(framer.push(piece)).is_empty());
+        }
+        assert_eq!(framer.pending(), MAX_PENDING);
+
+        let done = messages(framer.push(b"\n"));
+        assert_eq!(done, vec![body]);
+        assert_eq!(framer.pending(), 0);
+    }
+
+    #[test]
+    fn the_terminator_allowance_is_the_newline_and_nothing_more() {
+        // One byte past the cap is still refused when it arrives with the
+        // newline attached: only the terminator is free, not the slack.
+        let mut framer = Framer::new();
+        let mut over = vec![b'x'; MAX_PENDING + 1];
+        over.push(b'\n');
+        assert_eq!(framer.push(&over), Framed::Overrun);
+        assert_eq!(framer.pending(), 0, "the oversized payload was buffered");
+    }
+
+    #[test]
+    fn a_full_line_frees_the_next_line_from_the_cap() {
+        // The count restarts at each newline, so a message at the cap followed
+        // in the same read by another one is judged per line, not as a total.
+        let body = vec![b'x'; MAX_PENDING];
+        let mut chunk = body.clone();
+        chunk.extend_from_slice(b"\nshort\n");
+        let mut framer = Framer::new();
+        let done = messages(framer.push(&chunk));
+        assert_eq!(done, vec![body, b"short".to_vec()]);
         assert_eq!(framer.pending(), 0);
     }
 
