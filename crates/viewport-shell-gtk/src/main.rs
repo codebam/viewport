@@ -897,19 +897,15 @@ fn bridge(
                             }
                             continue;
                         }
-                        if loaded.get() {
-                            // The answer arrives after this call; a document
-                            // that went away in between reports the failure
-                            // here. The events behind it queue meanwhile, as
-                            // `loaded` flips on the next `Started`.
-                            post(&view, &reload_gate, &json, |result| {
-                                if let Err(error) = result {
-                                    tracing::warn!("the page refused an event: {error}");
-                                }
-                            });
-                        } else {
-                            queue.borrow_mut().push(json);
-                        }
+                        deliver_live(
+                            &WebViewPage {
+                                view: view.clone(),
+                                gate: reload_gate.clone(),
+                            },
+                            &queue,
+                            loaded.get(),
+                            json,
+                        );
                     }
                     Line::Closed => {
                         // The compositor closed the socket, which means the
@@ -978,6 +974,45 @@ impl Page for WebViewPage {
 struct WebViewPage {
     view: webkit6::WebView,
     gate: OriginGate,
+}
+
+/// Hand one live compositor event to the page, or queue it if the page cannot
+/// be handed anything yet — the same two outcomes as the pre-load queue, on
+/// whichever path the event arrived.
+///
+/// A `loaded` document is handed the event directly. The answer arrives after
+/// the call; a document that went away in between reports the failure in
+/// `done`, and the events behind it queue meanwhile, as `loaded` flips on the
+/// next `Started`.
+///
+/// A document that is loaded but off the allowed shell origin is the other
+/// case, and it is not the document having seen and refused the event: `post`
+/// returns `false` without attempting it at all, and `done` is never called.
+/// Ignoring that return — as this path used to — dropped the event on the
+/// floor instead of queueing it behind the events still waiting for a page
+/// back inside the shell's origin, which is what [`drain_queue`]'s requeue
+/// does for the same refusal on the queued path. An attempted delivery that
+/// the document refused is not this case: it was handed the event, and stays
+/// logged and dropped, exactly as before.
+fn deliver_live<P>(page: &P, queue: &Rc<std::cell::RefCell<EventQueue>>, loaded: bool, json: String)
+where
+    P: Page,
+{
+    if !loaded {
+        queue.borrow_mut().push(json);
+        return;
+    }
+    let attempted = page.deliver(
+        &json,
+        Box::new(|result| {
+            if let Err(error) = result {
+                tracing::warn!("the page refused an event: {error}");
+            }
+        }),
+    );
+    if !attempted {
+        queue.borrow_mut().push(json);
+    }
 }
 
 /// Deliver one event to the page.
@@ -1717,6 +1752,93 @@ mod tests {
             "the resumed pass hands over the backlog in arrival order"
         );
         assert!(queue.borrow().is_empty());
+    }
+
+    /// The live path has the same two outcomes as the queue: a loaded document
+    /// is handed the event, and anything it never attempts — not loaded yet,
+    /// or loaded but off the shell origin — waits in arrival order instead of
+    /// being dropped on the floor.
+    #[test]
+    fn a_live_event_the_page_does_not_attempt_is_queued_not_dropped() {
+        // Loaded but off-origin: `post` returns false without attempting the
+        // delivery, so the event must join the queue behind whatever is
+        // already waiting, and a page back inside the shell's origin gets it
+        // from the next drain.
+        let queue = queued(&["queued"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        deliver_live(&OffOrigin, &queue, true, "live".into());
+        assert_eq!(
+            contents(&queue),
+            ["queued", "live"],
+            "a not-attempted live event queues in arrival order"
+        );
+        assert_eq!(
+            queue.borrow_mut().take_dropped(),
+            0,
+            "a retry is not a shed event"
+        );
+
+        drain_queue(
+            Recording::new(seen.clone(), Answers::default()),
+            &queue,
+            &Rc::new(Drain::default()),
+        );
+        assert_eq!(*seen.borrow(), ["queued", "live"]);
+        assert!(queue.borrow().is_empty());
+    }
+
+    /// Before the page has committed, a live event is queued without ever
+    /// reaching the page — the pre-load path, unchanged.
+    #[test]
+    fn a_live_event_before_the_page_commits_is_queued() {
+        let queue = queued(&[]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Recording::new(seen.clone(), Answers::default());
+
+        deliver_live(&page, &queue, false, "early".into());
+
+        assert!(
+            seen.borrow().is_empty(),
+            "nothing reaches an uncommitted page"
+        );
+        assert_eq!(contents(&queue), ["early"]);
+    }
+
+    /// A loaded, on-origin document takes the live event directly and the
+    /// queue is left alone.
+    #[test]
+    fn a_live_event_reaches_a_loaded_page_without_queueing() {
+        let queue = queued(&[]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Recording::new(seen.clone(), Answers::default());
+
+        deliver_live(&page, &queue, true, "live".into());
+
+        assert_eq!(*seen.borrow(), ["live"]);
+        assert!(queue.borrow().is_empty());
+    }
+
+    /// An attempted delivery the document refused is not a not-attempted
+    /// one: the document was handed it, so it stays dropped and logged rather
+    /// than being retried by a later drain.
+    #[test]
+    fn an_attempted_live_delivery_the_page_refused_is_not_requeued() {
+        let queue = queued(&[]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let answers: Answers =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                Some("the document went away"),
+            ])));
+        let page = Recording::new(seen.clone(), answers);
+
+        deliver_live(&page, &queue, true, "live".into());
+
+        assert_eq!(*seen.borrow(), ["live"]);
+        assert!(
+            queue.borrow().is_empty(),
+            "an attempted delivery stays dropped, only a not-attempted one queues"
+        );
     }
 
     #[test]
