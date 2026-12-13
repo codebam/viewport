@@ -5,6 +5,7 @@
 use crate::dbus::sync::EmitSignalExt as _;
 use std::{
     collections::{HashMap, HashSet},
+    io,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
 };
@@ -987,7 +988,7 @@ impl crate::state::ViewportState {
                 if let Some(live) = self.input_capture_connections.live.get_mut(session) {
                     live.connection = Some(connection.clone());
                 }
-                connection.flush()?;
+                flush_ei(connection)?;
             }
             EisRequestSourceEvent::Request(EisRequest::Bind(bind)) => {
                 let capabilities = self
@@ -1052,7 +1053,7 @@ impl crate::state::ViewportState {
                 if let Some(live) = self.input_capture_connections.live.get_mut(session) {
                     live.devices.extend(devices);
                 }
-                connection.flush()?;
+                flush_ei(connection)?;
             }
             EisRequestSourceEvent::Request(EisRequest::DeviceClosed(closed)) => {
                 closed.device.remove();
@@ -1060,7 +1061,7 @@ impl crate::state::ViewportState {
                     live.devices.retain(|device| device != &closed.device);
                     live.ready.remove(&closed.device);
                 }
-                connection.flush()?;
+                flush_ei(connection)?;
             }
             EisRequestSourceEvent::Request(EisRequest::Ready(ready)) => {
                 if let Some(live) = self.input_capture_connections.live.get_mut(session) {
@@ -1338,7 +1339,7 @@ impl crate::state::ViewportState {
                 device.stop_emulating();
             }
             if let Some(connection) = &live.connection {
-                if let Err(e) = connection.flush() {
+                if let Err(e) = flush_ei(connection) {
                     tracing::warn!("input capture: flush on deactivate failed: {e}");
                     flush_failed = true;
                 }
@@ -1380,7 +1381,7 @@ impl crate::state::ViewportState {
             device.start_emulating(id);
         }
         if let Some(connection) = &live.connection {
-            if let Err(e) = connection.flush() {
+            if let Err(e) = flush_ei(connection) {
                 tracing::warn!("input capture: flush on activate failed: {e}");
                 self.input_capture_disconnected(&session);
                 return false;
@@ -1945,7 +1946,7 @@ impl crate::state::ViewportState {
         let flush_err = live
             .connection
             .as_ref()
-            .and_then(|connection| connection.flush().err());
+            .and_then(|connection| flush_ei(connection).err());
         if let Some(e) = flush_err {
             tracing::warn!("input capture: flush failed during input: {e}");
             self.input_capture_disconnected(&active);
@@ -2061,7 +2062,7 @@ impl crate::state::ViewportState {
             if let Some(e) = live
                 .connection
                 .as_ref()
-                .and_then(|connection| connection.flush().err())
+                .and_then(|connection| flush_ei(connection).err())
             {
                 tracing::warn!("input capture: flush on modifier prime failed: {e}");
                 self.input_capture_disconnected(session);
@@ -2100,7 +2101,7 @@ impl crate::state::ViewportState {
                 }
             }
             if let Some(connection) = &live.connection {
-                if let Err(e) = connection.flush() {
+                if let Err(e) = flush_ei(connection) {
                     tracing::warn!("input capture: flush on modifier sync failed: {e}");
                     disconnected.push(session.clone());
                 }
@@ -2108,6 +2109,32 @@ impl crate::state::ViewportState {
         }
         for session in disconnected {
             self.input_capture_disconnected(&session);
+        }
+    }
+}
+
+/// Flush the EI socket, distinguishing a peer that is behind from one that is
+/// gone.
+///
+/// The socket reis builds from the portal's fd is non-blocking — `eis::Context::new`
+/// sets `O_NONBLOCK` — and `flush` only hands the peer what its receive queue
+/// can take: whatever it could not write stays in reis's buffer and goes out on
+/// the next flush. So `WouldBlock`/`EAGAIN` means the client is not reading fast
+/// enough, which a burst of captured motion produces routinely; it is not a
+/// disconnect. Tearing the session down there ends a capture the client is
+/// still using, and takes the queued events with it.
+///
+/// Every other error is left to the caller, which reports it and disconnects.
+fn flush_ei(connection: &reis::request::Connection) -> io::Result<()> {
+    match connection.flush() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let err = io::Error::from(err);
+            if err.kind() == io::ErrorKind::WouldBlock {
+                Ok(())
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -3453,5 +3480,118 @@ mod tests {
         drop(state);
         drop(event_loop);
         peer.join().expect("peer thread");
+    }
+
+    /// A client that stops reading for a moment is not a client that left.
+    ///
+    /// The EI socket is non-blocking and `reis` keeps whatever `flush` could
+    /// not write, so `flush` reporting `WouldBlock` just means the peer is
+    /// behind — which a burst of captured motion produces routinely. Every
+    /// flush site used to treat that as a disconnect and tore a live session
+    /// down; `flush_ei` has to carry the queue to the next flush instead.
+    #[test]
+    fn a_full_ei_socket_is_not_a_disconnect() {
+        use std::{
+            io::{ErrorKind, Read as _, Write as _},
+            time::Duration,
+        };
+
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Both share the socket with the descriptions reis builds: filling one
+        // end is what a peer that stopped reading does, and draining the other
+        // is what it does when it catches up.
+        let mut filler = server.try_clone().unwrap();
+        filler.set_nonblocking(true).unwrap();
+        let mut drain = client.try_clone().unwrap();
+        drain.set_nonblocking(true).unwrap();
+
+        let (handshaken, handshake_done) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            reis::ei::Context::new(client)
+                .unwrap()
+                .handshake_blocking(
+                    "input-capture-test",
+                    reis::ei::handshake::ContextType::Receiver,
+                )
+                .unwrap();
+            handshaken.send(()).unwrap();
+            // Connected, but deaf: the socket fills instead of draining.
+            let _ = released.recv();
+        });
+
+        #[derive(Default)]
+        struct Probe {
+            connected: bool,
+            connection: Option<reis::request::Connection>,
+        }
+
+        let context = eis::Context::new(server).unwrap();
+        let mut event_loop = smithay::reexports::calloop::EventLoop::<Probe>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(
+                EisRequestSource::new(context, 1),
+                |event, connection, state| {
+                    if matches!(event, Ok(EisRequestSourceEvent::Connected)) {
+                        state.connected = true;
+                        state.connection = Some(connection.clone());
+                        // The handshake reply sits in reis's buffer until the
+                        // server flushes it.
+                        flush_ei(connection)?;
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .unwrap();
+        let mut probe = Probe::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !probe.connected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the EI handshake never completed"
+            );
+            event_loop
+                .dispatch(Duration::from_millis(20), &mut probe)
+                .unwrap();
+        }
+        handshake_done
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let connection = probe.connection.clone().expect("a connected session");
+
+        // Fill the socket the way a burst of motion would.
+        loop {
+            match filler.write(&[0u8; 8192]) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::WouldBlock, "filling the socket failed");
+                    break;
+                }
+            }
+        }
+        let _ = connection.add_seat(Some("test"), BitFlags::<DeviceCapability>::empty());
+        let err = connection
+            .flush()
+            .expect_err("the peer has read nothing, so the queue is full");
+        assert_eq!(
+            std::io::Error::from(err).kind(),
+            ErrorKind::WouldBlock,
+            "a full socket reports WouldBlock, and the session is still alive"
+        );
+        flush_ei(&connection).expect("a full socket is not a disconnect");
+
+        // Nothing was dropped either: the queued seat goes out as soon as the
+        // peer reads again, which is exactly what the retry relies on.
+        loop {
+            match drain.read(&mut [0u8; 8192]) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        flush_ei(&connection).expect("the retry completes once the peer reads");
+
+        drop(release);
+        peer.join().unwrap();
     }
 }
