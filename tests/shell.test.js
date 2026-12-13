@@ -11360,9 +11360,13 @@ if (mode === 'scrolling') {
      typed simply vanished. */
   let before = sent.length;
   const inner = field('Between windows');
-  type(inner, '4000');
+  /* Past the ceiling the compositor itself enforces (`0..=1 << 20` in
+     `crates/viewport/src/apply/config.rs`), because below it the desktop is
+     already running the value and the box has to send it back — see the
+     compositor-echoed case at the end of this block. */
+  type(inner, '1048577');
   check('an out-of-range gap says which bound it missed',
-    notice('Between windows')?.textContent === 'Cannot be more than 1000.');
+    notice('Between windows')?.textContent === 'Cannot be more than 1048576.');
   check('nothing is sent while it is out of range',
     !sent.slice(before).some((m) => m.type === 'config.gaps'));
   check('and Save will not write a setting the desktop is not running',
@@ -11491,7 +11495,7 @@ if (mode === 'scrolling') {
   /* A redraw is built from what the compositor said, and every one of those
      values was accepted — so it cannot leave a dead Save behind, and it does
      not have to remember an argument about a box it has just replaced. */
-  type(field('Between windows'), '9999');
+  type(field('Between windows'), '1048577');
   check('a refused gap is showing before the redraw',
     save().disabled === true);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
@@ -11506,6 +11510,47 @@ if (mode === 'scrolling') {
     fn({ key: 'Escape', preventDefault() {} }));
   check('and the panel still closes on Escape from anywhere else',
     globalThis.__shell.settingsEl.hidden === true);
+
+  /* A value the compositor accepted on the way in is never one the panel
+     refuses on the way out. `config.gaps` is held to `0..=1 << 20` in the
+     compositor (`apply/config.rs`) and `config.border` to the same range, so a
+     gap of 4000 set from the config file or the CLI renders fine; a box that
+     refused it would turn Save off for every setting on the panel the moment
+     that box was committed, over a desktop that is working. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    gaps: { inner: 4000, outer: 2, smart: false },
+    border: { radius: 6, width: 2, smart: false },
+    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  const echoed = field('Between windows');
+  check('a gap above 1000 that the compositor applied is drawn as it is',
+    echoed.value === '4000' &&
+      document.documentElement.style.getPropertyValue('--gap') === '4000px');
+  check('and the box declares the same ceiling the compositor enforces',
+    echoed.max === '1048576');
+  before = sent.length;
+  (echoed.listeners.change ?? []).forEach((fn) => fn({}));
+  check('committing a gap the compositor already applied is no refusal',
+    notice('Between windows') === undefined && save().disabled === false);
+  /* The edge of the range, exactly: the last pixel the compositor takes goes
+     out, the first one past it is refused here. A fresh box, because the one
+     above has spent its one commit — a real second edit follows a config echo,
+     which redraws the panel with a new box. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    gaps: { inner: 4000, outer: 2, smart: false },
+    border: { radius: 6, width: 2, smart: false },
+    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
+  const edge = field('Between windows');
+  before = sent.length;
+  type(edge, '1048576');
+  check('the last value the compositor accepts is accepted here',
+    notice('Between windows') === undefined && save().disabled === false);
+  (edge.listeners.change ?? []).forEach((fn) => fn({}));
+  check('and it reaches the compositor',
+    sent.slice(before).some((m) =>
+      m.type === 'config.gaps' && m.inner === 1048576));
+  (documentListeners.keydown ?? []).forEach((fn) =>
+    fn({ key: 'Escape', preventDefault() {} }));
 
   /* Put the desktop back the way the sections after this one expect it, the
      same way the panel block above does: the gaps this block set are removed
