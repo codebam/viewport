@@ -1954,6 +1954,19 @@ fn wire_type(bytes: &[u8]) -> Option<&str> {
         .map(|tag| tag.type_)
 }
 
+/// A reusable searcher for [`VIEW_LAYOUT`], built once per process.
+///
+/// `memchr::memmem::Finder` picks its packed-pair strategy (SIMD on
+/// supported targets, Two-Way with a memchr prefilter elsewhere) when it is
+/// constructed, so reusing one searcher keeps that choice — and its cost —
+/// out of every message. The needle is a `&'static str`, so the finder can
+/// live behind an `OnceLock` and borrow it for the life of the process.
+fn view_layout_finder() -> &'static memchr::memmem::Finder<'static> {
+    static FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
+        std::sync::OnceLock::new();
+    FINDER.get_or_init(|| memchr::memmem::Finder::new(VIEW_LAYOUT.as_bytes()))
+}
+
 /// Decode a `view.layout` message — tag and all — without the tagged enum.
 ///
 /// `data/shell/geometry.js` sends one of these per window per frame while a
@@ -1971,15 +1984,20 @@ fn wire_type(bytes: &[u8]) -> Option<&str> {
 /// error message for a malformed layout comes from.
 pub fn decode_view_layout(bytes: &[u8]) -> Option<ViewLayout> {
     // The name has to appear in the bytes of any message this is for, and in
-    // no other message the shell sends. A substring search over a message this
-    // size is a handful of comparisons, where reading the tag with the JSON
-    // parser costs about two thirds of a whole `Request` decode — so this keeps
-    // the two passes below off the other 149 message types, which are not the
-    // ones being optimised here, and costs the layout message almost nothing.
-    let name = VIEW_LAYOUT.as_bytes();
-    if !bytes.windows(name.len()).any(|window| window == name) {
-        return None;
-    }
+    // no other message the shell sends as its `type`. Gate on that with the
+    // reused memchr-backed substring searcher rather than a per-offset
+    // `windows()` scan: the framing layer lets a message run to 1 MiB
+    // (`session.save`, `shell.overlay`), and the naive scan pays a comparison
+    // at every offset of every non-layout message before falling back, where
+    // the searcher scans with a memchr-led packed-pair prefilter in linear
+    // time. Reading the tag with the JSON parser costs about two thirds of a
+    // whole `Request` decode, so this keeps the two passes below off the
+    // other 149 message types, which are not the ones being optimised here,
+    // and costs the layout message almost nothing. The gate stays a
+    // substring test, not a tag test: `wire_type` below still owns the
+    // decision, and a `view.layout` named anywhere else (a `shell.command`
+    // payload, say) passes the gate and is declined there.
+    view_layout_finder().find(bytes)?;
 
     if wire_type(bytes)? != VIEW_LAYOUT {
         return None;
