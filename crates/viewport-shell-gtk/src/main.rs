@@ -336,6 +336,93 @@ fn degraded_backoff(attempt: u32) -> std::time::Duration {
         .min(DEGRADED_RELOAD_CAP)
 }
 
+/// The one back-off reload waiting out its delay, if any.
+///
+/// A death's answer is sometimes to reload after a wait, and the wait is a
+/// timer on the main loop whose id used to be discarded on the spot. That
+/// made every pending reload unstoppable: a `shell.reload` landing during
+/// the wait started the load the timer was counting down to, and the stale
+/// timer fired over a page that was coming up fine — a second web process
+/// spawned over it, and crash budget burned on a death that never happened.
+/// A second death during the wait armed a second timer beside the first, so
+/// the stale one fired *early*, before its own back-off had run.
+///
+/// Keeping the id is what makes a pending reload cancellable, and
+/// [`PendingReload::cancel`] is what every path that starts a load itself
+/// now calls first: the reload timer is never the second thing to reload.
+/// Arming a new back-off cancels the old one, which is what stops two of
+/// them from running alongside each other at all.
+///
+/// `SourceId` is not `Clone` — it consumes itself to remove — so the box
+/// swaps the id out rather than copying it, and `None` is what a fired or
+/// cancelled timer leaves behind. Both slots live on the GTK thread, which
+/// is the only thread that can touch either a local timer or this box.
+struct PendingReload {
+    // A `RefCell`, not a `Cell`: `SourceId` is deliberately not `Copy` (so it
+    // can only be removed once), and a `Cell` can only hand out `Copy`
+    // values. The borrow is what makes the id inspectable without copying it.
+    source: Rc<std::cell::RefCell<Option<gtk::glib::SourceId>>>,
+}
+
+impl PendingReload {
+    fn new() -> Self {
+        Self {
+            source: Rc::new(std::cell::RefCell::new(None)),
+        }
+    }
+
+    /// Whether a back-off reload is currently waiting out its delay.
+    ///
+    /// Exercised only by the tests below; the handler never branches on it,
+    /// because cancelling an absent timer is already a no-op — that is what
+    /// lets every reload site cancel unconditionally. (`#[cfg(test)]` on the
+    /// method rather than `#[allow(dead_code)`, so the check is not a
+    /// suppression that outlives its reason.)
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.source.borrow().is_some()
+    }
+
+    /// Stop the pending reload, if there is one, so that it never fires.
+    ///
+    /// Removing a source that already fired or was already removed is a
+    /// programmer error in glib (`SourceId::remove` panics on it), so the
+    /// taken-out `Option` is what guards it: only a live timer's id can ever
+    /// be here, because firing clears the slot before doing its work.
+    fn cancel(&self) {
+        if let Some(source) = self.source.borrow_mut().take() {
+            source.remove();
+        }
+    }
+
+    /// Wait `delay` out on the main loop, then run `reload`.
+    ///
+    /// Any reload already waiting is cancelled first — a second death
+    /// replaces the first death's wait rather than running beside it — and
+    /// the wait itself is the same whole seconds the crash handler has
+    /// always used, one second at the least because a sub-second back-off
+    /// is not a back-off.
+    fn arm<F>(&self, delay: std::time::Duration, reload: F)
+    where
+        F: FnOnce() + 'static,
+    {
+        self.cancel();
+        // The id lives in this box, which the timer's closure shares: the
+        // closure needs the id back before it can be handed to the timeout,
+        // and firing must clear the box before the reload runs — so a fired
+        // timer's id is never removed a second time, and a reload that arms
+        // a fresh timer is not cancelled by the old one's slot being cleared
+        // behind it.
+        let fire_source = self.source.clone();
+        let id =
+            gtk::glib::timeout_add_seconds_local_once(delay.as_secs().max(1) as u32, move || {
+                fire_source.borrow_mut().take();
+                reload();
+            });
+        *self.source.borrow_mut() = Some(id);
+    }
+}
+
 /// Read one of the boolean switches this process is configured by.
 ///
 /// Unset is off, and `0` is off; any other value is on. That is not a
@@ -576,11 +663,17 @@ fn activate(
     // going away), and `ExceededMemoryLimit` is a failure that respawning at
     // once cannot fix, so both are spent on the counted, doubling ladder that
     // `degraded_backoff` gives its waits.
+    // The one back-off timer, shared with the bridge below: every way of
+    // starting a load — a crash's immediate reload, the compositor's forced
+    // one — cancels it first, so a pending wait never reloads over a page
+    // that was already coming up.
+    let pending_reload = Rc::new(PendingReload::new());
     {
         let counts = std::cell::Cell::new(TerminationCounts::default());
         let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
         let exit_code = exit_code.clone();
         let app = app.clone();
+        let pending_reload = pending_reload.clone();
         view.connect_web_process_terminated(move |view, reason| {
             let mut state = counts.get();
             let action =
@@ -602,6 +695,11 @@ fn activate(
                         "the web process died ({reason:?}), {} time(s); reloading",
                         state.died
                     );
+                    // A death supersedes any back-off still waiting out its
+                    // delay — a stale timer firing over the load this one
+                    // starts would spawn a second web process over it and
+                    // burn crash budget on a death that never happened.
+                    pending_reload.cancel();
                     view.reload();
                 }
                 TerminationAction::ReloadAfter(delay) => {
@@ -615,14 +713,10 @@ fn activate(
                     // Waited out on the main loop rather than slept through:
                     // this handler runs on the GTK thread, and a process that
                     // cannot render still owns the window everyone can see.
+                    // `arm` cancels any wait already pending, so the next
+                    // death replaces this one instead of running beside it.
                     let view = view.clone();
-                    gtk::glib::timeout_add_seconds_local(
-                        delay.as_secs().max(1) as u32,
-                        move || {
-                            view.reload();
-                            gtk::glib::ControlFlow::Break
-                        },
-                    );
+                    pending_reload.arm(delay, move || view.reload());
                 }
                 TerminationAction::Exit(code) => {
                     if code == RETRY_WITHOUT_DMABUF {
@@ -683,7 +777,14 @@ fn activate(
         );
     }
 
-    bridge(&view, &manager, options, app, &showing_fallback)?;
+    bridge(
+        &view,
+        &manager,
+        options,
+        app,
+        &showing_fallback,
+        &pending_reload,
+    )?;
 
     view.load_uri(&options.url);
     window.present();
@@ -717,6 +818,7 @@ fn bridge(
     options: &Options,
     app: &gtk::Application,
     showing_fallback: &Rc<std::cell::Cell<bool>>,
+    pending_reload: &Rc<PendingReload>,
 ) -> Result<()> {
     // Bounded like the outbound queue: a UI thread that is busy with a
     // relayout or a reload must not let the reader thread grow this for the
@@ -858,6 +960,7 @@ fn bridge(
         let reload_gate = OriginGate {
             allowed: origin_allowed.clone(),
         };
+        let pending_reload = pending_reload.clone();
         let shell_url = options.url.clone();
         gtk::glib::spawn_future_local(async move {
             while let Ok(line) = in_rx.recv().await {
@@ -868,6 +971,12 @@ fn bridge(
                         // to be a call into the engine it owned; out of
                         // process it has to travel like everything else.
                         if viewport_shell_bridge::is_reload(&json) {
+                            // Whatever this reload starts makes any back-off
+                            // still waiting out its delay redundant: the
+                            // stale timer used to fire over the page this one
+                            // is bringing up, spawning a second web process
+                            // and spending crash budget on it.
+                            pending_reload.cancel();
                             // From the fallback page a plain reload would
                             // reload the fallback, not the shell, so recovery
                             // loads the real URL afresh. That covers the
@@ -1739,5 +1848,87 @@ mod tests {
         // of panicking, which is what keeps a raised limit from being a crash
         // in the crash handler.
         assert_eq!(degraded_backoff(u32::MAX), DEGRADED_RELOAD_CAP);
+    }
+
+    /// Only one back-off test at a time may drive the default main context:
+    /// `timeout_add_seconds_local` acquires it, and two tests spinning it
+    /// concurrently would fight over that ownership.
+    static TIMER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run the default main context until `done` holds, failing after five
+    /// seconds: the one-second back-off these tests arm is the slowest thing
+    /// being counted, its one-second granularity included.
+    fn spin_until(mut done: impl FnMut() -> bool) {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the armed reload never fired"
+            );
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Run the default main context for `duration`: long enough that a
+    /// one-second timer, granularity and all, had its chance to fire.
+    fn spin_for(duration: std::time::Duration) {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + duration;
+        while std::time::Instant::now() < deadline {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The failure this fixes, from the compositor side: a `shell.reload`
+    /// landing during the wait starts the very load the timer was counting
+    /// down to, and the stale timer then reloads over a page that was coming
+    /// up fine — a second web process spawned over it, and crash budget
+    /// spent on a death that never happened. Superseding must mean the
+    /// pending reload never fires at all.
+    #[test]
+    fn a_superseded_backoff_reload_never_fires() {
+        let _guard = TIMER_TEST_LOCK.lock().expect("the timer-test lock");
+        let pending = Rc::new(PendingReload::new());
+        let fired = Rc::new(std::cell::Cell::new(0u32));
+        pending.arm(std::time::Duration::from_secs(1), {
+            let fired = fired.clone();
+            move || fired.set(fired.get() + 1)
+        });
+        assert!(pending.is_pending());
+
+        pending.cancel();
+        assert!(!pending.is_pending());
+
+        spin_for(std::time::Duration::from_millis(2_500));
+        assert_eq!(fired.get(), 0, "the cancelled timer fired anyway");
+    }
+
+    /// …and from the crash side: a second death during the wait used to arm
+    /// a second timer beside the first, so the stale one fired early —
+    /// before its own back-off had run — and reloaded over the page the
+    /// second death was waiting out. Arming a new back-off must replace the
+    /// pending one, not run alongside it.
+    #[test]
+    fn a_second_backoff_replaces_the_first_instead_of_reloading_twice() {
+        let _guard = TIMER_TEST_LOCK.lock().expect("the timer-test lock");
+        let pending = Rc::new(PendingReload::new());
+        let first = Rc::new(std::cell::Cell::new(0u32));
+        let second = Rc::new(std::cell::Cell::new(0u32));
+        pending.arm(std::time::Duration::from_secs(1), {
+            let first = first.clone();
+            move || first.set(first.get() + 1)
+        });
+        pending.arm(std::time::Duration::from_secs(1), {
+            let second = second.clone();
+            move || second.set(second.get() + 1)
+        });
+
+        spin_until(|| second.get() == 1);
+        spin_for(std::time::Duration::from_millis(200));
+        assert_eq!(first.get(), 0, "the superseded timer fired too");
+        assert!(!pending.is_pending(), "a fired timer is still pending");
     }
 }
