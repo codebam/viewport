@@ -633,12 +633,22 @@ function settingsChoice(options, current, onChange) {
   const group = document.createElement('span');
   group.className = 'settings-choice';
   for (const [value, label] of options) {
+    /* Read once: what this button shows as current is what it is compared
+       against on a click, so the two can never disagree. */
+    const isCurrent = String(value) === String(current);
     const button = document.createElement('button');
     button.className = 'settings-option'
-      + (String(value) === String(current) ? ' active' : '');
+      + (isCurrent ? ' active' : '');
     button.textContent = label;
     button.addEventListener('click', (e) => {
       e.stopPropagation?.();
+      /* The one already in use is not an edit, and saying so matters more
+         for a display than anywhere else: every `output.configure` arms the
+         compositor's revert, so a click on the value already on the screen
+         would raise the Keep bar over a change that never happened and hold
+         Save off until it lapsed. The compositor no-ops the configure, but
+         the panel does not get to ask somebody to confirm a no-op. */
+      if (isCurrent) return;
       onChange(value);
     });
     group.append(button);
