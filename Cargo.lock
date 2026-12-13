@@ -2814,6 +2814,7 @@ dependencies = [
 name = "viewport-ipc"
 version = "0.12.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -1515,3 +1515,21 @@ fn the_one_pass_layout_decoder_declines_what_it_cannot_vouch_for() {
         "a duplicate field is a bad body"
     );
 }
+
+/// The gate declines a large non-layout message without paying the tag read,
+/// and a layout name buried in a large payload still declines at `wire_type`
+/// rather than being mistaken for the tag. A `session.save` at the framing
+/// cap is the shape that matters: the gate used to walk it offset by offset.
+#[test]
+fn the_one_pass_gate_stays_closed_on_large_non_layout_messages() {
+    let filler = "v".repeat(1 << 20);
+    let buried = format!(r#"{{"type":"session.save","state":"{filler}view.layout"}}"#);
+    assert!(decode_view_layout(buried.as_bytes()).is_none());
+    assert!(matches!(
+        crate::parse(buried.as_bytes()),
+        Ok(crate::Request::SessionSave { .. })
+    ));
+
+    let plain = format!(r#"{{"type":"session.save","state":"{filler}"}}"#);
+    assert!(decode_view_layout(plain.as_bytes()).is_none());
+}
