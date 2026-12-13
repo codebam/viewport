@@ -1757,7 +1757,18 @@ function aiUsageTitle(provider) {
  * so the widget collapses through `.module:empty`. */
 function batteryText() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) return '';
+  if (!bat || !(bat.percentage >= 0)) {
+    /* No battery to warn about: forget every threshold, so a battery that
+       comes back — a DisplayDevice that went away and returned — starts
+       unfired rather than carrying warnings from a previous device. The
+       toasts those warnings fired go with them, for the same reason a
+       recovery above a threshold takes its own down: a device that is gone
+       has no charge left to warn about. */
+    lowBatteryWarned.clear();
+    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
+    return '';
+  }
+  checkLowBattery(bat);
   const pct = Math.round(bat.percentage);
   /* md-battery / md-battery-charging / md-battery-alert. Alert is empty. */
   const glyph = bat.state === 'charging' ? '󰂄'
