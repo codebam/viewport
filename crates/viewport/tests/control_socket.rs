@@ -1760,3 +1760,359 @@ fn an_over_max_file_gap_never_reaches_the_shell() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every wire name has a row in the coverage audit, both ways.
+///
+/// `docs/ipc-coverage.md` is the audit this suite's neighbours cite, and the
+/// count at its head is only true while its two tables name every variant:
+/// 114 `Request` + 46 `Event` − the 4 names on both sides
+/// (`session.lock`, `session.unlock`, `shell.command`, `tray.menu.closed`)
+/// = 156 distinct wire names. A variant added without a row used to pass
+/// unnoticed — 44 names had no row at all, which is how the audit came to
+/// claim counts and headless coverage it did not have.
+///
+/// This walks the enums the way `viewport-ipc`'s own documentation test
+/// walks `docs/ipc.md`, so the audit cannot drift from the protocol again:
+/// a new variant fails here until it gains a table row. Combined rows
+/// (`gesture.begin`/`gesture.update`/`gesture.end`) are split on the slash,
+/// so each name is owed its own mention.
+#[test]
+fn every_wire_name_is_enumerated_in_the_coverage_audit() {
+    let doc = include_str!("../../../docs/ipc-coverage.md");
+    let mut enumerated = std::collections::BTreeSet::new();
+    for line in doc.lines() {
+        if !line.starts_with("| `") {
+            continue;
+        }
+        let Some(cell) = line.split('|').nth(1) else {
+            continue;
+        };
+        for name in cell.split('`').skip(1).step_by(2) {
+            for name in name.split('/') {
+                enumerated.insert(name.trim().to_owned());
+            }
+        }
+    }
+
+    let mut declared = std::collections::BTreeSet::new();
+    for variant in viewport_ipc::schema::request_variants() {
+        declared.insert(variant.wire_name.to_owned());
+    }
+    for variant in viewport_ipc::schema::event_variants() {
+        declared.insert(variant.wire_name.to_owned());
+    }
+    assert_eq!(
+        declared.len(),
+        156,
+        "wire-name count moved; recount what the audit enumerates before \
+         touching this table: {declared:?}"
+    );
+
+    let missing: Vec<&str> = declared
+        .difference(&enumerated)
+        .map(String::as_str)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "wire names with no row in docs/ipc-coverage.md: {missing:?}"
+    );
+    let extra: Vec<&str> = enumerated
+        .difference(&declared)
+        .map(String::as_str)
+        .collect();
+    assert!(
+        extra.is_empty(),
+        "rows in docs/ipc-coverage.md naming no wire name: {extra:?}"
+    );
+}
+
+/// The `config.*` setters with nothing behind them but the `config` event —
+/// and a refusal or two.
+///
+/// `config.cursor`, `config.motion`, `config.idle`, `config.keyboard`,
+/// `config.input`, `config.notifications`, `config.magnify`, and (for its
+/// refusal) `config.tiling_mode`, `config.layout` and `config.osk` are covered
+/// by `config_setters_with_machinery_land_and_read_back` and
+/// `unknown_names_over_the_socket_are_refused_not_warned`. These are the rest:
+/// a flag the shell carries, a block stored whole, or a list replaced. There
+/// is no machinery to watch beyond the next `config` event — which is the
+/// point: each is set, read back off that event, and where the handler
+/// refuses a value, refused whole with the prior value standing.
+#[test]
+fn the_remaining_config_setters_land_and_read_back() {
+    let compositor = Compositor::start("config-remaining");
+    let mut client = compositor.connect();
+    let base = client.config();
+
+    // Shell-carried toggles and their defaults, read before anything moves.
+    assert_eq!(base["game_mode"], false);
+    assert_eq!(base["logo"], true);
+    assert_eq!(base["tutorial"], true);
+    assert_eq!(base["focus_crosses_outputs"], true);
+    assert_eq!(base["bar_blur"], true);
+    // `bar` is skipped when unset; `tray` defaults on (see `event/config.rs`).
+    assert!(base["bar"].is_null(), "bar starts unset: {base}");
+    assert_eq!(base["tray"], true);
+
+    // `config.game_mode`: absent toggles, a named value is absolute.
+    client.send(r#"{"type":"config.game_mode","enabled":true}"#);
+    assert_eq!(client.expect("config")["game_mode"], true);
+    client.send(r#"{"type":"config.game_mode"}"#);
+    assert_eq!(client.expect("config")["game_mode"], false);
+
+    // `config.logo` / `config.tutorial`: the empty-desktop pair. Naming the
+    // value already standing is a no-op in `apply_config` (no `config` event
+    // is sent), so it is asserted through the next landed setter's event.
+    client.send(r#"{"type":"config.logo","enabled":false}"#);
+    assert_eq!(client.expect("config")["logo"], false);
+    client.send(r#"{"type":"config.tutorial","enabled":false}"#);
+    assert_eq!(client.expect("config")["tutorial"], false);
+    client.send(r#"{"type":"config.logo","enabled":false}"#);
+    client.send(r#"{"type":"config.game_mode","enabled":false}"#);
+    let config = client.expect("config");
+    assert_eq!(
+        config["logo"], false,
+        "re-naming the value still answers: {config}"
+    );
+
+    // `config.focus_crosses_outputs`: on by default, and the toggle lands.
+    client.send(r#"{"type":"config.focus_crosses_outputs","enabled":false}"#);
+    assert_eq!(client.expect("config")["focus_crosses_outputs"], false);
+    client.send(r#"{"type":"config.focus_crosses_outputs"}"#);
+    assert_eq!(client.expect("config")["focus_crosses_outputs"], true);
+
+    // `config.bar` takes any mode string whole — the shell decides what a
+    // mode means — and `config.bar_blur` toggles like `config.dark_mode`.
+    client.send(r#"{"type":"config.bar","mode":"hidden"}"#);
+    assert_eq!(client.expect("config")["bar"], "hidden");
+    client.send(r#"{"type":"config.bar_blur","enabled":false}"#);
+    assert_eq!(client.expect("config")["bar_blur"], false);
+    client.send(r#"{"type":"config.bar_blur"}"#);
+    assert_eq!(client.expect("config")["bar_blur"], true);
+
+    // `config.group` and `config.clock`: stored blocks, only the fields
+    // given change.
+    client.send(r#"{"type":"config.group","auto_group":false}"#);
+    let config = client.expect("config");
+    assert_eq!(config["group"]["auto_group"], false);
+
+    client.send(r#"{"type":"config.clock","locale":"de-DE","hour12":false,"format":"%H:%M"}"#);
+    let config = client.expect("config");
+    assert_eq!(config["clock"]["locale"], "de-DE");
+    assert_eq!(config["clock"]["hour12"], false);
+    assert_eq!(config["clock"]["format"], "%H:%M");
+
+    // `config.wallpaper_options`: a passthrough; absent (field omitted)
+    // clears it, so the key drops off the next event (`skip_serializing_if`).
+    client.send(r#"{"type":"config.wallpaper_options","options":{"hue":3}}"#);
+    assert_eq!(
+        client.expect("config")["wallpaper_options"]["hue"],
+        3,
+        "the options object did not reach the config event untouched"
+    );
+    client.send(r#"{"type":"config.wallpaper_options"}"#);
+    let config = client.expect("config");
+    assert!(
+        config["wallpaper_options"].is_null(),
+        "absent must clear the options (key omitted): {config}"
+    );
+
+    // `config.tray`: applied at once. Turning it off here is safe headless —
+    // no bus name is held without a session bus — and back on restores it.
+    // (`tests/tray.test.sh` covers the bus half.)
+    client.send(r#"{"type":"config.tray","enabled":false}"#);
+    assert_eq!(client.expect("config")["tray"], false);
+    client.send(r#"{"type":"config.tray","enabled":true}"#);
+    assert_eq!(client.expect("config")["tray"], true);
+
+    // `config.clipboard_history`: the limit lands, an unbounded one refuses.
+    client.send(r#"{"type":"config.clipboard_history","limit":7}"#);
+    assert_eq!(client.expect("config")["clipboard_history"], 7);
+    client.send(r#"{"type":"config.clipboard_history","limit":100000}"#);
+    let error = client.expect("error");
+    assert!(
+        error.to_string().contains("config.clipboard_history"),
+        "{error}"
+    );
+    assert_eq!(client.config()["clipboard_history"], 7);
+
+    // `config.icon_theme`: stored whole.
+    client.send(r#"{"type":"config.icon_theme","theme":"Papirus"}"#);
+    assert_eq!(client.expect("config")["icon_theme"], "Papirus");
+
+    // `config.theme` and `config.rules`: taken whole, as in the file.
+    client.send(r##"{"type":"config.theme","value":{"accent":"#ff0000"}}"##);
+    assert_eq!(client.expect("config")["theme"]["accent"], "#ff0000");
+    client.send(r#"{"type":"config.rules","value":[{"app_id":"foot","floating":true}]}"#);
+    let config = client.expect("config");
+    assert_eq!(config["rules"][0]["app_id"], "foot");
+    assert_eq!(config["rules"][0]["floating"], true);
+
+    // `config.decorations`: anything but "client" keeps the server frame.
+    client.send(r#"{"type":"config.decorations","mode":"client"}"#);
+    assert_eq!(client.expect("config")["decorations"], "client");
+
+    // `config.opacity`: multipliers land, a negative refuses whole.
+    client.send(r#"{"type":"config.opacity","active":0.9,"inactive":0.5}"#);
+    let config = client.expect("config");
+    assert_eq!(config["opacity"]["active"], 0.9);
+    assert_eq!(config["opacity"]["inactive"], 0.5);
+    client.send(r#"{"type":"config.opacity","active":-1.0}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("config.opacity"), "{error}");
+    assert_eq!(client.config()["opacity"]["active"], 0.9);
+
+    // `config.bar_widgets` / `config.bar_items`: the event carries the IPC
+    // shape (tagged widget objects, bare module strings); a list that does
+    // not parse refuses whole.
+    client.send(r#"{"type":"config.bar_widgets","widgets":[{"type":"volume"}]}"#);
+    let config = client.expect("config");
+    assert_eq!(config["bar_widgets"][0]["type"], "volume");
+    client.send(r#"{"type":"config.bar_widgets","widgets":[{"type":"nosuch"}]}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("config.bar_widgets"), "{error}");
+    assert_eq!(client.config()["bar_widgets"][0]["type"], "volume");
+
+    client.send(r#"{"type":"config.bar_items","items":["clock"]}"#);
+    let config = client.expect("config");
+    assert_eq!(config["bar_items"][0], "clock");
+    // `bar_widgets` is `skip_serializing_if = "Option::is_none"`, so the
+    // superseded key drops off the event rather than reading back null.
+    assert!(
+        config["bar_widgets"].is_null(),
+        "the override supersedes the additions (key omitted): {config}"
+    );
+    client.send(r#"{"type":"config.bar_items","items":[{"type":"nosuch"}]}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("config.bar_items"), "{error}");
+    assert_eq!(client.config()["bar_items"][0], "clock");
+
+    // `config.workspaces` and `config.layer_rules`: `msg_cli`'s
+    // `the_rule_setters_take_json` sends the empty replacements (`{}`/`[]`)
+    // through `viewport msg -t` against a running compositor and asserts
+    // only success. Here the non-empty forms must read back off the event.
+    client.send(r#"{"type":"config.workspaces","rules":{"2":{"layout":"scrolling"}}}"#);
+    let config = client.expect("config");
+    assert_eq!(config["workspaces"][0]["workspace"], 2);
+    assert_eq!(config["workspaces"][0]["layout"], "scrolling");
+
+    client.send(r#"{"type":"config.layer_rules","rules":[]}"#);
+    let config = client.expect("config");
+    assert_eq!(
+        config["layer_rules"],
+        serde_json::json!([]),
+        "an empty rule set must read back as the empty list: {config}"
+    );
+    // A matcher that does not parse refuses whole (as does one that does
+    // not compile; the wire only ever sees the one refusal).
+    client.send(r#"{"type":"config.layer_rules","rules":[{"match":{"namespace":{"bogus":1}}}]}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("config.layer_rules"), "{error}");
+}
+
+/// `extensions.query`, `extensions.reload`, `extensions.list`,
+/// `extensions.changed` and `config.extensions`, end to end on the socket.
+///
+/// The fixture is one real extension directory under a config home this test
+/// owns: discovery at startup finds it, `extensions.query` answers with
+/// `extensions.list` naming it, a reload bumps its revision and broadcasts
+/// `extensions.changed`, disabling it through `config.extensions` removes it
+/// (broadcast as a change), and an invalid id refuses.
+#[test]
+fn the_extension_messages_round_trip_over_the_socket() {
+    let pid = std::process::id();
+    let dir = std::path::PathBuf::from(format!("/tmp/viewport-ext-ipc-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ext = dir.join("viewport/extensions/probe");
+    std::fs::create_dir_all(&ext).expect("extension directory");
+    std::fs::write(
+        ext.join("extension.json"),
+        r#"{"id":"probe","name":"Probe","slot":"bar-right","script":"index.js","style":"style.css","version":"1.2.3"}"#,
+    )
+    .expect("manifest");
+    std::fs::write(ext.join("index.js"), "export const probe = 1;\n").expect("script");
+    std::fs::write(ext.join("style.css"), ".probe {}\n").expect("style");
+
+    let compositor = Compositor::builder("extensions-ipc")
+        .env("XDG_CONFIG_HOME", &dir)
+        .owning(dir.clone())
+        .start();
+    let mut client = compositor.connect();
+    client.config();
+
+    // What discovery found, asked for by name. The answer is `extensions.list`
+    // and it names the probe with its manifest's own fields.
+    client.send(r#"{"type":"extensions.query"}"#);
+    let list = client.expect("extensions.list");
+    let entries = list["extensions"].as_array().expect("extensions array");
+    assert_eq!(entries.len(), 1, "one extension was discovered: {list}");
+    assert_eq!(entries[0]["id"], "probe");
+    assert_eq!(entries[0]["name"], "Probe");
+    assert_eq!(entries[0]["slot"], "bar-right");
+    assert_eq!(entries[0]["version"], "1.2.3");
+    assert!(
+        entries[0]["script"]
+            .as_str()
+            .expect("script url")
+            .starts_with("file://"),
+        "the script reaches the shell as a file URL: {}",
+        entries[0]["script"]
+    );
+    let revision = entries[0]["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+
+    // A reload of a named extension broadcasts the full list as
+    // `extensions.changed`, with the bumped revision and the id in `changed`.
+    client.send(r#"{"type":"extensions.reload","id":"probe"}"#);
+    let changed = client.expect("extensions.changed");
+    assert_eq!(changed["changed"], serde_json::json!(["probe"]));
+    let reloaded = changed["extensions"]
+        .as_array()
+        .expect("extensions array")
+        .iter()
+        .find(|entry| entry["id"] == "probe")
+        .expect("the probe is still active");
+    assert_ne!(
+        reloaded["revision"].as_str(),
+        Some(revision.as_str()),
+        "a reload must bump the revision even when the bytes did not change"
+    );
+
+    // An id that names no extension still broadcasts (the bump is for the
+    // named generation), but a malformed id refuses.
+    client.send(r#"{"type":"extensions.reload","id":"../escape"}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("extensions.reload"), "{error}");
+    client.send(r#"{"type":"view.query"}"#);
+    client.expect("config");
+
+    // `config.extensions`: disabling the probe removes it from the active set,
+    // broadcast as a change naming it in `removed`, and a query then answers
+    // with the empty list. An invalid id in `enable`/`disable` refuses whole.
+    client.send(r#"{"type":"config.extensions","disable":["probe"]}"#);
+    let changed = client.expect("extensions.changed");
+    assert_eq!(changed["removed"], serde_json::json!(["probe"]));
+    assert!(
+        changed["extensions"]
+            .as_array()
+            .expect("extensions array")
+            .is_empty(),
+        "the disabled extension left the active set: {changed}"
+    );
+
+    client.send(r#"{"type":"config.extensions","enable":["../escape"]}"#);
+    let error = client.expect("error");
+    assert!(error.to_string().contains("config.extensions"), "{error}");
+
+    client.send(r#"{"type":"extensions.query"}"#);
+    let list = client.expect("extensions.list");
+    assert!(
+        list["extensions"]
+            .as_array()
+            .expect("extensions array")
+            .is_empty(),
+        "the refused half must not have re-enabled anything: {list}"
+    );
+}
