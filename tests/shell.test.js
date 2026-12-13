@@ -149,16 +149,24 @@ class El {
   removeEventListener(type, fn) {
     this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn);
   }
+  /* First match in document order: a real `querySelector` walks the tree
+     depth-first, and a stub that walked it breadth-first would answer
+     differently — the shallower of two matches wins here, which is exactly
+     how a button buried in the settings body used to be skipped in favour of
+     one in a bar appended after it. Order is part of what the shell relies
+     on, so it is part of what this stub has to reproduce. */
   querySelector(sel) {
     const want = sel.replace(/^\./, '');
     const hit = (el) => el._classes.has(want) || el.tagName === want;
-    const stack = [...this.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (hit(el)) return el;
-      stack.push(...el.children);
-    }
-    return null;
+    const walk = (el) => {
+      for (const c of el.children) {
+        if (hit(c)) return c;
+        const found = walk(c);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(this);
   }
   getBoundingClientRect() {
     /* Overridable per element, so a test can place a window off the edge of
@@ -8946,13 +8954,14 @@ if (mode === 'scrolling') {
           ...(time_to_empty === undefined ? {} : { time_to_empty }) }],
         on_battery: state === 'discharging', lid_closed: false,
         profile: 'balanced', profiles: ['balanced'] });
+    /* A toast leaves the way the desktop takes one away: a press on the card,
+       which is the shell's own dismissal. It used to be closed by emitting
+       `notification.close` with the toast's negative shell-local id, but an
+       inbound id is a u32 — the compositor never sends a negative one — so
+       the shell refused that message as malformed and the card stayed,
+       leaving the next assertion counting a toast from the step before it. */
     const closeToasts = () => {
-      for (const c of [...cards()]) {
-        const gone = globalThis.__shell.notificationsMap;
-        for (const [id] of gone ?? []) {
-          if (id < 0) emit({ type: 'notification.close', id });
-        }
-      }
+      for (const card of [...cards()]) card.dispatch('mousedown', {});
     };
 
     /* Start well above every threshold, so the flags begin re-armed. */
@@ -10970,7 +10979,23 @@ if (mode === 'scrolling') {
     sent.slice(before).some((m) => m.type === 'output.configure' &&
       m.name === 'DP-1' && m.scale === 1.5) &&
       all(dialog(), 'settings-confirm').length === 1);
-  click(all(dialog(), 'settings-button').find((b) => b.textContent === 'Keep'));
+
+  /* Where the caret lands while the bar is up, asked in document order
+     because that is how a real `querySelector` answers. The body — with the
+     "Use N×" button that recommended the change in the first place — is
+     appended above the bar, so looking the bar's buttons up by the shared
+     `.settings-button` class returns that button instead: Enter would then
+     apply the same provisional change again rather than answer the question
+     on screen, and the panel would sit there asking forever. The bar has a
+     class of its own for exactly this reason. */
+  check('the caret lands on Keep, not on a "Use N×" button higher up the panel',
+    dialog().querySelector('.settings-confirm-button')?.textContent === 'Keep' &&
+      dialog().querySelector('.settings-confirm-button')?._focused === true);
+  check('and the button it must not land on is the one document order meets first',
+    dialog().querySelector('.settings-button')?.textContent === 'Use 1.5×');
+
+  click(all(dialog(), 'settings-confirm-button')
+    .find((b) => b.textContent === 'Keep'));
 
   before = sent.length;
   click(controls('Arrange')[0]?.children.find((b) =>
@@ -11015,7 +11040,8 @@ if (mode === 'scrolling') {
     all(dialog(), 'settings-confirm').length === 1);
 
   before = sent.length;
-  click(all(dialog(), 'settings-button').find((b) => b.textContent === 'Keep'));
+  click(all(dialog(), 'settings-confirm-button')
+    .find((b) => b.textContent === 'Keep'));
   check('Keep is what ends the compositor\'s countdown',
     sent.slice(before).some((m) => m.type === 'output.confirm'));
   check('and the question goes away with it',
@@ -11029,7 +11055,7 @@ if (mode === 'scrolling') {
       all(dialog(), 'settings-confirm').length === 1);
 
   before = sent.length;
-  click(all(dialog(), 'settings-button')
+  click(all(dialog(), 'settings-confirm-button')
     .find((b) => b.textContent === 'Revert'));
   check('and Revert takes it back without waiting out the deadline',
     sent.slice(before).some((m) => m.type === 'output.revert'));
@@ -11081,7 +11107,8 @@ if (mode === 'scrolling') {
     check('a fresh provisional change asks again',
       all(dialog(), 'settings-confirm').length === 1);
     before = sent.length;
-    click(all(dialog(), 'settings-button').find((b) => b.textContent === 'Keep'));
+    click(all(dialog(), 'settings-confirm-button')
+      .find((b) => b.textContent === 'Keep'));
     check('Keep sends output.confirm (cancels the compositor revert)',
       sent.slice(before).some((m) => m.type === 'output.confirm'));
     [...timers.values()].forEach((t) => t.fn());
