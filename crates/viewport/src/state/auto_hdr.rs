@@ -194,9 +194,10 @@ impl ViewportState {
         // code switched.
         let enabled = self.cm_enabled && self.cm_auto_hdr > 0 && self.udev.is_some();
 
-        // Asked once per output rather than once per window: it costs a DRM
-        // connector read, and a desk full of windows on one screen would
-        // otherwise ask the same question for each of them.
+        // Asked once per output rather than once per window: it is a walk of
+        // the card's surface map plus a cached connector answer, and a desk
+        // full of windows on one screen would otherwise repeat it for each of
+        // them.
         let mut capable_by_output: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
         let mut views = Vec::new();
