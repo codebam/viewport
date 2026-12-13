@@ -942,7 +942,6 @@ fn note_unresponsive(key: &str) {
 #[derive(Debug)]
 struct Unanswered;
 
-
 /// Read one `GetAll` answer into the fields the tray draws from.
 ///
 /// Everything is optional: a property the item did not publish is a property

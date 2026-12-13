@@ -2457,33 +2457,6 @@ mod tests {
         }
     }
 
-    /// A button event from the same invented backend, for the same reason: the
-    /// capture reads only the code and the state.
-    struct FakeButton {
-        button: u32,
-        state: ButtonState,
-    }
-
-    impl Event<FakeBackend> for FakeButton {
-        fn time(&self) -> smithay::backend::input::InputTime {
-            smithay::backend::input::InputTime::now()
-        }
-
-        fn device(&self) -> FakeDevice {
-            FakeDevice
-        }
-    }
-
-    impl smithay::backend::input::PointerButtonEvent<FakeBackend> for FakeButton {
-        fn button_code(&self) -> u32 {
-            self.button
-        }
-
-        fn state(&self) -> ButtonState {
-            self.state
-        }
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct FakeDevice;
 

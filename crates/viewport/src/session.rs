@@ -704,8 +704,10 @@ mod tests {
         let first_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"first"}}}"#;
         let second_layout = r#"{"version":1,"workspaces":{"1":{"type":"leaf","app":"second"}}}"#;
         let first_file = create_new(&first).expect("the first process's stage");
-        write_durable(&first, first_file, |file| file.write_all(first_layout.as_bytes()))
-            .expect("the first process stages its save");
+        write_durable(&first, first_file, |file| {
+            file.write_all(first_layout.as_bytes())
+        })
+        .expect("the first process stages its save");
         let second_file = create_new(&second).expect("the second process's stage");
         write_durable(&second, second_file, |file| {
             file.write_all(second_layout.as_bytes())
@@ -1242,7 +1244,11 @@ mod tests {
         // And the staging name used instead is renamed away like any other. The
         // replaced layout is the one entry the save is meant to leave: it is
         // kept as the `.bak` beside the primary.
-        let session_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let session_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let squatter_name = squatter
             .file_name()
             .unwrap_or_default()
