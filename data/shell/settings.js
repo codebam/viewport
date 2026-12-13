@@ -709,8 +709,13 @@ function settingsNumber(value, onChange) {
     const problem = settingsWholeNumberIssue(input.value);
     settingsMarkInvalid(input, notice, problem);
     if (problem !== null) return;
+    /* Latched only by a commit that sent something. A commit over the value
+       the compositor already has has nothing to send, so latching on it would
+       swallow the next edit too — the box would sit there taking keystrokes
+       and sending none of them until Escape put the value back. */
+    if (n === value) return;
     committed = true;
-    if (n !== value) onChange(n);
+    onChange(n);
   };
 
   input.addEventListener('keydown', (e) => {
@@ -870,8 +875,8 @@ function settingsOptionControl(opt, value, setOption) {
       if (!Number.isFinite(n)) { input.value = fallback; return; }
       if (opt.min !== undefined && n < opt.min) n = opt.min;
       if (opt.max !== undefined && n > opt.max) n = opt.max;
-      committed = true;
-      if (n !== value) setOption(opt.key, n);
+      /* Latched only by a commit that sent something — see settingsNumber. */
+      if (n !== value) { committed = true; setOption(opt.key, n); }
     };
     input.addEventListener('keydown', (e) => {
       if (isRepeatKeydown(e)) return;
