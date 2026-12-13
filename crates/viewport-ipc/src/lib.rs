@@ -131,8 +131,35 @@ pub fn parse(bytes: &[u8]) -> Result<Request, ParseError> {
             message: body_error.to_string(),
         })
     } else {
-        Err(ParseError::UnknownType { name })
+        Err(ParseError::UnknownType {
+            name: echoed_type_name(name),
+        })
     }
+}
+
+/// How much of an unknown type name is echoed back at the sender.
+///
+/// The name is carried in the error event's `context`, repeated in its
+/// message, and written to the debug log on every refusal — so without a
+/// cap a 100 KB `type` string (well inside the 1 MiB framing bound) was
+/// copied into all three per refused message. 64 bytes keeps every name
+/// either side dispatches intact — the longest, `config.focus_crosses_outputs`,
+/// is 28 — and everything past it is shown as a char-boundary prefix plus
+/// `…`, so the cut can never split a character: the result is always text
+/// the shell can parse.
+const MAX_TYPE_NAME_BYTES: usize = 64;
+
+fn echoed_type_name(name: String) -> String {
+    if name.len() <= MAX_TYPE_NAME_BYTES {
+        return name;
+    }
+    let mut end = MAX_TYPE_NAME_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut shown = name[..end].to_owned();
+    shown.push('…');
+    shown
 }
 
 /// The `type` member of a message object, and nothing else.
@@ -522,6 +549,44 @@ mod tests {
             error.to_string(),
             "unknown IPC message type 'view.teleport'"
         );
+    }
+
+    /// The name an unknown type reports itself under is carried in the error
+    /// event's `context`, echoed in its message, and written to the debug
+    /// log on every refusal — so it is capped before it is stored. The
+    /// longest type name either side dispatches is 28 bytes
+    /// (`config.focus_crosses_outputs`); 64 bytes keeps every real name
+    /// intact, suffix and all, and a name past it is shown as a
+    /// char-boundary prefix plus `…`, with the oversized name never
+    /// reaching the event or the log.
+    #[test]
+    fn a_huge_unknown_type_name_is_truncated_before_it_is_echoed() {
+        let huge = ["a".repeat(100_000), "é".repeat(100_000)];
+        for name in huge {
+            let raw = format!(r#"{{"type":"{name}"}}"#);
+            let error = parse(raw.as_bytes()).unwrap_err();
+            let shown = error.context();
+            assert!(
+                shown.len() <= MAX_TYPE_NAME_BYTES + "…".len(),
+                "context is {} bytes",
+                shown.len()
+            );
+            assert!(shown.ends_with('…'), "{shown:?}");
+            assert!(
+                error.to_string().len() <= shown.len() + "unknown IPC message type ''".len(),
+                "message is {} bytes",
+                error.to_string().len()
+            );
+            let Event::Error { context, message } = error.to_event() else {
+                panic!("a refused message must become an error event");
+            };
+            assert_eq!(context, shown);
+            assert!(
+                message.len() < 200,
+                "event message is {} bytes",
+                message.len()
+            );
+        }
     }
 
     #[test]
