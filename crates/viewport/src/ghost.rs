@@ -242,6 +242,32 @@ pub fn fade_progress(duration: Duration, curve: Curve, elapsed: Duration) -> f32
     p as f32
 }
 
+/// The most pixel bytes the kept close frames may hold at once.
+///
+/// A ghost is a full-window `W*H*4` allocation that lives until its fade is
+/// spent, so a burst of closes — a workspace closing twenty windows at once —
+/// would otherwise pin as many full-window copies as it drew. The newest ghost
+/// is kept even when it alone is over budget: a single close still fades.
+pub const GHOST_BUDGET_BYTES: usize = 64 << 20;
+
+/// The most ghosts kept at once, so a flurry of small windows cannot pile up
+/// on the count axis either.
+pub const GHOST_MAX: usize = 16;
+
+/// How many of the oldest kept frames in `sizes` (oldest first) have to go for
+/// the rest to fit `budget` bytes and `max` entries. The newest is always kept.
+pub fn ghosts_to_evict(sizes: &[usize], budget: usize, max: usize) -> usize {
+    let mut total: usize = sizes.iter().sum();
+    let mut keep = sizes.len();
+    let mut evicted = 0;
+    while keep > 1 && (keep > max || total > budget) {
+        total = total.saturating_sub(sizes[evicted]);
+        evicted += 1;
+        keep -= 1;
+    }
+    evicted
+}
+
 /// One closing window's kept frame, and where and how it fades.
 pub struct Ghost {
     /// The window's own surface tree as the compositor last drew it, in
@@ -257,6 +283,9 @@ pub struct Ghost {
     pub size: Size<i32, Logical>,
     /// The whole buffer, in its own logical coordinates (scale 1).
     pub src: Rectangle<f64, Logical>,
+    /// The pixel bytes this ghost keeps alive, which is what the budget above
+    /// counts.
+    pub bytes: usize,
     /// Stable for the ghost's life, so the damage tracker follows one element
     /// rather than a fresh one each frame.
     pub id: Id,
@@ -299,6 +328,7 @@ impl Ghost {
             location,
             size: drawn,
             src: Rectangle::from_size((size.w as f64, size.h as f64).into()),
+            bytes: (size.w.max(0) as usize) * (size.h.max(0) as usize) * 4,
             id: Id::new(),
             started: Instant::now(),
             motion,
@@ -651,6 +681,42 @@ mod tests {
             },
             100.0,
         )
+    }
+
+    /// The budget counts what a ghost actually pins, so a full-window kept
+    /// frame has to report the full window: four bytes a pixel, whatever the
+    /// logical size it is drawn back into.
+    #[test]
+    fn a_kept_frame_reports_the_bytes_it_pins() {
+        let ghost = Ghost::new(
+            &[0; 32 * 8 * 4],
+            (32, 8).into(),
+            (0.0, 0.0).into(),
+            (32, 8).into(),
+            GhostMotion::default(),
+            0.0,
+        );
+        assert_eq!(ghost.bytes, 32 * 8 * 4);
+    }
+
+    /// The cap a burst of closes runs into: the oldest kept frames go first,
+    /// which are the ones closest to the end of their fade, and the newest is
+    /// kept even when it is the reason the list is over budget.
+    #[test]
+    fn eviction_is_oldest_first_and_never_drops_the_newest() {
+        // Under both caps nothing goes.
+        assert_eq!(ghosts_to_evict(&[4, 4, 4], 1 << 20, 16), 0);
+        // Past the count cap, exactly the oldest down to it.
+        assert_eq!(ghosts_to_evict(&[4; 20], 1 << 20, 4), 16);
+        // Past the byte budget: ten 10-byte frames, a 45-byte budget keeps
+        // four of them.
+        assert_eq!(ghosts_to_evict(&[10; 10], 45, 16), 6);
+        // A close bigger than the whole budget still fades: it is the newest,
+        // so everything before it goes and it stays.
+        assert_eq!(ghosts_to_evict(&[10, 1 << 20], 45, 16), 1);
+        assert_eq!(ghosts_to_evict(&[1 << 20], 45, 16), 0);
+        // Nothing kept has nothing to drop.
+        assert_eq!(ghosts_to_evict(&[], 0, 0), 0);
     }
 
     #[test]

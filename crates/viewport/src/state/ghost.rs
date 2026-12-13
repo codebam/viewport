@@ -6,6 +6,14 @@
 
 use super::*;
 
+/// How many closing windows one pass photographs.
+///
+/// A snapshot is an offscreen composite plus a full-window readback, so a
+/// frame that closed many windows at once would otherwise pay for every one of
+/// them in the same pass. Past this, the rest wait for the next frame (and are
+/// dropped by `expire_ghosts` once their motion has run out).
+const SNAPSHOTS_PER_PASS: usize = 2;
+
 /// Detached snapshot metadata for a closed view awaiting its `windowsOut`
 /// photograph. Keeping the handle here rather than in `views` and `space`
 /// guarantees a closed window is unreachable by IPC, hit-testing, and frame
@@ -101,13 +109,28 @@ impl ViewportState {
             return false;
         }
         let mut added = false;
+        let mut taken = 0usize;
         for closing in pending {
             if closing.queued_at.elapsed() >= motion.duration {
                 continue;
             }
+            if taken >= SNAPSHOTS_PER_PASS {
+                // Each snapshot is an offscreen composite and a full readback,
+                // so a burst of closes — a workspace's windows all going at
+                // once — is spread over the next frames instead of stalling
+                // this one on all of them. What is still owed a fade waits in
+                // `closing_views` and expires there if its motion runs out
+                // first.
+                self.closing_views.push(closing);
+                continue;
+            }
+            taken += 1;
             if self.snapshot_one_ghost::<R, B>(closing, motion, renderer) {
                 added = true;
             }
+        }
+        if !self.closing_views.is_empty() {
+            self.needs_render = true;
         }
         if added || !self.ghosts.is_empty() {
             self.needs_render = true;
@@ -136,8 +159,6 @@ impl ViewportState {
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
-        use smithay::utils::Physical;
-
         let bbox = smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
             (closing.box_.x, closing.box_.y).into(),
             (closing.box_.width, closing.box_.height).into(),
@@ -149,13 +170,21 @@ impl ViewportState {
         let drawn = bbox.size;
         let slide_dx = self.close_slide_distance(&bbox, motion.style);
 
-        let mut captured: Option<(Vec<u8>, smithay::utils::Size<i32, Physical>)> = None;
+        // The readback is a mapping that dies with the capture target, and the
+        // ghost's buffer is its own copy of the picture, so the frame is taken
+        // straight from the mapping here rather than through an intermediate
+        // full-window `Vec`: one copy of `W*H*4` bytes per close, not two.
+        let mut ghost = None;
         let result = self.read_window_pixels_for::<R, B, _>(
             &closing.window,
             closing.capture_allowed,
             renderer,
             |pixels, size| {
-                captured = Some((pixels.to_vec(), size));
+                if size.w > 0 && size.h > 0 {
+                    ghost = Some(crate::ghost::Ghost::new(
+                        pixels, size, location, drawn, motion, slide_dx,
+                    ));
+                }
                 Ok(())
             },
         );
@@ -163,22 +192,36 @@ impl ViewportState {
             tracing::debug!("windowsOut: no snapshot of view {}: {e}", closing.id);
             return false;
         }
-        let Some((pixels, size)) = captured else {
+        let Some(ghost) = ghost else {
             return false;
         };
-        if size.w <= 0 || size.h <= 0 {
-            return false;
-        }
         tracing::debug!(
             "windowsOut: view {} fades over {}ms ({:?})",
             closing.id,
             motion.duration.as_millis(),
             motion.style
         );
-        self.ghosts.push(crate::ghost::Ghost::new(
-            &pixels, size, location, drawn, motion, slide_dx,
-        ));
+        self.ghosts.push(ghost);
+        self.trim_ghosts();
         true
+    }
+
+    /// Keep the kept frames inside the module's byte and count budget, oldest
+    /// first: a ghost's fade has been running since it was taken, so the
+    /// oldest is the one closest to going anyway.
+    fn trim_ghosts(&mut self) {
+        let sizes: Vec<usize> = self.ghosts.iter().map(|ghost| ghost.bytes).collect();
+        let evict = crate::ghost::ghosts_to_evict(
+            &sizes,
+            crate::ghost::GHOST_BUDGET_BYTES,
+            crate::ghost::GHOST_MAX,
+        );
+        if evict > 0 {
+            tracing::debug!(
+                "windowsOut: dropping {evict} kept frame(s) to stay inside the ghost budget"
+            );
+            self.ghosts.drain(..evict);
+        }
     }
 
     /// How far a slide carries a closing window: off the nearer horizontal
@@ -1262,6 +1305,46 @@ mod tests {
         );
 
         drop((buffer, xdg_surface, surface));
+    }
+
+    /// A burst of closes must not pin an unbounded number of kept frames. The
+    /// list is trimmed oldest-first, which is the closest to the end of its
+    /// fade, so the newest close — the one whose fade just started — is the one
+    /// that stays.
+    #[test]
+    fn a_burst_of_closes_keeps_only_the_newest_frames() {
+        let mut h = Harness::new("ghost-budget");
+        let motion = crate::ghost::GhostMotion::default();
+        let mut ids = Vec::new();
+        for _ in 0..crate::ghost::GHOST_MAX + 4 {
+            let ghost = crate::ghost::Ghost::new(
+                &[0; 4],
+                (1, 1).into(),
+                (0.0, 0.0).into(),
+                (1, 1).into(),
+                motion,
+                0.0,
+            );
+            ids.push(ghost.id.clone());
+            h.state.ghosts.push(ghost);
+            h.state.trim_ghosts();
+        }
+        assert_eq!(
+            h.state.ghosts.len(),
+            crate::ghost::GHOST_MAX,
+            "the kept frames are capped"
+        );
+        let kept: Vec<_> = h
+            .state
+            .ghosts
+            .iter()
+            .map(|ghost| ghost.id.clone())
+            .collect();
+        assert_eq!(
+            kept,
+            ids[4..].to_vec(),
+            "the oldest closes went first, the newest is kept"
+        );
     }
 
     #[test]
