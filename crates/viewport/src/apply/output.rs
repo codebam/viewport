@@ -326,6 +326,28 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         );
         return;
     }
+    // The sink's power is not its own either. `configure_mirror` took the head
+    // out of the layout and away from its wl_output global, and both come back
+    // only through the detach branch: `set_output_enabled` deliberately maps
+    // nothing and creates no global for a head that is still in
+    // `output_mirrors`. So a power change that got through here switched off a
+    // screen that was still mirroring, and switching it back on returned a head
+    // that is enabled, unmapped and has no wl_output global — a monitor no
+    // client can name and the shell draws nothing on, with no way back short of
+    // detaching. Refused, like the mode and position above, so the only way to
+    // change a sink's power is to detach it first.
+    if let Some(enabled) = config.enabled {
+        if state.output_mirrors.contains_key(&config.name)
+            && state.output_is_enabled(&output) != enabled
+        {
+            reject(
+                state,
+                "output.configure",
+                "detach this mirror before changing its power",
+            );
+            return;
+        }
+    }
     // Whether the mapping this request names differs from the one in place.
     // `mirror` is the one field whose change is applied before the no-op check
     // below; `configure_mirror` skips the teardown and rebuild when it does
@@ -583,6 +605,8 @@ fn to_smithay_transform(transform: Transform) -> SmithayTransform {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// The shell's buffer is the whole layout, so a position has to be judged
     /// by what it does to the desk's extent and not only by where it puts one
     /// screen. UNIT-2 shot from x=1000 to x=20000 is inside every coordinate
@@ -591,7 +615,6 @@ mod tests {
     /// beside UNIT-1, which no GPU will allocate.
     #[test]
     fn output_configure_refuses_a_position_the_frame_cannot_span() {
-        use super::*;
         use crate::handlers::test_client::Harness;
         use smithay::output::{Mode, PhysicalProperties, Subpixel};
 
@@ -744,6 +767,103 @@ mod tests {
         assert!(
             !body.contains("10_000_000"),
             "a second refresh ceiling would let the paths disagree"
+        );
+    }
+
+    /// A mirror sink's power is not its own to change.
+    ///
+    /// `configure_mirror` takes the sink out of the space and hands back its
+    /// wl_output global, and `set_output_enabled` restores neither while the
+    /// head is still in `output_mirrors` — deliberately, because a sink must
+    /// not be mapped into the layout or advertised as a screen of its own.
+    /// So a power request that reached the sink switched it off while it kept
+    /// its mirror entry, and switching it back on then returned a head that
+    /// is enabled, absent from the layout and with no wl_output global: a
+    /// screen no client can name and nothing draws on. Detaching is the only
+    /// thing that puts both facts back, so a power change has to wait for it,
+    /// exactly as a mode, scale or transform change does.
+    ///
+    /// A headless pair is the whole fixture: `output_is_enabled` is the
+    /// headless `disabled` set, two virtual outputs carry the matching mode
+    /// `configure_mirror` requires, and the global map is the same fact the
+    /// udev path keeps on its surface.
+    #[test]
+    fn a_mirror_sinks_power_is_refused_until_the_mirror_is_detached() {
+        fn globals(state: &ViewportState) -> std::collections::HashMap<String, usize> {
+            // Only the names matter here; the ids are what `remove_global`
+            // needs and are not this test's business.
+            state
+                .headless
+                .as_ref()
+                .expect("headless")
+                .globals
+                .keys()
+                .map(|name| (name.clone(), 0usize))
+                .collect()
+        }
+        fn power(state: &mut ViewportState, name: &str, enabled: bool) {
+            crate::apply::apply(
+                state,
+                viewport_ipc::Request::OutputConfigure(OutputConfigure {
+                    name: name.to_owned(),
+                    enabled: Some(enabled),
+                    mode: None,
+                    scale: None,
+                    transform: None,
+                    adaptive_sync: None,
+                    vrr: None,
+                    mirror: None,
+                    x: None,
+                    y: None,
+                }),
+            );
+        }
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("a virtual source");
+        let sink = crate::headless::add(&mut state).expect("a virtual sink");
+        let source_output = state.any_output_by_name(&source).expect("the source");
+        let sink_output = state.any_output_by_name(&sink).expect("the sink");
+        state
+            .configure_mirror(&sink_output, Some(&source))
+            .expect("two virtual heads of one mode mirror");
+
+        // What mirroring a head does to it: out of the layout, and its
+        // wl_output global handed back. The source is the desktop; the sink
+        // only shows what it shows.
+        assert!(state.space.output_geometry(&source_output).is_some());
+        assert!(state.space.output_geometry(&sink_output).is_none());
+        assert!(!globals(&state).contains_key(&sink));
+
+        // A power change on the sink is refused, because it cannot be undone
+        // from here: the sink is still mirroring, so re-enabling it would skip
+        // both the map and the global.
+        power(&mut state, &sink, false);
+
+        assert!(
+            state.output_is_enabled(&sink_output),
+            "a mirror sink was switched off while it still mirrors"
+        );
+        assert_eq!(state.output_mirrors.get(&sink), Some(&source));
+        assert!(state.space.output_geometry(&sink_output).is_none());
+
+        // Detaching is what makes its power its own: the head comes back into
+        // the layout with a global, and the same request then applies.
+        state
+            .configure_mirror(&sink_output, None)
+            .expect("the sink detaches");
+        assert!(state.space.output_geometry(&sink_output).is_some());
+        assert!(globals(&state).contains_key(&sink));
+
+        power(&mut state, &sink, false);
+        assert!(
+            !state.output_is_enabled(&sink_output),
+            "a detached head's power is its own and must still be honoured"
         );
     }
 }
