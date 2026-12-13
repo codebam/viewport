@@ -22,6 +22,7 @@
 // battery — a scan is the radio transmitting, and a scan nobody is looking at
 // is a battery cost with nothing on screen to show for it.
 
+use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,26 @@ use viewport_ipc::event::{AccessPoint, NetworkSnapshot};
 const NM: &str = "org.freedesktop.NetworkManager";
 const MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
 const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
+
+/// How long the bus gets to answer before this worker gives up on it.
+///
+/// None of the calls here takes a deadline of its own: the connection, the
+/// scan request, and a read that is four property reads per access point —
+/// a hundred and sixty of them at a coffee shop. A wedged NetworkManager
+/// therefore parked the worker for the session, with nothing in the log and no
+/// way back, which is the failure `power.rs` already prevented for UPower.
+/// Four seconds is the same order as that worker's and long enough for an
+/// honest bus.
+const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long any single call on the connection may run.
+///
+/// What collects a thread [`crate::dbus_util::with_deadline`] walked away
+/// from: this worker gives up at [`BUS_TIMEOUT`], but the thread handed the
+/// proxy keeps trying until zbus gives up. Without this bound the loser of
+/// that race is abandoned forever, and a daemon that wedges accumulates one
+/// per read.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// `NMDeviceType`, of which two matter here: a radio to join networks with,
 /// and a cable that explains why the machine is online without one.
@@ -171,14 +192,32 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
     let spawned = std::thread::Builder::new()
         .name("network".to_owned())
         .spawn(move || {
-            let connection = match crate::dbus::sync::system() {
-                Ok(connection) => connection,
-                Err(e) => {
-                    tracing::warn!("network: NetworkManager is unavailable: {e:#}");
-                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                    return;
-                }
-            };
+            // Under a deadline like everything else here. A daemon that
+            // accepts the socket and never answers `Hello` would otherwise
+            // leave this thread stuck before it reached its first command,
+            // with nothing in the log to say so. `method_timeout` is the other
+            // half: it is what bounds the calls made after this one, so a
+            // thread abandoned by the deadline above ends by itself.
+            let connection =
+                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-connect", || {
+                    crate::dbus::sync::connection::Builder::system()
+                        .method_timeout(CALL_TIMEOUT)
+                        .build_blocking()
+                }) {
+                    Some(Ok(connection)) => connection,
+                    Some(Err(e)) => {
+                        tracing::warn!("network: NetworkManager is unavailable: {e:#}");
+                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                        return;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "network: the system bus did not answer within {BUS_TIMEOUT:?}"
+                        );
+                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                        return;
+                    }
+                };
 
             // One match rule for the whole daemon rather than one per object.
             // The manager's properties, each device's, each access point's and
@@ -218,6 +257,26 @@ struct Worker {
     /// Whether a picker is up. While it is not, a signal is still received —
     /// the match rule stays — but nothing is read and nothing is sent.
     watching: bool,
+    /// What the last attempt to join something said, carried on the next
+    /// snapshot. Kept here rather than read back off the daemon because
+    /// NetworkManager reports a refused passphrase as an activation that
+    /// ended, with the reason on an object that is gone by the time anything
+    /// could ask.
+    error: Option<String>,
+    /// What the reads fill in and what they are read against — see [`Cache`].
+    cache: Cache,
+}
+
+/// What the worker keeps between reads, and what a read fills in.
+///
+/// A read runs on the throwaway thread [`crate::dbus_util::with_deadline`]
+/// hands it, so the state it touches travels with it rather than sitting on
+/// the worker that is waiting: [`Worker::read`] copies this into the closure,
+/// the read on the other thread works on that copy, and the answer is put back
+/// when it arrives. A read that times out puts nothing back, which leaves
+/// these as they were — the same rule the snapshot follows.
+#[derive(Clone, Default)]
+struct Cache {
     /// How the networks of the last read classify themselves, by SSID.
     ///
     /// The picker draws a row per network from the snapshot, and joining one
@@ -227,16 +286,6 @@ struct Worker {
     /// `read` so that the join can say so without the shell having to send
     /// the answer back.
     security: HashMap<String, String>,
-    /// What the last attempt to join something said, carried on the next
-    /// snapshot. Kept here rather than read back off the daemon because
-    /// NetworkManager reports a refused passphrase as an activation that
-    /// ended, with the reason on an object that is gone by the time anything
-    /// could ask.
-    error: Option<String>,
-    /// What `LastScan` read when a scan was asked for, or `None` when this
-    /// compositor has not asked for one since the picker opened. See
-    /// [`Worker::scanning`].
-    scan_asked: Option<i64>,
     /// Saved wireless connections by SSID, and when they were read.
     ///
     /// Rebuilding this costs one `ListConnections` plus a `GetSettings` per
@@ -246,9 +295,13 @@ struct Worker {
     /// clears it so the list is fresh when it matters.
     known: HashMap<String, zbus::OwnedObjectPath>,
     known_at: Option<std::time::Instant>,
+    /// What `LastScan` read when a scan was asked for, or `None` when this
+    /// compositor has not asked for one since the picker opened. See
+    /// [`Worker::scan`] and [`scanning`].
+    scan_asked: Option<i64>,
 }
 
-/// How long [`Worker::known`] is believed without re-reading NetworkManager.
+/// How long [`Cache::known`] is believed without re-reading NetworkManager.
 ///
 /// A saved connection can be edited in place — same object path, new SSID — and
 /// nothing this worker subscribes to says so, so the cache expires rather than
@@ -265,11 +318,8 @@ impl Worker {
             events,
             last: NetworkSnapshot::default(),
             watching: false,
-            security: HashMap::new(),
             error: None,
-            scan_asked: None,
-            known: HashMap::new(),
-            known_at: None,
+            cache: Cache::default(),
         }
     }
 
@@ -289,7 +339,7 @@ impl Worker {
                         // where their one-click-join flag is shown, and a
                         // connection added since it was last open should not
                         // wait out the cache.
-                        self.known_at = None;
+                        self.cache.known_at = None;
                         self.refresh();
                         self.scan();
                     } else {
@@ -297,9 +347,9 @@ impl Worker {
                         // rather than comparing against a list from an hour
                         // ago and deciding nothing changed.
                         self.last = NetworkSnapshot::default();
-                        self.security.clear();
+                        self.cache.security.clear();
                         self.error = None;
-                        self.scan_asked = None;
+                        self.cache.scan_asked = None;
                     }
                 }
                 _ if !self.watching => {}
@@ -315,7 +365,7 @@ impl Worker {
                         self.refresh();
                         continue;
                     }
-                    let security = self.security.get(&ssid).cloned().unwrap_or_default();
+                    let security = self.cache.security.get(&ssid).cloned().unwrap_or_default();
                     self.error = self
                         .connect(&ssid, passphrase.as_deref(), &security)
                         .err()
@@ -347,224 +397,33 @@ impl Worker {
         let _ = self.events.send(Message::Snapshot(snapshot));
     }
 
+    /// Read everything, giving up on a bus that does not answer.
+    ///
+    /// A read is four property reads per access point on a bus, so a wedged
+    /// daemon is not a slow answer but no answer at all — and it used to park
+    /// this worker for the session, with nothing in the log and no way back.
+    /// The read runs on a throwaway thread and this one gives up at
+    /// [`BUS_TIMEOUT`], keeping the last snapshot rather than inventing an
+    /// empty one: a picker that says nothing is there is worse than one
+    /// showing the list from a minute ago, and the next signal reads again.
     fn read(&mut self) -> NetworkSnapshot {
-        let Some(manager) = self.proxy(MANAGER_PATH, NM) else {
-            return NetworkSnapshot::default();
+        let connection = self.connection.clone();
+        let error = self.error.clone();
+        let mut cache = self.cache.clone();
+        let answered = crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-read", move || {
+            let snapshot = read_snapshot(&connection, &mut cache, error);
+            (snapshot, cache)
+        });
+        let Some((snapshot, cache)) = answered else {
+            tracing::warn!(
+                "network: the bus did not answer within {BUS_TIMEOUT:?}; keeping the last snapshot"
+            );
+            return self.last.clone();
         };
-
-        let mut snapshot = NetworkSnapshot {
-            available: true,
-            enabled: manager.property::<bool>("WirelessEnabled").unwrap_or(false),
-            state: match manager.property::<u32>("State").unwrap_or(0) {
-                STATE_CONNECTED_LOCAL..=STATE_CONNECTED_GLOBAL => "connected",
-                STATE_CONNECTING => "connecting",
-                0 => "unknown",
-                _ => "disconnected",
-            }
-            .to_owned(),
-            error: self.error.clone(),
-            ..NetworkSnapshot::default()
-        };
-
-        let devices: Vec<zbus::OwnedObjectPath> = manager.property("Devices").unwrap_or_default();
-        let known = self.known_networks();
-
-        for path in &devices {
-            let Some(device) = self.proxy(path.as_str(), "org.freedesktop.NetworkManager.Device")
-            else {
-                continue;
-            };
-            let kind = device.property::<u32>("DeviceType").unwrap_or(0);
-            let state = device.property::<u32>("State").unwrap_or(0);
-            if kind == DEVICE_ETHERNET && state == DEVICE_ACTIVATED {
-                snapshot.wired = true;
-                continue;
-            }
-            if kind != DEVICE_WIFI {
-                continue;
-            }
-            // The first wireless device and no other. A machine with two is a
-            // laptop with a USB adapter plugged in, and a picker that listed
-            // both radios' views of the same room would offer every network
-            // twice with no way to tell which row was which.
-            if snapshot.wireless {
-                continue;
-            }
-            snapshot.wireless = true;
-            self.read_wireless(path, &known, &mut snapshot);
-        }
-
+        // Nothing comes back from a read that timed out, which leaves the
+        // caches as they were rather than half-filled.
+        self.cache = cache;
         snapshot
-    }
-
-    /// One wireless device: what it can see, and what it is on.
-    fn read_wireless(
-        &mut self,
-        path: &zbus::OwnedObjectPath,
-        known: &HashMap<String, zbus::OwnedObjectPath>,
-        snapshot: &mut NetworkSnapshot,
-    ) {
-        let Some(wireless) = self.proxy(
-            path.as_str(),
-            "org.freedesktop.NetworkManager.Device.Wireless",
-        ) else {
-            return;
-        };
-
-        // The path of the access point in use, so the row for it can say so.
-        // `"/"` is the object path that means none, which is what this
-        // property is while the radio is associating or off.
-        let active: String = wireless
-            .property::<zbus::OwnedObjectPath>("ActiveAccessPoint")
-            .map(|path| path.as_str().to_owned())
-            .unwrap_or_default();
-
-        let points: Vec<zbus::OwnedObjectPath> =
-            wireless.property("AccessPoints").unwrap_or_default();
-        // Capped: a wedged daemon could hand back an unbounded list, and
-        // the merge below is O(n^2) in it. A few hundred is far past any
-        // real radio's view.
-        const MAX_ACCESS_POINTS: usize = 512;
-        let points = &points[..points.len().min(MAX_ACCESS_POINTS)];
-
-        // Merged by name rather than listed by radio. A house with a mesh
-        // publishes the same SSID from three access points and joining it is
-        // joining the network; three rows that all say "kitchen" is a choice
-        // that is not one. The strongest of them is the one whose strength the
-        // row shows, because that is the one the radio would use.
-        let mut observations: Vec<Observed> = Vec::with_capacity(points.len());
-        for point in points {
-            let Some(proxy) =
-                self.proxy(point.as_str(), "org.freedesktop.NetworkManager.AccessPoint")
-            else {
-                continue;
-            };
-            let raw: Vec<u8> = proxy.property("Ssid").unwrap_or_default();
-            // A hidden network publishes an empty SSID and a non-UTF-8 one
-            // cannot be written into JSON, drawn in a list or typed back.
-            // Neither is a row somebody could act on.
-            let Ok(ssid) = String::from_utf8(raw) else {
-                continue;
-            };
-            if ssid.is_empty() {
-                continue;
-            }
-
-            observations.push(Observed {
-                ssid,
-                strength: proxy.property::<u8>("Strength").unwrap_or(0),
-                security: security_of(
-                    proxy.property::<u32>("Flags").unwrap_or(0),
-                    proxy.property::<u32>("WpaFlags").unwrap_or(0),
-                    proxy.property::<u32>("RsnFlags").unwrap_or(0),
-                ),
-                active: !active.is_empty() && active != "/" && active == point.as_str(),
-            });
-        }
-        let merged = merge_access_points(observations, known);
-
-        // Remembered for the join: what each network advertised is what the
-        // connection document has to ask for. See `new_connection`. Pruned
-        // to the current scan — networks that have gone away should not
-        // linger for the session, only to be joined by a name the picker
-        // no longer shows.
-        let current: HashSet<&str> = merged.iter().map(|row| row.ssid.as_str()).collect();
-        self.security
-            .retain(|ssid, _| current.contains(ssid.as_str()));
-        for row in &merged {
-            self.security
-                .insert(row.ssid.clone(), row.security.to_owned());
-        }
-
-        snapshot.ssid = merged
-            .iter()
-            .find(|row| row.active)
-            .map(|row| row.ssid.clone());
-        snapshot.access_points = merged;
-        snapshot.scanning = self.scanning(&wireless);
-    }
-
-    /// Whether the scan this compositor asked for has finished.
-    ///
-    /// There is no "scanning" property, and `LastScan` — the one thing the
-    /// interface offers — is a `CLOCK_BOOTTIME` timestamp in milliseconds,
-    /// which this process cannot read: `Instant` is `CLOCK_MONOTONIC` and the
-    /// two differ by however long the machine has been suspended. So the
-    /// comparison is against the daemon's own previous answer rather than
-    /// against a clock. `RequestScan` records what `LastScan` was when it was
-    /// asked, and the scan is running until that number moves.
-    ///
-    /// It only ever says a word on the picker, so the one case it gets wrong —
-    /// a scan somebody else asked for, which this never saw begin — costs
-    /// nothing but the word.
-    fn scanning(&self, wireless: &crate::dbus::sync::Proxy<'static>) -> bool {
-        let Some(asked) = self.scan_asked else {
-            return false;
-        };
-        wireless.property::<i64>("LastScan").unwrap_or(-1) == asked
-    }
-
-    /// Every saved wireless connection, by the network it is for.
-    ///
-    /// This is what tells a row that can be joined with one click from one
-    /// that has to ask for a passphrase first, and it is also how a known
-    /// network is activated: the connection object is what
-    /// `ActivateConnection` takes.
-    ///
-    /// Cached, because the answer changes only when a connection is added,
-    /// removed or edited, and this is called on every NetworkManager property
-    /// signal. Cloned rather than borrowed because the caller needs `&mut
-    /// self` to read the access points, and a map of saved networks is small
-    /// next to the `GetSettings` round trip per connection it replaces.
-    fn known_networks(&mut self) -> HashMap<String, zbus::OwnedObjectPath> {
-        if self.known_at.is_some_and(|at| at.elapsed() < KNOWN_TTL) {
-            return self.known.clone();
-        }
-
-        let mut known = HashMap::new();
-        let Some(settings) = self.proxy(SETTINGS_PATH, "org.freedesktop.NetworkManager.Settings")
-        else {
-            // Settings is unavailable but the daemon is not: keep the last
-            // answer rather than telling the picker no network is saved, which
-            // would make every row look like it needs a passphrase.
-            return self.known.clone();
-        };
-        let connections: Vec<zbus::OwnedObjectPath> = match settings.method("ListConnections", &())
-        {
-            Ok(connections) => connections,
-            Err(_) => {
-                // Transient failure: keep the last answer without
-                // extending the cache, mirroring the Settings branch
-                // above — an empty list cached here would poison
-                // `KNOWN_TTL` with "nothing saved".
-                return self.known.clone();
-            }
-        };
-        for path in connections {
-            let Some(proxy) = self.proxy(
-                path.as_str(),
-                "org.freedesktop.NetworkManager.Settings.Connection",
-            ) else {
-                continue;
-            };
-            type Settings = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
-            let Ok(sections) = proxy.method::<(), Settings>("GetSettings", &()) else {
-                continue;
-            };
-            let Some(wireless) = sections.get("802-11-wireless") else {
-                continue;
-            };
-            let Some(raw) = wireless.get("ssid").and_then(as_bytes) else {
-                continue;
-            };
-            if let Ok(ssid) = String::from_utf8(raw) {
-                known.insert(ssid, path);
-            }
-        }
-
-        self.known = known;
-        self.known_at = Some(std::time::Instant::now());
-        self.known.clone()
     }
 
     /// Ask the radio to look around.
@@ -574,38 +433,24 @@ impl Worker {
     /// is a `PropertiesChanged` that comes back here as a refresh. A scan
     /// already in progress is refused with `AlreadyScanning`, which is not
     /// worth reporting — it means the thing that was asked for is happening.
+    ///
+    /// Under the same deadline as a read, and for the same reason: the
+    /// `LastScan` read and the `RequestScan` that follows it are two more
+    /// round trips to a daemon that may have stopped answering.
     fn scan(&mut self) {
-        let Some(path) = self.wireless_device() else {
-            return;
-        };
-        let Some(wireless) = self.proxy(
-            path.as_str(),
-            "org.freedesktop.NetworkManager.Device.Wireless",
-        ) else {
-            return;
-        };
-        // Read before asking, so that "the number has not moved" is a question
-        // about this scan and not about one that finished a minute ago.
-        let before = wireless.property::<i64>("LastScan").unwrap_or(-1);
-        let options: HashMap<&str, zbus::Variant> = HashMap::new();
-        match wireless.method::<(HashMap<&str, zbus::Variant>,), ()>("RequestScan", &(options,)) {
-            Ok(()) => self.scan_asked = Some(before),
-            // `AlreadyScanning` is not a failure — what was asked for is
-            // happening — and neither is a radio that is switched off, which
-            // is a picker that already says so.
-            Err(e) => tracing::debug!("network: a scan was refused: {e}"),
+        let connection = self.connection.clone();
+        let asked = crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-scan", move || {
+            scan_now(&connection)
+        });
+        match asked {
+            Some(Some(before)) => self.cache.scan_asked = Some(before),
+            // Refused — `AlreadyScanning`, or a radio that is switched off —
+            // and `scan_now` has said which at debug.
+            Some(None) => {}
+            None => {
+                tracing::warn!("network: a scan did not answer within {BUS_TIMEOUT:?}");
+            }
         }
-    }
-
-    /// The first wireless device, which is the one everything acts on.
-    fn wireless_device(&self) -> Option<zbus::OwnedObjectPath> {
-        let manager = self.proxy(MANAGER_PATH, NM)?;
-        let devices: Vec<zbus::OwnedObjectPath> = manager.property("Devices").unwrap_or_default();
-        devices.into_iter().find(|path| {
-            self.proxy(path.as_str(), "org.freedesktop.NetworkManager.Device")
-                .and_then(|device| device.property::<u32>("DeviceType").ok())
-                == Some(DEVICE_WIFI)
-        })
     }
 
     /// Join a network, one of the two ways there are to.
@@ -634,21 +479,22 @@ impl Worker {
         security: &str,
     ) -> Result<(), String> {
         validate_ssid(ssid)?;
-        let manager = self
-            .proxy(MANAGER_PATH, NM)
+        let manager = proxy(&self.connection, MANAGER_PATH, NM)
             .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        let device = self
-            .wireless_device()
+        let device = wireless_device(&self.connection)
             .ok_or_else(|| "there is no wireless device".to_owned())?;
 
-        if let Some(connection) = self.known_networks().get(ssid) {
+        // Read or re-read before the join: the answer is which saved
+        // connection this network already has, if any.
+        known_networks(&self.connection, &mut self.cache);
+        if let Some(saved) = self.cache.known.get(ssid).cloned() {
             // `"/"` for the specific object: any access point publishing this
             // network will do, which is the whole point of a mesh.
             let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
             return manager
                 .method::<_, zbus::OwnedObjectPath>(
                     "ActivateConnection",
-                    &(connection.as_ref(), device.as_ref(), root),
+                    &(saved.as_ref(), device.as_ref(), root),
                 )
                 .map(|_| ())
                 .map_err(crate::dbus_util::complaint);
@@ -673,13 +519,15 @@ impl Worker {
     /// the radio should stop being on it, and `Disconnect` is the one call
     /// that says exactly that whatever is currently active.
     fn disconnect(&self) -> Result<(), String> {
-        let device = self
-            .wireless_device()
+        let device = wireless_device(&self.connection)
             .ok_or_else(|| "there is no wireless device".to_owned())?;
-        let proxy = self
-            .proxy(device.as_str(), "org.freedesktop.NetworkManager.Device")
-            .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        proxy
+        let device_proxy = proxy(
+            &self.connection,
+            device.as_str(),
+            "org.freedesktop.NetworkManager.Device",
+        )
+        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+        device_proxy
             .method::<(), ()>("Disconnect", &())
             .map_err(crate::dbus_util::complaint)
     }
@@ -689,8 +537,7 @@ impl Worker {
     /// flicked on the side of a laptop changes this without anything on screen
     /// hearing about it first.
     fn set_radio(&self, enabled: Option<bool>) -> Result<(), String> {
-        let manager = self
-            .proxy(MANAGER_PATH, NM)
+        let manager = proxy(&self.connection, MANAGER_PATH, NM)
             .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
         let enabled = match enabled {
             Some(enabled) => enabled,
@@ -700,19 +547,311 @@ impl Worker {
             .put_property("WirelessEnabled", enabled)
             .map_err(crate::dbus_util::complaint)
     }
+}
 
-    fn proxy(&self, path: &str, interface: &str) -> Option<crate::dbus::sync::Proxy<'static>> {
-        crate::dbus::sync::proxy::Builder::new(&self.connection)
-            .destination(NM.to_owned())
-            .path(path.to_owned())
-            .interface(interface.to_owned())
-            // Uncached for the reason power.rs gives: these properties are
-            // read once each and thrown away, and a cache is a second
-            // subscription per object — one per access point, here.
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build_blocking()
-            .ok()
+/// Read the daemon, on the thread [`Worker::read`] hands the work to.
+///
+/// Free rather than a method so it can run where there is a connection, a copy
+/// of the caches and no worker — the same shape `read_snapshot` has in
+/// `power.rs`. Everything in it is bus I/O, which is what the deadline around
+/// it is for.
+fn read_snapshot(
+    connection: &crate::dbus::sync::Connection,
+    cache: &mut Cache,
+    error: Option<String>,
+) -> NetworkSnapshot {
+    let Some(manager) = proxy(connection, MANAGER_PATH, NM) else {
+        return NetworkSnapshot::default();
+    };
+
+    let mut snapshot = NetworkSnapshot {
+        available: true,
+        enabled: manager.property::<bool>("WirelessEnabled").unwrap_or(false),
+        state: match manager.property::<u32>("State").unwrap_or(0) {
+            STATE_CONNECTED_LOCAL..=STATE_CONNECTED_GLOBAL => "connected",
+            STATE_CONNECTING => "connecting",
+            0 => "unknown",
+            _ => "disconnected",
+        }
+        .to_owned(),
+        error,
+        ..NetworkSnapshot::default()
+    };
+
+    let devices: Vec<zbus::OwnedObjectPath> = manager.property("Devices").unwrap_or_default();
+    known_networks(connection, cache);
+
+    for path in &devices {
+        let Some(device) = proxy(
+            connection,
+            path.as_str(),
+            "org.freedesktop.NetworkManager.Device",
+        ) else {
+            continue;
+        };
+        let kind = device.property::<u32>("DeviceType").unwrap_or(0);
+        let state = device.property::<u32>("State").unwrap_or(0);
+        if kind == DEVICE_ETHERNET && state == DEVICE_ACTIVATED {
+            snapshot.wired = true;
+            continue;
+        }
+        if kind != DEVICE_WIFI {
+            continue;
+        }
+        // The first wireless device and no other. A machine with two is a
+        // laptop with a USB adapter plugged in, and a picker that listed
+        // both radios' views of the same room would offer every network
+        // twice with no way to tell which row was which.
+        if snapshot.wireless {
+            continue;
+        }
+        snapshot.wireless = true;
+        read_wireless(connection, path, cache, &mut snapshot);
     }
+
+    snapshot
+}
+
+/// One wireless device: what it can see, and what it is on.
+fn read_wireless(
+    connection: &crate::dbus::sync::Connection,
+    path: &zbus::OwnedObjectPath,
+    cache: &mut Cache,
+    snapshot: &mut NetworkSnapshot,
+) {
+    let Some(wireless) = proxy(
+        connection,
+        path.as_str(),
+        "org.freedesktop.NetworkManager.Device.Wireless",
+    ) else {
+        return;
+    };
+
+    // The path of the access point in use, so the row for it can say so.
+    // `"/"` is the object path that means none, which is what this
+    // property is while the radio is associating or off.
+    let active: String = wireless
+        .property::<zbus::OwnedObjectPath>("ActiveAccessPoint")
+        .map(|path| path.as_str().to_owned())
+        .unwrap_or_default();
+
+    let points: Vec<zbus::OwnedObjectPath> = wireless.property("AccessPoints").unwrap_or_default();
+    // Capped: a wedged daemon could hand back an unbounded list, and
+    // the merge below is O(n^2) in it. A few hundred is far past any
+    // real radio's view.
+    const MAX_ACCESS_POINTS: usize = 512;
+    let points = &points[..points.len().min(MAX_ACCESS_POINTS)];
+
+    // Merged by name rather than listed by radio. A house with a mesh
+    // publishes the same SSID from three access points and joining it is
+    // joining the network; three rows that all say "kitchen" is a choice
+    // that is not one. The strongest of them is the one whose strength the
+    // row shows, because that is the one the radio would use.
+    let mut observations: Vec<Observed> = Vec::with_capacity(points.len());
+    for point in points {
+        let Some(point_proxy) = proxy(
+            connection,
+            point.as_str(),
+            "org.freedesktop.NetworkManager.AccessPoint",
+        ) else {
+            continue;
+        };
+        let raw: Vec<u8> = point_proxy.property("Ssid").unwrap_or_default();
+        // A hidden network publishes an empty SSID and a non-UTF-8 one
+        // cannot be written into JSON, drawn in a list or typed back.
+        // Neither is a row somebody could act on.
+        let Ok(ssid) = String::from_utf8(raw) else {
+            continue;
+        };
+        if ssid.is_empty() {
+            continue;
+        }
+
+        observations.push(Observed {
+            ssid,
+            strength: point_proxy.property::<u8>("Strength").unwrap_or(0),
+            security: security_of(
+                point_proxy.property::<u32>("Flags").unwrap_or(0),
+                point_proxy.property::<u32>("WpaFlags").unwrap_or(0),
+                point_proxy.property::<u32>("RsnFlags").unwrap_or(0),
+            ),
+            active: !active.is_empty() && active != "/" && active == point.as_str(),
+        });
+    }
+    let merged = merge_access_points(observations, &cache.known);
+
+    // Remembered for the join: what each network advertised is what the
+    // connection document has to ask for. See `new_connection`. Pruned
+    // to the current scan — networks that have gone away should not
+    // linger for the session, only to be joined by a name the picker
+    // no longer shows.
+    let current: HashSet<&str> = merged.iter().map(|row| row.ssid.as_str()).collect();
+    cache
+        .security
+        .retain(|ssid, _| current.contains(ssid.as_str()));
+    for row in &merged {
+        cache
+            .security
+            .insert(row.ssid.clone(), row.security.to_owned());
+    }
+
+    snapshot.ssid = merged
+        .iter()
+        .find(|row| row.active)
+        .map(|row| row.ssid.clone());
+    snapshot.access_points = merged;
+    snapshot.scanning = scanning(cache.scan_asked, &wireless);
+}
+
+/// Whether the scan this compositor asked for has finished.
+///
+/// There is no "scanning" property, and `LastScan` — the one thing the
+/// interface offers — is a `CLOCK_BOOTTIME` timestamp in milliseconds,
+/// which this process cannot read: `Instant` is `CLOCK_MONOTONIC` and the
+/// two differ by however long the machine has been suspended. So the
+/// comparison is against the daemon's own previous answer rather than
+/// against a clock. `RequestScan` records what `LastScan` was when it was
+/// asked, and the scan is running until that number moves.
+///
+/// It only ever says a word on the picker, so the one case it gets wrong —
+/// a scan somebody else asked for, which this never saw begin — costs
+/// nothing but the word.
+fn scanning(asked: Option<i64>, wireless: &crate::dbus::sync::Proxy<'static>) -> bool {
+    let Some(asked) = asked else {
+        return false;
+    };
+    wireless.property::<i64>("LastScan").unwrap_or(-1) == asked
+}
+
+/// Every saved wireless connection, by the network it is for.
+///
+/// This is what tells a row that can be joined with one click from one
+/// that has to ask for a passphrase first, and it is also how a known
+/// network is activated: the connection object is what
+/// `ActivateConnection` takes.
+///
+/// Cached, because the answer changes only when a connection is added,
+/// removed or edited, and this is called on every NetworkManager property
+/// signal. The caller reads the map back out of the cache it was handed,
+/// which is cheaper than the `GetSettings` round trip per connection this
+/// replaces — and it is a copy of that cache, so a read that times out
+/// leaves the last answer standing.
+fn known_networks(connection: &crate::dbus::sync::Connection, cache: &mut Cache) {
+    if cache.known_at.is_some_and(|at| at.elapsed() < KNOWN_TTL) {
+        return;
+    }
+
+    let mut known = HashMap::new();
+    let Some(settings) = proxy(
+        connection,
+        SETTINGS_PATH,
+        "org.freedesktop.NetworkManager.Settings",
+    ) else {
+        // Settings is unavailable but the daemon is not: keep the last
+        // answer rather than telling the picker no network is saved, which
+        // would make every row look like it needs a passphrase.
+        return;
+    };
+    let connections: Vec<zbus::OwnedObjectPath> = match settings.method("ListConnections", &()) {
+        Ok(connections) => connections,
+        Err(_) => {
+            // Transient failure: keep the last answer without
+            // extending the cache, mirroring the Settings branch
+            // above — an empty list cached here would poison
+            // `KNOWN_TTL` with "nothing saved".
+            return;
+        }
+    };
+    for path in connections {
+        let Some(saved) = proxy(
+            connection,
+            path.as_str(),
+            "org.freedesktop.NetworkManager.Settings.Connection",
+        ) else {
+            continue;
+        };
+        type Settings = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
+        let Ok(sections) = saved.method::<(), Settings>("GetSettings", &()) else {
+            continue;
+        };
+        let Some(wireless) = sections.get("802-11-wireless") else {
+            continue;
+        };
+        let Some(raw) = wireless.get("ssid").and_then(as_bytes) else {
+            continue;
+        };
+        if let Ok(ssid) = String::from_utf8(raw) {
+            known.insert(ssid, path);
+        }
+    }
+
+    cache.known = known;
+    cache.known_at = Some(std::time::Instant::now());
+}
+
+/// Ask the radio to look around, on the thread [`Worker::scan`] hands it to.
+///
+/// Returns what `LastScan` said before the request when the daemon took it,
+/// so that "the number has not moved" is a question about this scan rather
+/// than about one that finished a minute ago, and `None` when the request was
+/// refused. `AlreadyScanning` is not a failure — what was asked for is
+/// happening — and neither is a radio that is switched off, which is a picker
+/// that already says so.
+fn scan_now(connection: &crate::dbus::sync::Connection) -> Option<i64> {
+    let path = wireless_device(connection)?;
+    let wireless = proxy(
+        connection,
+        path.as_str(),
+        "org.freedesktop.NetworkManager.Device.Wireless",
+    )?;
+    // Read before asking, so that "the number has not moved" is a question
+    // about this scan and not about one that finished a minute ago.
+    let before = wireless.property::<i64>("LastScan").unwrap_or(-1);
+    let options: HashMap<&str, zbus::Variant> = HashMap::new();
+    match wireless.method::<(HashMap<&str, zbus::Variant>,), ()>("RequestScan", &(options,)) {
+        Ok(()) => Some(before),
+        Err(e) => {
+            tracing::debug!("network: a scan was refused: {e}");
+            None
+        }
+    }
+}
+
+/// The first wireless device, which is the one everything acts on.
+fn wireless_device(connection: &crate::dbus::sync::Connection) -> Option<zbus::OwnedObjectPath> {
+    let manager = proxy(connection, MANAGER_PATH, NM)?;
+    let devices: Vec<zbus::OwnedObjectPath> = manager.property("Devices").unwrap_or_default();
+    devices.into_iter().find(|path| {
+        proxy(
+            connection,
+            path.as_str(),
+            "org.freedesktop.NetworkManager.Device",
+        )
+        .and_then(|device| device.property::<u32>("DeviceType").ok())
+            == Some(DEVICE_WIFI)
+    })
+}
+
+/// A proxy onto one NetworkManager object, with property caching off.
+///
+/// Free rather than a method because [`read_snapshot`] runs on the throwaway
+/// thread [`crate::dbus_util::with_deadline`] hands it, where there is a
+/// connection and no worker.
+fn proxy(
+    connection: &crate::dbus::sync::Connection,
+    path: &str,
+    interface: &str,
+) -> Option<crate::dbus::sync::Proxy<'static>> {
+    crate::dbus::sync::proxy::Builder::new(connection)
+        .destination(NM.to_owned())
+        .path(path.to_owned())
+        .interface(interface.to_owned())
+        // Uncached for the reason power.rs gives: these properties are
+        // read once each and thrown away, and a cache is a second
+        // subscription per object — one per access point, here.
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build_blocking()
+        .ok()
 }
 
 /// One access point as the radio reported it, before de-duplication.
