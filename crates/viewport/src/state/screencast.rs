@@ -1248,9 +1248,16 @@ impl ViewportState {
                 if self.locked {
                     return;
                 }
-                if self.clipboard.record(text) {
-                    self.notify_clipboard();
+                // Only a copy the history actually kept has anything behind
+                // an offer. With the history off, or for whitespace, `record`
+                // keeps nothing — taking the selection for that would leave
+                // every local paste afterwards answering nothing (or an older
+                // entry), and this end is the only owner the remote copy
+                // could have had.
+                if !self.clipboard.record(text) {
+                    return;
                 }
+                self.notify_clipboard();
                 // The compositor takes the selection so a local client can
                 // paste what the remote copied. The application that copied it
                 // is not on this machine, so the history is the only owner.
@@ -3020,6 +3027,80 @@ mod screenshot_request_tests {
         assert!(
             matches!(waiting.try_recv(), Err(async_channel::TryRecvError::Empty)),
             "the request still inside its window is untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remote_clipboard_tests {
+    use super::ViewportState;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::selection::data_device::current_data_device_selection_userdata;
+
+    use crate::clipboard::Owner;
+    use crate::screencast::portal::Message;
+
+    fn harness_state() -> ViewportState {
+        let mut event_loop = EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        // No control socket: this path never touches IPC, and a `None` path
+        // keeps the state constructible whatever `TMPDIR` the test runner
+        // points at.
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    /// Who the compositor has made the clipboard's owner, if anyone.
+    fn holder(state: &ViewportState) -> Option<Owner> {
+        current_data_device_selection_userdata(&state.seat).map(|owner| owner.clone())
+    }
+
+    /// A remote copy the history kept is the compositor's to offer: that is
+    /// how a local paste reads what the remote side copied.
+    #[test]
+    fn a_remote_copy_that_was_kept_is_offered() {
+        let mut state = harness_state();
+        state.handle_screencast(Message::ClipboardSet {
+            text: "from the remote".to_owned(),
+        });
+
+        assert_eq!(state.clipboard.entries().len(), 1);
+        assert_eq!(
+            holder(&state),
+            Some(Owner::History),
+            "a local paste must read what the remote copied"
+        );
+    }
+
+    /// A copy the history kept nothing of has nothing behind an offer, so
+    /// claiming the selection for it would leave every local paste afterwards
+    /// answering nothing (or the entry before it). The seat keeps whoever
+    /// owned the clipboard already.
+    #[test]
+    fn a_remote_copy_with_nothing_kept_does_not_take_the_clipboard() {
+        let mut state = harness_state();
+        // The history turned off: `record` keeps nothing at all.
+        state.clipboard.set_limit(0);
+        state.handle_screencast(Message::ClipboardSet {
+            text: "not kept".to_owned(),
+        });
+        assert!(state.clipboard.entries().is_empty());
+        assert_eq!(
+            holder(&state),
+            None,
+            "with nothing kept there is nothing to serve, so the selection is not taken"
+        );
+
+        // And whitespace, which is not an entry a picker can show.
+        state.clipboard.set_limit(25);
+        state.handle_screencast(Message::ClipboardSet {
+            text: "  \n\t".to_owned(),
+        });
+        assert!(state.clipboard.entries().is_empty());
+        assert_eq!(
+            holder(&state),
+            None,
+            "a blank copy is not one to serve either"
         );
     }
 }
