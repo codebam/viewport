@@ -1508,7 +1508,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('choosing a row names it by the application\'s own id',
     chosen?.item === 6 && chosen.id === ':1.5/StatusNotifierItem');
   check('and the menu goes', menu().hidden === true);
-  check('with nothing sent about closing, because the click said so',
+  check('with nothing sent about closing, because the compositor tells it',
     !sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
   check('so nothing of it is drawn over the windows any more',
     !(sent.slice(before).filter((m) => m.type === 'shell.overlay').at(-1)

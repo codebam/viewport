@@ -914,8 +914,10 @@ function buildTrayMenuRows(list, items, depth) {
         return;
       }
       send({ type: 'tray.menu.click', id: trayMenuOpen, item: item.id });
-      /* Chosen, so the application already knows: no closed event, but the
-         keyboard still has to come back from a menu that is going. */
+      /* Chosen, so no `tray.menu.closed` from here: the compositor answers
+         this click by telling the application both that the row was clicked
+         and that the root menu closed. `notify` off is what leaves that to it;
+         `release` still hands the keyboard back from a menu that is going. */
       closeTrayMenu(false, true);
     });
     list.append(row);
@@ -936,7 +938,8 @@ function buildTrayMenuRows(list, items, depth) {
 }
 
 /* Take the menu down. `notify` is false when the application already knows —
- * it was told by the click that chose a row.
+ * the compositor answered the `tray.menu.click` that chose a row by telling it
+ * the row was clicked and the menu closed.
  *
  * `release` says the menu ended because somebody finished with it rather than
  * because the keyboard went somewhere else. That is the one case where it is
