@@ -177,6 +177,18 @@ const MAX_PIXMAP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// oversized one is both the memory bound and the shape check.
 const MAX_PATH: usize = 1024;
 
+/// The largest wheel step one `Scroll` call to a tray item may carry.
+///
+/// The `tray.scroll` request already clamps its delta to
+/// `viewport_ipc::request::MAX_WHEEL_NOTCHES` at parse time, so this is the
+/// same bound a second time, at the boundary that reaches the application:
+/// a direct caller of [`Tray::scroll`] cannot spell a step no hand could
+/// turn onto the item's bus interface either. The item reads the delta as
+/// wheel steps — a volume applet steps once per notch — so an `i32::MAX`
+/// here is a volume pegged, a playlist skipped to its end, in one call the
+/// socket never vetted.
+const MAX_SCROLL_DELTA: i32 = viewport_ipc::request::MAX_WHEEL_NOTCHES;
+
 /// The identity of one resolved icon file: where it really is, its size and
 /// its modification time. The strings an item published are deliberately not
 /// part of it: they are app-controlled, and the same file can be named by a
@@ -316,7 +328,7 @@ impl Tray {
     pub fn scroll(&self, id: String, delta: i32, orientation: String) {
         self.send(Command::Scroll {
             id,
-            delta,
+            delta: delta.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA),
             orientation,
         });
     }
@@ -2406,6 +2418,29 @@ fn pixmap_url(value: zbus::OwnedVariant) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wheel step past what a hand could turn is clamped before it is
+    /// queued, so the item is told a step it could have been handed by the
+    /// shell rather than an `i32` whole. The parse-time clamp on
+    /// `tray.scroll` is the first bound; this is the one that holds for a
+    /// direct caller of [`Tray::scroll`].
+    #[test]
+    fn a_scroll_past_a_hand_is_clamped_before_it_is_queued() {
+        assert_eq!(MAX_SCROLL_DELTA, viewport_ipc::request::MAX_WHEEL_NOTCHES);
+        let (tx, rx) = mpsc::channel();
+        let mut tray = Tray::default();
+        tray.worker = Some(tx);
+        tray.scroll("a/b".to_owned(), i32::MAX, "vertical".to_owned());
+        tray.scroll("a/b".to_owned(), i32::MIN, "vertical".to_owned());
+        tray.scroll("a/b".to_owned(), -3, "vertical".to_owned());
+        let deltas: Vec<i32> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(Command::Scroll { delta, .. }) => Some(delta),
+            Ok(_) => None,
+            Err(_) => None,
+        })
+        .collect();
+        assert_eq!(deltas, vec![MAX_SCROLL_DELTA, -MAX_SCROLL_DELTA, -3]);
+    }
 
     /// An open menu with the bookkeeping the events need.
     fn menu() -> OpenMenu {

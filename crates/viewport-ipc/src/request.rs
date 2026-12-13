@@ -718,6 +718,8 @@ pub enum Request {
     TrayScroll {
         id: String,
         /// Wheel steps: positive is up, or right for a horizontal wheel.
+        /// Clamped to [`MAX_WHEEL_NOTCHES`] at parse time — see there.
+        #[serde(deserialize_with = "wheel_notches")]
         delta: i32,
         /// `"vertical"` or `"horizontal"`.
         #[serde(default)]
@@ -948,13 +950,16 @@ pub enum Request {
     /// A message that moves neither axis — both fields absent, or zero — is
     /// a no-op rather than a refusal: zero notches is a thing a loop can
     /// compute its way into, and it is not a mistake worth an error event.
+    ///
+    /// Each axis is clamped to [`MAX_WHEEL_NOTCHES`] at parse time — see
+    /// there for why that bound, and why clamping rather than refusing.
     #[serde(rename = "input.scroll")]
     InputScroll {
         /// Notches horizontally: positive is right.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wheel_notches")]
         dx: i32,
         /// Notches vertically: positive is up.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wheel_notches")]
         dy: i32,
     },
 
@@ -2146,6 +2151,21 @@ pub struct ModeRequest {
     pub refresh: i32,
 }
 
+/// How many notches one wheel-turn message may name, on one axis.
+///
+/// A physical wheel reports a handful of detents per event — one for an
+/// ordinary click, a few at most for a fast flick or a free-spinning wheel —
+/// and a script driving the desktop through `input.scroll` names at most a
+/// pageful at a time. Two hundred and fifty-five is a hundred ordinary detents
+/// of headroom while staying a byte-sized count: `255` notches is `3825`
+/// units of axis distance and `30600` of v120, so neither multiplication
+/// saturates on the way to the client. An `i32` of notches is `3.2e10` units
+/// and a v120 that has already wrapped to `i32::MAX` — a scroll no hand
+/// produced, handed whole to the focused window or to a tray item. The
+/// fields below are clamped to this at parse time, so every caller — socket,
+/// `viewport msg`, the shell page — is bounded in one place.
+pub const MAX_WHEEL_NOTCHES: i32 = 255;
+
 /// How many workspaces one `workspace.list` may carry.
 ///
 /// The shell sends a handful; a desk with a workspace per project on two
@@ -2345,6 +2365,24 @@ where
     u32::try_from(raw).map_err(|_| {
         <D::Error as serde::de::Error>::custom(format!("view id {raw} is outside 0..={}", u32::MAX))
     })
+}
+
+/// A wheel step count, clamped to [`MAX_WHEEL_NOTCHES`].
+///
+/// Clamping rather than refusing, here as everywhere a magnitude arrives
+/// off the wire: a sender that asks for a scroll no hand could produce gets
+/// the largest scroll a hand could, which keeps a loop that computed its
+/// way past the bound scrolling in the direction it meant instead of
+/// erroring. The same helper serves `input.scroll`'s axes and
+/// `tray.scroll`'s delta, so the two wheel messages share one bound.
+fn wheel_notches<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // i64 first, so a number wider than i32 lands here rather than failing
+    // the parse outright.
+    let raw = i64::deserialize(deserializer)?;
+    Ok(raw.clamp(i64::from(-MAX_WHEEL_NOTCHES), i64::from(MAX_WHEEL_NOTCHES)) as i32)
 }
 
 fn yes() -> bool {

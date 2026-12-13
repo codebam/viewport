@@ -495,6 +495,67 @@ fn an_input_scroll_is_notches_on_either_axis() {
     );
 }
 
+/// A wheel count past what a hand could turn is clamped to
+/// [`MAX_WHEEL_NOTCHES`], not refused and not passed through whole.
+///
+/// `i32::MAX` notches is `3.2e10` units of axis distance and a v120 that
+/// saturates on the way to the client; the clamp keeps the direction the
+/// sender meant at the largest magnitude a wheel could plausibly report.
+/// A JSON number wider than `i32` lands in the same place rather than
+/// failing the parse.
+#[test]
+fn a_wheel_count_past_a_hand_is_clamped_not_passed_through() {
+    assert_eq!(MAX_WHEEL_NOTCHES, 255);
+    assert_eq!(
+        parse(r#"{"type":"input.scroll","dx":256,"dy":-100000}"#),
+        Request::InputScroll {
+            dx: MAX_WHEEL_NOTCHES,
+            dy: -MAX_WHEEL_NOTCHES
+        }
+    );
+    assert_eq!(
+        parse(r#"{"type":"input.scroll","dy":2147483647}"#),
+        Request::InputScroll {
+            dx: 0,
+            dy: MAX_WHEEL_NOTCHES
+        }
+    );
+    assert_eq!(
+        parse(r#"{"type":"input.scroll","dy":-2147483648}"#),
+        Request::InputScroll {
+            dx: 0,
+            dy: -MAX_WHEEL_NOTCHES
+        }
+    );
+    // Wider than the wire type, and the bound is still the answer.
+    assert_eq!(
+        parse(r#"{"type":"input.scroll","dy":9999999999}"#),
+        Request::InputScroll {
+            dx: 0,
+            dy: MAX_WHEEL_NOTCHES
+        }
+    );
+    // Inside the bound, a count is the count it arrived as.
+    assert_eq!(
+        parse(r#"{"type":"input.scroll","dx":-255,"dy":255}"#),
+        Request::InputScroll { dx: -255, dy: 255 }
+    );
+    // The tray wheel shares the bound: a volume applet is told a step a
+    // hand could turn, not `i32::MAX` of them.
+    let Request::TrayScroll { delta, .. } =
+        parse(r#"{"type":"tray.scroll","id":"a/b","delta":2147483647}"#)
+    else {
+        panic!("not a tray.scroll message");
+    };
+    assert_eq!(delta, MAX_WHEEL_NOTCHES);
+    let Request::TrayScroll { delta, .. } =
+        parse(r#"{"type":"tray.scroll","id":"a/b","delta":-2147483648}"#)
+    else {
+        panic!("not a tray.scroll message");
+    };
+    assert_eq!(delta, -MAX_WHEEL_NOTCHES);
+}
+
 /// The two radios, whose messages are the only ones that carry a secret
 /// and the only ones that name a device by a hardware address.
 ///
