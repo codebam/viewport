@@ -17689,6 +17689,236 @@ emit({ type: 'view.removed', id: 4 });
       emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
     }
   }
+/* --- wallpaper: per-output sync, source selection, codec fallback,
+ *     and empty re-application (t_f4b4ab54) -------------------------------
+ *
+ * Appended at the very end of the file, before the final teardown, so sibling
+ * branches appending their own blocks merge without conflict. Covers the four
+ * behaviours named in the card:
+ *   1. per-output class sync when outputs are added/removed;
+ *   2. a video URL selected by extension versus an image;
+ *   3. a codec the engine cannot play falling back to the desktop colour;
+ *   4. config re-application leaving the current wallpaper untouched when
+ *      the new value is empty.
+ * The harness's `buildDesktop()` carries no `.wallpaper-media` element, so a
+ * per-output film element is injected by hand where one is needed; the
+ * page-level element is `wallpaperMediaEl`, already wired at the top.
+ * --------------------------------------------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const root = document.documentElement;
+  const mkVideo = () => {
+    const v = new El('video');
+    v.className = 'wallpaper-media';
+    v.hidden = true;
+    v._playing = false;
+    v._loads = 0;
+    v.play = function () { this._playing = true; return { catch() {} }; };
+    v.pause = function () { this._playing = false; };
+    v.load = function () { this._loads++; };
+    return v;
+  };
+  const twoOutputs = [
+    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true },
+    { name: 'DP-2', x: 1920, y: 0, width: 1280, height: 720,
+      usable_x: 1920, usable_y: 30, usable_width: 1280, usable_height: 690,
+      scale: 1, transform: 'normal', modes: [], enabled: true },
+  ];
+  const oneOutput = [twoOutputs[0]];
+
+  /* 1. Per-output class sync on add/remove. A picture config lands `wallpaper`
+   *    on the root and on every output's own desktop; a second monitor
+   *    arriving afterwards inherits the same state, and the fitting class
+   *    follows it. Removal of one output must not disturb the survivor. */
+  emit({ type: 'output.layout', outputs: oneOutput });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/wall%20paper.png', wallpaper_mode: 'fit' });
+  const dp1 = sh.outputs.get('DP-1');
+  check('wallpaper: picture class is on the surviving output desktop',
+    root.classList.contains('wallpaper')
+    && dp1.el.classList.contains('wallpaper')
+    && dp1.el.classList.contains('wallpaper-fit'));
+
+  emit({ type: 'output.layout', outputs: twoOutputs });
+  const dp2 = sh.outputs.get('DP-2');
+  check('wallpaper: a newly added output inherits the picture and its fitting',
+    !!dp2 && dp2.el.classList.contains('wallpaper')
+    && dp2.el.classList.contains('wallpaper-fit')
+    && !dp2.el.classList.contains('wallpaper-video'));
+
+  /* A video config moves the picture class to `wallpaper-video` on every
+   * output that is not running an extension, and a fitting change
+   * re-syncs to all of them. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/loop.mp4', wallpaper_mode: 'stretch' });
+  check('wallpaper: a video config syncs wallpaper-video to every output',
+    root.classList.contains('wallpaper-video')
+    && dp1.el.classList.contains('wallpaper-video')
+    && dp2.el.classList.contains('wallpaper-video')
+    && dp1.el.classList.contains('wallpaper-stretch')
+    && dp2.el.classList.contains('wallpaper-stretch'));
+
+  emit({ type: 'output.layout', outputs: oneOutput });
+  check('wallpaper: removing one output leaves the survivor synced',
+    !sh.outputs.has('DP-2')
+    && dp1.el.classList.contains('wallpaper-video')
+    && dp1.el.classList.contains('wallpaper-stretch'));
+
+  /* Re-adding the removed output re-syncs it from the current root state. */
+  emit({ type: 'output.layout', outputs: twoOutputs });
+  const dp2again = sh.outputs.get('DP-2');
+  check('wallpaper: a re-added output re-syncs to the current video state',
+    !!dp2again && dp2again.el.classList.contains('wallpaper-video')
+    && dp2again.el.classList.contains('wallpaper-stretch'));
+
+  /* An output carrying a wallpaper extension has the picture/film classes
+   * suppressed on its own desktop while its neighbour keeps them. `probe`
+   * was registered by the extension block above; if that API is absent this
+   * whole group is skipped rather than failing for the wrong reason. */
+  if (sh.registerWallpaper && sh.wallpaperRegistry) {
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic/loop.mp4', wallpaper_mode: 'fit',
+      wallpaper_extension: 'probe',
+      output_wallpapers: [{ name: 'DP-2', extension: '' }] });
+    const withExt = sh.outputs.get('DP-1');
+    const withoutExt = sh.outputs.get('DP-2');
+    check('wallpaper: an extension suppresses the film classes on its own output only',
+      !withExt.el.classList.contains('wallpaper-video')
+      && !withExt.el.classList.contains('wallpaper')
+      && withoutExt.el.classList.contains('wallpaper-video')
+      && root.classList.contains('wallpaper-video'));
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  } else {
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic/loop.mp4', wallpaper_mode: 'fit' });
+  }
+
+  /* 2. Source selection by extension, through the real config path: a video
+   *    extension plays on the media element and never as a `url()`; an image
+   *    extension is a picture and unloads any film. Classification is the
+   *    pure function's job and is already pinned above; here it is driven
+   *    end to end so the two halves cannot drift apart. */
+  const pageMedia = wallpaperMediaEl;
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/clip.webm', wallpaper_mode: 'fit' });
+  check('wallpaper: a .webm URL is played as a film, not drawn as a picture',
+    pageMedia.getAttribute('src') === 'file:///pic/clip.webm'
+    && !pageMedia.hidden && pageMedia._playing
+    && root.classList.contains('wallpaper-video')
+    && !root.style.getPropertyValue('--wallpaper'));
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/wall.png', wallpaper_mode: 'fit' });
+  check('wallpaper: a .png URL is drawn as a picture and unloads the film',
+    pageMedia.getAttribute('src') === null && pageMedia.hidden
+    && !pageMedia._playing
+    && root.style.getPropertyValue('--wallpaper') === 'url("file:///pic/wall.png")'
+    && !root.classList.contains('wallpaper-video'));
+
+  /* 3. A codec the engine cannot decode: the element fires `error`, the film
+   *    is unloaded, the element stays visible on the desktop colour, and the
+   *    `wallpaper-video` class comes off root and outputs so no desktop is
+   *    left transparent over a film that is not there. A re-broadcast of the
+   *    same source must not retry it. */
+  {
+    const out = sh.outputs.get('DP-1');
+    const el = mkVideo();
+    const prevEl = out.wallpaperEl;
+    out.wallpaperEl = el;
+    out.wallpaperMediaEl = el;
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic.unplayable.mp4', wallpaper_mode: 'fit' });
+    const playingBeforeError = el._playing && el.getAttribute('src') === 'file:///pic.unplayable.mp4';
+    el.dispatch('error', {});
+    check('wallpaper: an undecodable codec falls back to the desktop colour',
+      playingBeforeError
+      && el.getAttribute('src') === null
+      && !el.hidden && !el._playing
+      && !root.classList.contains('wallpaper-video')
+      && !out.el.classList.contains('wallpaper-video'));
+
+    const loadsBeforeRetry = el._loads;
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic.unplayable.mp4', wallpaper_mode: 'fit' });
+    check('wallpaper: a re-broadcast does not retry an undecodable source',
+      el.getAttribute('src') === null && el._loads === loadsBeforeRetry
+      && !el.hidden && !el._playing);
+
+    /* A later, different film still plays: the failure is remembered for the
+     * failed source only, not for the element. */
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic/loop.mp4', wallpaper_mode: 'fit' });
+    check('wallpaper: a different film plays after a codec failure',
+      el.getAttribute('src') === 'file:///pic/loop.mp4'
+      && !el.hidden && el._playing
+      && root.classList.contains('wallpaper-video'));
+
+    /* A late error for a film already taken down must not disturb the one
+     * that replaced it: an error carries no source of its own, so it is
+     * judged against the source remembered for the element, and the
+     * replaced film's URL is no longer that source. Sequence: the loop film
+     * is taken down (picture config), its late error arrives, then a new
+     * film is set and must be playing. */
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic/wall.png', wallpaper_mode: 'fit' });
+    el.dispatch('error', {});
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+      wallpaper: 'file:///pic/other.webm', wallpaper_mode: 'fit' });
+    check('wallpaper: a late error for a replaced film leaves the new film playing',
+      el.getAttribute('src') === 'file:///pic/other.webm'
+      && !el.hidden && el._playing);
+
+    out.wallpaperEl = prevEl;
+    out.wallpaperMediaEl = prevEl;
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  }
+
+  /* 4. Empty re-application: an explicitly empty `wallpaper` leaves the
+   *    current wallpaper — picture, colour and film alike — exactly as it
+   *    was, fittings included. Removal is spelled by omitting the key. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/wall.png', wallpaper_mode: 'tile' });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper: '' });
+  check('wallpaper: an empty re-application leaves a picture untouched',
+    root.style.getPropertyValue('--wallpaper') === 'url("file:///pic/wall.png")'
+    && root.classList.contains('wallpaper')
+    && root.classList.contains('wallpaper-tile')
+    && sh.outputs.get('DP-1').el.classList.contains('wallpaper-tile'));
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper: '' });
+  check('wallpaper: a whitespace-only re-application also leaves it untouched',
+    root.style.getPropertyValue('--wallpaper') === 'url("file:///pic/wall.png")'
+    && root.classList.contains('wallpaper-tile'));
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    wallpaper: 'file:///pic/loop.mp4', wallpaper_mode: 'fit' });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper: '' });
+  check('wallpaper: an empty re-application leaves a playing film untouched',
+    pageMedia.getAttribute('src') === 'file:///pic/loop.mp4'
+    && !pageMedia.hidden && pageMedia._playing
+    && root.classList.contains('wallpaper-video')
+    && root.classList.contains('wallpaper-fit'));
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper: '#1a1b26' });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper: '' });
+  check('wallpaper: an empty re-application leaves a colour untouched',
+    root.style.getPropertyValue('--wallpaper-color') === '#1a1b26'
+    && root.classList.contains('wallpaper'));
+
+  /* Removal still works the way it always did: omit the key. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('wallpaper: omitting the key still removes the wallpaper',
+    !root.classList.contains('wallpaper')
+    && !root.style.getPropertyValue('--wallpaper-color')
+    && pageMedia.getAttribute('src') === null && pageMedia.hidden);
+
+  /* Back to a single output in the plain state the rest of the file expects
+   * if anything runs after this block. */
+  emit({ type: 'output.layout', outputs: oneOutput });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+}
 
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval

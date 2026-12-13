@@ -51,8 +51,46 @@ function applyWallpaperMediaTo(media, url) {
   /* A custom shell need not have the element: the still-picture half of this
      event is all it has to honour for the compositor's config to be right. */
   if (!media) return;
+  /* A codec this engine cannot decode never plays and never says so through
+     `play()`: the load fails, which is an `error` on the element. Left alone
+     that shows the film's transparent frame over a transparent desktop — a
+     rectangle of nothing. Unload it instead and leave the element visible on
+     its own background colour, which is the desktop colour, the same fallback
+     a refused autoplay takes below. The `wallpaper-video` class comes off with
+     it (root first, then every output) so no desktop is left transparent over
+     a film that is not there, and the failed source is remembered so a config
+     re-broadcast does not retry the same undecodable file on every layout
+     change. Wired once per element; an element without `addEventListener`
+     keeps the old behaviour. The source is compared first because a second
+     wallpaper can arrive while this error is in flight, and its failure must
+     not disturb the one that replaced it. */
+  if (typeof media.addEventListener === 'function'
+      && !media._wallpaperErrorWired) {
+    media._wallpaperErrorWired = true;
+    media.addEventListener('error', () => {
+      /* An error carries no source of its own, so the only film it can be
+         judged against is the one remembered for this element. If that
+         source is no longer the element's `src` (replaced, or already
+         unloaded) the failure belongs to a film that is gone and must not
+         disturb the one in force. */
+      if (!media._wallpaperUrl || media.getAttribute('src') !== media._wallpaperUrl) return;
+      const failed = media._wallpaperUrl;
+      media._wallpaperUrl = null;
+      media._wallpaperFailedUrl = failed;
+      if (typeof media.pause === 'function') media.pause();
+      media.removeAttribute('src');
+      if (typeof media.load === 'function') media.load();
+      media.hidden = false;
+      document.documentElement.classList.remove('wallpaper-video');
+      if (typeof syncOutputWallpaper === 'function') {
+        for (const output of outputs.values()) syncOutputWallpaper(output);
+      }
+    });
+  }
   const previous = media.getAttribute('src');
   if (url === null) {
+    media._wallpaperUrl = null;
+    media._wallpaperFailedUrl = null;
     if (previous === null) {
       media.hidden = true;
       return;
@@ -65,7 +103,19 @@ function applyWallpaperMediaTo(media, url) {
     if (typeof media.load === 'function') media.load();
     return;
   }
+  /* Remember the source this call put up, so the element's own `error`
+     handler above can tell a failure of this film from a stale one, and so a
+     source known to be undecodable is not set and played again on every
+     config re-broadcast. */
+  media._wallpaperUrl = url;
+  if (media._wallpaperFailedUrl === url) {
+    /* Settled as undecodable: show the desktop colour and stop here, rather
+       than leaving `src` set to play a film that cannot play. */
+    media.hidden = false;
+    return;
+  }
   if (previous !== url) {
+    media._wallpaperFailedUrl = null;
     media.setAttribute('src', url);
     if (typeof media.load === 'function') media.load();
   }
@@ -361,7 +411,10 @@ function guardWallpaperExtension(output, name) {
  * and the desktop would come up black with the setting apparently ignored.
  * Absent takes the class off and the shipped gradient comes back — that is
  * what an empty `wallpaper` in the config file and `--path ''` over the socket
- * both arrive as. */
+ * both arrive as. An empty string that arrives here is a re-application that
+ * named nothing, and leaves the current wallpaper — picture, colour or film —
+ * exactly as it was: the compositor spells removal by omitting the key, so an
+ * empty value is never an order to blank the desktop. */
 function applyWallpaperConfig(message) {
   const root = document.documentElement;
   /* A terminal behind the page wins over anything in it: the two cannot both
@@ -377,6 +430,18 @@ function applyWallpaperConfig(message) {
     && message.wallpaper.trim() !== ''
     && message.background_terminal !== true
     ? message.wallpaper.trim() : null;
+  if (value === null
+      && typeof message.wallpaper === 'string' && message.wallpaper.trim() === ''
+      && message.background_terminal !== true) {
+    /* An empty value re-applied over a live wallpaper leaves it untouched.
+       Removal arrives as the key omitted (see `value === null` below); this
+       shape is a config that named no wallpaper at all, and blanking the
+       picture, colour or film the desk is already showing would make an
+       unrelated re-application look like a settings change nobody asked for.
+       The fitting classes and per-output sync are part of that wallpaper, so
+       they are left with it. */
+    return;
+  }
   /* A GIF — or an animated WebP or APNG — is a picture and stays one: the
      engine animates a `background-image` of it, which keeps all five fittings,
      `tile` included. Only a video needs the element. */
