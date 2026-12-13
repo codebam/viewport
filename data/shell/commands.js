@@ -571,6 +571,15 @@ function inboundId(value) {
     && value >= 0 && value <= 0xffffffff ? value : null;
 }
 
+/* A signed identity the shell's own maps can hold, or null. The magnitude is
+   bounded the same way a u32 is, so an absurd number is still refused; only
+   the sign is allowed to be negative, for the ids the shell allocates to its
+   own notifications. Never rounded, for the same reason. */
+function inboundSignedId(value) {
+  return typeof value === 'number' && Number.isInteger(value)
+    && Math.abs(value) <= 0xffffffff ? value : null;
+}
+
 /* A whole number in [min, max], or null when it is not a number at all. */
 function inboundAmount(value, min, max) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
@@ -640,9 +649,20 @@ function sanitizeInbound(message) {
     }
 
     case 'view.removed':
-    case 'view.anr_resolved':
-    case 'notification.close': {
+    case 'view.anr_resolved': {
       const id = inboundId(message.id);
+      return id === null ? null : { ...message, id };
+    }
+
+    /* A notification identity is the one signed identity on the wire: the
+       compositor's D-Bus ids are u32 and climb from 1, but the shell draws
+       its own toasts — the low battery warning, from bar.js — under a
+       negative id so one can never be mistaken for an application's, and
+       they live in the same `notifications` map. A close naming one is that
+       toast being taken down; refusing the negative id would leave a popup
+       in the map that no message could ever remove. */
+    case 'notification.close': {
+      const id = inboundSignedId(message.id);
       return id === null ? null : { ...message, id };
     }
 
