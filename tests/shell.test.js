@@ -10600,6 +10600,58 @@ if (mode === 'scrolling') {
       && m.widgets?.[0]?.options?.zone === 'Europe/Paris'
       && m.widgets?.[1]?.options?.zone === 'Asia/Tokyo'));
 
+  /* An unchanged text option is not an edit, exactly as the number branch
+     treats it: blurring a box nobody touched must send nothing — the setter
+     it would fire rebuilds the whole panel and takes the caret with it. And
+     an unchanged Enter must not latch either: in a real browser the `change`
+     and `blur` behind it still fire, and if the latch were already set the
+     edit after it would be swallowed until Escape. A fresh panel, because
+     the instance above has spent its one commit. */
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_widgets: [{ type: 'custom', name: 'optwidget',
+      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  const zone = controls('Zone')[0];
+  let zbefore = sent.length;
+  if (hasApi && zone) {
+    (zone.listeners.blur ?? []).forEach((fn) => fn({}));
+  }
+  check('blurring an untouched text option sends nothing',
+    hasApi && zone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
+  zbefore = sent.length;
+  if (hasApi && zone) {
+    zone.value = 'Europe/Madrid';
+    (zone.listeners.change ?? []).forEach((fn) => fn({}));
+  }
+  check('and the text edit after an unchanged blur still goes out',
+    hasApi && zone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
+      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
+
+  /* The Enter half of the same pair: an untouched Enter sends nothing, and
+     the value typed next still reaches the compositor. */
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_widgets: [{ type: 'custom', name: 'optwidget',
+      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  const enterZone = controls('Zone')[0];
+  zbefore = sent.length;
+  if (hasApi && enterZone) {
+    (enterZone.listeners.keydown ?? []).forEach((fn) =>
+      fn({ key: 'Enter', repeat: false, preventDefault() {}, stopPropagation() {} }));
+  }
+  check('Enter on an untouched text option sends nothing',
+    hasApi && enterZone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
+  zbefore = sent.length;
+  if (hasApi && enterZone) {
+    enterZone.value = 'Europe/Madrid';
+    (enterZone.listeners.change ?? []).forEach((fn) => fn({}));
+  }
+  check('and the edit after an unchanged Enter still goes out',
+    hasApi && enterZone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
+      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
+
   /* A widget with no schema, and no custom widget at all, draw no section. */
   if (hasApi) {
     try { reg('plainwidget', { mount() {} }); } catch (_) { /* reported below */ }
