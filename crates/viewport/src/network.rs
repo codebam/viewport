@@ -314,10 +314,9 @@ struct Cache {
     /// clears it so the list is fresh when it matters.
     known: HashMap<String, zbus::OwnedObjectPath>,
     known_at: Option<std::time::Instant>,
-    /// What `LastScan` read when a scan was asked for, or `None` when this
-    /// compositor has not asked for one since the picker opened. See
-    /// [`Worker::scan`] and [`scanning`].
-    scan_asked: Option<i64>,
+    /// What a scan is waiting on, or `None` when this compositor has not asked
+    /// for one since the picker opened. See [`Worker::scan`] and [`scanning`].
+    scan_asked: Option<ScanAsk>,
 }
 
 /// How long [`Cache::known`] is believed without re-reading NetworkManager.
@@ -326,6 +325,41 @@ struct Cache {
 /// nothing this worker subscribes to says so, so the cache expires rather than
 /// living until the picker reopens.
 const KNOWN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What one `RequestScan` from this compositor is waiting on.
+///
+/// `LastScan` moving past [`ScanAsk::last_seen`] is the only completion signal
+/// the interface offers, so the ask carries the number it read before the
+/// request — and when the request was made, because that number does not always
+/// move. See [`scan_running`].
+#[derive(Clone, Copy, Debug)]
+struct ScanAsk {
+    /// What `LastScan` read immediately before `RequestScan` was sent.
+    last_seen: i64,
+    /// When the scan was asked for.
+    at: std::time::Instant,
+}
+
+impl ScanAsk {
+    /// How much of [`SCAN_TIMEOUT`] is left.
+    ///
+    /// What the worker may block for before it has to read and send again;
+    /// zero once the bound is up.
+    fn left(&self, now: std::time::Instant) -> std::time::Duration {
+        SCAN_TIMEOUT.saturating_sub(now.duration_since(self.at))
+    }
+}
+
+/// How long a scan this compositor asked for is believed to be running.
+///
+/// A scan is the radio hopping a couple of dozen channels, so this is generous
+/// on purpose: being wrong towards "still looking" only costs the picker the
+/// word. It exists because `LastScan` is not guaranteed to move — a driver
+/// refuses to scan while associated, a device can be removed mid-scan, and
+/// NetworkManager can come back with a device whose `LastScan` never advances —
+/// and without a bound the latch left an empty picker saying "Looking…" until
+/// it was closed.
+const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Worker {
     fn new(
@@ -343,7 +377,31 @@ impl Worker {
     }
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
-        while let Ok(command) = inbox.recv() {
+        loop {
+            let command = match self.cache.scan_asked {
+                // Nothing is waiting on the daemon: block until something is.
+                None => match inbox.recv() {
+                    Ok(command) => command,
+                    Err(_) => return,
+                },
+                // A scan is in flight, so wake at its bound even if the daemon
+                // never says it finished. Nothing else would read again while
+                // no access point changed, and the picker would keep saying
+                // "Looking…" — see [`scan_running`] and [`Worker::scan`].
+                Some(ask) => {
+                    match inbox.recv_timeout(ask.left(std::time::Instant::now())) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Forget it, and read once more so the snapshot the
+                            // shell draws from says it is not running.
+                            self.cache.scan_asked = None;
+                            self.refresh();
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            };
             match command {
                 Command::Watch(on) => {
                     self.watching = on;
@@ -469,7 +527,12 @@ impl Worker {
             scan_now(&connection)
         });
         match asked {
-            Some(Some(before)) => self.cache.scan_asked = Some(before),
+            Some(Some(before)) => {
+                self.cache.scan_asked = Some(ScanAsk {
+                    last_seen: before,
+                    at: std::time::Instant::now(),
+                })
+            }
             // Refused — `AlreadyScanning`, or a radio that is switched off —
             // and `scan_now` has said which at debug.
             Some(None) => {}
@@ -739,7 +802,7 @@ fn read_wireless(
     snapshot.scanning = scanning(cache.scan_asked, &wireless);
 }
 
-/// Whether the scan this compositor asked for has finished.
+/// Whether the scan this compositor asked for is still running.
 ///
 /// There is no "scanning" property, and `LastScan` — the one thing the
 /// interface offers — is a `CLOCK_BOOTTIME` timestamp in milliseconds,
@@ -747,16 +810,30 @@ fn read_wireless(
 /// two differ by however long the machine has been suspended. So the
 /// comparison is against the daemon's own previous answer rather than
 /// against a clock. `RequestScan` records what `LastScan` was when it was
-/// asked, and the scan is running until that number moves.
+/// asked, and the scan is running until that number moves — or until
+/// [`SCAN_TIMEOUT`] says it should have, whichever comes first.
 ///
 /// It only ever says a word on the picker, so the one case it gets wrong —
 /// a scan somebody else asked for, which this never saw begin — costs
 /// nothing but the word.
-fn scanning(asked: Option<i64>, wireless: &crate::dbus::sync::Proxy<'static>) -> bool {
-    let Some(asked) = asked else {
+fn scanning(asked: Option<ScanAsk>, wireless: &crate::dbus::sync::Proxy<'static>) -> bool {
+    let Some(ask) = asked else {
         return false;
     };
-    wireless.property::<i64>("LastScan").unwrap_or(-1) == asked
+    let last_scan = wireless.property::<i64>("LastScan").unwrap_or(-1);
+    scan_running(ask, std::time::Instant::now(), last_scan)
+}
+
+/// Whether `ask` is the scan still running, given what `LastScan` reads now.
+///
+/// Two things finish it: the daemon's number moving past what the request read
+/// before it, and the bound running out. The second is not a nicety — nothing
+/// guarantees the first happens (a scan refused off-channel, a device removed
+/// mid-scan, NetworkManager restarted onto a device whose `LastScan` never
+/// advances), and a latch that waits on one signal that never comes left the
+/// picker saying "Looking…" for the rest of the session.
+fn scan_running(ask: ScanAsk, now: std::time::Instant, last_scan: i64) -> bool {
+    ask.left(now) > std::time::Duration::ZERO && ask.last_seen == last_scan
 }
 
 /// Every saved wireless connection, by the network it is for.
@@ -1470,5 +1547,65 @@ mod tests {
         assert!(!Command::Disconnect.is_signal_read());
         assert!(!Command::Radio(None).is_signal_read());
         assert!(!Command::Radio(Some(false)).is_signal_read());
+    }
+
+    /// A scan the daemon never reports back must not be "running" forever.
+    ///
+    /// `LastScan` is the only completion signal this interface offers, and it is
+    /// not guaranteed: a driver refuses to scan while associated, a device can
+    /// be removed mid-scan, and NetworkManager can come back with a device
+    /// whose `LastScan` never advances. The old latch was that number and
+    /// nothing else, so an empty picker said "Looking…" until it was closed.
+    /// This is the bound, and the moment it is up is the moment the word goes.
+    #[test]
+    fn a_scan_the_daemon_never_reports_stops_running_at_the_bound() {
+        let at = std::time::Instant::now();
+        let ask = ScanAsk { last_seen: 41, at };
+        assert!(
+            scan_running(ask, at + std::time::Duration::from_secs(2), 41),
+            "two seconds in, a scan whose number has not moved is the one running"
+        );
+        assert!(
+            !scan_running(ask, at + SCAN_TIMEOUT, 41),
+            "the bound is up: the picker has to stop saying Looking…"
+        );
+        assert!(
+            !scan_running(ask, at + std::time::Duration::from_secs(60), 41),
+            "and it stays stopped — nothing else moves the latch"
+        );
+    }
+
+    /// The signal the latch was built on still ends a scan early: waiting out
+    /// the bound with `LastScan` already moved would keep "Looking…" over a
+    /// scan that has plainly finished.
+    #[test]
+    fn a_scan_whose_last_scan_moved_has_finished() {
+        let at = std::time::Instant::now();
+        let ask = ScanAsk { last_seen: 41, at };
+        assert!(!scan_running(
+            ask,
+            at + std::time::Duration::from_secs(1),
+            42
+        ));
+    }
+
+    /// How long the worker may block: the rest of the bound, then nothing.
+    ///
+    /// It is the wake-up that matters — with no property signal coming, this is
+    /// the only thing that makes the worker read again and send the snapshot
+    /// that retracts "Looking…".
+    #[test]
+    fn an_ask_wakes_the_worker_when_its_bound_runs_out() {
+        let at = std::time::Instant::now();
+        let ask = ScanAsk { last_seen: 41, at };
+        assert_eq!(
+            ask.left(at + std::time::Duration::from_secs(10)),
+            SCAN_TIMEOUT - std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            ask.left(at + std::time::Duration::from_secs(45)),
+            std::time::Duration::ZERO,
+            "past the bound there is nothing left to wait for"
+        );
     }
 }
