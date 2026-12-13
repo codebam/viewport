@@ -396,6 +396,9 @@ pub enum Event {
         load: f64,
         net_rx: f64,
         net_tx: f64,
+        /// Free and total bytes on the root filesystem. `-1.0` for both when
+        /// it could not be measured; `0.0` free is a full filesystem and is
+        /// drawn, not hidden.
         disk_free: f64,
         disk_total: f64,
         /// Per-mount usage for the bar's disk widgets. Omitted when there are
