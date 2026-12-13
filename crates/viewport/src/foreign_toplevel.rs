@@ -760,6 +760,9 @@ mod tests {
         dh: DisplayHandle,
         state: TestCompositor,
         connection: Connection,
+        /// The client end of the socket, kept so a test can close it: a
+        /// taskbar that crashes leaves no `stop` behind, only an EOF.
+        socket: UnixStream,
         queue: EventQueue<TestClient>,
         client: TestClient,
         registry: wl_registry::WlRegistry,
@@ -776,6 +779,7 @@ mod tests {
             };
 
             let (server, client) = UnixStream::pair().expect("unix stream pair");
+            let socket = client.try_clone().expect("clone the client socket");
             // No `ClientState` here, which `trusted_native` reads as a client
             // from outside a sandbox — the only kind that may bind this.
             dh.insert_client(server, Arc::new(()))
@@ -791,6 +795,7 @@ mod tests {
                 dh,
                 state,
                 connection,
+                socket,
                 queue,
                 client: TestClient::default(),
                 registry,
@@ -825,6 +830,20 @@ mod tests {
                     .bind::<ClientManager, (), TestClient>(name, version.min(3), &qh, ());
             self.pump();
             manager
+        }
+
+        /// The client is gone without saying goodbye: it closed its socket
+        /// where a well-behaved taskbar would have sent `stop`. The server
+        /// only learns that when it next reads, so drive its half until it
+        /// has; the client half is dead and must not be touched again.
+        fn client_died(&mut self) {
+            self.socket
+                .shutdown(std::net::Shutdown::Both)
+                .expect("close the client socket");
+            for _ in 0..16 {
+                let _ = self.display.dispatch_clients(&mut self.state);
+                let _ = self.display.flush_clients();
+            }
         }
 
         fn add(&mut self, id: u32, title: &str, app_id: &str, state: (bool, bool, bool, bool)) {
@@ -1044,6 +1063,59 @@ mod tests {
     }
 
     #[test]
+    fn a_manager_bound_after_windows_exist_lists_every_one_of_them() {
+        let mut h = Harness::new();
+        // Both windows are up before anyone is watching. The loop in bind() is
+        // the only thing that tells a taskbar started later what is on the
+        // desktop, and it has to reach every window exactly once.
+        h.add(1, "One", "a", (true, false, false, false));
+        h.add(2, "Two", "b", (false, false, false, false));
+        assert_eq!(h.client.toplevels.len(), 0, "nobody to announce to yet");
+
+        h.bind_manager();
+
+        assert_eq!(
+            h.client.toplevels.len(),
+            2,
+            "every window that already exists, not just the last one"
+        );
+        assert_eq!(h.log_for("One").app_id, "a");
+        assert_eq!(h.log_for("One").states, vec![HandleState::Activated as u32]);
+        assert_eq!(h.log_for("One").done_events, 1);
+        assert!(h.log_for("Two").states.is_empty());
+        assert_eq!(h.log_for("Two").done_events, 1);
+        assert_eq!(
+            h.state.foreign.handles[&1].len(),
+            1,
+            "one handle per window"
+        );
+        assert_eq!(
+            h.state.foreign.handles[&2].len(),
+            1,
+            "one handle per window"
+        );
+
+        // What the loop published is the handle later changes are written to,
+        // rather than a second one that shadows it.
+        h.state.foreign.update(1, "One (renamed)", "a");
+        h.state.foreign.set_state(2, true, false, false, false);
+        h.pump();
+        assert_eq!(h.log_for("One (renamed)").title, "One (renamed)");
+        assert_eq!(h.log_for("Two").states, vec![HandleState::Activated as u32]);
+        assert_eq!(h.state.foreign.handles[&1].len(), 1);
+
+        // A second taskbar started later gets one handle per window too.
+        h.bind_manager();
+        assert_eq!(h.client.toplevels.len(), 4);
+        assert!(h
+            .state
+            .foreign
+            .handles
+            .values()
+            .all(|entries| entries.len() == 2));
+    }
+
+    #[test]
     fn a_stopped_manager_is_not_written_to_again() {
         let mut h = Harness::new();
         let manager = h.bind_manager();
@@ -1076,6 +1148,61 @@ mod tests {
         assert_eq!(h.client.toplevels[0].2.done_events, done);
         assert_eq!(h.client.toplevels[0].2.state_events, states);
         assert_eq!(h.client.toplevels[0].2.title, "One");
+    }
+
+    #[test]
+    fn a_manager_that_dies_without_stopping_is_forgotten() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (false, false, false, false));
+        h.add(2, "Two", "b", (false, false, false, false));
+        assert_eq!(h.state.foreign.managers.len(), 1);
+        assert_eq!(h.state.foreign.handles.len(), 2);
+
+        // A taskbar that crashes sends no `stop`; the only trace it leaves is
+        // a closed socket. If the destroyed() path is missing, its manager
+        // stays in the list and its handles stay in the map for the life of
+        // the compositor — one per window — and every later update is written
+        // to a resource that is already gone.
+        h.client_died();
+
+        assert!(
+            h.state.foreign.managers.is_empty(),
+            "a manager that died without stop is forgotten"
+        );
+        assert!(
+            h.state.foreign.handles.is_empty(),
+            "and so are the handles only it could be written to"
+        );
+        assert_eq!(
+            h.state.foreign.toplevels.len(),
+            2,
+            "the windows are still there; there is just nobody to tell"
+        );
+
+        // The windows carry on without a manager: nothing panics, nothing is
+        // announced to a dead resource, and the state stays consistent. A
+        // window announced while nobody is watching still gets its (empty)
+        // slot in the map, which `prune` reclaims on the next change — what
+        // must not survive is a handle, which is what could be written to.
+        h.state.foreign.set_state(1, true, false, false, false);
+        h.state.foreign.update(1, "Renamed", "a");
+        h.state.foreign.remove(2);
+        let dh = h.dh.clone();
+        h.state.foreign.add::<TestCompositor>(
+            &dh,
+            3,
+            "Three",
+            "c",
+            (false, false, false, false),
+            Vec::new(),
+        );
+        assert!(
+            h.state.foreign.handles.values().all(Vec::is_empty),
+            "no handle for a window with no manager to write it to"
+        );
+        assert!(h.state.foreign.managers.is_empty());
+        assert_eq!(h.state.foreign.toplevels.len(), 2);
     }
 
     #[test]
