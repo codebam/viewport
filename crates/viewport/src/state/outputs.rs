@@ -7,29 +7,29 @@ use super::*;
 impl ViewportState {
     /// Every physical head, including disabled heads and mirror sinks that are
     /// deliberately absent from the logical `Space`.
+    ///
+    /// Both backends can be up at once — `output.test_add` brings the virtual
+    /// one in beside the real monitors — so this is the union of what each
+    /// has, not whichever one is found first. Returning after the udev pass
+    /// lost every virtual output on a DRM session, and with them the head a
+    /// switched-off virtual output is advertised as.
     pub fn physical_outputs(&self) -> Vec<Output> {
+        let mut outputs: Vec<Output> = self.space.outputs().cloned().collect();
         if let Some(udev) = self.udev.as_ref() {
-            let mut outputs: Vec<Output> = self.space.outputs().cloned().collect();
-            let unmapped: Vec<Output> = udev
-                .surfaces()
-                .map(|surface| surface.output.clone())
-                .filter(|output| !outputs.iter().any(|mapped| mapped == output))
-                .collect();
-            outputs.extend(unmapped);
-            return outputs;
+            for surface in udev.surfaces() {
+                if !outputs.iter().any(|known| known == &surface.output) {
+                    outputs.push(surface.output.clone());
+                }
+            }
         }
         if let Some(headless) = self.headless.as_ref() {
-            let mut outputs: Vec<Output> = self.space.outputs().cloned().collect();
-            let unmapped: Vec<Output> = headless
-                .outputs
-                .values()
-                .filter(|output| !outputs.iter().any(|mapped| mapped == *output))
-                .cloned()
-                .collect();
-            outputs.extend(unmapped);
-            return outputs;
+            for output in headless.outputs.values() {
+                if !outputs.iter().any(|known| known == output) {
+                    outputs.push(output.clone());
+                }
+            }
         }
-        self.space.outputs().cloned().collect()
+        outputs
     }
 
     pub fn output_is_enabled(&self, output: &Output) -> bool {
@@ -362,17 +362,25 @@ impl ViewportState {
             })
             .collect();
 
-        if let Some(udev) = self.udev.as_ref() {
-            for surface in udev.surfaces().filter(|surface| {
-                !surface.enabled && !self.output_mirrors.contains_key(&surface.output.name())
-            }) {
-                heads.push(crate::output_management::Head {
-                    output: surface.output.clone(),
-                    enabled: false,
-                    position: Point::default(),
-                    adaptive_sync: false,
-                });
+        // A head that is switched off is still a head. It keeps its
+        // `wl_output` global, so wlr-randr and kanshi are looking at a screen
+        // they would otherwise have no way to name: a client that is not told
+        // about a disabled head cannot turn it back on, and the global it
+        // still sees makes the output look finished to the protocol while it
+        // is plainly still there. Read from the outputs that exist rather than
+        // from one backend's surfaces, so a virtual output the shell switched
+        // off is advertised the same way a DRM connector is — it is unmapped
+        // from the space but keeps its global too.
+        for output in self.physical_outputs() {
+            if self.output_is_enabled(&output) || self.output_mirrors.contains_key(&output.name()) {
+                continue;
             }
+            heads.push(crate::output_management::Head {
+                output,
+                enabled: false,
+                position: Point::default(),
+                adaptive_sync: false,
+            });
         }
         heads
     }
@@ -1413,6 +1421,85 @@ mod output_mode_tests {
         assert!(
             !body.contains("output_gone"),
             "disabling an output must not tear down output-power or gamma client controls"
+        );
+    }
+
+    /// A head that is switched off has to be advertised as one, over every
+    /// backend and not only the DRM one.
+    ///
+    /// `wlr-randr` and kanshi learn the layout from these heads: an output
+    /// that vanishes from the list while its `wl_output` global survives
+    /// cannot be turned back on from the protocol, because the client has
+    /// nothing left to name. `heads()` used to read the switched-off set from
+    /// `udev.surfaces()`, which the headless backend does not have, so a
+    /// disabled virtual output was finished to every client while still
+    /// existing. Nothing in a unit test can build a `ViewportState` (it needs
+    /// a display, a seat and a renderer), so — as the other guards in this
+    /// module do — the wiring is pinned on the source.
+    #[test]
+    fn a_disabled_head_is_advertised_by_every_backend_not_only_udev() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source.find("pub fn heads(").expect("heads in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+
+        assert!(
+            body.contains("for output in self.physical_outputs()"),
+            "the disabled-head pass has to walk the outputs that exist, not one backend's surfaces"
+        );
+        assert!(
+            !body.contains("udev"),
+            "a udev-only disabled-head pass finishes a disabled virtual output to \
+             wlr-randr and kanshi: the head disappears while its wl_output global stays"
+        );
+        // The predicate that decides "off" is the one the enabled pass already
+        // uses, so the two halves of the list cannot disagree about an output
+        // — enabled in neither pass is an output nobody is told about.
+        assert!(
+            body.contains("if self.output_is_enabled(&output)"),
+            "the disabled pass must ask `output_is_enabled`, the same predicate the \
+             enabled pass filters on"
+        );
+        assert!(
+            body.contains("self.output_mirrors.contains_key(&output.name())"),
+            "a mirror sink is not a head of its own: it is deliberately unmapped and \
+             must not be advertised as a switched-off one"
+        );
+        assert!(
+            body.contains("enabled: false"),
+            "the head pushed for a switched-off output must say it is off"
+        );
+    }
+
+    /// The head list is only as complete as the enumeration behind it.
+    ///
+    /// `physical_outputs()` is what `heads()` walks, and it used to return
+    /// after the first backend it recognised: on a DRM session every virtual
+    /// output was missing from the enumeration, and a switched-off one — which
+    /// is only reachable from `headless.outputs`, being unmapped from the
+    /// space — went with them.
+    #[test]
+    fn every_backend_contributes_its_heads() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn physical_outputs(")
+            .expect("physical_outputs in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+
+        assert!(
+            body.contains("udev.surfaces()"),
+            "a DRM session's heads come from the udev surfaces"
+        );
+        assert!(
+            body.contains("headless.outputs.values()"),
+            "a virtual output is a head too, and beside real monitors it is only \
+             in headless.outputs"
+        );
+        assert!(
+            !body.contains("return"),
+            "returning after one backend drops the other's heads; the enumeration \
+             is the union"
         );
     }
 
