@@ -739,6 +739,9 @@ impl ViewportState {
         // every load, so a reload that turns it off empties it there and then
         // rather than at the next restart — and takes the offer back with the
         // text, so nothing pastes against an offer that has nothing behind it.
+        // The file reaches a limit the control socket would have refused, so
+        // `set_limit` clamps it, and the value carried to the shell below is
+        // the one in force rather than the one written down.
         self.set_clipboard_limit(file.clipboard_history.unwrap_or(25));
 
         self.tray.set_icon_theme(
@@ -758,7 +761,7 @@ impl ViewportState {
         // effective value, and the panel shows the switch where it really
         // is rather than guessing.
         self.config.tray = Some(self.tray_enabled);
-        self.config.clipboard_history = Some(file.clipboard_history.unwrap_or(25));
+        self.config.clipboard_history = Some(self.clipboard.limit());
         self.config.icon_theme = Some(self.icon_theme.clone());
         // Applied on every load, so a reload that changes the theme empties
         // the cache then and there rather than at the next restart — the same

@@ -70,6 +70,25 @@ pub(crate) fn preview(text: &str) -> String {
 /// How many entries are kept unless the configuration says otherwise.
 const DEFAULT_LIMIT: usize = 25;
 
+/// The most entries the history keeps, whatever the configuration says.
+///
+/// `config.clipboard_history` refuses anything above this at the control
+/// socket, but the configuration file and the `settings.json` overlay reach
+/// [`Clipboard::set_limit`] without passing that check. The ceiling is applied
+/// there as well rather than trusting the caller: a file saying `usize::MAX`
+/// otherwise turned trimming off for the whole session.
+pub(crate) const MAX_ENTRIES: usize = 10_000;
+
+/// The most text the history keeps in total.
+///
+/// The entry limit alone does not bound memory: ten thousand entries of the
+/// 256 KiB that [`MAX_BYTES`] allows is two and a half gigabytes of compositor
+/// RSS, and the whole list is also what `clipboard.history` sends the shell on
+/// every copy. Two megabytes is far more than a picker a person scrolls
+/// through, and it holds eight full-size entries — the same ceiling, for the
+/// same reason, as the notification history keeps.
+const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+
 /// The mime types this will take, in the order they are preferred.
 ///
 /// UTF-8 first, then the untyped one — which is Latin-1 by the letter of the
@@ -203,8 +222,11 @@ impl Clipboard {
     /// How many entries to keep. Zero turns the history off and empties it,
     /// which is what a configuration that does not want one asks for.
     pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
-        if limit == 0 {
+        // The configuration file and the `settings.json` overlay reach this
+        // without the control socket's ceiling, so it is applied here as well:
+        // a file saying `usize::MAX` used to turn trimming off for the session.
+        self.limit = limit.min(MAX_ENTRIES);
+        if self.limit == 0 {
             // Nothing is kept, read back, or served while the history is off:
             // a paste mark left behind would keep serving a text the
             // configuration has asked to forget.
@@ -215,6 +237,15 @@ impl Clipboard {
 
     pub fn enabled(&self) -> bool {
         self.limit > 0
+    }
+
+    /// The limit actually in force, clamps included.
+    ///
+    /// What `config.clipboard_history` reports back has to be this rather than
+    /// what the file asked for: a clamped limit the panel drew as something
+    /// else is a switch showing a position it does not hold.
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn entries(&self) -> &[ClipboardEntry] {
@@ -424,7 +455,20 @@ impl Clipboard {
     }
 
     fn trim(&mut self) {
+        // Newest first, so truncating the end drops the oldest.
         self.entries.truncate(self.limit);
+        // The count is not the whole bound: an entry may be `MAX_BYTES` long,
+        // so a large limit alone would still let the history hold gigabytes —
+        // and the whole list is what `clipboard.history` sends the shell.
+        let mut bytes: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
+        while bytes > MAX_HISTORY_BYTES && self.entries.len() > 1 {
+            // The entry just copied is always kept: it is the one a paste is
+            // about to read, and `MAX_BYTES` keeps it well under the budget.
+            let Some(oldest) = self.entries.pop() else {
+                break;
+            };
+            bytes -= oldest.text.len();
+        }
         // An entry the trim drops is forgotten like any other: if the paste
         // came from it, the paste mark goes with it.
         if let Some(ours) = &self.ours {
@@ -711,6 +755,63 @@ mod tests {
         assert!(clipboard.entries().is_empty());
         assert!(!clipboard.record("four".to_owned()));
         assert!(!clipboard.enabled());
+    }
+
+    /// An absurd limit is clamped to the same ceiling the control socket
+    /// enforces, rather than honoured.
+    ///
+    /// The configuration file and the `settings.json` overlay reach
+    /// `set_limit` without the runtime request's check, so `usize::MAX` there
+    /// used to turn trimming off for the session — an entry limit that is no
+    /// limit at all.
+    #[test]
+    fn an_absurd_limit_is_clamped_to_the_same_ceiling() {
+        let mut clipboard = clipboard();
+        clipboard.set_limit(usize::MAX);
+        assert_eq!(clipboard.limit(), MAX_ENTRIES);
+        clipboard.set_limit(MAX_ENTRIES + 1);
+        assert_eq!(clipboard.limit(), MAX_ENTRIES);
+        clipboard.set_limit(50);
+        assert_eq!(clipboard.limit(), 50, "a limit under the ceiling is kept");
+    }
+
+    /// The history is bounded in bytes, not only in entries.
+    ///
+    /// An entry may be `MAX_BYTES` long, so ten thousand of them is gigabytes
+    /// of compositor RSS — and the whole list is sent to the shell as one
+    /// `clipboard.history` event on every copy, so it is the same number of
+    /// gigabytes on the wire. The oldest entries go first, and the one just
+    /// copied is always kept.
+    #[test]
+    fn the_history_is_bounded_in_bytes_too() {
+        let mut clipboard = clipboard();
+        clipboard.set_limit(MAX_ENTRIES);
+        let kept = MAX_HISTORY_BYTES / MAX_BYTES;
+        let recorded = kept + 3;
+        let entry = |n: usize| {
+            let mut text = format!("{n:04}");
+            text.push_str(&"x".repeat(MAX_BYTES - text.len()));
+            text
+        };
+        for n in 0..recorded {
+            assert!(clipboard.record(entry(n)));
+        }
+
+        assert_eq!(clipboard.entries().len(), kept);
+        let bytes: usize = clipboard.entries().iter().map(|e| e.text.len()).sum();
+        assert!(bytes <= MAX_HISTORY_BYTES, "{bytes} bytes kept");
+        assert!(
+            clipboard.entries()[0]
+                .text
+                .starts_with(&format!("{:04}", recorded - 1)),
+            "the entry just copied is first"
+        );
+        assert!(
+            clipboard.entries()[kept - 1]
+                .text
+                .starts_with(&format!("{:04}", recorded - kept)),
+            "and the oldest over the budget is the one dropped"
+        );
     }
 
     /// Pasting from the picker puts the entry on the clipboard, and the
