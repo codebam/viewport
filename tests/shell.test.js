@@ -17175,6 +17175,7 @@ emit({ type: 'view.removed', id: 4 });
       buttonFor(out.workspacesEl, made[0]) === renamedPill
       && renamedPill.textContent === 'renamed project'
       && pillsAccountedFor() === sh.workspaceCatalog.size);
+      && pillKeys().length === pillsBefore + 3);
 
     emit({ type: 'workspace.request', action: 'remove', id: String(made[2]) });
     check('removing a workspace takes its pill out and leaves the rest alone',
