@@ -144,9 +144,11 @@ Every callback receives the same `ctx` object:
 - `load` — the one-minute load average.
 - `net_rx`, `net_tx` — network throughput in bytes per second, as the last
   sample measured it.
-- `disk_free`, `disk_total` — free and total bytes on the root filesystem.
+- `disk_free`, `disk_total` — free and total bytes on the root filesystem
+  (`-1` for both when it could not be measured; a full disk is `0` free).
 - `mounts` — an array of `{ "path", "free", "total" }`, one entry per extra
-  mount a `disk` widget asked about. It is absent when no `disk` widget is on
+  mount a `disk` widget asked about (`-1` for both numbers when that mount
+  could not be measured). It is absent when no `disk` widget is on
   the bar, because an unconfigured sample does no mount statistics at all.
 - `volume`, `muted` — the default audio sink's level in `0.0..=1.0` and whether
   it is muted. `mic_volume`, `mic_muted` are the same pair for the default

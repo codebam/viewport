@@ -410,7 +410,10 @@ function renderBarModules(name) {
   setModule(m.cpu, s.cpu >= 0 ? ` ${Math.round(s.cpu)}%` : '');
   setModule(m.memory, s.memory >= 0 ? `󰍛 ${Math.round(s.memory)}%` : '');
   setModule(m.load, s.load !== undefined ? `󰓅 ${s.load.toFixed(2)}` : '');
-  setModule(m.disk, s.disk_free ? `󰋊 ${formatBytes(s.disk_free)}` : '');
+  /* `-1` is the compositor's "statvfs failed" sentinel; a filesystem with no
+     free space reports exactly 0 and must still draw "0B" — that is the one
+     reading the module exists for. */
+  setModule(m.disk, s.disk_free >= 0 ? `󰋊 ${formatBytes(s.disk_free)}` : '');
   setModule(m.net, s.net_rx !== undefined
     ? `󰇚 ${formatBytes(s.net_rx)}/s 󰕒 ${formatBytes(s.net_tx)}/s` : '');
   /* The throughput stays the number on the bar — it is what a status bar's

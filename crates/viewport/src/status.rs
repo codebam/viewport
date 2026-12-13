@@ -24,6 +24,8 @@ pub struct Sample {
     pub net_rx: f64,
     pub net_tx: f64,
     /// Free and total bytes on the root filesystem, as the default bar shows.
+    /// `-1.0` for both when `statvfs` failed; `0.0` free with a positive total
+    /// is a full filesystem, which is drawn rather than hidden.
     pub disk_free: f64,
     pub disk_total: f64,
     /// Free and total bytes on each extra mount a bar widget asked for.
@@ -91,7 +93,9 @@ struct Displayed {
 /// draws `10K` must not compare equal merely because both have a `10` in them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisplayedBytes {
-    /// `'0B'`, which is also what a missing or non-finite figure writes.
+    /// `'0B'`. `formatBytes` also writes it for a non-finite figure, but an
+    /// unmeasurable reading is reduced to `None` before it gets here; a
+    /// genuinely full filesystem is the case that lands on this variant.
     Zero,
     /// `n.toFixed(1)` followed by the unit, stored as the tenths it writes.
     Tenths { unit: u8, tenths: i64 },
@@ -115,13 +119,10 @@ impl Displayed {
             // `toFixed(2)`: nearest hundredth, stored as the integer the
             // module's text is made of.
             load: (sample.load[0] * 100.0).round() as i64,
-            // `s.disk_free ? ... : ''` — zero and NaN are the hidden cases,
-            // while a negative figure is truthy and formats as "0B".
-            disk_free: if sample.disk_free == 0.0 || sample.disk_free.is_nan() {
-                None
-            } else {
-                Some(display_bytes(sample.disk_free))
-            },
+            // `s.disk_free >= 0 ? ... : ''` — `-1` is the unmeasurable sentinel,
+            // while a genuinely full filesystem reports `0.0` and still draws
+            // "0B". Hiding zero was the bug this mirrors.
+            disk_free: (sample.disk_free >= 0.0).then(|| display_bytes(sample.disk_free)),
             net_rx: display_bytes(sample.net_rx),
             net_tx: display_bytes(sample.net_tx),
             mounts: sample.mounts.iter().map(displayed_mount).collect(),
@@ -315,7 +316,7 @@ pub fn rate(previous: u64, current: u64, seconds: f64) -> f64 {
 /// of it. See [`Status::start`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Slow {
-    /// Free and total bytes on the root filesystem.
+    /// Free and total bytes on the root filesystem, `-1.0` when unmeasurable.
     pub disk_free: f64,
     pub disk_total: f64,
     pub mounts: Vec<MountUsage>,
@@ -935,7 +936,7 @@ fn measure(job: &Job, wedged: &mut HashSet<String>) -> Slow {
     }
     let brightness = job.brightness.and_then(change_brightness);
 
-    let (disk_free, disk_total) = disk_usage("/", wedged);
+    let (disk_free, disk_total) = disk_usage("/", wedged).unwrap_or((UNMEASURED, UNMEASURED));
     let mut slow = Slow {
         disk_free,
         disk_total,
@@ -947,7 +948,7 @@ fn measure(job: &Job, wedged: &mut HashSet<String>) -> Slow {
     };
 
     for path in &job.mounts {
-        let (free, total) = disk_usage(path, wedged);
+        let (free, total) = disk_usage(path, wedged).unwrap_or((UNMEASURED, UNMEASURED));
         slow.mounts.push(MountUsage {
             path: path.clone(),
             free,
@@ -1079,7 +1080,13 @@ fn load_average() -> [f64; 3] {
     out
 }
 
-/// Free and total bytes on the filesystem holding `path`.
+/// The wire's "could not be measured" sentinel, matching the bar's other
+/// numeric levels: an unavailable number is `-1` (see `state::publish_status`).
+/// Zero is never an absence — a full filesystem reports exactly that.
+const UNMEASURED: f64 = -1.0;
+
+/// Free and total bytes on the filesystem holding `path`, or `None` when it
+/// could not be measured.
 ///
 /// The `statvfs` itself happens on a thread of its own, given
 /// [`MEASURE_DEADLINE`] to answer in, because a filesystem whose server has
@@ -1092,7 +1099,12 @@ fn load_average() -> [f64; 3] {
 /// mount draws. The trade is that a mount which recovers stays hidden until
 /// the compositor starts again; a leaked thread every two seconds for the rest
 /// of a session is the other side of it.
-fn disk_usage(path: &str, wedged: &mut HashSet<String>) -> (f64, f64) {
+///
+/// An unreadable mount used to answer `(0.0, 0.0)`, which is exactly what a
+/// completely full filesystem answers. The bar hid its disk module for both,
+/// so the one reading that matters — a disk with no space left — was the one
+/// it was least likely to show.
+fn disk_usage(path: &str, wedged: &mut HashSet<String>) -> Option<(f64, f64)> {
     disk_usage_within(path, wedged, MEASURE_DEADLINE, disk_usage_now)
 }
 
@@ -1103,12 +1115,12 @@ fn disk_usage_within<F>(
     wedged: &mut HashSet<String>,
     deadline: Duration,
     stat: F,
-) -> (f64, f64)
+) -> Option<(f64, f64)>
 where
-    F: Fn(&str) -> (f64, f64) + Send + Sync + 'static,
+    F: Fn(&str) -> Option<(f64, f64)> + Send + Sync + 'static,
 {
     if wedged.contains(path) {
-        return (0.0, 0.0);
+        return None;
     }
     let stat = std::sync::Arc::new(stat);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1128,23 +1140,21 @@ where
         Err(_) => {
             tracing::warn!("statvfs {path}: no answer in {deadline:?}; not asking for it again");
             wedged.insert(path.to_owned());
-            (0.0, 0.0)
+            None
         }
     }
 }
 
 /// The `statvfs` itself, with nobody waiting on it but the thread
 /// [`disk_usage`] gave it.
-fn disk_usage_now(path: &str) -> (f64, f64) {
+fn disk_usage_now(path: &str) -> Option<(f64, f64)> {
     use smithay::reexports::rustix::fs::statvfs;
 
-    let Ok(stat) = statvfs(path) else {
-        return (0.0, 0.0);
-    };
+    let stat = statvfs(path).ok()?;
     // f_bavail, not f_bfree: the blocks a normal process may actually use,
     // which is what "free" means to someone reading a bar.
     let frsize = stat.f_frsize as f64;
-    (stat.f_bavail as f64 * frsize, stat.f_blocks as f64 * frsize)
+    Some((stat.f_bavail as f64 * frsize, stat.f_blocks as f64 * frsize))
 }
 
 /// The `wpctl` invocations one `status.volume` asks for: a relative step, a
@@ -1520,6 +1530,32 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(display_audio(Some(0.444), Some(false)), Some((44, false)));
         assert_eq!(display_audio(Some(-1.0), Some(true)), None);
         assert_eq!(display_audio(Some(0.66), None), Some((66, false)));
+    }
+
+    #[test]
+    fn a_full_disk_still_draws_while_an_unmeasurable_one_hides() {
+        // A filesystem with no blocks left is exactly the reading worth
+        // showing; only a failed `statvfs` is hidden. Both used to reduce to
+        // the same `0.0`, so the widget vanished when the disk filled up.
+        let full = Sample {
+            disk_free: 0.0,
+            disk_total: 64.0 * 1024.0 * 1024.0 * 1024.0,
+            ..Sample::default()
+        };
+        assert_eq!(
+            Displayed::of(&full).disk_free,
+            Some(DisplayedBytes::Zero),
+            "a full filesystem draws 0B"
+        );
+
+        // `disk_usage` spells "could not measure" as the same `-1` sentinel the
+        // audio and percentage readings use, and that alone hides the module.
+        let unmeasurable = Sample {
+            disk_free: -1.0,
+            disk_total: -1.0,
+            ..Sample::default()
+        };
+        assert_eq!(Displayed::of(&unmeasurable).disk_free, None);
     }
 
     #[test]
@@ -2289,7 +2325,7 @@ Inter-|   Receive                                                |  Transmit
                 while !*released {
                     released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
                 }
-                (1.0, 2.0)
+                Some((1.0, 2.0))
             }
         };
 
@@ -2298,7 +2334,7 @@ Inter-|   Receive                                                |  Transmit
         let deadline = Duration::from_millis(50);
         assert_eq!(
             disk_usage_within("/dead", &mut wedged, deadline, stat.clone()),
-            (0.0, 0.0),
+            None,
             "a mount that did not answer reports nothing"
         );
         assert!(wedged.contains("/dead"), "and is not asked again");
@@ -2312,7 +2348,8 @@ Inter-|   Receive                                                |  Transmit
         }
         assert_eq!(
             disk_usage_within("/dead", &mut wedged, deadline, stat),
-            (0.0, 0.0)
+            None,
+            "a wedged mount stays unmeasurable, not 'full'"
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -2330,9 +2367,25 @@ Inter-|   Receive                                                |  Transmit
     #[test]
     fn a_mount_that_answers_is_reported_through_the_deadline() {
         let mut wedged = HashSet::new();
-        let usage = disk_usage_within("/live", &mut wedged, MEASURE_DEADLINE, |_path| (10.0, 20.0));
-        assert_eq!(usage, (10.0, 20.0));
+        let usage = disk_usage_within("/live", &mut wedged, MEASURE_DEADLINE, |_path| {
+            Some((10.0, 20.0))
+        });
+        assert_eq!(usage, Some((10.0, 20.0)));
         assert!(wedged.is_empty(), "an answer is not a wedge");
+    }
+
+    #[test]
+    fn a_mount_that_cannot_be_stat_d_is_unmeasurable_rather_than_empty() {
+        // The whole point of the `Option`: a `statvfs` that fails must not be
+        // reported as `0.0` free, which is what a completely full filesystem
+        // says. `-1` on the wire is what hides the widget.
+        let mut wedged = HashSet::new();
+        let usage = disk_usage_within("/gone", &mut wedged, MEASURE_DEADLINE, |_path| None);
+        assert_eq!(usage, None, "a failed statvfs has no figures");
+        assert!(
+            wedged.is_empty(),
+            "a refusal that came back is not a wedge — only silence is"
+        );
     }
 
     #[test]

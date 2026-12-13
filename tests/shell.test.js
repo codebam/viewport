@@ -3503,6 +3503,23 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
 }
 
+/* The disk module draws the root filesystem's free space from `disk_free`. A
+ * filesystem with nothing left is exactly the reading worth showing — that is
+ * why the module exists — while the compositor's `-1` sentinel (a failed
+ * `statvfs`) is the only thing that hides it. The extra mount widgets already
+ * draw that distinction from `total`. */
+{
+  const disk = () => globalThis.__shell.outputs.get('DP-1').modules.disk;
+  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
+    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 1000 });
+  check('a full root filesystem still draws its free space',
+    disk().textContent.includes('0B'));
+  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
+    net_rx: 0, net_tx: 0, disk_free: -1, disk_total: -1 });
+  check('an unmeasurable root filesystem hides the disk module',
+    disk().textContent === '');
+}
+
 /* Between the cards. Each popup is a card of its own with a gap under it, and
  * the column it sits in has no background: a rectangle around the column is a
  * rectangle around the gaps too, and the page's pixels there are the desktop's
