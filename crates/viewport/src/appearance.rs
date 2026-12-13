@@ -341,35 +341,27 @@ impl Appearance {
     ///
     /// Running applications change on the signal rather than at next start,
     /// which is the whole reason the portal is a service and not a file.
+    /// Asking for the scheme the session is already serving changes nothing
+    /// and announces nothing — see `switch_scheme`.
     pub fn set_dark(&mut self, dark: bool) {
-        let value = if dark { PREFER_DARK } else { PREFER_LIGHT };
-        {
+        let signals = {
             let mut settings = crate::dbus_util::lock_unpoisoned(&self.settings);
-            if settings.color_scheme == value {
-                return;
-            }
-            settings.color_scheme = value;
+            switch_scheme(&mut settings, dark)
+        };
+        if signals.is_empty() {
+            return;
         }
 
         let Some(connection) = self.connection.as_ref() else {
             return;
         };
-        // Both namespaces, because clients read one or the other and not both.
-        //
-        // `ReadAll` answers with all three of these keys and a client reads
-        // whichever it knows, so a toggle announced in one namespace only
-        // reaches half of them: an application that read
-        // `org.freedesktop.appearance` follows, and one that read
-        // `org.gnome.desktop.interface` keeps the scheme it started with for
-        // the rest of the session and looks like a portal that does not work.
-        // GTK3 is in the second group — it reads the theme *name* — which is
-        // why `gtk-theme` is announced beside the scheme rather than left to
-        // be re-read.
-        // The values come out of the same functions `ReadAll` answers from, so
-        // a key whose spelling changes there changes here with it rather than
-        // being announced as one thing and read back as another.
-        let announced = announced(&crate::dbus_util::lock_unpoisoned(&self.settings));
-        for (namespace, key, value) in announced {
+        // Both namespaces, because clients read one or the other and not both:
+        // `ReadAll` answers with all three of these keys, so announcing in one
+        // namespace only reaches half of them — GTK3 reads the theme *name* in
+        // the GNOME one, which is why `gtk-theme` is in there beside the
+        // scheme. `announced` carries the full reasoning and the values, so
+        // what goes out here is what the next `ReadAll` will answer with.
+        for (namespace, key, value) in signals {
             emit_setting(connection, namespace, key, &value);
         }
         tracing::info!("color-scheme now {}", if dark { "dark" } else { "light" });
@@ -406,6 +398,29 @@ fn announced(settings: &Settings) -> Vec<(&'static str, &'static str, Variant<'s
         Some((namespace, key, Variant::from(value.clone())))
     })
     .collect()
+}
+
+/// Apply a colour-scheme request and say what has to be announced.
+///
+/// Empty when the value asked for is the one already being served. A switch
+/// pressed twice, or a `config.dark_mode` that names the state the session is
+/// already in, must not produce a second round of signals: every client on the
+/// bus re-reads on each one, so the repeated signal is a wakeup over a value
+/// that did not change — and the shell's own switch follows the signal it
+/// hears, which makes a repeated emit a loop rather than a no-op.
+///
+/// The state is moved before the announcement is worked out, so what goes out
+/// is the new value rather than the one being replaced.
+fn switch_scheme(
+    settings: &mut Settings,
+    dark: bool,
+) -> Vec<(&'static str, &'static str, Variant<'static>)> {
+    let value = if dark { PREFER_DARK } else { PREFER_LIGHT };
+    if settings.color_scheme == value {
+        return Vec::new();
+    }
+    settings.color_scheme = value;
+    announced(settings)
 }
 
 /// The object on the bus.
@@ -464,6 +479,13 @@ mod tests {
             color_scheme: PREFER_DARK,
             cursor_theme: "Bibata".to_owned(),
             cursor_size: 32,
+        }
+    }
+
+    fn light() -> Settings {
+        Settings {
+            color_scheme: PREFER_LIGHT,
+            ..dark()
         }
     }
 
@@ -610,5 +632,191 @@ mod tests {
         let all = read_all(&dark());
         assert!(all.contains_key(APPEARANCE));
         assert!(all.contains_key(GNOME));
+    }
+
+    /// A session that never expressed a preference still has to answer, and
+    /// the answer is the documented default: dark, which is what the shell is
+    /// drawn for (`crates/viewport/src/state.rs` starts `dark_mode` on that).
+    ///
+    /// Not 0. The specification numbers 0 as "no preference", and a client
+    /// handed it falls back to its own palette — a light one, in practice —
+    /// while the desktop in front of it is dark. The default is a decision,
+    /// not an absence.
+    #[test]
+    fn an_unset_preference_is_the_documented_default() {
+        let unset = Settings::default();
+        assert_eq!(unset.color_scheme, PREFER_DARK);
+        assert_ne!(unset.color_scheme, 0, "0 is `no preference`, not a default");
+
+        // Both spellings, because the default is answered to both toolkits.
+        assert_eq!(
+            u32::try_from(&appearance_settings(&unset)["color-scheme"]).unwrap(),
+            1
+        );
+        assert_eq!(
+            String::try_from(gnome_settings(&unset)["color-scheme"].clone()).unwrap(),
+            "prefer-dark"
+        );
+
+        // And the compositor's own half starts out agreeing with the portal's,
+        // before any config file or chord has said anything.
+        assert!(Appearance::default().is_dark());
+    }
+
+    /// Asking again for the scheme already being served is a no-op: nothing
+    /// moves and nothing is announced.
+    ///
+    /// A panel switch is drawn from the state it last heard, and a
+    /// `config.dark_mode` names the state rather than flipping it, so the same
+    /// request arrives twice routinely. Each signal wakes every client on the
+    /// bus to re-read a value that did not change.
+    #[test]
+    fn asking_again_for_the_same_scheme_announces_nothing() {
+        let mut already_dark = dark();
+        assert!(switch_scheme(&mut already_dark, true).is_empty());
+        assert_eq!(already_dark.color_scheme, PREFER_DARK);
+
+        let mut already_light = light();
+        assert!(switch_scheme(&mut already_light, false).is_empty());
+        assert_eq!(already_light.color_scheme, PREFER_LIGHT);
+    }
+
+    /// A real change is announced once per key, in both namespaces, carrying
+    /// the new value — and one signal per key means no key is announced twice,
+    /// which a client re-reading on each would see as a value flickering.
+    #[test]
+    fn a_change_announces_each_key_exactly_once() {
+        for (start, dark_to, scheme) in
+            [(light(), true, PREFER_DARK), (dark(), false, PREFER_LIGHT)]
+        {
+            let mut settings = start;
+            let announced = switch_scheme(&mut settings, dark_to);
+            assert_eq!(
+                settings.color_scheme, scheme,
+                "the state did not move first"
+            );
+
+            let mut named: Vec<(&str, &str)> = announced
+                .iter()
+                .map(|(namespace, key, _)| (*namespace, *key))
+                .collect();
+            let sent = named.len();
+            named.sort_unstable();
+            named.dedup();
+            assert_eq!(named.len(), sent, "a key was announced twice: {named:?}");
+            let mut expected = vec![
+                (APPEARANCE, "color-scheme"),
+                (GNOME, "color-scheme"),
+                (GNOME, "gtk-theme"),
+            ];
+            expected.sort_unstable();
+            assert_eq!(
+                named, expected,
+                "a namespace reading the other is left behind"
+            );
+
+            // What went out is the new value, and the next read agrees with it.
+            let mut saw_portal = false;
+            for (namespace, key, value) in announced {
+                let answered =
+                    lookup(&settings, namespace, key).expect("an announced key is readable");
+                if namespace == APPEARANCE && key == "color-scheme" {
+                    saw_portal = true;
+                    assert_eq!(u32::try_from(&answered).unwrap(), scheme);
+                }
+                assert_eq!(value, Variant::from(answered), "{namespace}/{key}");
+            }
+            assert!(saw_portal, "the integer clients read was not announced");
+        }
+    }
+
+    /// The two namespaces are one answer in two spellings: the integer and the
+    /// string, and the theme name GTK3 actually applies.
+    ///
+    /// GTK3 never looks at `color-scheme`; it applies `gtk-theme`. So a
+    /// fallback that says `prefer-dark` while handing over `Adwaita` leaves a
+    /// light window on a dark desktop, and vice versa — the one shape of this
+    /// bug that a client cannot notice for itself.
+    #[test]
+    fn the_gnome_fallback_agrees_with_the_portal_namespace() {
+        for (scheme, word, theme) in [
+            (PREFER_DARK, "prefer-dark", "Adwaita-dark"),
+            (PREFER_LIGHT, "prefer-light", "Adwaita"),
+        ] {
+            let settings = Settings {
+                color_scheme: scheme,
+                ..dark()
+            };
+            let portal = u32::try_from(
+                &lookup(&settings, APPEARANCE, "color-scheme").expect("the portal answers"),
+            )
+            .unwrap();
+            assert_eq!(portal, scheme);
+
+            let gnome = String::try_from(
+                lookup(&settings, GNOME, "color-scheme")
+                    .expect("the fallback answers the same key")
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(gnome, word, "the fallback contradicts the integer {portal}");
+
+            let gtk = String::try_from(
+                lookup(&settings, GNOME, "gtk-theme")
+                    .expect("GTK3 reads the theme name")
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(gtk, theme);
+            assert_eq!(
+                gtk.contains("dark"),
+                portal == PREFER_DARK,
+                "the theme GTK3 applies disagrees with the scheme"
+            );
+        }
+    }
+
+    /// `ReadAll` and `ReadOne` are the same answers. A client takes a snapshot
+    /// at startup and re-reads a single key on a signal; if the two paths
+    /// disagree it switches to a value its own snapshot contradicts.
+    #[test]
+    fn read_all_answers_what_a_single_read_answers() {
+        for settings in [dark(), light()] {
+            for (namespace, keys) in read_all(&settings) {
+                assert!(!keys.is_empty(), "{namespace} answers nothing");
+                for (key, value) in keys {
+                    let single = lookup(&settings, &namespace, &key).unwrap_or_else(|| {
+                        panic!("{namespace}/{key} is in ReadAll but not in ReadOne")
+                    });
+                    assert_eq!(value, single, "{namespace}/{key} differs between reads");
+                }
+            }
+        }
+    }
+
+    /// A session with no bus still switches. The answer is kept even when
+    /// there is nobody on the bus to announce it to, so a client that starts
+    /// afterwards reads the state the switch left behind rather than the one
+    /// the compositor started with.
+    #[test]
+    fn a_switch_on_a_session_with_no_bus_still_moves_the_state() {
+        let mut appearance = Appearance::default();
+        assert!(
+            appearance.connection.is_none(),
+            "this test is the no-bus path"
+        );
+        assert!(appearance.is_dark());
+
+        appearance.set_dark(false);
+        assert!(!appearance.is_dark());
+        let answered = appearance_settings(&appearance.settings.lock().unwrap());
+        assert_eq!(
+            u32::try_from(&answered["color-scheme"]).unwrap(),
+            PREFER_LIGHT
+        );
+
+        // Pressing the same switch again is still a no-op on that path.
+        appearance.set_dark(false);
+        assert!(!appearance.is_dark());
     }
 }
