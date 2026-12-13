@@ -316,12 +316,32 @@ impl CdpSession {
             return Ok(());
         }
         match (self.ready, self.session.as_deref()) {
-            (true, Some(session)) => Self::evaluate_session(
-                &mut self.commands,
-                sink,
-                session,
-                &viewport_ipc::js::dispatch(&json),
-            ),
+            (true, Some(session)) => {
+                match Self::evaluate_session(
+                    &mut self.commands,
+                    sink,
+                    session,
+                    &viewport_ipc::js::dispatch(&json),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        // The sink refused this event because the session went
+                        // away underneath it. The disconnect state is the one
+                        // that holds the queue and shuts `ready`, so routing the
+                        // failure there keeps the event instead of propagating
+                        // an error whose caller exits the process and loses it
+                        // — the direct-dispatch twin of the drain case in
+                        // `sync_ready_and_drain`.
+                        tracing::warn!(
+                            "the browser refused an evaluate ({error:#}); holding the \
+                             compositor event until a fresh page loads"
+                        );
+                        self.queued.push(json);
+                        self.handle_disconnect();
+                        Ok(())
+                    }
+                }
+            }
             _ => {
                 self.queued.push(json);
                 Ok(())
@@ -569,7 +589,20 @@ impl CdpSession {
         self.ready = self.session.is_some() && self.doc.gate.ready() && !self.waiting_for_url;
         if let Some(session) = self.session.as_deref() {
             if self.ready {
-                Self::drain_queued(&mut self.commands, sink, session, &mut self.queued)?;
+                if Self::drain_queued(&mut self.commands, sink, session, &mut self.queued).is_err()
+                {
+                    // A refused evaluate is this session going away underneath
+                    // the drain — a reload, a detached page, a browser that is
+                    // closing its pipe. The disconnect state is the one that
+                    // holds the queue and shuts `ready` until a fresh page
+                    // loads, so routing the failure there keeps every undelivered
+                    // event instead of propagating an error whose caller exits
+                    // the process and loses them. The error itself is logged by
+                    // the drain (`drain_queued`); the queue is untouched here
+                    // because the drain already requeued what it refused and
+                    // left the tail behind it.
+                    self.handle_disconnect();
+                }
             } else if drop_disallowed_queue
                 && self.doc.guard.main_url.is_some()
                 && !self.doc.guard.url_allows()
@@ -634,7 +667,7 @@ impl CdpSession {
         sink: &mut impl CdpSink,
         session: &str,
         queued: &mut EventQueue,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ()> {
         // One at a time, oldest first, and put back the one the browser would
         // not take. A failed evaluate is the session going away underneath the
         // drain — a reload or a browser crash — and the events that had not
@@ -643,9 +676,13 @@ impl CdpSession {
         // everything it had not yielded.
         while let Some(json) = queued.pop() {
             let script = viewport_ipc::js::dispatch(&json);
-            if let Err(error) = Self::evaluate_session(commands, sink, session, &script) {
+            if Self::evaluate_session(commands, sink, session, &script).is_err() {
+                tracing::warn!(
+                    "the browser refused an evaluate while draining the queued \
+                     compositor events; holding them until the page is back"
+                );
                 queued.requeue(json);
-                return Err(error);
+                return Err(());
             }
         }
         // Past the queue's bound the oldest events are gone and the page will
@@ -1715,7 +1752,12 @@ mod tests {
 
     /// The load has fired and the drain is running when the browser refuses an
     /// evaluate — the session going away underneath it. Everything the drain
-    /// had not reached must still be queued, in order, for the next attempt.
+    /// had not reached must still be queued, in order, for the next attempt,
+    /// and the session must be in the disconnect state — `ready` shut, the
+    /// session forgotten — so nothing else is evaluated into the page that is
+    /// gone. The failure is logged and held here rather than returned: the
+    /// caller exits the process on an error, and the queue is exactly what a
+    /// reconnect exists to keep.
     #[test]
     fn a_load_that_finishes_before_the_drain_completes_keeps_the_undelivered_events() {
         let mut cdp = MockCdp::default();
@@ -1735,10 +1777,9 @@ mod tests {
 
         // The new document loads, and the second evaluate is refused.
         let mut failing = FailingCdp::failing_at(2);
-        let error = session
+        session
             .handle_cdp(&mut failing, &out, json!({"method": "Page.loadEventFired"}))
-            .expect_err("a refused evaluate is reported to the caller");
-        assert!(format!("{error}").contains("went away"), "{error}");
+            .expect("a refused evaluate during the drain is held, not propagated to the caller");
         assert_eq!(
             failing.evaluated_expressions(),
             [viewport_ipc::js::dispatch(r#"{"type":"first"}"#)],
@@ -1749,11 +1790,43 @@ mod tests {
             2,
             "a drain that broke off must keep the events it had not delivered"
         );
+        assert!(
+            !session.is_ready(),
+            "a failed drain leaves the session not ready, not evaluating into a gone page"
+        );
+        assert_eq!(
+            session.session, None,
+            "the disconnect state forgets the session that went away"
+        );
+        assert!(
+            session.waiting_for_url,
+            "and holds events until a fresh frame tree names the document"
+        );
 
+        // The next page to attach and load is a fresh document, so it is read
+        // in from scratch — attach, frame tree, context, load — and its load
+        // drains what the failed drain kept, in order.
         let mut cdp = MockCdp::default();
         session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("attach to the fresh page");
+        assert_eq!(session.session.as_deref(), Some("S2"));
+        assert!(!session.is_ready(), "the fresh document has not loaded yet");
+        assert_eq!(
+            session.queued.len(),
+            2,
+            "held until it has, behind the fresh load gate"
+        );
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("fresh frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(9))
+            .expect("new context");
+        cdp.sent.clear();
+        session
             .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
-            .expect("the retried drain");
+            .expect("the fresh page's load");
         assert!(session.ready);
         assert!(session.queued.is_empty());
         assert_eq!(
@@ -1763,6 +1836,69 @@ mod tests {
                 viewport_ipc::js::dispatch(r#"{"type":"third"}"#),
             ],
             "the retry resumes where the failed drain stopped, in order"
+        );
+    }
+
+    /// A refused evaluate on the direct path — a live page, one compositor
+    /// event, the sink refusing it — is the same session going away, and must
+    /// land in the same place: the event held in the queue, `ready` shut, the
+    /// session forgotten, and `Ok` to the caller, so the process that would
+    /// have exited on the error keeps the event for the next page.
+    #[test]
+    fn a_refused_evaluate_holds_the_event_and_enters_the_disconnect_state() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+        assert!(session.is_ready());
+
+        let mut failing = FailingCdp::failing_at(1);
+        session
+            .handle_compositor_event(&mut failing, r#"{"type":"view.added","id":5}"#.into())
+            .expect("a refused evaluate is held, not propagated to the caller");
+        assert!(
+            failing.evaluated_expressions().is_empty(),
+            "the refused event never reached the page"
+        );
+        assert_eq!(
+            session.queued.len(),
+            1,
+            "the event is held for the next page, not dropped"
+        );
+        assert!(!session.is_ready(), "the session is no longer ready");
+        assert_eq!(session.session, None, "the gone session is forgotten");
+        assert!(session.waiting_for_url);
+
+        // An event that arrives while there is no page queues behind it
+        // instead of being evaluated into a context that no longer exists.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.focused","id":6}"#.into())
+            .expect("queued while disconnected");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.queued.len(), 2);
+
+        // The fresh page drains both, oldest first, on its load.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("attach to the fresh page");
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("fresh frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(3))
+            .expect("new context");
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [
+                viewport_ipc::js::dispatch(r#"{"type":"view.added","id":5}"#),
+                viewport_ipc::js::dispatch(r#"{"type":"view.focused","id":6}"#),
+            ]
         );
     }
 
