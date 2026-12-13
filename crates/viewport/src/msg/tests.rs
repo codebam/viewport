@@ -15,6 +15,15 @@ fn value(args: &[&str]) -> Value {
     serde_json::from_str(&build(args).expect("should build")).expect("should be JSON")
 }
 
+/// The whole parse, for the tests that are about options rather than the
+/// message they build.
+fn invocation(args: &[&str]) -> Invocation {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    parse_args(&args)
+        .expect("should parse")
+        .expect("not --help")
+}
+
 #[test]
 fn a_type_and_its_fields_become_the_message() {
     assert_eq!(
@@ -610,6 +619,58 @@ fn a_field_given_twice_is_a_mistake_and_not_the_last_one() {
 fn no_type_is_a_usage_error() {
     let complaint = build(&["--id", "12"]).expect_err("should be refused");
     assert!(complaint.contains("-t"), "{complaint}");
+}
+
+#[test]
+fn json_is_an_option_and_not_a_field_of_the_message() {
+    let parsed = invocation(&["-t", "output.query", "--json"]);
+    assert!(parsed.json);
+    assert_eq!(
+        parsed.message.as_deref(),
+        Some(r#"{"type":"output.query"}"#),
+        "--json must not be sent as a field"
+    );
+    assert_eq!(parsed.sent, "output.query");
+
+    // Before `-t`, which is where an option in front of the message goes.
+    let early = invocation(&["--json", "-t", "output.query"]);
+    assert!(early.json);
+    assert_eq!(early.sent, "output.query");
+
+    // And off unless asked for.
+    assert!(!invocation(&["-t", "output.query"]).json);
+    // The two output shapes are independent flags, not alternatives.
+    let both = invocation(&["-t", "output.query", "--json", "--pretty"]);
+    assert!(both.json && both.pretty);
+}
+
+/// `--raw` names its type inside the object, so the object `--json` prints must
+/// name the same one.
+#[test]
+fn json_names_the_type_a_raw_message_carries() {
+    let parsed = invocation(&[
+        "--raw",
+        r#"{"type":"view.opacity","id":3,"opacity":0.5}"#,
+        "--json",
+    ]);
+    assert!(parsed.json);
+    assert_eq!(parsed.sent, "view.opacity");
+}
+
+/// A watcher has no last event, so it has no one object to close on: `--json`
+/// is refused rather than collecting an endless stream into memory.
+#[test]
+fn json_and_subscribe_are_refused_together() {
+    let args = ["-t", "subscribe", "status.update", "--json"];
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    // `Invocation` is deliberately not `Debug` — it holds a password-carrying
+    // message — so this cannot be `expect_err`.
+    let complaint = match parse_args(&args) {
+        Ok(_) => panic!("--json with subscribe should be refused"),
+        Err(complaint) => complaint,
+    };
+    assert!(complaint.contains("--json"), "{complaint}");
+    assert!(complaint.contains("subscribe"), "{complaint}");
 }
 
 #[test]

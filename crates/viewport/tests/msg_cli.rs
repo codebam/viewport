@@ -122,6 +122,219 @@ fn pretty_indents_and_plain_does_not() {
     );
 }
 
+/// The one object `--json` promises.
+///
+/// `from_str` over the whole of stdout is the check as well as the parse: it
+/// only succeeds if there is nothing on the stream but that one value, which
+/// is what makes the flag worth having.
+fn one_object(output: &Output) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("stdout is not one JSON object ({e}): {text:?}"));
+    assert!(parsed.is_object(), "one object, not an array: {parsed}");
+    parsed
+}
+
+/// `--json` answers a query with one object that names the question and
+/// carries the events, so a script parses one thing however many messages the
+/// answer turned out to be.
+#[test]
+fn json_prints_a_query_as_one_object() {
+    let compositor = Compositor::for_msg("json-query");
+
+    let output = compositor.msg(&["-t", "output.query", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "reply", "{printed}");
+    assert_eq!(printed["sent"], "output.query", "{printed}");
+
+    let events = printed["events"].as_array().expect("an events array");
+    assert_eq!(
+        events.len(),
+        1,
+        "one answer, not the whole broadcast: {printed}"
+    );
+    assert_eq!(events[0]["type"], "output.layout");
+    assert!(
+        events[0]["outputs"]
+            .as_array()
+            .is_some_and(|outputs| !outputs.is_empty()),
+        "the headless backend has an output: {printed}"
+    );
+
+    // Still one object when indented: `--pretty` changes the layout of the
+    // answer, not its shape.
+    let pretty = compositor.msg(&["-t", "output.query", "--json", "--pretty"]);
+    assert!(pretty.status.success(), "{}", stderr(&pretty));
+    assert!(one_object(&pretty)["events"].is_array());
+}
+
+/// `view.query` is answered with several messages and nothing marks the end,
+/// so this is the case `--json` exists for: a caller that would otherwise
+/// have to read until a gap gets one object instead.
+#[test]
+fn json_prints_a_multi_message_answer_as_one_object() {
+    let compositor = Compositor::for_msg("json-view-query");
+
+    let output = compositor.msg(&["-t", "view.query", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "reply");
+    assert_eq!(printed["sent"], "view.query");
+    let events = printed["events"].as_array().expect("an events array");
+    assert_eq!(events[0]["type"], "config", "{printed}");
+    assert!(
+        events.iter().all(|event| event["type"] == "config"),
+        "only the answer is in it: {printed}"
+    );
+}
+
+/// A refusal is an answer too, and a caller that asked for JSON must be able
+/// to read it as one — with the exit status still saying it failed.
+#[test]
+fn json_reports_a_refusal_as_one_object_and_a_failure() {
+    let compositor = Compositor::for_msg("json-refused");
+
+    let output = compositor.msg(&[
+        "-t",
+        "output.hdr",
+        "--name",
+        "NOPE-1",
+        "--enabled",
+        "true",
+        "--json",
+    ]);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).is_empty(),
+        "--json keeps prose off both streams: {}",
+        stderr(&output)
+    );
+
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert_eq!(printed["sent"], "output.hdr", "{printed}");
+    assert!(
+        printed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("output.hdr: no such output")),
+        "{printed}"
+    );
+}
+
+/// The failure that never reaches a compositor is still one object: a script
+/// that pipes this into a parser gets something to read either way.
+#[test]
+fn json_reports_a_connection_that_fails_as_one_object() {
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args([
+            "msg",
+            "--socket",
+            "/tmp/viewport-json-nothing-here.sock",
+            "-t",
+            "quit",
+            "--json",
+        ])
+        .env_remove("VIEWPORT_SOCKET")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("could not run viewport msg");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert_eq!(printed["sent"], "quit", "{printed}");
+    assert!(
+        printed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("could not connect")),
+        "{printed}"
+    );
+}
+
+/// Without the flag nothing about the format changes: one JSON message per
+/// line, the compositor's own events and no wrapper around them.
+#[test]
+fn json_leaves_the_plain_format_alone() {
+    let compositor = Compositor::for_msg("json-plain");
+
+    let output = compositor.msg(&["-t", "output.query"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let printed = lines(&output);
+    assert_eq!(printed.len(), 1, "{printed:?}");
+    assert_eq!(printed[0]["type"], "output.layout");
+    assert!(printed[0].get("events").is_none(), "{printed:?}");
+    assert!(printed[0].get("sent").is_none(), "{printed:?}");
+}
+
+/// A query with no compositor behind the socket times out, and `--json` says
+/// so in the shape it promised rather than as prose.
+#[test]
+fn json_reports_a_timeout_as_one_object() {
+    let path = format!("/tmp/viewport-json-{}-mute.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let accepting = std::thread::spawn(move || {
+        let _kept = listener.accept();
+        std::thread::sleep(Duration::from_secs(3));
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args([
+            "msg",
+            "--socket",
+            &path,
+            "--timeout",
+            "0.5",
+            "-t",
+            "output.query",
+            "--json",
+        ])
+        .output()
+        .expect("could not run viewport msg");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert!(
+        printed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("output.layout")),
+        "the refusal names what never came: {printed}"
+    );
+
+    let _ = accepting.join();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A message that is only ever acknowledged has no events, and `--json` still
+/// answers with one object — an empty `events` is the answer.
+#[test]
+fn json_prints_a_message_with_no_reply_as_one_object() {
+    let compositor = Compositor::for_msg("json-no-reply");
+
+    let output = compositor.msg(&["-t", "output.confirm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "reply", "{printed}");
+    assert_eq!(printed["sent"], "output.confirm", "{printed}");
+    assert_eq!(
+        printed["events"].as_array().map(Vec::len),
+        Some(0),
+        "{printed}"
+    );
+}
+
 /// A message with no reply is still not a message with no answer: the handler
 /// can turn it down, and a send that returned as soon as the bytes were gone
 /// would report success for a message the compositor threw away.

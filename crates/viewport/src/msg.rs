@@ -26,7 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 mod socket;
 mod table;
@@ -82,6 +82,10 @@ Options:
                       be this user's socket; no /tmp fallback.
       --timeout SECS  how long to wait for a reply (default 2; 0 waits)
       --pretty        indent the JSON that comes back
+      --json          print the whole reply as one JSON object
+                      ({\"type\":\"reply\",\"sent\":...,\"events\":[...]}), and a
+                      failure as one too ({\"type\":\"error\",...}), on stdout,
+                      exiting 1. Nothing else is printed in this mode.
       --raw JSON      send this object verbatim, instead of -t and its fields
   -h, --help          this
 ";
@@ -90,6 +94,7 @@ const EXAMPLES: &str = "\
 Examples:
   viewport msg -t view.focus --id 12
   viewport msg -t view.query --pretty
+  viewport msg -t output.query --json | jq -r '.events[0].outputs[0].name'
   viewport msg -t shell.command --command output.focus --args right
   viewport msg -t output.configure --name DP-1 --mode.width 2560 --mode.height 1440
   viewport msg -t subscribe view.focused view.removed
@@ -114,7 +119,55 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
 
-    match run(invocation) {
+    // What was sent and how it comes back is decided here rather than in
+    // `run`, because `--json` is a promise about the shape of stdout over the
+    // whole run — a failure included.
+    let json = invocation.json;
+    let pretty = invocation.pretty;
+    let sent = invocation.sent.clone();
+    let mut printed = Printer::new(json, pretty);
+
+    let outcome = run(invocation, &mut printed);
+
+    if json {
+        // One object, whatever happened: a refusal printed as prose would be
+        // the one answer a caller's parser could not read, and it would put a
+        // second kind of thing on the stream the contract is about.
+        let object = match &outcome {
+            Ok(()) => json!({
+                "type": "reply",
+                "sent": sent,
+                "events": printed.events,
+            }),
+            Err(complaint) => json!({
+                "type": "error",
+                "sent": sent,
+                "message": complaint,
+            }),
+        };
+        let text = if pretty {
+            serde_json::to_string_pretty(&object)
+        } else {
+            serde_json::to_string(&object)
+        };
+        return match text {
+            Ok(text) => {
+                println!("{text}");
+                // A line at a time, for the same reason `print_event` flushes:
+                // a pipe would hold the answer until the buffer filled.
+                let _ = std::io::stdout().flush();
+                // The exit status still carries the outcome; the object is the
+                // detail, not a replacement for it.
+                i32::from(outcome.is_err())
+            }
+            Err(e) => {
+                eprintln!("viewport msg: could not print the reply: {e}");
+                1
+            }
+        };
+    }
+
+    match outcome {
         Ok(()) => 0,
         Err(complaint) => {
             eprintln!("viewport msg: {complaint}");
@@ -133,6 +186,12 @@ struct Invocation {
     socket: Option<PathBuf>,
     timeout: Option<Duration>,
     pretty: bool,
+    /// Print the reply as one object instead of a line per event. See
+    /// [`Printer`].
+    json: bool,
+    /// The type that was sent (or `subscribe`), which the `--json` object
+    /// names so a reader knows which question the answer belongs to.
+    sent: String,
 }
 
 /// What to wait for once the message has gone out.
@@ -178,6 +237,7 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
     let mut socket: Option<PathBuf> = None;
     let mut timeout = Some(Duration::from_secs_f64(DEFAULT_TIMEOUT));
     let mut pretty = false;
+    let mut json = false;
     // Named but not yet typed: which fields are strings depends on which
     // message type `-t` selects, and `-t` can come after them.
     let mut given: Vec<(String, Option<String>)> = Vec::new();
@@ -239,6 +299,7 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
                 timeout = (!parsed.is_zero()).then_some(parsed);
             }
             "--pretty" => pretty = true,
+            "--json" => json = true,
             "--raw" => {
                 raw = Some(value().ok_or("--raw needs a JSON object")?);
             }
@@ -279,6 +340,8 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
             socket,
             timeout,
             pretty,
+            json,
+            sent: kind,
         }));
     }
 
@@ -302,6 +365,12 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
         if !given.is_empty() {
             return Err("subscribe takes event names, not fields".into());
         }
+        // A stream has no last event, so there is no one object to print at the
+        // end of it. Saying so here is better than collecting an unbounded
+        // watcher into memory and never printing it.
+        if json {
+            return Err("--json is for a reply: subscribe prints each event as it arrives".into());
+        }
         return Ok(Some(Invocation {
             message: None,
             watching: positional,
@@ -309,6 +378,9 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
             socket,
             timeout,
             pretty,
+            // Refused above; a stream is never one object.
+            json: false,
+            sent: "subscribe".into(),
         }));
     }
 
@@ -374,6 +446,8 @@ fn parse_args(args: &[String]) -> Result<Option<Invocation>, String> {
         socket,
         timeout,
         pretty,
+        json,
+        sent: kind,
     }))
 }
 
@@ -452,7 +526,7 @@ fn print_help() {
     print!("{EXAMPLES}");
 }
 
-fn run(invocation: Invocation) -> Result<(), String> {
+fn run(invocation: Invocation, printed: &mut Printer) -> Result<(), String> {
     let (path, peer_unproven) = match invocation.socket {
         Some(path) => {
             // `--socket` stays the explicit override, but it names a socket
@@ -500,7 +574,6 @@ fn run(invocation: Invocation) -> Result<(), String> {
     let deadline = invocation
         .timeout
         .and_then(|timeout| Instant::now().checked_add(timeout));
-    let pretty = invocation.pretty;
     // The line being read, which outlives any one read: a timeout can land in
     // the middle of one. See `read_event`.
     let mut partial = String::new();
@@ -517,7 +590,7 @@ fn run(invocation: Invocation) -> Result<(), String> {
                         if invocation.watching.is_empty()
                             || invocation.watching.iter().any(|want| want == kind)
                         {
-                            print_event(&event, pretty);
+                            printed.event(&event);
                         }
                     }
                     Incoming::Timeout => continue,
@@ -567,7 +640,7 @@ fn run(invocation: Invocation) -> Result<(), String> {
             match read_event(&mut reader, &mut partial)? {
                 Incoming::Event(event) => match kind_of(&event) {
                     kind if kind == wanted => {
-                        print_event(&event, pretty);
+                        printed.event(&event);
                         return Ok(());
                     }
                     "error" => return Err(complaint(&event)),
@@ -598,7 +671,7 @@ fn run(invocation: Invocation) -> Result<(), String> {
                         "error" => return Err(complaint(&event)),
                         kind if wanted.contains(&kind) => {
                             seen = true;
-                            print_event(&event, pretty);
+                            printed.event(&event);
                         }
                         _ => continue,
                     },
@@ -702,6 +775,42 @@ fn complaint(event: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("refused, with no reason given");
     format!("{context}: {message}")
+}
+
+/// Where an answer goes.
+///
+/// Without `--json` an event is printed the moment it arrives, one line each,
+/// because a `subscribe` is watched live and a query may answer with several
+/// messages. With `--json` the events are collected instead and printed by
+/// `main` as one object at the end, so that a caller gets one thing to parse
+/// whatever the reply turned out to be — nothing is written here, and the
+/// promise about stdout holds even for the failures that never reach it.
+///
+/// A stream never reaches this in `--json` mode: `parse_args` refuses
+/// `subscribe --json`, because a watcher has no last event to close an object
+/// on.
+struct Printer {
+    json: bool,
+    pretty: bool,
+    events: Vec<Value>,
+}
+
+impl Printer {
+    fn new(json: bool, pretty: bool) -> Self {
+        Self {
+            json,
+            pretty,
+            events: Vec::new(),
+        }
+    }
+
+    fn event(&mut self, event: &Value) {
+        if self.json {
+            self.events.push(event.clone());
+        } else {
+            print_event(event, self.pretty);
+        }
+    }
 }
 
 fn print_event(event: &Value, pretty: bool) {
