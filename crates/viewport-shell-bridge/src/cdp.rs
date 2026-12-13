@@ -165,6 +165,42 @@ impl CdpSession {
         self.doc.gate.reload_requested();
     }
 
+    /// The page session ended while the browser did not: the target it was
+    /// attached to went away underneath it (a renderer crash, a closed tab, a
+    /// session the browser took back), and the browser reports that as
+    /// `Target.detachedFromTarget` rather than by ending the pipe.
+    ///
+    /// What is lost is the same as across a dropped transport — the session
+    /// id, the frame tree and the known URL all name a document that is gone —
+    /// and so is what has to be kept: the queue, and the closed gates, so
+    /// events wait for a page instead of being evaluated into the one the
+    /// browser already forgot. Every such evaluate was refused, and each
+    /// refusal was logged; a detached page therefore turned into a warning
+    /// per compositor event against a session that no longer existed.
+    ///
+    /// The difference from a dropped transport is that the browser is still
+    /// here, so nothing is restarted. The event names the target that was
+    /// detached and that target is attached afresh — the reply installs the
+    /// bridge into the page exactly as it did the first time, and the next
+    /// load event drains the queue. Discovery is deliberately not re-enabled
+    /// instead: `Target.setDiscoverTargets` announces the targets that already
+    /// exist when a browser first enables it, and re-enabling it in a browser
+    /// that is already running announces only targets created since (measured
+    /// against Chromium 158), so a page that stayed alive would never be
+    /// announced again. A target that is gone with the document makes the
+    /// attach fail, which leaves this in the state a startup is in — waiting
+    /// for a page target to be announced.
+    pub fn handle_detach(&mut self, sink: &mut impl CdpSink, target: Option<&str>) -> Result<()> {
+        self.handle_disconnect();
+        match target {
+            // A fresh request, with the attempt count starting over: the page
+            // that was announced once and detached is a new opportunity, not
+            // another answer to the request the browser just took back.
+            Some(target) => self.attach_to(sink, target, 1),
+            None => Ok(()),
+        }
+    }
+
     /// Fail closed after a guard-critical DevTools message was dropped under
     /// load: forget the URL, hold events, and ask for a fresh frame tree.
     pub fn handle_stale_guard(&mut self, sink: &mut impl CdpSink) -> Result<()> {
@@ -234,6 +270,20 @@ impl CdpSession {
         out: &impl OutboundSink,
         message: Value,
     ) -> Result<()> {
+        // Before anything else: a detach names a session, and a session that
+        // has been detached is one the browser will refuse every command to.
+        // Matching it against the one this machine is attached to keeps the
+        // detach of any other target from taking the live page down.
+        if let Some((detached, target)) = detached_session(&message) {
+            if self.session.as_deref() == Some(detached) {
+                tracing::warn!(
+                    "the page session was detached; re-attaching it and holding events until it loads"
+                );
+                self.handle_detach(sink, target)?;
+            }
+            return Ok(());
+        }
+
         if let Some(id) = attached_session(&message) {
             // Answered, however late: a reply carries the session id of the
             // request it answers, and no request of ours is outstanding once
@@ -548,6 +598,25 @@ pub fn attached_session(message: &Value) -> Option<String> {
 /// tell a lost answer — which nothing will repeat — from a lost event.
 pub fn is_reply(message: &Value) -> bool {
     message.get("method").is_none() && message.get("id").is_some()
+}
+
+/// The session id a `Target.detachedFromTarget` says was detached, and the
+/// target it was attached to.
+///
+/// The browser sends this for every session it lets go of — not only this
+/// machine's page — and it arrives on the root session even when the detach
+/// is of a child attached with `flatten`, so the caller has to match it
+/// against the id it holds. A session that has been detached is one every
+/// command is refused with "Session with given id not found", which is what
+/// makes the matching matter. The target is what the page is attached afresh
+/// by; a browser that does not name it leaves only the next announcement.
+pub fn detached_session(message: &Value) -> Option<(&str, Option<&str>)> {
+    if message.get("method")?.as_str()? != "Target.detachedFromTarget" {
+        return None;
+    }
+    let params = message.get("params")?;
+    let session = params.get("sessionId")?.as_str()?;
+    Some((session, params.get("targetId").and_then(Value::as_str)))
 }
 
 /// The target id of a page, from `Target.targetCreated` or `Target.getTargets`.
@@ -1582,6 +1651,181 @@ mod tests {
         assert!(
             cdp.evaluated_expressions().is_empty(),
             "a drained queue is not delivered twice"
+        );
+    }
+
+    /// The page session ends while the browser does not: a renderer crash, a
+    /// tab that went away. The document the bridge was evaluating into is
+    /// gone, so the gates have to shut and the events that arrive meanwhile
+    /// have to wait — and because the browser is still there, the page that
+    /// is still in it is attached afresh rather than a new browser started.
+    #[test]
+    fn a_detached_page_session_is_handled_as_a_disconnect() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1", "targetId": "T1"},
+                }),
+            )
+            .expect("detach");
+
+        assert!(!session.is_ready(), "nothing is ready without a page");
+        assert_eq!(
+            session.session, None,
+            "the session id names a document that is gone"
+        );
+        assert!(session.waiting_for_url);
+        assert_eq!(session.doc.guard.main_url, None);
+        // The browser is still there, so the page that is still in it is
+        // attached again rather than waited for.
+        assert_eq!(
+            cdp.sent
+                .last()
+                .and_then(|m| m.get("params"))
+                .and_then(|p| p.get("targetId"))
+                .and_then(Value::as_str),
+            Some("T1"),
+            "the target the detach named is the one attached afresh"
+        );
+        assert_eq!(
+            cdp.methods()
+                .into_iter()
+                .filter(|m| *m == "Target.attachToTarget")
+                .count(),
+            1,
+            "one attach, not one per event"
+        );
+
+        // What the desktop says meanwhile queues instead of being evaluated
+        // into a session the browser has already forgotten — which is what
+        // used to log a refusal per event.
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":4}"#.into())
+            .expect("an event while there is no page");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.queued.len(), 1);
+
+        // The target announced again is attached afresh, and its load is what
+        // delivers what queued.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("re-attach");
+        assert_eq!(session.session.as_deref(), Some("S2"));
+        assert!(!session.is_ready(), "the new document has not loaded yet");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(5))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.is_ready());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.added","id":4}"#
+            )]
+        );
+    }
+
+    /// The browser announces every session it detaches, and this machine
+    /// attached to one page. A detach of any other session is not the shell's
+    /// document going away and must not take the live page down with it.
+    #[test]
+    fn a_detach_of_another_session_leaves_the_page_alone() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "someone-else", "targetId": "T9"},
+                }),
+            )
+            .expect("another target's detach");
+        assert!(session.is_ready());
+        assert_eq!(session.session.as_deref(), Some("S1"));
+        assert!(cdp.sent.is_empty(), "no re-attach is asked for");
+
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.focused","id":4}"#.into())
+            .expect("evaluated into the page that is still there");
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.focused","id":4}"#
+            )]
+        );
+    }
+
+    /// A browser that does not name the target on the detach leaves nothing
+    /// to attach to: the gates still shut and hold the events, and the page
+    /// is attached when it is announced.
+    #[test]
+    fn a_detach_without_a_target_waits_for_the_next_announcement() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1"},
+                }),
+            )
+            .expect("detach without a target");
+        assert!(!session.is_ready());
+        assert!(
+            cdp.sent.is_empty(),
+            "there is no target id to attach to, and guessing one is not an option"
+        );
+
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
+            .expect("queued");
+        assert_eq!(session.queued.len(), 1);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.targetCreated",
+                    "params": {"targetInfo": {"targetId": "T2", "type": "page"}},
+                }),
+            )
+            .expect("announced");
+        assert_eq!(
+            cdp.sent
+                .last()
+                .and_then(|m| m.get("params"))
+                .and_then(|p| p.get("targetId"))
+                .and_then(Value::as_str),
+            Some("T2"),
+            "the announced page is attached"
         );
     }
 
