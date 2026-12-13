@@ -7653,6 +7653,30 @@ if (mode === 'scrolling') {
   check('and a keyboard to type into it with, for a desk that has none',
     !!pane()?.querySelector('lock-keyboard'));
 
+  /* None of the above is visible to somebody who cannot see the screen, so
+     the state is also spoken. The region has to be a polite status, not an
+     alert: nothing here is an emergency, and a lock screen that interrupts is
+     worse than one that waits. */
+  const announcer = () => pane()?.querySelector('lock-announce');
+  check('the lock state is announced as well as drawn',
+    announcer()?.getAttribute('role') === 'status'
+      && announcer()?.getAttribute('aria-live') === 'polite'
+      && announcer()?.getAttribute('aria-atomic') === 'true');
+  check('and what it says is that the session is locked, with the time',
+    /^Session locked at \d\d:\d\d/.test(announcer()?.textContent ?? '')
+      && (announcer()?.textContent ?? '').includes('Enter your password to unlock'));
+  check('the clock is presentational, its time having been said once',
+    pane()?.querySelector('lock-time')?.getAttribute('aria-hidden') === 'true'
+      && pane()?.querySelector('lock-date')?.getAttribute('aria-hidden') === 'true');
+  check('the password box has the keyboard on show',
+    field()?._focused === true);
+  check('and is named for a reader rather than by its placeholder',
+    field()?.getAttribute('aria-label') === 'Password');
+  /* The element, not just its text: a region rebuilt with the pane would be
+     new to the reader at the moment its text arrives, which is how a live
+     region ends up announcing nothing at all. */
+  const announceEl = announcer();
+
   /* Typing. The password goes out with the generation; nothing about whether
      it was right is decided here. */
   before = sent.length;
@@ -7662,12 +7686,18 @@ if (mode === 'scrolling') {
   const attempt = sent.slice(before).find((m) => m.type === 'session.unlock');
   check('Enter asks the compositor, rather than deciding anything',
     !!attempt && attempt.generation === 7 && attempt.password === 'hunter2');
+  check('an attempt in flight is announced as checking, not left silent',
+    (announcer()?.textContent ?? '').includes('Checking password'));
 
   /* A refusal. The words are the compositor's — PAM's, really — because
      "wrong password" and "your account has expired" are different problems. */
   emit({ type: 'session.lock.error', generation: 7, message: 'Sorry, try again.' });
   check('a refusal is shown in the words it came with',
     messageEl()?.textContent === 'Sorry, try again.');
+  check('and the same words are announced',
+    announcer()?.textContent === 'Sorry, try again.');
+  check('the region that announces them is the one that was already there',
+    announcer() === announceEl);
   check('and the box is emptied rather than left half-typed over',
     field().value === '');
   check('and the screen is still up', lockEl.hidden === false);
@@ -7710,6 +7740,15 @@ if (mode === 'scrolling') {
     boxes.length === 1);
   check('and what was already typed survives the redraw',
     field()?.value === 'half-typed');
+  /* The drawn handshake is what makes the compositor trust this page with a
+     locked screen, and it is per lock: a layout redraw is not a second lock
+     and must not be answered for twice. */
+  check('a redraw does not repeat the drawn handshake',
+    sent.filter((m) => m.type === 'session.lock.drawn' && m.generation === 7)
+      .length === 1);
+  check('and the announcement region moved with the box, text and all',
+    announcer() === announceEl
+      && announcer()?.textContent === 'Sorry, try again.');
 
   /* Put the box on the second monitor, so that the pane it is in can be the
      one that goes away. Focus moves first; the next layout announcement is
@@ -7757,6 +7796,8 @@ if (mode === 'scrolling') {
   check('and says so instead of swallowing every attempt',
     (pane()?.querySelector('lock-message')?.textContent ?? '')
       .includes('cannot check a password'));
+  check('and that is what a reader is told too, not a promise of a box',
+    (announcer()?.textContent ?? '').includes('cannot check a password'));
 
   emit({ type: 'session.unlock' });
   check('the compositor ends it, and the screen goes', lockEl.hidden === true);
