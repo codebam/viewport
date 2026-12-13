@@ -664,16 +664,29 @@ mod tests {
             .expect("the end of anr_tick");
         let body = &rest[..end];
 
+        // The decision itself moved into the helper both the ordinary round
+        // and the grace expiry call, so the pin follows it there.
+        let ping_start = production.find("fn anr_ping(").expect("anr_ping");
+        let ping_rest = &production[ping_start..];
+        let ping_end = ping_rest
+            .find("    /// A client answered its ping")
+            .expect("the end of anr_ping");
+        let ping_body = &ping_rest[..ping_end];
+
         assert!(
             body.contains("anr_step("),
             "the ping round must decide through `anr_step`"
         );
         assert!(
-            body.contains("anr_waiting_on("),
+            body.contains("anr_ping("),
+            "the round must ask through `anr_ping`"
+        );
+        assert!(
+            ping_body.contains("anr_waiting_on("),
             "whether a window stays watched belongs to `anr_waiting_on`"
         );
         assert!(
-            !body.contains(".is_ok()"),
+            !ping_body.contains(".is_ok()"),
             "a refused ping is not the end of the watch; only `anr_waiting_on` may judge it"
         );
         assert!(
