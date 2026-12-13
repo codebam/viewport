@@ -493,6 +493,15 @@ html.behind .desktop {
 
 .workspaces button {
   min-width: 1.9rem;
+  /* The fit budget in bar.js caps one entry at 16rem — the taskbar's
+     max-width — but a workspace name is user text too, and without the cap
+     here a long name grows past what fitBarItems accounted for and paints
+     over the taskbar. Same ellipsis as .taskbar button; the full name stays
+     in the aria-label. */
+  max-width: 16rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: .1rem .45rem;
   border: 0;
   border-radius: var(--radius-sm);
