@@ -965,6 +965,7 @@ fn run() -> Result<()> {
                 let Event::Msg(message) = event else { return };
                 match message {
                     crate::power::Message::Snapshot(snapshot) => state.handle_power(snapshot),
+                    crate::power::Message::ActionDone => state.power.complete_action(),
                     crate::power::Message::PrepareForSleep { ack } => {
                         state.lock_before_sleep();
                         let _ = ack.send(());
