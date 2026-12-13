@@ -307,6 +307,41 @@ fn placed_layer_bounds(
     )
 }
 
+/// Whether a window's footprint reaches this output.
+///
+/// The footprint is the window's whole surface tree *and its popups* —
+/// `Window::bbox_with_popups` — because a menu, a tooltip or a subsurface is
+/// allowed to hang past the toplevel it belongs to, across the seam, onto the
+/// monitor beside it. Asking the per-output question about the toplevel's own
+/// geometry dropped the window from that output and cut the overhang off at
+/// the screen edge, so the part of the menu that crossed had nowhere to be
+/// drawn.
+///
+/// `footprint` is relative to the window's surface origin and `layout` is that
+/// same window's geometry in space coordinates, so `layout.loc - origin` is
+/// what puts the footprint in space coordinates — the shift Smithay's
+/// `Space::element_bbox` makes. Done in `i64`: a footprint at one end of the
+/// logical space summed with an origin at the other leaves `i32`, and a wrap
+/// would land it on an output it never reaches.
+fn footprint_reaches_output(
+    footprint: Rectangle<i32, Logical>,
+    origin: Point<i32, Logical>,
+    layout: Rectangle<i32, Logical>,
+    output_geometry: Rectangle<i32, Logical>,
+) -> bool {
+    let dx = i64::from(layout.loc.x) - i64::from(origin.x);
+    let dy = i64::from(layout.loc.y) - i64::from(origin.y);
+    let x1 = i64::from(footprint.loc.x) + dx;
+    let y1 = i64::from(footprint.loc.y) + dy;
+    let x2 = x1 + i64::from(footprint.size.w.max(0));
+    let y2 = y1 + i64::from(footprint.size.h.max(0));
+    let ox1 = i64::from(output_geometry.loc.x);
+    let oy1 = i64::from(output_geometry.loc.y);
+    let ox2 = ox1 + i64::from(output_geometry.size.w.max(0));
+    let oy2 = oy1 + i64::from(output_geometry.size.h.max(0));
+    x1 < ox2 && ox1 < x2 && y1 < oy2 && oy1 < y2
+}
+
 impl ViewportState {
     pub fn frame_for(&mut self, output: &Output) -> crate::render::Frame {
         use smithay::wayland::seat::WaylandFocus as _;
@@ -423,8 +458,17 @@ impl ViewportState {
             .filter_map(|window| {
                 let layout = self.space.element_geometry(window)?;
                 // Off this output entirely: drawing it would cost a texture
-                // bind for something wholly clipped away.
-                if !output_geometry.overlaps(layout) {
+                // bind for something wholly clipped away. What has to be on
+                // this output is the popup-inclusive footprint, not the
+                // toplevel: a menu hanging over the seam belongs to both
+                // outputs, and asking about the window alone left the half
+                // that crossed undrawn.
+                if !footprint_reaches_output(
+                    window.bbox_with_popups(),
+                    window.geometry().loc,
+                    layout,
+                    output_geometry,
+                ) {
                     return None;
                 }
                 let view = window
@@ -1265,6 +1309,51 @@ mod frame_tests {
         assert_eq!(
             blown_up,
             Rectangle::<i32, Physical>::new((0, 0).into(), (1920, 1080).into())
+        );
+    }
+
+    /// A menu hanging past its window and over the seam is on both outputs'
+    /// frames. Filtering by the toplevel's own geometry kept it on the output
+    /// the window sits on and cut the overhang off at that screen's edge.
+    #[test]
+    fn a_popup_over_the_seam_reaches_the_output_beside_it() {
+        let left = Rectangle::<i32, Logical>::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::<i32, Logical>::new((1920, 0).into(), (1920, 1080).into());
+        // A window wholly on the left output: 600 wide at x = 1200.
+        let layout = Rectangle::<i32, Logical>::new((1200, 100).into(), (600, 500).into());
+        let origin = (0, 0).into();
+        let window_only = Rectangle::<i32, Logical>::new((0, 0).into(), (600, 500).into());
+        assert!(footprint_reaches_output(window_only, origin, layout, left));
+        assert!(
+            !footprint_reaches_output(window_only, origin, layout, right),
+            "a window that stops short of the seam is not on the output past it"
+        );
+
+        // The same window with a menu opening 700 px past its right edge. The
+        // footprint crosses, so the right output has to draw its share of it
+        // rather than cropping the menu at the seam.
+        let with_menu = Rectangle::<i32, Logical>::new((0, 0).into(), (1300, 500).into());
+        assert!(
+            footprint_reaches_output(with_menu, origin, layout, right),
+            "the overhang past the seam is on the right output and cannot be cut there"
+        );
+        // And it is still on the left one, which keeps its half.
+        assert!(footprint_reaches_output(with_menu, origin, layout, left));
+    }
+
+    /// The footprint is shifted into space coordinates in `i64`. A surface
+    /// origin and a layout at opposite ends of a wide logical space would wrap
+    /// an `i32` sum onto an output the popup never reaches.
+    #[test]
+    fn a_popup_at_the_far_end_of_the_layout_does_not_wrap_onto_an_output() {
+        let output = Rectangle::<i32, Logical>::new((0, 0).into(), (1920, 1080).into());
+        let footprint = Rectangle::<i32, Logical>::new((i32::MIN, 0).into(), (8, 8).into());
+        let layout = Rectangle::<i32, Logical>::new((-(1 << 30), 0).into(), (8, 8).into());
+        // dx = -2^30 - 2^30 = -2^31, so `i32::MIN + dx` is -2^32 and would
+        // wrap to exactly 0 — the output's left edge — in `i32`.
+        assert!(
+            !footprint_reaches_output(footprint, (1 << 30, 0).into(), layout, output),
+            "a popup 2^32 left of the output must not wrap onto it"
         );
     }
 }
