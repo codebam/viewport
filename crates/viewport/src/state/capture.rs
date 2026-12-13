@@ -160,6 +160,133 @@ impl Drop for EncoderSlot {
     }
 }
 
+/// A screenshot file the portal has been given the name of, and whether its
+/// writer is finished with it.
+struct ScreenshotTemp {
+    path: std::path::PathBuf,
+    /// When the writer let go of the name — the finished PNG published over
+    /// the reservation, or the attempt given up on. `None` while it still
+    /// holds it: the grace window has not started, and the entry is not a
+    /// candidate for the tick.
+    ///
+    /// Stamped from the publish rather than from the reservation because the
+    /// two are different moments: the name is reserved on this thread, and the
+    /// PNG is encoded and renamed over it on another, which is tens to
+    /// hundreds of milliseconds for a full screen and, on a loaded machine or
+    /// a writer that stalls, can outlast the grace window. Counting from the
+    /// reservation reaped the name out from under the writer, which then
+    /// renamed its PNG into place with nothing tracking it: the file lived for
+    /// the rest of the session.
+    published: Option<std::time::Instant>,
+}
+
+/// The screenshot files handed to the portal and not yet taken back.
+///
+/// See [`ScreenshotTemp`] for what the clock runs on and `reap_screenshot_temps`
+/// for the sweep.
+pub(crate) struct ScreenshotTemps {
+    entries: Vec<ScreenshotTemp>,
+    /// One message per writer thread that is finished with its reservation.
+    /// The housekeeping tick drains this, which is where a publish is stamped.
+    publisher: std::sync::mpsc::Sender<std::path::PathBuf>,
+    published: std::sync::mpsc::Receiver<std::path::PathBuf>,
+}
+
+impl ScreenshotTemps {
+    pub(crate) fn new() -> Self {
+        let (publisher, published) = std::sync::mpsc::channel();
+        Self {
+            entries: Vec::new(),
+            publisher,
+            published,
+        }
+    }
+
+    /// Track `path` from now on, and hand back the claim the writer holds.
+    ///
+    /// The name is written down here, on this thread, rather than in the
+    /// thread that writes it, so the tick can take it back whichever way the
+    /// write goes; [`ScreenshotPublish`] is what says the thread is done.
+    fn reserve(&mut self, path: std::path::PathBuf) -> ScreenshotPublish {
+        self.entries.push(ScreenshotTemp {
+            path: path.clone(),
+            published: None,
+        });
+        ScreenshotPublish {
+            publisher: self.publisher.clone(),
+            path,
+        }
+    }
+
+    /// Take back the files whose grace window has passed.
+    ///
+    /// The portal reply is a URI, and nothing tells this end when the client
+    /// has finished reading the file it names — so a grace period stands in
+    /// for the answer, and the file goes once it has passed. Without this
+    /// every screenshot ever taken lived for the rest of the session; under
+    /// the runtime directory they are private, but they are still disk.
+    fn reap(&mut self, grace: std::time::Duration) {
+        // A publish that landed since the last tick starts its window now:
+        // only the writer thread knows when it stopped needing the name.
+        while let Ok(path) = self.published.try_recv() {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
+                entry.published.get_or_insert_with(std::time::Instant::now);
+            }
+        }
+        self.entries.retain(|entry| {
+            // Still being written: the name is the writer's until it says
+            // otherwise, however long the reservation has stood. Bounded by
+            // the encoder budget — a writer that never finishes holds one of
+            // `MAX_SCREENSHOT_ENCODERS` slots, so these cannot pile up.
+            let Some(published) = entry.published else {
+                return true;
+            };
+            if published.elapsed() < grace {
+                return true;
+            }
+            // Only a regular file still sitting in the screenshot directory
+            // is taken back: a handed-out name replaced by a symlink in the
+            // grace window must not be followed out of the tree by an
+            // unconditional remove, and a path that has wandered out of the
+            // directory is not this tick's to delete. See
+            // `crate::screenshot::screenshot_path_is_reapable`. Already gone
+            // is gone; anything else — a directory swapped for something odd,
+            // a filesystem objecting — is said once and not retried: keeping
+            // the entry would mean saying it again every second for the life
+            // of the session.
+            match crate::screenshot::remove_screenshot_file(&entry.path) {
+                Ok(()) => false,
+                Err(e) => {
+                    tracing::warn!(
+                        "could not take back the screenshot at {}: {e}",
+                        entry.path.display()
+                    );
+                    false
+                }
+            }
+        });
+    }
+}
+
+/// Says that the writer holding it is finished with a screenshot reservation.
+///
+/// Sent on drop: at the end of the write, on a failed attempt, when the thread
+/// could not be spawned — and on a panic too, so a writer that unwinds does
+/// not pin its entry, and with it the file, for the session. The send is what
+/// [`ScreenshotTemps::reap`] turns into the start of the grace window; a
+/// receiver that is gone means the state is going, and there is nothing left
+/// to tell.
+struct ScreenshotPublish {
+    publisher: std::sync::mpsc::Sender<std::path::PathBuf>,
+    path: std::path::PathBuf,
+}
+
+impl Drop for ScreenshotPublish {
+    fn drop(&mut self) {
+        let _ = self.publisher.send(self.path.clone());
+    }
+}
+
 impl ViewportState {
     /// Whether a capture is waiting for pixels this compositor still has to
     /// composite and read back.
@@ -907,8 +1034,12 @@ impl ViewportState {
                                 continue;
                             }
                         };
-                    self.screenshot_temps
-                        .push((path.clone(), std::time::Instant::now()));
+                    // The tick tracks the name from here, on this thread, so
+                    // it can be taken back whichever way the write goes. The
+                    // claim travels into the writer: the reap grace counts
+                    // from the publish it says, not from the reservation made
+                    // a moment ago. See `ScreenshotTemps`.
+                    let claim = self.screenshot_temps.reserve(path.clone());
                     let unspawned = reply.clone();
                     let spawned = std::thread::Builder::new()
                         .name("viewport-screenshot".to_owned())
@@ -917,6 +1048,11 @@ impl ViewportState {
                             // goes back when this thread does. A spawn that
                             // fails drops the closure and with it the slot.
                             let _slot = slot;
+                            // Released on the way out of this thread whichever
+                            // way it goes — published, failed, or panicked —
+                            // so the tick never has to guess that a slow write
+                            // is over.
+                            let _claim = claim;
                             let png_bytes =
                                 crate::icon::encode_png(size.w as u32, size.h as u32, &pixels);
                             // Published, not written in place: the bytes go
@@ -967,36 +1103,15 @@ impl ViewportState {
     /// for the answer, and the file goes once it has passed. Without this
     /// every screenshot ever taken lived for the rest of the session; under
     /// the runtime directory they are private, but they are still disk.
+    ///
+    /// The window counts from the publish, not from the reservation; see
+    /// `ScreenshotTemps`.
     pub fn reap_screenshot_temps(&mut self) {
         // Long enough for the portal to answer and the application to open
         // what it was handed, short enough that a session taking screenshots
         // in a loop does not pile up a minute of them.
         const GRACE: std::time::Duration = std::time::Duration::from_secs(60);
-        self.screenshot_temps.retain(|(path, written)| {
-            if written.elapsed() < GRACE {
-                return true;
-            }
-            // Only a regular file still sitting in the screenshot directory
-            // is taken back: a handed-out name replaced by a symlink in the
-            // grace window must not be followed out of the tree by an
-            // unconditional remove, and a path that has wandered out of the
-            // directory is not this tick's to delete. See
-            // `screenshot_path_is_reapable`. Already gone is gone; anything
-            // else — a directory swapped for something odd, a filesystem
-            // objecting — is said once and not retried: keeping the entry
-            // would mean saying it again every second for the life of the
-            // session.
-            match crate::screenshot::remove_screenshot_file(path) {
-                Ok(()) => false,
-                Err(e) => {
-                    tracing::warn!(
-                        "could not take back the screenshot at {}: {e}",
-                        path.display()
-                    );
-                    false
-                }
-            }
-        });
+        self.screenshot_temps.reap(GRACE);
     }
 
     /// Drop screencopy requests that can no longer be served.
@@ -2068,7 +2183,7 @@ impl ViewportState {
 }
 
 #[cfg(test)]
-mod screenshot_encoder_budget_tests {
+mod screenshot_writer_tests {
     use super::*;
 
     #[test]
@@ -2101,5 +2216,34 @@ mod screenshot_encoder_budget_tests {
         // A slot released by a thread that finished lets the next request in.
         drop(slots);
         assert!(EncoderSlot::acquire().is_some());
+    }
+
+    /// The reap grace starts at the publish, not at the reservation: a
+    /// screenshot still being written is not a candidate however long its name
+    /// has been held. Started at the reservation, the tick could take the name
+    /// back under a slow writer, which then renamed its finished PNG into
+    /// place with nothing tracking it — one leaked screenshot per slow take,
+    /// for the rest of the session.
+    #[test]
+    fn a_screenshot_still_being_written_is_not_reaped() {
+        // The tick confines itself to the real screenshot directory, so the
+        // fixture lives there.
+        let path = crate::screenshot::screenshot_temp_path().expect("a screenshot path");
+        std::fs::write(&path, b"\x89PNG reserved").expect("reserved file");
+        let mut temps = ScreenshotTemps::new();
+        let claim = temps.reserve(path.clone());
+
+        // A zero grace is long enough for anything already published, so an
+        // entry that survives it is one the writer still holds.
+        temps.reap(std::time::Duration::ZERO);
+        assert_eq!(temps.entries.len(), 1, "a live reservation is kept");
+        assert!(path.exists(), "the writer's file is left where it lies");
+
+        // Once the writer is done with the name its window starts, and the
+        // next tick with no grace to wait out takes it back.
+        drop(claim);
+        temps.reap(std::time::Duration::ZERO);
+        assert!(temps.entries.is_empty(), "a published screenshot is reaped");
+        assert!(!path.exists(), "the file goes with its entry");
     }
 }
