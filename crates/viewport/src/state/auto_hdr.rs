@@ -514,4 +514,32 @@ mod tests {
             "the fullscreen test belongs to the helper, not to a second copy in the loop"
         );
     }
+
+    /// The switch belongs to the turn *before* the frame it changes.
+    ///
+    /// `set_hdr` records the new state in the output surface's `hdr` flag, and
+    /// `udev::render` takes the description it converts into from that flag —
+    /// so the frame composed in a turn is composed for whatever the flag said
+    /// when the render ran. The sync used to run after `render_if_needed`,
+    /// which left a frame composed for the old description queued while the
+    /// connector had already been switched: one frame scanned out through a
+    /// colour space it was not drawn for, at each transition. Checked against
+    /// the loop's source because making the switch needs a card and a panel.
+    #[test]
+    fn the_switch_is_made_before_the_frame_that_scans_it_out() {
+        let source = include_str!("../main.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let sync = source
+            .find("state.sync_auto_hdr();")
+            .expect("the loop's auto-HDR sync");
+        let render = source
+            .find("state.render_if_needed();")
+            .expect("the loop's frame");
+        assert!(
+            sync < render,
+            "the auto-HDR sync must run before render_if_needed: a switch made \
+             after the frame leaves that frame composed for the old description \
+             and scanned out through the new colour space"
+        );
+    }
 }
