@@ -647,6 +647,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Write a manifest whose serialized size is exactly `total` bytes by
+    /// padding the JSON document with trailing spaces (valid JSON whitespace).
+    fn padded_manifest(id: &str, total: usize) -> String {
+        let mut text = format!(r#"{{"id":"{id}","slot":"bar-left","script":"index.js"}}"#);
+        assert!(text.len() <= total, "base manifest already exceeds {total}");
+        text.push_str(&" ".repeat(total - text.len()));
+        assert_eq!(text.len(), total);
+        text
+    }
+
+    /// Force `path`'s mtime back to `modified` so a content rewrite keeps an
+    /// identical `(len, mtime)` metadata signature.
+    fn restore_mtime(path: &Path, modified: std::time::SystemTime) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for set_times");
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("set_times");
+    }
+
+    fn discovered_ids(root: &Path, policy: &Policy) -> Vec<String> {
+        discover(std::slice::from_ref(&root.to_path_buf()), policy, 0, None)
+            .into_iter()
+            .map(|ext| ext.id)
+            .collect()
+    }
+
     #[test]
     fn rejects_invalid_ids() {
         for bad in [
@@ -657,5 +685,296 @@ mod tests {
         for ok in ["a", "hello-world", "clock_2", "Ext123"] {
             assert!(valid_id(ok), "should accept {ok:?}");
         }
+    }
+
+    #[test]
+    fn extensions_asset_paths_reject_traversal_absolute_and_escaping_symlinks() {
+        let root = temp_root("containment");
+        let ext = root.join("ext");
+        std::fs::create_dir_all(ext.join("sub")).unwrap();
+        std::fs::write(ext.join("index.js"), "// ok").unwrap();
+        std::fs::write(ext.join("sub/app.js"), "// ok").unwrap();
+
+        let outside_file = root.join("outside.js");
+        std::fs::write(&outside_file, "// outside").unwrap();
+        let outside_dir = root.join("outside-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("x.js"), "// outside").unwrap();
+        // Symlink to a file outside, to a directory outside, and a `..`-relative
+        // symlink that resolves back above the extension directory.
+        symlink(&outside_file, ext.join("escape.js")).unwrap();
+        symlink(&outside_dir, ext.join("escape-dir")).unwrap();
+        symlink(ext.join(".."), ext.join("up")).unwrap();
+        // In-tree symlink: allowed, it never leaves the extension directory.
+        symlink(ext.join("sub"), ext.join("inner-link")).unwrap();
+
+        let canonical_ext = std::fs::canonicalize(&ext).unwrap();
+
+        for ok in ["index.js", "./index.js", "sub/app.js", "inner-link/app.js"] {
+            let resolved = verify_asset_path(&canonical_ext, ok)
+                .unwrap_or_else(|e| panic!("{ok:?} should be contained: {e}"));
+            assert!(
+                resolved.starts_with(&canonical_ext),
+                "{ok:?} resolved outside the extension dir: {}",
+                resolved.display()
+            );
+            assert!(resolved.is_file(), "{ok:?} must resolve to a regular file");
+        }
+
+        let absolutely_outside = outside_file.display().to_string();
+        let cases = [
+            "",
+            "   ",
+            "index.js\0more",
+            "../outside.js",
+            "../../outside.js",
+            "sub/../../outside.js",
+            "sub/../index.js",
+            "/etc/passwd",
+            absolutely_outside.as_str(),
+            "https://evil.example/a.js",
+            "file:///etc/passwd",
+            "missing.js",
+            "sub",
+            "escape.js",
+            "escape-dir",
+            "escape-dir/x.js",
+            "up/outside.js",
+            "up/outside-dir/x.js",
+        ];
+        for rel in cases {
+            assert!(
+                verify_asset_path(&canonical_ext, rel).is_err(),
+                "{rel:?} must be rejected by path containment"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extensions_discovery_rejects_escaping_manifest_and_non_regular_assets() {
+        let root = temp_root("discover-containment");
+        let exts_root = root.join("extensions");
+        std::fs::create_dir_all(&exts_root).unwrap();
+
+        // Manifest itself is a symlink escaping the extension directory.
+        let outside_manifest = root.join("outside.json");
+        std::fs::write(
+            &outside_manifest,
+            r#"{"id":"manifest-escape","slot":"bar-left","script":"index.js"}"#,
+        )
+        .unwrap();
+        let escaped = exts_root.join("manifest-escape");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("index.js"), "// js").unwrap();
+        symlink(&outside_manifest, escaped.join("extension.json")).unwrap();
+
+        // Script names a directory rather than a regular file.
+        let dir_script = exts_root.join("dir-script");
+        std::fs::create_dir_all(dir_script.join("assets")).unwrap();
+        std::fs::write(
+            dir_script.join("extension.json"),
+            r#"{"id":"dir-script","slot":"bar-left","script":"assets"}"#,
+        )
+        .unwrap();
+
+        // Style names a directory rather than a regular file.
+        let dir_style = exts_root.join("dir-style");
+        std::fs::create_dir_all(dir_style.join("theme")).unwrap();
+        std::fs::write(dir_style.join("index.js"), "// js").unwrap();
+        std::fs::write(
+            dir_style.join("extension.json"),
+            r#"{"id":"dir-style","slot":"desktop","script":"index.js","style":"theme"}"#,
+        )
+        .unwrap();
+
+        // In-tree symlinks are fine: containment, not symmetry, is the rule.
+        let ok = exts_root.join("contained-link");
+        std::fs::create_dir_all(ok.join("real")).unwrap();
+        std::fs::write(ok.join("real/app.js"), "// js").unwrap();
+        symlink(ok.join("real"), ok.join("link")).unwrap();
+        std::fs::write(
+            ok.join("extension.json"),
+            r#"{"id":"contained-link","slot":"overlay","script":"link/app.js"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            discovered_ids(&exts_root, &Policy::default()),
+            vec!["contained-link".to_string()],
+            "escaping manifest and non-regular assets must be skipped"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extensions_manifest_size_limit_refuses_oversized_manifests() {
+        let root = temp_root("manifest-size");
+        // At the limit (inclusive) and well under it are both accepted; one byte
+        // over the limit is refused without ever being read as JSON.
+        for (id, size) in [
+            ("under-limit", 200 * 1024),
+            ("at-limit", MAX_MANIFEST_BYTES as usize),
+            ("over-limit", MAX_MANIFEST_BYTES as usize + 1),
+        ] {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.js"), "// js").unwrap();
+            std::fs::write(dir.join("extension.json"), padded_manifest(id, size)).unwrap();
+            assert_eq!(
+                std::fs::metadata(dir.join("extension.json")).unwrap().len(),
+                size as u64
+            );
+        }
+
+        assert_eq!(
+            discovered_ids(&root, &Policy::default()),
+            vec!["at-limit".to_string(), "under-limit".to_string()],
+            "only manifests of at most {MAX_MANIFEST_BYTES} bytes may load"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extensions_oversized_assets_fall_back_to_metadata_fingerprint() {
+        let root = temp_root("fingerprint");
+        let small = root.join("small");
+        let large = root.join("large");
+        let oversize_len = MAX_HASH_BYTES as usize + 1;
+        for (dir, id) in [(&small, "small"), (&large, "large")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("extension.json"),
+                format!(r#"{{"id":"{id}","slot":"bar-left","script":"index.js"}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(small.join("index.js"), "a".repeat(4096)).unwrap();
+        std::fs::write(large.join("index.js"), "a".repeat(oversize_len)).unwrap();
+
+        let revision = |id: &str| -> String {
+            discover(std::slice::from_ref(&root), &Policy::default(), 0, None)
+                .into_iter()
+                .find(|ext| ext.id == id)
+                .unwrap_or_else(|| panic!("{id} must be discovered"))
+                .revision
+        };
+
+        let small_before = revision("small");
+        let large_before = revision("large");
+
+        // Rewrite identical-length content and restore the mtime, so the only
+        // observable difference is the bytes on disk.
+        for dir in [&small, &large] {
+            let asset = dir.join("index.js");
+            let meta = std::fs::metadata(&asset).unwrap();
+            let (len, modified) = (meta.len(), meta.modified().unwrap());
+            std::fs::write(&asset, "b".repeat(len as usize)).unwrap();
+            restore_mtime(&asset, modified);
+            let after = std::fs::metadata(&asset).unwrap();
+            assert_eq!(after.len(), len, "rewrite must keep the asset length");
+            assert_eq!(
+                after.modified().unwrap(),
+                modified,
+                "rewrite must keep the asset mtime"
+            );
+        }
+
+        assert_ne!(
+            revision("small"),
+            small_before,
+            "assets up to {MAX_HASH_BYTES} bytes must be content-hashed"
+        );
+        assert_eq!(
+            revision("large"),
+            large_before,
+            "assets over {MAX_HASH_BYTES} bytes must only fingerprint (len, mtime)"
+        );
+
+        // Length is still part of the metadata fingerprint.
+        let asset = large.join("index.js");
+        let mut grown = std::fs::read(&asset).unwrap();
+        grown.push(b'!');
+        std::fs::write(&asset, &grown).unwrap();
+        assert_ne!(
+            revision("large"),
+            large_before,
+            "a length change must bump the metadata fingerprint"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extensions_policy_precedence_disable_beats_enable_beats_manifest() {
+        let root = temp_root("policy-precedence");
+        for (id, enabled) in [("on", true), ("off", false)] {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.js"), "// js").unwrap();
+            std::fs::write(
+                dir.join("extension.json"),
+                format!(
+                    r#"{{"id":"{id}","slot":"bar-left","script":"index.js","enabled":{enabled}}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        // The manifest's own `enabled` flag decides when no policy mentions it.
+        assert_eq!(
+            discovered_ids(&root, &Policy::default()),
+            vec!["on".to_string()]
+        );
+
+        // `enable` overrides `"enabled": false`.
+        let enable_off = Policy {
+            enable: vec!["off".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            discovered_ids(&root, &enable_off),
+            vec!["off".to_string(), "on".to_string()]
+        );
+
+        // `disable` overrides `"enabled": true`.
+        let disable_on = Policy {
+            disable: vec!["on".into()],
+            ..Default::default()
+        };
+        assert!(discovered_ids(&root, &disable_on).is_empty());
+
+        // `disable` wins over `enable` for the same id, whichever way the
+        // manifest leans: only the id left over by its manifest flag survives.
+        for (id, expected) in [("off", "on"), ("on", "")] {
+            let both = Policy {
+                enable: vec![id.into()],
+                disable: vec![id.into()],
+                ..Default::default()
+            };
+            let expected: Vec<String> = if expected.is_empty() {
+                Vec::new()
+            } else {
+                vec![expected.to_string()]
+            };
+            assert_eq!(
+                discovered_ids(&root, &both),
+                expected,
+                "disable must win over enable for {id:?}"
+            );
+        }
+
+        // The master switch outranks both lists.
+        let master_off = Policy {
+            enabled: false,
+            enable: vec!["off".into(), "on".into()],
+            disable: vec!["off".into()],
+        };
+        assert!(discovered_ids(&root, &master_off).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
