@@ -339,22 +339,16 @@ pub struct Udev {
     pub active: bool,
     /// Frame pacing counters. `None` unless `VIEWPORT_FRAME_LOG` is set.
     pub frame_log: Option<FrameLog>,
-    /// When the last vblank arrived, on any output.
-    ///
-    /// Read by the frame clock to tell whether it is needed. A vblank chain
-    /// that is running invites clients at exactly the refresh rate, and the
-    /// clock inviting them again on top of that is not a safety net, it is a
-    /// second invitation: the client paints twice per frame and the
-    /// compositor shows one of them. Measured on a 60Hz screen, a client
-    /// drawing 120 frames a second and half of them thrown away.
-    pub last_vblank: Option<std::time::Instant>,
     /// The last vblank on each output, rather than the newest on any of them.
     ///
-    /// `last_vblank` above is one timestamp for the whole device, and the
-    /// barrier tick used to defer to it — but the release it defers to is
-    /// per-output. One screen flipping kept the global stamp fresh and so
-    /// silenced the tick for every other screen, whose windows that flip never
-    /// walks. See `release_barriers`.
+    /// A single timestamp for the whole device was what this replaced, and
+    /// both things that defer to a vblank used to read it. Neither release it
+    /// defers to is desk-wide: the barrier tick lets go of one screen's fifo
+    /// and commit-timing blockers, and the frame clock invites one screen's
+    /// clients. One screen flipping kept the device stamp fresh and so
+    /// silenced both for every other screen, whose work that flip never
+    /// touched. A desk-wide answer is now not even expressible: there is no
+    /// stamp to read but a per-output one.
     ///
     /// Keyed by [`OutputId`] rather than by name. A name cost a `String` per
     /// vblank to build and a string hash per vblank to look up — and worse,
@@ -840,7 +834,6 @@ pub fn init(
         blanked: false,
         active: true,
         frame_log: FrameLog::from_env(),
-        last_vblank: None,
         last_vblank_by_output: HashMap::new(),
         committed_since_flip: false,
         first_commit_at: None,
@@ -2150,14 +2143,13 @@ impl ViewportState {
             .current_mode()
             .map(|mode| std::time::Duration::from_secs_f64(1_000.0 / mode.refresh.max(1) as f64))
             .unwrap_or_default();
-        // The chain is alive; the frame clock can stay out of the way. One read
-        // of the clock for both stamps, and the per-output one keyed by
+        // The chain is alive; the things that defer to a vblank can stay out
+        // of the way. One read of the clock, and the stamp keyed by
         // `OutputId`: a name here cost a `String` and a string hash per
         // vblank, and named a head rather than identifying one.
         let now = std::time::Instant::now();
-        udev.last_vblank = Some(now);
-        // And the same for this screen alone, which is what the barrier tick
-        // asks. See `last_vblank_by_output`.
+        // This screen alone, which is what the barrier tick and the frame
+        // clock both ask. See `last_vblank_by_output`.
         udev.last_vblank_by_output.insert(id, now);
         // Whatever had committed has now been shown. An empty pass after this
         // point is a still desk until a client paints again.
