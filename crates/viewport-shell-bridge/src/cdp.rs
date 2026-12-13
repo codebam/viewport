@@ -406,10 +406,17 @@ impl CdpSession {
                 && !self.doc.guard.url_allows()
                 && !self.waiting_for_url
             {
+                // The shed count is folded in here: this is the last moment
+                // the queue's contents or its overflow are accounted for, and
+                // a shell that never comes back has no later drain to report
+                // them from.
+                let discarded = self.queued.len().saturating_add(self.queued.take_dropped());
                 self.queued.clear();
-                tracing::warn!(
-                    "dropping queued compositor events: the shell left the allowed origin"
-                );
+                if discarded > 0 {
+                    tracing::warn!(
+                        "dropping {discarded} queued compositor event(s): the shell left the allowed origin"
+                    );
+                }
             }
         }
         Ok(())
@@ -471,6 +478,18 @@ impl CdpSession {
                 queued.requeue(json);
                 return Err(error);
             }
+        }
+        // Past the queue's bound the oldest events are gone and the page will
+        // never see them, so the count is said out loud here — once, when the
+        // page can finally receive anything, and not once per shed: a desktop
+        // behind a document that never loads sheds hundreds of a second and
+        // every line would be the same line. The count is left for a later
+        // drain when the loop above fails part-way, since it was not reported.
+        let dropped = queued.take_dropped();
+        if dropped > 0 {
+            tracing::warn!(
+                "the page loaded after {dropped} queued compositor event(s) had been dropped"
+            );
         }
         Ok(())
     }
@@ -1633,6 +1652,99 @@ mod tests {
         assert_eq!(
             cdp.evaluated_expressions(),
             [viewport_ipc::js::dispatch(r#"{"type":"view.added"}"#)]
+        );
+    }
+
+    /// The log a test can assert on: one buffer for the process, installed as
+    /// the global subscriber the first time it is asked for. A `warn!` with no
+    /// subscriber behind it is dropped, so the alternative is an assertion that
+    /// cannot fail.
+    fn captured_logs() -> &'static std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+        static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> =
+            std::sync::OnceLock::new();
+
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log buffer").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        LOG.get_or_init(|| {
+            let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(Sink(buffer.clone()))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).expect("test log subscriber");
+            buffer
+        })
+    }
+
+    /// The bound on the pre-load queue must not be silent: when the page is
+    /// slower than the desktop, the page is told what the wait cost it — once,
+    /// when it takes what is left.
+    #[test]
+    fn shed_pre_load_events_are_counted_and_reported_once_on_load() {
+        let logs = captured_logs();
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        let shed = 3;
+        for id in 0..crate::queue::DEFAULT_QUEUE_LIMIT + shed {
+            session
+                .handle_compositor_event(&mut cdp, format!(r#"{{"type":"view.added","id":{id}}}"#))
+                .expect("queued before attach");
+        }
+        assert_eq!(session.queued.len(), crate::queue::DEFAULT_QUEUE_LIMIT);
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions().len(),
+            crate::queue::DEFAULT_QUEUE_LIMIT,
+            "what is left in the queue reaches the page"
+        );
+        assert_eq!(
+            session.queued.take_dropped(),
+            0,
+            "the report consumed the count instead of leaving it to be taken again"
+        );
+
+        let text = String::from_utf8_lossy(&logs.lock().expect("log buffer")).into_owned();
+        assert!(
+            text.contains("the page loaded after 3 queued compositor event(s) had been dropped"),
+            "the shed events must be reported, got: {text:?}"
         );
     }
 }

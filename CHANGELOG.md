@@ -35,6 +35,15 @@ to summarise rather than to duplicate.
   frame is never armed sooner than one refreshes the panel, so a theme with a
   1 ms delay cannot have the compositor building frames it throws away.
 
+- A CDP-driven shell says how many desktop events the pre-load queue shed. The
+  queue holds what arrives before `Page.loadEventFired` and past 512 events it
+  drops the oldest and counts them, but nothing in the Chromium/CEF path ever
+  read that count — the push return was discarded — so a page slower than the
+  desktop silently lost up to the whole bound, unlike the WebKitGTK shell,
+  which reports it at commit. The count is now said once, when the page can
+  finally receive anything, and the disallowed-origin discard that empties the
+  queue reports what it discarded instead of leaving the tally behind.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added
