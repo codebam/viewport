@@ -1238,12 +1238,7 @@ impl ViewportState {
                 // history — then the newest entry, which is what a client's
                 // copy recorded. Both are text; an image or a file list has
                 // nowhere to be read back from here.
-                let text = self.clipboard.current().or_else(|| {
-                    self.clipboard
-                        .entries()
-                        .first()
-                        .map(|entry| entry.text.clone())
-                });
+                let text = self.clipboard.paste_text();
                 let _ = reply.try_send(text);
             }
             Message::ClipboardSet { text } => {

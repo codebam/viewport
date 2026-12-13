@@ -98,6 +98,75 @@ impl ViewportState {
         crate::screencast::remote::local_selection_changed(mimes);
     }
 
+    /// Withdraw the compositor's own offer once the history has nothing left
+    /// to serve.
+    ///
+    /// Forgetting the entry a paste came from — or clearing the history, or
+    /// turning it off — takes the text out of memory. The offer made from it
+    /// stays where it was unless it is taken back here: the seat keeps
+    /// advertising the six text mimes it was offered with, Xwayland keeps
+    /// routing X11 pastes at this end, and every paste lands on an offer whose
+    /// answer is silence. A client that asked to paste then waits for bytes
+    /// nobody will write until its deadline, which is worse than an empty
+    /// clipboard — an empty one it can detect.
+    ///
+    /// Only the compositor's own offer is this end's to withdraw; see
+    /// `crate::clipboard::retract_needed`.
+    pub fn retract_clipboard(&mut self) {
+        use smithay::wayland::selection::data_device::{
+            clear_data_device_selection, current_data_device_selection_userdata,
+        };
+
+        let holder = {
+            let user = current_data_device_selection_userdata(&self.seat);
+            crate::clipboard::Holder::of(user.as_deref())
+        };
+        if !crate::clipboard::retract_needed(holder, &self.clipboard) {
+            return;
+        }
+        let dh = self.display_handle.clone();
+        clear_data_device_selection(&dh, &self.seat);
+        // And the same news to Xwayland, which holds the X11 selection on this
+        // end's behalf: an owner that keeps answering with types it has
+        // nothing behind is the other half of the same lie. `None` is how a
+        // source giving the selection up arrives, and it clears the X11
+        // selection owner only if that owner is still this end's window.
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Err(e) = xwm.new_selection(
+                smithay::wayland::selection::SelectionTarget::Clipboard,
+                None,
+            ) {
+                tracing::warn!("could not retract the clipboard from Xwayland: {e}");
+            }
+        }
+    }
+
+    /// Forget one entry, or the whole history, and take the offer back with it.
+    ///
+    /// The two belong together: a forget that leaves the offer standing is a
+    /// clipboard that advertises text it no longer has. Nothing here touches a
+    /// selection somebody else owns — see `retract_clipboard`.
+    pub fn forget_clipboard(&mut self, id: Option<u32>) {
+        match id {
+            Some(id) => {
+                self.clipboard.remove(id);
+            }
+            // Everything, which is what somebody asks for after copying a
+            // password.
+            None => self.clipboard.clear(),
+        }
+        self.retract_clipboard();
+    }
+
+    /// How much the history keeps, applied now rather than at the next start.
+    ///
+    /// Lowering it drops the oldest entries and zero empties it, so the offer
+    /// is re-checked here for the same reason forgetting one re-checks it.
+    pub fn set_clipboard_limit(&mut self, limit: usize) {
+        self.clipboard.set_limit(limit);
+        self.retract_clipboard();
+    }
+
     /// The largest list the launcher answers with.
     ///
     /// A row is a name and an icon, and a desktop with four hundred
@@ -252,5 +321,40 @@ impl ViewportState {
         ];
         extra.extend(self.child_display_env());
         crate::input::spawn_with_env(&command, &extra);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every path that can empty the history withdraws the offer with it.
+    ///
+    /// The defect this guards is silence that looks like success: with the
+    /// offer left standing, the seat advertises six text mimes and Xwayland
+    /// routes X11 pastes at this end while the text behind them is gone, so a
+    /// paste succeeds against an offer that never answers. [`super`]'s two
+    /// wrappers are the only place that couples the two, so nothing may empty
+    /// the history around them.
+    #[test]
+    fn emptying_the_history_goes_through_the_wrapper() {
+        for (name, source) in [
+            ("apply.rs", include_str!("../apply.rs")),
+            ("apply/config.rs", include_str!("../apply/config.rs")),
+            ("state/config_apply.rs", include_str!("config_apply.rs")),
+        ] {
+            // Whitespace collapsed, so a call split across lines is still seen
+            // as the call it is.
+            let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
+            for direct in [
+                ".clipboard.remove(",
+                ".clipboard.clear(",
+                ".clipboard.set_limit(",
+            ] {
+                assert!(
+                    !flat.contains(direct),
+                    "{name} empties the history with `{direct}` instead of `forget_clipboard` or \
+                     `set_clipboard_limit`, which retract the offer with it"
+                );
+            }
+        }
     }
 }
