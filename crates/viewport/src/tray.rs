@@ -153,13 +153,14 @@ const MAX_ITEMS_PER_OWNER: usize = 16;
 /// many bytes of ARGB data they may carry between them.
 ///
 /// The variant has already been deserialised when `pixmap_url` sees it, so a
-/// cap here does not un-allocate what the bus handed over — but it does bound
-/// what gets copied into a second `Vec`, scanned by `icon::pixmap_url`'s
-/// filter, or encoded, and it refuses the shapes no honest item sends: GNOME's
-/// items offer four sizes, and a 16 MiB ARGB payload at 4 bytes a pixel is
-/// already a 2048x2048 picture. With both caps, `raw` is dropped before any
-/// per-pixmap work, so a hostile property costs the deserialisation the bus
-/// already paid for and nothing beyond it.
+/// cap here does not un-allocate what the bus handed over — but both are
+/// decided off a borrow, so an oversized property is refused without a second
+/// copy of it, and the caps still bound what gets materialised, scanned by
+/// `icon::pixmap_url`'s filter, or encoded. They also refuse the shapes no
+/// honest item sends: GNOME's items offer four sizes, and a 16 MiB ARGB
+/// payload at 4 bytes a pixel is already a 2048x2048 picture. With both caps,
+/// a hostile property costs the deserialisation the bus already paid for and
+/// nothing beyond it.
 const MAX_PIXMAPS: usize = 32;
 const MAX_PIXMAP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// The longest object path a path-form registration may name.
@@ -1799,7 +1800,7 @@ impl Worker {
             return Ok(None);
         };
         match with_deadline(move || proxy.property::<zbus::OwnedVariant>(property).ok()) {
-            Some(answer) => Ok(answer.as_ref().and_then(pixmap_url)),
+            Some(answer) => Ok(answer.and_then(pixmap_url)),
             // No answer inside the deadline: the one piece of evidence this
             // worker has ever needed that the application behind an item is
             // wedged.
@@ -2189,40 +2190,66 @@ fn return_missing(id: &str) {
 /// with a newline because that is what they are: a heading and the text under
 /// it, and a shell that gets one string can style the two halves apart if it
 /// wants to.
+///
+/// The two strings are read straight off the value and the pixmap array
+/// between them is never looked at: a tooltip is drawn as its text, so
+/// deserialising the array would copy an application-controlled payload only
+/// to throw it away.
 fn tooltip(value: &zbus::OwnedVariant) -> String {
-    let Ok((_, _, title, body)) =
-        <(String, Vec<(i32, i32, Vec<u8>)>, String, String)>::try_from(value.clone())
-    else {
+    let Ok(message) = <&zbus::Structure>::try_from(value) else {
         return String::new();
     };
+    let fields = message.fields();
+    let text = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|field| field.downcast_ref::<&str>().ok())
+            .unwrap_or_default()
+    };
+    let (title, body) = (text(2), text(3));
     match (title.is_empty(), body.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => title,
-        (true, false) => body,
+        (false, true) => title.to_owned(),
+        (true, false) => body.to_owned(),
         (false, false) => format!("{title}\n{body}"),
     }
 }
 
 /// The pixmaps an item published, as a data URL.
 ///
-/// Refuses — before copying anything — a list longer than [`MAX_PIXMAPS`] or
-/// carrying more than [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB between them, and
-/// skips a pixmap whose byte count is not exactly `width * height * 4`:
+/// The caps are decided off a borrow of the value — the count is the array's
+/// own length and the bytes are each pixmap's `ay` — so a list longer than
+/// [`MAX_PIXMAPS`] or carrying more than [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB
+/// between them is refused having copied nothing. Only a list that passes is
+/// materialised, which is why the value is taken by move: that copy is the one
+/// a payload within the caps is allowed, and cloning the variant first would
+/// make the peak twice a payload the caps exist to refuse.
+///
+/// A pixmap whose byte count is not exactly `width * height * 4` is skipped:
 /// neither short (read past the end) nor long (trailing bytes claiming a
 /// different picture than the dimensions describe). Dimension caps and the
 /// downscale itself live in [`crate::icon::pixmap_url`].
-fn pixmap_url(value: &zbus::OwnedVariant) -> Option<String> {
-    let raw = <Vec<(i32, i32, Vec<u8>)>>::try_from(value.clone()).ok()?;
-    if raw.len() > MAX_PIXMAPS {
+fn pixmap_url(value: zbus::OwnedVariant) -> Option<String> {
+    let list: &zbus::Array = (&value).try_into().ok()?;
+    if list.len() > MAX_PIXMAPS {
         return None;
     }
-    let total: usize = raw
-        .iter()
-        .map(|(_, _, argb)| argb.len())
-        .fold(0usize, usize::saturating_add);
+    let mut total = 0usize;
+    for index in 0..list.len() {
+        let argb: Option<&zbus::Array> = list
+            .get::<&zbus::Structure>(index)
+            .ok()
+            .flatten()
+            .and_then(|pixmap| pixmap.fields().get(2))
+            .and_then(|argb| argb.downcast_ref().ok());
+        if let Some(argb) = argb {
+            total = total.saturating_add(argb.len());
+        }
+    }
     if total > MAX_PIXMAP_TOTAL_BYTES {
         return None;
     }
+    let raw = <Vec<(i32, i32, Vec<u8>)>>::try_from(value).ok()?;
     let mut pixmaps = Vec::with_capacity(raw.len());
     for (width, height, argb) in raw {
         let Some(expected) = (width > 0 && height > 0)
@@ -2717,7 +2744,7 @@ mod tests {
     /// A well-formed pixmap becomes a data URL.
     #[test]
     fn a_well_formed_pixmap_becomes_a_data_url() {
-        let url = pixmap_url(&pixmap_variant(vec![(2, 2, vec![0xff; 16])])).expect("a data URL");
+        let url = pixmap_url(pixmap_variant(vec![(2, 2, vec![0xff; 16])])).expect("a data URL");
         assert!(url.starts_with("data:image/png;base64,"));
     }
 
@@ -2728,7 +2755,7 @@ mod tests {
         let pixmaps = (0..MAX_PIXMAPS + 1)
             .map(|_| (1, 1, vec![0xff; 4]))
             .collect();
-        assert_eq!(pixmap_url(&pixmap_variant(pixmaps)), None);
+        assert_eq!(pixmap_url(pixmap_variant(pixmaps)), None);
     }
 
     /// ARGB bytes past the total cap are refused whole even when every entry
@@ -2745,7 +2772,55 @@ mod tests {
             (2048, 1024, half),
             (1, 1, vec![0; 4]),
         ];
-        assert_eq!(pixmap_url(&pixmap_variant(pixmaps)), None);
+        assert_eq!(pixmap_url(pixmap_variant(pixmaps)), None);
+    }
+
+    /// The source of one top-level function, for the guards below: neither the
+    /// order of the caps nor a field that is never read is visible at runtime,
+    /// so both are pinned against the source the way `idle.rs` pins the loop.
+    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source.find(signature).expect("the function");
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").expect("the end of the function");
+        &rest[..end]
+    }
+
+    /// Both caps are read off the value as it arrived. An oversized list
+    /// answers `None` either way, so only the source can show the difference —
+    /// and it is the whole point: cloning the variant is a copy of every byte
+    /// the application published, so the peak is twice a payload the caps
+    /// exist to refuse.
+    #[test]
+    fn the_pixmap_caps_are_decided_before_the_payload_is_copied() {
+        let body = function_body(include_str!("tray.rs"), "fn pixmap_url(");
+        assert!(
+            !body.contains("clone"),
+            "pixmap_url must not copy the value: the caps are read off a borrow"
+        );
+        let cap = body.find("MAX_PIXMAP_TOTAL_BYTES").expect("the byte cap");
+        let copy = body
+            .find("<Vec<(i32, i32, Vec<u8>)>>::try_from")
+            .expect("the conversion that materialises the list");
+        assert!(
+            cap < copy,
+            "the caps must be decided before the list is materialised"
+        );
+    }
+
+    /// A tooltip is drawn as its title and body; its middle field is a pixmap
+    /// array nothing reads. Deserialising it copies an app-controlled payload
+    /// for nothing, so it is skipped rather than materialised.
+    #[test]
+    fn the_tooltip_does_not_materialise_its_pixmap_array() {
+        let body = function_body(include_str!("tray.rs"), "fn tooltip(");
+        assert!(
+            !body.contains("clone"),
+            "tooltip must not copy the value: the text is read off a borrow"
+        );
+        assert!(
+            !body.contains("Vec<(i32, i32, Vec<u8>)>"),
+            "the tooltip's pixmap array is not materialised"
+        );
     }
 
     /// Malformed ARGB data — short, long, zero or negative dimensions, or
@@ -2754,19 +2829,19 @@ mod tests {
     #[test]
     fn malformed_argb_is_skipped_without_panicking() {
         let short = pixmap_variant(vec![(16, 16, vec![0; 4])]);
-        assert_eq!(pixmap_url(&short), None, "short ARGB");
+        assert_eq!(pixmap_url(short), None, "short ARGB");
 
         let long = pixmap_variant(vec![(2, 2, vec![0; 17])]);
-        assert_eq!(pixmap_url(&long), None, "trailing ARGB bytes");
+        assert_eq!(pixmap_url(long), None, "trailing ARGB bytes");
 
         let zero = pixmap_variant(vec![(0, 4, Vec::new()), (4, 0, Vec::new())]);
-        assert_eq!(pixmap_url(&zero), None, "zero dimensions");
+        assert_eq!(pixmap_url(zero), None, "zero dimensions");
 
         let negative = pixmap_variant(vec![(-1, 4, Vec::new()), (4, -1, Vec::new())]);
-        assert_eq!(pixmap_url(&negative), None, "negative dimensions");
+        assert_eq!(pixmap_url(negative), None, "negative dimensions");
 
         let overflow = pixmap_variant(vec![(i32::MAX, i32::MAX, Vec::new())]);
-        assert_eq!(pixmap_url(&overflow), None, "overflowing dimensions");
+        assert_eq!(pixmap_url(overflow), None, "overflowing dimensions");
 
         let mixed = pixmap_variant(vec![
             (i32::MAX, i32::MAX, Vec::new()),
@@ -2774,7 +2849,7 @@ mod tests {
             (2, 2, vec![0xff; 16]),
         ]);
         assert!(
-            pixmap_url(&mixed).is_some(),
+            pixmap_url(mixed).is_some(),
             "the well-formed pixmap survives its malformed siblings"
         );
     }
@@ -2788,7 +2863,7 @@ mod tests {
             1,
             vec![0; (crate::icon::MAX_PIXMAP_DIM + 1) as usize * 4],
         )]);
-        assert_eq!(pixmap_url(&wide), None);
+        assert_eq!(pixmap_url(wide), None);
     }
 
     fn menu_node(id: i32, label: &str, children: Vec<zbus::OwnedVariant>) -> zbus::OwnedVariant {
