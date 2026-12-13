@@ -29,6 +29,7 @@ use crate::dbus::sync::ObjectServerExt as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use viewport_ipc::event::{BluetoothDevice, BluetoothSnapshot};
@@ -128,6 +129,29 @@ impl Command {
     /// watching, and report themselves in the snapshot that follows them.
     fn is_signal_read(&self) -> bool {
         matches!(self, Command::Refresh)
+    }
+}
+
+/// Whether a refresh is already queued, so a signal burst is one refresh.
+///
+/// A `PropertiesChanged` arrives once per property per device, and a scan in
+/// progress moves `RSSI` on every device in range twice a second, so these two
+/// feeds deliver bursts rather than single messages. Each `Refresh` costs a
+/// full `GetManagedObjects` — the whole tree, every interface, every property —
+/// and the command channel has no bound, so a burst that arrived while the
+/// worker was inside the previous read used to buy one read per message. The
+/// flag is what keeps the channel from growing one command per signal.
+///
+/// Cleared by the worker the moment it takes the command, before the read that
+/// command meant: a signal that arrives during that read must queue the next
+/// one, because it describes a tree the read in flight has not seen. A burst
+/// is folded into one read; the last signal of a burst is never lost.
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Note a signal, coalescing a burst into one queued refresh.
+fn note_refresh(commands: &mpsc::Sender<Command>) {
+    if !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        let _ = commands.send(Command::Refresh);
     }
 }
 
@@ -363,9 +387,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 format!(
                     "type='signal',interface='org.freedesktop.DBus.Properties',sender='{BLUEZ}'"
                 ),
-                |_, commands| {
-                    let _ = commands.send(Command::Refresh);
-                },
+                |_, commands| note_refresh(commands),
             ) {
                 tracing::warn!("bluetooth: could not follow BlueZ's properties: {e:#}");
             }
@@ -376,9 +398,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 format!(
                     "type='signal',interface='org.freedesktop.DBus.ObjectManager',sender='{BLUEZ}'"
                 ),
-                |_, commands| {
-                    let _ = commands.send(Command::Refresh);
-                },
+                |_, commands| note_refresh(commands),
             ) {
                 tracing::warn!("bluetooth: could not follow BlueZ's objects: {e:#}");
             }
@@ -456,15 +476,24 @@ impl Worker {
                         // ask. The network worker does the same with
                         // `known_at` for the same reason.
                         self.last = BluetoothSnapshot::default();
-                        self.refresh();
-                        self.error = self.set_discovery(Some(true)).err();
+                        // One read for both halves. The tree that draws the
+                        // list is the tree `StartDiscovery` needs an adapter
+                        // from, so reading it a second time to find that
+                        // adapter was a round trip spent re-learning what was
+                        // already in hand.
+                        let objects = self.objects();
+                        self.publish(objects.as_ref());
+                        self.error = self.set_discovery(objects.as_ref(), Some(true)).err();
+                        // This second read has to happen: the radio is running
+                        // now, and `Discovering` — the property the picker
+                        // draws as "searching" — changed with it.
                         self.refresh();
                     } else {
                         // The radio first, then the bookkeeping: a picker that
                         // closed must not leave a scan running.
                         // Ignored deliberately: the picker has gone and there
                         // is nowhere left to report a stop that failed.
-                        let _ = self.set_discovery(Some(false));
+                        let _ = self.set_discovery(None, Some(false));
                         self.last = BluetoothSnapshot::default();
                         self.error = None;
                     }
@@ -475,8 +504,22 @@ impl Worker {
                 // bluetooth.power|device` verbs — and gating those on
                 // `watching`, which starts false, made the CLI silently inert
                 // unless a picker happened to be open.
-                command if !self.watching && command.is_signal_read() => {}
-                Command::Refresh => self.refresh(),
+                //
+                // The coalescing bit comes back down in this arm as well as in
+                // the one below: a signal dropped here must not leave it set,
+                // or the first signal after the next open would be the last
+                // one ever queued.
+                command if !self.watching && command.is_signal_read() => {
+                    REFRESH_PENDING.store(false, Ordering::Release);
+                }
+                // Before the read itself and after the guard above, so the
+                // coalescing bit comes back down even while no picker is open:
+                // a signal that lands during the read this queues must buy the
+                // next one.
+                Command::Refresh => {
+                    REFRESH_PENDING.store(false, Ordering::Release);
+                    self.refresh();
+                }
                 Command::Power(enabled) => {
                     self.error = self.set_power(enabled).err();
                     self.refresh();
@@ -493,7 +536,20 @@ impl Worker {
     }
 
     fn refresh(&mut self) {
-        let snapshot = self.read();
+        let objects = self.objects();
+        self.publish(objects.as_ref());
+    }
+
+    /// Hand the picker a snapshot of the tree, unless it is the one already
+    /// there.
+    ///
+    /// The tree is passed in rather than read here so that one picker open
+    /// reads `GetManagedObjects` once for the list it draws and for the adapter
+    /// it starts discovery on, instead of once for each. `None` is a read that
+    /// failed — there is no BlueZ answering — which is a snapshot of its own:
+    /// `available` false and whatever the last failure was.
+    fn publish(&mut self, objects: Option<&Objects>) {
+        let snapshot = self.read(objects);
         if snapshot == self.last {
             return;
         }
@@ -501,9 +557,9 @@ impl Worker {
         let _ = self.events.send(Message::Snapshot(snapshot));
     }
 
-    /// The whole tree in one call, turned into the two things a picker draws.
-    fn read(&self) -> BluetoothSnapshot {
-        let Some(objects) = self.objects() else {
+    /// The tree already read, turned into the two things a picker draws.
+    fn read(&self, objects: Option<&Objects>) -> BluetoothSnapshot {
+        let Some(objects) = objects else {
             // The error still belongs in this: "there is no Bluetooth
             // adapter" is what a picker opening on a desktop with no radio
             // should be told, and dropping it here made that snapshot
@@ -607,14 +663,31 @@ impl Worker {
     }
 
     /// Start or stop looking for devices; `None` toggles what is running now.
-    fn set_discovery(&mut self, enabled: Option<bool>) -> Result<(), String> {
+    ///
+    /// `objects` is the tree the caller has already read, when it has one:
+    /// the picker's open reads it to draw the list, and the adapter this goes
+    /// to is in that same tree. A caller without one — the close, which has
+    /// nothing to draw — passes `None` and this reads for the path alone.
+    fn set_discovery(
+        &mut self,
+        objects: Option<&Objects>,
+        enabled: Option<bool>,
+    ) -> Result<(), String> {
         let wanted = enabled.unwrap_or(!self.discovering);
         if wanted == self.discovering {
             return Ok(());
         }
+        let read = match objects {
+            Some(_) => None,
+            None => self.objects(),
+        };
         // Nothing to stop, and nothing this compositor started: leave the
         // radio alone rather than calling StopDiscovery into an error.
-        let Some(adapter) = self.adapter() else {
+        let Some(adapter) = objects
+            .or(read.as_ref())
+            .and_then(|objects| first_adapter(objects.iter()))
+            .map(|(path, _)| path.clone())
+        else {
             return if wanted {
                 Err("there is no Bluetooth adapter".to_owned())
             } else {
@@ -970,6 +1043,26 @@ fn complaint<E: Into<zbus::Error>>(error: E) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One command per burst, however many signals arrive while the worker is
+    /// inside the previous read.
+    ///
+    /// BlueZ emits a `PropertiesChanged` per property per device, and a scan
+    /// in progress moves `RSSI` on every device in range twice a second, so
+    /// these feeds deliver bursts rather than single messages. Every
+    /// `Refresh` is a full `GetManagedObjects` — the whole tree, every
+    /// interface, every property — and the command channel has no bound, so a
+    /// burst that arrives while the worker is reading used to buy one read per
+    /// message.
+    #[test]
+    fn a_signal_burst_queues_one_refresh() {
+        let (commands, inbox) = mpsc::channel();
+        note_refresh(&commands);
+        note_refresh(&commands);
+        note_refresh(&commands);
+        assert!(matches!(inbox.try_recv(), Ok(Command::Refresh)));
+        assert!(inbox.try_recv().is_err(), "the burst must coalesce");
+    }
 
     /// `GetManagedObjects` is a map, so its iteration order cannot decide which
     /// of two adapters the picker describes and the power/discovery buttons
