@@ -486,6 +486,11 @@ pub(super) fn view_layout(
 
     state.last_layout = Some(std::time::Instant::now());
     let view = state.views.get_mut(layout.id).expect("just looked it up");
+    // Whether this layout moves the window: the screen a fullscreen view covers
+    // is decided from this rectangle, so a window carried to another monitor —
+    // fullscreen the whole way, its state and its switch's owner unchanged —
+    // only shows up here. Read before the rectangle is replaced.
+    let moved = view.box_ != resolved.box_;
     // Everything the renderer draws from this window, before this layout is
     // applied. The question the end of this function answers is whether any
     // of it is about to change; see the note there.
@@ -766,6 +771,16 @@ pub(super) fn view_layout(
     // one that has not been flushed yet.
     state.needs_colour_notify = true;
 
+    // And auto-HDR, for the same reason and on the same event: which screen a
+    // fullscreen window covers is decided from the rectangle it was laid out
+    // at, and a window carried to another monitor keeps its fullscreen state
+    // and its switch's owner — so nothing else in the move would re-examine
+    // the screens, and the one it left stayed in HDR for ever. On a change
+    // only: the shell lays out every window on every frame of an animation.
+    if moved {
+        state.auto_hdr_pending = true;
+    }
+
     // And the taskbars: a window that crossed onto another monitor belongs in
     // a different monitor's list now. Owed like the rest, but per view:
     // `settle` asks about only the views a run of `view.layout` messages named,
@@ -876,6 +891,32 @@ pub fn focus_view(state: &mut ViewportState, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The screen a fullscreen window claims is decided from its rectangle, so
+    /// a layout that moves the window has to mark an auto-HDR turn: a window
+    /// carried to another monitor while fullscreen keeps its state and its
+    /// switch's owner, so nothing else in the move would re-examine the
+    /// screens. A layout that repeats the rectangle must not mark one — the
+    /// shell sends a layout per window on every frame of every animation.
+    #[test]
+    fn a_layout_that_moves_a_window_marks_an_auto_hdr_turn() {
+        let mut h = crate::handlers::test_client::Harness::new("hdr-move");
+        let (id, _surface, _xdg, _toplevel, _buffer) = h.create_and_map(120, 90, "hdr-move");
+        h.layout(id, 400, 300, false);
+        h.state.auto_hdr_pending = false;
+
+        h.layout(id, 400, 300, false);
+        assert!(
+            !h.state.auto_hdr_pending,
+            "an unchanged rectangle re-examines nothing"
+        );
+
+        h.layout(id, 800, 600, false);
+        assert!(
+            h.state.auto_hdr_pending,
+            "a moved window has to decide its screen again"
+        );
+    }
 
     #[test]
     fn an_empty_crop_is_a_crop_and_a_misplaced_one_is_not() {

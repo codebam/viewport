@@ -451,6 +451,11 @@ impl ViewportState {
         // rather than immediately on request dispatch.
         self.notify_content_change(surface);
         self.sync_committed_icon(surface);
+        // Whether the client has now taken the fullscreen state. An ack
+        // arrives with a commit rather than with a request, and auto-HDR reads
+        // the acknowledged state (`View::is_fullscreen`): this is the only
+        // place that change is visible.
+        self.notice_fullscreen_commit(surface);
         // A layer surface has no size until it is arranged, and will not
         // paint until it has been configured. `layer_commit` answers whether
         // the surface is the layer root: a layer map's TOPLEVEL lookup can

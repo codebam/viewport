@@ -112,6 +112,66 @@ fn fullscreen_unfullscreen_resyncs_layout_configure_back_to_tiled_size() {
     assert_eq!(h.client.toplevel_sizes, vec![(400, 300)]);
 }
 
+/// Auto-HDR reads the fullscreen state the client has acknowledged, so the two
+/// answers must differ while a request is outstanding: `wants_fullscreen` is
+/// true from the moment the compositor decides, `is_fullscreen` only once the
+/// client commits the ack. Reading the pending one named a screen the window
+/// had not been laid out on yet — the one it was about to leave.
+#[test]
+fn pending_fullscreen_is_not_the_acknowledged_state_auto_hdr_reads() {
+    let mut h = Harness::new("fs-ack");
+    let (id, surface, xdg_surface, _toplevel, _buffer) = h.create_and_map(120, 90, "fs-ack");
+    h.layout(id, 400, 300, false);
+    h.pump();
+
+    let view = h.state.views.get(id).expect("view");
+    assert!(!view.wants_fullscreen());
+    assert!(!view.is_fullscreen());
+
+    h.client.configure_serials.clear();
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFullscreen {
+            id,
+            fullscreen: true,
+        });
+    h.pump();
+
+    // Decided and configured, but nothing acknowledged yet: the compositor's
+    // answer is fullscreen, the state being drawn is not, and the rectangle is
+    // still the tiled one. This is the pair of facts the old loop mixed up.
+    let view = h.state.views.get(id).expect("view");
+    assert!(
+        view.wants_fullscreen(),
+        "the compositor has decided on fullscreen"
+    );
+    assert!(
+        !view.is_fullscreen(),
+        "the client has acknowledged nothing: the window is not drawing fullscreen"
+    );
+
+    // The ack arrives with a commit, and the mark it leaves is what tells the
+    // loop there is something new to look at.
+    let serial = h
+        .client
+        .configure_serials
+        .pop()
+        .expect("fullscreen configure");
+    h.state.auto_hdr_pending = false;
+    xdg_surface.ack_configure(serial);
+    surface.commit();
+    h.pump();
+
+    let view = h.state.views.get(id).expect("view");
+    assert!(
+        view.is_fullscreen(),
+        "the acknowledged state is fullscreen after the ack commit"
+    );
+    assert!(
+        h.state.auto_hdr_pending,
+        "the ack must mark an auto-HDR turn: nothing else on a commit notices it"
+    );
+}
+
 #[test]
 fn xdg_ack_configure_intermediate_and_invalid_serials() {
     let mut h = Harness::new("xdg-ack");
