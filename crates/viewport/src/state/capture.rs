@@ -874,7 +874,39 @@ impl ViewportState {
                     // can fail: the file is taken back either way. See
                     // `screenshot_temp_path` for why it lives where it does,
                     // and `reap_screenshot_temps` for how it leaves.
-                    let path = screenshot_temp_path();
+                    //
+                    // The reservation is made here, on this thread, through
+                    // `reserve_screenshot_path`: a name somebody else planted
+                    // ahead of the pid+clock guess gets a `-2` suffix instead
+                    // of failing the screenshot, and a directory that cannot
+                    // be made (or is a symlink pre-planted at the leaf) is
+                    // reported now rather than after a full-screen read-back
+                    // has already been encoded. The writer thread then
+                    // publishes the finished PNG over the reservation through
+                    // `write_screenshot_file`, so a failed encode-and-write
+                    // leaves no partial file under the final name.
+                    let path =
+                        match crate::screenshot::screenshot_temp_path().and_then(|candidate| {
+                            let dir = candidate.parent().ok_or_else(|| {
+                                format!(
+                                    "screenshot path {} has no parent directory",
+                                    candidate.display()
+                                )
+                            })?;
+                            let name = candidate.file_name().ok_or_else(|| {
+                                format!("screenshot path {} has no filename", candidate.display())
+                            })?;
+                            crate::screenshot::reserve_screenshot_path(
+                                dir,
+                                std::path::Path::new(name),
+                            )
+                        }) {
+                            Ok(path) => path,
+                            Err(e) => {
+                                let _ = reply.try_send(Err(e));
+                                continue;
+                            }
+                        };
                     self.screenshot_temps
                         .push((path.clone(), std::time::Instant::now()));
                     let unspawned = reply.clone();
@@ -887,20 +919,15 @@ impl ViewportState {
                             let _slot = slot;
                             let png_bytes =
                                 crate::icon::encode_png(size.w as u32, size.h as u32, &pixels);
-                            // `create_new`, not write: a name somebody else
-                            // planted — this one is predictable by the pid and
-                            // the clock alone — is an error to dodge rather
-                            // than a symlink to follow, and the 0600 the file
-                            // is born with is one less thing to race.
-                            let written = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(0o600)
-                                .open(&path)
-                                .and_then(|mut file| {
-                                    std::io::Write::write_all(&mut file, &png_bytes)
-                                });
-                            match written {
+                            // Published, not written in place: the bytes go
+                            // to a private sibling temporary and are renamed
+                            // over the reserved name, so a failed or partial
+                            // write never leaves a truncated PNG behind under
+                            // the name the portal is about to hand out. The
+                            // reservation itself was made fail-if-exists,
+                            // 0600, `O_NOFOLLOW` — see
+                            // `reserve_screenshot_path`.
+                            match crate::screenshot::write_screenshot_file(&path, &png_bytes) {
                                 Ok(()) => {
                                     let uri = format!("file://{}", path.display());
                                     let _ = reply.try_send(Ok(uri));
@@ -943,13 +970,18 @@ impl ViewportState {
             if written.elapsed() < GRACE {
                 return true;
             }
-            match std::fs::remove_file(path) {
+            // Only a regular file still sitting in the screenshot directory
+            // is taken back: a handed-out name replaced by a symlink in the
+            // grace window must not be followed out of the tree by an
+            // unconditional remove, and a path that has wandered out of the
+            // directory is not this tick's to delete. See
+            // `screenshot_path_is_reapable`. Already gone is gone; anything
+            // else — a directory swapped for something odd, a filesystem
+            // objecting — is said once and not retried: keeping the entry
+            // would mean saying it again every second for the life of the
+            // session.
+            match crate::screenshot::remove_screenshot_file(path) {
                 Ok(()) => false,
-                // Already gone is gone. Anything else — a directory replaced
-                // by something odd, a filesystem objecting — is said once and
-                // not retried: keeping the entry would mean saying it again
-                // every second for the life of the session.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => {
                     tracing::warn!(
                         "could not take back the screenshot at {}: {e}",
