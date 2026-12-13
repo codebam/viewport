@@ -155,8 +155,18 @@ mod tests {
             (dim.value(start + Duration::from_millis(200), duration, curve) - 0.5).abs() < 1e-5
         );
 
-        // Zero duration snaps immediately to the target.
+        // Zero duration snaps immediately to the target, and a sample taken
+        // before the fade started clamps to its origin rather than panicking.
         assert!((dim.value(start, Duration::ZERO, curve) - 0.5).abs() < 1e-5);
+        let future = Fade {
+            from: 0.4,
+            to: 1.0,
+            start: start + Duration::from_millis(50),
+        };
+        assert!((future.value(start, duration, curve) - 0.4).abs() < 1e-5);
+        assert!(
+            (future.value(start + Duration::from_millis(49), duration, curve) - 0.4).abs() < 1e-5
+        );
     }
 
     #[test]
@@ -210,5 +220,187 @@ mod tests {
         tracker.prune(|_| false, |_| false);
         assert!(tracker.dim_anims.is_empty());
         assert!(tracker.popup_fades.is_empty());
+    }
+
+    #[test]
+    fn a_dim_fade_retargeted_mid_flight_keeps_one_entry_and_starts_from_reached_value() {
+        let motion = Motion {
+            enabled: Some(true),
+            fade_dim: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(200.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tracker = FadeTracker::default();
+        // Halfway from 1.0 toward 0.2: the value reached is 0.6.
+        tracker.dim_anims.insert(
+            7,
+            Fade {
+                from: 1.0,
+                to: 0.2,
+                start: Instant::now() - Duration::from_millis(100),
+            },
+        );
+        let (opacity, needs_render) = tracker.animated_dim_opacity(7, 0.0, Some(&motion));
+        assert!(needs_render);
+        assert!(
+            (opacity - 0.6).abs() < 1e-3,
+            "continues from 0.6, got {opacity}"
+        );
+        assert_eq!(tracker.dim_anims.len(), 1, "the superseded fade is dropped");
+        let entry = tracker.dim_anims[&7];
+        assert!((entry.from - 0.6).abs() < 1e-3);
+        assert_eq!(entry.to, 0.0);
+        // Retargeting again replaces the entry rather than accumulating one.
+        let (opacity, needs_render) = tracker.animated_dim_opacity(7, 0.5, Some(&motion));
+        assert!(needs_render);
+        assert_eq!(tracker.dim_anims.len(), 1);
+        assert!((opacity - 0.6).abs() < 1e-3);
+        assert_eq!(tracker.dim_anims[&7].to, 0.5);
+    }
+
+    #[test]
+    fn a_finished_or_zero_duration_dim_fade_leaves_no_entry() {
+        let motion = Motion {
+            enabled: Some(true),
+            fade_dim: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(200.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tracker = FadeTracker::default();
+        tracker.dim_anims.insert(
+            1,
+            Fade {
+                from: 1.0,
+                to: 0.5,
+                start: Instant::now() - Duration::from_millis(500),
+            },
+        );
+        // Past its duration the fade snaps to the target and forgets itself.
+        assert_eq!(
+            tracker.animated_dim_opacity(1, 0.5, Some(&motion)),
+            (0.5, false)
+        );
+        assert!(!tracker.dim_anims.contains_key(&1));
+
+        // A zero-duration motion is the snap motion off asks for, and it also
+        // drops any fade already in flight.
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        tracker.dim_anims.insert(
+            2,
+            Fade {
+                from: 1.0,
+                to: 0.5,
+                start: Instant::now(),
+            },
+        );
+        assert_eq!(
+            tracker.animated_dim_opacity(2, 0.25, Some(&off)),
+            (0.25, false)
+        );
+        assert!(!tracker.dim_anims.contains_key(&2));
+    }
+
+    #[test]
+    fn a_settled_popup_keeps_its_entry_so_it_does_not_fade_again() {
+        let motion = Motion {
+            enabled: Some(true),
+            fade_popups: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(150.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tracker = FadeTracker::default();
+        // First sight starts the fade at its beginning.
+        let (alpha, needs_render) = tracker.popup_fade_alpha(10, Some(&motion));
+        assert!(alpha < 0.5 && needs_render);
+        // Started long ago: settled at full opacity, no further frame, and the
+        // entry stays so the next frame does not treat it as a new arrival.
+        tracker
+            .popup_fades
+            .insert(10, Instant::now() - Duration::from_secs(1));
+        assert_eq!(tracker.popup_fade_alpha(10, Some(&motion)), (1.0, false));
+        assert!(tracker.popup_fades.contains_key(&10));
+        assert_eq!(tracker.popup_fade_alpha(10, Some(&motion)), (1.0, false));
+
+        // Motion off snaps to full opacity and forgets the popup.
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(tracker.popup_fade_alpha(10, Some(&off)), (1.0, false));
+        assert!(!tracker.popup_fades.contains_key(&10));
+    }
+
+    #[test]
+    fn a_fade_stays_inside_its_endpoints_under_overshooting_curves() {
+        // The opacity a window is drawn at is `from + (to - from) * p`, so the
+        // clamp in `fade_progress` is the only thing keeping an ease-back or a
+        // ringing spring from pushing the window past the endpoints it is
+        // easing between. Sweep both directions, since a dim runs downwards.
+        let start = Instant::now();
+        let duration = Duration::from_millis(200);
+        let curves = [
+            Curve::Linear,
+            Curve::Bezier([0.34, 1.56, 0.64, 1.0]),
+            Curve::Bezier([0.5, -0.5, 0.5, 1.5]),
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 5.0,
+            },
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 0.0,
+            },
+        ];
+        for curve in curves {
+            let up = Fade {
+                from: 0.4,
+                to: 1.0,
+                start,
+            };
+            let down = Fade {
+                from: 1.0,
+                to: 0.4,
+                start,
+            };
+            for ms in 0..=200u64 {
+                let at = start + Duration::from_millis(ms);
+                let v = up.value(at, duration, curve);
+                assert!(
+                    (0.4 - 1e-6..=1.0 + 1e-6).contains(&v),
+                    "{curve:?} eased the dim past 1.0 at {ms}ms: {v}"
+                );
+                let v = down.value(at, duration, curve);
+                assert!(
+                    (0.4 - 1e-6..=1.0 + 1e-6).contains(&v),
+                    "{curve:?} eased the dim below its target at {ms}ms: {v}"
+                );
+            }
+            // Past the duration it rests on the target, whichever way it ran.
+            assert!(
+                (up.value(start + Duration::from_secs(1), duration, curve) - 1.0).abs() < 1e-5,
+                "{curve:?} did not settle at its upper endpoint"
+            );
+            assert!(
+                (down.value(start + Duration::from_secs(1), duration, curve) - 0.4).abs() < 1e-5,
+                "{curve:?} did not settle at its lower endpoint"
+            );
+            // A zero duration is the snap, even under a curve that overshoots.
+            assert!((up.value(start, Duration::ZERO, curve) - 1.0).abs() < 1e-5);
+            assert!((down.value(start, Duration::ZERO, curve) - 0.4).abs() < 1e-5);
+        }
     }
 }
