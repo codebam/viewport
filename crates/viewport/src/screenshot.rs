@@ -374,20 +374,19 @@ const MAX_SCREENSHOT_COLLISIONS: usize = 100;
 /// creation) outside the private runtime directory. `symlink_metadata`
 /// never follows the link, so the link is refused whatever it points at —
 /// the same discipline the IPC socket check keeps. A genuinely missing
-/// directory is created 0700; one already there as a directory is reused
-/// as it is, mode and all.
+/// directory is created 0700.
+///
+/// An existing directory is reused only when it is the one this code would
+/// have made: [`vet_screenshot_leaf`] runs on every call, so a leaf another
+/// user planted — which the shared temp directory, the fallback base,
+/// allows — or one any group or other can reach is refused rather than
+/// adopted. The leaf is vetted again after a create, because `DirBuilder`
+/// silently reuses a directory that appeared between the stat and the
+/// create: the decision has to be the same either way.
 pub(crate) fn ensure_screenshot_dir(base: &Path) -> Result<PathBuf, String> {
     let dir = base.join("viewport-screenshots");
     match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(dir),
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "{}: refusing a symbolic link as the screenshot directory",
-            dir.display()
-        )),
-        Ok(_) => Err(format!(
-            "{}: the screenshot directory is not a directory",
-            dir.display()
-        )),
+        Ok(meta) => vet_screenshot_leaf(&dir, &meta)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             #[cfg(unix)]
             {
@@ -402,18 +401,112 @@ pub(crate) fn ensure_screenshot_dir(base: &Path) -> Result<PathBuf, String> {
             {
                 std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            Ok(dir)
+            let meta =
+                std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            vet_screenshot_leaf(&dir, &meta)?;
         }
-        Err(e) => Err(format!("{}: {e}", dir.display())),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     }
+    Ok(dir)
 }
 
-/// The runtime directory a screenshot lives under: `$XDG_RUNTIME_DIR` when
-/// it is set, the system temp directory otherwise.
-fn screenshot_base_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+/// Refuse anything at the screenshot leaf that would not be a private
+/// directory of this user: a symlink (never followed), a non-directory, a
+/// directory owned by somebody else, or one with any group/other access.
+///
+/// The mode check is what makes the temp-directory fallback safe. That base
+/// is world-writable, so another local user can create
+/// `<tmp>/viewport-screenshots` ahead of us; without the check the capture
+/// would be written into a directory they control. Group/other access is
+/// refused wholesale rather than only the write bits: a 0755 leaf already
+/// leaks the screenshot names, and the directory created here is 0700.
+fn vet_screenshot_leaf(dir: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{}: refusing a symbolic link as the screenshot directory",
+            dir.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: the screenshot directory is not a directory",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Some(reason) = existing_dir_violation(meta.uid(), meta.mode()) {
+            return Err(format!(
+                "{}: the screenshot directory is {reason}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why an existing directory is not one this process may write screenshots
+/// into, or `None` when it is: it has to be owned by us and closed to group
+/// and other — exactly the mode the directory is created with.
+///
+/// Split out from [`vet_screenshot_leaf`] so both properties are testable
+/// without a directory owned by another user, which a test cannot create.
+#[cfg(unix)]
+fn existing_dir_violation(uid: u32, mode: u32) -> Option<String> {
+    let euid = unsafe { libc::geteuid() };
+    if uid != euid {
+        return Some(format!("owned by uid {uid}, not uid {euid}"));
+    }
+    let mode = mode & 0o777;
+    if mode & 0o077 != 0 {
+        return Some(format!("mode {mode:04o}, not private to uid {euid}"));
+    }
+    None
+}
+
+/// The runtime directory a screenshot lives under: `$XDG_RUNTIME_DIR` when it
+/// names an absolute path, the system temp directory when it is unset.
+///
+/// An empty or relative value is refused rather than joined onto. As an empty
+/// string the base makes `base.join("viewport-screenshots")` a *relative*
+/// path, so the "confined" directory would really be created under whatever
+/// working directory the compositor was started in — and any other relative
+/// value does the same. Neither is the private per-user runtime directory the
+/// confinement in [`screenshot_temp_path`] assumes. Substituting the temp
+/// directory instead would hide a broken environment and move the screenshot
+/// into the shared place this module avoids, so the caller reports the
+/// refusal.
+fn screenshot_base_dir() -> Result<PathBuf, String> {
+    base_dir_from(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        &std::env::temp_dir(),
+    )
+}
+
+/// [`screenshot_base_dir`]'s decision, split out so it is testable without
+/// mutating the process environment that the other tests in this binary
+/// share.
+fn base_dir_from(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+) -> Result<PathBuf, String> {
+    let (name, base) = match xdg_runtime_dir {
+        None => ("the system temp directory", temp_dir),
+        Some(value) if value.is_empty() => {
+            return Err("XDG_RUNTIME_DIR is empty; refusing a screenshot directory \
+                        relative to the working directory"
+                .to_owned())
+        }
+        Some(value) => ("XDG_RUNTIME_DIR", Path::new(value)),
+    };
+    if !base.is_absolute() {
+        return Err(format!(
+            "{name} is {}, not an absolute path",
+            base.display()
+        ));
+    }
+    Ok(base.to_path_buf())
 }
 
 /// Where a portal screenshot is written on its way to whoever asked.
@@ -437,7 +530,7 @@ fn screenshot_base_dir() -> PathBuf {
 /// no caller input; it still goes through [`join_screenshot_file`], so the
 /// join itself never trusts the name it is handed.
 pub(crate) fn screenshot_temp_path() -> Result<PathBuf, String> {
-    let dir = ensure_screenshot_dir(&screenshot_base_dir())?;
+    let dir = ensure_screenshot_dir(&screenshot_base_dir()?)?;
     let name = format!(
         "viewport-screenshot-{}-{}.png",
         std::process::id(),
@@ -644,7 +737,10 @@ pub(crate) fn screenshot_path_is_reapable(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
-    let Ok(dir) = ensure_screenshot_dir(&screenshot_base_dir()) else {
+    let Ok(base) = screenshot_base_dir() else {
+        return false;
+    };
+    let Ok(dir) = ensure_screenshot_dir(&base) else {
         return false;
     };
     if parent != dir {
@@ -1257,7 +1353,8 @@ mod tests {
         // there; the outside-the-directory file lives in a scratch tree.
         let scratch = ScratchDir::new("reap");
         let dir =
-            ensure_screenshot_dir(&screenshot_base_dir()).expect("screenshot directory is real");
+            ensure_screenshot_dir(&screenshot_base_dir().expect("a usable runtime directory"))
+                .expect("screenshot directory is real");
         let owned = dir.join(format!(
             "viewport-screenshot-reap-owned-{}.png",
             std::process::id()
@@ -1476,5 +1573,123 @@ mod tests {
 
         assert_eq!(code, RESPONSE_CANCELLED);
         assert!(results.is_empty());
+    }
+
+    /// An existing screenshot directory is only reused when it is the
+    /// private one we would have created. A leaf another user planted —
+    /// what a shared base directory such as `/tmp` allows — or one that
+    /// any group or other can reach is refused instead of adopted, so the
+    /// screenshot never lands in a directory somebody else controls.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_screenshot_directory_must_be_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = ScratchDir::new("insecure");
+        let base = scratch.path().join("base");
+        std::fs::create_dir_all(&base).expect("base dir");
+        let dir = base.join("viewport-screenshots");
+        std::fs::create_dir_all(&dir).expect("leaf dir");
+
+        // 0777 is what a shared directory looks like: anyone may pre-plant
+        // a name in the directory we are about to write screenshots into.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("world-writable leaf");
+        let err = ensure_screenshot_dir(&base)
+            .expect_err("a world-writable screenshot directory is refused");
+        assert!(err.contains("0777"), "refusal names the mode: {err}");
+
+        // 0755 still lets everyone list the screenshots taken: not the
+        // 0700 directory we would have made.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("walkable leaf");
+        assert!(
+            ensure_screenshot_dir(&base).is_err(),
+            "a group/other-accessible screenshot directory is refused"
+        );
+
+        // The directory we would have created ourselves is reused as it is.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private leaf");
+        assert_eq!(
+            ensure_screenshot_dir(&base).expect("a private directory is reused"),
+            dir
+        );
+    }
+
+    /// The ownership half of the same rule: a directory another user planted
+    /// is refused even when its mode looks right — they can still rename,
+    /// symlink and read inside a directory they own. The verdict is a pure
+    /// decision over `(uid, mode)` so this runs without a second user.
+    #[cfg(unix)]
+    #[test]
+    fn a_screenshot_directory_owned_by_another_user_is_refused() {
+        let euid = unsafe { libc::geteuid() };
+        let other = if euid == 0 { 1000 } else { 0 };
+
+        assert_eq!(
+            existing_dir_violation(euid, 0o700),
+            None,
+            "our own 0700 directory is the one we would have made"
+        );
+        let err = existing_dir_violation(other, 0o700)
+            .expect("a directory owned by another uid is refused");
+        assert!(
+            err.contains(&format!("uid {other}")) && err.contains(&format!("uid {euid}")),
+            "refusal names both owners: {err}"
+        );
+        // Ownership is reported before the mode, so a foreign 0777 directory
+        // says who owns it rather than only that its mode is wrong.
+        assert!(
+            existing_dir_violation(other, 0o777)
+                .expect("a foreign world-writable directory is refused")
+                .contains("owned by"),
+            "the owner is the first thing named"
+        );
+    }
+
+    /// An empty or relative `XDG_RUNTIME_DIR` is refused instead of being
+    /// joined onto: as `""` it makes the screenshot directory a relative
+    /// path under the compositor's working directory, and a relative value
+    /// does the same — neither is the private runtime directory the
+    /// confinement assumes.
+    #[test]
+    fn a_relative_or_empty_runtime_dir_is_refused() {
+        use std::ffi::OsStr;
+
+        let temp = Path::new("/tmp");
+
+        let err = base_dir_from(Some(OsStr::new("")), temp).expect_err("empty is refused");
+        assert!(
+            err.contains("XDG_RUNTIME_DIR") && err.contains("empty"),
+            "refusal names the empty variable: {err}"
+        );
+
+        for relative in ["run/user/1000", "viewport-screenshots", "./shots", "."] {
+            let err = base_dir_from(Some(OsStr::new(relative)), temp)
+                .expect_err("a relative value is refused");
+            assert!(
+                err.contains(relative) && err.contains("not an absolute path"),
+                "{relative:?} is refused as relative: {err}"
+            );
+        }
+
+        // An absolute runtime directory is used as it stands; unset still
+        // falls back to the temp directory, which the spec allows.
+        assert_eq!(
+            base_dir_from(Some(OsStr::new("/run/user/1000")), temp).expect("absolute is usable"),
+            PathBuf::from("/run/user/1000")
+        );
+        assert_eq!(
+            base_dir_from(None, temp).expect("unset falls back"),
+            temp.to_path_buf()
+        );
+
+        // The fallback is held to the same rule: a relative temp directory
+        // would put the screenshots under the working directory too.
+        assert!(
+            base_dir_from(None, Path::new("tmp")).is_err(),
+            "a relative temp directory is refused"
+        );
     }
 }
