@@ -9008,14 +9008,18 @@ if (mode === 'scrolling') {
           ...(time_to_empty === undefined ? {} : { time_to_empty }) }],
         on_battery: state === 'discharging', lid_closed: false,
         profile: 'balanced', profiles: ['balanced'] });
-    /* A toast leaves the way the desktop takes one away: a press on the card,
-       which is the shell's own dismissal. It used to be closed by emitting
-       `notification.close` with the toast's negative shell-local id, but an
-       inbound id is a u32 — the compositor never sends a negative one — so
-       the shell refused that message as malformed and the card stayed,
-       leaving the next assertion counting a toast from the step before it. */
+    /* A toast leaves the way a pointer takes one away: a press on the × in
+       the card's head, which is the shell's own dismissal. It used to be
+       closed by emitting `notification.close` with the toast's negative
+       shell-local id, but an inbound id is a u32 — the compositor never sends
+       a negative one — so the shell refused that message as malformed and the
+       card stayed, leaving the next assertion counting a toast from the step
+       before it. The press is on `.notification-dismiss` and not the card
+       body, because a card whose newest message carries a default action
+       runs that action instead of dismissing. */
     const closeToasts = () => {
-      for (const card of [...cards()]) card.dispatch('mousedown', {});
+      for (const card of [...cards()])
+        card.querySelector('.notification-dismiss').dispatch('mousedown', {});
     };
 
     /* Start well above every threshold, so the flags begin re-armed. */
