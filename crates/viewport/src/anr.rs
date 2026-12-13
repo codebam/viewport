@@ -166,6 +166,21 @@ fn anr_waiting_on(sent: Result<(), PingError>) -> bool {
     }
 }
 
+/// Whether a window is in the set a round polls.
+///
+/// Only mapped windows are considered at all — a window that is not mapped is
+/// gone, and `detach_live_view` clears its tracking when it goes — and among
+/// mapped windows, only a shown and un-minimized one is asked about: a hidden
+/// or minimized window has nothing on screen to answer a dialog about, and
+/// waking its client every second to keep asking would be the lock-screen
+/// round's waste in miniature. The exclusion cuts both ways, which is the
+/// point below: a window that leaves the set while flagged or waiting is
+/// eased and dropped in [`anr_policy_off`]'s spirit (see `anr_tick`), not
+/// left for a round that will never reach it again.
+fn anr_in_round(view: &crate::views::View) -> bool {
+    view.mapped && view.visible && !view.minimized
+}
+
 /// Turn the policy off: forget every outstanding ping and hand back the
 /// windows whose dialog has to come down.
 ///
@@ -191,6 +206,40 @@ fn anr_ack(
 ) -> bool {
     pending.remove(&id);
     flagged.remove(&id).is_some()
+}
+
+/// The windows a round must ease and drop because they left the polled set:
+/// tracked in `pending` or `flagged`, but no longer in the round.
+///
+/// A flagged window the round never reaches again is worse than a stale
+/// ping: its grace never expires, so the dialog and its keyboard trap stay up
+/// over whatever the user is doing now, and `replay_anr` resurrects the card
+/// on every `view.query` for a window that may be days hidden. A pending ping
+/// left behind is the stale evidence `anr_policy_off` already refuses: shown
+/// again long after it was sent, it would flag the window the instant it
+/// comes back, for silence that happened while nobody was asking about it.
+/// Both are therefore resolved like the policy going off — the dialog taken
+/// down, the ping forgotten — and the window is asked afresh when it is shown
+/// again. Pure, so the set and its reasons can be exercised without a
+/// `ViewportState`: the caller passes the ids still in the round.
+///
+/// A window already gone from `views` entirely is `detach_live_view`'s to
+/// clear, and clears it there; this sweep is for windows that stayed and
+/// merely left the set.
+fn anr_left_round(
+    pending: &HashMap<u32, Instant>,
+    flagged: &HashMap<u32, Instant>,
+    in_round: &std::collections::HashSet<u32>,
+) -> Vec<u32> {
+    let mut left: Vec<u32> = pending
+        .keys()
+        .chain(flagged.keys())
+        .filter(|id| !in_round.contains(*id))
+        .copied()
+        .collect();
+    left.sort_unstable();
+    left.dedup();
+    left
 }
 
 impl ViewportState {
@@ -230,16 +279,37 @@ impl ViewportState {
         // `PingAlreadyPending`, and whichever window won that race would be
         // the only one ever flagged.
         let mut polls: Vec<(ShellClient, Vec<u32>)> = Vec::new();
+        let mut in_round: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for view in self.views.iter() {
-            if !(view.mapped && view.visible && !view.minimized) {
+            if !anr_in_round(view) {
                 continue;
             }
+            in_round.insert(view.id);
             let Some(client) = view.window.toplevel().map(|toplevel| toplevel.client()) else {
                 continue;
             };
             match polls.iter_mut().find(|(polled, _)| *polled == client) {
                 Some((_, ids)) => ids.push(view.id),
                 None => polls.push((client, vec![view.id])),
+            }
+        }
+
+        // Ease and drop whatever left the polled set — hidden, minimized, or
+        // X11 (no toplevel, so never polled) — while it was being watched.
+        // The rounds below only ever reach windows still in the set, so a
+        // flag left here would never see its grace expire: the dialog would
+        // stay up, holding the keyboard, over whatever the user is doing now,
+        // and `replay_anr` would raise it again on every `view.query`. A
+        // pending ping left here is the same stale evidence the disabled and
+        // locked rounds already drain: shown again long after it was sent, it
+        // would flag the window on sight. Resolved like the policy going off —
+        // dialog down, ping forgotten — and asked afresh when shown again.
+        // One `view.anr_resolved` per flagged window, none for a mere ping.
+        for id in anr_left_round(&self.anr_pending, &self.anr_flagged, &in_round) {
+            let was_flagged = anr_ack(&mut self.anr_pending, &mut self.anr_flagged, id);
+            if was_flagged {
+                tracing::debug!("view {id} left the ANR round: leaving it be");
+                self.notify(&Event::ViewAnrResolved { id });
             }
         }
 
@@ -340,12 +410,26 @@ impl ViewportState {
     /// is still flagged and still not answering, and the shell would otherwise
     /// never be asked about it again.
     ///
+    /// Only a window still in the round is replayed. A flagged window that has
+    /// since hidden or minimized is eased by the next round (see `anr_tick`),
+    /// but a `view.query` may beat that round to it — replaying it would raise
+    /// a dialog for a window with nothing on screen, the very trap the sweep
+    /// exists to take down. Such a replay is resolved instead, so a shell that
+    /// still has the card up (it started before the window hid) is told to take
+    /// it down rather than left believing it.
+    ///
     /// Sorted so a page replaying several dialogs gets them in a stable order.
     pub fn replay_anr(&mut self) {
         let mut flagged: Vec<u32> = self.anr_flagged.keys().copied().collect();
         flagged.sort_unstable();
         for id in flagged {
-            self.notify_anr(id);
+            let in_round = self.views.get(id).is_some_and(anr_in_round);
+            if in_round {
+                self.notify_anr(id);
+            } else if anr_ack(&mut self.anr_pending, &mut self.anr_flagged, id) {
+                tracing::debug!("view {id} left the ANR round: leaving it be");
+                self.notify(&Event::ViewAnrResolved { id });
+            }
         }
     }
 
@@ -863,6 +947,185 @@ mod tests {
         assert!(
             h.state.views.get(id).is_some(),
             "and the client was never force-quit"
+        );
+    }
+
+    /// The tracked windows that are no longer in the round: both a flagged
+    /// window and a merely-pending one, and only those.
+    ///
+    /// A flagged window left out is the finding: its grace never runs, because
+    /// the round that would ease it never reaches it again. A pending ping left
+    /// out is the same stale deadline the policy-off round already drops.
+    #[test]
+    fn tracked_windows_out_of_the_round_are_the_ones_to_ease() {
+        use std::collections::HashSet;
+
+        let now = Instant::now();
+        let pending = HashMap::from([(1, now), (2, now), (3, now)]);
+        let flagged = HashMap::from([(2, now), (4, now)]);
+
+        // 1 and 4 stayed in the round; 2 (both pending and flagged) and 3
+        // (pending only) left it.
+        let in_round: HashSet<u32> = [1, 4].into_iter().collect();
+        assert_eq!(
+            anr_left_round(&pending, &flagged, &in_round),
+            vec![2, 3],
+            "each tracked window out of the round, once, in a stable order"
+        );
+
+        // Nothing tracked, nothing to ease; everything in the round, likewise.
+        let empty_pending = HashMap::new();
+        let empty_flagged = HashMap::new();
+        assert!(anr_left_round(&empty_pending, &empty_flagged, &in_round).is_empty());
+        let all_in: HashSet<u32> = [1, 2, 3, 4].into_iter().collect();
+        assert!(anr_left_round(&pending, &flagged, &all_in).is_empty());
+    }
+
+    /// A flagged window that hides (or minimizes) before its grace is up is
+    /// eased by the very next round and dropped from the watch, and a pending
+    /// ping on a window that leaves the set is forgotten there too.
+    ///
+    /// Hidden, the round never evaluated it again: the flag sat past grace
+    /// forever, the shell kept a card that trapped the keyboard, and
+    /// `view.query` replayed it to every fresh page. The same for a stale
+    /// ping: reshown long after it was sent, it would flag the window on
+    /// sight for silence nobody had asked about since.
+    #[test]
+    fn a_flagged_window_that_leaves_the_round_is_eased_and_dropped() {
+        let mut h = crate::handlers::test_client::Harness::new("anr-leaves-round");
+        let (id, _surface, _xdg, _toplevel, _buffer) =
+            h.create_and_map(400, 300, "anr-leaves-round");
+        h.layout(id, 400, 300, false);
+        h.pump();
+
+        // Flagged, inside its grace: the dialog is up.
+        h.state.anr_flagged.insert(id, Instant::now());
+        // The shell hides the window (a workspace switch does the same), so
+        // it is out of the polled set while the dialog is still up.
+        h.state
+            .handle_request(viewport_ipc::Request::ViewVisible { id, visible: false });
+        h.state.anr_tick();
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "a flagged window out of the round must be eased, not left holding its dialog"
+        );
+        assert!(
+            !h.state.anr_pending.contains_key(&id),
+            "and dropped from the watch with the flag"
+        );
+
+        // Shown again, it is asked afresh — pinged, not flagged on sight for a
+        // past nobody asked about while it was away.
+        h.state
+            .handle_request(viewport_ipc::Request::ViewVisible { id, visible: true });
+        h.state.anr_tick();
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "a reshown window must not be flagged for silence while it was away"
+        );
+        assert!(
+            h.state.anr_pending.contains_key(&id),
+            "and it is asked again from a fresh ping"
+        );
+
+        // A pending ping is dropped the same way when its window leaves: the
+        // stale deadline must not flag it the moment it comes back.
+        h.state
+            .handle_request(viewport_ipc::Request::ViewVisible { id, visible: false });
+        h.state.anr_tick();
+        assert!(
+            !h.state.anr_pending.contains_key(&id),
+            "a pending ping must not survive leaving the round"
+        );
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "dropping a ping resolves no dialog that was never up"
+        );
+        h.state
+            .handle_request(viewport_ipc::Request::ViewVisible { id, visible: true });
+        h.state.anr_tick();
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "a reshown window must not be flagged for a stale ping"
+        );
+    }
+
+    /// `view.query` replaying a flagged window that has since left the round
+    /// must not resurrect its dialog: it is resolved in the reply instead, so
+    /// a fresh page never raises a card for a window with nothing on screen,
+    /// and a page that still has the card up is told to take it down.
+    ///
+    /// The query can beat the next ping round to the window, so the replay is
+    /// where the guard has to live as well as in the round itself.
+    #[test]
+    fn a_replay_never_raises_a_dialog_for_a_window_out_of_the_round() {
+        let mut h = crate::handlers::test_client::Harness::new("anr-replay-leaves");
+        let (id, _surface, _xdg, _toplevel, _buffer) =
+            h.create_and_map(400, 300, "anr-replay-leaves");
+        h.layout(id, 400, 300, false);
+        h.pump();
+
+        h.state.anr_flagged.insert(id, Instant::now());
+        h.state
+            .handle_request(viewport_ipc::Request::ViewVisible { id, visible: false });
+        // No ping round ran to ease it; the replay is the first to reach it.
+        h.state.replay_anr();
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "the replay must ease a flag whose window left the round, not raise it again"
+        );
+        assert!(
+            !h.state.anr_pending.contains_key(&id),
+            "and forget its ping with the flag"
+        );
+    }
+
+    /// The round only reaches windows still in the polled set, so easing the
+    /// ones that left has to happen in the round itself, through the same
+    /// helpers as the policy-off drain — a `ViewportState` cannot be built
+    /// here, and the wiring is pinned on the source as above. The replay
+    /// guard is pinned the same way, in `replay_anr`.
+    #[test]
+    fn the_round_and_the_replay_ease_what_left_the_polled_set() {
+        let source = include_str!("anr.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = production.find("pub fn anr_tick(").expect("anr_tick");
+        let rest = &production[start..];
+        let end = rest
+            .find("    /// Ask `id` whether it is alive")
+            .expect("the end of anr_tick");
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("anr_in_round("),
+            "the round must decide its polled set through `anr_in_round`"
+        );
+        assert!(
+            body.contains("anr_left_round("),
+            "the round must ease tracked windows that left the set through `anr_left_round`"
+        );
+        assert!(
+            body.contains("Event::ViewAnrResolved"),
+            "an eased window's dialog must be taken down on the page"
+        );
+        assert!(
+            !body.contains("visible && !view.minimized"),
+            "the polled-set test belongs to `anr_in_round`, not spelled inline"
+        );
+
+        let replay_start = production.find("pub fn replay_anr(").expect("replay_anr");
+        let replay_rest = &production[replay_start..];
+        let replay_end = replay_rest
+            .find("    /// Tell the shell a window has stopped responding")
+            .expect("the end of replay_anr");
+        let replay_body = &replay_rest[..replay_end];
+        assert!(
+            replay_body.contains("anr_in_round)"),
+            "the replay must not raise a dialog for a window out of the round"
+        );
+        assert!(
+            replay_body.contains("Event::ViewAnrResolved"),
+            "the replay resolves a flag whose window left the round"
         );
     }
 }
