@@ -80,6 +80,63 @@ pub(crate) fn paste_text(clipboard: &Clipboard) -> Option<String> {
         .or_else(|| clipboard.entries().first().map(|entry| entry.text.clone()))
 }
 
+/// What each of the session's selections offers, kept for the one audience
+/// that can arrive late.
+///
+/// Xwayland is told about a selection as it is made — that telling is the
+/// whole bridge — but it does not exist for the first moments of a session:
+/// the server is spawned at startup and reports Ready once it has connected,
+/// and a copy made in the meantime reaches `SelectionHandler::new_selection`
+/// with `xwm` still `None`. There is nobody to tell, the copy is never sent to
+/// the X server at all, and the X11 clipboard then answers nothing until
+/// something else is copied — for the user who copied a password out of a
+/// terminal at login, that is a paste which fails silently minutes later.
+///
+/// So the offer itself is recorded here, by every path that makes one, and
+/// made again to the window manager the moment it starts; see
+/// `ViewportState::announce_selection_to_xwayland`. Only the mime types: the
+/// bytes stay the source's, because both directions of a transfer are already
+/// routed for a copy that arrived while Xwayland was up.
+#[derive(Debug, Default)]
+pub(crate) struct Offers {
+    clipboard: Option<Vec<String>>,
+    primary: Option<Vec<String>>,
+}
+
+impl Offers {
+    /// Record what `ty` offers now; `None` is a selection given up.
+    pub(crate) fn record(&mut self, ty: SelectionTarget, mimes: Option<Vec<String>>) {
+        match ty {
+            SelectionTarget::Clipboard => self.clipboard = mimes,
+            SelectionTarget::Primary => self.primary = mimes,
+        }
+    }
+
+    /// What `ty` offers, or `None` if nothing is being offered there.
+    pub(crate) fn of(&self, ty: SelectionTarget) -> Option<&[String]> {
+        match ty {
+            SelectionTarget::Clipboard => self.clipboard.as_deref(),
+            SelectionTarget::Primary => self.primary.as_deref(),
+        }
+    }
+}
+
+/// Whether a selection held by `holder` may be re-offered to an Xwayland that
+/// has just started.
+///
+/// Everything the compositor can serve may: the history is in memory, and a
+/// Wayland client's source is still there to be asked for the bytes. A
+/// selection an X client owns may not, and not because of ownership etiquette:
+/// its bytes live in that client's own X connection, and the window manager
+/// that has just started has no X11 owner to fetch them from, so announcing
+/// them would promise an X paste that could not be answered. That case cannot
+/// arise on a first start — the X client needs a running Xwayland to have
+/// copied anything — and the answer is written down so a future restart of the
+/// server does not inherit the mistake.
+pub(crate) fn announceable(holder: Holder) -> bool {
+    holder != Holder::Xwayland
+}
+
 /// Selections: what is copied, and who owns what the compositor is offering.
 ///
 /// Two unrelated things set a server-side selection here — an X client, whose
@@ -120,8 +177,16 @@ impl SelectionHandler for ViewportState {
         // Ahead of the returns below: Xwayland is owed this for every
         // selection, whether or not it is the clipboard and whether or not
         // this end keeps a history of it.
+        //
+        // Recorded before the window manager is looked for, and recorded even
+        // when there is none to tell: Xwayland starts after the session does,
+        // and the first copy of a session usually gets there first. That is
+        // the copy this record exists for — `announce_selection_to_xwayland`
+        // says it again once the server is ready, rather than leaving the X11
+        // clipboard empty until something else is copied.
+        let mimes = source.as_ref().map(|source| source.mime_types());
+        self.selection_offers.record(ty, mimes.clone());
         if let Some(xwm) = self.xwm.as_mut() {
-            let mimes = source.as_ref().map(|source| source.mime_types());
             if let Err(e) = xwm.new_selection(ty, mimes) {
                 tracing::warn!("could not hand the selection to Xwayland: {e}");
             }
@@ -470,6 +535,85 @@ mod tests {
         assert!(
             body.contains("set_grab"),
             "and a drag that can start takes the grab, which is what a cancel releases"
+        );
+    }
+
+    /// The offer is kept as it is made, per target, because Xwayland may not
+    /// be running yet when the first copy of a session arrives — that record
+    /// is the whole of what a late-arriving server is told.
+    #[test]
+    fn the_offer_is_kept_per_target_for_a_late_xwayland() {
+        let mut offers = Offers::default();
+        assert_eq!(offers.of(SelectionTarget::Clipboard), None);
+        assert_eq!(offers.of(SelectionTarget::Primary), None);
+
+        offers.record(SelectionTarget::Clipboard, Some(mimes(&["text/plain"])));
+        assert_eq!(
+            offers.of(SelectionTarget::Clipboard),
+            Some(&mimes(&["text/plain"])[..])
+        );
+        assert_eq!(
+            offers.of(SelectionTarget::Primary),
+            None,
+            "the clipboard's copy says nothing about the primary selection"
+        );
+
+        offers.record(SelectionTarget::Primary, Some(mimes(&["UTF8_STRING"])));
+        assert_eq!(
+            offers.of(SelectionTarget::Primary),
+            Some(&mimes(&["UTF8_STRING"])[..])
+        );
+        assert_eq!(
+            offers.of(SelectionTarget::Clipboard),
+            Some(&mimes(&["text/plain"])[..]),
+            "and the other way round"
+        );
+
+        // A selection given up is not offered at all: a server told about a
+        // copy nobody is holding any more would answer an X paste with
+        // nothing.
+        offers.record(SelectionTarget::Clipboard, None);
+        assert_eq!(offers.of(SelectionTarget::Clipboard), None);
+        assert_eq!(
+            offers.of(SelectionTarget::Primary),
+            Some(&mimes(&["UTF8_STRING"])[..])
+        );
+    }
+
+    /// Only what the compositor can serve is said again to a new window
+    /// manager. A Wayland client's source and the history are both there to be
+    /// asked; an X client's selection is not, because its bytes live in the X
+    /// connection the fresh XWM has no owner on.
+    #[test]
+    fn only_the_offers_the_compositor_can_serve_are_said_again() {
+        assert!(announceable(Holder::Client));
+        assert!(announceable(Holder::History));
+        assert!(!announceable(Holder::Xwayland));
+    }
+
+    /// And the replay is actually made: the Xwayland `Ready` handler stores the
+    /// window manager and then announces what was recorded before it, which is
+    /// the call that turns the record into a pasteable X11 selection.
+    #[test]
+    fn xwayland_becoming_ready_replays_the_offer() {
+        let state = include_str!("../state.rs");
+        let start = state
+            .find("XWaylandEvent::Ready")
+            .expect("the Xwayland ready handler");
+        let end = state[start..]
+            .find("XWaylandEvent::Error")
+            .expect("the next arm of the same match");
+        let body = &state[start..start + end];
+
+        let stored = body
+            .find("state.xwm = Some(wm)")
+            .expect("the window manager is stored when the server is ready");
+        let announced = body
+            .find("announce_selection_to_xwayland()")
+            .expect("and the selection nobody could hear about yet is said again");
+        assert!(
+            stored < announced,
+            "the replay needs the window manager that was just stored"
         );
     }
 }

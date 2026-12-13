@@ -74,6 +74,14 @@ impl ViewportState {
         // can say so — and without it a paste out of the history reaches
         // Wayland clients and no X11 client at all, because as far as the X
         // side is concerned nobody ever took the clipboard.
+        //
+        // Recorded as well as announced, and recorded first: an entry picked
+        // before Xwayland is ready has no window manager to hear it, and is
+        // what `announce_selection_to_xwayland` says again once there is one.
+        self.selection_offers.record(
+            smithay::wayland::selection::SelectionTarget::Clipboard,
+            Some(mimes.clone()),
+        );
         if let Some(xwm) = self.xwm.as_mut() {
             if let Err(e) = xwm.new_selection(
                 smithay::wayland::selection::SelectionTarget::Clipboard,
