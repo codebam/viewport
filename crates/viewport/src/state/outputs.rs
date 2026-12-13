@@ -333,6 +333,16 @@ impl ViewportState {
             self.needs_render = true;
         }
         self.auto_hdr.remove(name);
+        // And the policy a client pinned on that panel. The per-head VRR mode
+        // is a statement about the display that was on the connector, not
+        // about the connector: the settings that legitimately outlive an
+        // unplug are the remembered geometry and the file/overlay entry, and
+        // the latter is re-applied when the head comes back. Left in this map,
+        // the mode was inherited by whatever panel arrived on the same name —
+        // the reload path that stops naming the key drops all three maps
+        // together (`config_apply`), so an unplug doing less than a reload is
+        // what kept one panel's policy on another panel's screen.
+        self.output_vrr.remove(name);
         self.output_vrr_wanted.remove(name);
         self.output_vrr_effective.remove(name);
         self.output_mirrors.remove(name);
@@ -1272,6 +1282,15 @@ mod output_mode_tests {
     /// vrr and configure maps but not the client controls, and both control
     /// maps used to be keyed by name. Reaped here is what makes a replugged
     /// head a fresh one as far as output-power and gamma clients are concerned.
+    ///
+    /// The per-head VRR policy belongs to the same list. It is a decision made
+    /// about the panel that was on the connector, not about the connector: the
+    /// memory that survives an unplug is the one the config file and the
+    /// settings overlay keep (`RememberedOutput` has no vrr field, and a file
+    /// entry is re-applied when the head arrives), so a policy left in
+    /// `output_vrr` after unplug is inherited by whichever panel comes up on
+    /// that name next. A reload that stops naming the key drops all three maps
+    /// together; an unplug has to do the same.
     #[test]
     fn head_removal_reaps_the_dead_heads_client_controls() {
         let source = include_str!("outputs.rs");
@@ -1281,7 +1300,7 @@ mod output_mode_tests {
             .expect("output_removed in outputs.rs");
         let rest = &source[start..];
         let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
-        let body = &rest[..end];
+        let body = strip_line_comments(&rest[..end]);
         assert!(
             body.contains("output_power_state.output_gone(name)"),
             "output_removed must drop the head's output-power control"
@@ -1289,6 +1308,16 @@ mod output_mode_tests {
         assert!(
             body.contains("gamma_state.output_gone(name)"),
             "output_removed must drop the head's gamma control"
+        );
+        assert!(
+            body.contains("self.output_vrr.remove(name)"),
+            "output_removed must drop the client-set VRR policy: a different \
+             panel on the same connector would otherwise inherit it"
+        );
+        assert!(
+            body.contains("self.output_vrr_wanted.remove(name)")
+                && body.contains("self.output_vrr_effective.remove(name)"),
+            "output_removed must drop the VRR bookkeeping for the name too"
         );
     }
 
@@ -1413,6 +1442,11 @@ mod output_mode_tests {
         assert!(
             !body.contains("output_gone"),
             "disabling an output must not tear down output-power or gamma client controls"
+        );
+        assert!(
+            !body.contains("self.output_vrr.remove("),
+            "disabling an output must keep the head's VRR policy: it is the same \
+             panel when the output is turned back on, unlike an unplug"
         );
     }
 
