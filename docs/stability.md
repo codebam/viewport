@@ -62,7 +62,8 @@ tolerance so it cannot quietly regress, and
 `view_capture_requires_an_explicit_boolean` pins the wrong-type refusal.
 
 The trust classes — the read-only queries any same-user client may ask
-(`view.query`, `clipboard.query`, `notification.list`, `output.query`),
+(`view.query`, `clipboard.query`, `notification.list`, `output.query`,
+`extensions.query`),
 the privileged requests held to the supervised shell and the compositor
 binary, the private events — are covered in the direction of looseness:
 a query may gain the right to be asked by anyone (as `output.query` did
