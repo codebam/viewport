@@ -756,10 +756,14 @@ fn bridge(
     let queue: Rc<std::cell::RefCell<EventQueue>> =
         Rc::new(std::cell::RefCell::new(EventQueue::with_default_limit()));
     let loaded = Rc::new(std::cell::Cell::new(false));
+    // The one drain pass, claimed across every commit and the callbacks that
+    // continue it — see `Drain`.
+    let drain: Rc<Drain> = Rc::new(Drain::default());
 
     {
         let queue = queue.clone();
         let loaded = loaded.clone();
+        let drain = drain.clone();
         view.connect_load_changed(move |view, event| match event {
             webkit6::LoadEvent::Committed => {
                 // Committed, not Finished: the document and its scripts exist
@@ -767,7 +771,7 @@ fn bridge(
                 // desktop's state back behind a slow image.
                 loaded.set(true);
                 let dropped = queue.borrow_mut().take_dropped();
-                drain_queue(view.clone(), &queue);
+                drain_queue(view.clone(), &queue, &drain);
                 // Said here rather than per drop: a busy desktop behind a page
                 // that never commits sheds hundreds of events a second, and
                 // each line would be the same line.
@@ -934,6 +938,50 @@ where
     true
 }
 
+/// Whether a drain pass is already handing queued events to the page, and
+/// whether a commit arrived while it was.
+///
+/// A pass is a chain of asynchronous deliveries — each step waits for the
+/// document to answer before handing over the next event — so between steps
+/// it exists only as a pending callback, and nothing about the queue says
+/// one is running. That is what lets a commit start a second, parallel pass
+/// unless the pass is claimed here instead: see `drain_queue`.
+///
+/// `again` remembers a commit that the claim turned away. Every ending of a
+/// pass goes through [`Drain::finish`], which hands it back: the pass
+/// restarts against the document that committed rather than leaving the
+/// backlog queued behind it while live events are handed over directly.
+/// Consumed by `finish`, so one remembered commit restarts one pass.
+#[derive(Default)]
+struct Drain {
+    /// A pass is between its first delivery and its ending.
+    active: std::cell::Cell<bool>,
+    /// A commit landed while `active` was set.
+    again: std::cell::Cell<bool>,
+}
+
+impl Drain {
+    /// Claim the pass for a new drain, answering whether it was claimed.
+    ///
+    /// A refusal records the commit in `again` for the running pass to
+    /// honour when it ends.
+    fn claim(&self) -> bool {
+        if self.active.replace(true) {
+            self.again.set(true);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// End the pass, answering whether a turned-away commit is waiting for
+    /// a new one to start.
+    fn finish(&self) -> bool {
+        self.active.set(false);
+        self.again.replace(false)
+    }
+}
+
 /// Hand the page the events that arrived before it could take them.
 ///
 /// One at a time, oldest first, and the next only once the page has reported
@@ -951,27 +999,65 @@ where
 /// Re-entering from the completion callback costs one stack frame per event
 /// only for a page that answers before returning, which WebKit never does.
 ///
-/// A commit that arrives while a delivery is still in flight starts a second
-/// pass. The two cannot hand out the same event — each `pop` takes it — and a
-/// refusal reported by the older pass puts its event back at the front of the
-/// queue, in arrival order, for the next pass to pick up.
-fn drain_queue<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>)
+/// A commit that arrives while a delivery is still in flight must not start
+/// a second pass. Two passes interleave freely, each popping the next event
+/// — so the document is handed the queue out of order — and each refusal
+/// requeues at the front, behind events the other pass already delivered:
+/// an older event lands behind a newer one, which is arrival order inverted
+/// rather than merely delayed. The [`Drain`] claim makes the one pass
+/// single-flight instead, and remembers the commit for the pass's own ending
+/// to honour — so the backlog is picked up against the document that
+/// committed, and only once the pass that was running has finished with the
+/// one it was handing to the document it displaced.
+fn drain_queue<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>, drain: &Rc<Drain>)
+where
+    P: Page + Clone + 'static,
+{
+    if !drain.claim() {
+        // A pass is already in flight. The commit is remembered in `again`;
+        // the ending of that pass restarts against this document.
+        return;
+    }
+    drain_step(page, queue, drain);
+}
+
+/// One step of the claimed pass: hand over the oldest queued event, or end
+/// the pass if there is none left.
+///
+/// Every ending — an empty queue, a refusal, a gate refusal — goes through
+/// [`Drain::finish`], which answers whether a commit was turned away while
+/// this pass ran. If one was, the pass restarts at once against the page
+/// that committed: `page` here is still the view, so the new document is
+/// the one receiving, and the events it is owed are taken oldest first
+/// rather than left queued behind live events handed over directly.
+fn drain_step<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>, drain: &Rc<Drain>)
 where
     P: Page + Clone + 'static,
 {
     let Some(json) = queue.borrow_mut().pop() else {
+        if drain.finish() {
+            drain_queue(page, queue, drain);
+        }
         return;
     };
     let undelivered = json.clone();
     let next_page = page.clone();
     let next_queue = queue.clone();
+    let next_drain = drain.clone();
     let attempted = page.deliver(
         &json,
         Box::new(move |result| match result {
-            Ok(()) => drain_queue(next_page, &next_queue),
+            Ok(()) => drain_step(next_page, &next_queue, &next_drain),
             Err(error) => {
                 tracing::warn!("the page refused a queued event: {error}");
                 next_queue.borrow_mut().requeue(undelivered);
+                if next_drain.finish() {
+                    // A commit arrived during this pass and the document that
+                    // refused the event is gone. Restarting now hands the
+                    // requeued event — it arrived first — to the document
+                    // that committed, ahead of everything queued behind it.
+                    drain_queue(next_page, &next_queue, &next_drain);
+                }
             }
         }),
     );
@@ -981,6 +1067,9 @@ where
         // the same reason, so it stays in arrival order for a page that comes
         // back inside the shell's origin.
         queue.borrow_mut().requeue(json);
+        if drain.finish() {
+            drain_queue(page, queue, drain);
+        }
     }
 }
 
@@ -1357,6 +1446,44 @@ mod tests {
         }
     }
 
+    /// A document that records what it is handed but does not answer until
+    /// the test tells it to — the way `evaluate_javascript` answers after
+    /// `deliver` has returned, which `Recording`'s immediate answer hides.
+    #[derive(Clone)]
+    struct Pending {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        callbacks: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Answerer>>>,
+    }
+
+    impl Pending {
+        fn new(seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> Self {
+            Self {
+                seen,
+                callbacks: std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::VecDeque::new(),
+                )),
+            }
+        }
+
+        /// Answer the oldest in-flight delivery.
+        fn answer_next(&self, answer: Answer) {
+            let done = self
+                .callbacks
+                .borrow_mut()
+                .pop_front()
+                .expect("a delivery in flight");
+            done(answer);
+        }
+    }
+
+    impl Page for Pending {
+        fn deliver(&self, json: &str, done: Answerer) -> bool {
+            self.seen.borrow_mut().push(json.to_string());
+            self.callbacks.borrow_mut().push_back(done);
+            true
+        }
+    }
+
     fn queued(events: &[&str]) -> std::rc::Rc<std::cell::RefCell<EventQueue>> {
         let queue = std::rc::Rc::new(std::cell::RefCell::new(EventQueue::new(8)));
         for event in events {
@@ -1384,7 +1511,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let page = Recording::new(seen.clone(), Answers::default());
 
-        drain_queue(page, &queue);
+        drain_queue(page, &queue, &Rc::new(Drain::default()));
 
         assert_eq!(
             *seen.borrow(),
@@ -1409,7 +1536,7 @@ mod tests {
             ])));
         let refusing = Recording::new(seen.clone(), answers);
 
-        drain_queue(refusing, &queue);
+        drain_queue(refusing, &queue, &Rc::new(Drain::default()));
 
         assert_eq!(*seen.borrow(), ["first", "second"]);
         assert_eq!(
@@ -1425,7 +1552,7 @@ mod tests {
 
         // The document that comes back takes them, in the order they arrived.
         let recovered = Recording::new(seen.clone(), Answers::default());
-        drain_queue(recovered, &queue);
+        drain_queue(recovered, &queue, &Rc::new(Drain::default()));
 
         assert_eq!(
             *seen.borrow(),
@@ -1442,11 +1569,61 @@ mod tests {
     fn a_document_outside_the_shell_origin_keeps_the_queue() {
         let queue = queued(&["first", "second"]);
 
-        drain_queue(OffOrigin, &queue);
+        drain_queue(OffOrigin, &queue, &Rc::new(Drain::default()));
 
         assert_eq!(queue.borrow().len(), 2);
         assert_eq!(queue.borrow_mut().take_dropped(), 0);
         assert_eq!(contents(&queue), ["first", "second"]);
+    }
+
+    /// A commit that arrives while the first pass is still waiting on the
+    /// document must not hand the next event to it in parallel: the older
+    /// pass would then have its refusal requeued behind an event the new
+    /// pass already delivered, inverting arrival order.
+    #[test]
+    fn a_second_commit_does_not_start_a_parallel_drain() {
+        let queue = queued(&["first", "second", "third"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pending = Pending::new(seen.clone());
+        let drain = std::rc::Rc::new(Drain::default());
+
+        // The first commit starts a drain; the document was handed "first"
+        // and has not answered yet.
+        drain_queue(pending.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first"]);
+
+        // A second commit (a reload whose first commit is this document again)
+        // used to start a parallel pass here, handing over "second" while
+        // "first" was still in flight.
+        drain_queue(pending.clone(), &queue, &drain);
+        assert_eq!(
+            *seen.borrow(),
+            ["first"],
+            "the second commit started a parallel delivery",
+        );
+
+        // The older pass is refused, and its event goes back. The commit that
+        // was turned away while it ran starts a fresh pass, which pops that
+        // first event again — to the same view, now carrying the document
+        // that committed, which is the one `pending` records for.
+        pending.answer_next(Err("the document went away".into()));
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "first"],
+            "the remembered commit restarts the pass, oldest first",
+        );
+
+        // It has not answered yet; when it does, the pass runs to the end of
+        // the queue in arrival order.
+        pending.answer_next(Ok(()));
+        pending.answer_next(Ok(()));
+        pending.answer_next(Ok(()));
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "first", "second", "third"],
+            "the resumed pass hands over the backlog in arrival order"
+        );
+        assert!(queue.borrow().is_empty());
     }
 
     #[test]
