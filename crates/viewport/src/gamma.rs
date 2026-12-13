@@ -47,7 +47,11 @@ pub struct Ramp {
 /// is refused rather than padded: a ramp that is half zeroes is a black screen,
 /// and a client that miscounted would have no way to tell what happened.
 pub fn split(bytes: &[u8], size: usize) -> Option<Ramp> {
-    if size == 0 || bytes.len() != size * 3 * 2 {
+    // `size` comes from the CRTC, but the multiplication is still checked: a
+    // wrapped length could match a short buffer in a release build, after
+    // which the slicing below reads past it.
+    let wanted = size.checked_mul(3)?.checked_mul(2)?;
+    if size == 0 || bytes.len() != wanted {
         return None;
     }
     let values: Vec<u16> = bytes
@@ -73,9 +77,12 @@ pub fn identity(size: usize) -> Ramp {
             if size <= 1 {
                 u16::MAX
             } else {
-                // Rounded through u32 rather than computed in u16, which would
-                // overflow at the top of the ramp and wrap to black.
-                ((i as u32 * u16::MAX as u32) / (size as u32 - 1)) as u16
+                // Rounded through u128 rather than computed in u16, which
+                // would overflow at the top of the ramp and wrap to black —
+                // and through u32, which wraps the same way past ~65k
+                // entries.
+                let top = u128::from(u16::MAX);
+                ((i as u128 * top) / (size as u128 - 1)) as u16
             }
         })
         .collect();
@@ -87,6 +94,20 @@ pub fn identity(size: usize) -> Ramp {
 }
 
 impl Ramp {
+    /// Whether this ramp carries no curve at all: every entry zero, or no
+    /// entries to begin with.
+    ///
+    /// Programming such a table literally is a black screen, and both a
+    /// client sending an all-zero ramp to say "put it back" and a profile
+    /// carrying an empty or all-zero calibration table mean exactly that:
+    /// there is no curve here for anyone to wear.
+    fn is_degenerate(&self) -> bool {
+        [self.red.iter(), self.green.iter(), self.blue.iter()]
+            .into_iter()
+            .flatten()
+            .all(|v| *v == 0)
+    }
+
     /// Apply this calibration after `client`'s ramp.
     ///
     /// Both are `size`-entry tables over the same input range. The client's
@@ -140,7 +161,19 @@ impl Ramp {
 /// it again through the identity would move every value by a float rounding
 /// step, and a client's ramp is the one thing here that should reach the
 /// hardware exactly as it was sent.
+///
+/// A degenerate table — all zeroes, or empty — is treated as absent rather
+/// than worn: programming it literally blacks the screen, which is not what
+/// either a client asking for a reset or a profile with no curve in it meant.
+/// A ramp with a single live entry anywhere is a curve, however dark, and is
+/// kept.
 pub fn effective_ramp(calibration: Option<&Ramp>, client: Option<&Ramp>, size: usize) -> Ramp {
+    // Degenerate tables are dropped before the match, so every arm below —
+    // composition included — sees only curves that mean something. Left in,
+    // an all-zero client ramp would compose to black over a calibration
+    // instead of falling back to it.
+    let calibration = calibration.filter(|ramp| !ramp.is_degenerate());
+    let client = client.filter(|ramp| !ramp.is_degenerate());
     match (calibration, client) {
         // The client's table is what is being mapped, so the result has the
         // client's length; fitted below if that is not this CRTC's.
@@ -771,6 +804,184 @@ mod tests {
         assert_eq!(scaled(&ramp, f64::NAN), ramp);
         assert_eq!(scaled(&ramp, f64::INFINITY), ramp);
         assert_eq!(scaled(&ramp, f64::NEG_INFINITY), ramp);
+    }
+
+    #[test]
+    fn a_client_that_sends_an_all_zero_ramp_resets_the_output() {
+        // An all-zero table is how a client says "put it back": programming
+        // it literally is a black screen, so the effective ramp treats it
+        // as no client at all and falls back to the identity. With a
+        // calibration present, the calibration is what remains.
+        let sent = split(&bytes_of(&[0, 0, 0, 0, 0, 0]), 2).expect("should split");
+        assert_eq!(effective_ramp(None, Some(&sent), 2), identity(2));
+
+        let calibration = Ramp {
+            red: vec![0, 1000],
+            green: vec![0, 1000],
+            blue: vec![0, 1000],
+        };
+        assert_eq!(
+            effective_ramp(Some(&calibration), Some(&sent), 2),
+            calibration
+        );
+    }
+
+    #[test]
+    fn an_all_zero_calibration_is_not_a_calibration() {
+        // A profile whose table is all zeroes carries no curve; wearing it
+        // would black the output, so it is treated as absent — and it does
+        // not flatten a real client ramp composed over it either.
+        let calibration = Ramp {
+            red: vec![0, 0],
+            green: vec![0, 0],
+            blue: vec![0, 0],
+        };
+        assert_eq!(effective_ramp(Some(&calibration), None, 2), identity(2));
+        let client = identity(2);
+        assert_eq!(effective_ramp(Some(&calibration), Some(&client), 2), client);
+    }
+
+    #[test]
+    fn an_empty_ramp_is_no_ramp_at_all() {
+        // No entries in any channel: there is no curve to wear, and sampling
+        // through an empty table yields zeroes — a black screen from an
+        // empty table. Treated as absent, like the all-zero ramp.
+        let empty = Ramp {
+            red: vec![],
+            green: vec![],
+            blue: vec![],
+        };
+        assert_eq!(effective_ramp(Some(&empty), None, 4), identity(4));
+        assert_eq!(effective_ramp(None, Some(&empty), 4), identity(4));
+        assert_eq!(effective_ramp(Some(&empty), Some(&empty), 4), identity(4));
+    }
+
+    #[test]
+    fn a_ramp_with_a_single_live_entry_is_not_a_reset() {
+        // The reset check spans every channel: one non-zero entry anywhere
+        // means this is a curve (a very dark one), not a reset signal, and
+        // a right-sized ramp reaches the hardware untouched.
+        let client = Ramp {
+            red: vec![0, 0],
+            green: vec![0, 0],
+            blue: vec![0, 7],
+        };
+        assert_eq!(effective_ramp(None, Some(&client), 2), client);
+    }
+
+    #[test]
+    fn a_huge_size_is_refused_rather_than_wrapping_the_length_check() {
+        // `size * 3 * 2` overflows for a hostile size; in a release build
+        // the wrapped length could match a short buffer, after which the
+        // slicing in `split` would panic. The multiplication is checked,
+        // and a size that does not fit is simply not a ramp.
+        assert!(split(&[], usize::MAX).is_none());
+        assert!(split(&bytes_of(&[0, 0, 0, 0, 0, 0]), usize::MAX / 2).is_none());
+    }
+
+    #[test]
+    fn a_huge_identity_ramp_neither_overflows_nor_wraps() {
+        // The top entry is `i * u16::MAX` in the numerator; in u32 that
+        // overflows past ~65k entries and wraps the top of the ramp back
+        // toward black. Computed in u64 the ramp still runs 0..=MAX.
+        let ramp = identity(100_000);
+        assert_eq!(ramp.red.len(), 100_000);
+        assert_eq!(ramp.red[0], 0);
+        assert_eq!(ramp.red[99_999], u16::MAX);
+        assert!(ramp.red.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn a_one_entry_ramp_splits_into_three_single_entries() {
+        let ramp = split(&bytes_of(&[10, 20, 30]), 1).expect("should split");
+        assert_eq!(ramp.red, vec![10]);
+        assert_eq!(ramp.green, vec![20]);
+        assert_eq!(ramp.blue, vec![30]);
+    }
+
+    #[test]
+    fn a_one_entry_calibration_and_client_compose_without_dividing_by_zero() {
+        // A single-entry table has no span to interpolate over: it is flat,
+        // and every output of composing through it is that one entry rather
+        // than a division by `size - 1`.
+        let calibration = Ramp {
+            red: vec![12345],
+            green: vec![54321],
+            blue: vec![999],
+        };
+        let composed = calibration.compose(&identity(4));
+        assert_eq!(composed.red, vec![12345; 4]);
+        assert_eq!(composed.green, vec![54321; 4]);
+
+        // Through the effective ramp at a one-entry LUT size, too.
+        assert_eq!(effective_ramp(Some(&calibration), None, 1).red, vec![12345]);
+
+        // And a one-entry client ramp fitted to a wider LUT repeats its
+        // single entry rather than reading past it.
+        let client = Ramp {
+            red: vec![777],
+            green: vec![777],
+            blue: vec![777],
+        };
+        let fitted_ramp = effective_ramp(None, Some(&client), 4);
+        assert_eq!(fitted_ramp.red, vec![777; 4]);
+        assert_eq!(fitted_ramp.blue, vec![777; 4]);
+    }
+
+    #[test]
+    fn a_zero_sized_output_has_no_ramp_entries() {
+        // A zero-length LUT is not a real output (output_gamma_size refuses
+        // it), but the ramp maths must not panic on it either: every path
+        // yields empty channels.
+        assert_eq!(identity(0).red.len(), 0);
+        let calibration = identity(4);
+        assert_eq!(effective_ramp(Some(&calibration), None, 0).red.len(), 0);
+        assert_eq!(effective_ramp(None, Some(&calibration), 0).red.len(), 0);
+        assert_eq!(effective_ramp(None, None, 0), identity(0));
+    }
+
+    #[test]
+    fn channels_of_different_lengths_are_resampled_channel_by_channel() {
+        // A ramp whose channels disagree about their length is hostile
+        // shape, not a reason to read past any of them: each channel is
+        // sampled on its own terms to the output's size, endpoints intact,
+        // and a one-entry channel repeats flat.
+        let client = Ramp {
+            red: vec![0, u16::MAX],
+            green: vec![0, 21845, 43690, u16::MAX],
+            blue: vec![9999],
+        };
+        let ramp = effective_ramp(None, Some(&client), 4);
+        assert_eq!(ramp.red, vec![0, 21845, 43690, u16::MAX]);
+        assert_eq!(ramp.green, vec![0, 21845, 43690, u16::MAX]);
+        assert_eq!(ramp.blue, vec![9999; 4]);
+    }
+
+    #[test]
+    fn a_short_client_ramp_is_resampled_not_truncated_to_its_own_length() {
+        // The mirror of the 1024-into-256 case: a two-entry client ramp on
+        // a four-entry LUT arrives at one entry per slot with its curve
+        // stretched, not handed over short (which the CRTC refuses) nor
+        // padded with zeroes (which bends the curve to black).
+        let client = Ramp {
+            red: vec![1000, 2000],
+            green: vec![1000, 2000],
+            blue: vec![1000, 2000],
+        };
+        let ramp = effective_ramp(None, Some(&client), 4);
+        assert_eq!(ramp.red, vec![1000, 1333, 1667, 2000]);
+    }
+
+    #[test]
+    fn scale_factors_outside_zero_to_one_are_clamped() {
+        // Brightening past full scale is a no-op rather than a wrap past
+        // u16::MAX, and a negative level is darkness clamped at zero, not
+        // a saturating cast of a negative product. Half scale rounds, it
+        // does not truncate.
+        let ramp = identity(2);
+        assert_eq!(scaled(&ramp, 2.0), ramp);
+        assert_eq!(scaled(&ramp, -1.0).red, vec![0, 0]);
+        assert_eq!(scaled(&ramp, 0.5).red, vec![0, 32768]);
     }
 
     /// The bug this guards needs two plugs of the same connector to reach: a
