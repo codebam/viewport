@@ -3078,12 +3078,15 @@ impl ViewportState {
     /// and an out-of-process commit feed one series — the same reason
     /// `shell_frames` is counted at both.
     ///
-    /// Gated exactly like `report_shell_rate`, because the clock read is per
-    /// frame rather than per second: a desktop nobody is measuring pays
-    /// nothing, and `tracing::enabled!` is the check that costs nothing to
-    /// ask.
+    /// Gated on `VIEWPORT_SHELL_RATE` and not on debug logging, because the
+    /// ring has exactly one reader: the `shell-pacing:` half of the line
+    /// `report_shell_rate` prints, which is the half that returns before the
+    /// window is computed when the variable is off. At DEBUG alone that early
+    /// return means the instants are written and never read, so a clock read
+    /// per shell frame would be paid for numbers nothing prints. The `frames/s`
+    /// line a DEBUG-only session gets is the counter, not this ring.
     pub fn note_shell_frame(&mut self) {
-        if !self.shell_rate_verbose && !tracing::enabled!(tracing::Level::DEBUG) {
+        if !self.shell_rate_verbose {
             return;
         }
         self.shell_pacing.record(std::time::Instant::now());
