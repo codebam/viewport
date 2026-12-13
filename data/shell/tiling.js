@@ -524,6 +524,19 @@ function moveContainer(container, direction) {
   const root = workspaces.get(ws);
   if (!root || container === root) return false;
 
+  /* A generated arrangement cannot be spliced: arrangeAll rebuilds the tree
+   * from window order on the relayout this move triggers, so the splice
+   * would be re-parented into the same order slot — or, where it also
+   * changed the order, re-read as a plain reorder of the neighbours it
+   * crossed. There the container trades places with the sibling next to it
+   * in the order, whole subtrees at a time, which is the container version
+   * of moveLeafInOrder. The rebuild replaces every generated frame, the
+   * selected one included, so spend the selection rather than leave it
+   * pointing at a frame that no longer exists. */
+  if (dynamicArrangementActive(ws)) {
+    return moveContainerInOrder(ws, container, direction);
+  }
+
   const parent = findParentOf(root, container);
   if (!parent) return false;
 
