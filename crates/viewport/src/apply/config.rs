@@ -754,10 +754,12 @@ pub(super) fn apply_config(
         Request::ConfigClipboardHistory { limit } => {
             if let Some(limit) = limit {
                 // `usize::MAX` disabled trimming for the session; a
-                // history is a list a person scrolls, so 10_000 is already
+                // history is a list a person scrolls, so 10 000 is already
                 // far past anyone's. Refused whole, like every other
-                // unbounded integer here.
-                if limit > 10_000 {
+                // unbounded integer here. The same ceiling `set_limit`
+                // applies, so the one in the configuration file cannot
+                // disagree with this one.
+                if limit > crate::clipboard::MAX_ENTRIES {
                     reject(state, "config.clipboard_history", &format!("limit {limit}"));
                     return Ok(());
                 }
@@ -766,7 +768,7 @@ pub(super) fn apply_config(
                 // zero empties the history rather than leaving them behind
                 // a setting that says it keeps nothing.
                 state.set_clipboard_limit(limit);
-                state.config.clipboard_history = Some(limit);
+                state.config.clipboard_history = Some(state.clipboard.limit());
                 state.settings_touched.insert(SettingKey::ClipboardHistory);
                 state.notify_config();
             }
