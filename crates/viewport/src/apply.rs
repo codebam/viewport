@@ -374,6 +374,11 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 active: !state.casts.is_empty(),
             });
             state.notify_views();
+            // The page that asked may not be the one the dialogs went to: a
+            // reload or a restarted shell process starts with no knowledge of
+            // a window that was flagged before it. The flag is the
+            // compositor's, so it replays it with the rest of the state.
+            state.replay_anr();
             state.ai_usage.replay();
         }
 
@@ -1673,6 +1678,35 @@ mod tests {
             arm.matches("state.needs_render = true;").count(),
             1,
             "the mark belongs to the change guard alone; anywhere else it is a frame no rule asked for"
+        );
+    }
+
+    /// `view.query` is the request a page makes when it loads, and the only
+    /// chance a reloaded shell — or a restarted shell process — has to learn
+    /// about a window flagged before it existed. The flag lives in the
+    /// compositor, so the reply has to carry it: without the replay the dialog
+    /// is gone for good while the window stays flagged, and the window is
+    /// never asked about again.
+    ///
+    /// The arm cannot be *run* here — `ViewportState` owns a `Display`, a
+    /// `LoopHandle` and a live `Space` — so its contract is pinned where it is
+    /// written. The behaviour is `tests/anr_dialog.rs`.
+    #[test]
+    fn view_query_replays_the_not_responding_dialogs() {
+        let source = include_str!("apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("Request::ViewQuery => {")
+            .expect("the ViewQuery arm in apply.rs");
+        let rest = &source[start..];
+        let end = rest
+            .find("Request::BackgroundFocus => {")
+            .expect("the end of the ViewQuery arm");
+        let arm = strip_line_comments(&rest[..end]);
+        assert!(
+            arm.contains("state.replay_anr();"),
+            "view.query must replay view.anr: a reloaded shell has no other way to \
+             learn of a dialog that is still up"
         );
     }
 }

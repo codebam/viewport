@@ -20,6 +20,11 @@
 // a browser's main thread can stall for longer than [`ANR_TIMEOUT`] and still
 // come back, and the ping it never answered stays pending at the client, so
 // its pong clears the flag however late it arrives.
+//
+// The flag is replayed on `view.query`, so a shell that reloads — or a shell
+// process that is restarted — is told about a dialog that was up before it
+// existed. Without that it is gone for good: nothing else asks the shell about
+// a window that is already flagged.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -106,9 +111,11 @@ fn anr_step(
 ///
 /// A ping that went out certainly is. So is one Smithay refused because the
 /// client still has an unanswered ping (`PingAlreadyPending`): that refusal is
-/// the same silence this watchdog exists for, and a client that never answers
-/// keeps the older ping pending for good — so without this, dropping the
-/// window on the refusal is what would stop it ever being asked about again.
+/// the same silence this watchdog exists for, and for a client that never
+/// answers it is the *only* answer a later attempt can get — Smithay frees the
+/// pending ping when the pong arrives, and a client that never pongs never
+/// frees it. Dropping the window there is what would stop it ever being asked
+/// about again: the shell's answer clears the flag, and nothing else asks.
 ///
 /// Kept as a pure decision so both outcomes — watched, and not watched — can
 /// be exercised without a `ViewportState`.
@@ -273,6 +280,25 @@ impl ViewportState {
         }
     }
 
+    /// Tell the shell about every window currently flagged, again.
+    ///
+    /// The flag lives here, not in the page, so a page that has just started —
+    /// a reload, or a shell process that was restarted — knows nothing about a
+    /// dialog that was up before it replaced the old one. `view.query` is how
+    /// such a page asks for the state it missed, and a flagged window replayed
+    /// with everything else is the only way that dialog comes back: the window
+    /// is still flagged and still not answering, and the shell would otherwise
+    /// never be asked about it again.
+    ///
+    /// Sorted so a page replaying several dialogs gets them in a stable order.
+    pub fn replay_anr(&mut self) {
+        let mut flagged: Vec<u32> = self.anr_flagged.iter().copied().collect();
+        flagged.sort_unstable();
+        for id in flagged {
+            self.notify_anr(id);
+        }
+    }
+
     /// Tell the shell a window has stopped responding, so it can ask whether
     /// to wait or force quit.
     fn notify_anr(&mut self, id: u32) {
@@ -381,7 +407,61 @@ mod tests {
         assert!(flagged.contains_key(&id));
         assert!(
             !pending.contains_key(&id),
-            "a flagged window is no longer waiting on its pong"
+            "the local deadline is dropped; Smithay still holds the ping it cannot beat"
+        );
+    }
+
+    /// A flag is not the end of the watch.
+    ///
+    /// The shell's answer clears the flag, and the next round wants to ping
+    /// again — but Smithay still holds the ping the client never answered and
+    /// refuses a second one. The refusal is the same silence, so the deadline
+    /// has to start on it: otherwise nothing is ever waited on, the window is
+    /// never flagged again, and the shell is never asked about it again.
+    #[test]
+    fn a_refused_ping_re_arms_the_watch_after_the_answer() {
+        use smithay::utils::Serial;
+
+        let id = 7;
+        let now = Instant::now();
+        // What a client that has not answered produces: every later attempt
+        // is refused because the ping Smithay holds is still outstanding.
+        let refused =
+            || anr_waiting_on(Err(PingError::PingAlreadyPending(Serial::from(7))));
+        assert!(refused(), "a refusal is silence, not an answer");
+
+        // The ladder, round by round: the shell said "wait", so the flag comes
+        // down with the dialog, and the refused ping re-arms the deadline.
+        let mut pending = HashMap::from([(id, now)]);
+        let mut flagged = HashMap::from([(id, now)]);
+        assert!(
+            anr_ack(&mut pending, &mut flagged, id),
+            "the shell's answer takes the dialog down"
+        );
+        assert_eq!(
+            anr_step(
+                flagged.get(&id).copied(),
+                pending.get(&id).copied(),
+                now,
+                ANR_TIMEOUT,
+                ANR_GRACE
+            ),
+            AnrStep::Ping
+        );
+        pending.remove(&id);
+        if refused() {
+            pending.insert(id, now);
+        }
+        assert_eq!(
+            anr_step(
+                flagged.get(&id).copied(),
+                pending.get(&id).copied(),
+                now + ANR_TIMEOUT,
+                ANR_TIMEOUT,
+                ANR_GRACE
+            ),
+            AnrStep::Flag,
+            "the window must be asked about again, not silently dropped"
         );
     }
 
@@ -588,6 +668,14 @@ mod tests {
         assert!(
             body.contains("anr_step("),
             "the ping round must decide through `anr_step`"
+        );
+        assert!(
+            body.contains("anr_waiting_on("),
+            "whether a window stays watched belongs to `anr_waiting_on`"
+        );
+        assert!(
+            !body.contains(".is_ok()"),
+            "a refused ping is not the end of the watch; only `anr_waiting_on` may judge it"
         );
         assert!(
             body.contains("anr_policy_off("),
