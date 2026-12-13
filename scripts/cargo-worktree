@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Run cargo with the target directory belonging to this checkout.
+#
+# Cargo hashes a workspace member's path relative to the workspace root, so the
+# same crate in two checkouts of the same commit graph gets the same unit hash
+# and writes the same file name (`viewport_shell_bridge-bc8e543b16ddcfee` for
+# its test binary). One shared target directory therefore holds a single file
+# for both checkouts, and cargo's mtime freshness check cannot tell which one
+# built it: the checkout whose sources are older than the file reports the
+# other checkout's build as fresh, runs it, and exits 0. A worker then reports
+# a green run of a branch it never compiled. docs/worktrees.md has the
+# measurement.
+#
+#   nix develop /path/to/main#rust --command \
+#       scripts/cargo-worktree test -p viewport-shell-bridge
+#
+# The target directory is this checkout's `target/`, which `.gitignore`
+# already covers. An inherited CARGO_TARGET_DIR outside this checkout is
+# refused rather than followed, because following it is the failure above.
+# CARGO_WORKTREE_ALLOW_SHARED=1 runs anyway.
+
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "cargo-worktree: not inside a git checkout" >&2
+    exit 2
+}
+root=$(realpath -m -- "$root")
+want=$root/target
+
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    got=$(realpath -m -- "$CARGO_TARGET_DIR")
+    case "$got" in
+        "$root" | "$root"/*) ;;
+        *)
+            if [ "${CARGO_WORKTREE_ALLOW_SHARED:-0}" != 1 ]; then
+                cat >&2 <<MSG
+cargo-worktree: CARGO_TARGET_DIR=$CARGO_TARGET_DIR is outside this checkout.
+Cargo gives one crate in two checkouts the same artifact name, so a shared
+target directory lets this checkout run and report another checkout's test
+binaries as its own (docs/worktrees.md). Refusing.
+
+  use this checkout's directory:  CARGO_TARGET_DIR=$want
+  or let this script set it:      unset CARGO_TARGET_DIR
+  or override deliberately:       CARGO_WORKTREE_ALLOW_SHARED=1
+MSG
+                exit 2
+            fi
+            ;;
+    esac
+fi
+
+export CARGO_TARGET_DIR="$want"
+exec cargo "$@"
