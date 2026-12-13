@@ -24,7 +24,11 @@
  * the last `config` event and the last `output.layout`, and a change is drawn
  * only once the compositor has echoed it back. A panel that drew what it had
  * just sent would show a value the compositor refused — a negative gap, a
- * wallpaper that is not there — as though it had been applied.
+ * wallpaper that is not there — as though it had been applied. What it does
+ * draw is its own refusal: a value the panel will not send stays in the box it
+ * was typed into, with the reason beside it and Save turned off, because the
+ * one thing worse than the old number coming back is the old number coming
+ * back without a word. See `settingsNumber` and `settingsWallpaper`.
  *
  * **A display change is provisional.** A mode the panel will drive but the
  * display will not, a scale that puts this very dialog off the edge, a
@@ -117,6 +121,19 @@ const SETTINGS_TRANSFORMS = [
  * machinery and state.js must not grow a settings-only binding; `null` when
  * no question is outstanding. */
 let settingsConfirmTimer = null;
+
+/* The boxes holding a value the panel will not send.
+ *
+ * A Set of the inputs themselves rather than of field names, because
+ * `renderSettings` rebuilds the whole dialog from every `config` and
+ * `output.layout` — a name would describe a box that no longer exists — and
+ * the thing that has to be marked is the box in front of somebody. What it is
+ * for is the Save button: writing a value the panel refused to apply is a
+ * settings file that disagrees with the screen.
+ *
+ * Emptied whenever the dialog is rebuilt, because what it is rebuilt from is
+ * what the compositor said, and every one of those values was accepted. */
+let settingsInvalidInputs = new Set();
 
 function toggleSettings() {
   if (settingsOpen) {
@@ -214,6 +231,130 @@ function settingsClearConfirmTimer() {
   }
 }
 
+/* Whether Save has to stay off: a display change still unanswered, or a field
+ * holding a value the panel has refused to send. */
+function settingsSaveBlocked() {
+  return settingsConfirming || settingsInvalidInputs.size > 0;
+}
+
+function settingsSaveTitle() {
+  if (settingsConfirming) return 'Answer the display question before saving';
+  if (settingsInvalidInputs.size > 0) {
+    return 'Fix the settings the panel has refused before saving';
+  }
+  return 'Write these settings down so they survive a restart';
+}
+
+/* Redraw the Save button on its own.
+ *
+ * A field is being typed into when this runs and `renderSettings` replaces
+ * every box it draws, so rebuilding the dialog to grey one button would take
+ * the caret out from under the person who is typing. The button is looked up
+ * rather than kept in a binding for the same reason: a reference taken at
+ * draw time goes stale on the next redraw. */
+function settingsRefreshSave() {
+  const save = settingsEl.querySelector('.settings-save');
+  if (!save) return;
+  save.disabled = settingsSaveBlocked();
+  save.title = settingsSaveTitle();
+}
+
+/* The line a refused value is explained on. Created with the box and attached
+ * only while it has something to say, so a panel nobody is arguing with
+ * carries no empty elements. */
+function settingsNotice() {
+  const notice = document.createElement('span');
+  notice.className = 'settings-invalid';
+  return notice;
+}
+
+/* Put the refusal under the row it belongs to.
+ *
+ * Not beside the box, in the row's value cell: that cell is `flex: none` and
+ * right-aligned, so a long reason — the wallpaper one is most of a sentence —
+ * runs off the dialog's edge and is clipped by its `overflow: hidden`. A line
+ * of its own under the row has the width of the section and wraps. */
+function settingsPlaceNotice(input, notice) {
+  const cell = input.parentElement;
+  const row = cell?.parentElement;
+  if (row?.parentElement) {
+    row.parentElement.insertBefore(notice, row.nextSibling);
+  } else if (cell) {
+    cell.append(notice);
+  }
+}
+
+/* Say why a box is holding something that will not be sent, or take the line
+ * away once it is not.
+ *
+ * The message sits under the row the box is in, which is where the eye already
+ * is, and it is the refusal: nothing goes out on the socket while it is
+ * showing. Escape puts the last applied value back and this takes the line
+ * away with it — see settingsNumber and settingsWallpaper. */
+function settingsMarkInvalid(input, notice, problem) {
+  if (problem === null) {
+    settingsInvalidInputs.delete(input);
+    input.removeAttribute('aria-invalid');
+    notice.remove();
+  } else {
+    settingsInvalidInputs.add(input);
+    input.setAttribute('aria-invalid', 'true');
+    notice.textContent = problem;
+    if (!notice.parentElement) settingsPlaceNotice(input, notice);
+  }
+  settingsRefreshSave();
+}
+
+/* Why a gap or a radius is not a number the panel will send, or null when it
+ * is.
+ *
+ * The bounds are the ones the box declares and the compositor enforces: a
+ * negative gap comes back as an `error` over a value the panel had already
+ * drawn, and the ceiling is the box's own sanity bound — a gap or a radius of
+ * a thousand pixels is already nonsense. Saying which bound was missed is the
+ * whole point of refusing here rather than quietly putting the old number
+ * back. */
+function settingsWholeNumberIssue(text) {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed === '') return 'Enter a whole number of pixels.';
+  /* Whole digits and nothing else: `12.5` is a real thing a browser's number
+     box will let somebody type, and reading it as 12 is the silent clamp this
+     whole path exists to stop. A sign is kept in the pattern so a negative
+     number can be told from a word. */
+  if (!/^-?\d+$/.test(trimmed)) return 'Enter a whole number of pixels.';
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return 'Enter a whole number of pixels.';
+  if (n < 0) return 'Cannot be negative.';
+  if (n > 1000) return 'Cannot be more than 1000.';
+  return null;
+}
+
+/* Why a wallpaper is not one the compositor can be given, or null.
+ *
+ * The shapes are the compositor's own (`looks_like_css` and `wallpaper_value`
+ * in `crates/viewport/src/config.rs`): a CSS colour — `#rrggbb`,
+ * `transparent`, or anything written `name(...)`, which covers `rgb()`, every
+ * `gradient()` and `url()` itself — a URL, or a path. The empty string is a
+ * real value and means "no wallpaper", so it is never refused.
+ *
+ * A bare word is refused rather than guessed at, which is the compositor's
+ * reading too: `black` is not a colour it accepts and it could equally be a
+ * relative path, and there is no telling the two apart. A value with
+ * whitespace in it is a path — `holiday (1).png` is a file somebody has. */
+function settingsWallpaperIssue(text) {
+  const value = String(text ?? '').trim();
+  if (value === '') return null;
+  if (value.startsWith('#')) return null;
+  if (value.toLowerCase() === 'transparent') return null;
+  if (/^[a-z][a-z-]*\([^)]*\)$/i.test(value)) return null;
+  if (value.includes('://')) return null;
+  if (value.startsWith('~') || value.includes('/') || value.includes('.')) {
+    return null;
+  }
+  if (/\s/.test(value)) return null;
+  return 'A colour has to be written as #rrggbb or rgb(…), not by name.';
+}
+
 /* The compositor said something changed. Redraw if anybody is looking.
  *
  * Called for both `config` and `output.layout`, because the panel is drawn
@@ -257,6 +398,11 @@ function settingsSaveFailed(message) {
 function renderSettings() {
   settingsEl.replaceChildren();
   settingsEl.hidden = false;
+  /* Nothing in the panel is invalid any more: it is being rebuilt from what
+     the compositor last said, and every one of those values was accepted.
+     Clearing here rather than in each field keeps a dialog that was rebuilt
+     under a half-typed bad number from coming back with Save still dead. */
+  settingsInvalidInputs.clear();
 
   /* Over the output being looked at, rather than centred across all of them —
      see renderClipboard's own comment for why 50%/50% is the wrong centre on a
@@ -315,14 +461,15 @@ function settingsHeader() {
      The compositor puts the monitors back on its own deadline unless Keep
      says they are visible, and an overlay that kept the mode nobody confirmed
      would bring the display back into it at the next start. Keep or Revert
-     answers the question first — see settingsPending(). */
-  save.disabled = settingsConfirming;
-  save.title = settingsConfirming
-    ? 'Answer the display question before saving'
-    : 'Write these settings down so they survive a restart';
+     answers the question first — see settingsPending().
+     A field the panel has refused blocks it for the same reason one step
+     earlier: a save that wrote a gap the desktop never applied is a settings
+     file that disagrees with the screen. */
+  save.disabled = settingsSaveBlocked();
+  save.title = settingsSaveTitle();
   save.addEventListener('click', (e) => {
     e.stopPropagation?.();
-    if (settingsConfirming) return;
+    if (settingsSaveBlocked()) return;
     /* Cleared here rather than left showing the last save's path: pressing
        Save twice should look like two saves, and a message that never changes
        is one nobody can tell arrived. */
@@ -466,7 +613,13 @@ function settingsChoice(options, current, onChange) {
  * Not on every keystroke: typing `12` over `8` passes through `1`, and a gap
  * of one pixel applied for as long as it takes to type the second digit is a
  * desktop that jumps while being configured. Escape puts the box back to what
- * the compositor last said, which is the way out of a half-typed number. */
+ * the compositor last said, which is the way out of a half-typed number.
+ *
+ * Validation is the other way round: it runs on every keystroke, because a
+ * box that only objected on the way out looked as though it had taken `-4`.
+ * While it is refusing, the reason is on a line beside the box, Save is off,
+ * and nothing is sent — the old behaviour put the previous number back in
+ * silence, which is a value somebody typed disappearing without a word. */
 function settingsNumber(value, onChange) {
   const input = document.createElement('input');
   input.type = 'number';
@@ -474,6 +627,10 @@ function settingsNumber(value, onChange) {
   input.min = '0';
   input.max = '1000';
   input.value = String(value);
+
+  const notice = settingsNotice();
+  const validate = () => settingsMarkInvalid(input, notice,
+    settingsWholeNumberIssue(input.value));
 
   /* One edit, one commit. `change` fires when the box loses the caret just
      as `blur` does, and `commit` compares against the value captured at
@@ -484,16 +641,15 @@ function settingsNumber(value, onChange) {
   let committed = false;
   const commit = () => {
     if (committed) return;
-    const n = Number.parseInt(String(input.value ?? ''), 10);
+    const n = Number(String(input.value ?? '').trim());
     /* A negative one is refused by the compositor, which would come back as an
        error over a value the panel had already drawn. Refusing it here as well
        means the box simply does not accept it. The ceiling is only a sanity
        bound: a gap or radius of a thousand pixels is already nonsense, and
        past it is a geometry the compositor would have to undo. */
-    if (!Number.isFinite(n) || n < 0 || n > 1000) {
-      input.value = String(value);
-      return;
-    }
+    const problem = settingsWholeNumberIssue(input.value);
+    settingsMarkInvalid(input, notice, problem);
+    if (problem !== null) return;
     committed = true;
     if (n !== value) onChange(n);
   };
@@ -513,8 +669,10 @@ function settingsNumber(value, onChange) {
       e.stopPropagation?.();
       committed = false;
       input.value = String(value);
+      settingsMarkInvalid(input, notice, null);
     }
   });
+  input.addEventListener('input', validate);
   input.addEventListener('change', commit);
   input.addEventListener('blur', commit);
   return input;
@@ -555,11 +713,22 @@ function settingsWallpaper() {
   input.value = typeof shellConfig.wallpaper === 'string'
     ? shellConfig.wallpaper : '';
 
+  const notice = settingsNotice();
+  const validate = () => settingsMarkInvalid(input, notice,
+    settingsWallpaperIssue(input.value));
+
   const commit = () => {
+    const problem = settingsWallpaperIssue(input.value);
+    settingsMarkInvalid(input, notice, problem);
+    /* Nothing goes out with a value the panel has just refused: the refusal
+       is the message beside the box, and sending it anyway would put a bare
+       word on the socket for the compositor to guess at. */
+    if (problem !== null) return;
     /* The empty string is a real value here and means "take it away", which is
        the only way back to the shell's own gradient. */
     send({ type: 'config.wallpaper', path: String(input.value ?? '').trim() });
   };
+  input.addEventListener('input', validate);
   input.addEventListener('keydown', (e) => {
     if (isRepeatKeydown(e)) return;
     if (isKeyChord(e, 'Enter')) {
@@ -571,6 +740,7 @@ function settingsWallpaper() {
       e.stopPropagation?.();
       input.value = typeof shellConfig.wallpaper === 'string'
         ? shellConfig.wallpaper : '';
+      settingsMarkInvalid(input, notice, null);
     }
   });
   section.append(settingsRow('Picture', input));

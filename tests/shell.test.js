@@ -110,7 +110,30 @@ class El {
       this.children.push(n);
     }
   }
-  remove_child(n) { this.children = this.children.filter((c) => c !== n); }
+  /* The neighbouring node in the parent, which the settings panel asks for
+     when it slides a refusal line in under the row it belongs to. `null` at
+     the end of a parent and for a node that is not attached, as in a real
+     document. */
+  get nextSibling() {
+    const siblings = this.parentElement?.children ?? [];
+    const at = siblings.indexOf(this);
+    return at === -1 ? null : (siblings[at + 1] ?? null);
+  }
+  insertBefore(node, reference) {
+    if (node.parentElement) node.parentElement.remove_child(node);
+    node.parentElement = this;
+    const at = reference ? this.children.indexOf(reference) : -1;
+    if (at === -1) this.children.push(node);
+    else this.children.splice(at, 0, node);
+  }
+  /* Detaching clears the child's own pointer back, the way a real DOM node's
+     `parentNode` goes null when it is taken out: code that removes an element
+     and later puts it back asks whether it is attached, and a stub that left
+     the old parent in place would answer yes for a node nothing can see. */
+  remove_child(n) {
+    this.children = this.children.filter((c) => c !== n);
+    if (n.parentElement === this) n.parentElement = null;
+  }
   replaceChildren(...nodes) {
     for (const c of this.children) c.parentElement = null;
     this.children = [];
@@ -10564,13 +10587,41 @@ if (mode === 'scrolling') {
   check('a committed number goes out as the setter it belongs to',
     sent.slice(before).some((m) => m.type === 'config.gaps' && m.inner === 20));
 
+  /* A value the panel will not send says so instead of going quietly back to
+     the old number. Nothing leaves the page while the line is showing, the
+     box keeps what was typed so the mistake stays visible, and Save is off —
+     a save that wrote a gap the desktop never applied is a settings file that
+     disagrees with the screen. */
   before = sent.length;
   const negative = controls('Corner radius')[0];
   negative.value = '-4';
   (negative.listeners.change ?? []).forEach((fn) => fn({}));
+  const refusal = dialog().querySelector('.settings-invalid');
   check('a negative one is refused in the box rather than by the compositor',
-    !sent.slice(before).some((m) => m.type === 'config.border') &&
-      negative.value === '9');
+    !sent.slice(before).some((m) => m.type === 'config.border'));
+  check('the refused value stays in the box so the mistake is visible',
+    negative.value === '-4');
+  const radiusRow = all(dialog(), 'settings-row')
+    .find((r) => r.children[0]?.textContent === 'Corner radius');
+  check('and the reason is drawn under the row it belongs to',
+    refusal?.textContent === 'Cannot be negative.' &&
+      radiusRow?.nextSibling === refusal);
+  check('the box is marked invalid for anything reading the page',
+    negative.getAttribute('aria-invalid') === 'true');
+  check('and Save cannot write a value the panel refused',
+    dialog().querySelector('.settings-save').disabled === true);
+
+  /* Escape is the way out: it puts the last applied value back and takes the
+     refusal with it, so the panel is saveable again. */
+  (negative.listeners.keydown ?? []).forEach((fn) =>
+    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
+  check('Escape restores the last applied value',
+    negative.value === '9');
+  check('and the refusal goes with it',
+    dialog().querySelector('.settings-invalid') === null &&
+      negative.getAttribute('aria-invalid') === null);
+  check('so Save is offered again',
+    dialog().querySelector('.settings-save').disabled === false);
 
   before = sent.length;
   click(all(dialog(), 'settings-option').find((o) => o.textContent === 'fit'));
@@ -10744,6 +10795,196 @@ if (mode === 'scrolling') {
      reload cannot silently reset a value — and the stylesheet section further
      down checks what `shell.css` itself declares, which is only visible with
      nothing overriding it. */
+  for (const property of ['--gap', '--gap-outer', '--window-radius',
+    '--window-border']) {
+    document.documentElement.style.removeProperty(property);
+  }
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    gaps: { smart: false }, border: { smart: false } });
+  emit({ type: 'output.layout', outputs: [
+    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true },
+  ] });
+}
+
+/* --- settings fields: a refused value is shown, not silently replaced ----
+ *
+ * The panel sends a value only once it has been committed, but it has to say
+ * something about a value it will not send *before* that — a box that took
+ * `-4` and only put the old number back when the caret left it looked as
+ * though it had accepted one. These check the three halves of that promise:
+ * the reason is drawn while it is being typed, Save is off while it stands,
+ * and Escape is the way back to the value the compositor last applied.
+ *
+ * Checked through the drawn panel rather than through the validators, because
+ * what this feature is for is what somebody looking at the dialog sees, and
+ * the DOM here is stubbed just far enough to answer that.
+ * --------------------------------------------------------------------- */
+
+{
+  const all = (root, cls) => {
+    const found = [];
+    const stack = [...root.children];
+    while (stack.length) {
+      const el = stack.shift();
+      if (el._classes.has(cls)) found.push(el);
+      stack.push(...el.children);
+    }
+    return found;
+  };
+  const dialog = () => globalThis.__shell.settingsEl.children[0];
+  const row = (label) => all(dialog(), 'settings-row')
+    .find((candidate) => candidate.children[0]?.textContent === label);
+  const field = (label) => row(label)?.children[1]?.children[0];
+  /* The refusal line, which exists only while there is something to refuse
+     and is drawn directly under the row it belongs to. */
+  const notice = (label) => {
+    const line = row(label)?.nextSibling;
+    return line?._classes.has('settings-invalid') ? line : undefined;
+  };
+  const save = () => dialog().querySelector('.settings-save');
+  const type = (input, value) => { input.value = value; input.dispatch('input'); };
+  const key = (input, name) => (input.listeners.keydown ?? []).forEach((fn) =>
+    fn({ key: name, preventDefault() {}, stopPropagation() {} }));
+  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
+    fn({ preventDefault() {}, stopPropagation() {} }));
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    gaps: { inner: 8, outer: 2, smart: false },
+    border: { radius: 6, width: 2, smart: false },
+    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  check('the settings panel opens with nothing refused',
+    save().disabled === false && dialog().querySelector('.settings-invalid') === null);
+
+  /* Typed, not committed. This is the half that did not exist: the old commit
+     put the previous number back and said nothing, so the value somebody
+     typed simply vanished. */
+  let before = sent.length;
+  const inner = field('Between windows');
+  type(inner, '4000');
+  check('an out-of-range gap says which bound it missed',
+    notice('Between windows')?.textContent === 'Cannot be more than 1000.');
+  check('nothing is sent while it is out of range',
+    !sent.slice(before).some((m) => m.type === 'config.gaps'));
+  check('and Save will not write a setting the desktop is not running',
+    save().disabled === true);
+  check('the button says which kind of thing it wants',
+    save().title === 'Fix the settings the panel has refused before saving');
+
+  /* Typing over it is how it is fixed, and that has to take the line away
+     without the panel being rebuilt under the caret. */
+  type(inner, '24');
+  check('a value back in range takes the message away',
+    notice('Between windows') === undefined);
+  check('and Save is offered again', save().disabled === false);
+
+  /* A fraction of a pixel is refused rather than read as its whole part:
+     12.5 used to become 12 and go out, which is the same quiet substitution
+     by another route. */
+  before = sent.length;
+  type(inner, '12.5');
+  check('a fractional number is refused rather than truncated',
+    notice('Between windows')?.textContent ===
+      'Enter a whole number of pixels.');
+  (inner.listeners.change ?? []).forEach((fn) => fn({}));
+  check('and it does not commit its whole part',
+    !sent.slice(before).some((m) => m.type === 'config.gaps'));
+
+  /* Two fields at once: the gate stays shut until the last of them is fixed,
+     so one escape does not carry a second mistake into a settings file. */
+  type(inner, '');
+  type(field('Thickness'), '-1');
+  check('an empty box is refused rather than read as zero',
+    notice('Between windows')?.textContent ===
+      'Enter a whole number of pixels.');
+  check('and a second field is refused on its own terms',
+    notice('Thickness')?.textContent === 'Cannot be negative.');
+  check('Save stays off while any of them is refused',
+    save().disabled === true);
+  type(inner, '8');
+  check('fixing one of two leaves Save off', save().disabled === true);
+  type(field('Thickness'), '2');
+  check('and fixing the second opens it', save().disabled === false);
+
+  /* The guard is on the action as well as the drawing: a click that somehow
+     reaches the handler must not write the refused fields. */
+  type(inner, '-4');
+  before = sent.length;
+  click(save());
+  check('Save cannot be pressed into writing a refused value',
+    !sent.slice(before).some((m) => m.type === 'config.save'));
+  key(inner, 'Escape');
+  check('and Escape is still the way back to what is applied',
+    inner.value === '8' && save().disabled === false &&
+      notice('Between windows') === undefined);
+
+  /* The wallpaper is the other free-text field. Its shapes are the
+     compositor's own: a path, a URL, or a CSS value. A colour by name is the
+     one everybody gets wrong and the compositor refuses it, so it is refused
+     here rather than sent and turned down over the socket. */
+  const picture = field('Picture');
+  before = sent.length;
+  type(picture, 'black');
+  check('a colour by name is refused as it is typed',
+    notice('Picture')?.textContent ===
+      'A colour has to be written as #rrggbb or rgb(…), not by name.');
+  check('and Save waits for a wallpaper that means something',
+    save().disabled === true);
+  check('the reason is drawn under the picture row, not beside the box',
+    row('Picture').nextSibling === notice('Picture'));
+  key(picture, 'Enter');
+  check('Enter does not send a refused wallpaper',
+    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
+
+  /* Every shape the compositor accepts, each taken straight back out of the
+     refusal — the empty string included, because it is how a picture is taken
+     away. */
+  for (const value of ['#1a1b26', 'transparent', 'rgb(1,2,3)',
+    'linear-gradient(#1a1b26, #24283b)', 'url(/pic/wall.png)',
+    'file:///pic/w.png', '~/Pictures/w.png', '/pic/w.png',
+    'holiday (1).png', '']) {
+    type(picture, value);
+    check(`"${value}" is a wallpaper the compositor can be given`,
+      notice('Picture') === undefined && save().disabled === false);
+  }
+
+  type(picture, '~/Pictures/next.png');
+  before = sent.length;
+  key(picture, 'Enter');
+  check('a wallpaper that means something goes out on Enter',
+    sent.slice(before).find((m) => m.type === 'config.wallpaper')?.path
+      === '~/Pictures/next.png');
+
+  type(picture, 'black');
+  key(picture, 'Escape');
+  check('Escape puts the applied wallpaper back and takes the line with it',
+    picture.value === 'file:///pic/w.png' &&
+      notice('Picture') === undefined && save().disabled === false);
+
+  /* A redraw is built from what the compositor said, and every one of those
+     values was accepted — so it cannot leave a dead Save behind, and it does
+     not have to remember an argument about a box it has just replaced. */
+  type(field('Between windows'), '9999');
+  check('a refused gap is showing before the redraw',
+    save().disabled === true);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    gaps: { inner: 8, outer: 2, smart: false },
+    border: { radius: 6, width: 2, smart: false },
+    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
+  check('a redraw from the compositor drops the refusal with the box',
+    dialog().querySelector('.settings-invalid') === null &&
+      save().disabled === false);
+
+  (documentListeners.keydown ?? []).forEach((fn) =>
+    fn({ key: 'Escape', preventDefault() {} }));
+  check('and the panel still closes on Escape from anywhere else',
+    globalThis.__shell.settingsEl.hidden === true);
+
+  /* Put the desktop back the way the sections after this one expect it, the
+     same way the panel block above does: the gaps this block set are removed
+     by hand because no config message can remove one. */
   for (const property of ['--gap', '--gap-outer', '--window-radius',
     '--window-border']) {
     document.documentElement.style.removeProperty(property);
