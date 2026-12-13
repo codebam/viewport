@@ -722,10 +722,30 @@ fn read_snapshot(
         return NetworkSnapshot::default();
     };
 
+    // `available` is the answer to "did NetworkManager answer", so nothing
+    // is filled in until a read has. Building a proxy is local — it
+    // introspects nothing and talks to nobody — and the reads below were
+    // `unwrap_or(false)`/`unwrap_or(0)`, so a daemon that accepted the
+    // connection and then wedged drew as a radio switched off: the picker
+    // said "Wi-Fi is switched off" behind an On switch, offering to turn
+    // on a radio whose state was never learned. An unanswered read is the
+    // snapshot with nothing in it, which the picker already says the
+    // honest thing about.
+    let (Ok(enabled), Ok(state)) = (
+        manager.property::<bool>("WirelessEnabled"),
+        manager.property::<u32>("State"),
+    ) else {
+        tracing::debug!("network: NetworkManager did not answer");
+        return NetworkSnapshot {
+            error,
+            ..NetworkSnapshot::default()
+        };
+    };
+
     let mut snapshot = NetworkSnapshot {
         available: true,
-        enabled: manager.property::<bool>("WirelessEnabled").unwrap_or(false),
-        state: match manager.property::<u32>("State").unwrap_or(0) {
+        enabled,
+        state: match state {
             STATE_CONNECTED_LOCAL..=STATE_CONNECTED_GLOBAL => "connected",
             STATE_CONNECTING => "connecting",
             0 => "unknown",
@@ -736,7 +756,17 @@ fn read_snapshot(
         ..NetworkSnapshot::default()
     };
 
-    let devices: Vec<zbus::OwnedObjectPath> = manager.property("Devices").unwrap_or_default();
+    // The device list is the other answer a snapshot is drawn from, and a
+    // failure here is again an unanswered question rather than a machine
+    // with no radio: reporting `wireless: false` would have the picker say
+    // "No wireless device" about one it never asked.
+    let Ok(devices) = manager.property::<Vec<zbus::OwnedObjectPath>>("Devices") else {
+        tracing::debug!("network: NetworkManager did not answer its device list");
+        return NetworkSnapshot {
+            error: snapshot.error.clone(),
+            ..NetworkSnapshot::default()
+        };
+    };
     known_networks(connection, cache);
 
     for path in &devices {
@@ -1307,6 +1337,7 @@ fn as_bytes(value: &zbus::OwnedVariant) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead as _;
 
     /// The strongest thing an access point offers, not the first bit set.
     ///
@@ -1862,5 +1893,182 @@ mod tests {
             take_refresh(true),
             "a picker up means the queued refresh is read"
         );
+    }
+
+    /// A message bus of this test's own, killed on drop.
+    ///
+    /// The manager is reached over D-Bus and nothing here fakes that: the
+    /// read path is the thing under test, so it is given a real bus with
+    /// either no NetworkManager on it or a stand-in that answers. `dbus-daemon`
+    /// is not on every machine the tests run on, so the two tests below skip
+    /// loudly where it is missing, the way `tests/global_shortcuts.rs` does.
+    struct Bus {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Bus {
+        fn start() -> Option<Self> {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take().expect("piped");
+            let mut address = String::new();
+            if std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .is_err()
+                || address.trim().is_empty()
+            {
+                let _ = child.kill();
+                return None;
+            }
+            Some(Self {
+                child,
+                address: address.trim().to_owned(),
+            })
+        }
+
+        fn connect(&self) -> crate::dbus::sync::Connection {
+            crate::dbus::sync::block_on(async {
+                crate::dbus::sync::connection::Builder::address(self.address.as_str())
+                    .build()
+                    .await
+                    .expect("connecting to the test bus")
+            })
+        }
+    }
+
+    /// A worker reading the given bus, as the compositor's own would.
+    fn worker_on(bus: &Bus) -> Worker {
+        let (events, _inbox) = smithay::reexports::calloop::channel::channel();
+        Worker::new(bus.connect(), events)
+    }
+
+    /// Put `manager` on the bus under NetworkManager's name, where the worker
+    /// above will find it. The connection is returned because it *is* the
+    /// daemon: dropped, it takes the name and the object with it.
+    fn serve(bus: &Bus, manager: StandIn) -> crate::dbus::sync::Connection {
+        let server = bus.connect();
+        crate::dbus::sync::block_on(async {
+            server
+                .object_server()
+                .at(MANAGER_PATH, manager)
+                .await
+                .expect("serving the stand-in manager");
+            server
+                .request_name(NM)
+                .await
+                .expect("taking NetworkManager's bus name");
+        });
+        server
+    }
+
+    /// A stand-in daemon: the manager's two state properties and an empty
+    /// device list, which is all `read` asks a manager for before it starts
+    /// on the devices themselves.
+    struct StandIn {
+        enabled: bool,
+        state: u32,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+    impl StandIn {
+        #[zbus(property)]
+        fn wireless_enabled(&self) -> bool {
+            self.enabled
+        }
+
+        #[zbus(property)]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property)]
+        fn devices(&self) -> Vec<zbus::OwnedObjectPath> {
+            Vec::new()
+        }
+    }
+
+    /// A daemon that accepts the connection and answers nothing is *not* a
+    /// radio that is switched off.
+    ///
+    /// Every failed read used to be `unwrap_or(false)`/`unwrap_or(0)`, and
+    /// `available` was asserted before any read at all, so a wedged
+    /// NetworkManager drew as "Wi-Fi is switched off" behind an On switch: an
+    /// offer to switch on a radio whose state had never been learned. The
+    /// honest answer is the one the picker already has a word for — nobody to
+    /// ask.
+    #[test]
+    fn a_manager_that_does_not_answer_is_not_available() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        // Nothing has taken `org.freedesktop.NetworkManager`, so every read
+        // this worker makes fails — the wedged daemon without the wedging.
+        let snapshot = worker_on(&bus).read();
+        assert!(
+            !snapshot.available,
+            "a manager that did not answer must not be reported as available: {snapshot:?}"
+        );
+        assert!(
+            !snapshot.enabled,
+            "the radio's state was never learned, so it cannot be reported as off"
+        );
+        assert_eq!(snapshot.state, "", "no state was read, so none is reported");
+        assert!(!snapshot.wireless && snapshot.access_points.is_empty());
+    }
+
+    /// And a manager that does answer is available, with what it said — the
+    /// half that would be broken by simply never setting the flag. Both
+    /// answers are checked, because "the radio is off" and "nobody answered"
+    /// are the two things this file must not confuse.
+    #[test]
+    fn a_manager_that_answers_is_available_and_reports_what_it_said() {
+        let Some(on) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let _on = serve(
+            &on,
+            StandIn {
+                enabled: true,
+                state: STATE_CONNECTED_GLOBAL,
+            },
+        );
+        let snapshot = worker_on(&on).read();
+        assert!(snapshot.available, "a manager that answered is available");
+        assert!(snapshot.enabled, "`WirelessEnabled` answered true");
+        assert_eq!(snapshot.state, "connected", "`State` was read, not assumed");
+
+        // The same daemon answering that the radio is off is still an answer:
+        // a picker that showed this as "not running" would be no better than
+        // one that showed a wedged daemon as switched off.
+        let Some(off) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let _off = serve(
+            &off,
+            StandIn {
+                enabled: false,
+                // `NM_DEVICE_STATE`-independent: 20 is `NM_STATE_DISCONNECTED`.
+                state: 20,
+            },
+        );
+        let snapshot = worker_on(&off).read();
+        assert!(snapshot.available, "answering false is still answering");
+        assert!(!snapshot.enabled, "`WirelessEnabled` answered false");
+        assert_eq!(snapshot.state, "disconnected");
     }
 }
