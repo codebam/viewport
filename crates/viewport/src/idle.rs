@@ -113,7 +113,12 @@ pub struct Actions {
 /// How long since the last input, and what has already fired.
 #[derive(Debug)]
 pub struct Idle {
-    pub since: Instant,
+    /// The anchor every deadline is measured from.
+    ///
+    /// Not public: `idle_tick` reads the quiet time through [`Self::elapsed`],
+    /// so the one conversion from an anchor to an elapsed stretch lives next
+    /// to the deadlines that read it rather than in the event loop.
+    since: Instant,
     locked: bool,
     blanked: bool,
     /// Whether the chord that asked for this blank is still on its way up.
@@ -165,6 +170,16 @@ impl Idle {
     /// firing on the next tick off a `since` nobody chose.
     pub fn rearm(&mut self) {
         self.since = Instant::now();
+    }
+
+    /// How long the desk has been quiet — what a tick is measured against.
+    ///
+    /// The idle tick feeds this straight to [`Self::tick`], so a re-arm and a
+    /// deadline are read off the same anchor and cannot disagree. The tests
+    /// move that anchor instead of sleeping, which is the only way to stand
+    /// in for an hour of quiet.
+    pub fn elapsed(&self) -> Duration {
+        self.since.elapsed()
     }
 
     /// Input arrived, so both deadlines start again.
@@ -238,8 +253,28 @@ impl Idle {
         self.pending_lock = false;
     }
 
+    /// Take or drop a hold on idle, and restart the clock on either edge.
+    ///
+    /// The re-arm is the whole reason this is not a setter. Taking the hold
+    /// cancels a deadline that was about to pass, and letting it go starts
+    /// the countdown again from the release rather than from whenever the
+    /// hold went up — a film that ran for two hours must not lock the session
+    /// the second it stops.
+    ///
+    /// Both edges, and not only `tick` while the hold stands, because a hold
+    /// taken and released between two ticks would otherwise never be seen:
+    /// the flags match again by the time the next tick looks, and it fires off
+    /// the `since` nobody chose.
+    ///
+    /// Only a change re-arms. `refresh_idle_inhibit` reports the same answer
+    /// once a tick, and a clock restarted on every one of those would keep
+    /// the deadlines from ever running.
     pub fn set_inhibited(&mut self, inhibited: bool) {
+        if self.inhibited == inhibited {
+            return;
+        }
         self.inhibited = inhibited;
+        self.since = Instant::now();
     }
 
     /// Whether the last refresh found something holding idle off.
@@ -275,10 +310,11 @@ impl Idle {
     /// Each fires once per idle period; `activity` is what re-arms them.
     pub fn tick(&mut self, settings: &Settings, elapsed: Duration) -> Actions {
         if self.inhibited {
-            // An inhibitor counts as activity, so the countdown starts again
-            // from when it is released rather than firing the instant it is
-            // (`src/idle.c:124`).
-            self.since = Instant::now();
+            // Nothing fires under a hold, and nothing is re-anchored here
+            // either: that belongs to the hold's own edges (`set_inhibited`),
+            // which is the only place that sees a hold taken and dropped
+            // between two ticks. Re-anchoring on every tick would instead
+            // count from whichever tick the hold happened to stand through.
             return Actions::default();
         }
 
@@ -330,6 +366,15 @@ mod tests {
             dim_floor: floor,
             ..Settings::default()
         }
+    }
+
+    /// Stand in for a stretch of quiet without sleeping.
+    ///
+    /// Every deadline is measured from the anchor, so moving the anchor back
+    /// is exactly what the passing of that time does to it — and unlike a
+    /// sleep it does not make the suite slow.
+    fn quiet_for(idle: &mut Idle, secs: u64) {
+        idle.since = Instant::now() - Duration::from_secs(secs);
     }
 
     #[test]
@@ -631,7 +676,7 @@ mod tests {
         idle.rearm();
         assert!(idle.blanked(), "a re-armed desk stays blanked");
         assert!(
-            idle.since.elapsed() < Duration::from_secs(1),
+            idle.elapsed() < Duration::from_secs(1),
             "the deadlines are measured from the re-arm, not the last input"
         );
     }
@@ -721,5 +766,223 @@ mod tests {
             !body.contains("idle.activity("),
             "the bus path must not take activity's whole contract"
         );
+    }
+
+    /// A policy that arrives under an idle desk gives its deadline a whole
+    /// period, not the hour it was not watching.
+    ///
+    /// `apply_idle_settings` re-arms on every change it makes — a
+    /// `config.idle` patch, a file reload, a changed lock command. Without
+    /// that anchor the first tick after the change reads an hour of quiet and
+    /// locks the session on a desk somebody is sitting at; with it, the new
+    /// deadline gets its own full period from the change.
+    #[test]
+    fn a_config_change_gives_its_deadline_a_full_period() {
+        let s = settings(Some(300), Some(600));
+
+        // The bug, stated: the same hour of quiet with no re-arm fires both
+        // deadlines on the first tick that looks.
+        let mut stale = Idle::default();
+        quiet_for(&mut stale, 3600);
+        assert_eq!(
+            stale.tick(&s, stale.elapsed()),
+            Actions {
+                lock: true,
+                blank: true
+            },
+            "without a re-arm both deadlines fire off the stale anchor"
+        );
+
+        // Re-armed, as `apply_idle_settings` does it: nothing at all.
+        let mut idle = Idle::default();
+        quiet_for(&mut idle, 3600);
+        idle.rearm();
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+
+        // And the whole period, not merely the next tick: a second short of
+        // the lock deadline is still nothing, and the blank keeps its own.
+        quiet_for(&mut idle, 299);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+        quiet_for(&mut idle, 300);
+        assert_eq!(
+            idle.tick(&s, idle.elapsed()),
+            Actions {
+                lock: true,
+                blank: false
+            }
+        );
+        quiet_for(&mut idle, 600);
+        assert_eq!(
+            idle.tick(&s, idle.elapsed()),
+            Actions {
+                lock: false,
+                blank: true
+            }
+        );
+    }
+
+    /// A deadline switched off and back on is two changes, and each re-arms.
+    ///
+    /// A deadline that fired the moment it was switched back on would be
+    /// reading the anchor from before it was switched off — the same stale
+    /// `since` the re-arm exists for, with the switch standing in for the
+    /// change of policy.
+    #[test]
+    fn a_deadline_turned_off_and_on_again_does_not_fire_at_once() {
+        let mut idle = Idle::default();
+        let off = Settings::default();
+        let on = settings(Some(60), Some(120));
+
+        // An hour of quiet with nothing asked for: nothing fires, and the
+        // tick does not even reach the deadlines.
+        quiet_for(&mut idle, 3600);
+        assert!(!off.wanted());
+        assert_eq!(idle.tick(&off, idle.elapsed()), Actions::default());
+
+        // ...switched off, as `apply_idle_settings` applies it...
+        idle.rearm();
+        assert_eq!(idle.tick(&off, idle.elapsed()), Actions::default());
+
+        // ...and back on, which re-arms again. Nothing fires yet.
+        idle.rearm();
+        assert_eq!(idle.tick(&on, idle.elapsed()), Actions::default());
+
+        // The deadline is satisfied only by its own full period.
+        quiet_for(&mut idle, 59);
+        assert_eq!(idle.tick(&on, idle.elapsed()), Actions::default());
+        quiet_for(&mut idle, 60);
+        assert_eq!(
+            idle.tick(&on, idle.elapsed()),
+            Actions {
+                lock: true,
+                blank: false
+            }
+        );
+    }
+
+    /// An inhibitor cancels the deadline it lands on, and the release starts
+    /// the countdown over.
+    ///
+    /// The hold may go up and come down between two ticks — a client that
+    /// grabs one for a short playback, or one that dies and has its hold
+    /// reaped before the next tick. Re-anchoring on the hold's own edges is
+    /// what makes that work; re-anchoring in `tick` would need a tick to have
+    /// landed while the hold stood, and the last one before it is exactly the
+    /// stale anchor that fires the instant the film stops.
+    #[test]
+    fn an_inhibitor_cancels_the_pending_deadline_and_rearms_on_release() {
+        let s = settings(Some(60), Some(120));
+        let mut idle = Idle::default();
+        quiet_for(&mut idle, 3600);
+
+        idle.set_inhibited(true);
+        assert!(
+            idle.elapsed() < Duration::from_secs(1),
+            "the hold has to cancel the deadline it landed on"
+        );
+
+        // No tick ran while the hold stood. Releasing it still leaves the
+        // deadline a full period out rather than the held hour in.
+        idle.set_inhibited(false);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+
+        quiet_for(&mut idle, 59);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+        quiet_for(&mut idle, 60);
+        assert_eq!(
+            idle.tick(&s, idle.elapsed()),
+            Actions {
+                lock: true,
+                blank: false
+            }
+        );
+        quiet_for(&mut idle, 120);
+        assert_eq!(
+            idle.tick(&s, idle.elapsed()),
+            Actions {
+                lock: false,
+                blank: true
+            }
+        );
+    }
+
+    /// A hold that stands through ticks leaves nothing to fire on the way out.
+    #[test]
+    fn a_standing_inhibitor_holds_the_deadline_across_ticks() {
+        let s = settings(Some(1), Some(2));
+        let mut idle = Idle::default();
+        idle.set_inhibited(true);
+        for _ in 0..3 {
+            quiet_for(&mut idle, 600);
+            assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+        }
+        // The release is a fresh period, so even a one-second deadline has
+        // not run out on the tick that notices the hold is gone.
+        idle.set_inhibited(false);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+    }
+
+    /// Reporting the same hold again is not a change, and must not re-arm.
+    ///
+    /// `refresh_idle_inhibit` reports its answer once a tick, and a clock
+    /// restarted on every report would keep the deadlines from ever running.
+    #[test]
+    fn reporting_the_same_hold_does_not_restart_the_clock() {
+        let mut idle = Idle::default();
+        idle.set_inhibited(true); // a hold appears...
+        idle.set_inhibited(false); // ...and goes
+        quiet_for(&mut idle, 600);
+        for _ in 0..3 {
+            // What the refresh says each tick on a desk nothing is holding.
+            idle.set_inhibited(false);
+        }
+        assert!(
+            idle.elapsed() >= Duration::from_secs(600),
+            "an unchanged hold restarted the clock"
+        );
+    }
+
+    /// The lid and the idle deadline are two ways to the same dark screen, and
+    /// neither may fire the other's action early or twice.
+    ///
+    /// The lid's blank is `force_blank`, not the blank deadline: it arrives
+    /// with a release in flight and it must not pull the lock deadline — which
+    /// is measured from the last input — any earlier than its own mark. A
+    /// screen the lid has already darkened must not be darkened again at the
+    /// blank deadline either.
+    #[test]
+    fn the_lid_and_the_idle_deadline_do_not_stack_into_an_early_fire() {
+        let s = settings(Some(3600), Some(600));
+        let mut idle = Idle::default();
+
+        // The lid comes down a second before the blank deadline.
+        quiet_for(&mut idle, 599);
+        idle.force_blank();
+        assert!(idle.blanked());
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+
+        // The blank deadline arrives on a screen that is already dark: no
+        // second blank, and no lock an hour early.
+        quiet_for(&mut idle, 600);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+        assert!(idle.blanked(), "the lid's blank is the one in force");
+
+        // The lock deadline still waits for its own mark, then fires once.
+        quiet_for(&mut idle, 3599);
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default());
+        quiet_for(&mut idle, 3600);
+        assert_eq!(
+            idle.tick(&s, idle.elapsed()),
+            Actions {
+                lock: true,
+                blank: false
+            }
+        );
+        assert_eq!(idle.tick(&s, idle.elapsed()), Actions::default(), "once");
+
+        // And the first deliberate input undoes the lid's blank, which is the
+        // way out of both hazards.
+        assert!(idle.activity(Activity::Deliberate));
+        assert!(!idle.blanked());
     }
 }
