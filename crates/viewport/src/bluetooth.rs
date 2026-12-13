@@ -173,6 +173,38 @@ impl Command {
     fn is_signal_read(&self) -> bool {
         matches!(self, Command::Refresh)
     }
+
+    /// Whether the worker hears this command with no picker open.
+    ///
+    /// The picker's own opening and closing, and the requests somebody named:
+    /// a power toggle or a device action, from a picker's button or from
+    /// `viewport msg` with no picker at all. The one that waits is the read a
+    /// BlueZ signal asks for — a property changing on the daemon is not a
+    /// reason to read a tree nobody can see.
+    ///
+    /// A predicate of its own because this half of the gate is about the
+    /// command alone: [`Worker::run`] asks it once per command, and the tests
+    /// pin which ones it lets through without a bus, a thread, or a picker.
+    /// The other half is the worker's own state — whether a picker is open,
+    /// and whether a pairing agent is registered whose copy of BlueZ's bonds
+    /// that same read keeps current (see [`Self::is_signal_read`]).
+    fn heard_while_idle(&self) -> bool {
+        !self.is_signal_read()
+    }
+
+    /// What a log line calls this command.
+    ///
+    /// Dropping one is not a failure, but a reader looking at a refresh that
+    /// did nothing needs to know the worker heard it and refused, which is
+    /// what the debug line in [`Worker::run`] says.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Watch(_) => "watch",
+            Self::Power(_) => "power",
+            Self::Device { .. } => "device",
+        }
+    }
 }
 
 /// Whether a refresh is already queued, so a signal burst is one refresh.
@@ -546,6 +578,31 @@ impl Worker {
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
         while let Ok(command) = inbox.recv() {
+            // The gate the whole worker is behind: with no picker open only
+            // the picker's own verbs, and the requests somebody sent by name,
+            // are heard — see [`Command::heard_while_idle`]. Said out loud
+            // rather than dropped in silence: a refresh that reached a worker
+            // with no picker behind it looks like a dead button, and the debug
+            // line is the only trace of why.
+            //
+            // A registered agent is the one exception. Reading the tree is
+            // both the picker's snapshot and the agent's copy of what BlueZ
+            // holds a bond for, and the agent answers with no picker open: a
+            // headset that was paired yesterday reconnects when it is
+            // switched on, which is exactly when nobody has the picker in
+            // front of them. So the read goes on for as long as there is an
+            // agent, and the snapshot is only sent while somebody is looking
+            // at it — see `publish`.
+            //
+            // The coalescing bit comes back down here as well as in the
+            // `Refresh` arm below: a signal dropped while no picker is up must
+            // not leave it set, or the first signal after the next open would
+            // be the last one ever queued.
+            if !self.watching && self.pairing.is_none() && !command.heard_while_idle() {
+                REFRESH_PENDING.store(false, Ordering::Release);
+                tracing::debug!("bluetooth: {} dropped, no picker is open", command.kind());
+                continue;
+            }
             match command {
                 Command::Watch(on) => {
                     self.watching = on;
@@ -572,7 +629,8 @@ impl Worker {
                         // adapter was a round trip spent re-learning what was
                         // already in hand.
                         let objects = self.objects();
-                        self.publish(objects.as_ref());
+                        let snapshot = self.snapshot(objects.as_ref());
+                        self.publish(snapshot);
                         self.error = self.set_discovery(objects.as_ref(), Some(true)).err();
                         // This second read has to happen: the radio is running
                         // now, and `Discovering` — the property the picker
@@ -588,30 +646,7 @@ impl Worker {
                         self.error = None;
                     }
                 }
-                // Only the read the signal pumps ask for is dropped while no
-                // picker is up. Everything below is a named request — a
-                // picker's button, or the documented `viewport msg
-                // bluetooth.power|device` verbs — and gating those on
-                // `watching`, which starts false, made the CLI silently inert
-                // unless a picker happened to be open.
-                //
-                // A registered agent is the one exception. Reading the tree is
-                // both the picker's snapshot and the agent's copy of what BlueZ
-                // holds a bond for, and the agent answers with no picker open: a
-                // headset that was paired yesterday reconnects when it is
-                // switched on, which is exactly when nobody has the picker in
-                // front of them. So the read goes on for as long as there is an
-                // agent, and the snapshot is only sent while somebody is
-                // looking at it — see `publish`.
-                //
-                // The coalescing bit comes back down in this arm as well as in
-                // the one below: a signal dropped here must not leave it set,
-                // or the first signal after the next open would be the last
-                // one ever queued.
-                command if !self.watching && self.pairing.is_none() && command.is_signal_read() => {
-                    REFRESH_PENDING.store(false, Ordering::Release);
-                }
-                // Before the read itself and after the guard above, so the
+                // Before the read itself and after the gate above, so the
                 // coalescing bit comes back down even while no picker is open:
                 // a signal that lands during the read this queues must buy the
                 // next one.
@@ -634,26 +669,33 @@ impl Worker {
         }
     }
 
+    /// Read everything and send it, if it is not what was sent last.
     fn refresh(&mut self) {
-        let objects = self.objects();
-        self.publish(objects.as_ref());
+        let snapshot = self.read();
+        self.publish(snapshot);
     }
 
-    /// Hand the picker a snapshot of the tree, unless it is the one already
-    /// there.
+    /// Wake the shell, unless the snapshot is the one it was already sent.
     ///
-    /// The tree is passed in rather than read here so that one picker open
-    /// reads `GetManagedObjects` once for the list it draws and for the adapter
-    /// it starts discovery on, instead of once for each. `None` is a read that
-    /// failed — there is no BlueZ answering — which is a snapshot of its own:
-    /// `available` false and whatever the last failure was.
-    fn publish(&mut self, objects: Option<&Objects>) {
-        let snapshot = self.read(objects);
-        // The read above has already brought the agent's copy of BlueZ's bonds
-        // up to date, which is the half that matters with no picker open: there
-        // is nobody to send a snapshot to, and keeping `last` is pointless
-        // because opening a picker starts from the default one anyway (see
-        // `Command::Watch`).
+    /// Split from [`Self::refresh`] so that refresh is the read and this is
+    /// the decision: a property BlueZ repeats, or a signal for an object that
+    /// did not change, must not wake the shell at all — a picker that redrew
+    /// twice a second under a moving signal would reorder itself under
+    /// somebody's hand.
+    ///
+    /// The snapshot is passed in rather than read here so that a caller that
+    /// already has a tree — the picker's open, which reads one for the list it
+    /// draws and the adapter it starts discovery on — assembles it once and
+    /// hands it over. `None` is a read that failed — there is no BlueZ
+    /// answering — which is a snapshot of its own: `available` false and
+    /// whatever the last failure was.
+    ///
+    /// Nothing is sent with no picker open. The read behind the snapshot has
+    /// already brought the agent's copy of BlueZ's bonds up to date, which is
+    /// the half that matters then: there is nobody to send a snapshot to, and
+    /// keeping `last` is pointless because opening a picker starts from the
+    /// default one anyway (see `Command::Watch`).
+    fn publish(&mut self, snapshot: BluetoothSnapshot) {
         if !self.watching {
             return;
         }
@@ -664,80 +706,25 @@ impl Worker {
         let _ = self.events.send(Message::Snapshot(snapshot));
     }
 
-    /// The tree already read, turned into the two things a picker draws.
-    fn read(&self, objects: Option<&Objects>) -> BluetoothSnapshot {
-        let Some(objects) = objects else {
-            // The error still belongs in this: "there is no Bluetooth
-            // adapter" is what a picker opening on a desktop with no radio
-            // should be told, and dropping it here made that snapshot
-            // identical to the one the previous close left — so the open
-            // answered nothing at all and the picker drew "no devices"
-            // where it meant "no radio".
-            return BluetoothSnapshot {
-                error: self.error.clone(),
-                ..BluetoothSnapshot::default()
-            };
-        };
-
-        let mut snapshot = BluetoothSnapshot {
-            error: self.error.clone(),
-            ..BluetoothSnapshot::default()
-        };
-
-        // The one tree reading answers two questions: what the picker draws,
-        // and which devices the agent must authorize a profile for. Done off
-        // the same `GetManagedObjects` so the two cannot disagree.
-        self.sync_bonded(&objects);
-
-        // The first adapter, which on every machine that has one is the only
-        // machine that has two — a dongle beside a built-in radio — and a
-        // picker offering both would be asking a question about hardware
-        // rather than about the headset somebody wants to use.
-        let Some((_, interfaces)) = first_adapter(objects.iter()) else {
-            return snapshot;
-        };
-        let Some(adapter) = interfaces.get("org.bluez.Adapter1") else {
-            return snapshot;
-        };
-        snapshot.available = true;
-        snapshot.powered = flag(adapter, "Powered");
-        snapshot.discovering = flag(adapter, "Discovering");
-        snapshot.adapter = text(adapter, "Alias");
-
-        for interfaces in objects.values() {
-            let Some(device) = interfaces.get("org.bluez.Device1") else {
-                continue;
-            };
-            let address = text(device, "Address");
-            if address.is_empty() {
-                continue;
-            }
-            snapshot.devices.push(BluetoothDevice {
-                name: text(device, "Alias"),
-                icon: text(device, "Icon"),
-                paired: flag(device, "Paired"),
-                trusted: flag(device, "Trusted"),
-                connected: flag(device, "Connected"),
-                // Absent for a device BlueZ remembers but cannot hear right
-                // now, which is how a picker tells "my headset, in a drawer"
-                // from "my headset, switched on beside me".
-                rssi: device.get("RSSI").and_then(as_i16),
-                address,
-            });
+    /// The tree already read, turned into the two things a picker draws:
+    /// [`assemble`], which is the half of reading that has rules in it.
+    ///
+    /// The one tree reading answers two questions — what the picker draws, and
+    /// which devices the agent must authorize a profile for — so the agent's
+    /// copy is brought up to date here, off the same `GetManagedObjects`, and
+    /// the two cannot disagree. `None` is a bus that did not answer: there is
+    /// nothing to hand the agent, and [`assemble`] makes the snapshot that
+    /// says why.
+    fn snapshot(&self, objects: Option<&Objects>) -> BluetoothSnapshot {
+        if let Some(objects) = objects {
+            self.sync_bonded(objects);
         }
+        assemble(objects, self.error.as_deref())
+    }
 
-        // What is in use, then what is known, then whatever the scan turned
-        // up — and alphabetically inside each group, so that a list refreshing
-        // twice a second under a moving signal does not reorder itself while
-        // somebody is reaching for a row.
-        snapshot.devices.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then(b.paired.cmp(&a.paired))
-                .then(a.name.cmp(&b.name))
-                .then(a.address.cmp(&b.address))
-        });
-        snapshot
+    /// The whole tree in one call, turned into the two things a picker draws.
+    fn read(&self) -> BluetoothSnapshot {
+        self.snapshot(self.objects().as_ref())
     }
 
     /// Hand the agent what BlueZ holds a bond for, so it can answer a device
@@ -1065,6 +1052,78 @@ impl Worker {
     }
 }
 
+/// The snapshot a picker draws, assembled from one `GetManagedObjects` answer.
+///
+/// Pure, and split from [`Worker::read`] — the call that fetches the tree — so
+/// that the rules in it (which adapter is described, which objects become
+/// rows, what order they are drawn in) are tested without a bus. `objects` is
+/// `None` when the bus did not answer at all, and `error` is whatever the last
+/// command's failure said.
+fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot {
+    let mut snapshot = BluetoothSnapshot {
+        error: error.map(str::to_owned),
+        ..BluetoothSnapshot::default()
+    };
+    let Some(objects) = objects else {
+        // The error still belongs in this: "there is no Bluetooth adapter" is
+        // what a picker opening on a desktop with no radio should be told, and
+        // dropping it here made that snapshot identical to the one the
+        // previous close left — so the open answered nothing at all and the
+        // picker drew "no devices" where it meant "no radio".
+        return snapshot;
+    };
+
+    // The first adapter, which on every machine that has one is the only
+    // machine that has two — a dongle beside a built-in radio — and a
+    // picker offering both would be asking a question about hardware
+    // rather than about the headset somebody wants to use.
+    let Some((_, interfaces)) = first_adapter(objects.iter()) else {
+        return snapshot;
+    };
+    let Some(adapter) = interfaces.get("org.bluez.Adapter1") else {
+        return snapshot;
+    };
+    snapshot.available = true;
+    snapshot.powered = flag(adapter, "Powered");
+    snapshot.discovering = flag(adapter, "Discovering");
+    snapshot.adapter = text(adapter, "Alias");
+
+    for interfaces in objects.values() {
+        let Some(device) = interfaces.get("org.bluez.Device1") else {
+            continue;
+        };
+        let address = text(device, "Address");
+        if address.is_empty() {
+            continue;
+        }
+        snapshot.devices.push(BluetoothDevice {
+            name: text(device, "Alias"),
+            icon: text(device, "Icon"),
+            paired: flag(device, "Paired"),
+            trusted: flag(device, "Trusted"),
+            connected: flag(device, "Connected"),
+            // Absent for a device BlueZ remembers but cannot hear right
+            // now, which is how a picker tells "my headset, in a drawer"
+            // from "my headset, switched on beside me".
+            rssi: device.get("RSSI").and_then(as_i16),
+            address,
+        });
+    }
+
+    // What is in use, then what is known, then whatever the scan turned
+    // up — and alphabetically inside each group, so that a list refreshing
+    // twice a second under a moving signal does not reorder itself while
+    // somebody is reaching for a row.
+    snapshot.devices.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then(b.paired.cmp(&a.paired))
+            .then(a.name.cmp(&b.name))
+            .then(a.address.cmp(&b.address))
+    });
+    snapshot
+}
+
 /// Whether a `Pair` outcome, charged against a cancellation, should
 /// stop the action here.
 ///
@@ -1269,39 +1328,222 @@ mod tests {
         }
     }
 
+    /// A property value as `GetManagedObjects` carries it.
+    fn v_text(value: &str) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::try_from(zbus::Variant::from(value.to_owned()))
+            .expect("a string variant")
+    }
+
+    fn v_flag(value: bool) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::from(value)
+    }
+
+    fn v_rssi(value: i16) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::from(value)
+    }
+
+    /// One interface with the properties given, under the name BlueZ files it
+    /// as.
+    fn interface(name: &str, properties: &[(&str, zbus::OwnedVariant)]) -> Interfaces {
+        let properties = properties
+            .iter()
+            .map(|(property, value)| ((*property).to_owned(), value.clone()))
+            .collect();
+        HashMap::from([(name.to_owned(), properties)])
+    }
+
+    /// One `Device1` row as the tree carries it.
+    fn listed(address: &str, alias: &str, paired: bool, connected: bool) -> Interfaces {
+        interface(
+            "org.bluez.Device1",
+            &[
+                ("Address", v_text(address)),
+                ("Alias", v_text(alias)),
+                ("Paired", v_flag(paired)),
+                ("Connected", v_flag(connected)),
+            ],
+        )
+    }
+
+    /// One `Adapter1` as the tree carries it: its name, its power, and whether
+    /// a scan is running.
+    fn adapter_row(alias: &str, powered: bool, discovering: bool) -> Interfaces {
+        interface(
+            "org.bluez.Adapter1",
+            &[
+                ("Alias", v_text(alias)),
+                ("Powered", v_flag(powered)),
+                ("Discovering", v_flag(discovering)),
+            ],
+        )
+    }
+
     /// The order a picker draws devices in, which is not the order BlueZ
     /// hands them over: `GetManagedObjects` answers in whatever order the
     /// objects happen to sit in.
     ///
     /// Connected first, then paired, then alphabetically — and alphabetically
     /// inside each group rather than by signal strength, which is the one
-    /// property that moves while somebody is reaching for a row.
+    /// property that moves while somebody is reaching for a row. Driven
+    /// through [`assemble`], so what is pinned is the sort the snapshot really
+    /// uses rather than a copy of it.
     #[test]
     fn devices_are_drawn_in_use_then_known_then_found() {
-        let device = |name: &str, paired, connected| BluetoothDevice {
-            address: format!("00:00:00:00:00:{:02}", name.len()),
-            name: name.to_owned(),
-            icon: String::new(),
-            paired,
-            trusted: false,
-            connected,
-            rssi: None,
-        };
-        let mut devices = [
-            device("speaker", false, false),
-            device("headset", true, false),
-            device("aaa", false, false),
-            device("mouse", true, true),
-        ];
-        devices.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then(b.paired.cmp(&a.paired))
-                .then(a.name.cmp(&b.name))
-                .then(a.address.cmp(&b.address))
-        });
-        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        let objects: Objects = HashMap::from([
+            (path("/org/bluez/hci0"), adapter_row("hci0", true, true)),
+            (
+                path("/org/bluez/hci0/dev_speaker"),
+                listed("00:00:00:00:00:01", "speaker", false, false),
+            ),
+            (
+                path("/org/bluez/hci0/dev_headset"),
+                listed("00:00:00:00:00:02", "headset", true, false),
+            ),
+            (
+                path("/org/bluez/hci0/dev_aaa"),
+                listed("00:00:00:00:00:03", "aaa", false, false),
+            ),
+            (
+                path("/org/bluez/hci0/dev_mouse"),
+                listed("00:00:00:00:00:04", "mouse", true, true),
+            ),
+        ]);
+        let snapshot = assemble(Some(&objects), None);
+        let names: Vec<&str> = snapshot.devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["mouse", "headset", "aaa", "speaker"]);
+    }
+
+    /// Everything a picker draws comes out of the one tree: the adapter being
+    /// described, and a row per device that names itself, with the flags the
+    /// row's button is chosen by.
+    #[test]
+    fn the_snapshot_carries_the_adapter_and_every_device_that_names_itself() {
+        let objects: Objects = HashMap::from([
+            (path("/org/bluez/hci0"), adapter_row("hci0", true, true)),
+            (
+                path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                interface(
+                    "org.bluez.Device1",
+                    &[
+                        ("Address", v_text("AA:BB:CC:DD:EE:FF")),
+                        ("Alias", v_text("headset")),
+                        ("Icon", v_text("audio-headset")),
+                        ("Paired", v_flag(true)),
+                        ("Trusted", v_flag(true)),
+                        ("Connected", v_flag(false)),
+                        ("RSSI", v_rssi(-42)),
+                    ],
+                ),
+            ),
+            // A device that does not name itself is not a row: an action names
+            // the device it means by address, so there would be no way to
+            // name this one.
+            (
+                path("/org/bluez/hci0/dev_nameless"),
+                interface("org.bluez.Device1", &[("Alias", v_text("nameless"))]),
+            ),
+        ]);
+        let snapshot = assemble(Some(&objects), None);
+        assert!(snapshot.available);
+        assert!(snapshot.powered);
+        assert!(snapshot.discovering);
+        assert_eq!(snapshot.adapter, "hci0");
+        assert_eq!(snapshot.error, None);
+        assert_eq!(
+            snapshot.devices,
+            [BluetoothDevice {
+                name: "headset".to_owned(),
+                icon: "audio-headset".to_owned(),
+                paired: true,
+                trusted: true,
+                connected: false,
+                rssi: Some(-42),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            }]
+        );
+    }
+
+    /// A bus that did not answer is still a snapshot a picker can draw: no
+    /// radio, no devices, and — the half that took a bug to get right — the
+    /// error in it, so that an open says "there is no adapter" instead of
+    /// drawing the empty list it draws for a radio with nothing near it.
+    #[test]
+    fn a_missing_tree_still_says_why() {
+        let snapshot = assemble(None, Some("there is no Bluetooth adapter"));
+        assert!(!snapshot.available);
+        assert!(snapshot.devices.is_empty());
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("there is no Bluetooth adapter")
+        );
+
+        // And no tree with nothing to complain about is the bare default:
+        // `available` false is the thing that stops a picker reading "no
+        // radio" as "no devices near a radio".
+        assert_eq!(assemble(None, None), BluetoothSnapshot::default());
+    }
+
+    /// Objects with no adapter among them — a session whose bluetoothd answers
+    /// with a device but no radio — leave the picker unavailable rather than
+    /// half-populated, and the error is carried beside that.
+    #[test]
+    fn a_tree_with_no_adapter_is_unavailable() {
+        let objects: Objects = HashMap::from([(
+            path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+            listed("AA:BB:CC:DD:EE:FF", "headset", true, true),
+        )]);
+        let snapshot = assemble(Some(&objects), Some("there is no Bluetooth adapter"));
+        assert!(!snapshot.available);
+        assert!(snapshot.devices.is_empty());
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("there is no Bluetooth adapter")
+        );
+    }
+
+    /// The gate `run` puts in front of every command: with no picker open the
+    /// read BlueZ's own signals ask for is dropped — nothing is drawn, so there
+    /// is nothing to redraw — while the picker's opening and closing, and every
+    /// request somebody sent by name, is still heard.
+    ///
+    /// The named requests are the half that must not be swept up with it:
+    /// `watching` starts `false`, so gating them on it made `viewport msg
+    /// bluetooth.power|device` silently do nothing unless a picker happened to
+    /// be open.
+    #[test]
+    fn the_gate_lets_the_named_requests_through_with_no_picker_open() {
+        assert!(
+            !Command::Refresh.heard_while_idle(),
+            "a property change is the read that waits for a picker"
+        );
+        assert!(Command::Watch(true).heard_while_idle());
+        assert!(Command::Watch(false).heard_while_idle());
+        assert!(
+            Command::Power(None).heard_while_idle(),
+            "toggling the adapter is a request by name"
+        );
+        assert!(Command::Power(Some(true)).heard_while_idle());
+        assert!(Command::Power(Some(false)).heard_while_idle());
+        assert!(
+            Command::Device {
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                action: "pair".to_owned(),
+            }
+            .heard_while_idle(),
+            "so is a device action, whatever it asks for"
+        );
+        // The names the drop is logged under, so the line is not a blank.
+        assert_eq!(Command::Refresh.kind(), "refresh");
+        assert_eq!(Command::Watch(true).kind(), "watch");
+        assert_eq!(Command::Power(None).kind(), "power");
+        assert_eq!(
+            Command::Device {
+                address: String::new(),
+                action: String::new(),
+            }
+            .kind(),
+            "device"
+        );
     }
 
     /// A property BlueZ did not send is not an error and not a panic. Every
