@@ -3,10 +3,64 @@
 // Engine-neutral DevTools (CDP) session state machine and wire helpers shared
 // by Chromium-family shell processes.
 
+use std::collections::VecDeque;
+
 use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::{DocumentGuard, EventQueue};
+
+/// The most in-flight DevTools commands whose method is remembered.
+///
+/// Replies arrive in order on one pipe, so only the newest handful of commands
+/// can be unanswered; the cap exists so a browser that stops answering cannot
+/// grow the record without bound. A refusal whose id has aged out is still
+/// reported, only without a method to name.
+const MAX_UNANSWERED: usize = 64;
+
+/// What a refusal is called when its id names no command this session has
+/// sent — the browser answered something nobody asked for, or the id aged out
+/// of [`Commands::unanswered`].
+const UNATTRIBUTED: &str = "an unknown command";
+
+/// The DevTools commands sent and not yet answered.
+///
+/// A refusal arrives as `{"id": n, "error": {...}}`: the browser echoes the id
+/// and nothing else, so the id is the only handle on which command failed.
+/// Remembering the method beside the id is what lets the log name it instead
+/// of printing a bare error.
+struct Commands {
+    next_id: i64,
+    unanswered: VecDeque<(i64, &'static str)>,
+}
+
+impl Commands {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            unanswered: VecDeque::new(),
+        }
+    }
+
+    /// Allocate the id for a command and remember what it was.
+    fn take(&mut self, method: &'static str) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.unanswered.push_back((id, method));
+        if self.unanswered.len() > MAX_UNANSWERED {
+            self.unanswered.pop_front();
+        }
+        id
+    }
+
+    /// Forget a command that has been answered — with a result or a refusal
+    /// alike — and return its method. A command is answered once, so the id
+    /// does not stay in the record.
+    fn answered(&mut self, id: i64) -> Option<&'static str> {
+        let index = self.unanswered.iter().position(|(sent, _)| *sent == id)?;
+        self.unanswered.remove(index).map(|(_, method)| method)
+    }
+}
 
 /// Remember a reload that arrived before a target session attached.
 pub fn reload_target<'a>(session: Option<&'a str>, pending: &mut bool) -> Option<&'a str> {
@@ -97,7 +151,17 @@ pub struct CdpSession {
     /// Set when a DevTools frame message was dropped: events wait until a
     /// fresh frame tree names the document again.
     waiting_for_url: bool,
-    next_id: i64,
+    /// Ids and methods of the commands the browser has not answered, so a
+    /// refusal can name the command it belongs to.
+    commands: Commands,
+    /// The DevTools methods whose refusals have already been logged.
+    ///
+    /// One line per method is the rate limit: a command that fails on every
+    /// compositor event would otherwise log once per event, and the flood of
+    /// lines is what hides the failure. It is deliberately not cleared by
+    /// [`CdpSession::handle_disconnect`] — a shell that reconnects into the
+    /// same failure must not become the log either.
+    refused: Vec<&'static str>,
 }
 
 impl Default for CdpSession {
@@ -118,17 +182,19 @@ impl CdpSession {
             queued: EventQueue::with_default_limit(),
             pending_reload: false,
             waiting_for_url: false,
-            next_id: 1,
+            commands: Commands::new(),
+            refused: Vec::new(),
         }
     }
 
     /// Ask the browser to announce target creation events.
     pub fn start(&mut self, sink: &mut impl CdpSink) -> Result<()> {
-        sink.send(&json!({
-            "id": take(&mut self.next_id),
-            "method": "Target.setDiscoverTargets",
-            "params": {"discover": true},
-        }))
+        Self::call_target(
+            &mut self.commands,
+            sink,
+            "Target.setDiscoverTargets",
+            json!({"discover": true}),
+        )
     }
 
     /// Whether compositor events are being evaluated into a loaded page.
@@ -210,7 +276,7 @@ impl CdpSession {
         tracing::warn!("the shell's frame state is stale; waiting for a fresh frame tree");
         if let Some(session) = self.session.as_deref() {
             Self::call_session(
-                &mut self.next_id,
+                &mut self.commands,
                 sink,
                 session,
                 "Page.getFrameTree",
@@ -251,7 +317,7 @@ impl CdpSession {
         }
         match (self.ready, self.session.as_deref()) {
             (true, Some(session)) => Self::evaluate_session(
-                &mut self.next_id,
+                &mut self.commands,
                 sink,
                 session,
                 &viewport_ipc::js::dispatch(&json),
@@ -284,6 +350,14 @@ impl CdpSession {
             return Ok(());
         }
 
+        // A reply answers a command, whatever it says: its id leaves the
+        // in-flight record here so the record only holds commands the browser
+        // has not answered. A refusal reads its method back from that record a
+        // few lines down, which is the only way the error payload — which is
+        // nothing but `{"id": n, "error": {...}}` — can name its command.
+        let answered_id = message.get("id").and_then(Value::as_i64);
+        let answered = answered_id.and_then(|id| self.commands.answered(id));
+
         if let Some(id) = attached_session(&message) {
             // Answered, however late: a reply carries the session id of the
             // request it answers, and no request of ours is outstanding once
@@ -310,7 +384,8 @@ impl CdpSession {
         if let Some(target) = page_target(&message) {
             // One request outstanding at a time: the announcement of a page is
             // what asks for the attach, and it is repeated as the target's URL
-            // settles.
+            // settles. `attach_to` allocates the id through `commands`, so the
+            // request is in the record a refusal can name it from.
             if self.session.is_none() && self.attach.is_none() {
                 self.attach_to(sink, &target, 1)?;
             }
@@ -347,11 +422,17 @@ impl CdpSession {
             if self.attach_refused(&message) {
                 // Not a command going wrong: the page this session exists for
                 // is not attached, so nothing else can be asked of it until the
-                // attach is answered.
-                tracing::warn!("the browser refused to attach to the page: {error}");
+                // attach is answered. Asking again is bounded, so each refusal
+                // is a distinct attempt and is reported in its own right —
+                // named, like any other refusal, by the record `answered` read
+                // the method back from.
+                tracing::warn!(
+                    "the browser refused to attach to the page: {}",
+                    Self::refusal_text(answered_id, answered, error)
+                );
                 self.attach_again(sink)?;
-            } else {
-                tracing::warn!("devtools refused a command: {error}");
+            } else if let Some(line) = self.refusal_line(answered_id, answered, error) {
+                tracing::warn!("{line}");
             }
         }
         Ok(())
@@ -373,7 +454,10 @@ impl CdpSession {
     /// Ask the browser for a page session, remembering what the reply will
     /// name.
     fn attach_to(&mut self, sink: &mut impl CdpSink, target: &str, attempts: u32) -> Result<()> {
-        let id = take(&mut self.next_id);
+        // The id comes from the same record every other command does, so a
+        // refusal of the attach can name `Target.attachToTarget` like any
+        // other refusal rather than printing a bare error.
+        let id = self.commands.take("Target.attachToTarget");
         sink.send(&json!({
             "id": id,
             "method": "Target.attachToTarget",
@@ -423,13 +507,48 @@ impl CdpSession {
         self.attach_to(sink, &attach.target, attach.attempts + 1)
     }
 
+    /// The line a refusal is reported as.
+    ///
+    /// The method and the command id go in the line because the browser's error
+    /// says only what it objected to, not which of the session's commands it
+    /// was answering.
+    fn refusal_text(id: Option<i64>, answered: Option<&'static str>, error: &Value) -> String {
+        let method = answered.unwrap_or(UNATTRIBUTED);
+        match id {
+            Some(id) => format!("devtools refused {method} (command {id}): {error}"),
+            None => format!("devtools refused {method}: {error}"),
+        }
+    }
+
+    /// Account for a refused command and return the line to log, if this
+    /// refusal is the first of its method.
+    ///
+    /// A failing command is refused on every event it is sent for, so reporting
+    /// each refusal would be the flood this replaces. The attach is the one
+    /// exception: it is asked for a bounded number of times, and each refusal
+    /// is a separate attempt, so the caller reports those per attempt through
+    /// [`Self::refusal_text`] instead of this.
+    fn refusal_line(
+        &mut self,
+        id: Option<i64>,
+        answered: Option<&'static str>,
+        error: &Value,
+    ) -> Option<String> {
+        let method = answered.unwrap_or(UNATTRIBUTED);
+        if self.refused.contains(&method) {
+            return None;
+        }
+        self.refused.push(method);
+        Some(Self::refusal_text(id, answered, error))
+    }
+
     fn trigger_reload(&mut self, sink: &mut impl CdpSink) -> Result<()> {
         if let Some(session) = reload_target(self.session.as_deref(), &mut self.pending_reload) {
             self.pending_reload = false;
             self.ready = false;
             self.doc.gate.reload_requested();
             Self::call_session(
-                &mut self.next_id,
+                &mut self.commands,
                 sink,
                 session,
                 "Page.reload",
@@ -450,7 +569,7 @@ impl CdpSession {
         self.ready = self.session.is_some() && self.doc.gate.ready() && !self.waiting_for_url;
         if let Some(session) = self.session.as_deref() {
             if self.ready {
-                Self::drain_queued(&mut self.next_id, sink, session, &mut self.queued)?;
+                Self::drain_queued(&mut self.commands, sink, session, &mut self.queued)?;
             } else if drop_disallowed_queue
                 && self.doc.guard.main_url.is_some()
                 && !self.doc.guard.url_allows()
@@ -473,37 +592,37 @@ impl CdpSession {
     }
 
     fn install_bridge(&mut self, sink: &mut impl CdpSink, session: &str) -> Result<()> {
-        Self::call_session(&mut self.next_id, sink, session, "Page.enable", json!({}))?;
+        Self::call_session(&mut self.commands, sink, session, "Page.enable", json!({}))?;
         Self::call_session(
-            &mut self.next_id,
+            &mut self.commands,
             sink,
             session,
             "Page.getFrameTree",
             json!({}),
         )?;
         Self::call_session(
-            &mut self.next_id,
+            &mut self.commands,
             sink,
             session,
             "Runtime.enable",
             json!({}),
         )?;
         Self::call_session(
-            &mut self.next_id,
+            &mut self.commands,
             sink,
             session,
             "Runtime.addBinding",
             json!({"name": viewport_ipc::js::BINDING}),
         )?;
         Self::call_session(
-            &mut self.next_id,
+            &mut self.commands,
             sink,
             session,
             "Page.addScriptToEvaluateOnNewDocument",
             json!({"source": viewport_ipc::js::BRIDGE_SHIM}),
         )?;
         Self::evaluate_session(
-            &mut self.next_id,
+            &mut self.commands,
             sink,
             session,
             viewport_ipc::js::BRIDGE_SHIM,
@@ -511,7 +630,7 @@ impl CdpSession {
     }
 
     fn drain_queued(
-        next_id: &mut i64,
+        commands: &mut Commands,
         sink: &mut impl CdpSink,
         session: &str,
         queued: &mut EventQueue,
@@ -524,7 +643,7 @@ impl CdpSession {
         // everything it had not yielded.
         while let Some(json) = queued.pop() {
             let script = viewport_ipc::js::dispatch(&json);
-            if let Err(error) = Self::evaluate_session(next_id, sink, session, &script) {
+            if let Err(error) = Self::evaluate_session(commands, sink, session, &script) {
                 queued.requeue(json);
                 return Err(error);
             }
@@ -544,15 +663,27 @@ impl CdpSession {
         Ok(())
     }
 
-    fn call_session(
-        next_id: &mut i64,
+    /// Send a command addressed to the browser rather than to a page session.
+    fn call_target(
+        commands: &mut Commands,
         sink: &mut impl CdpSink,
-        session: &str,
-        method: &str,
+        method: &'static str,
         params: Value,
     ) -> Result<()> {
+        let id = commands.take(method);
+        sink.send(&json!({"id": id, "method": method, "params": params}))
+    }
+
+    fn call_session(
+        commands: &mut Commands,
+        sink: &mut impl CdpSink,
+        session: &str,
+        method: &'static str,
+        params: Value,
+    ) -> Result<()> {
+        let id = commands.take(method);
         sink.send(&json!({
-            "id": take(next_id),
+            "id": id,
             "sessionId": session,
             "method": method,
             "params": params,
@@ -560,25 +691,19 @@ impl CdpSession {
     }
 
     fn evaluate_session(
-        next_id: &mut i64,
+        commands: &mut Commands,
         sink: &mut impl CdpSink,
         session: &str,
         script: &str,
     ) -> Result<()> {
         Self::call_session(
-            next_id,
+            commands,
             sink,
             session,
             "Runtime.evaluate",
             json!({"expression": script, "awaitPromise": false, "returnByValue": false}),
         )
     }
-}
-
-fn take(next_id: &mut i64) -> i64 {
-    let id = *next_id;
-    *next_id += 1;
-    id
 }
 
 /// The session id in a reply to `Target.attachToTarget`.
@@ -1430,6 +1555,114 @@ mod tests {
             .expect("load");
         assert!(session.ready, "the fixture shell document is loaded");
         session
+    }
+
+    /// A refusal is attributed to the command it answers — the browser's
+    /// payload carries only an id — and a method that keeps being refused is
+    /// reported once, not once per event: `Runtime.evaluate` runs on every
+    /// compositor event, so a line per refusal is a line per event.
+    #[test]
+    fn a_refused_command_is_named_and_a_repeating_refusal_is_reported_once() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        let command_id = |cdp: &MockCdp| {
+            cdp.sent.last().expect("a command")["id"]
+                .as_i64()
+                .expect("every command carries an id")
+        };
+        let mut refused = Vec::new();
+
+        for _ in 0..3 {
+            cdp.sent.clear();
+            session
+                .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":1}"#.into())
+                .expect("evaluate");
+            let id = command_id(&cdp);
+            refused.push(id);
+            session
+                .handle_cdp(
+                    &mut cdp,
+                    &out,
+                    json!({"id": id, "error": {"code": -32000, "message": "Target closed"}}),
+                )
+                .expect("a refusal is not the session's own error");
+        }
+        assert_eq!(
+            session.refused,
+            ["Runtime.evaluate"],
+            "one line for the method, not one per refused command"
+        );
+        assert!(
+            session
+                .commands
+                .unanswered
+                .iter()
+                .all(|(id, _)| !refused.contains(id)),
+            "a refusal answers its command, so its id does not stay in flight"
+        );
+
+        // The first refusal names the command and the method; another method's
+        // first refusal is still reported, and its repeat is not.
+        assert_eq!(
+            session
+                .refusal_line(Some(11), Some("Page.reload"), &json!({"code": -1}))
+                .as_deref(),
+            Some(r#"devtools refused Page.reload (command 11): {"code":-1}"#),
+        );
+        assert_eq!(
+            session.refusal_line(Some(12), Some("Page.reload"), &json!({"code": -1})),
+            None,
+            "the second refusal of the same command is dropped"
+        );
+        assert_eq!(
+            session
+                .refusal_line(None, None, &json!({"code": -32601}))
+                .as_deref(),
+            Some(r#"devtools refused an unknown command: {"code":-32601}"#),
+            "an id nobody sent is still reported, without inventing a method"
+        );
+    }
+
+    /// The record of in-flight commands is bounded: a browser that stops
+    /// answering must not grow it, and the newest commands stay attributable.
+    #[test]
+    fn a_browser_that_never_answers_does_not_grow_the_command_record() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        assert!(session.commands.unanswered.len() <= MAX_UNANSWERED);
+        for _ in 0..(MAX_UNANSWERED * 2) {
+            session
+                .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":1}"#.into())
+                .expect("queued until the document loads");
+        }
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+
+        assert_eq!(
+            session.commands.unanswered.len(),
+            MAX_UNANSWERED,
+            "the record is capped, not grown by an unanswered flood"
+        );
+        // The newest command is still the one a refusal would name.
+        let newest = session.commands.unanswered.back().copied();
+        let sent = cdp.sent.last().expect("the last evaluate")["id"].as_i64();
+        assert_eq!(newest.map(|(id, _)| id), sent);
+        assert_eq!(newest.map(|(_, method)| method), Some("Runtime.evaluate"));
     }
 
     /// Events that arrive while the shell document is still loading are held,
