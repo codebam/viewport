@@ -561,8 +561,15 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
-    use smithay::reexports::wayland_server::Display;
+    use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+    use smithay::reexports::wayland_server::{Client, Display};
+    use smithay::utils::Transform;
+    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+    use smithay::wayland::output::OutputHandler;
     use wayland_client::backend::{ObjectId, WaylandError};
+    use wayland_client::protocol::wl_output as client_output;
     use wayland_client::protocol::wl_registry;
     use wayland_client::{Connection, Dispatch as ClientDispatch, EventQueue, Proxy, QueueHandle};
     use wayland_protocols_wlr::foreign_toplevel::v1::client::{
@@ -620,8 +627,10 @@ mod tests {
         state_events: usize,
         done_events: usize,
         closed: bool,
-        entered: usize,
-        left: usize,
+        /// The `wl_output` objects each `output_enter`/`output_leave` named,
+        /// in the order they arrived.
+        entered: Vec<ObjectId>,
+        left: Vec<ObjectId>,
     }
 
     /// The client half: one connection that binds the manager and records what
@@ -632,6 +641,12 @@ mod tests {
         /// The manager that made each handle, with what that handle was told.
         toplevels: Vec<(ObjectId, ObjectId, HandleLog)>,
         proxies: HashMap<ObjectId, ClientHandle>,
+        /// The `wl_output` instances this connection bound, so the compositor
+        /// has somewhere to send `output_enter`/`output_leave` to.
+        outputs: Vec<client_output::WlOutput>,
+        /// The registry the globals arrive on, so binding one needs only the
+        /// event that announced it.
+        registry: Option<wl_registry::WlRegistry>,
         finished: usize,
     }
 
@@ -653,7 +668,7 @@ mod tests {
             event: wl_registry::Event,
             _data: &(),
             _conn: &Connection,
-            _queue: &QueueHandle<Self>,
+            queue: &QueueHandle<Self>,
         ) {
             if let wl_registry::Event::Global {
                 name,
@@ -661,6 +676,15 @@ mod tests {
                 version,
             } = event
             {
+                if interface == "wl_output" {
+                    // The outputs half of the handle is measured in `wl_output`
+                    // objects: `client_outputs` is empty for a client that
+                    // never bound one, and then a move sends nothing at all.
+                    let registry = state.registry.as_ref().expect("bound registry");
+                    state
+                        .outputs
+                        .push(registry.bind(name, version.min(4), queue, ()));
+                }
                 state.globals.insert(interface, (name, version));
             }
         }
@@ -719,24 +743,57 @@ mod tests {
                 }
                 handle_events::Event::Done => state.log_mut(id).done_events += 1,
                 handle_events::Event::Closed => state.log_mut(id).closed = true,
-                handle_events::Event::OutputEnter { .. } => state.log_mut(id).entered += 1,
-                handle_events::Event::OutputLeave { .. } => state.log_mut(id).left += 1,
+                handle_events::Event::OutputEnter { output } => {
+                    state.log_mut(id).entered.push(output.id())
+                }
+                handle_events::Event::OutputLeave { output } => {
+                    state.log_mut(id).left.push(output.id())
+                }
                 _ => {}
             }
         }
     }
 
+    wayland_client::delegate_noop!(TestClient: ignore client_output::WlOutput);
+
     /// The compositor half: the state under test, and a record of what the
     /// handles asked it to do.
-    #[derive(Default)]
     struct TestCompositor {
         foreign: ForeignToplevelState,
+        /// What `wl_output` — and so the outputs half of a handle — is
+        /// advertised through.
+        compositor: CompositorState,
         activated: Vec<u32>,
         closed: Vec<u32>,
         fullscreen: Vec<(u32, bool)>,
         maximized: Vec<(u32, bool)>,
         minimized: Vec<(u32, bool)>,
     }
+
+    /// What the compositor knows about the test connection.
+    #[derive(Default)]
+    struct TestClientData {
+        compositor_state: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {}
+
+    impl CompositorHandler for TestCompositor {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientData>()
+                .expect("test client data")
+                .compositor_state
+        }
+
+        fn commit(&mut self, _surface: &WlSurface) {}
+    }
+
+    impl OutputHandler for TestCompositor {}
 
     impl ForeignToplevelHandler for TestCompositor {
         fn foreign_toplevel_state(&mut self) -> &mut ForeignToplevelState {
@@ -778,23 +835,62 @@ mod tests {
         queue: EventQueue<TestClient>,
         client: TestClient,
         registry: wl_registry::WlRegistry,
+        /// Two screens, so a window can move between them.
+        outputs: Vec<Output>,
+    }
+
+    fn test_output(name: &str) -> Output {
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (64, 48).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        output
     }
 
     impl Harness {
         fn new() -> Self {
             let display = Display::<TestCompositor>::new().expect("display");
             let mut dh = display.handle();
+            let compositor = CompositorState::new::<TestCompositor>(&dh);
             let foreign = ForeignToplevelState::new::<TestCompositor>(&dh);
+            let outputs = vec![test_output("UNIT-1"), test_output("UNIT-2")];
+            for output in &outputs {
+                output.create_global::<TestCompositor>(&dh);
+            }
             let state = TestCompositor {
                 foreign,
-                ..Default::default()
+                compositor,
+                activated: Vec::new(),
+                closed: Vec::new(),
+                fullscreen: Vec::new(),
+                maximized: Vec::new(),
+                minimized: Vec::new(),
             };
 
             let (server, client) = UnixStream::pair().expect("unix stream pair");
             let socket = client.try_clone().expect("clone the client socket");
-            // No `ClientState` here, which `trusted_native` reads as a client
-            // from outside a sandbox — the only kind that may bind this.
-            dh.insert_client(server, Arc::new(()))
+            // Not the compositor's own `ClientState`, which `trusted_native`
+            // reads as a client from outside a sandbox — the only kind that
+            // may bind this. Smithay still needs a per-client compositor
+            // state to initialise a `wl_output` for it.
+            dh.insert_client(server, Arc::new(TestClientData::default()))
                 .expect("insert client");
 
             let connection = Connection::from_socket(client).expect("client connection");
@@ -810,8 +906,10 @@ mod tests {
                 socket,
                 queue,
                 client: TestClient::default(),
-                registry,
+                registry: registry.clone(),
+                outputs,
             };
+            harness.client.registry = Some(registry);
             harness.pump();
             harness
         }
@@ -859,10 +957,22 @@ mod tests {
         }
 
         fn add(&mut self, id: u32, title: &str, app_id: &str, state: (bool, bool, bool, bool)) {
+            self.add_on(id, title, app_id, state, Vec::new());
+        }
+
+        /// A window that is already on some screens when it is announced.
+        fn add_on(
+            &mut self,
+            id: u32,
+            title: &str,
+            app_id: &str,
+            state: (bool, bool, bool, bool),
+            outputs: Vec<Output>,
+        ) {
             let dh = self.dh.clone();
             self.state
                 .foreign
-                .add::<TestCompositor>(&dh, id, title, app_id, state, Vec::new());
+                .add::<TestCompositor>(&dh, id, title, app_id, state, outputs);
             self.pump();
         }
 
@@ -920,6 +1030,75 @@ mod tests {
         assert!(h.log().states.is_empty());
         let toplevel = &h.state.foreign.toplevels[&1];
         assert!(!toplevel.minimized && !toplevel.fullscreen && !toplevel.activated);
+    }
+
+    #[test]
+    fn a_move_between_screens_is_one_enter_and_one_leave_under_a_done() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        let (first, second) = (h.outputs[0].clone(), h.outputs[1].clone());
+
+        // Announced on a screen: the handle starts on the one list it is in.
+        h.add_on(
+            1,
+            "One",
+            "foot",
+            (true, false, false, false),
+            vec![first.clone()],
+        );
+        assert_eq!(h.log().entered.len(), 1, "the screen it starts on");
+        assert!(h.log().left.is_empty(), "there was nowhere to leave");
+        let first_id = h.log().entered[0].clone();
+
+        // The same answer again is not a move. `sync_foreign_outputs` re-asks
+        // every window continuously, so this pass is the common one: it must
+        // say nothing and not even spend a `done` on saying it.
+        let done = h.log().done_events;
+        h.state.foreign.set_outputs(1, vec![first.clone()]);
+        h.pump();
+        assert_eq!(h.log().done_events, done, "an unchanged pass sends nothing");
+        assert_eq!(h.log().entered, vec![first_id.clone()]);
+        assert!(h.log().left.is_empty());
+
+        // A second screen is entered without leaving the one it was on.
+        h.state
+            .foreign
+            .set_outputs(1, vec![first.clone(), second.clone()]);
+        h.pump();
+        assert_eq!(h.log().entered.len(), 2);
+        let second_id = h.log().entered[1].clone();
+        assert_ne!(second_id, first_id, "a second screen, not the first again");
+        assert!(h.log().left.is_empty());
+        assert_eq!(h.log().done_events, done + 1);
+        assert_eq!(
+            h.state.foreign.toplevels[&1].outputs,
+            vec![first.clone(), second.clone()]
+        );
+
+        // Between screens: leave the one it was on, enter nothing twice, all
+        // under one `done` so no taskbar ever sees half a move.
+        h.state.foreign.set_outputs(1, vec![second.clone()]);
+        h.pump();
+        assert_eq!(h.log().entered.len(), 2, "the second was not re-entered");
+        assert_eq!(h.log().left, vec![first_id.clone()]);
+        assert_eq!(h.log().done_events, done + 2);
+        assert_eq!(h.state.foreign.toplevels[&1].outputs, vec![second.clone()]);
+
+        // Off every screen: leave without entering.
+        h.state.foreign.set_outputs(1, Vec::new());
+        h.pump();
+        assert_eq!(h.log().left, vec![first_id.clone(), second_id.clone()]);
+        assert_eq!(h.log().entered.len(), 2);
+        assert!(h.state.foreign.toplevels[&1].outputs.is_empty());
+
+        // And back on the first: one enter, and the second stays left.
+        h.state.foreign.set_outputs(1, vec![first.clone()]);
+        h.pump();
+        assert_eq!(
+            h.log().entered,
+            vec![first_id.clone(), second_id.clone(), first_id.clone()]
+        );
+        assert_eq!(h.log().left, vec![first_id, second_id]);
     }
 
     #[test]
