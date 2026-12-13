@@ -930,6 +930,66 @@ fn config_shell_setters_carry_their_fields() {
     let extensions = extensions.expect("the extensions were given");
     assert_eq!(extensions[0].name, "mine");
     assert_eq!(extensions[0].url, "file:///mine.js");
+
+    // Absent leaves the registry alone; an empty list is the clear. An
+    // explicit null is neither — it is a malformed message, refused the
+    // way `notification.forget`'s null id is, rather than read as absent.
+    assert_eq!(
+        parse(r#"{"type":"config.layout_extensions"}"#),
+        Request::ConfigLayoutExtensions { extensions: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.layout_extensions","extensions":[]}"#),
+        Request::ConfigLayoutExtensions {
+            extensions: Some(vec![])
+        }
+    );
+    assert!(serde_json::from_str::<Request>(
+        r#"{"type":"config.layout_extensions","extensions":null}"#
+    )
+    .is_err());
+}
+
+/// An explicit `null` on a bounded optional config list is refused rather
+/// than read as absent — the `id_not_null` precedent on the forget and
+/// reload messages. Absent keeps the current value (handled by
+/// `#[serde(default)]`, never reaching the list deserializer), an empty
+/// list is the deliberate clear, and `null` is a malformed message the
+/// sender hears about as a parse error instead of a silent no-op.
+#[test]
+fn explicit_null_on_a_bounded_opt_config_list_is_refused() {
+    for raw in [
+        r#"{"type":"config.layout_extensions","extensions":null}"#,
+        r#"{"type":"config.extensions","enable":null}"#,
+        r#"{"type":"config.extensions","disable":null}"#,
+        r#"{"type":"config.extensions","enable":null,"disable":["a"]}"#,
+    ] {
+        let err = serde_json::from_str::<Request>(raw).expect_err(raw);
+        assert!(
+            err.to_string().contains("explicit null is not absent"),
+            "{raw}: {err}"
+        );
+    }
+
+    // Absent still means absent, and the empty list still clears.
+    assert_eq!(
+        parse(r#"{"type":"config.extensions"}"#),
+        Request::ConfigExtensions {
+            enabled: None,
+            hot_reload: None,
+            enable: None,
+            disable: None,
+        }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.extensions","enable":[],"disable":[]}"#),
+        Request::ConfigExtensions {
+            enabled: None,
+            hot_reload: None,
+            enable: Some(vec![]),
+            disable: Some(vec![]),
+        }
+    );
 }
 
 /// Absent toggles and present sets, which is the difference between a
