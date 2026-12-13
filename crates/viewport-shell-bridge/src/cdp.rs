@@ -78,6 +78,15 @@ pub trait CdpSink {
     fn send(&mut self, message: &Value) -> Result<()>;
 }
 
+/// How many `Target.getTargets` requests may go unanswered before the
+/// session stops asking, after a detach that named no target.
+///
+/// The ask is what recovers that detach: Chromium does not re-announce a
+/// page that already exists, so waiting for `Target.targetCreated` alone
+/// wedges the shell. Retrying is bounded for the same reason the attach is:
+/// a browser that never answers cannot turn the waiting into a loop.
+const GET_TARGETS_ATTEMPTS: u32 = 4;
+
 /// How many `Target.attachToTarget` requests may go unanswered before the
 /// session stops asking.
 ///
@@ -101,6 +110,19 @@ struct Attach {
     /// The page the request names, so a retry asks for the same page.
     target: String,
     /// Requests sent for this page so far, the first one included.
+    attempts: u32,
+}
+
+/// A `Target.getTargets` that has been sent and not answered.
+///
+/// Its id is what the reply is matched against. The browser is asked for its
+/// targets only when a detach names none, because a page that already exists
+/// is not announced again; the reply's first page is attached afresh, exactly
+/// as a freshly announced one is.
+struct GetTargets {
+    /// The request id the reply will name.
+    id: i64,
+    /// Requests sent so far, the first one included.
     attempts: u32,
 }
 
@@ -142,6 +164,11 @@ pub struct CdpSession {
     /// attached twice — and cleared by the reply, by a refusal, and by the
     /// transport ending, so it can never outlive the request it describes.
     attach: Option<Attach>,
+    /// The `Target.getTargets` recovery ask that has been sent and not
+    /// answered, if any. Set only between a detach that named no target and
+    /// the reply to that ask, so a page announced in the meantime (or an
+    /// ordinary `targetCreated`) attaches once, not twice.
+    get_targets: Option<GetTargets>,
     /// Whether compositor events can be evaluated directly into the page.
     ready: bool,
     /// Compositor events waiting until the shell document is attached and loaded.
@@ -178,6 +205,7 @@ impl CdpSession {
             warned_page_drop: false,
             session: None,
             attach: None,
+            get_targets: None,
             ready: false,
             queued: EventQueue::with_default_limit(),
             pending_reload: false,
@@ -225,6 +253,7 @@ impl CdpSession {
         // The request went with the pipe that was carrying it; a browser that
         // comes back is asked again from `Target.targetCreated`.
         self.attach = None;
+        self.get_targets = None;
         self.ready = false;
         self.waiting_for_url = true;
         self.doc.guard.forget_url();
@@ -256,6 +285,12 @@ impl CdpSession {
     /// announced again. A target that is gone with the document makes the
     /// attach fail, which leaves this in the state a startup is in — waiting
     /// for a page target to be announced.
+    ///
+    /// A detach that names no target is asked about instead: `Target.getTargets`
+    /// lists the targets the browser still holds, and the first page among
+    /// them is the one to attach afresh. Waiting for a future
+    /// `Target.targetCreated` alone would wedge the shell, because Chromium
+    /// does not re-announce a page that already exists.
     pub fn handle_detach(&mut self, sink: &mut impl CdpSink, target: Option<&str>) -> Result<()> {
         self.handle_disconnect();
         match target {
@@ -263,7 +298,7 @@ impl CdpSession {
             // that was announced once and detached is a new opportunity, not
             // another answer to the request the browser just took back.
             Some(target) => self.attach_to(sink, target, 1),
-            None => Ok(()),
+            None => self.ask_for_targets(sink, 1),
         }
     }
 
@@ -406,9 +441,27 @@ impl CdpSession {
             // what asks for the attach, and it is repeated as the target's URL
             // settles. `attach_to` allocates the id through `commands`, so the
             // request is in the record a refusal can name it from.
+            //
+            // A `getTargets` reply that names a page is the same announcement
+            // by another route — the recovery ask after a detach that named
+            // no target — so it attaches here too, and clears the ask it
+            // answered. A reply naming no page (or no ask outstanding) leaves
+            // the session waiting for the next announcement.
+            if self.get_targets_answered(&message) {
+                self.get_targets = None;
+            }
             if self.session.is_none() && self.attach.is_none() {
                 self.attach_to(sink, &target, 1)?;
             }
+            return Ok(());
+        }
+
+        // A `getTargets` reply naming no page answers the recovery ask and
+        // ends it: there is no page to attach to, and the session waits for
+        // the next announcement, exactly as a detach whose target is gone
+        // does.
+        if self.get_targets_answered(&message) {
+            self.get_targets = None;
             return Ok(());
         }
 
@@ -451,6 +504,12 @@ impl CdpSession {
                     Self::refusal_text(answered_id, answered, error)
                 );
                 self.attach_again(sink)?;
+            } else if self.get_targets_refused(&message) {
+                tracing::warn!(
+                    "the browser refused Target.getTargets: {}",
+                    Self::refusal_text(answered_id, answered, error)
+                );
+                self.ask_for_targets_again(sink)?;
             } else if let Some(line) = self.refusal_line(answered_id, answered, error) {
                 tracing::warn!("{line}");
             }
@@ -468,7 +527,13 @@ impl CdpSession {
     /// outstanding attach is sent again, as a new request, and a session with
     /// none outstanding ignores this.
     pub fn handle_dropped_reply(&mut self, sink: &mut impl CdpSink) -> Result<()> {
-        self.attach_again(sink)
+        // Attach first: it is what installs the bridge, and a lost getTargets
+        // reply is only worth re-asking when no attach is already outstanding
+        // for the page it would have named.
+        if self.attach.is_some() {
+            return self.attach_again(sink);
+        }
+        self.ask_for_targets_again(sink)
     }
 
     /// Ask the browser for a page session, remembering what the reply will
@@ -500,7 +565,7 @@ impl CdpSession {
             && message.get("id").and_then(Value::as_i64) == Some(attach.id)
     }
 
-    /// Ask for the page session again, or stop asking.
+    /// Ask the browser for the page session again, or stop asking.
     ///
     /// Reached when the outstanding request cannot be answered any more: an
     /// `error` naming it, or a reply the transport dropped. The request goes
@@ -525,6 +590,67 @@ impl CdpSession {
             attach.attempts + 1
         );
         self.attach_to(sink, &attach.target, attach.attempts + 1)
+    }
+
+    /// Ask the browser what targets it still holds, remembering what the reply
+    /// will name.
+    ///
+    /// The id comes from the same record every other command does, so a
+    /// refusal of the ask can name `Target.getTargets` like any other refusal.
+    fn ask_for_targets(&mut self, sink: &mut impl CdpSink, attempts: u32) -> Result<()> {
+        let id = self.commands.take("Target.getTargets");
+        sink.send(&json!({
+            "id": id,
+            "method": "Target.getTargets",
+            "params": {},
+        }))?;
+        self.get_targets = Some(GetTargets { id, attempts });
+        Ok(())
+    }
+
+    /// Whether this message is the reply to the recovery ask that is out.
+    fn get_targets_answered(&self, message: &Value) -> bool {
+        let Some(ask) = self.get_targets.as_ref() else {
+            return false;
+        };
+        message.get("id").and_then(Value::as_i64) == Some(ask.id)
+            && message.pointer("/result/targetInfos").is_some()
+    }
+
+    /// Whether this message is the browser refusing the recovery ask that is out.
+    fn get_targets_refused(&self, message: &Value) -> bool {
+        let Some(ask) = self.get_targets.as_ref() else {
+            return false;
+        };
+        message.get("error").is_some() && message.get("id").and_then(Value::as_i64) == Some(ask.id)
+    }
+
+    /// Ask for the targets again, or stop asking.
+    ///
+    /// Reached only while a recovery ask is outstanding and a page target has
+    /// not been attached in the meantime: an `error` naming it, or a reply
+    /// the transport dropped. Bounded like the attach, so a browser that
+    /// refuses every ask is not turned into a loop by the refusals themselves.
+    fn ask_for_targets_again(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        if self.session.is_some() || self.attach.is_some() {
+            return Ok(());
+        }
+        let Some(ask) = self.get_targets.take() else {
+            return Ok(());
+        };
+        if ask.attempts >= GET_TARGETS_ATTEMPTS {
+            tracing::error!(
+                "the browser would not list its targets in {} tries; there is no document \
+                 to evaluate into until it announces a page again",
+                ask.attempts
+            );
+            return Ok(());
+        }
+        tracing::warn!(
+            "the browser has not answered Target.getTargets; asking again ({}/{GET_TARGETS_ATTEMPTS})",
+            ask.attempts + 1
+        );
+        self.ask_for_targets(sink, ask.attempts + 1)
     }
 
     /// The line a refusal is reported as.
@@ -771,7 +897,8 @@ pub fn is_reply(message: &Value) -> bool {
 /// against the id it holds. A session that has been detached is one every
 /// command is refused with "Session with given id not found", which is what
 /// makes the matching matter. The target is what the page is attached afresh
-/// by; a browser that does not name it leaves only the next announcement.
+/// by; a browser that does not name it leaves only the targets the browser
+/// still holds, which `Target.getTargets` lists.
 pub fn detached_session(message: &Value) -> Option<(&str, Option<&str>)> {
     if message.get("method")?.as_str()? != "Target.detachedFromTarget" {
         return None;
@@ -782,12 +909,28 @@ pub fn detached_session(message: &Value) -> Option<(&str, Option<&str>)> {
 }
 
 /// The target id of a page, from `Target.targetCreated` or `Target.getTargets`.
+///
+/// The two messages name a page differently: a creation event carries one
+/// `targetInfo`, a `getTargets` reply carries a `targetInfos` list. Both are
+/// recognised here so a reply to the recovery ask is treated exactly like a
+/// fresh announcement — attach to the first page it names, and ignore every
+/// other kind of target.
 pub fn page_target(message: &Value) -> Option<String> {
-    let info = message.get("params")?.get("targetInfo")?;
-    if info.get("type")?.as_str()? != "page" {
-        return None;
+    if let Some(info) = message.pointer("/params/targetInfo") {
+        if info.get("type")?.as_str()? != "page" {
+            return None;
+        }
+        return info.get("targetId")?.as_str().map(str::to_owned);
     }
-    info.get("targetId")?.as_str().map(str::to_owned)
+    let infos = message.pointer("/result/targetInfos")?.as_array()?;
+    infos
+        .iter()
+        .find(|info| info.get("type").and_then(Value::as_str) == Some("page"))
+        .and_then(|info| {
+            info.get("targetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
 }
 
 /// The payload of a `Runtime.bindingCalled` for our binding, and the execution
@@ -1044,6 +1187,29 @@ mod tests {
             "params": {"targetInfo": {"targetId": "def", "type": "service_worker"}},
         });
         assert_eq!(page_target(&worker), None);
+    }
+
+    /// A `getTargets` reply names its targets as a list, not one `targetInfo`:
+    /// the first page in it is the page, wherever in the list it sits, and a
+    /// list holding no page names nothing.
+    #[test]
+    fn a_page_target_is_read_from_a_get_targets_reply() {
+        let reply = json!({
+            "id": 3,
+            "result": {"targetInfos": [
+                {"targetId": "def", "type": "service_worker"},
+                {"targetId": "abc", "type": "page"},
+                {"targetId": "ghi", "type": "page"},
+            ]},
+        });
+        assert_eq!(page_target(&reply).as_deref(), Some("abc"));
+
+        let no_page = json!({
+            "id": 3,
+            "result": {"targetInfos": [{"targetId": "def", "type": "service_worker"}]},
+        });
+        assert_eq!(page_target(&no_page), None);
+        assert_eq!(page_target(&json!({"id": 3, "result": {}})), None);
     }
 
     #[test]
@@ -2147,10 +2313,13 @@ mod tests {
     }
 
     /// A browser that does not name the target on the detach leaves nothing
-    /// to attach to: the gates still shut and hold the events, and the page
-    /// is attached when it is announced.
+    /// to attach to directly, so the session asks what targets the browser
+    /// still holds: a page that already exists is not announced again, and
+    /// waiting for `Target.targetCreated` alone would wedge the shell. The
+    /// gates still shut and hold the events until the reply's page attaches
+    /// and loads.
     #[test]
-    fn a_detach_without_a_target_waits_for_the_next_announcement() {
+    fn a_detach_without_a_target_asks_for_the_targets_the_browser_still_holds() {
         let mut cdp = MockCdp::default();
         let out = MockOutbound::default();
         let mut session = ready_session(&mut cdp, &out);
@@ -2167,10 +2336,109 @@ mod tests {
             )
             .expect("detach without a target");
         assert!(!session.is_ready());
-        assert!(
-            cdp.sent.is_empty(),
-            "there is no target id to attach to, and guessing one is not an option"
+        assert_eq!(
+            cdp.methods(),
+            ["Target.getTargets"],
+            "the browser is asked what it still holds, rather than waited on"
         );
+        let ask = cdp.sent.last().cloned().expect("the recovery ask");
+        let ask_id = ask["id"].as_i64().expect("the request id");
+
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
+            .expect("queued");
+        assert_eq!(session.queued.len(), 1);
+
+        // The reply names the page that stayed alive: it is attached afresh,
+        // exactly like a freshly announced one.
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": ask_id,
+                    "result": {"targetInfos": [{"targetId": "T2", "type": "page"}]},
+                }),
+            )
+            .expect("the targets reply");
+        assert_eq!(
+            cdp.sent
+                .last()
+                .and_then(|m| m.get("params"))
+                .and_then(|p| p.get("targetId"))
+                .and_then(Value::as_str),
+            Some("T2"),
+            "the page the reply named is attached"
+        );
+        assert!(
+            session.get_targets.is_none(),
+            "the recovery ask is answered"
+        );
+
+        // And its load delivers what queued meanwhile.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("re-attach");
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(3))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.is_ready());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(r#"{"type":"view.added"}"#)]
+        );
+    }
+
+    /// A detach that names no target, answered by a browser holding no page:
+    /// there is nothing to attach to, the ask is over, and the session waits
+    /// for the next announcement — exactly as a detach whose target is gone
+    /// with the document does.
+    #[test]
+    fn a_detach_without_a_target_and_no_page_waits_for_the_next_announcement() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1"},
+                }),
+            )
+            .expect("detach without a target");
+        let ask_id = cdp.sent.last().expect("the recovery ask")["id"]
+            .as_i64()
+            .expect("the request id");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": ask_id,
+                    "result": {"targetInfos": [{"targetId": "W1", "type": "service_worker"}]},
+                }),
+            )
+            .expect("a reply naming no page");
+        assert!(cdp.sent.is_empty(), "there is no page to attach to");
+        assert!(
+            session.get_targets.is_none(),
+            "the recovery ask is answered"
+        );
+        assert!(!session.is_ready());
 
         session
             .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
@@ -2195,6 +2463,155 @@ mod tests {
                 .and_then(Value::as_str),
             Some("T2"),
             "the announced page is attached"
+        );
+    }
+
+    /// A page announced while the recovery ask is still out attaches once:
+    /// the ask is for the same page, so its late reply must not attach it
+    /// again.
+    #[test]
+    fn a_page_announced_while_the_recovery_ask_is_out_is_attached_once() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1"},
+                }),
+            )
+            .expect("detach without a target");
+        let ask_id = cdp.sent.last().cloned().expect("the recovery ask")["id"]
+            .as_i64()
+            .expect("the request id");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T2"))
+            .expect("announced");
+        assert_eq!(cdp.methods(), ["Target.attachToTarget"]);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": ask_id,
+                    "result": {"targetInfos": [{"targetId": "T2", "type": "page"}]},
+                }),
+            )
+            .expect("the late reply to the recovery ask");
+        assert_eq!(
+            cdp.methods(),
+            ["Target.attachToTarget"],
+            "the page is not attached twice"
+        );
+        assert!(
+            session.get_targets.is_none(),
+            "the recovery ask is answered"
+        );
+    }
+
+    /// A `Target.getTargets` the browser refuses is asked for again, bounded
+    /// like the attach: the ask is the only way back from a detach that named
+    /// no target, and no other message repeats it.
+    #[test]
+    fn a_refused_recovery_ask_is_asked_for_again_a_bounded_number_of_times() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1"},
+                }),
+            )
+            .expect("detach without a target");
+        let mut sent = 1;
+        let mut last_id = cdp.sent.last().expect("the first ask")["id"]
+            .as_i64()
+            .expect("the request id");
+        cdp.sent.clear();
+
+        loop {
+            session
+                .handle_cdp(
+                    &mut cdp,
+                    &out,
+                    json!({
+                        "id": last_id,
+                        "error": {"code": -32000, "message": "nope"},
+                    }),
+                )
+                .expect("the refusal");
+            let Some(next) = cdp.sent.last().cloned() else {
+                break;
+            };
+            assert_eq!(next["method"], "Target.getTargets");
+            last_id = next["id"].as_i64().expect("the request id");
+            cdp.sent.clear();
+            sent += 1;
+        }
+
+        assert_eq!(
+            sent, GET_TARGETS_ATTEMPTS as usize,
+            "the number of attempts is bounded"
+        );
+        assert!(
+            session.get_targets.is_none(),
+            "and the session has stopped waiting for a reply"
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T2"))
+            .expect("the page announced afterwards");
+        assert_eq!(
+            cdp.methods(),
+            ["Target.attachToTarget"],
+            "a page announcement is another opportunity"
+        );
+    }
+
+    /// A reply to the recovery ask that the transport dropped never reaches
+    /// the session, so the ask is sent again — after an outstanding attach
+    /// has had first claim on the lost reply, which is the one that installs
+    /// the bridge.
+    #[test]
+    fn a_dropped_recovery_reply_asks_for_the_targets_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "S1"},
+                }),
+            )
+            .expect("detach without a target");
+        cdp.sent.clear();
+
+        session
+            .handle_dropped_reply(&mut cdp)
+            .expect("the lost reply");
+        let retry = cdp.sent.last().cloned().expect("a second ask went out");
+        assert_eq!(retry["method"], "Target.getTargets");
+        assert_eq!(
+            session.get_targets.as_ref().map(|ask| ask.attempts),
+            Some(2)
         );
     }
 
