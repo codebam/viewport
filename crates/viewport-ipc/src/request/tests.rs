@@ -1113,6 +1113,44 @@ fn a_network_passphrase_does_not_print_itself() {
     assert!(printed.contains("kitchen"), "{printed}");
 }
 
+/// The saved session and a host command line must not be printable either.
+/// `session.save`'s `state` is the same window-title/layout blob the
+/// `session.restore` event keeps off the broadcast channel, and
+/// `shell.exec`'s `command` is an arbitrary line handed to `/bin/sh` — paths,
+/// URLs, inline tokens. Both are logged whole at debug on every message
+/// (`ipc.rs`) and whole again when `apply` refuses one against a locked
+/// session, so the `Debug` blanks them by variant. `shell.command` is not
+/// blanked: it is a fixed shell verb, announced verbatim as the public
+/// `shell.command` event.
+#[test]
+fn a_saved_session_or_host_command_does_not_print_itself() {
+    let save = Request::SessionSave {
+        state: r#"{"views":[{"title":"secret window"}]}"#.to_owned(),
+    };
+    let printed = format!("{save:?}");
+    assert!(!printed.contains("secret window"), "{printed}");
+    assert!(printed.contains("<secret>"), "{printed}");
+    assert!(printed.contains("session.save"), "{printed}");
+
+    let exec = Request::ShellExec {
+        command: "curl https://example.invalid/?token=hunter2".to_owned(),
+    };
+    let printed = format!("{exec:?}");
+    assert!(!printed.contains("hunter2"), "{printed}");
+    assert!(!printed.contains("example.invalid"), "{printed}");
+    assert!(printed.contains("<secret>"), "{printed}");
+    assert!(printed.contains("shell.exec"), "{printed}");
+
+    // A shell verb is a public name, not a command line: it prints, so a
+    // refusal against a locked session still says what was asked for.
+    let verb = Request::ShellCommand {
+        command: "workspace.switch".to_owned(),
+        args: vec!["2".to_owned()],
+    };
+    let printed = format!("{verb:?}");
+    assert!(printed.contains("workspace.switch"), "{printed}");
+}
+
 #[test]
 fn remaining_view_session_service_and_config_requests_parse_with_defaults() {
     assert_eq!(

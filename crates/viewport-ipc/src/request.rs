@@ -53,19 +53,38 @@ impl Secret {
 /// One request as the log may see it.
 ///
 /// `Request` is printed whole when `apply` refuses one against a locked
-/// session, and at debug for every message the compositor receives. Two of its
-/// fields are secrets: `session.unlock`'s password already travels in
-/// [`Secret`], and `network.connect`'s passphrase is a plain `Option<String>`
-/// because that is the wire shape and the handler wants a `String`. The
-/// derived `Debug` printed that passphrase. This implementation serialises the
-/// request and replaces every value under a known secret key, at any depth,
-/// with a fixed placeholder, so a future secret named `password` or
-/// `passphrase` is covered without anybody having to remember a logging rule.
+/// session, and at debug for every message the compositor receives. Four of
+/// its fields must not reach that log: `session.unlock`'s password already
+/// travels in [`Secret`], and `network.connect`'s passphrase is a plain
+/// `Option<String>` because that is the wire shape and the handler wants a
+/// `String`. The derived `Debug` printed that passphrase. This implementation
+/// serialises the request and replaces every value under a known secret key,
+/// at any depth, with a fixed placeholder, so a future secret named
+/// `password` or `passphrase` is covered without anybody having to remember
+/// a logging rule.
+///
+/// `session.save`'s `state` and `shell.exec`'s `command` are redacted by
+/// variant rather than by key. The saved session is the serialized twin of
+/// the `session.restore` event `Event` keeps off the broadcast channel, and
+/// the `shell.exec` command is an arbitrary host command line (`curl`, paths,
+/// inline tokens), not the fixed verb `shell.command` carries — so both
+/// blanks the whole field under its variant even though `state` and
+/// `command` are also field names on public messages.
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match serde_json::to_value(self) {
             Ok(mut value) => {
-                redact_secrets(&mut value, &["password", "passphrase"]);
+                let mut secret: &[&str] = &["password", "passphrase"];
+                // The saved session and a host command line are whole-field
+                // payloads, redacted by variant like `Event::SessionRestore`:
+                // keying on `state`/`command` would also blank the public
+                // `shell.command` verb and nested config values.
+                if matches!(self, Self::SessionSave { .. }) {
+                    secret = &["state", "password", "passphrase"];
+                } else if matches!(self, Self::ShellExec { .. }) {
+                    secret = &["command", "password", "passphrase"];
+                }
+                redact_secrets(&mut value, secret);
                 write!(f, "{value}")
             }
             // A float JSON cannot carry (a NaN layout scale) is the one way
@@ -79,12 +98,14 @@ impl std::fmt::Debug for Request {
 /// depth.
 ///
 /// Both `Debug` implementations in this crate print through it: `Request` for
-/// the password on `session.unlock` and the passphrase on `network.connect`,
-/// and `Event` for the payloads its `is_private` keeps off the broadcast
-/// channel (clipboard text, notification bodies, the saved session, an AI
-/// login's device code). Walking the *serialised* message rather than the
-/// struct is what covers a secret nested inside a list — `clipboard.history`'s
-/// entries — with the same rule as a field on the variant.
+/// the password on `session.unlock`, the passphrase on `network.connect`, and
+/// — by variant, like `Event` below — the saved session on `session.save` and
+/// the host command line on `shell.exec`, and `Event` for the payloads its
+/// `is_private` keeps off the broadcast channel (clipboard text, notification
+/// bodies, the saved session, an AI login's device code). Walking the
+/// *serialised* message rather than the struct is what covers a secret nested
+/// inside a list — `clipboard.history`'s entries — with the same rule as a
+/// field on the variant.
 pub(crate) fn redact_secrets(value: &mut serde_json::Value, secret: &[&str]) {
     match value {
         serde_json::Value::Object(fields) => {
