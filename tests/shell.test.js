@@ -12536,6 +12536,302 @@ if (mode === 'tiling') {
       && sh.bspPickForTest(1080, 1920) === 'vertical');
 }
 
+/* --- tiling split/move/close edge cases -------------------------------- *
+ *
+ * The cases above exercise consume/expel in the scrolling strip and a close
+ * beside a flat neighbour. What they do not reach is the manual tiling tree
+ * itself: a repeated split in one axis, a move across a neighbour, a column
+ * holding more than a pair, a close inside a nest, and fullscreen/minimized
+ * over a nested tree. Each sub-case runs on its own workspace so no tree is
+ * shared with a later section, and each restores the plain rules and the
+ * first workspace it leaves behind. */
+if (mode === 'tiling') {
+  const sh = globalThis.__shell;
+  const homeWs = sh.outputs.get(sh.activeOutput).workspace;
+  const openTile = (id) => emit({ type: 'view.added', id,
+    title: `edge ${id}`, app_id: 'edge', tag: null, output: 'DP-1',
+    min_width: 0, min_height: 0, floating: false, minimized: false,
+    width: 800, height: 600 });
+  const go = (ws) => emit({ type: 'shell.command',
+    command: 'workspace.switch', args: [String(ws)] });
+  const leafIds = (node) => node == null ? []
+    : node.type === 'leaf' ? [node.id]
+    : (node.children ?? []).flatMap(leafIds);
+  const orderOf = (ws, ...ids) => leafIds(sh.workspaces.get(ws))
+    .filter((id) => ids.includes(id));
+  const parentOf = (node, id) => {
+    if (!node || node.type === 'leaf') return null;
+    for (const child of node.children ?? []) {
+      if (child.type === 'leaf' && child.id === id) return node;
+      const found = parentOf(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+  const shapeOf = (node) => node == null ? null
+    : node.type === 'leaf' ? node.id
+    : { dir: node.dir, layout: node.layout ?? 'split',
+        children: (node.children ?? []).map(shapeOf) };
+
+  /* Splitting twice in the same axis grows one flat container, not a nest:
+     the second split sees a parent already running that way and simply
+     inserts beside the focused window. */
+  {
+    const ws = 8101;
+    go(ws);
+    for (const id of [81011, 81012]) openTile(id);
+    emit({ type: 'view.focused', id: 81012 });
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['horizontal'] });
+    openTile(81013);
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['horizontal'] });
+    openTile(81014);
+    const root = sh.workspaces.get(ws);
+    check('splitting twice horizontally keeps one flat row of four',
+      root?.dir === 'horizontal'
+      && root.children.length === 4
+      && root.children.every((c) => c.type === 'leaf')
+      && orderOf(ws, 81011, 81012, 81013, 81014).join(',') === '81011,81012,81013,81014');
+    check('each split landed right of the focused window',
+      root?.children?.[3]?.id === 81014);
+    for (const id of [81011, 81012, 81013, 81014]) emit({ type: 'view.removed', id });
+  }
+
+  /* The other axis is the contrasting case: a vertical split of a window
+     already in a horizontal row wraps it in its own vertical container
+     rather than flattening the row. */
+  {
+    const ws = 8102;
+    go(ws);
+    for (const id of [81021, 81022]) openTile(id);
+    emit({ type: 'view.focused', id: 81022 });
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['vertical'] });
+    openTile(81023);
+    const root = sh.workspaces.get(ws);
+    const wrap = root?.children?.[1];
+    check('a vertical split nests under the focused column',
+      root?.dir === 'horizontal' && root.children.length === 2
+      && wrap?.type === 'split' && wrap.dir === 'vertical'
+      && wrap.children.map((c) => c.id).join(',') === '81022,81023');
+  }
+
+  /* Moving a window to the opposite side of its neighbour. Along the
+     parent's axis a move swaps, so two moves right carry the leftmost
+     window to the far end; the same window then cannot move further, and
+     the failed move leaves the tree untouched rather than handing it to
+     the next monitor. */
+  {
+    const ws = 8102;
+    go(ws);
+    emit({ type: 'view.focused', id: 81021 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    check('moving right enters the neighbouring container',
+      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
+      && shapeOf(sh.workspaces.get(ws))?.dir === 'vertical');
+    emit({ type: 'view.focused', id: 81021 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    check('a move at the far end of the nest leaves it on the opposite side',
+      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
+      && parentOf(sh.workspaces.get(ws), 81021) === sh.workspaces.get(ws));
+    const beforeEdge = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
+    const outMark = sent.length;
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    check('a move past the far side changes nothing on this workspace',
+      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === beforeEdge);
+    check('instead of carrying the window to another monitor',
+      sh.workspaceOfForTest(81021) === ws
+      && !sent.slice(outMark).some((m) => m.type === 'view.focus'
+        && m.id !== 81021));
+    emit({ type: 'view.focused', id: 81021 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['left'] });
+    check('moving left promotes it back out of the nest',
+      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023');
+    for (const id of [81021, 81022, 81023]) emit({ type: 'view.removed', id });
+  }
+
+  /* Moving across the parent's axis promotes the window into the
+     grandparent, beside the whole container it left — here out of its
+     vertical nest and to the right of the nest, at the root's own level. */
+  {
+    const ws = 8103;
+    go(ws);
+    for (const id of [81031, 81032]) openTile(id);
+    emit({ type: 'view.focused', id: 81032 });
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['vertical'] });
+    openTile(81033);
+    emit({ type: 'view.focused', id: 81032 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['up'] });
+    const root = sh.workspaces.get(ws);
+    check('moving across the axis promotes the window out of its nest',
+      shapeOf(root)?.dir === 'vertical'
+      && root.children[0]?.id === 81032
+      && parentOf(root, 81032) === root
+      && orderOf(ws, 81031, 81033).join(',') === '81031,81033');
+    check('and no window was lost in the promotion',
+      orderOf(ws, 81031, 81032, 81033).join(',') === '81032,81031,81033');
+    for (const id of [81031, 81032, 81033]) emit({ type: 'view.removed', id });
+  }
+
+  /* Consume and expel over a column with three windows. Consume pulls the
+     first window of the next column in below the focused one; expelling
+     pushes the focused window back out as its own column. Run twice each
+     way so a 3+ column is the thing actually being taken apart and put
+     back, and so the inverse pair ends where it started. */
+  {
+    const ws = 8104;
+    go(ws);
+    for (const id of [81041, 81042, 81043, 81044, 81045]) openTile(id);
+    emit({ type: 'view.focused', id: 81041 });
+    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
+    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
+    let root = sh.workspaces.get(ws);
+    let column = root?.children?.[0];
+    check('consume twice stacks the next two windows under the focused one',
+      column?.type === 'split' && column.dir === 'vertical'
+      && column.children.map((c) => c.id).join(',') === '81041,81042,81043');
+    check('and the strip is two columns shorter for it',
+      root?.children?.length === 3
+      && orderOf(ws, 81041, 81042, 81043, 81044, 81045).join(',')
+        === '81041,81042,81043,81044,81045');
+
+    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
+    root = sh.workspaces.get(ws);
+    column = root?.children?.[0];
+    check('expelling the focused window gives it a column of its own',
+      root?.children?.length === 4
+      && root.children[1]?.id === 81041
+      && column?.children?.map((c) => c.id).join(',') === '81042,81043');
+
+    emit({ type: 'view.focused', id: 81042 });
+    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
+    root = sh.workspaces.get(ws);
+    check('expelling again leaves a plain column rather than a one-window stack',
+      root?.children?.length === 5
+      && root.children[1]?.id === 81042
+      && ![...root.children].some((c) => c.type === 'split'
+        && c.children.length === 1));
+    check('and every window is still on the workspace',
+      orderOf(ws, 81041, 81042, 81043, 81044, 81045).length === 5);
+    for (const id of [81041, 81042, 81043, 81044, 81045]) {
+      emit({ type: 'view.removed', id });
+    }
+  }
+
+  /* Closing the focused window inside a nested split. The successor is the
+     sibling it shared the inner container with — before it in that
+     container, then after it — not the first window on the workspace, and
+     the singly-occupied nest is inlined away once its last-but-one window
+     goes. */
+  {
+    const ws = 8105;
+    go(ws);
+    for (const id of [81051, 81052, 81055]) openTile(id);
+    emit({ type: 'view.focused', id: 81052 });
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['vertical'] });
+    openTile(81053);
+    openTile(81054);
+    emit({ type: 'view.focused', id: 81053 });
+
+    let mark = sent.length;
+    emit({ type: 'view.removed', id: 81053 });
+    let focus = sent.slice(mark).find((m) => m.type === 'view.focus');
+    check('closing the middle of a nest focuses its previous sibling',
+      focus?.id === 81052);
+    let root = sh.workspaces.get(ws);
+    check('and the nest keeps its other two windows',
+      orderOf(ws, 81051, 81052, 81054, 81055).join(',') === '81051,81052,81054,81055'
+      && [81051, 81052, 81054].every((id) => sh.workspaceOfForTest(id) === ws));
+
+    emit({ type: 'view.focused', id: 81052 });
+    mark = sent.length;
+    emit({ type: 'view.removed', id: 81052 });
+    focus = sent.slice(mark).find((m) => m.type === 'view.focus');
+    check('closing the first of the inlined row focuses its neighbour in the tree',
+      focus?.id === 81051);
+    root = sh.workspaces.get(ws);
+    check('and closing it inlines the row one window further',
+      shapeOf(root)?.dir === 'vertical'
+      && orderOf(ws, 81051, 81054, 81055).join(',') === '81051,81054,81055');
+    for (const id of [81051, 81054, 81055]) emit({ type: 'view.removed', id });
+  }
+
+  /* Fullscreen and minimized over the same nested tree. Fullscreen covers
+     the output without the leaf leaving its container; minimizing hides the
+     leaf but keeps its slot, so the nest still holds it and a sibling is
+     what the eye falls on. */
+  {
+    const ws = 8106;
+    go(ws);
+    for (const id of [81061, 81062, 81063]) openTile(id);
+    emit({ type: 'view.focused', id: 81062 });
+    emit({ type: 'shell.command', command: 'layout.split',
+      args: ['vertical'] });
+    openTile(81064);
+    emit({ type: 'view.focused', id: 81062 });
+
+    const treeBefore = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
+    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
+    const nestedView = sh.views.get(81062);
+    check('fullscreen marks the nested window and its output',
+      sh.fullscreenOnForTest(ws) === 81062
+      && nestedView?.el.classList.contains('fullscreen'));
+    check('without the leaf leaving its container',
+      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === treeBefore
+      && sh.workspaceOfForTest(81062) === ws);
+    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
+    check('leaving fullscreen restores the tiled rendering',
+      sh.fullscreenOnForTest(ws) === null
+      && !nestedView.el.classList.contains('fullscreen'));
+
+    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
+    emit({ type: 'shell.command', command: 'window.minimized.set',
+      args: ['81062', '1'] });
+    check('a fullscreen window minimized is hidden but still recorded',
+      sh.fullscreenOnForTest(ws) === 81062
+      && nestedView.el.hidden === true
+      && nestedView.el.classList.contains('minimized'));
+    check('and its slot survives the minimize',
+      parentOf(sh.workspaces.get(ws), 81062) != null
+      && orderOf(ws, 81061, 81062, 81063, 81064).includes(81062));
+    emit({ type: 'shell.command', command: 'window.minimized.set',
+      args: ['81062', '0'] });
+    check('unminimizing brings the fullscreen rendering back',
+      nestedView.el.hidden === false
+      && nestedView.el.classList.contains('fullscreen')
+      && !nestedView.el.classList.contains('minimized'));
+    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
+    check('and leaving fullscreen afterwards tiles it again',
+      !nestedView.el.classList.contains('fullscreen')
+      && nestedView.el.hidden === false);
+
+    emit({ type: 'shell.command', command: 'window.minimized.set',
+      args: ['81064', '1'] });
+    const sibling = sh.views.get(81064);
+    check('a minimized leaf inside a nest is omitted, not unplaced',
+      sibling.el.hidden === true
+      && sh.workspaceOfForTest(81064) === ws
+      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
+        === '81061,81062,81064,81063');
+    emit({ type: 'shell.command', command: 'window.minimized.set',
+      args: ['81064', '0'] });
+    check('and restoring it puts it back on screen in its slot',
+      sibling.el.hidden === false
+      && sh.workspaceOfForTest(81064) === ws
+      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
+        === '81061,81062,81064,81063');
+    for (const id of [81061, 81062, 81063, 81064]) {
+      emit({ type: 'view.removed', id });
+    }
+  }
+
+  go(homeWs);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+}
+
 /* --- user shell extensions + live hot-reload -------------------------- */
 {
   const sh = globalThis.__shell;
