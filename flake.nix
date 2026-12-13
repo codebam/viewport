@@ -68,17 +68,28 @@
         # WPE tarball, and we inherit nixpkgs' dependency closure rather than
         # re-deriving ~40 buildInputs by hand.
         #
+        # The version is pinned by hand below (nixpkgs has no wpewebkit to
+        # inherit it from), so a nixpkgs bump of webkitgtk would silently
+        # strand this backend on the old WebKit — same hazard the CEF line
+        # guard below exists for. `assertMsg` returns a Bool, not a value, so
+        # it guards the version assert-style as the CEF guard does; the
+        # bubblewrap-patch guard further down applies to its filtered list.
+        #
         # We build with ENABLE_WPE_PLATFORM=ON, which selects WPE_API_VERSION
         # 2.0 and gives us WPEDisplay/WPEView subclassing plus WPEBufferDMABuf.
         # That drops libwpe and libwpe-fdo from the graph entirely.
         # ------------------------------------------------------------------
-        wpewebkit = (pkgs.webkitgtk_6_0.overrideAttrs (old: {
+        wpewebkitVersion = "2.54.2";
+        wpewebkit = assert pkgs.lib.assertMsg
+          (wpewebkitVersion == pkgs.webkitgtk_6_0.version)
+          "wpewebkit pins WebKit ${wpewebkitVersion}, but nixpkgs' webkitgtk is ${pkgs.webkitgtk_6_0.version}: the WPE backend would silently stay on an old WebKit while every other backend tracks nixpkgs. Bump wpewebkitVersion (name, version, src url, and the tarball hash) together with nixpkgs, or pin nixpkgs.";
+        (pkgs.webkitgtk_6_0.overrideAttrs (old: {
           # nixpkgs sets `name` directly (with an +abi= suffix), and `name`
           # wins over pname/version — so it has to be overridden explicitly or
           # the store path still claims to be webkitgtk.
-          name = "wpewebkit-2.54.2";
+          name = "wpewebkit-${wpewebkitVersion}";
           pname = "wpewebkit";
-          version = "2.54.2";
+          version = wpewebkitVersion;
 
           # nixpkgs declares a devdoc output, populated by gi-docgen under
           # ENABLE_DOCUMENTATION. We build with documentation off, so nothing
@@ -90,7 +101,7 @@
           outputs = [ "out" "dev" ];
 
           src = pkgs.fetchurl {
-            url = "https://wpewebkit.org/releases/wpewebkit-2.54.2.tar.xz";
+            url = "https://wpewebkit.org/releases/wpewebkit-${wpewebkitVersion}.tar.xz";
             hash = "sha256-8yhOGeR/y1rIxjwuHBE9vWWyQj64pUX1s0VweCkAT1Y=";
           };
 
@@ -105,14 +116,19 @@
           # If nixpkgs renames/removes that patch this filter yields []: the
           # derivation still builds and the sandbox failure above returns at run
           # time with no eval signal, so refuse evaluation instead.
-          patches = let
-            filtered = builtins.filter
-              (p: builtins.match ".*fix-bubblewrap-paths.*" (toString p) != null)
-              (old.patches or [ ]);
-          in
-            pkgs.lib.assertMsg (builtins.length filtered == 1)
-              "wpewebkit: expected exactly one fix-bubblewrap-paths patch in nixpkgs' webkitgtk patches, found ${toString (builtins.length filtered)}; nixpkgs patch list: ${pkgs.lib.concatMapStringsSep ", " toString (old.patches or [ ])}"
-              filtered;
+          patches =
+            let
+              filtered = builtins.filter
+                (p: builtins.match ".*fix-bubblewrap-paths.*" (toString p) != null)
+                (old.patches or [ ]);
+              # `lib.assertMsg` is `pred || throw msg` — a Bool, not a
+              # pass-through (that is `lib.assert`) — so applying it to
+              # `filtered` tried to call a Bool and every forced evaluation
+              # of this package failed. Guard it, then return the list.
+            in
+            assert pkgs.lib.assertMsg (builtins.length filtered == 1)
+              "wpewebkit: expected exactly one fix-bubblewrap-paths patch in nixpkgs' webkitgtk patches, found ${toString (builtins.length filtered)}; nixpkgs patch list: ${pkgs.lib.concatMapStringsSep ", " toString (old.patches or [ ])}";
+            filtered;
 
           # Likewise, GTK-specific postPatch fixups do not apply here.
           postPatch = ''
