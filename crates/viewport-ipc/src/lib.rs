@@ -87,44 +87,152 @@ pub fn parse(bytes: &[u8]) -> Result<Request, ParseError> {
     // straight into what dispatch needs. The staged checks below are the
     // error-message oracle, so they can wait for a failure — which is what
     // keeps a successful request from being decoded twice.
-    if let Ok(request) = serde_json::from_slice::<Request>(bytes) {
-        return Ok(request);
+    //
+    // The complaint is kept rather than thrown away: it is the same one a
+    // second decode of the bytes would produce, and a rejected message needs
+    // it to say what was wrong with its body.
+    let body_error = match serde_json::from_slice::<Request>(bytes) {
+        Ok(request) => return Ok(request),
+        Err(error) => error,
+    };
+
+    // A body the request decoder could not even read is not JSON, whatever
+    // `type` it claimed — including one nested past the parser's recursion
+    // limit, which the name-only scan below walks as an opaque value and would
+    // otherwise accept.
+    if !matches!(body_error.classify(), serde_json::error::Category::Data) {
+        return Err(ParseError::Malformed {
+            message: body_error.to_string(),
+        });
     }
 
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| ParseError::Malformed {
+    // The staged path is the oracle for *why* a message was rejected, so it
+    // runs only after the fast path above has already rejected the bytes — and
+    // it reads the name alone. Decoding the whole document into a
+    // `serde_json::Value` to look one member up cost a full decode, and the
+    // memory for it, per refused message, up to the framing cap; nothing but
+    // the name is ever reported against.
+    let name = type_header(bytes)?;
+
+    // serde cannot tell "no such variant" from "that variant, malformed", so
+    // the dispatch-table membership check has to be its own step.
+    if is_known_type(&name) {
+        Err(ParseError::BadBody {
+            name,
+            message: body_error.to_string(),
+        })
+    } else {
+        Err(ParseError::UnknownType { name })
+    }
+}
+
+/// The `type` member of a message object, and nothing else.
+///
+/// A refused message is reported against the name it gave, so that one member
+/// is all the staged path has to decode; every other member is skipped.
+enum TypeHeader {
+    /// A JSON object, with the value under `"type"` if it had one.
+    Object(Option<serde_json::Value>),
+    /// An array, a string, a number, a boolean or null.
+    NotAnObject,
+}
+
+impl<'de> serde::Deserialize<'de> for TypeHeader {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HeaderVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+            type Value = TypeHeader;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with a 'type' member")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<TypeHeader, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "type" {
+                        // Last one wins, as it did when the whole document was
+                        // decoded into a `Value`.
+                        name = Some(map.next_value::<serde_json::Value>()?);
+                    } else {
+                        // Walked for syntax, not decoded: a body that is valid
+                        // JSON but the wrong shape still reports its own
+                        // `serde` complaint, and a broken one is still
+                        // malformed.
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(TypeHeader::Object(name))
+            }
+
+            // The rest are walked the same way, so trailing or malformed
+            // content is still `Malformed` rather than "not an object".
+            fn visit_seq<A>(self, mut seq: A) -> Result<TypeHeader, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+
+            fn visit_unit<E>(self) -> Result<TypeHeader, E> {
+                Ok(TypeHeader::NotAnObject)
+            }
+        }
+
+        deserializer.deserialize_any(HeaderVisitor)
+    }
+}
+
+/// The name a refused message reports itself under.
+///
+/// A body that is not JSON at all is `Malformed` with the parser's own
+/// complaint; a well-formed one names a type or is rejected for not having
+/// one.
+fn type_header(bytes: &[u8]) -> Result<String, ParseError> {
+    let header =
+        serde_json::from_slice::<TypeHeader>(bytes).map_err(|e| ParseError::Malformed {
             message: e.to_string(),
         })?;
-
-    let object = value.as_object().ok_or(ParseError::NotAnObject)?;
-
-    let name = object
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(ParseError::MissingType)?
-        .to_owned();
-
-    // The staged path is the oracle for *why* a message was rejected, so it
-    // runs only after the fast path above has already rejected the bytes. From
-    // the bytes again rather than from the parsed value. `from_value` would
-    // deep-clone the whole document per rejected message — up to the framing
-    // cap — purely so the staged checks above could keep it alive long enough
-    // to name the type in an error. They only need the name, and that is
-    // already owned. Nothing is lost by reading the bytes a second time:
-    // `from_slice` reports the line and column of a bad body where
-    // `from_value`, which has no positions to point at, reports neither.
-    serde_json::from_slice(bytes).map_err(|e| {
-        // serde cannot tell "no such variant" from "that variant, malformed",
-        // so the dispatch-table membership check has to be its own step.
-        if is_known_type(&name) {
-            ParseError::BadBody {
-                name,
-                message: e.to_string(),
-            }
-        } else {
-            ParseError::UnknownType { name }
-        }
-    })
+    match header {
+        TypeHeader::NotAnObject => Err(ParseError::NotAnObject),
+        TypeHeader::Object(None) => Err(ParseError::MissingType),
+        TypeHeader::Object(Some(serde_json::Value::String(name))) => Ok(name),
+        // `{"type":5}`, `{"type":null}`, `{"type":{}}`, `{"type":true}` — the
+        // shapes that used to reach a `strcmp()` on NULL.
+        TypeHeader::Object(Some(_)) => Err(ParseError::MissingType),
+    }
 }
 
 /// Every type this build dispatches: the C table (`src/ipc.c:1415`) and the
@@ -293,6 +401,51 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn a_broken_document_is_malformed_whatever_its_type_says() {
+        // The name-only scan skips the members it does not read, so a document
+        // that is not JSON still has to be caught — by walking it for syntax,
+        // and by the request decoder's own complaint when it could not even
+        // read the bytes.
+        for raw in [
+            b"[1,".as_slice(),
+            b"[1, 2] x",
+            b"\"hi\" x",
+            b"{ nope",
+            br#"{"type":"view.close","id":1} x"#,
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(
+                matches!(error, ParseError::Malformed { .. }),
+                "{:?} -> {error:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    /// Nesting past `serde_json`'s recursion limit is not readable by the
+    /// request decoder, so it stays `Malformed` — the name scan walks nested
+    /// values opaquely and would otherwise take `type` at its word.
+    #[test]
+    fn nesting_past_the_recursion_limit_is_malformed() {
+        let deep = format!(
+            "{{\"type\":\"view.focus\",\"x\":{}{}}}",
+            "[".repeat(2000),
+            "]".repeat(2000)
+        );
+        let error = parse(deep.as_bytes()).unwrap_err();
+        assert_eq!(error.context(), "ipc");
+        assert!(matches!(error, ParseError::Malformed { .. }), "{error:?}");
+    }
+
+    /// The name scan keeps the last `type` member, as reading the document into
+    /// a `Value` did.
+    #[test]
+    fn a_repeated_type_is_reported_by_its_last_value() {
+        let error = parse(br#"{"type":"view.close","type":"view.teleport"}"#).unwrap_err();
+        assert_eq!(error.context(), "view.teleport");
     }
 
     /// The two lists say the same thing, or a malformed message is reported as
