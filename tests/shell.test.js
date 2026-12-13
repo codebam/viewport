@@ -597,6 +597,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' MAX_RULE_REGEX_CACHEForTest: MAX_RULE_REGEX_CACHE,'
   + ' maximizedForTest: maximized,'
   + ' dynamicOrderForTest: dynamicOrder,'
+  /* The comparison the arrangements themselves use to decide whether a tree
+     already looks like the one they would build: structure and window ids,
+     with the weights a divider drag set left out. Exported because it is the
+     shape a dynamic mode is a function of, and the tests below pin exactly
+     that. */
+  + ' shapeOfForTest: shapeOf,'
   + ' visibleLeavesForTest: visibleLeaves, containsNodeForTest: containsNode,'
   + ' collapseForTest: collapse, newSplitForTest: newSplit,'
   + ' masterStackForTest: masterStack, bspPickForTest: bspPick,'
@@ -4143,6 +4149,371 @@ if (mode === 'tiling') {
   emit({ type: 'view.removed', id: 90 });
   check('closing it rearranges back', ids().length === opened);
   emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
+
+  {
+    /* The generated trees, pinned.
+     *
+     * A dynamic arrangement is one rule — this workspace's windows, in tree
+     * order, in; a tree out — and the four modes differ only in what the rule
+     * is. Everything else in the shell reads the result as an ordinary tree,
+     * so the shape is the contract: a change to it that nobody asked for
+     * changes every layout above as well, silently. The stub hands every
+     * element the same rect, so the shape is also the only thing here that
+     * can be stated exactly.
+     *
+     * A workspace of its own, so the fixture is exactly the windows named
+     * below and nothing earlier in this file can move it. The four are opened
+     * in order and then removed again, and the desk is put back on workspace
+     * 1 before the block ends. */
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['8'] });
+    const home = () => globalThis.__shell.workspaces.get(8);
+    const shape = () => globalThis.__shell.shapeOfForTest(home());
+    const order = () => globalThis.__shell.dynamicOrderForTest(home()).join(',');
+    const arrange = (name) => emit({ type: 'shell.command', command: 'layout.mode',
+      args: [name] });
+    const open = (id) => emit({ type: 'view.added', id, title: `w${id}`,
+      app_id: 'dynamic', output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, width: 800, height: 600 });
+    const focusOn = (id) => emit({ type: 'view.focused', id });
+    const move = (direction) =>
+      emit({ type: 'shell.command', command: 'window.move', args: [direction] });
+
+    for (const id of [210, 211, 212, 213]) { open(id); focusOn(id); }
+    check('the fixture is the four windows it opened, in that order',
+      order() === '210,211,212,213');
+
+    /* What each mode makes of them. */
+    arrange('master-stack');
+    check('master-stack gives the first window one side and stacks the rest',
+      shape() === '(horizontal:210 (vertical:211 212 213))');
+    arrange('spiral');
+    check('spiral halves what is left, turning ninety degrees each time',
+      shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+    arrange('bsp');
+    check('bsp makes the same nest, cutting the region in front of it',
+      shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+    arrange('grid');
+    check('grid lays four out as two rows of two',
+      shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+
+    {
+      /* Moving a window through a generated arrangement.
+       *
+       * A dynamic mode rebuilds the tree from window order on the way into
+       * every relayout, so a move that splices the tree it was handed is
+       * undone by that rebuild: the leaf is re-parented into the same order
+       * slot, and every press after the first is a no-op. What a move has to
+       * change is the order itself, one place per press, because the order is
+       * the whole input the arrangement is built from.
+       *
+       * The last window of the stack is the case the docs promise: master is
+       * order[0], so three presses of Mod4+Shift+h promote it and one press of
+       * Mod4+Shift+l gives the pane back. */
+      arrange('master-stack');
+      focusOn(213);
+      move('left');
+      check('a move inside an arrangement steps the window one place through the order',
+        order() === '210,211,213,212');
+      move('left');
+      move('left');
+      check('and three presses carry the last of the stack to the master pane',
+        order() === '213,210,211,212'
+        && shape() === '(horizontal:213 (vertical:210 211 212))');
+      move('right');
+      check('one press back demotes the master again',
+        order() === '210,213,211,212'
+        && shape() === '(horizontal:210 (vertical:213 211 212))');
+      move('right');
+      move('right');
+      check('and walking it to the end restores the pinned tree',
+        order() === '210,211,212,213'
+        && shape() === '(horizontal:210 (vertical:211 212 213))');
+    }
+
+    {
+      /* A window that sits first inside its own frame, which is where a
+         structural move has nowhere to go: in the spiral 211 is the first
+         child of the nest, so splicing the tree can only re-insert it at the
+         same index. Its order position is what has to change. */
+      arrange('spiral');
+      focusOn(211);
+      move('left');
+      check('the first window of a spiral frame is not stuck',
+        order() === '211,210,212,213'
+        && shape() === '(horizontal:211 (vertical:210 (horizontal:212 213)))');
+      move('right');
+      check('and moving it back rebuilds the arrangement it came from',
+        order() === '210,211,212,213'
+        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+
+      /* And the walk through the nest, which is the same one place per press
+         as the other modes: the arrangement changes shape under each press,
+         and the window still lands on the next order position. */
+      focusOn(213);
+      for (let step = 0; step < 3; step++) move('left');
+      check('three presses carry the last window through the spiral to the front',
+        order() === '213,210,211,212'
+        && shape() === '(horizontal:213 (vertical:210 (horizontal:211 212)))');
+      for (let step = 0; step < 3; step++) move('right');
+      check('and walking it back restores the spiral',
+        order() === '210,211,212,213'
+        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+    }
+
+    {
+      /* bsp and grid take the same walk through the same order — one place
+         per press, wherever the window happens to sit in the nest or the
+         row. */
+      arrange('bsp');
+      focusOn(212);
+      move('left');
+      check('a move walks the bsp nest one place',
+        order() === '210,212,211,213');
+      move('left');
+      check('and repeated moves keep walking it to the front',
+        order() === '212,210,211,213'
+        && shape() === '(horizontal:212 (vertical:210 (horizontal:211 213)))');
+      move('right');
+      move('right');
+      check('and the nest is back as it was pinned',
+        order() === '210,211,212,213'
+        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+
+      arrange('grid');
+      focusOn(213);
+      move('left');
+      check('a move in the grid walks it one place through reading order',
+        order() === '210,211,213,212'
+        && shape() === '(vertical:(horizontal:210 211) (horizontal:213 212))');
+      move('left');
+      check('across a row boundary too',
+        order() === '210,213,211,212'
+        && shape() === '(vertical:(horizontal:210 213) (horizontal:211 212))');
+      move('right');
+      move('right');
+      check('and walking it back restores the pinned grid',
+        order() === '210,211,212,213'
+        && shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+
+      /* The other grid shape the desk can be in: a screen wide enough to hold
+         all four in one row. Same order, same walk — the move does not care
+         what the arrangement does with the order. */
+      const area = globalThis.__shell.outputs
+        .get(globalThis.__shell.activeOutput).windowsEl;
+      const measured = area.__rect;
+      area.__rect = { left: 0, top: 0, width: 3440, height: 1080 };
+      arrange('manual');
+      arrange('grid');
+      check('four windows on a 32:9 screen are one row',
+        shape() === '(horizontal:210 211 212 213)');
+      focusOn(213);
+      for (let step = 0; step < 3; step++) move('left');
+      check('and the same three presses carry it to the front of that row',
+        order() === '213,210,211,212'
+        && shape() === '(horizontal:213 210 211 212)');
+      for (let step = 0; step < 3; step++) move('right');
+      area.__rect = measured;
+    }
+
+    {
+      /* The front of the order is the edge of the arrangement, so a move past
+         it changes nothing here — and with one output there is nowhere to
+         carry the window, which is the same answer a manual tree gives at its
+         own edge. */
+      arrange('master-stack');
+      focusOn(210);
+      move('left');
+      check('a move past the front of the arrangement leaves it alone',
+        order() === '210,211,212,213'
+        && shape() === '(horizontal:210 (vertical:211 212 213))');
+    }
+
+    {
+      /* A window opening joins the arrangement beside the focused one — where
+         insertLeaf put it — and the arrangement is rebuilt around the order
+         that produced. Closing it has to put the arrangement back exactly:
+         this is the pair of events a dynamic mode exists for, and a rebuild
+         that leaves a stray split behind is the failure worth catching. */
+      arrange('master-stack');
+      focusOn(213);
+      open(214);
+      check('a window opened beside the last of the stack joins the stack',
+        shape() === '(horizontal:210 (vertical:211 212 213 214))');
+      emit({ type: 'view.removed', id: 214 });
+      check('and closing it takes it back out again',
+        shape() === '(horizontal:210 (vertical:211 212 213))');
+      focusOn(211);
+      open(215);
+      check('a window opened mid-stack lands in the middle of it',
+        shape() === '(horizontal:210 (vertical:211 215 212 213))');
+      emit({ type: 'view.removed', id: 215 });
+      check('and closing that one restores the stack around the gap',
+        shape() === '(horizontal:210 (vertical:211 212 213))');
+      check('with every window still the one it was', order() === '210,211,212,213');
+    }
+
+    {
+      /* The spiral again. Five windows flip the root: the cut alternates on
+         the count, and a window joining makes it odd. That is the one part of
+         this shape that is not just the four-window tree with a leaf on the
+         end, which is why it is pinned separately. */
+      arrange('spiral');
+      focusOn(213);
+      open(214);
+      check('a fifth window turns the spiral root back across',
+        shape() === '(vertical:210 (horizontal:211 (vertical:212 (horizontal:213 214))))');
+      emit({ type: 'view.removed', id: 214 });
+      check('and closing it turns it back the way it was',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      focusOn(211);
+      open(215);
+      check('a window opened in the middle of the spiral is nested there',
+        shape() === '(vertical:210 (horizontal:211 (vertical:215 (horizontal:212 213))))');
+      emit({ type: 'view.removed', id: 215 });
+      check('and closing it restores the nest around the gap',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      check('with every window still the one it was', order() === '210,211,212,213');
+    }
+
+    {
+      /* bsp is the same nest with the other choice of cut. On this 16:9 area
+         both answer the same at every level, so the four-window trees above
+         are identical — the difference the modes are named for only shows on
+         a screen that is not 16:9, which is the case already covered above.
+         What is pinned here is that an arrival still goes to the end of the
+         nest and a departure still leaves every other window where it was. */
+      arrange('bsp');
+      focusOn(213);
+      open(214);
+      check('a window joining bsp extends the nest rather than the root',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:212 (vertical:213 214))))');
+      emit({ type: 'view.removed', id: 214 });
+      check('and closing it restores the nest',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      focusOn(211);
+      open(215);
+      check('a window opened mid-nest is nested beside the one in focus',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:215 (vertical:212 213))))');
+      emit({ type: 'view.removed', id: 215 });
+      check('and closing it restores the nest around the gap',
+        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      check('with every window still the one it was', order() === '210,211,212,213');
+    }
+
+    {
+      /* The grid, where an arrival changes the row counts rather than
+         extending anything: five on this screen are two rows of three and
+         two, and the remainder goes to the earlier row. */
+      arrange('grid');
+      focusOn(213);
+      open(214);
+      check('a fifth window makes the grid three and two',
+        shape() === '(vertical:(horizontal:210 211 212) (horizontal:213 214))');
+      emit({ type: 'view.removed', id: 214 });
+      check('and closing it goes back to two rows of two',
+        shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+      focusOn(211);
+      open(215);
+      check('a window opened mid-grid fills the row it was opened in',
+        shape() === '(vertical:(horizontal:210 211 215) (horizontal:212 213))');
+      emit({ type: 'view.removed', id: 215 });
+      check('and closing it leaves no hole behind',
+        shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+      check('with every window still the one it was', order() === '210,211,212,213');
+    }
+
+    {
+      /* Who is master, and what focus has to do with it.
+       *
+       * The master is the first window in tree order — the one that has been
+       * there longest, unless something moved. Focus is not part of that
+       * rule: clicking a window in the stack does not hand it the big pane,
+       * which would rearrange the desktop under every click. What focus
+       * decides is where the *next* window lands, because insertLeaf puts it
+       * beside the focused one and the arrangement is built from the order
+       * that produces. */
+      arrange('master-stack');
+      focusOn(211);
+      open(216);
+      check('a window opened from the stack lands beside it, not in the master pane',
+        shape() === '(horizontal:210 (vertical:211 216 212 213))');
+      check('and the master is still the window that was there longest',
+        globalThis.__shell.dynamicOrderForTest(home())[0] === 210);
+      emit({ type: 'view.removed', id: 216 });
+      focusOn(210);
+      open(216);
+      check('opening one from the master puts it first in the stack',
+        shape() === '(horizontal:210 (vertical:216 211 212 213))');
+      emit({ type: 'view.removed', id: 216 });
+      check('and the arrangement closes back up over it',
+        shape() === '(horizontal:210 (vertical:211 212 213))');
+    }
+
+    {
+      /* Promoting the focused window to master.
+       *
+       * There is no promote command: master is order[0], so moving a window
+       * to the front of the order leads the next arrangement. The move is
+       * made from inside the arrangement itself — a move in a dynamic mode
+       * permutes the order the arrangement is built from — and repeated
+       * presses walk the window through the stack until it holds the pane. */
+      arrange('master-stack');
+      focusOn(213);
+      for (let step = 0; step < 3; step++) move('left');
+      check('moving the focused window left carries it to the front of the order',
+        order() === '213,210,211,212');
+      check('and the arrangement hands it the master pane',
+        shape() === '(horizontal:213 (vertical:210 211 212))');
+
+      /* And the master leaving, which is the other way the pane changes
+         hands: the next window in order takes it, with no gap left where the
+         master was. */
+      focusOn(213);
+      emit({ type: 'view.removed', id: 213 });
+      check('closing the master gives the pane to the next window in order',
+        shape() === '(horizontal:210 (vertical:211 212))');
+      focusOn(212);
+      open(217);
+      check('and the arrangement closes back up over the loss',
+        shape() === '(horizontal:210 (vertical:211 212 217))');
+    }
+
+    {
+      /* Switching arrangement rearranges the same windows.
+       *
+       * Every mode reads its order off the tree the previous one built, so a
+       * switch that loses a window loses it for good — the compositor is
+       * still drawing it, and nothing will ever put it back in the tree. The
+       * order has to survive too, or the window that was master becomes a
+       * different window by nobody's choice. */
+      const beforeSwitch = order();
+      const elements = beforeSwitch.split(',')
+        .map((id) => globalThis.__shell.views.get(Number(id))?.el);
+      const rounds = [];
+      for (const name of ['spiral', 'bsp', 'grid', 'master-stack']) {
+        arrange(name);
+        rounds.push(order());
+      }
+      check('every arrangement is built from the same windows, in the same order',
+        rounds.every((round) => round === beforeSwitch)
+        && beforeSwitch === '210,211,212,217');
+      check('and no window left the desk along the way',
+        order().split(',').every((id) => globalThis.__shell.views.has(Number(id))));
+      check('each window is still drawn in the element it was drawn in',
+        beforeSwitch.split(',').every((id, at) =>
+          globalThis.__shell.views.get(Number(id))?.el === elements[at]));
+      check('with the last one back where it was pinned',
+        shape() === '(horizontal:210 (vertical:211 212 217))');
+    }
+
+    /* Back to the desk these cases borrowed. */
+    for (const id of [210, 211, 212, 217]) emit({ type: 'view.removed', id });
+    arrange('manual');
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
+    emit({ type: 'view.focused', id: 4 });
+    check('the desk is back on its own workspace, four windows and all',
+      ids().join(',') === '1,2,3,4');
+  }
 
   {
     /* Dragging the gap between two windows, with something between them in
