@@ -681,6 +681,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' clockTextForTest: clockText,'
   + ' applyClockForTest: applyClock,'
   + ' calendarFirstDayForTest: calendarFirstDay,'
+  /* The two exception lists behind the week start, so a test can pin them
+     against the engine's own `getWeekInfo()` — the path a full engine takes
+     and this table is never consulted for. Two paths that never meet at run
+     time are exactly the pair that drifts. */
+  + ' calendarWeekdaySetsForTest: { sunday: CALENDAR_SUNDAY_FIRST,'
+  + '   saturday: CALENDAR_SATURDAY_FIRST },'
   + ' calendarGridForTest: calendarGrid,'
   + ' scrollOffsetsForTest: scrollOffsets,'
   + ' get lockEl() { return lockEl; },'
@@ -2347,6 +2353,201 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     shell.clockTextForTest(when).startsWith('󰥔 '));
 
   delete clockEl.__rect;
+}
+
+/* The grid, month by month and locale by locale.
+ *
+ * What is above is structural — one heading row and six rows of seven — and
+ * its one assertion about the headings compares the shell's grid with the
+ * shell's own `calendarWeekdayName(firstDay)`, which is the shell agreeing
+ * with itself. Everything below computes both answers independently: which
+ * weekday a date falls on comes from `Date.getDay()`, and what the locale
+ * calls that weekday comes from the engine's own `Intl` data. A grid whose
+ * columns started on one day while its headings named another fails here
+ * whatever the code believed, and so does one that drew the same month under
+ * two locales that start their week on different days.
+ *
+ * The months are the ones that go wrong: December 2026 and January 2027 are
+ * the two sides of a year boundary, so one trails a week into the new year and
+ * the other leads out of the old one; February 2028 is the leap one and
+ * February 2025 the short one; November 2026 opens on a Sunday, which is a
+ * whole leading week for a Monday-first desk and none at all for a
+ * Sunday-first one, and June 2026 opens on a Monday, the mirror image; and
+ * December 2026 is drawn under all three week starts, because CLDR has three
+ * answers and a calendar that can only say two is wrong for a Saturday-first
+ * desk every week of the year.
+ */
+{
+  const shell = globalThis.__shell;
+  /* 7 January 2024 was a Sunday, so this is `day` counted from Sunday. */
+  const weekdayName = (locale, day) =>
+    new Intl.DateTimeFormat(locale, { weekday: 'short' })
+      .format(new Date(2024, 0, 7 + day));
+
+  /* The grid as the shell draws it, next to the arithmetic that says what each
+     cell ought to hold. Nothing below reads a number back out of the shell:
+     `lead` is how far the first of the month is from the week's first day, and
+     the dates are that distance walked back from the first and then forward. */
+  const gridOf = (locale, view) => {
+    shell.applyClockForTest({ locale });
+    const grid = shell.calendarGridForTest(view, new Date(2026, 11, 12));
+    const headings = grid.children
+      .filter((el) => el._classes.has('calendar-weekday'));
+    const days = grid.children.filter((el) => el._classes.has('calendar-day'));
+    const first = shell.calendarFirstDayForTest();
+    const lead = (new Date(view.year, view.month, 1).getDay() - first + 7) % 7;
+    const inMonth = new Date(view.year, view.month + 1, 0).getDate();
+    const dateAt = (i) => new Date(view.year, view.month, 1 - lead + i);
+    return {
+      headings, days, first, lead, inMonth, dateAt,
+      numbers: days.map((el) => el.textContent),
+      plain: days.filter((el) => !el._classes.has('adjacent')),
+    };
+  };
+
+  /* `lead` and `trail` are the first and last rows as they will be drawn, so
+     the literal a reader checks by hand is the literal in the file. */
+  const cases = [
+    { locale: 'en-US', view: { year: 2026, month: 11 }, first: 0,
+      lead: '29 30 1 2 3 4 5', trail: '3 4 5 6 7 8 9' },
+    { locale: 'en-GB', view: { year: 2026, month: 11 }, first: 1,
+      lead: '30 1 2 3 4 5 6', trail: '4 5 6 7 8 9 10' },
+    { locale: 'en-US', view: { year: 2027, month: 0 }, first: 0,
+      lead: '27 28 29 30 31 1 2', trail: '31 1 2 3 4 5 6' },
+    { locale: 'en-GB', view: { year: 2027, month: 0 }, first: 1,
+      lead: '28 29 30 31 1 2 3', trail: '1 2 3 4 5 6 7' },
+    /* The third answer: a week that starts on Saturday, which a
+       Sunday-or-Monday flag could not express. */
+    { locale: 'ar-EG', view: { year: 2026, month: 11 }, first: 6,
+      lead: '28 29 30 1 2 3 4', trail: '2 3 4 5 6 7 8' },
+    { locale: 'ar-EG', view: { year: 2027, month: 0 }, first: 6,
+      lead: '26 27 28 29 30 31 1', trail: '30 31 1 2 3 4 5' },
+    /* A month opening on the week's own first day has no leading week; the
+       same month under the other week start has six leading days, and the one
+       before it a whole seven. */
+    { locale: 'en-GB', view: { year: 2026, month: 5 }, first: 1,
+      lead: '1 2 3 4 5 6 7', trail: '6 7 8 9 10 11 12' },
+    { locale: 'en-US', view: { year: 2026, month: 5 }, first: 0,
+      lead: '31 1 2 3 4 5 6', trail: '5 6 7 8 9 10 11' },
+    { locale: 'en-GB', view: { year: 2026, month: 10 }, first: 1,
+      lead: '26 27 28 29 30 31 1', trail: '30 1 2 3 4 5 6' },
+    /* February, long and short. */
+    { locale: 'en-GB', view: { year: 2028, month: 1 }, first: 1,
+      lead: '31 1 2 3 4 5 6', trail: '6 7 8 9 10 11 12' },
+    { locale: 'en-US', view: { year: 2025, month: 1 }, first: 0,
+      lead: '26 27 28 29 30 31 1', trail: '2 3 4 5 6 7 8' },
+  ];
+
+  for (const c of cases) {
+    const tag = `${c.locale} ${c.view.year}`
+      + `-${String(c.view.month + 1).padStart(2, '0')}`;
+    const g = gridOf(c.locale, c.view);
+
+    check(`${tag}: the week starts where the locale starts it`,
+      g.first === c.first);
+    check(`${tag}: seven headings over six weeks of seven`,
+      g.headings.length === 7 && g.days.length === 42);
+    check(`${tag}: the leading week is ${c.lead}`,
+      g.numbers.slice(0, 7).join(' ') === c.lead);
+    check(`${tag}: the trailing week is ${c.trail}`,
+      g.numbers.slice(35).join(' ') === c.trail);
+    /* The one assertion that matters: the heading over a column is the name of
+       the weekday of the dates in it, month after month. */
+    check(`${tag}: every heading names the weekday of the column under it`,
+      g.days.every((el, i) => g.headings[i % 7].textContent
+        === weekdayName(c.locale, g.dateAt(i).getDay())));
+    check(`${tag}: every cell is the day it should be`,
+      g.days.every((el, i) => el.textContent === String(g.dateAt(i).getDate())));
+    check(`${tag}: exactly the month's own days are unmarked, after ${g.lead}`,
+      g.plain.length === g.inMonth
+      && g.days.filter((el) => el._classes.has('adjacent')).length
+        === 42 - g.inMonth
+      && !g.days[g.lead]._classes.has('adjacent')
+      && (g.lead === 0 || g.days[g.lead - 1]._classes.has('adjacent')));
+    check(`${tag}: and the grid runs from the week's first day to its last`,
+      g.dateAt(0).getDay() === c.first
+      && g.dateAt(41).getDay() === (c.first + 6) % 7);
+  }
+
+  /* The leap February is the month a grid built off "twenty-eight days" loses
+     a day from, and the short one is where a grid built off "twenty-nine"
+     invents one. */
+  const leap = gridOf('en-GB', { year: 2028, month: 1 });
+  check('February 2028 is drawn with its twenty-ninth day',
+    leap.plain.length === 29 && leap.numbers.includes('29'));
+  const short = gridOf('en-US', { year: 2025, month: 1 });
+  check('and February 2025 with twenty-eight, none of them a 29th',
+    short.plain.length === 28 && !short.plain.some((el) => el.textContent === '29'));
+
+  /* The table behind the week start, for an engine with no `Intl.Locale`.
+   *
+   * Nothing at run time compares it with the engine's own data, because on a
+   * full engine the table is never reached — which is exactly how the two
+   * paths drift into disagreeing and leave the same locale on two builds of
+   * the shell drawing two different weeks. Pinned here region by region
+   * against `getWeekInfo()`, which is CLDR's answer, so a failure means CLDR
+   * has moved and the table has to follow it. */
+  const weekStartOf = (region) => {
+    try {
+      const locale = new Intl.Locale(`und-${region}`);
+      const info = typeof locale.getWeekInfo === 'function'
+        ? locale.getWeekInfo() : locale.weekInfo;
+      return info && Number.isFinite(info.firstDay) ? info.firstDay % 7 : null;
+    } catch (e) {
+      return null;
+    }
+  };
+  const sets = shell.calendarWeekdaySetsForTest;
+  const offenders = (set, want) => [...set].filter((region) => {
+    const start = weekStartOf(region);
+    return start !== null && start !== want;
+  });
+  if (weekStartOf('US') === 0) {
+    const sundayWrong = offenders(sets.sunday, 0);
+    const saturdayWrong = offenders(sets.saturday, 6);
+    check('every region the fallback calls Sunday-first starts on Sunday'
+      + (sundayWrong.length ? ` (${sundayWrong.join(', ')})` : ''),
+      sundayWrong.length === 0);
+    check('and every Saturday-first one starts on Saturday'
+      + (saturdayWrong.length ? ` (${saturdayWrong.join(', ')})` : ''),
+      saturdayWrong.length === 0);
+  }
+  check('a Chinese week starts on Monday, which is what the engine says too',
+    calendarFirstDayOfRegion('CN') === 1);
+  check('and so does an Emirati one: neither starts on Sunday or Saturday',
+    calendarFirstDayOfRegion('AE') === 1);
+
+  /* And the whole path, not just the table: with `Intl.Locale` gone the week
+     start has to come out of the tag itself, and the headings still have to
+     sit over the columns they name. */
+  const realLocale = Intl.Locale;
+  try {
+    Intl.Locale = undefined;
+    shell.applyClockForTest({ locale: 'en-US' });
+    check('with no Intl.Locale at all a US tag still starts the week on Sunday',
+      shell.calendarFirstDayForTest() === 0);
+    shell.applyClockForTest({ locale: 'en-GB' });
+    check('and a British tag on Monday', shell.calendarFirstDayForTest() === 1);
+    shell.applyClockForTest({ locale: 'zh-CN' });
+    check('and a Chinese tag on Monday, as the engine\'s data would have said',
+      shell.calendarFirstDayForTest() === 1);
+    const fallbackGrid = shell.calendarGridForTest({ year: 2026, month: 11 },
+      new Date(2026, 11, 12));
+    const fallbackHeadings = fallbackGrid.children
+      .filter((el) => el._classes.has('calendar-weekday'));
+    const fallbackDays = fallbackGrid.children
+      .filter((el) => el._classes.has('calendar-day'));
+    check('and the headings still name the columns under them',
+      fallbackDays[0].textContent === '30'
+      && fallbackHeadings[0].textContent === weekdayName('zh-CN', 1));
+  } finally {
+    Intl.Locale = realLocale;
+  }
+
+  /* Every check above chose a locale; leave the harness in the shipped shape,
+     which is what the config message at the end of the section before this one
+     had already done. */
+  shell.applyClockForTest(null);
 }
 
 /* Placement on a two-monitor desk. The shell is one page spanning the whole
