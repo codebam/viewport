@@ -962,8 +962,15 @@ fn a_query_waits_for_the_event_that_answers_it() {
 
 /// A directory of this test's own, so the real XDG runtime directory is
 /// never touched.
+///
+/// It lives under `/tmp`, not under `std::env::temp_dir()`: `TMPDIR` is easily a
+/// per-profile cache path longer than the ~108-byte `sun_path` limit, and a
+/// bind that fails over the length of the directory is a test failing for where
+/// it ran rather than for anything it checks. The test's `name` stays in the
+/// path so tests running in parallel never share a socket. `tests/msg_cli.rs`
+/// and `tests/common/mod.rs` put their sockets under `/tmp` for the same reason.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("viewport-msg-test-{}-{name}", std::process::id()));
+    let dir = PathBuf::from("/tmp").join(format!("viewport-msg-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
