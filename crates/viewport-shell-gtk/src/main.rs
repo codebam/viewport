@@ -1642,10 +1642,18 @@ mod tests {
         );
     }
 
-    /// A document that records what it is handed and answers at once, the way
-    /// WebKit answers later. `answers` holds one entry per delivery, in
-    /// delivery order: `None` is a document that took the event, `Some` is one
-    /// that refused it and reports why. Past the end every delivery succeeds.
+    /// A document that records what it is handed and holds the answer until
+    /// the test tells it to — the way WebKit answers: after `deliver` has
+    /// returned, when the evaluation completes. `answers` holds one entry per
+    /// pending delivery, in delivery order: `None` is a document that took the
+    /// event, `Some` is one that refused it and reports why. Past the end every
+    /// delivery answers `Ok`.
+    ///
+    /// Holding the answerer (rather than calling it inline) is what puts the
+    /// drain's deferred paths — a refusal that requeues an event a whole
+    /// queue has moved on behind, a second commit landing while a delivery
+    /// is in flight — within reach of a failing test. An inline answer folds
+    /// those interleavings away before they can be observed.
     type Answers =
         std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Option<&'static str>>>>;
 
@@ -1653,22 +1661,55 @@ mod tests {
     struct Recording {
         seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         answers: Answers,
+        /// The answerers of deliveries the document has not answered yet,
+        /// oldest first. A clone's deliveries queue here too, so a test can
+        /// answer a delivery through any handle — including one a resumed
+        /// pass is holding.
+        pending: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Answerer>>>,
     }
 
     impl Recording {
         fn new(seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>, answers: Answers) -> Self {
-            Self { seen, answers }
+            Self {
+                seen,
+                answers,
+                pending: std::rc::Rc::default(),
+            }
+        }
+
+        /// Answer the oldest delivery still in flight, with the answer the
+        /// document gives it: `Ok` when it took the event, `Err` with the
+        /// reason when it refused it. Panics when nothing is in flight, so a
+        /// test that answers out of turn fails at the answer rather than
+        /// silently answering a delivery it never made.
+        fn answer_oldest(&self, answer: Answer) {
+            let done = self
+                .pending
+                .borrow_mut()
+                .pop_front()
+                .expect("a delivery in flight to answer");
+            done(answer);
+        }
+
+        /// How many deliveries are still waiting for the document to answer.
+        fn in_flight(&self) -> usize {
+            self.pending.borrow().len()
         }
     }
 
     impl Page for Recording {
         fn deliver(&self, json: &str, done: Answerer) -> bool {
             self.seen.borrow_mut().push(json.to_string());
+            // The answer is scripted per delivery but delivered later: the
+            // `done` sits in `pending` until the test answers it.
             let refused = self.answers.borrow_mut().pop_front().flatten();
-            done(match refused {
-                Some(reason) => Err(reason.to_string()),
-                None => Ok(()),
+            let done = Box::new(move |_: Answer| {
+                done(match refused {
+                    Some(reason) => Err(reason.to_string()),
+                    None => Ok(()),
+                })
             });
+            self.pending.borrow_mut().push_back(done);
             true
         }
     }
@@ -1685,7 +1726,8 @@ mod tests {
 
     /// A document that records what it is handed but does not answer until
     /// the test tells it to — the way `evaluate_javascript` answers after
-    /// `deliver` has returned, which `Recording`'s immediate answer hides.
+    /// `deliver` has returned. Where `Recording`'s held answer is scripted
+    /// per delivery, this one's is whatever the test answers with.
     #[derive(Clone)]
     struct Pending {
         seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -1748,14 +1790,26 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let page = Recording::new(seen.clone(), Answers::default());
 
-        drain_queue(page, &queue, &Rc::new(Drain::default()));
+        drain_queue(page.clone(), &queue, &Rc::new(Drain::default()));
 
+        // One at a time: the second event is not handed over until the
+        // document has answered for the first, which is what keeps a document
+        // that goes away mid-drain from having taken events it never saw
+        // (see the refusal test below).
+        assert_eq!(*seen.borrow(), ["view.added"]);
+        assert_eq!(page.in_flight(), 1);
+        page.answer_oldest(Ok(()));
+        assert_eq!(*seen.borrow(), ["view.added", "view.focused"]);
+        page.answer_oldest(Ok(()));
         assert_eq!(
             *seen.borrow(),
             ["view.added", "view.focused", "output.layout"]
         );
+        page.answer_oldest(Ok(()));
+
         assert!(queue.borrow().is_empty());
         assert_eq!(queue.borrow_mut().take_dropped(), 0);
+        assert_eq!(page.in_flight(), 0);
     }
 
     /// The failure this fixes: a document that goes away under the drain must
@@ -1773,9 +1827,20 @@ mod tests {
             ])));
         let refusing = Recording::new(seen.clone(), answers);
 
-        drain_queue(refusing, &queue, &Rc::new(Drain::default()));
+        drain_queue(refusing.clone(), &queue, &Rc::new(Drain::default()));
+
+        // "first" is in flight and unanswered; "third" has not been handed
+        // over at all — the drain waits on the answer before the next event.
+        assert_eq!(*seen.borrow(), ["first"]);
+        assert_eq!(contents(&queue), ["second", "third"]);
+        refusing.answer_oldest(Ok(()));
 
         assert_eq!(*seen.borrow(), ["first", "second"]);
+        // "second" is now in flight; "third" still waits behind its answer.
+        assert_eq!(refusing.in_flight(), 1);
+        assert_eq!(contents(&queue), ["third"]);
+        refusing.answer_oldest(Err("the document went away".into()));
+
         assert_eq!(
             contents(&queue),
             ["second", "third"],
@@ -1789,14 +1854,18 @@ mod tests {
 
         // The document that comes back takes them, in the order they arrived.
         let recovered = Recording::new(seen.clone(), Answers::default());
-        drain_queue(recovered, &queue, &Rc::new(Drain::default()));
+        drain_queue(recovered.clone(), &queue, &Rc::new(Drain::default()));
 
-        assert_eq!(
-            *seen.borrow(),
-            ["first", "second", "second", "third"],
+        assert_eq!(*seen.borrow(), ["first", "second", "second"]);
+        recovered.answer_oldest(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "second", "second", "third"]);
+        recovered.answer_oldest(Ok(()));
+
+        assert!(
+            queue.borrow().is_empty(),
             "the next commit resumes where the drain stopped"
         );
-        assert!(queue.borrow().is_empty());
+        assert_eq!(recovered.in_flight(), 0);
     }
 
     /// An event the outbound origin gate would not attempt is put back too:
@@ -1811,6 +1880,79 @@ mod tests {
         assert_eq!(queue.borrow().len(), 2);
         assert_eq!(queue.borrow_mut().take_dropped(), 0);
         assert_eq!(contents(&queue), ["first", "second"]);
+    }
+
+    /// A commit that lands while a delivery is still in flight does not start
+    /// a second pass — the [`Drain`] claim turns it away and remembers it —
+    /// but the running pass honours it when it ends. So when the in-flight
+    /// delivery is refused, its event goes back at the front, ahead of the
+    /// backlog still queued behind it, and the remembered commit restarts
+    /// the pass on that event rather than leaving it queued behind live
+    /// events handed over directly.
+    ///
+    /// The second commit rides the same `Recording` handle, so the restarted
+    /// pass's deliveries come through the same `seen`/`pending` the test
+    /// answers oldest first — the refusal and the restart it triggers are
+    /// the interleaving this pins.
+    #[test]
+    fn a_turned_away_commit_restarts_the_drain_on_the_event_a_refusal_requeued() {
+        let queue = queued(&["first", "second", "third"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let answers: Answers =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                None,
+                Some("the document went away"),
+            ])));
+        let page = Recording::new(seen.clone(), answers);
+        let drain = std::rc::Rc::new(Drain::default());
+
+        // The first commit starts a pass; the document was handed "first"
+        // and has not answered yet.
+        drain_queue(page.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first"]);
+        assert_eq!(page.in_flight(), 1);
+
+        // A second commit lands while "first" is in flight. The claim turns
+        // it away — no parallel pass, so "second" is not handed over yet —
+        // and remembers it for the running pass's ending.
+        drain_queue(page.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first"]);
+        assert_eq!(page.in_flight(), 1);
+        assert_eq!(contents(&queue), ["second", "third"]);
+
+        // "first" is taken, so the pass advances to "second". That delivery
+        // is then refused: its event goes back at the front, ahead of
+        // "third", and the pass ending hands the remembered commit back —
+        // the restarted pass pops "second" again at once, in the same call
+        // that refused it, ahead of everything queued behind it.
+        page.answer_oldest(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+        assert_eq!(page.in_flight(), 1);
+        page.answer_oldest(Err("the document went away".into()));
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "second", "second"],
+            "the restarted pass hands over the requeued event first"
+        );
+        assert_eq!(
+            queue.borrow_mut().take_dropped(),
+            0,
+            "a retry is not a shed event"
+        );
+
+        // The restarted pass has "second" in flight; answering it lets the
+        // pass finish the queue. A document that skipped the requeued event
+        // would leave it behind a pass that believed the queue was drained.
+        page.answer_oldest(Ok(()));
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "second", "second", "third"],
+            "the restarted pass goes on to the events behind the requeued one"
+        );
+        page.answer_oldest(Ok(()));
+
+        assert!(queue.borrow().is_empty());
+        assert_eq!(page.in_flight(), 0);
     }
 
     /// A commit that arrives while the first pass is still waiting on the
