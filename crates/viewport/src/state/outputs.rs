@@ -224,6 +224,17 @@ impl ViewportState {
                 return Err(format!("mirror requires matching transformed mode and scale ({} differs from {source_name})", sink_name));
             }
             self.space.unmap_output(sink);
+            // The sink is not a logical output any more, and the layout reports
+            // an output active only while `active_output` names it and it is
+            // not a mirror sink — so a name left here told every client the
+            // session had no active output while that screen was in use.
+            // `set_output_enabled` and `output_removed` repair this for the
+            // heads they take out; a head that becomes a mirror sink is the
+            // third way out of the space and has to do the same. The source is
+            // what the sink shows now, so that is the head to name.
+            if self.active_output.as_deref() == Some(sink_name.as_str()) {
+                self.active_output = Some(source_name.to_owned());
+            }
             self.drop_pending_copies_for(sink);
             if let Some(global) = self
                 .udev
@@ -1206,6 +1217,57 @@ impl ViewportState {
 
 #[cfg(test)]
 mod output_mode_tests {
+    use crate::ViewportState;
+    /// The active head follows its screen into a mirror.
+    ///
+    /// A sink that mirrors leaves the logical `Space`, and the layout reports
+    /// an output active only while `active_output` names it *and* it is not a
+    /// mirror sink — so a name left on the sink made `output.layout` say the
+    /// session had no active output at all while that screen was the one in
+    /// use. The sink shows the source's content now, so the source is the head
+    /// to name.
+    #[test]
+    fn mirroring_the_active_head_repoints_the_active_output() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        // No control socket: a `temp_dir()` path is rejected once the joined
+        // staging path outgrows `sun_path` (107 bytes), which a deep scratch
+        // directory does.
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("source output");
+        let sink = crate::headless::add(&mut state).expect("sink output");
+
+        // The shell says the user is on the second head, and the second head is
+        // then turned into a mirror of the first.
+        state.active_output = Some(sink.clone());
+        let sink_output = state.any_output_by_name(&sink).expect("sink output");
+        state
+            .configure_mirror(&sink_output, Some(&source))
+            .expect("a mirror of two identical headless outputs");
+
+        assert_eq!(
+            state.active_output,
+            Some(source.clone()),
+            "the head the shell is on left the space, so active_output has to \
+             name what that screen mirrors"
+        );
+        let active: Vec<String> = state
+            .output_infos(None)
+            .into_iter()
+            .filter(|info| info.active)
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(
+            active,
+            vec![source],
+            "the layout must name exactly the screen the sink mirrors, not no \
+             screen at all"
+        );
+    }
+
     /// `wlr-output-management` arrives the same way `output.configure` does:
     /// a change that names no position is about the mode, the scale, the
     /// rotation or the power, and must not overwrite the remembered rectangle
