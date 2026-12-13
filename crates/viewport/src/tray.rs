@@ -25,7 +25,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 // It runs on threads of its own, like notifications and for the same reason:
 // zbus wants an async runtime, this loop is GLib with calloop inside it, and
 // three schedulers agreeing is worse than one channel. Every D-Bus call an item
-// answers — fetching thirteen properties, activating it — happens on the worker
+// answers — reading its properties, activating it — happens on the worker
 // thread, because an application that has stopped answering the bus must not
 // take the desktop's frame loop with it. And the calls that wait for an answer
 // run under a deadline of their own, because a worker that can be parked for
@@ -76,6 +76,12 @@ const ITEM: &str = "org.kde.StatusNotifierItem";
 /// Unity, and it is what GTK and Qt both publish a menu through. An item that
 /// implements neither this nor `ContextMenu` has no menu, which is allowed.
 const MENU: &str = "com.canonical.dbusmenu";
+/// The standard interface every object on the bus implements, and where the
+/// one call that reads an item's whole property set at once lives.
+///
+/// A property may also be read one at a time through it, which is what this
+/// used to do — once per property, sequentially, under one deadline.
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 
@@ -879,6 +885,32 @@ struct Fetched {
     menu: Option<String>,
 }
 
+/// What one attempt to read an item's properties came back with.
+///
+/// Only [`Self::TimedOut`] is the item's own failure, and only it says the
+/// application behind it has stopped answering the bus. A `GetAll` the item
+/// answered with an error, and a proxy this process could not even build, both
+/// leave the question open: the item keeps what it published and the next
+/// signal asks again. Freezing it for the rest of the session is reserved for
+/// the case that actually means it is wedged.
+enum Answer {
+    /// It answered with its whole property set.
+    Published(Box<Fetched>),
+    /// It answered the bus, with an error.
+    Refused(String),
+    /// The proxy could not be built, so nothing was asked.
+    Unasked,
+    /// It did not answer within [`ITEM_TIMEOUT`].
+    TimedOut,
+}
+
+impl Answer {
+    /// Whether this answer means the item has stopped answering the bus.
+    fn wedged(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+}
+
 /// Run one piece of item I/O on a throwaway thread, and wait with a stopwatch.
 ///
 /// zbus's blocking calls take no deadline, so the deadline is taken around
@@ -908,6 +940,82 @@ fn note_unresponsive(key: &str) {
 /// has no icon", which is not a failure at all.
 #[derive(Debug)]
 struct Unanswered;
+
+
+/// Read one `GetAll` answer into the fields the tray draws from.
+///
+/// Everything is optional: a property the item did not publish is a property
+/// it does not have, which is what a `Get` that answered an error used to
+/// mean. The icon choice still follows the status — the attention one when
+/// there is attention, the plain one otherwise, and the plain one kept
+/// alongside it as the fallback only in the attention case.
+///
+/// Neither pixmap is taken out of the answer. A pixmap is what answers for a
+/// name that resolves to nothing, and a name usually does resolve, so
+/// [`Worker::pixmap_icon`] reads one on demand instead of this turning every
+/// refresh's answer into megabytes of ARGB that go unlooked at.
+fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
+    let text = |name: &str| -> String {
+        values
+            .get(name)
+            .and_then(|value| String::try_from(value.clone()).ok())
+            .unwrap_or_default()
+    };
+
+    let status = match text("Status").to_lowercase().as_str() {
+        "passive" => "passive".to_owned(),
+        "needsattention" | "needs-attention" => "needs-attention".to_owned(),
+        // Anything else, including an item that publishes no status at all,
+        // is shown. An icon nobody asked to hide is better than a program
+        // with no way to be reached.
+        _ => "active".to_owned(),
+    };
+    let attention = status == "needs-attention";
+
+    // `Id` is where an item with no `Title` falls back to, so both are capped
+    // here, before either is stored or broadcast.
+    let title = {
+        let title = truncate(&text("Title"), MAX_TITLE, "tray title/Id");
+        if title.is_empty() {
+            truncate(&text("Id"), MAX_TITLE, "tray title/Id")
+        } else {
+            title
+        }
+    };
+
+    // Where the item keeps its menu, if it keeps one here at all. The
+    // property is an object path and "/" is what an item with no menu
+    // publishes — a valid path pointing at nothing, which every toolkit sends
+    // rather than leaving the property out.
+    let menu = values
+        .get("Menu")
+        .and_then(|value| zbus::OwnedObjectPath::try_from(value.clone()).ok())
+        .map(|path| path.as_str().to_owned())
+        .filter(|path| path != "/");
+
+    // Which icon is wanted depends on the status: the attention one when
+    // there is attention, the plain one otherwise. The plain name is kept
+    // *as well* only for an item in attention, where it is the fallback.
+    let (icon_name, plain_icon_name) = if attention {
+        (text("AttentionIconName"), text("IconName"))
+    } else {
+        (text("IconName"), String::new())
+    };
+
+    Fetched {
+        status,
+        title,
+        theme_path: text("IconThemePath"),
+        icon_name,
+        plain_icon_name,
+        tooltip: values.get("ToolTip").cloned(),
+        is_menu: values
+            .get("ItemIsMenu")
+            .and_then(|value| bool::try_from(value.clone()).ok())
+            .unwrap_or(false),
+        menu,
+    }
+}
 
 /// One menu the shell has open: where it came from, the row the keyboard is
 /// on, and the submenus that have been opened inside it.
@@ -1389,14 +1497,30 @@ impl Worker {
             return;
         }
         let key = self.entries[index].item.id.clone();
-        let Some(fetched) = self.fetch(index) else {
-            // Outlasted its welcome. What it published last is what the bar
-            // keeps — an icon that may be stale is still an icon, and a
-            // program with no way to be reached has not earned being hidden
-            // — but it is not asked again until it registers anew.
-            self.entries[index].unresponsive = true;
-            note_unresponsive(&key);
-            return;
+        let fetched = match self.fetch(index) {
+            Answer::Published(fetched) => *fetched,
+            answer => {
+                if answer.wedged() {
+                    // The only answer that says the application has stopped
+                    // answering: it outlasted its deadline. What it published
+                    // last is what the bar keeps — an icon that may be stale
+                    // is still an icon, and a program with no way to be
+                    // reached has not earned being hidden — but it is not
+                    // asked again until it registers anew.
+                    self.entries[index].unresponsive = true;
+                    tracing::warn!(
+                        "tray item {key} stopped answering; leaving it be until it registers again"
+                    );
+                } else if let Answer::Refused(why) = &answer {
+                    // An error is not a timeout: an item can answer the bus
+                    // perfectly well and still have nothing to publish this
+                    // way. It keeps what it published and the next signal
+                    // asks again, rather than being frozen for the session by
+                    // a busy moment.
+                    tracing::debug!("tray item {key} could not be read: {why}");
+                }
+                return;
+            }
         };
 
         let Ok(icon) = self.icon_for(index, &fetched) else {
@@ -1427,83 +1551,46 @@ impl Worker {
         entry.menu = fetched.menu;
     }
 
-    /// Read one item's properties, off the worker's critical path.
+    /// Read one item's properties, in one call, off the worker's critical path.
     ///
     /// The asking happens on a throwaway thread under [`with_deadline`]; this
-    /// thread only decides what to do with the answer. Ten sequential round
-    /// trips with the daemon's default patience each would otherwise let one
-    /// hung application park every click and scroll on the tray for minutes at
-    /// a stretch.
-    fn fetch(&self, index: usize) -> Option<Fetched> {
+    /// thread only decides what to do with the answer. The whole property set
+    /// is one `GetAll` round trip: this used to ask for each property in turn
+    /// — eight to eleven of them, depending on whether the item was in
+    /// attention — and every one of them was a chance to wait, so a healthy
+    /// item on a loaded session could spend the entire aggregate deadline in
+    /// the sum of the parts and be frozen for the session as if it had wedged.
+    /// One call asks the same question of the item's own `Properties`
+    /// implementation, which answers with every property it has.
+    ///
+    /// Every property is optional out of that answer, including the ones the
+    /// specification requires: an item that publishes none of them answers
+    /// with an empty dict, and each field defaults exactly as a per-property
+    /// error used to leave it.
+    fn fetch(&self, index: usize) -> Answer {
         let (service, path) = {
             let entry = &self.entries[index];
             (entry.service.clone(), entry.path.clone())
         };
-        let proxy = self.proxy(&service, &path)?;
-        with_deadline(move || {
-            let get = |name: &str| -> Option<zbus::OwnedVariant> { proxy.property(name).ok() };
-            let text =
-                |name: &str| -> String { proxy.property::<String>(name).unwrap_or_default() };
-
-            let status = match text("Status").to_lowercase().as_str() {
-                "passive" => "passive".to_owned(),
-                "needsattention" | "needs-attention" => "needs-attention".to_owned(),
-                // Anything else, including an item that answers nothing at
-                // all, is shown. An icon nobody asked to hide is better than
-                // a program with no way to be reached.
-                _ => "active".to_owned(),
-            };
-            let attention = status == "needs-attention";
-
-            // `Id` is where an item with no `Title` falls back to, so both
-            // are capped here, before either is stored or broadcast.
-            let title = {
-                let title = truncate(&text("Title"), MAX_TITLE, "tray title/Id");
-                if title.is_empty() {
-                    truncate(&text("Id"), MAX_TITLE, "tray title/Id")
-                } else {
-                    title
-                }
-            };
-
-            // Which icon is wanted depends on the status: the attention one
-            // when there is attention, the plain one otherwise. The plain name
-            // is read *as well* only for an item in attention, where it is the
-            // fallback.
-            //
-            // Neither pixmap is read here. A pixmap is what answers for a name
-            // that resolves to nothing, and a name usually does resolve — so
-            // reading one up front buys megabytes of ARGB, deserialised on
-            // this thread and thrown away unlooked at whenever the name
-            // answers. `Worker::pixmap_icon` reads them instead, in the order
-            // below, once the names have been tried.
-            let (icon_name, plain_icon_name) = if attention {
-                (text("AttentionIconName"), text("IconName"))
-            } else {
-                (text("IconName"), String::new())
-            };
-
-            // Where the item keeps its menu, if it keeps one here at all. The
-            // property is an object path and "/" is what an item with no menu
-            // publishes — a valid path pointing at nothing, which every
-            // toolkit sends rather than leaving the property out.
-            let menu = proxy
-                .property::<zbus::OwnedObjectPath>("Menu")
-                .ok()
-                .map(|path| path.as_str().to_owned())
-                .filter(|path| path != "/");
-
-            Fetched {
-                status,
-                title,
-                theme_path: text("IconThemePath"),
-                icon_name,
-                plain_icon_name,
-                tooltip: get("ToolTip"),
-                is_menu: proxy.property::<bool>("ItemIsMenu").unwrap_or(false),
-                menu,
-            }
-        })
+        // Building a proxy is local — no round trip — so failing here says
+        // nothing about whether the item is answering.
+        let Some(properties) = self.properties_proxy(&service, &path) else {
+            tracing::debug!(
+                "{}: no properties proxy; leaving it as it was",
+                self.entries[index].item.id
+            );
+            return Answer::Unasked;
+        };
+        let answered = with_deadline(move || {
+            properties.method::<_, HashMap<String, zbus::OwnedVariant>>("GetAll", &(ITEM,))
+        });
+        match answered {
+            // Outlasted the deadline: the one answer that means the item has
+            // stopped answering the bus.
+            None => Answer::TimedOut,
+            Some(Ok(values)) => Answer::Published(Box::new(fetched_from(&values))),
+            Some(Err(e)) => Answer::Refused(e.to_string()),
+        }
     }
 
     /// Fetch one item's menu and hand it to the shell.
@@ -1843,6 +1930,27 @@ impl Worker {
             .destination(service.to_owned())
             .path(path.to_owned())
             .interface(ITEM)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build_blocking()
+            .ok()
+    }
+
+    /// A proxy onto one item's standard `Properties` interface.
+    ///
+    /// A different interface from the item's own because that is where the
+    /// call lives: `GetAll` is announced on `org.freedesktop.DBus.Properties`
+    /// and names the item's interface as its argument, and a proxy's method
+    /// calls carry the proxy's interface. Caching stays off for the same
+    /// reason it does on [`Self::proxy`].
+    fn properties_proxy(
+        &self,
+        service: &str,
+        path: &str,
+    ) -> Option<crate::dbus::sync::Proxy<'static>> {
+        crate::dbus::sync::proxy::Builder::new(&self.connection)
+            .destination(service.to_owned())
+            .path(path.to_owned())
+            .interface(PROPERTIES)
             .cache_properties(zbus::proxy::CacheProperties::No)
             .build_blocking()
             .ok()
@@ -2476,6 +2584,102 @@ mod tests {
     fn a_malformed_tooltip_is_no_tooltip() {
         let value = zbus::OwnedVariant::try_from(zbus::Variant::from(1u32)).expect("a value");
         assert_eq!(tooltip(&value), "");
+    }
+
+    fn property<T>(value: T) -> zbus::OwnedVariant
+    where
+        T: Into<zbus::Variant<'static>>,
+    {
+        zbus::OwnedVariant::try_from(value.into()).expect("a property")
+    }
+
+    /// Everything the tray draws from comes out of one `GetAll` answer.
+    ///
+    /// Each property below used to be a round trip of its own. A name read
+    /// here that the item never published, or a field left out after the
+    /// switch, is a tray row that draws nothing.
+    #[test]
+    fn one_get_all_answer_carries_every_property() {
+        let mut values: HashMap<String, zbus::OwnedVariant> = HashMap::new();
+        values.insert("Status".to_owned(), property("NeedsAttention".to_owned()));
+        values.insert("Title".to_owned(), property("Syncing".to_owned()));
+        values.insert("IconName".to_owned(), property("folder".to_owned()));
+        values.insert(
+            "AttentionIconName".to_owned(),
+            property("folder-attention".to_owned()),
+        );
+        values.insert(
+            "IconThemePath".to_owned(),
+            property("/tmp/icons".to_owned()),
+        );
+        values.insert(
+            "IconPixmap".to_owned(),
+            pixmap_variant(vec![(2, 2, vec![0xff; 16])]),
+        );
+        values.insert(
+            "AttentionIconPixmap".to_owned(),
+            pixmap_variant(vec![(1, 1, vec![0x00; 4])]),
+        );
+        values.insert(
+            "ToolTip".to_owned(),
+            property(zbus::Variant::from((
+                String::new(),
+                Vec::<(i32, i32, Vec<u8>)>::new(),
+                "Syncing".to_owned(),
+                "3 files left".to_owned(),
+            ))),
+        );
+        values.insert("ItemIsMenu".to_owned(), property(true));
+        values.insert(
+            "Menu".to_owned(),
+            property(zbus::OwnedObjectPath::try_from("/MenuBar").expect("an object path")),
+        );
+
+        let fetched = fetched_from(&values);
+
+        assert_eq!(fetched.status, "needs-attention");
+        assert_eq!(fetched.title, "Syncing");
+        assert_eq!(fetched.icon_name, "folder-attention");
+        assert_eq!(fetched.plain_icon_name, "folder");
+        assert_eq!(fetched.theme_path, "/tmp/icons");
+        // The pixmaps in this answer are not carried: `pixmap_icon` reads one
+        // on demand, when neither name resolves.
+        assert_eq!(
+            tooltip(fetched.tooltip.as_ref().expect("a tooltip")),
+            "Syncing\n3 files left"
+        );
+        assert!(fetched.is_menu);
+        assert_eq!(fetched.menu.as_deref(), Some("/MenuBar"));
+    }
+
+    /// An item that publishes nothing still yields a drawable row: `GetAll`
+    /// answers an empty dict rather than an error for the properties it does
+    /// not have, and every field keeps the default a per-property error used
+    /// to leave it at.
+    #[test]
+    fn an_empty_get_all_answer_keeps_the_defaults() {
+        let fetched = fetched_from(&HashMap::new());
+
+        assert_eq!(fetched.status, "active");
+        assert_eq!(fetched.title, "");
+        assert_eq!(fetched.icon_name, "");
+        assert!(fetched.tooltip.is_none());
+        assert!(!fetched.is_menu);
+        assert_eq!(fetched.menu, None);
+    }
+
+    /// Only the deadline freezes an item for the session.
+    ///
+    /// An item that answered the bus with an error, and one this process could
+    /// not even build a proxy for, are both still alive: they keep what they
+    /// published and the next signal asks again. The "stopped answering" log
+    /// is reserved for the answer that means it.
+    #[test]
+    fn only_a_timeout_says_an_item_has_stopped_answering() {
+        assert!(Answer::TimedOut.wedged());
+        assert!(!Answer::Unasked.wedged());
+        assert!(!Answer::Refused("unknown method".to_owned()).wedged());
+        assert!(!Answer::Published(Box::new(fetched_from(&HashMap::new()))).wedged());
     }
 
     /// The key follows the file, not the string an item published. The cache
