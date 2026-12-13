@@ -57,12 +57,12 @@ name = "popup_fade"
 harness = false
 
 [features]
-# `input-1-28` is on by default: `drag_3fg` calls libinput 1.27's
+# `input-1-28` is on by default: `drag_3fg` calls libinput 1.28's
 # three-finger-drag setter unconditionally, and a feature meant to be a
 # setting nobody turns on would leave the default build broken.
 default = ["input-1-28"]
 wpe = ["viewport-web/wpe"]
-# Three-finger drag (`drag_3fg`) needs libinput 1.27's
+# Three-finger drag (`drag_3fg`) needs libinput 1.28's
 # `libinput_device_config_3fg_drag_set_enabled`, which the `input` crate only
 # compiles in above its `libinput_1_28` feature — and smithay pins that crate
 # at `libinput_1_19`. Turning the feature on through the dependency below
