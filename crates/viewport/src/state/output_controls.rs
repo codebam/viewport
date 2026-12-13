@@ -392,6 +392,15 @@ impl ViewportState {
             let on = crate::output_power::effective_output_power(surface.powered, blanked);
             self.output_power_state.changed(&surface.output, on);
         }
+
+        // A windowsOut fade is drawn by the render path, and the backends
+        // return before it while `blanked` is set — so a fade still on screen
+        // and a close queued for one would sit here, holding a dead `Window`
+        // and its read-back buffers, for as long as the desk stays dark.
+        // Nothing can be seen to fade on a screen that is off.
+        if blanked {
+            self.drop_fade_frames();
+        }
     }
 }
 
@@ -509,6 +518,28 @@ mod output_control_tests {
         assert!(
             body.contains("output_power_state.changed("),
             "set_outputs_enabled must tell output-power watchers about a blank"
+        );
+    }
+
+    /// The wraps-up test above checks that watchers hear about a blank. This one
+    /// checks the other half of a blank: the render path is the only drain for
+    /// kept frames and queued closes and it is behind the `blanked` gate, so the
+    /// blank path has to let them go itself. Without that, a close queued just
+    /// before the screens went off keeps its dead `Window` and its read-back
+    /// buffers for as long as the desk stays dark.
+    #[test]
+    fn the_blank_path_drops_the_fade_queues() {
+        let source = include_str!("output_controls.rs");
+        let body = method_body(source, "pub fn set_outputs_enabled");
+        assert!(
+            body.contains("drop_fade_frames()"),
+            "the blank path must release the kept frames and queued closes the \
+             render path can no longer reach"
+        );
+        assert!(
+            body.contains("if blanked {"),
+            "and only while the screens are off: a wake keeps whatever fade was \
+             interrupted"
         );
     }
 

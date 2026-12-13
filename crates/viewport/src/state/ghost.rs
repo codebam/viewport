@@ -14,6 +14,16 @@ use super::*;
 /// dropped by `expire_ghosts` once their motion has run out).
 const SNAPSHOTS_PER_PASS: usize = 2;
 
+/// Whether a `windowsOut` fade can be seen at all.
+///
+/// A locked session draws nothing through the lock; a blanked screen draws
+/// nothing whatever, and no frame will run to photograph a close or to sample
+/// a fade while it is off; and motion off (a zero duration) is the instant
+/// removal it asks for.
+fn fade_visible(locked: bool, blanked: bool, motion: crate::ghost::GhostMotion) -> bool {
+    !locked && !blanked && !motion.duration.is_zero()
+}
+
 /// Detached snapshot metadata for a closed view awaiting its `windowsOut`
 /// photograph. Keeping the handle here rather than in `views` and `space`
 /// guarantees a closed window is unreachable by IPC, hit-testing, and frame
@@ -37,11 +47,15 @@ impl ViewportState {
     /// Whether a closing view should be photographed and faded rather than
     /// removed at once. A window nobody can see — minimized, hidden, never
     /// mapped, or one whose rule forbids capture — has no frame worth keeping;
-    /// a locked session draws nothing through the lock; and motion off (a zero
-    /// duration) is the instant removal it asks for.
+    /// a locked session draws nothing through the lock; a blanked screen draws
+    /// nothing and never reaches the pass that photographs the close, so
+    /// queueing one there holds its window and buffers until the screen comes
+    /// back; and motion off (a zero duration) is the instant removal it asks
+    /// for.
     fn close_fade_eligible(&self, id: u32) -> bool {
         use smithay::wayland::seat::WaylandFocus as _;
-        if self.locked || self.ghost_motion().duration.is_zero() {
+        let blanked = self.udev.as_ref().is_some_and(|udev| udev.blanked);
+        if !fade_visible(self.locked, blanked, self.ghost_motion()) {
             return false;
         }
         let Some(view) = self.views.get(id) else {
@@ -506,6 +520,20 @@ impl ViewportState {
         if !self.ghosts.is_empty() {
             self.needs_render = true;
         }
+    }
+
+    /// Drop every kept frame and every queued close.
+    ///
+    /// The only drain for both is the render path — `snapshot_closing_views`
+    /// photographs a queued close and `ghosts_for` expires spent fades — and
+    /// the backends return before either while the screens are blanked. So a
+    /// close queued just before a blank, or a fade still on screen when the
+    /// screens went off, would otherwise keep its `Window` and its read-back
+    /// buffers for as long as the desk stays dark. Nothing on a dark screen can
+    /// be seen to fade, so there is nothing to keep.
+    pub(crate) fn drop_fade_frames(&mut self) {
+        self.ghosts.clear();
+        self.closing_views.clear();
     }
 
     /// The ghosts that fall on this output, as draw descriptions: expired ones
@@ -1309,6 +1337,82 @@ mod tests {
         );
 
         drop((buffer, xdg_surface, surface));
+    }
+
+    /// Both fade queues are drained only from the render path, and the
+    /// backends return before it while the screens are blanked — so going dark
+    /// has to let them go itself, or a close queued before the blank keeps its
+    /// dead `Window` and a kept frame keeps its read-back buffers for as long
+    /// as the desk stays dark.
+    #[test]
+    fn a_blank_releases_kept_frames_and_queued_closes() {
+        let mut h = Harness::new("blank-drop");
+        h.state.config.motion = Some(viewport_ipc::event::Motion {
+            enabled: Some(true),
+            windows_out: Some(viewport_ipc::event::MotionCategory {
+                style: Some("fade".to_owned()),
+                duration: Some(300.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let motion = crate::ghost::GhostMotion::default();
+        h.state.ghosts.push(crate::ghost::Ghost::new(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        ));
+        let (id, surface, xdg_surface, toplevel, buffer) = h.create_and_map(100, 80, "blank-drop");
+        toplevel.destroy();
+        h.pump();
+        assert_eq!(h.state.closing_views.len(), 1);
+        assert_eq!(h.state.closing_views[0].id, id);
+        assert_eq!(h.state.ghosts.len(), 1);
+
+        // The frames are owed a fade nobody can see, so they are dropped
+        // rather than held; nothing else about the view comes back.
+        h.state.drop_fade_frames();
+        assert!(
+            h.state.closing_views.is_empty(),
+            "a blank must not keep a queued close and its window"
+        );
+        assert!(
+            h.state.ghosts.is_empty(),
+            "a blank must not keep a fade buffer nothing can draw"
+        );
+        assert!(h.state.views.get(id).is_none());
+
+        drop((buffer, xdg_surface, surface));
+    }
+
+    /// The gate the blank path and the close path share: only a fade somebody
+    /// can see is worth queueing a close for.
+    #[test]
+    fn only_a_visible_fade_is_worth_queueing() {
+        let motion = crate::ghost::GhostMotion::default();
+        assert!(fade_visible(false, false, motion));
+        assert!(
+            !fade_visible(true, false, motion),
+            "a locked session draws nothing through the lock"
+        );
+        assert!(
+            !fade_visible(false, true, motion),
+            "a blanked screen draws nothing, and no frame would ever take the snapshot"
+        );
+        assert!(
+            !fade_visible(
+                false,
+                false,
+                crate::ghost::GhostMotion {
+                    duration: Duration::ZERO,
+                    ..motion
+                }
+            ),
+            "motion off is the instant removal it asks for"
+        );
     }
 
     /// A burst of closes must not pin an unbounded number of kept frames. The
