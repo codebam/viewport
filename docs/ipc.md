@@ -60,9 +60,14 @@ escaped from on a second TTY. `--socket` names one outright.
 A query prints its answer and stops; anything else exits once the compositor has
 handled it, and a refusal is a non-zero exit with the reason on stderr. Handled
 rather than after a wait: an accepted message is answered with nothing, so the
-client sends an `output.query` behind it and reads until the `output.layout`
-comes back — the connection is dispatched in order, so anything the compositor
-had to say about the first message is already in front of it. Usage mistakes exit 2 without sending anything: a field the message does
+client sends a `viewport.msg.barrier` behind it — a type no build dispatches, so
+it is refused before dispatch, on that connection alone — and reads until that
+refusal comes back. The connection is dispatched in order, so anything the
+compositor had to say about the first message is already in front of it. If the
+refusal never comes the outcome is unknown rather than successful, and the exit
+says so: a message the compositor may never have looked at is not one the client
+can claim was taken. `--timeout` (default 2 seconds, `0` waits) is how long that
+confirmation is given. Usage mistakes exit 2 without sending anything: a field the message does
 not have is refused rather than dropped, because serde ignores what it does not
 recognise and `--visable false` would otherwise report success for the opposite
 of what was asked.

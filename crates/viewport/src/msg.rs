@@ -611,10 +611,26 @@ fn run(invocation: Invocation, printed: &mut Printer) -> Result<(), String> {
             // the barrier's own refusal here is proof that the message before
             // it has already been handled — and an `error` read on the way to
             // it is that message's own.
+            //
+            // Which leaves the barrier's silence as the one answer this
+            // branch cannot call success. It says the message was sent and
+            // nothing else: the compositor may have been wedged, or may have
+            // been working on the message in front of the barrier, and the
+            // message may or may not have been taken. Exiting 0 there is the
+            // same lie as exiting 0 for a read error — `--timeout` is how a
+            // caller waits longer for the answer, not how the answer is
+            // assumed.
+            let unconfirmed = || {
+                format!(
+                    "{} was sent, but nothing came back to confirm it in time: \
+                     it may not have been taken",
+                    invocation.sent
+                )
+            };
             let _ = (&stream).write_all(BARRIER.as_bytes());
             loop {
                 if !arm(&stream, deadline.unwrap_or_else(forever))? {
-                    return Ok(());
+                    return Err(unconfirmed());
                 }
                 match read_event(&mut reader, &mut partial) {
                     Ok(Incoming::Event(event)) => match kind_of(&event) {
@@ -622,12 +638,13 @@ fn run(invocation: Invocation, printed: &mut Printer) -> Result<(), String> {
                         "error" => return Err(complaint(&event)),
                         _ => continue,
                     },
-                    // The compositor going away is what `quit` asked for,
-                    // and a silence after it is not a failure either. A read
-                    // error is: the conversation ended mid-word, and
-                    // reporting success for it would be the one lie this
-                    // tool cannot tell.
-                    Ok(Incoming::Eof) | Ok(Incoming::Timeout) => return Ok(()),
+                    // The compositor going away is what `quit` asked for, and
+                    // a socket that ends after the message was handed to it is
+                    // not a failure either.
+                    Ok(Incoming::Eof) => return Ok(()),
+                    // A silence, though, is not an answer: nothing here says
+                    // the message was taken.
+                    Ok(Incoming::Timeout) => return Err(unconfirmed()),
                     Err(e) => return Err(e),
                 }
             }
