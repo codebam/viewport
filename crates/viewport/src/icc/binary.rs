@@ -21,6 +21,30 @@ pub(super) fn be_f32(bytes: &[u8]) -> f64 {
     ])))
 }
 
+/// Whether the profile's 128-byte header is one this reader can act on.
+///
+/// Checked once, before any tag is looked up, so every consumer — the
+/// display transform and the `vcgt` calibration ramp alike — refuses the
+/// same files for the same reasons instead of one half of a profile being
+/// applied while the other is quietly dropped. A file has to:
+///
+/// * be long enough to hold a header and a tag count (132 bytes),
+/// * carry the `acsp` signature that identifies an ICC profile,
+/// * describe an `RGB ` device space (an XYZ/Lab/CMYK/GRAY device space is
+///   not what a display pipeline on this compositor consumes), and
+/// * declare a PCS (`XYZ ` or `Lab `) whose colour the reader understands.
+///
+/// All slices below are gated on the length, so this never reads out of
+/// bounds and a truncated file is refused rather than half-read.
+pub(super) fn header_ok(profile: &[u8]) -> bool {
+    if profile.len() < 132 {
+        return false;
+    }
+    &profile[36..40] == b"acsp"
+        && &profile[16..20] == b"RGB "
+        && matches!(&profile[20..24], b"XYZ " | b"Lab ")
+}
+
 /// Whether a tag is absent from the directory, points outside the file, or has
 /// a slice ready to parse.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,8 +56,14 @@ pub(super) enum TagLookup<'a> {
 
 /// Find one tag's data in a profile, distinguishing an absent tag from a
 /// directory entry whose offset or size points past the end of the file.
+///
+/// A profile whose header fails `header_ok` is reported as `InvalidSlice`
+/// rather than `Absent`: the difference matters, because `Absent` means "this
+/// file is a profile that does not carry the tag" while a bad header means
+/// "this is not a profile this reader can use at all". Callers turn the
+/// latter into a refusal.
 pub(super) fn lookup_tag<'a>(profile: &'a [u8], signature: &[u8; 4]) -> TagLookup<'a> {
-    if profile.len() < 132 {
+    if !header_ok(profile) {
         return TagLookup::InvalidSlice;
     }
     let count = be_u32(&profile[128..132]) as usize;
@@ -62,20 +92,78 @@ pub(super) fn lookup_tag<'a>(profile: &'a [u8], signature: &[u8; 4]) -> TagLooku
 mod tests {
     use super::*;
 
+    /// A 132-byte header this reader accepts, followed by `count` zero
+    /// tag-directory entries (so nothing is present).
+    fn profile(device: &[u8; 4], pcs: &[u8; 4], signature: &[u8; 4], count: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 132 + 12 * count as usize];
+        bytes[16..20].copy_from_slice(device);
+        bytes[20..24].copy_from_slice(pcs);
+        bytes[36..40].copy_from_slice(signature);
+        bytes[128..132].copy_from_slice(&count.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn header_ok_refuses_short_and_non_display_profiles() {
+        assert!(!header_ok(&[]));
+        assert!(!header_ok(&[0u8; 131]), "a truncated header is refused");
+        assert!(header_ok(&profile(b"RGB ", b"XYZ ", b"acsp", 0)));
+
+        // The `acsp` signature, an RGB device space and a supported PCS are
+        // each required on their own.
+        assert!(!header_ok(&profile(b"RGB ", b"XYZ ", b"nope", 0)));
+        for device in [b"CMYK", b"GRAY", b"Lab ", b"XYZ "] {
+            assert!(
+                !header_ok(&profile(device, b"XYZ ", b"acsp", 0)),
+                "a {device:?} device space is refused"
+            );
+        }
+        for pcs in [b"CMYK", b"gray", b"    "] {
+            assert!(
+                !header_ok(&profile(b"RGB ", pcs, b"acsp", 0)),
+                "a {pcs:?} PCS is refused"
+            );
+        }
+        assert!(header_ok(&profile(b"RGB ", b"Lab ", b"acsp", 0)));
+    }
+
+    #[test]
+    fn a_bad_header_is_an_invalid_slice_not_an_absent_tag() {
+        let mut bad = profile(b"RGB ", b"XYZ ", b"acsp", 0);
+        bad[16..20].copy_from_slice(b"CMYK");
+        assert_eq!(lookup_tag(&bad, b"vcgt"), TagLookup::InvalidSlice);
+    }
+
     #[test]
     fn lookup_tag_rejects_short_profiles_and_out_of_bounds_slices() {
         assert_eq!(lookup_tag(&[0u8; 131], b"vcgt"), TagLookup::InvalidSlice);
 
-        // Minimal 132-byte header + tag count 0 returns Absent.
-        let header_only = vec![0u8; 132];
-        assert_eq!(lookup_tag(&header_only, b"vcgt"), TagLookup::Absent);
+        // An honest header with a zero tag count has no tags at all.
+        assert_eq!(
+            lookup_tag(&profile(b"RGB ", b"XYZ ", b"acsp", 0), b"vcgt"),
+            TagLookup::Absent
+        );
+
+        // A count larger than the directory the file actually holds.
+        let mut lying = profile(b"RGB ", b"XYZ ", b"acsp", 0);
+        lying[128..132].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(lookup_tag(&lying, b"vcgt"), TagLookup::InvalidSlice);
 
         // 1-tag directory claiming an offset past EOF returns InvalidSlice.
-        let mut bad_offset = vec![0u8; 144];
-        bad_offset[128..132].copy_from_slice(&1u32.to_be_bytes());
+        let mut bad_offset = profile(b"RGB ", b"XYZ ", b"acsp", 1);
         bad_offset[132..136].copy_from_slice(b"vcgt");
         bad_offset[136..140].copy_from_slice(&200u32.to_be_bytes());
         bad_offset[140..144].copy_from_slice(&16u32.to_be_bytes());
         assert_eq!(lookup_tag(&bad_offset, b"vcgt"), TagLookup::InvalidSlice);
+    }
+
+    #[test]
+    fn a_present_tag_returns_its_whole_slice() {
+        let mut bytes = profile(b"RGB ", b"XYZ ", b"acsp", 1);
+        bytes[132..136].copy_from_slice(b"vcgt");
+        bytes[136..140].copy_from_slice(&144u32.to_be_bytes());
+        bytes[140..144].copy_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(b"data");
+        assert_eq!(lookup_tag(&bytes, b"vcgt"), TagLookup::Present(b"data"));
     }
 }

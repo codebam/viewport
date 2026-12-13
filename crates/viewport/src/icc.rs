@@ -19,7 +19,7 @@ mod vcgt;
 
 pub use vcgt::vcgt;
 
-use binary::{be_i32, be_u16, be_u32, lookup_tag, TagLookup};
+use binary::{be_i32, be_u16, be_u32, header_ok, lookup_tag, TagLookup};
 use lut::{parse_a2b_tag, parse_b2a_tag, InvertedLutPipeline, LutPipeline};
 
 // ---------------------------------------------------------------------------
@@ -208,17 +208,18 @@ impl DisplayTransform {
     }
 
     fn parse(profile: &[u8]) -> Result<Self, &'static str> {
-        if profile.len() < 132 || &profile[36..40] != b"acsp" {
-            return Err("header too short or missing 'acsp' signature");
+        // One header gate for the whole file (`binary::header_ok`): length,
+        // the `acsp` signature, an RGB device space, and a PCS this reader
+        // understands. The tag-count check below is the per-file half of it.
+        // `pcs` is read below only after this passes, so the slice is safe.
+        if !header_ok(profile) {
+            return Err(
+                "header too short, missing 'acsp' signature, non-RGB device space, or unsupported PCS",
+            );
         }
         let count = be_u32(&profile[128..132]) as usize;
         if count > (profile.len() - 132) / 12 {
             return Err("tag directory count exceeds profile length");
-        }
-        // The transform is RGB in, RGB out; an XYZ, Lab, CMYK or Gray device
-        // space is a different question with a different answer.
-        if &profile[16..20] != b"RGB " {
-            return Err("non-RGB device colour space");
         }
         let pcs = match &profile[20..24] {
             b"XYZ " => Pcs::Xyz,
@@ -729,6 +730,12 @@ pub(super) mod transform_tests {
 
     /// A matrix-and-curve profile, laid out the way a real one is.
     fn profile(matrix: &Mat3, curve: &[u8]) -> Vec<u8> {
+        profile_with_tags(matrix, curve, &[])
+    }
+
+    /// The same profile with further tags appended — a `vcgt` calibration
+    /// table, when a test needs both halves of what a profiler writes.
+    fn profile_with_tags(matrix: &Mat3, curve: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let column = |index: usize| [matrix[0][index], matrix[1][index], matrix[2][index]];
         let mut tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
@@ -739,6 +746,11 @@ pub(super) mod transform_tests {
             (b"gTRC", curve.to_vec()),
             (b"bTRC", curve.to_vec()),
         ];
+        tags.extend(
+            extra
+                .iter()
+                .map(|(signature, data)| (*signature, data.clone())),
+        );
         tags.sort_by(|a, b| a.0.cmp(b.0));
 
         let mut header = vec![0u8; 128];
@@ -960,5 +972,190 @@ pub(super) mod transform_tests {
         // A profile whose primaries have no inverse.
         let singular = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         assert!(DisplayTransform::for_profile(&profile(&singular, &srgb_curve())).is_none());
+    }
+
+    /// The six corrupt-header shapes this reader must fail safe on, each
+    /// refused whole by the public entry point (not just by the tag lookup
+    /// below it): a truncated header, a tag count the file cannot hold, a tag
+    /// pointing past the end of the file, an unreadable/invertible curve, a
+    /// non-RGB device space, and — the fallback that makes refusal safe —
+    /// `None`, which is what leaves the parametric path in place (no cube is
+    /// installed, so the renderer keeps its parametric conversion).
+    ///
+    /// Named for the colour-management path because the ICC display reader is
+    /// its other half, and because the documented gate for this work is
+    /// `cargo test -p viewport color_management`: a test the gate does not
+    /// select is a test that does not protect the gate.
+    #[test]
+    fn color_management_refuses_corrupt_profiles_and_keeps_the_parametric_path() {
+        let good = profile(&SRGB_D50, &srgb_curve());
+        assert!(
+            DisplayTransform::for_profile(&good).is_some(),
+            "the honest profile parses"
+        );
+
+        // Truncated header: shorter than 132 bytes, and at every length
+        // below the header. No panic, no half-read.
+        for len in [0usize, 1, 40, 128, 131] {
+            assert!(
+                DisplayTransform::for_profile(&good[..len]).is_none(),
+                "a {len}-byte prefix must be refused"
+            );
+        }
+        // Truncated tag directory (header whole, entries cut).
+        assert!(DisplayTransform::for_profile(&good[..132 + 6]).is_none());
+
+        // Bad tag count: one past the directory the file can hold, and the
+        // unconstrained maximum. The fixture has room for `cap` 12-byte
+        // entries after the header; claiming `cap + 1` (or u32::MAX) means
+        // the count word lies about the file behind it.
+        let cap = (good.len() - 132) / 12;
+        for count in [cap as u32 + 1, 0xFFFF, u32::MAX] {
+            let mut lying = good.clone();
+            lying[128..132].copy_from_slice(&count.to_be_bytes());
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "a tag count of {count} must be refused"
+            );
+        }
+
+        // A tag beyond the file: point rXYZ past the end, and give gTRC a
+        // size that runs off the end. Either is a refusal, never a read
+        // past the buffer.
+        let find = |bytes: &[u8], sig: &[u8; 4]| -> usize {
+            let count = be_u32(&bytes[128..132]) as usize;
+            (132..132 + count * 12)
+                .step_by(12)
+                .find(|&at| &bytes[at..at + 4] == sig)
+                .expect("the fixture carries the tag")
+        };
+        let mut beyond = good.clone();
+        let past_eof = beyond.len() as u32 + 1024;
+        let at = find(&beyond, b"rXYZ");
+        beyond[at + 4..at + 8].copy_from_slice(&past_eof.to_be_bytes());
+        assert!(DisplayTransform::for_profile(&beyond).is_none());
+        let mut huge_size = good.clone();
+        let at = find(&huge_size, b"gTRC");
+        huge_size[at + 8..at + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(DisplayTransform::for_profile(&huge_size).is_none());
+
+        // An unreadable curve: a `curv` whose declared sample count runs
+        // past the bytes behind it, and a `para` of an unknown function
+        // type. Both are refused rather than inverted from garbage.
+        let mut short_curv = b"curv\0\0\0\0".to_vec();
+        short_curv.extend_from_slice(&256u32.to_be_bytes());
+        short_curv.extend_from_slice(&[0u8; 4]); // 2 of the 256 entries
+        assert!(DisplayTransform::for_profile(&profile(&SRGB_D50, &short_curv)).is_none());
+        let mut bad_para = b"para\0\0\0\0".to_vec();
+        bad_para.extend_from_slice(&99u16.to_be_bytes());
+        bad_para.extend_from_slice(&0u16.to_be_bytes());
+        bad_para.extend_from_slice(&[0u8; 28]);
+        assert!(DisplayTransform::for_profile(&profile(&SRGB_D50, &bad_para)).is_none());
+
+        // A non-RGB device space, however honest the tags behind it.
+        for device in [b"CMYK", b"GRAY", b"Lab ", b"XYZ "] {
+            let mut lying = good.clone();
+            lying[16..20].copy_from_slice(device);
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "a {device:?} device space must be refused"
+            );
+        }
+        // And a missing `acsp` signature, and an unsupported PCS.
+        let mut lying = good.clone();
+        lying[36..40].copy_from_slice(b"nope");
+        assert!(DisplayTransform::for_profile(&lying).is_none());
+        let mut lying = good.clone();
+        lying[20..24].copy_from_slice(b"CMYK");
+        assert!(DisplayTransform::for_profile(&lying).is_none());
+
+        // The fallback this all exists for: refusal is `None`, and `None`
+        // is the value `load_output_icc` turns into "remove the stale cube,
+        // keep the parametric path" — never a partially baked cube. Assert
+        // the shape here: every refused variant above is `None`, and the
+        // honest control still bakes a full cube, so the two answers are
+        // distinguishable by the caller.
+        let honest = DisplayTransform::for_profile(&good).expect("the honest profile");
+        assert_eq!(honest.lut().len(), LUT_SIZE * LUT_SIZE * LUT_SIZE);
+        assert!(honest.lut().iter().all(|entry| entry
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))));
+    }
+
+    /// A well-formed `vcgt` calibration table: three channels, four 16-bit
+    /// entries, at the offset-20 layout most writers use, every channel
+    /// reaching full scale.
+    fn vcgt_table() -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"vcgt");
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&3u16.to_be_bytes());
+        tag.extend_from_slice(&4u16.to_be_bytes());
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        tag.extend_from_slice(&0u16.to_be_bytes());
+        for channel in 0..3u16 {
+            for entry in [0u16, 10_000, 20_000, 65_535] {
+                tag.extend_from_slice(&entry.saturating_add(channel).to_be_bytes());
+            }
+        }
+        tag
+    }
+
+    /// Both halves of a profile are refused together. A profile with a device
+    /// space this reader does not consume is refused by the transform *and* by
+    /// the calibration reader, even when the file behind it is otherwise
+    /// sound: reading one half on its own would program a `vcgt` ramp for a
+    /// display whose transform was dropped, leaving the screen in a state the
+    /// user did not ask for and cannot see the reason for.
+    #[test]
+    fn color_management_refuses_both_halves_of_a_non_rgb_profile() {
+        let honest = profile_with_tags(&SRGB_D50, &srgb_curve(), &[(b"vcgt", vcgt_table())]);
+        assert!(DisplayTransform::for_profile(&honest).is_some());
+        assert!(
+            super::vcgt(&honest).is_some(),
+            "the fixture carries a whole calibration table"
+        );
+
+        for device in [b"CMYK", b"GRAY", b"Lab ", b"XYZ "] {
+            let mut lying = honest.clone();
+            lying[16..20].copy_from_slice(device);
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "a {device:?} device space must not yield a cube"
+            );
+            assert!(
+                super::vcgt(&lying).is_none(),
+                "a {device:?} device space must not yield a calibration ramp either"
+            );
+        }
+        // The other two header fields the gate checks, on the same file.
+        for (range, value) in [(36..40, b"nope"), (20..24, b"CMYK")] {
+            let mut lying = honest.clone();
+            lying[range].copy_from_slice(value);
+            assert!(DisplayTransform::for_profile(&lying).is_none());
+            assert!(super::vcgt(&lying).is_none());
+        }
+    }
+
+    /// Every prefix of a display profile is refused or read whole — never read
+    /// past the end, never a panic. A panic here is a compositor crash caused
+    /// by a file on disk, which no profile may do; the calibration reader gets
+    /// the same prefixes because it reads the same header and the same
+    /// directory.
+    #[test]
+    fn color_management_never_panics_on_a_truncated_profile() {
+        let good = profile_with_tags(&SRGB_D50, &srgb_curve(), &[(b"vcgt", vcgt_table())]);
+        assert!(DisplayTransform::for_profile(&good).is_some());
+        for len in 0..good.len() {
+            let prefix = &good[..len];
+            let parsed = std::panic::catch_unwind(|| DisplayTransform::for_profile(prefix));
+            assert!(
+                parsed.is_ok(),
+                "for_profile panicked on a {len}-byte prefix"
+            );
+            let ramp = std::panic::catch_unwind(|| super::vcgt(prefix));
+            assert!(ramp.is_ok(), "vcgt panicked on a {len}-byte prefix");
+        }
     }
 }
