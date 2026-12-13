@@ -1061,15 +1061,20 @@ mod tests {
         assert!(shown.chars().all(|c| c == 'é'));
     }
 
-    /// What goes on the wire is bounded — a default history of the largest
-    /// entries is a hundred kilobytes rather than the six and a quarter
-    /// megabytes the whole texts came to — and the text a paste serves is
-    /// still the whole of it.
+    /// What goes on the wire is bounded — the shell is shown a preview of each
+    /// entry rather than its text, so a full history costs a hundred kilobytes
+    /// instead of the two megabytes the whole texts come to — and the text a
+    /// paste serves is still the whole of it.
     #[test]
     fn the_history_sent_to_the_shell_is_bounded_but_the_paste_is_not() {
+        // An entry of 80 KiB is twenty previews' worth of text behind each id,
+        // and the default twenty-five of them come to two megabytes — inside
+        // the history's byte budget, unlike twenty-five `MAX_BYTES` entries,
+        // which is six and a quarter megabytes and what `trim` now drops.
+        const ENTRY_BYTES: usize = 80 * 1024;
         let mut clipboard = clipboard();
         for n in 0..30 {
-            clipboard.record(format!("{n}{}", "a".repeat(MAX_BYTES - 2)));
+            clipboard.record(format!("{n:02}{}", "a".repeat(ENTRY_BYTES - 2)));
         }
         assert_eq!(clipboard.entries().len(), 25);
 
@@ -1088,7 +1093,11 @@ mod tests {
         // shortened by it.
         let id = clipboard.entries()[0].id;
         let pasted = clipboard.take(id).expect("the entry is still there");
-        assert_eq!(pasted.len(), MAX_BYTES, "the whole entry, not the preview");
+        assert_eq!(
+            pasted.len(),
+            ENTRY_BYTES,
+            "the whole entry, not the preview"
+        );
     }
 
     /// Lowering the limit drops only the oldest entries.
