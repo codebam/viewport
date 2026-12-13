@@ -126,9 +126,16 @@ pub struct ClipboardEntry {
     /// picker's answer cannot land on an entry that has moved since it was
     /// drawn.
     pub id: u32,
-    /// The text, as it was copied. Not truncated here: what a picker shows of
-    /// a long entry is a styling question, and a shell that was handed one
-    /// line could not offer to paste the rest.
+    /// The start of the text, as it was copied: a bounded preview of one row,
+    /// not the whole entry.
+    ///
+    /// What a picker draws of an entry is one line, and a shell that was handed
+    /// the whole of a long one would not draw any more of it. The rest of the
+    /// text stays where it can still be pasted from: `clipboard.paste` names
+    /// the `id`, and the compositor answers with the entry it kept. Sending it
+    /// here instead cost 6.25 MiB of JSON for a default history at the
+    /// reader's own cap, on a control socket that drops a client 1 MiB behind
+    /// it for five seconds.
     pub text: String,
 }
 

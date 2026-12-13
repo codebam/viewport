@@ -39,6 +39,34 @@ use viewport_ipc::event::ClipboardEntry;
 /// something nobody is going to paste into a picker.
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
 
+/// How much of an entry's text the shell is shown.
+///
+/// The picker draws one line per row and cuts each entry to four thousand
+/// characters of its own (`data/shell/clipboard.js`), and `clipboard.paste`
+/// names an `id` this compositor serves from the text it kept — so the rest
+/// of a long entry was put on the wire for nobody. At [`MAX_BYTES`] an entry
+/// that is a whole copy of a large file made one `clipboard.history` message
+/// 6.25 MiB for the default history, six times the control socket's backlog
+/// before the client has fallen behind at all; a preview this size keeps the
+/// whole message around a hundred kilobytes.
+pub(crate) const PREVIEW_BYTES: usize = 4096;
+
+/// The start of an entry, as the shell is shown it.
+///
+/// [`PREVIEW_BYTES`] is a byte count and the text is UTF-8, so the cut is
+/// backed up to the nearest character boundary: a preview that ended in half a
+/// character would draw as a replacement mark at the end of every long row.
+pub(crate) fn preview(text: &str) -> String {
+    if text.len() <= PREVIEW_BYTES {
+        return text.to_owned();
+    }
+    let mut end = PREVIEW_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 /// How many entries are kept unless the configuration says otherwise.
 const DEFAULT_LIMIT: usize = 25;
 
@@ -173,6 +201,24 @@ impl Clipboard {
 
     pub fn entries(&self) -> &[ClipboardEntry] {
         &self.entries
+    }
+
+    /// What the shell is told the history holds.
+    ///
+    /// A preview of each entry rather than the entry itself. A picker draws
+    /// one line per row and would cut the rest off anyway, while a paste out
+    /// of it names an `id` that this side answers with the text it kept — so
+    /// sending the whole of every entry was up to [`MAX_BYTES`] each on the
+    /// wire, 6.25 MiB for a default history, for a message the compositor
+    /// sends every time somebody presses copy.
+    pub fn preview_entries(&self) -> Vec<ClipboardEntry> {
+        self.entries
+            .iter()
+            .map(|entry| ClipboardEntry {
+                id: entry.id,
+                text: preview(&entry.text),
+            })
+            .collect()
     }
 
     /// The mime type to ask for, out of what a source offers.
@@ -747,6 +793,57 @@ mod tests {
         assert_eq!(clipboard.entries().len(), 25);
         assert_eq!(clipboard.entries()[0].text, "copy-29");
         assert_eq!(clipboard.entries()[24].text, "copy-5");
+    }
+
+    /// The shell is shown the start of an entry, cut on a character boundary
+    /// rather than mid-byte, and nothing shorter is touched.
+    #[test]
+    fn an_entry_is_shown_as_a_preview_of_its_start() {
+        assert_eq!(preview("short"), "short");
+        assert_eq!(preview(""), "");
+
+        let long = "a".repeat(MAX_BYTES);
+        let shown = preview(&long);
+        assert_eq!(shown.len(), PREVIEW_BYTES);
+
+        // Two bytes a character, so a cut at `PREVIEW_BYTES` lands in the
+        // middle of one: the preview backs up to the boundary instead of
+        // leaving half a character to draw as a replacement mark.
+        let wide = "é".repeat(PREVIEW_BYTES);
+        let shown = preview(&wide);
+        assert!(shown.len() <= PREVIEW_BYTES);
+        assert_eq!(shown.chars().count(), PREVIEW_BYTES / 2);
+        assert!(shown.chars().all(|c| c == 'é'));
+    }
+
+    /// What goes on the wire is bounded — a default history of the largest
+    /// entries is a hundred kilobytes rather than the six and a quarter
+    /// megabytes the whole texts came to — and the text a paste serves is
+    /// still the whole of it.
+    #[test]
+    fn the_history_sent_to_the_shell_is_bounded_but_the_paste_is_not() {
+        let mut clipboard = clipboard();
+        for n in 0..30 {
+            clipboard.record(format!("{n}{}", "a".repeat(MAX_BYTES - 2)));
+        }
+        assert_eq!(clipboard.entries().len(), 25);
+
+        let message = viewport_ipc::to_string(&viewport_ipc::Event::ClipboardHistory {
+            entries: clipboard.preview_entries(),
+        })
+        .unwrap();
+        assert!(
+            message.len() < 256 * 1024,
+            "a history the shell draws must not cost the control socket's \
+             backlog: {} bytes",
+            message.len()
+        );
+
+        // The preview is the shell's to draw; the text behind the id is not
+        // shortened by it.
+        let id = clipboard.entries()[0].id;
+        let pasted = clipboard.take(id).expect("the entry is still there");
+        assert_eq!(pasted.len(), MAX_BYTES, "the whole entry, not the preview");
     }
 
     /// Lowering the limit drops only the oldest entries.

@@ -43,8 +43,13 @@ impl ViewportState {
     /// short list drawn in one pass, and a shell that reconciled adds against
     /// removes would be doing bookkeeping to save a message sent when somebody
     /// presses copy.
+    ///
+    /// Each entry is a preview rather than its whole text — see
+    /// [`crate::clipboard::PREVIEW_BYTES`] for why a picker is not given the
+    /// rest: the entries here are the ones `clipboard.paste` names, and the
+    /// text behind them never leaves this side until it is pasted.
     pub fn notify_clipboard(&mut self) {
-        let entries = self.clipboard.entries().to_vec();
+        let entries = self.clipboard.preview_entries();
         self.notify(&viewport_ipc::Event::ClipboardHistory { entries });
     }
 
