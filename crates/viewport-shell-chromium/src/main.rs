@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::Value;
 
-use viewport_shell_bridge::cdp::{CdpSession, CdpSink};
+use viewport_shell_bridge::cdp::{is_reply, CdpSession, CdpSink};
 use viewport_shell_bridge::{
     extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir, Sender,
     DEFAULT_QUEUE_LIMIT,
@@ -180,11 +180,13 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel::<Incoming>(DEFAULT_QUEUE_LIMIT);
     let guard_stale = Arc::new(AtomicBool::new(false));
     let devtools_drop_warned = Arc::new(AtomicBool::new(false));
+    let reply_lost = Arc::new(AtomicBool::new(false));
 
     browser.read_into(
         tx.clone(),
         Arc::clone(&guard_stale),
         Arc::clone(&devtools_drop_warned),
+        Arc::clone(&reply_lost),
     )?;
     let out = {
         let tx = tx.clone();
@@ -206,6 +208,7 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
         restart_deadline: None,
         stale: guard_stale,
         drop_warned: devtools_drop_warned,
+        reply_lost,
         tx,
         rx,
     }
@@ -250,6 +253,12 @@ struct Shell<'a> {
     stale: Arc<AtomicBool>,
     /// Set by the reader the first time a DevTools message was dropped.
     drop_warned: Arc<AtomicBool>,
+    /// Set by the reader when a DevTools *reply* was dropped under load.
+    ///
+    /// An event the queue could not take will come again; a reply will not,
+    /// and one of them installs the bridge. The session decides which reply it
+    /// is still waiting on.
+    reply_lost: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Incoming>,
     rx: mpsc::Receiver<Incoming>,
 }
@@ -293,6 +302,9 @@ impl Shell<'_> {
             };
             if self.stale.swap(false, Ordering::AcqRel) {
                 self.session.handle_stale_guard(&mut self.browser)?;
+            }
+            if self.reply_lost.swap(false, Ordering::AcqRel) {
+                self.session.handle_dropped_reply(&mut self.browser)?;
             }
             match event {
                 Incoming::Lost(cause) => {
@@ -404,6 +416,7 @@ impl Shell<'_> {
             self.tx.clone(),
             Arc::clone(&self.stale),
             Arc::clone(&self.drop_warned),
+            Arc::clone(&self.reply_lost),
         )?;
         self.session.start(&mut self.browser)
     }
@@ -495,6 +508,7 @@ fn read_devtools(
     tx: mpsc::SyncSender<Incoming>,
     guard_stale: Arc<AtomicBool>,
     drop_warned: Arc<AtomicBool>,
+    reply_lost: Arc<AtomicBool>,
 ) {
     const MAX_CDP_MESSAGE: usize = 64 << 20;
     let mut file = std::fs::File::from(read);
@@ -563,10 +577,19 @@ fn read_devtools(
                                      dropped, waiting for a frame tree"
                                 );
                             }
-                        } else if !drop_warned.swap(true, Ordering::Relaxed) {
-                            tracing::warn!(
-                                "the shell's incoming queue is full; dropping a devtools message"
-                            );
+                        } else {
+                            // A reply answers something that was asked for, and
+                            // nothing will ask again on its own: the session
+                            // decides whether it is still waiting on one. A
+                            // lost attach reply is the shell with no page.
+                            if is_reply(&value) {
+                                reply_lost.store(true, Ordering::Release);
+                            }
+                            if !drop_warned.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    "the shell's incoming queue is full; dropping a devtools message"
+                                );
+                            }
                         }
                     }
                     // The main loop has stopped; nothing is left to deliver
@@ -692,6 +715,7 @@ impl Browser {
         tx: mpsc::SyncSender<Incoming>,
         guard_stale: Arc<AtomicBool>,
         drop_warned: Arc<AtomicBool>,
+        reply_lost: Arc<AtomicBool>,
     ) -> Result<()> {
         let read = self
             .read
@@ -699,7 +723,7 @@ impl Browser {
             .ok_or_else(|| anyhow!("the event pipe is already being read"))?;
         std::thread::Builder::new()
             .name("devtools".into())
-            .spawn(move || read_devtools(read, tx, guard_stale, drop_warned))
+            .spawn(move || read_devtools(read, tx, guard_stale, drop_warned, reply_lost))
             .context("starting the devtools reader")?;
         Ok(())
     }
@@ -782,6 +806,7 @@ mod tests {
                 tx,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
             )
         });
 
@@ -799,6 +824,84 @@ mod tests {
         // restarts a browser and does nothing at all about a dead channel.
         drop(file);
         assert!(matches!(rx.recv(), Ok(Incoming::Lost(Lost::Closed))));
+        reader.join().expect("the reader");
+    }
+
+    /// The reader on a queue that is already full, so whatever it reads is
+    /// dropped as the main loop falls behind.
+    ///
+    /// Nothing is received from the queue here: a `recv` frees the slot that
+    /// makes the drop a drop, and the reader blocks handing the loss over to
+    /// that same queue. The callers watch a flag instead and let the reader go
+    /// with `drop(rx)`.
+    fn full_queue_reader(
+        message: &[u8],
+    ) -> (
+        mpsc::Receiver<Incoming>,
+        std::thread::JoinHandle<()>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let (read, write) = rustix::pipe::pipe().expect("a pipe");
+        let (tx, rx) = mpsc::sync_channel::<Incoming>(1);
+        assert!(tx
+            .try_send(Incoming::Compositor(Line::Event("fills the queue".into())))
+            .is_ok());
+
+        // Written before the reader starts, so the message is waiting in the
+        // pipe rather than racing the thread that reads it.
+        let mut file = std::fs::File::from(write);
+        let mut bytes = message.to_vec();
+        bytes.push(0);
+        file.write_all(&bytes).expect("writing a message");
+        drop(file);
+
+        let reply_lost = Arc::new(AtomicBool::new(false));
+        let drop_warned = Arc::new(AtomicBool::new(false));
+        let reported = Arc::clone(&reply_lost);
+        let warned = Arc::clone(&drop_warned);
+        let reader = std::thread::spawn(move || {
+            read_devtools(read, tx, Arc::new(AtomicBool::new(false)), warned, reported)
+        });
+        (rx, reader, reply_lost, drop_warned)
+    }
+
+    /// Wait for a flag the reader sets before it blocks on the full queue.
+    fn set_within(flag: &AtomicBool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !flag.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// A reply the queue could not take will not come again, and the reply that
+    /// installs the bridge is the one that matters: the reader says so.
+    #[test]
+    fn a_dropped_reply_is_reported_to_the_session() {
+        let (rx, reader, reply_lost, _) =
+            full_queue_reader(b"{\"id\":2,\"result\":{\"sessionId\":\"S1\"}}");
+        assert!(
+            set_within(&reply_lost),
+            "the dropped reply is what the session has to hear about"
+        );
+        drop(rx);
+        reader.join().expect("the reader");
+    }
+
+    /// An event the queue could not take is one the browser will send again;
+    /// only a lost answer is news. The reader warning about the drop at all is
+    /// what says it has been through the message.
+    #[test]
+    fn a_dropped_event_is_not_reported_as_a_lost_reply() {
+        let (rx, reader, reply_lost, drop_warned) =
+            full_queue_reader(b"{\"method\":\"Runtime.consoleAPICalled\"}");
+        assert!(set_within(&drop_warned), "the event was dropped");
+        assert!(!reply_lost.load(Ordering::Acquire));
+        drop(rx);
         reader.join().expect("the reader");
     }
 

@@ -24,6 +24,32 @@ pub trait CdpSink {
     fn send(&mut self, message: &Value) -> Result<()>;
 }
 
+/// How many `Target.attachToTarget` requests may go unanswered before the
+/// session stops asking.
+///
+/// The attach is what installs the bridge and nothing else asks for it: a
+/// request that errors, or whose reply is lost, is the shell permanently
+/// unattached with a queue that only sheds. Retrying is bounded so a browser
+/// that refuses the attach cannot turn the refusal itself into a loop — the
+/// count starts over when a page is announced again, which is a fresh
+/// opportunity rather than another answer to the same request.
+const ATTACH_ATTEMPTS: u32 = 4;
+
+/// A `Target.attachToTarget` that has been sent and not answered.
+///
+/// Its id is what the answer is matched against. A reply carrying it installs
+/// the bridge; an `error` carrying it is the browser refusing the attach, and
+/// is the one difference between a session that may ask again and one that
+/// waits for ever.
+struct Attach {
+    /// The request id the reply will name.
+    id: i64,
+    /// The page the request names, so a retry asks for the same page.
+    target: String,
+    /// Requests sent for this page so far, the first one included.
+    attempts: u32,
+}
+
 /// Page-to-compositor sink driven by [`CdpSession`].
 pub trait OutboundSink {
     fn send(&self, json: String);
@@ -57,8 +83,11 @@ pub struct CdpSession {
     warned_page_drop: bool,
     /// Attached CDP page session id, once `Target.attachToTarget` succeeds.
     session: Option<String>,
-    /// Avoid attaching multiple times before the first attach reply returns.
-    attaching: bool,
+    /// The attach that has been sent and not answered, if any. Set for as long
+    /// as a request is outstanding, so a page target announced twice is not
+    /// attached twice — and cleared by the reply, by a refusal, and by the
+    /// transport ending, so it can never outlive the request it describes.
+    attach: Option<Attach>,
     /// Whether compositor events can be evaluated directly into the page.
     ready: bool,
     /// Compositor events waiting until the shell document is attached and loaded.
@@ -84,7 +113,7 @@ impl CdpSession {
             warned_event_drop: false,
             warned_page_drop: false,
             session: None,
-            attaching: false,
+            attach: None,
             ready: false,
             queued: EventQueue::with_default_limit(),
             pending_reload: false,
@@ -127,7 +156,9 @@ impl CdpSession {
     /// here until then.
     pub fn handle_disconnect(&mut self) {
         self.session = None;
-        self.attaching = false;
+        // The request went with the pipe that was carrying it; a browser that
+        // comes back is asked again from `Target.targetCreated`.
+        self.attach = None;
         self.ready = false;
         self.waiting_for_url = true;
         self.doc.guard.forget_url();
@@ -204,10 +235,20 @@ impl CdpSession {
         message: Value,
     ) -> Result<()> {
         if let Some(id) = attached_session(&message) {
+            // Answered, however late: a reply carries the session id of the
+            // request it answers, and no request of ours is outstanding once
+            // one has been answered.
+            self.attach = None;
+            if self.session.is_some() {
+                // A retried attach answered after the one before it already
+                // was. The bridge lives in the session that came first;
+                // installing it again would be a second `addBinding` and a
+                // second shim for the same document.
+                return Ok(());
+            }
             tracing::info!("attached to the page");
             self.install_bridge(sink, &id)?;
             self.session = Some(id);
-            self.attaching = false;
             if self.pending_reload {
                 self.trigger_reload(sink)?;
             } else {
@@ -217,13 +258,11 @@ impl CdpSession {
         }
 
         if let Some(target) = page_target(&message) {
-            if self.session.is_none() && !self.attaching {
-                sink.send(&json!({
-                    "id": take(&mut self.next_id),
-                    "method": "Target.attachToTarget",
-                    "params": {"targetId": target, "flatten": true},
-                }))?;
-                self.attaching = true;
+            // One request outstanding at a time: the announcement of a page is
+            // what asks for the attach, and it is repeated as the target's URL
+            // settles.
+            if self.session.is_none() && self.attach.is_none() {
+                self.attach_to(sink, &target, 1)?;
             }
             return Ok(());
         }
@@ -255,9 +294,83 @@ impl CdpSession {
         }
 
         if let Some(error) = message.get("error") {
-            tracing::warn!("devtools refused a command: {error}");
+            if self.attach_refused(&message) {
+                // Not a command going wrong: the page this session exists for
+                // is not attached, so nothing else can be asked of it until the
+                // attach is answered.
+                tracing::warn!("the browser refused to attach to the page: {error}");
+                self.attach_again(sink)?;
+            } else {
+                tracing::warn!("devtools refused a command: {error}");
+            }
         }
         Ok(())
+    }
+
+    /// A reply to one of our commands was dropped before the session saw it.
+    ///
+    /// The transport knows a reply was lost but not which command it answered,
+    /// and only one command is worth treating that way: the attach, whose
+    /// request is made once — when the browser announces the page — and whose
+    /// reply is the only thing that installs the bridge. A lost reply to
+    /// anything else is asked for again by the work that needs it. So an
+    /// outstanding attach is sent again, as a new request, and a session with
+    /// none outstanding ignores this.
+    pub fn handle_dropped_reply(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        self.attach_again(sink)
+    }
+
+    /// Ask the browser for a page session, remembering what the reply will
+    /// name.
+    fn attach_to(&mut self, sink: &mut impl CdpSink, target: &str, attempts: u32) -> Result<()> {
+        let id = take(&mut self.next_id);
+        sink.send(&json!({
+            "id": id,
+            "method": "Target.attachToTarget",
+            "params": {"targetId": target, "flatten": true},
+        }))?;
+        self.attach = Some(Attach {
+            id,
+            target: target.to_owned(),
+            attempts,
+        });
+        Ok(())
+    }
+
+    /// Whether this message is the browser refusing the attach that is out.
+    fn attach_refused(&self, message: &Value) -> bool {
+        let Some(attach) = self.attach.as_ref() else {
+            return false;
+        };
+        message.get("error").is_some()
+            && message.get("id").and_then(Value::as_i64) == Some(attach.id)
+    }
+
+    /// Ask for the page session again, or stop asking.
+    ///
+    /// Reached when the outstanding request cannot be answered any more: an
+    /// `error` naming it, or a reply the transport dropped. The request goes
+    /// out again as a new one, to the same page, so an answer to the old id is
+    /// no longer mistaken for the current attempt — and so a browser that
+    /// refuses every attempt is not turned into a loop by the refusals
+    /// themselves.
+    fn attach_again(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        let Some(attach) = self.attach.take() else {
+            return Ok(());
+        };
+        if attach.attempts >= ATTACH_ATTEMPTS {
+            tracing::error!(
+                "the browser would not attach to the page in {} tries; there is no document \
+                 to evaluate into until it announces a page again",
+                attach.attempts
+            );
+            return Ok(());
+        }
+        tracing::warn!(
+            "the browser has not answered Target.attachToTarget; asking again ({}/{ATTACH_ATTEMPTS})",
+            attach.attempts + 1
+        );
+        self.attach_to(sink, &attach.target, attach.attempts + 1)
     }
 
     fn trigger_reload(&mut self, sink: &mut impl CdpSink) -> Result<()> {
@@ -408,6 +521,16 @@ pub fn attached_session(message: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether a DevTools message answers one of our commands rather than
+/// reporting something the browser did.
+///
+/// A reply names the request it answers and carries no `method`; everything the
+/// browser sends on its own is the other way round. The transport uses this to
+/// tell a lost answer — which nothing will repeat — from a lost event.
+pub fn is_reply(message: &Value) -> bool {
+    message.get("method").is_none() && message.get("id").is_some()
+}
+
 /// The target id of a page, from `Target.targetCreated` or `Target.getTargets`.
 pub fn page_target(message: &Value) -> Option<String> {
     let info = message.get("params")?.get("targetInfo")?;
@@ -435,6 +558,228 @@ pub fn binding_called(message: &Value) -> Option<(String, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Target.attachToTarget` the browser refuses leaves the session with
+    /// nothing to evaluate into, and asking again is the only way back: the
+    /// attach is what installs the bridge, and no other message asks for it.
+    /// `attaching` used to be cleared only by a successful reply, so one
+    /// refusal was permanent — the page target had already been announced
+    /// once and would not be announced again.
+    #[test]
+    fn a_refused_attach_is_asked_for_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        let target = json!({
+            "method": "Target.targetCreated",
+            "params": {"targetInfo": {"targetId": "T1", "type": "page"}},
+        });
+        session
+            .handle_cdp(&mut cdp, &out, target)
+            .expect("page target");
+        let first = cdp.sent.last().cloned().expect("an attach went out");
+        assert_eq!(first["method"], "Target.attachToTarget");
+        let refused = first["id"].as_i64().expect("the request id");
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": refused,
+                    "error": {"code": -32601, "message": "No target with given id found"},
+                }),
+            )
+            .expect("the refusal");
+
+        let retry = cdp.sent.last().cloned().expect("a second attach went out");
+        assert_eq!(retry["method"], "Target.attachToTarget");
+        assert_eq!(
+            retry["params"]["targetId"], "T1",
+            "the same page is asked for"
+        );
+        assert_ne!(retry["id"], json!(refused), "as a fresh request");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("the retried attach");
+        assert_eq!(session.session.as_deref(), Some("S1"));
+        assert_eq!(cdp.methods().first().copied(), Some("Page.enable"));
+    }
+
+    fn page_created(target: &str) -> Value {
+        json!({
+            "method": "Target.targetCreated",
+            "params": {"targetInfo": {"targetId": target, "type": "page"}},
+        })
+    }
+
+    /// An error for a command that is not the attach is no reason to ask for
+    /// the attach again: its own reply may still be on its way.
+    #[test]
+    fn an_error_for_another_command_leaves_the_attach_alone() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T1"))
+            .expect("page target");
+        let attach = cdp.sent.last().expect("an attach went out");
+        let attach_id = attach["id"].as_i64().expect("the request id");
+        cdp.sent.clear();
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": attach_id + 1, "error": {"code": -32000, "message": "nope"}}),
+            )
+            .expect("the refusal");
+        assert!(
+            cdp.sent.is_empty(),
+            "someone else's error is not an unanswered attach"
+        );
+        let pending = session.attach.as_ref().expect("the attach is still out");
+        assert_eq!(pending.id, attach_id);
+        assert_eq!(pending.attempts, 1);
+    }
+
+    /// A browser that refuses every attempt is not asked for ever, and a page
+    /// announced afterwards is a fresh start rather than another answer to the
+    /// same request.
+    #[test]
+    fn a_refused_attach_is_asked_for_a_bounded_number_of_times() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T1"))
+            .expect("page target");
+        let mut sent = 1;
+        let mut last_id = cdp.sent.last().expect("the first attach")["id"]
+            .as_i64()
+            .expect("the request id");
+        cdp.sent.clear();
+
+        loop {
+            session
+                .handle_cdp(
+                    &mut cdp,
+                    &out,
+                    json!({
+                        "id": last_id,
+                        "error": {"code": -32601, "message": "No target with given id found"},
+                    }),
+                )
+                .expect("the refusal");
+            let Some(next) = cdp.sent.last().cloned() else {
+                break;
+            };
+            assert_eq!(next["method"], "Target.attachToTarget");
+            last_id = next["id"].as_i64().expect("the request id");
+            cdp.sent.clear();
+            sent += 1;
+        }
+
+        assert_eq!(
+            sent, ATTACH_ATTEMPTS as usize,
+            "the number of attempts is bounded"
+        );
+        assert!(
+            session.attach.is_none(),
+            "and the session has stopped waiting for a reply"
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T1"))
+            .expect("the page announced again");
+        assert_eq!(
+            cdp.methods(),
+            ["Target.attachToTarget"],
+            "a page announcement is another opportunity, not another answer"
+        );
+    }
+
+    /// A reply the transport dropped never reaches the session, so the attach
+    /// it answered is asked for again — the one command whose answer nothing
+    /// else repeats.
+    #[test]
+    fn a_dropped_reply_asks_for_the_attach_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T1"))
+            .expect("page target");
+        cdp.sent.clear();
+
+        session
+            .handle_dropped_reply(&mut cdp)
+            .expect("the lost reply");
+        let retry = cdp.sent.last().cloned().expect("a second attach went out");
+        assert_eq!(retry["method"], "Target.attachToTarget");
+        assert_eq!(retry["params"]["targetId"], "T1");
+        assert_eq!(
+            session.attach.as_ref().map(|attach| attach.attempts),
+            Some(2)
+        );
+
+        // Attached: there is no attach outstanding for a lost reply to have
+        // answered.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        cdp.sent.clear();
+        session
+            .handle_dropped_reply(&mut cdp)
+            .expect("an unrelated lost reply");
+        assert!(cdp.sent.is_empty());
+    }
+
+    /// A retried attach can be answered after the reply it was retried for
+    /// turns up late: the bridge is installed once, in the session that came
+    /// first, and the duplicate answer changes nothing.
+    #[test]
+    fn a_second_attach_reply_does_not_install_the_bridge_twice() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("the late answer to a retried attach");
+
+        assert_eq!(
+            session.session.as_deref(),
+            Some("S1"),
+            "the first session keeps the bridge"
+        );
+        assert!(
+            cdp.sent.is_empty(),
+            "a second `Page.enable`/`addBinding` set is not installed"
+        );
+    }
+
+    #[test]
+    fn replies_are_told_apart_from_events() {
+        assert!(is_reply(&json!({"id": 3, "result": {}})));
+        assert!(is_reply(&json!({"id": 3, "error": {"code": -1}})));
+        assert!(!is_reply(&json!({"method": "Page.loadEventFired"})));
+        assert!(!is_reply(&json!({
+            "method": "Runtime.bindingCalled",
+            "params": {"name": viewport_ipc::js::BINDING, "payload": "{}"},
+        })));
+    }
 
     #[test]
     fn a_page_target_is_recognised_and_a_service_worker_is_not() {
