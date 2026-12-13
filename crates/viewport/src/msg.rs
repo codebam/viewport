@@ -85,7 +85,8 @@ Options:
       --json          print the whole reply as one JSON object
                       ({\"type\":\"reply\",\"sent\":...,\"events\":[...]}), and a
                       failure as one too ({\"type\":\"error\",...}), on stdout,
-                      exiting 1. Nothing else is printed in this mode.
+                      exiting 1 — 2 for a usage mistake. Nothing else is
+                      printed in this mode.
       --raw JSON      send this object verbatim, instead of -t and its fields
   -h, --help          this
 ";
@@ -113,6 +114,23 @@ pub fn main(args: &[String]) -> i32 {
         // `--help`, which is not a failure.
         Ok(None) => return 0,
         Err(complaint) => {
+            // A usage mistake by a caller that asked for `--json` still gets
+            // the one object it asked to parse: a refusal printed as prose
+            // on stdout's stream would be the one answer that stream cannot
+            // read, which is the failure the flag exists to prevent. The
+            // exit stays 2, so such callers tell a mistake they typed from
+            // a reply that failed, exactly as without the flag.
+            let shape = json_shape(args);
+            if let Some((pretty, sent)) = shape {
+                let object = json!({
+                    "type": "error",
+                    "sent": sent,
+                    "message": complaint,
+                    "events": [],
+                });
+                let _ = print_json_object(&object, pretty);
+                return 2;
+            }
             eprintln!("viewport msg: {complaint}");
             eprintln!("try `viewport msg --help`");
             return 2;
@@ -143,23 +161,14 @@ pub fn main(args: &[String]) -> i32 {
                 "type": "error",
                 "sent": sent,
                 "message": complaint,
+                // Whatever already arrived is part of the answer: a query
+                // that collected some events and was then refused or timed
+                // out does not stop having them because the rest failed.
+                "events": printed.events,
             }),
         };
-        let text = if pretty {
-            serde_json::to_string_pretty(&object)
-        } else {
-            serde_json::to_string(&object)
-        };
-        return match text {
-            Ok(text) => {
-                println!("{text}");
-                // A line at a time, for the same reason `print_event` flushes:
-                // a pipe would hold the answer until the buffer filled.
-                let _ = std::io::stdout().flush();
-                // The exit status still carries the outcome; the object is the
-                // detail, not a replacement for it.
-                i32::from(outcome.is_err())
-            }
+        return match print_json_object(&object, pretty) {
+            Ok(()) => i32::from(outcome.is_err()),
             Err(e) => {
                 eprintln!("viewport msg: could not print the reply: {e}");
                 1
@@ -174,6 +183,74 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Print one `--json` object to stdout, indented when `--pretty` was given.
+fn print_json_object(object: &Value, pretty: bool) -> Result<(), serde_json::Error> {
+    let text = if pretty {
+        serde_json::to_string_pretty(object)
+    } else {
+        serde_json::to_string(object)
+    }?;
+    println!("{text}");
+    // A line at a time, for the same reason `print_event` flushes: a pipe
+    // would hold the answer until the buffer filled.
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+/// The `--json` shape an invocation that failed to parse was reaching for:
+/// `(pretty, sent)`, `None` when `--json` was never given.
+///
+/// `parse_args` returns nothing on a mistake, so this re-reads the argv for
+/// the three things the error object names and stops: the flag itself, its
+/// `--pretty` sibling, and the type `-t` named. It is a scan, not a parse —
+/// it takes no values, validates nothing, and never throws: the first `-t`
+/// (or `--type`) wins whether the line was otherwise sound or not, a `=`-joined
+/// spelling counts, and a `--raw` names its type from the object it carries,
+/// read only far enough to find that string. Anything it cannot find is
+/// `null` in the object, so a caller parsing stdout still gets one object
+/// whatever was wrong with the line.
+fn json_shape(args: &[String]) -> Option<(bool, Option<String>)> {
+    let mut json = false;
+    let mut pretty = false;
+    let mut sent: Option<String> = None;
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at].as_str();
+        at += 1;
+        let (name, joined) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (arg, None),
+        };
+        match name {
+            "--json" => json = true,
+            "--pretty" => pretty = true,
+            "-t" | "--type" if sent.is_none() => {
+                // The value is the next argument, or the `=`-joined one.
+                // Neither is taken when it looks like another flag, which
+                // is `parse_args`' own rule for a missing value.
+                sent =
+                    joined.or_else(|| args.get(at).filter(|next| !next.starts_with("--")).cloned());
+            }
+            "--raw" if sent.is_none() => {
+                let raw =
+                    joined.or_else(|| args.get(at).filter(|next| !next.starts_with("--")).cloned());
+                if let Some(raw) = raw {
+                    sent = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|message| {
+                            message
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    json.then_some((pretty, sent))
 }
 
 struct Invocation {

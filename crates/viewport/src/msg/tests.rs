@@ -673,6 +673,49 @@ fn json_and_subscribe_are_refused_together() {
     assert!(complaint.contains("subscribe"), "{complaint}");
 }
 
+fn shape(args: &[&str]) -> Option<(bool, Option<String>)> {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    json_shape(&args)
+}
+
+/// A usage mistake by a caller that asked for `--json` is still one object:
+/// the scan finds the flag, its `--pretty` sibling and the type `-t` named,
+/// whichever order they came in, so `main` can print the error in the shape
+/// that caller asked to parse.
+#[test]
+fn a_failed_parse_still_names_its_json_shape() {
+    // The mistake is after the flags; the shape is already there.
+    assert_eq!(
+        shape(&["--json", "-t", "view.focus"]),
+        Some((false, Some("view.focus".into())))
+    );
+    // And before them, which is how the flags are usually typed.
+    assert_eq!(
+        shape(&["-t", "view.focus", "--json"]),
+        Some((false, Some("view.focus".into())))
+    );
+    // `--pretty` rides along, joined and long spellings included.
+    assert_eq!(
+        shape(&["--pretty", "--type=view.focus", "--json"]),
+        Some((true, Some("view.focus".into())))
+    );
+    // A bad value for `-t` itself: no type to name, but still an object.
+    assert_eq!(shape(&["--json", "-t"]), Some((false, None)));
+    // `--raw` names its type from the object it carries.
+    assert_eq!(
+        shape(&["--raw", r#"{"type":"view.opacity","id":3}"#, "--json"]),
+        Some((false, Some("view.opacity".into())))
+    );
+    // The first `-t` wins, as it does for any other repeated flag's reader.
+    assert_eq!(
+        shape(&["--json", "-t", "view.focus", "-t", "view.query"]),
+        Some((false, Some("view.focus".into())))
+    );
+    // Without the flag there is no shape, and the mistake stays prose.
+    assert_eq!(shape(&["-t", "view.focus"]), None);
+    assert_eq!(shape(&["--pretty", "-t", "view.focus"]), None);
+}
+
 #[test]
 fn raw_is_sent_as_written_and_still_checked() {
     assert_eq!(
