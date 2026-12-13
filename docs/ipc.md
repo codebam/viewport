@@ -601,10 +601,16 @@ is dropped after 45 seconds, long enough for a browser restoring its own
 session and short enough that a workspace is not permanently shaped around
 something that is gone.
 
-The state is stored in `$XDG_STATE_HOME/viewport/session.json`, written through
-a temporary file and renamed so a compositor that dies mid-write leaves the
-previous layout intact rather than half of a new one. Its contents are the
-shell's own format: the compositor stores and returns the blob without
+The state is stored in `$XDG_STATE_HOME/viewport/session-<display>.json`, one
+file per compositor instance, named for the Wayland display socket it is
+listening on (`wayland-1`, `wayland-2`, …). A second compositor of the same
+user — a nested one, started inside the session — has its own file rather than
+writing over the desktop's arrangement the first time one of its windows moves.
+Each file is written through a temporary file named for the process doing the
+write and renamed into place, so a compositor that dies mid-write leaves the
+previous layout intact rather than half of a new one, and two instances cannot
+remove each other's staged file between that write and its rename. Its contents
+are the shell's own format: the compositor stores and returns the blob without
 interpreting it, because the layout model belongs to the shell and the
 compositor should not gain an opinion about workspaces just to store them. It
 does insist the blob be a complete JSON object, which is the one thing every
