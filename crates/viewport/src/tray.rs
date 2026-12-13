@@ -2848,6 +2848,13 @@ mod tests {
                 address: address.trim().to_owned(),
             })
         }
+
+        /// A connection to it, built the way the worker builds its own.
+        fn connection(&self) -> crate::dbus::sync::Connection {
+            crate::dbus::sync::connection::Builder::address(self.address.as_str())
+                .build_blocking()
+                .expect("a connection to the test's own bus")
+        }
     }
 
     /// How often the bus was asked for each pixmap. The counters are the whole
@@ -3088,5 +3095,494 @@ mod tests {
             0,
             "plain fallback pixmap"
         );
+    }
+    /// A bus for the tests that must not skip.
+    ///
+    /// [`Bus::start`] returns `None` where there is no `dbus-daemon`, which is
+    /// right for the property-path tests above: they are about what a refresh
+    /// costs, and a machine without a bus still has the rest of the suite. The
+    /// tests below are claims about what the *bus* saw — names given back, an
+    /// owner gone — and have no meaning without one, so a run without a daemon
+    /// fails here rather than passing quietly.
+    fn bus_or_panic() -> Bus {
+        Bus::start().expect("dbus-daemon: the dev shell provides it for the integration suite")
+    }
+
+    /// A worker on the test's bus, plus the two ends a test looks at: the
+    /// registry it prunes and the channel the shell would be listening on.
+    struct Fixture {
+        worker: Worker,
+        registry: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
+        channel: smithay::reexports::calloop::channel::Channel<Message>,
+    }
+
+    impl Fixture {
+        fn new(bus: &Bus) -> Self {
+            let (events, channel) = smithay::reexports::calloop::channel::channel();
+            let registry = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            Self {
+                worker: Worker::new(
+                    bus.connection(),
+                    events,
+                    registry.clone(),
+                    PendingItems::default(),
+                    // A bus of one's own is one where this instance is the
+                    // desktop, and the names are this test's to hold.
+                    true,
+                ),
+                registry,
+                channel,
+            }
+        }
+
+        /// Whether the shell has been told nothing since the last drain.
+        fn published_nothing(&self) -> bool {
+            self.channel.try_recv().is_err()
+        }
+
+        /// The one snapshot the shell was sent since the last drain.
+        fn last_published(&self) -> Vec<TrayItem> {
+            match self.channel.try_recv() {
+                Ok(Message::Items(items)) => items,
+                Ok(other) => panic!("the shell was sent {other:?}"),
+                Err(e) => panic!("the shell was sent nothing: {e}"),
+            }
+        }
+    }
+
+    /// One item, as `register` leaves it before the first fetch: the key is the
+    /// name and the path joined, which is the only name the shell sends back.
+    fn entry(service: &str, path: &str) -> Entry {
+        Entry {
+            service: service.to_owned(),
+            path: path.to_owned(),
+            menu: None,
+            unresponsive: false,
+            item: TrayItem {
+                id: key(service, path),
+                title: String::new(),
+                status: "active".to_owned(),
+                icon: String::new(),
+                tooltip: String::new(),
+                is_menu: false,
+                has_menu: false,
+            },
+        }
+    }
+
+    /// Whether the worker's connection holds `name` — what an item asks before
+    /// it decides that somebody is listening to the tray.
+    fn holds(worker: &Worker, name: &str) -> bool {
+        let bus = crate::dbus::sync::bus_proxy(&worker.connection).expect("the bus's own proxy");
+        let name = zbus::names::BusName::try_from(name).expect("a bus name");
+        // The trait's call rather than the proxy's: zbus's `get_name_owner` is
+        // async, and this thread drives its own connection.
+        let Ok(owner) = crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, name) else {
+            return false;
+        };
+        worker.connection.unique_name().map(|n| n.as_str()) == Some(owner.as_str())
+    }
+
+    /// A tray item on the test's bus: an application's `StatusNotifierItem`
+    /// with only the properties these tests read, so that everything else
+    /// answers the error a real item answers for the parts of the specification
+    /// it leaves out.
+    ///
+    /// Its `Status` can be wedged, and the getter then never resolves. That is
+    /// what an application that has stopped answering the bus looks like from
+    /// here, and the only way to earn a fetch that runs past [`ITEM_TIMEOUT`].
+    struct MockItem {
+        title: std::sync::Arc<std::sync::Mutex<String>>,
+        wedged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl MockItem {
+        #[zbus(property)]
+        fn id(&self) -> String {
+            "mock".to_owned()
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> String {
+            self.title.lock().expect("the title").clone()
+        }
+
+        #[zbus(property)]
+        async fn status(&self) -> String {
+            if self.wedged.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            "Active".to_owned()
+        }
+    }
+
+    /// Serve `item` under `name`. The connection that serves it is returned
+    /// because dropping it takes the name off the bus.
+    fn publish_item(bus: &Bus, name: &str, item: MockItem) -> crate::dbus::sync::Connection {
+        crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .name(name.to_owned())
+            .serve_at(DEFAULT_PATH, item)
+            .build_blocking()
+            .expect("the item's connection")
+    }
+
+    /// The names are what an application watches for, so giving them back is
+    /// the whole of "the tray is off": the items go with them, so do the icons
+    /// they resolved and the menus the shell left open, the registry is emptied
+    /// rather than left to answer with the previous incarnation's ghosts, and
+    /// the shell is told the bar is empty. Releasing what was never claimed is
+    /// not a second release.
+    #[test]
+    fn releasing_gives_the_names_back_and_takes_the_tray_with_them() {
+        let bus = bus_or_panic();
+        let mut fixture = Fixture::new(&bus);
+
+        fixture.worker.release();
+        assert!(
+            fixture.published_nothing(),
+            "a tray that holds nothing has nothing to say"
+        );
+
+        fixture.worker.claim();
+        assert!(fixture.worker.enabled, "the names were asked for");
+        let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
+        assert!(
+            holds(&fixture.worker, WATCHER_NAME),
+            "the watcher name is held"
+        );
+        assert!(
+            holds(&fixture.worker, &host),
+            "and so is the host name items look for"
+        );
+
+        // A tray with something on it: an item, the icon it resolved, a row in
+        // the registry, and a menu the shell had open when the tray went off.
+        fixture
+            .worker
+            .entries
+            .push(entry(":1.7", "/StatusNotifierItem"));
+        fixture.worker.entries[0].menu = Some("/MenuBar".to_owned());
+        fixture.worker.open_menus.push(OpenMenu::new(
+            &key(":1.7", "/StatusNotifierItem"),
+            ":1.7".to_owned(),
+            "/MenuBar".to_owned(),
+        ));
+        fixture
+            .worker
+            .icons
+            .insert((PathBuf::from("/icons/a.png"), 4, 0), "a".to_owned());
+        fixture.worker.icon_bytes = 1;
+        fixture
+            .registry
+            .lock()
+            .expect("the registry")
+            .push(RegisteredItem {
+                key: key(":1.7", "/StatusNotifierItem"),
+                owner: ":1.7".to_owned(),
+                path: "/StatusNotifierItem".to_owned(),
+            });
+        fixture.worker.publish();
+        assert_eq!(fixture.last_published().len(), 1);
+
+        fixture.worker.release();
+
+        assert!(!fixture.worker.enabled, "the names are given back");
+        assert!(
+            !holds(&fixture.worker, WATCHER_NAME),
+            "the watcher name is off the bus"
+        );
+        assert!(!holds(&fixture.worker, &host), "and the host name with it");
+        assert!(
+            fixture.worker.entries.is_empty(),
+            "the items go with the names"
+        );
+        assert!(
+            fixture.worker.open_menus.is_empty(),
+            "and the menus the shell left open"
+        );
+        assert!(
+            fixture.worker.icons.is_empty() && fixture.worker.icon_bytes == 0,
+            "and the icons they resolved"
+        );
+        assert!(
+            fixture.registry.lock().expect("the registry").is_empty(),
+            "the registry answers with nothing rather than with ghosts"
+        );
+        assert!(
+            fixture.last_published().is_empty(),
+            "the shell is told the tray is empty"
+        );
+
+        fixture.worker.release();
+        assert!(
+            fixture.published_nothing(),
+            "releasing nothing says nothing"
+        );
+    }
+
+    /// An application that dies takes its items with it: every entry under the
+    /// name goes, the registry is pruned by the same rule — the service is
+    /// whatever stands before the first slash of the key — and the shell is told
+    /// once. A key with no path half has no service to match, so it stays:
+    /// pruning on a guess is how live items get lost.
+    #[test]
+    fn dropping_an_owner_removes_its_items_and_its_registry_rows() {
+        let bus = bus_or_panic();
+        let mut fixture = Fixture::new(&bus);
+        // A `NameLost` only reaches a tray that is on: while it is off, the
+        // worker drops every command but the item changes.
+        fixture.worker.enabled = true;
+        fixture.worker.entries.push(entry(":1.3", "/item"));
+        fixture.worker.entries.push(entry(":1.4", "/item"));
+        {
+            let mut registry = fixture.registry.lock().expect("the registry");
+            admit(&mut registry, ":1.3/item", ":1.3", "/item");
+            admit(&mut registry, ":1.4/item", ":1.4", "/item");
+            registry.push(RegisteredItem {
+                key: ":1.9".to_owned(),
+                owner: ":1.9".to_owned(),
+                path: "/item".to_owned(),
+            });
+        }
+        fixture.worker.publish();
+        let _ = fixture.last_published();
+
+        fixture.worker.drop_owner(":1.3");
+
+        let ids: Vec<String> = fixture
+            .worker
+            .entries
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![key(":1.4", "/item")],
+            "only the dead owner's item went"
+        );
+        let keys: Vec<String> = fixture
+            .registry
+            .lock()
+            .expect("the registry")
+            .iter()
+            .map(|item| item.key.clone())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![key(":1.4", "/item"), ":1.9".to_owned()],
+            "the dead owner's row went; a key with no path half has no service to match"
+        );
+        let published = fixture.last_published();
+        assert_eq!(published.len(), 1, "the shell is told once");
+        assert_eq!(published[0].id, key(":1.4", "/item"));
+
+        fixture.worker.drop_owner(":1.99");
+        assert!(
+            fixture.published_nothing(),
+            "a name nobody registered under is not a tray update"
+        );
+    }
+
+    /// A property an item does not implement answers an error, and that is
+    /// ordinary — half the specification is optional. What marks an item
+    /// unresponsive is a fetch that ran past the deadline, so an item that
+    /// answers errors is asked again, and what it does publish is applied.
+    #[test]
+    fn an_item_that_answers_errors_is_not_unresponsive() {
+        let bus = bus_or_panic();
+        let _item = publish_item(
+            &bus,
+            "org.example.TrayItem",
+            MockItem {
+                title: std::sync::Arc::new(std::sync::Mutex::new("the title".to_owned())),
+                wedged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let mut fixture = Fixture::new(&bus);
+
+        fixture
+            .worker
+            .register("org.example.TrayItem".to_owned(), DEFAULT_PATH.to_owned());
+
+        assert_eq!(fixture.worker.entries.len(), 1);
+        let entry = &fixture.worker.entries[0];
+        assert_eq!(
+            entry.item.title, "the title",
+            "what the item published is what the bar shows"
+        );
+        assert_eq!(entry.item.status, "active");
+        assert!(
+            !entry.unresponsive,
+            "a missing property is not a wedged application"
+        );
+        assert!(
+            !entry.item.has_menu,
+            "an item that answers no menu has none"
+        );
+    }
+
+    /// An item that stops answering is left as it last published — an icon that
+    /// may be stale is still an icon, and a program with no way to be reached
+    /// has not earned being hidden — and the fetch that gave up is what marks
+    /// it. A signal is not a reason to pay the deadline again, because a signal
+    /// from an item that has stopped answering proves nothing about whether it
+    /// still does; only a registration gives it another chance, and an answer
+    /// is all the evidence of recovery needed.
+    #[test]
+    fn a_fetch_that_runs_past_the_deadline_marks_the_item_until_it_registers() {
+        let bus = bus_or_panic();
+        let title = std::sync::Arc::new(std::sync::Mutex::new("what it last said".to_owned()));
+        let wedged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _item = publish_item(
+            &bus,
+            "org.example.Wedged",
+            MockItem {
+                title: title.clone(),
+                wedged: wedged.clone(),
+            },
+        );
+        let mut fixture = Fixture::new(&bus);
+        fixture
+            .worker
+            .entries
+            .push(entry("org.example.Wedged", DEFAULT_PATH));
+        fixture.worker.entries[0].item.title = "what it last said".to_owned();
+
+        let started = std::time::Instant::now();
+        fixture.worker.refresh_at(0, true);
+        assert!(
+            started.elapsed() >= ITEM_TIMEOUT,
+            "the fetch waited out the deadline"
+        );
+        assert!(
+            fixture.worker.entries[0].unresponsive,
+            "and running past it is what marks the item"
+        );
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "what it last said",
+            "what it published last is what the bar keeps"
+        );
+
+        let started = std::time::Instant::now();
+        fixture.worker.refresh_at(0, false);
+        assert!(
+            started.elapsed() < ITEM_TIMEOUT,
+            "a signal does not pay the deadline again"
+        );
+        assert!(fixture.worker.entries[0].unresponsive);
+
+        *title.lock().expect("the title") = "what it says now".to_owned();
+        wedged.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture.worker.refresh_at(0, true);
+        assert!(
+            !fixture.worker.entries[0].unresponsive,
+            "it answered, which is all the evidence of recovery needed"
+        );
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "what it says now",
+            "and the fresh answer is what the bar shows"
+        );
+    }
+
+    /// The entry cap is the one that bounds churn: a 512 KiB icon is a ~683 KiB
+    /// data URL, so the cache is bounded twice over and neither bound is a bound
+    /// alone. One icon past the entry cap evicts rather than grows, and the byte
+    /// total keeps describing what is left rather than every value ever stored.
+    #[test]
+    fn the_icon_cache_evicts_at_its_entry_cap() {
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        for n in 0..MAX_ICON_CACHE_ENTRIES {
+            cache_icon(
+                &mut icons,
+                &mut bytes,
+                (PathBuf::from(format!("/icons/{n}.png")), 1, 0),
+                "u".to_owned(),
+            );
+        }
+        assert_eq!(icons.len(), MAX_ICON_CACHE_ENTRIES);
+        assert_eq!(bytes, MAX_ICON_CACHE_ENTRIES);
+
+        cache_icon(
+            &mut icons,
+            &mut bytes,
+            (PathBuf::from("/icons/one-more.png"), 1, 0),
+            "uu".to_owned(),
+        );
+        assert_eq!(
+            icons.len(),
+            MAX_ICON_CACHE_ENTRIES,
+            "the cache is not one entry bigger than its cap"
+        );
+        assert_eq!(
+            bytes,
+            (MAX_ICON_CACHE_ENTRIES - 1) + 2,
+            "the evicted entry's bytes went with it"
+        );
+        assert!(icons.contains_key(&(PathBuf::from("/icons/one-more.png"), 1, 0)));
+    }
+
+    /// The byte cap is the one that bounds memory, and it is checked against the
+    /// whole value before it is stored: two icons of half the cap fit exactly,
+    /// the third evicts until the sum is under it again, and a value larger than
+    /// the cap on its own is refused rather than allowed to evict everything
+    /// beside it.
+    #[test]
+    fn the_icon_cache_evicts_by_bytes() {
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        let half = "x".repeat(MAX_ICON_CACHE_BYTES / 2);
+        cache_icon(
+            &mut icons,
+            &mut bytes,
+            (PathBuf::from("/icons/a.png"), 1, 0),
+            half.clone(),
+        );
+        cache_icon(
+            &mut icons,
+            &mut bytes,
+            (PathBuf::from("/icons/b.png"), 1, 0),
+            half.clone(),
+        );
+        assert_eq!(icons.len(), 2, "two halves fit exactly");
+        assert_eq!(bytes, MAX_ICON_CACHE_BYTES);
+
+        cache_icon(
+            &mut icons,
+            &mut bytes,
+            (PathBuf::from("/icons/c.png"), 1, 0),
+            "c".to_owned(),
+        );
+        assert_eq!(
+            icons.len(),
+            2,
+            "the third icon evicted one of the halves rather than overflow the cap"
+        );
+        assert!(
+            bytes <= MAX_ICON_CACHE_BYTES,
+            "{bytes} bytes is over the cap"
+        );
+        assert_eq!(bytes, half.len() + 1, "one half and the new icon's bytes");
+        assert!(
+            icons.contains_key(&(PathBuf::from("/icons/c.png"), 1, 0)),
+            "the new icon is the one kept"
+        );
+
+        let kept = (PathBuf::from("/icons/kept.png"), 1, 0);
+        cache_icon(&mut icons, &mut bytes, kept.clone(), "kept".to_owned());
+        let before = (icons.len(), bytes);
+        cache_icon(
+            &mut icons,
+            &mut bytes,
+            (PathBuf::from("/icons/huge.png"), 1, 0),
+            "x".repeat(MAX_ICON_CACHE_BYTES + 1),
+        );
+        assert_eq!(
+            (icons.len(), bytes),
+            before,
+            "an icon larger than the whole cap is not worth evicting the cache for"
+        );
+        assert!(icons.contains_key(&kept));
     }
 }
