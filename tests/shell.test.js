@@ -1006,6 +1006,172 @@ if (sessionTest) {
       !threw && globalThis.__shell.floatingForTest(99999) === null);
   }
 
+  {
+    /* Slot collisions, pinned. A session.restore that arrives while windows
+     * are already live must be refused whole — tree, catalog, homes, output
+     * assignment and floating slots alike — because anything half-applied
+     * would leave phantom slots for the next same-app window to claim. And
+     * application, they resolve in saved order: the first window back takes
+     * the first slot, each slot is taken exactly once, and a window whose
+     * identity is not the slot's (no tag where the slot carries one, or a
+     * tag already held by a live window) never duplicates or steals it. */
+    const treeLeaves = (n) => {
+      const root = globalThis.__shell.workspaces.get(n);
+      if (!root) return null;
+      const leaves = [];
+      const visit = (node) => {
+        if (node.type === 'leaf') { leaves.push(node); return; }
+        node.children.forEach(visit);
+      };
+      visit(root);
+      return leaves;
+    };
+    const leafCount = (id) => {
+      let count = 0;
+      for (const root of globalThis.__shell.workspaces.values()) {
+        const visit = (node) => {
+          if (node.type === 'leaf') { if (node.id === id) count++; return; }
+          node.children.forEach(visit);
+        };
+        visit(root);
+      }
+      return count;
+    };
+
+    /* A colliding restore over live windows is refused whole. The DND flag
+     * is the one field that still applies — it is session policy, not layout,
+     * and the DND round-trip above depends on it surviving a reload that
+     * arrives after windows — so the payload carries it off and the layout
+     * assertions below are what "refused" means. */
+    globalThis.__shell.views.clear();
+    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+    open(1201, 'foot');
+    open(1202, 'firefox');
+    const liveWs = ws(1201);
+    const liveOutput = globalThis.__shell.outputs.get('DP-1');
+    const outputBefore = [liveOutput.workspace, liveOutput.previous];
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, layout: mode, notification_dnd: true,
+      workspace_catalog: [{ id: 461, name: 'must not land' }],
+      workspaces: { 461: { type: 'split', dir: 'horizontal', layout: 'split',
+        weight: 1, active: 0, children: [
+          { type: 'leaf', app: 'foot', weight: 5 },
+          { type: 'leaf', app: 'foot', weight: 3 } ] } },
+      outputs: { 'DP-1': { workspace: 461, previous: 462 } },
+      workspace_homes: { 461: 'DP-1' },
+      floating: [{ app: 'foot', workspace: 462,
+        x: 100, y: 100, width: 300, height: 200 }],
+    }) });
+    check('a restore over live windows leaves them where they are',
+      ws(1201) === liveWs && ws(1202) === liveWs
+      && globalThis.__shell.views.size === 2);
+    check('a refused restore plants no tree, catalog entry or home',
+      treeLeaves(461) === null
+      && !globalThis.__shell.workspaceCatalog.has(461)
+      && globalThis.__shell.workspacePolicyForTest.homes.get(461) === undefined);
+    check('a refused restore leaves the output assignment untouched',
+      liveOutput.workspace === outputBefore[0]
+      && liveOutput.previous === outputBefore[1]);
+    open(1203, 'foot');
+    check('the next window does not claim a slot from the refused restore',
+      ws(1203) === liveWs
+      && globalThis.__shell.floatingForTest(1203) === null
+      && leafCount(1203) === 1 && treeLeaves(461) === null);
+    emit({ type: 'session.restore',
+      state: '{"version":2,"notification_dnd":true}' });
+    check('a wrong-version restore also leaves the layout alone',
+      ws(1201) === liveWs && leafCount(1201) === 1);
+
+    /* Duplicate saved slots for one app resolve in saved order, once each. */
+    globalThis.__shell.views.clear();
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, layout: mode, outputs: {},
+      workspaces: {
+        463: { type: 'split', dir: 'horizontal', layout: 'split', weight: 1,
+          active: 0, children: [
+            { type: 'leaf', app: 'foot', weight: 5 },
+            { type: 'leaf', app: 'foot', weight: 3 } ] },
+        464: { type: 'leaf', app: 'foot', weight: 7 },
+      },
+      floating: [],
+    }) });
+    check('duplicate saved foot slots restore in saved order',
+      treeLeaves(463).every((l) => l.id < 0 && l.app === 'foot')
+      && treeLeaves(463).map((l) => l.weight).join(',') === '5,3'
+      && treeLeaves(464).map((l) => l.weight).join(',') === '7');
+    open(1211, 'foot');
+    open(1212, 'foot');
+    open(1213, 'foot');
+    check('duplicate slots are claimed first-come-first-saved, exactly once each',
+      ws(1211) === 463 && ws(1212) === 463 && ws(1213) === 464
+      && treeLeaves(463).map((l) => l.id).join(',') === '1211,1212'
+      && treeLeaves(463).map((l) => l.weight).join(',') === '5,3'
+      && treeLeaves(464)[0].id === 1213 && treeLeaves(464)[0].weight === 7
+      && leafCount(1211) === 1 && leafCount(1212) === 1
+      && leafCount(1213) === 1);
+    open(1214, 'foot');
+    check('a fourth foot gets no fourth slot: slots stay at three, placed normally',
+      treeLeaves(463).map((l) => l.id).join(',') === '1211,1212'
+      && treeLeaves(464).length === 2
+      && treeLeaves(464)[0].id === 1213 && treeLeaves(464)[0].weight === 7
+      && treeLeaves(464)[1].id === 1214 && treeLeaves(464)[1].weight === 1
+      && leafCount(1211) === 1 && leafCount(1212) === 1
+      && leafCount(1213) === 1 && leafCount(1214) === 1);
+
+    /* A tag-held slot belongs to its tag: neither an untagged window nor a
+     * second window carrying a tag a live window already holds may take
+     * or duplicate it. */
+    globalThis.__shell.views.clear();
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, layout: mode, outputs: {},
+      workspaces: {
+        465: { type: 'split', dir: 'horizontal', layout: 'split', weight: 1,
+          active: 0, children: [
+            { type: 'leaf', app: 'foot', tag: 'term-a', weight: 5 },
+            { type: 'leaf', app: 'foot', tag: 'term-b', weight: 3 } ] },
+      },
+      floating: [],
+    }) });
+    open(1221, 'foot', { tag: 'term-b' });
+    check('a tagged window claims its own tag slot, not the first same-app slot',
+      ws(1221) === 465
+      && treeLeaves(465).find((l) => l.id === 1221)?.weight === 3
+      && leafCount(1221) === 1);
+    open(1222, 'foot');
+    check('an untagged window does not steal a tag-held slot',
+      treeLeaves(465).some((l) => l.id < 0 && l.tag === 'term-a' && l.weight === 5)
+      && treeLeaves(465).find((l) => l.id === 1222)?.weight === 1
+      && leafCount(1222) === 1);
+    open(1223, 'foot', { tag: 'term-b' });
+    check('a second window with a held tag does not duplicate that slot',
+      leafCount(1221) === 1 && leafCount(1223) === 1
+      && treeLeaves(465).find((l) => l.id === 1223)?.weight === 1
+      && treeLeaves(465).filter((l) => l.tag === 'term-b').length === 0);
+    open(1224, 'foot', { tag: 'term-a' });
+    check('the tag-held slot is still there for the window carrying the tag',
+      ws(1224) === 465
+      && treeLeaves(465).find((l) => l.id === 1224)?.weight === 5
+      && leafCount(1224) === 1);
+
+    /* Duplicate floating slots claim in saved array order, once each. */
+    globalThis.__shell.views.clear();
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, layout: mode, workspaces: {}, outputs: {},
+      floating: [
+        { app: 'pavucontrol', workspace: 466, x: 111, y: 11, width: 300, height: 200 },
+        { app: 'pavucontrol', workspace: 467, x: 222, y: 22, width: 300, height: 200 } ],
+    }) });
+    open(1231, 'pavucontrol');
+    open(1232, 'pavucontrol');
+    open(1233, 'pavucontrol');
+    check('duplicate floating slots are claimed in saved order, once each',
+      globalThis.__shell.floatingForTest(1231)?.workspace === 466
+      && globalThis.__shell.floatingForTest(1231)?.x === 111
+      && globalThis.__shell.floatingForTest(1232)?.workspace === 467
+      && globalThis.__shell.floatingForTest(1232)?.x === 222
+      && globalThis.__shell.floatingForTest(1233) === null);
+  }
+
   check('teardown clean', process.exitCode !== 1);
   process.exit(process.exitCode ?? 0);
 }
