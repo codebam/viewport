@@ -382,12 +382,27 @@ function settingsWasSaved(path) {
   if (settingsOpen) renderSettings();
 }
 
-/* The compositor refused to write them down. Its `error` carries the reason,
- * and this is where that reason belongs: the line along the bottom of the
- * panel, which until now could only say where a successful save went. */
-function settingsSaveFailed(message) {
-  settingsSaveError = typeof message === 'string' && message !== ''
-    ? message : 'The compositor could not write the settings.';
+/* The compositor refused something the panel asked for. Its `error` carries
+ * the reason and the context of the request, and this is where both belong:
+ * the line along the bottom of the panel, which until now could only say where
+ * a successful save went.
+ *
+ * The context decides what the line says happened. A refused `config.save`
+ * was not written down; a refused `output.configure` or `config.wallpaper`
+ * was not applied, and drawing that as "not saved" would blame the overlay
+ * file for a monitor that never changed. The old code drew neither, so a
+ * refused rotation looked applied until the panel's 13 s mirror retired the
+ * Keep bar, and a refused Arrange left half the desk moved with no word. */
+function settingsRefused(context, message) {
+  const request = typeof context === 'string' ? context : '';
+  settingsSaveError = {
+    context: request,
+    message: typeof message === 'string' && message !== ''
+      ? message
+      : (request === 'config.save'
+        ? 'The compositor could not write the settings.'
+        : 'The compositor refused the change.'),
+  };
   if (settingsOpen) renderSettings();
 }
 
@@ -529,7 +544,9 @@ function settingsFooter() {
   footer.className = 'settings-hint';
   if (settingsSaveError !== null) {
     footer.classList.add('settings-hint-error');
-    footer.textContent = `Not saved: ${settingsSaveError}`;
+    const verb = settingsSaveError.context === 'config.save'
+      ? 'Not saved' : 'Not applied';
+    footer.textContent = `${verb}: ${settingsSaveError.message}`;
   } else {
     footer.textContent = settingsSaved === null
       ? 'Changes apply now. Save keeps them across a restart.'

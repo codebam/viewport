@@ -399,10 +399,13 @@ let settingsOpen = false;
 let settingsRestoreId = null;
 let settingsConfirming = false;
 let settingsSaved = null;
-/* Why the last `config.save` did not happen, in the compositor's words, or
- * null when it has not been refused. Kept apart from settingsSaved so a
- * refusal cannot be drawn as the standing "not saved yet" hint — somebody
- * reading that walks away believing the settings are on disk. */
+/* Why the last thing the panel asked for did not happen, in the compositor's
+ * words, or null when it has not been refused. It carries the `error` context
+ * (`config.save`, `output.configure`, `config.wallpaper`) so the footer can
+ * say "Not saved" for a file that was not written and "Not applied" for a
+ * change the compositor refused. Kept apart from settingsSaved so a refusal
+ * cannot be drawn as the standing "not saved yet" hint — somebody reading
+ * that walks away believing the settings are on disk. */
 let settingsSaveError = null;
 /* The last `config` event, whole.
  *
