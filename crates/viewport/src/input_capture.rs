@@ -1422,7 +1422,22 @@ impl crate::state::ViewportState {
                 return;
             }
             CaptureRoute::Local => {
+                // The local path moves the seat's modifiers itself, and the
+                // capture's snapshot was holding the ones that were down when
+                // it began: a key held across activation comes back up here,
+                // and `sync_input_capture_modifiers` would otherwise keep
+                // broadcasting it to the peer and `capture_allows_key` keep
+                // matching chords written with it. Sample the state the
+                // delivery starts from so the snapshot can follow the one
+                // transition it makes.
+                let before = self
+                    .seat
+                    .get_keyboard()
+                    .map(|keyboard| keyboard.modifier_state());
                 self.process_input_event(event);
+                if let Some(before) = before {
+                    self.adopt_local_modifier_transition(before);
+                }
             }
             CaptureRoute::AllowedBinding => {
                 // Evaluate the allowed binding against the live modifiers held
@@ -1970,6 +1985,66 @@ impl crate::state::ViewportState {
         (current.serialized != capture.serialized).then_some(current.serialized)
     }
 
+    /// Move the capture's modifier snapshot past a transition the local path
+    /// made in the seat.
+    ///
+    /// The keys the capture consumes are replayed into the seat from that
+    /// snapshot (`update_input_capture_key`), which is how it learns they came
+    /// up as well as went down. A key the capture ignores is the local path's:
+    /// it was already down when the capture began, so `process_input_event`
+    /// delivers its release to the client that saw the press — and the
+    /// snapshot has to follow it, or the peer keeps being told the modifier is
+    /// held and `capture_allows_key` keeps matching chords written with it.
+    fn adopt_local_modifier_transition(&mut self, before: ModifiersState) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let local = keyboard.modifier_state();
+        let Some(capture) = self
+            .input_capture_connections
+            .active
+            .as_ref()
+            .map(|active| active.modifiers)
+        else {
+            return;
+        };
+        let adopted = ModifiersState {
+            // Only a modifier this delivery moved in the seat is the local
+            // path's to take; the ones it did not touch are still the
+            // capture's, and its key events keep moving them.
+            ctrl: local_transition(capture.ctrl, before.ctrl, local.ctrl),
+            alt: local_transition(capture.alt, before.alt, local.alt),
+            shift: local_transition(capture.shift, before.shift, local.shift),
+            caps_lock: local_transition(capture.caps_lock, before.caps_lock, local.caps_lock),
+            logo: local_transition(capture.logo, before.logo, local.logo),
+            num_lock: local_transition(capture.num_lock, before.num_lock, local.num_lock),
+            iso_level3_shift: local_transition(
+                capture.iso_level3_shift,
+                before.iso_level3_shift,
+                local.iso_level3_shift,
+            ),
+            iso_level5_shift: local_transition(
+                capture.iso_level5_shift,
+                before.iso_level5_shift,
+                local.iso_level5_shift,
+            ),
+            ..capture
+        };
+        if adopted == capture {
+            return;
+        }
+        // `serialized` is the form the peer is sent and the one the broadcast
+        // compares against, and the keymap is what turns these modifiers back
+        // into a mask: let the seat do the round trip, as the replayed capture
+        // keys do, and put the local state back afterwards.
+        let _ = keyboard.set_modifier_state(adopted);
+        let adopted = keyboard.modifier_state();
+        let _ = keyboard.set_modifier_state(local);
+        if let Some(active) = self.input_capture_connections.active.as_mut() {
+            active.modifiers = adopted;
+        }
+    }
+
     fn prime_input_capture_modifiers(&mut self, session: &OwnedObjectPath, device: &Device) {
         if !device.has_capability(DeviceCapability::Keyboard) {
             return;
@@ -2055,6 +2130,16 @@ fn modifier_args(modifiers: SerializedMods) -> (u32, u32, u32, u32) {
         modifiers.latched,
         modifiers.layout_effective,
     )
+}
+
+/// A modifier the local delivery moved in the seat belongs to the local state
+/// now; one it did not touch is still whatever the capture's snapshot holds.
+fn local_transition(capture: bool, before: bool, after: bool) -> bool {
+    if before == after {
+        capture
+    } else {
+        after
+    }
 }
 
 fn scroll_stop_axes(
@@ -2847,6 +2932,65 @@ mod tests {
         assert!(
             !keyboard.modifier_state().logo,
             "the lock let go of Super, and the seat stays that way"
+        );
+    }
+
+    /// What the capture's snapshot holds is what the EI peer is told. A key
+    /// that came back up locally has to leave that snapshot as well: it was
+    /// still in it from the activation copy, so `sync_input_capture_modifiers`
+    /// kept broadcasting the modifier as held and `capture_allows_key` kept
+    /// matching chords written with a key the user had let go.
+    #[test]
+    fn a_local_release_clears_the_capture_modifier_snapshot() {
+        let mut state = test_state();
+        let keyboard = state.seat.get_keyboard().expect("keyboard");
+        keyboard.input::<(), _>(
+            &mut state,
+            smithay::input::keyboard::Keycode::new(LEFT_CTRL + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            smithay::backend::input::InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
+
+        state.input_capture_connections.down_keys.insert(LEFT_CTRL);
+        state.input_capture_connections.ctrl = true;
+        state.input_capture_connections.active = Some(Active {
+            ignored_keys: HashSet::from([LEFT_CTRL]),
+            modifiers: keyboard.modifier_state(),
+            ..capture(&test_session())
+        });
+        assert!(
+            state
+                .input_capture_connections
+                .active
+                .as_ref()
+                .expect("active")
+                .modifiers
+                .ctrl,
+            "the activation copy holds the pre-capture modifier"
+        );
+
+        state.process_local_input_event(key_event(LEFT_CTRL, KeyState::Released));
+
+        let snapshot = state
+            .input_capture_connections
+            .active
+            .as_ref()
+            .expect("the release does not end the capture")
+            .modifiers;
+        assert!(
+            !snapshot.ctrl,
+            "the snapshot follows the release the local client was given"
+        );
+        assert_eq!(
+            state.input_capture_connections.modifiers,
+            Some(snapshot.serialized),
+            "the peer is sent the state the release left behind"
+        );
+        assert_eq!(
+            snapshot.serialized.depressed, 0,
+            "no modifier is left for the peer to hold"
         );
     }
 
