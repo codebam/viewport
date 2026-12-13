@@ -18,10 +18,13 @@ use crate::dbus::sync::ObjectServerExt as _;
 // network worker pays — and it is why this file reads a nested map rather than
 // building a proxy per object.
 //
-// A thread of its own with a channel back, like UPower and NetworkManager, and
-// idle until a picker opens for the same reason: discovery is the radio
-// transmitting, and one left running is a battery cost with nothing on screen
-// to account for it.
+// A thread of its own with a channel back, like UPower and NetworkManager. The
+// reads BlueZ's own signals ask for stop the moment the picker says it has gone
+// away — discovery is the radio transmitting, and one left running is a battery
+// cost with nothing on screen to account for it. A verb somebody sent by name —
+// a power toggle, or one of the device actions, from a picker's button or from
+// `viewport msg` with no picker open at all — is still acted on, and reports
+// itself in the snapshot that follows it.
 
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
@@ -110,6 +113,22 @@ enum Command {
     Watch(bool),
     Power(Option<bool>),
     Device { address: String, action: String },
+}
+
+impl Command {
+    /// Whether this is the read BlueZ's signal pumps ask the worker for on
+    /// its own behalf, and so the one command that waits for a picker.
+    ///
+    /// A property changing on the daemon is not a reason to read a tree
+    /// nobody can see, so a [`Command::Refresh`] that arrives while no picker
+    /// is up is dropped. Nothing else in this enum gets here that way: a
+    /// power toggle and a device action are named requests — from a picker's
+    /// button, or from `viewport msg bluetooth.power|device`, which has no
+    /// picker to open — so they are acted on whether or not anything is
+    /// watching, and report themselves in the snapshot that follows them.
+    fn is_signal_read(&self) -> bool {
+        matches!(self, Command::Refresh)
+    }
 }
 
 /// The verbs a picker may send for one device, as `bluetooth.device` names
@@ -378,6 +397,10 @@ struct Worker {
     connection: crate::dbus::sync::Connection,
     events: smithay::reexports::calloop::channel::Sender<Message>,
     last: BluetoothSnapshot,
+    /// Whether a picker is up. While it is not, a signal is still received —
+    /// the match rules stay — and the refresh it asks for is dropped; a
+    /// command somebody sent by name is still acted on, and reports itself in
+    /// the snapshot that follows it.
     watching: bool,
     /// Whether this compositor started the discovery that is running. Only
     /// what it started does it stop: another program's scan is not this
@@ -446,7 +469,13 @@ impl Worker {
                         self.error = None;
                     }
                 }
-                _ if !self.watching => {}
+                // Only the read the signal pumps ask for is dropped while no
+                // picker is up. Everything below is a named request — a
+                // picker's button, or the documented `viewport msg
+                // bluetooth.power|device` verbs — and gating those on
+                // `watching`, which starts false, made the CLI silently inert
+                // unless a picker happened to be open.
+                command if !self.watching && command.is_signal_read() => {}
                 Command::Refresh => self.refresh(),
                 Command::Power(enabled) => {
                     self.error = self.set_power(enabled).err();
@@ -1387,5 +1416,35 @@ mod tests {
             "on does not start a scan"
         );
         assert!(!discovering_after_power(false, false));
+    }
+
+    /// The gate that keeps a BlueZ signal from reading a tree nobody is
+    /// looking at must not swallow the verbs somebody sent by name.
+    ///
+    /// `watching` starts `false` and only `bluetooth.scan` sets it, so gating
+    /// Power and Device on it along with Refresh made every `viewport msg
+    /// bluetooth.power|device` silently do nothing unless a picker happened to
+    /// be open — the picker's own buttons worked, and the CLI was inert with no
+    /// sign that it had been ignored.
+    #[test]
+    fn only_the_signal_driven_refresh_waits_for_a_picker() {
+        assert!(
+            Command::Refresh.is_signal_read(),
+            "a property change is the read that waits for a picker"
+        );
+        assert!(
+            !Command::Power(None).is_signal_read(),
+            "toggling the adapter is a request by name"
+        );
+        assert!(!Command::Power(Some(true)).is_signal_read());
+        assert!(!Command::Power(Some(false)).is_signal_read());
+        assert!(
+            !Command::Device {
+                address: "00:00:00:00:00:00".to_owned(),
+                action: "forget".to_owned(),
+            }
+            .is_signal_read(),
+            "so is a device action, whatever it asks for"
+        );
     }
 }
