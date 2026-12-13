@@ -3408,13 +3408,38 @@ impl ViewportState {
         if !self.status.wanted() {
             return;
         }
-        let sample = self.status.sample();
+        // Nobody is attached to draw it. The `/proc` half is still read — it
+        // is a few files, and it is what keeps the next CPU and network figure
+        // a rate rather than an average over the whole time the shell was
+        // away — but the half that forks `wpctl` per audio node and `statvfs`es
+        // every configured mount is not asked for, because its answer would go
+        // to `Ipc::broadcast`'s empty map and to no page.
+        let pages = self.shell_pages();
+        let sample = self
+            .status
+            .sample_with_slow(status_is_heard(self.ipc.client_count(), pages));
         let now = std::time::Instant::now();
         if self
             .status
             .should_publish_periodic(&sample, Self::STATUS_HEARTBEAT, now)
         {
             self.publish_status(sample, None);
+        }
+    }
+
+    /// How many shell pages in this process are drawing the desktop.
+    ///
+    /// Zero in every build without `wpe`: that backend's shell is a page here
+    /// and never touches the control socket, while the out-of-process ones are
+    /// socket clients and are counted by [`status_is_heard`]'s other argument.
+    fn shell_pages(&self) -> usize {
+        #[cfg(feature = "wpe")]
+        {
+            self.shells.len()
+        }
+        #[cfg(not(feature = "wpe"))]
+        {
+            0
         }
     }
 
@@ -5714,6 +5739,21 @@ fn bar_items_need_status(items: &[crate::config::BarItemConfig]) -> bool {
     })
 }
 
+/// Whether a status sample taken now would reach anything that draws it.
+///
+/// The two ways a shell is attached: an out-of-process session's is one of the
+/// control socket's clients, and a `wpe` build's is a page in this process
+/// which never opens the socket. With neither, `Ipc::broadcast` has an empty
+/// map to send the sample to and `ViewportState::post` has no page to hand it.
+///
+/// This decides only the expensive half of a sample — the `statvfs` per
+/// configured mount and the `wpctl` per audio node. The `/proc` reads happen
+/// on every tick either way, because they are what the next CPU and network
+/// figures are rates against. See `ViewportState::status_tick_periodic`.
+fn status_is_heard(socket_clients: usize, pages: usize) -> bool {
+    socket_clients > 0 || pages > 0
+}
+
 impl crate::config::BarWidgetConfig {
     /// What has to be sampled for this widget to have numbers to draw.
     ///
@@ -6242,6 +6282,18 @@ mod tests {
         assert!(!bar_items_need_status(&[BarItemConfig::Widget(
             BarWidgetConfig::Mpris
         )]));
+    }
+
+    /// A sample with nothing attached would be broadcast to an empty map and
+    /// posted to no page, so the tick must not pay for its slow half: a
+    /// `statvfs` per configured mount and two `wpctl` processes every two
+    /// seconds, forever, for nobody.
+    #[test]
+    fn a_status_sample_is_only_heard_with_a_shell_attached() {
+        assert!(!status_is_heard(0, 0), "nothing is attached");
+        assert!(status_is_heard(1, 0), "an out-of-process shell's socket");
+        assert!(status_is_heard(0, 1), "an in-process page");
+        assert!(status_is_heard(3, 2), "both");
     }
 
     /// A stand-in for whatever a renderer composites into, which is a DMA-BUF

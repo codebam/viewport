@@ -769,6 +769,21 @@ impl Status {
     /// failing the sample: a container without /proc/net/dev should still
     /// report a CPU percentage.
     pub fn sample(&mut self) -> Sample {
+        self.sample_with_slow(true)
+    }
+
+    /// Read everything once, asking the worker for the slow half only when
+    /// `slow`.
+    ///
+    /// The `/proc` reads happen either way: they are a few small files, and
+    /// they are what makes the CPU and network figures rates rather than
+    /// averages over however long it has been since the last one. The slow
+    /// half is not cheap — a `statvfs` per configured mount and two `wpctl`
+    /// processes forked, exec'd and waited for — and a session with no shell
+    /// attached has nobody to draw the answer, so the periodic tick passes
+    /// `false` and the sampler keeps the last answer it was given. See
+    /// `ViewportState::status_tick_periodic`.
+    pub fn sample_with_slow(&mut self, slow: bool) -> Sample {
         let now = Instant::now();
         let mut sample = Sample::default();
 
@@ -813,12 +828,15 @@ impl Status {
         };
         match &self.jobs {
             Some(_) => {
-                if !self.busy() {
+                if slow && !self.busy() {
                     // One in flight at a time; a send that fails is a worker
                     // that has gone, and the last answer stands.
                     self.asked = self.send(job);
                 }
             }
+            // Nobody asked and nobody is listening: the last answer stands
+            // rather than this tick paying for a new one in line.
+            None if !slow => {}
             None => {
                 // A just-completed on-demand read stays available when this
                 // unthreaded fallback samples unrelated fields. Production has
@@ -1849,6 +1867,30 @@ Inter-|   Receive                                                |  Transmit
         let _ = std::fs::remove_dir_all(&empty);
         assert_eq!(state, (None, None), "no wpctl, no level to report");
         assert!(!ran, "no wpctl, nothing ran");
+    }
+
+    #[test]
+    fn a_sample_nobody_is_listening_for_asks_the_worker_for_nothing() {
+        // A tick with no shell attached would have its answer broadcast to an
+        // empty map and posted to no page, so the half that forks `wpctl` for
+        // the sink and the source, and `statvfs`es every configured mount, is
+        // not asked for — every two seconds, forever, for nobody.
+        let (mut status, rx) = held_worker();
+        status.configure(vec!["/home".to_owned()], true, true, true);
+        let heard = status.sample_with_slow(false);
+        assert!(
+            rx.try_recv().is_err(),
+            "the worker was asked for a sample nobody can hear"
+        );
+        // The `/proc` half still ran: it is what the next CPU and network
+        // figures are rates against, attached or not.
+        assert!(heard.memory.is_some(), "memory is read either way");
+
+        // ... and an attached bar is asked for its sample as before.
+        status.sample_with_slow(true);
+        let job = rx.try_recv().expect("an attached bar gets its sample");
+        assert!(job.want_volume && job.want_mic, "two wpctl runs");
+        assert_eq!(job.mounts, ["/home".to_owned()], "a statvfs each");
     }
 
     /// A `Status` whose worker is held: the receiver stays in the test, so

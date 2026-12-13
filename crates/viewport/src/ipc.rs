@@ -507,6 +507,16 @@ impl Ipc {
         self.clients.keys().copied()
     }
 
+    /// How many connections the control socket is carrying.
+    ///
+    /// What [`Self::broadcast`] has to send to, and so what decides whether a
+    /// broadcast is worth serialising at all. A connection that has died but
+    /// has not been reaped is still one here; the next send or its own read
+    /// end takes it away.
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
     /// Mark a connection trusted.
     ///
     /// Only ever called to add a supervised shell that connected in a window
