@@ -515,6 +515,10 @@ struct Worker {
     /// Whether this compositor started the discovery that is running. Only
     /// what it started does it stop: another program's scan is not this
     /// picker's to end, and BlueZ counts discovery per client anyway.
+    ///
+    /// Checked against the adapter's own `Discovering` before it is relied
+    /// on — see [`Worker::set_discovery`] — because a stop can leave it set
+    /// with nothing behind it.
     discovering: bool,
     /// Whether the pairing agent is registered. Attempted once, on the first
     /// pairing rather than at startup, so a session that never opens the
@@ -796,27 +800,49 @@ impl Worker {
     /// `objects` is the tree the caller has already read, when it has one:
     /// the picker's open reads it to draw the list, and the adapter this goes
     /// to is in that same tree. A caller without one — the close, which has
-    /// nothing to draw — passes `None` and this reads for the path alone.
+    /// nothing to draw — passes `None` and this reads for the path and the
+    /// `Discovering` the cached flag is checked against.
     fn set_discovery(
         &mut self,
         objects: Option<&Objects>,
         enabled: Option<bool>,
     ) -> Result<(), String> {
+        // The tree once, for both halves below: the `Discovering` the cached
+        // flag is checked against and the adapter a start or a stop goes to.
+        // Only a cache that says it is discovering can be stale, so only that
+        // needs the read early: the close with nothing cached behind it pays
+        // for neither, and a caller that passed a tree pays for nothing.
+        let read = match objects {
+            None if self.discovering => self.objects(),
+            _ => None,
+        };
+        let objects = objects.or(read.as_ref());
+        // The cache is reconciled with the adapter before it is believed.
+        // Every way it goes stale leaves it saying "discovering" with
+        // nothing behind it: a stop that found no adapter to send it to
+        // returns Ok without clearing it, a stop BlueZ refused returns Err
+        // and clears nothing, and the stop a picker close asks for is
+        // ignored on purpose. A cache like that is what made every later
+        // open find `wanted` equal to `discovering` and return Ok without
+        // ever issuing `StartDiscovery` — the picker stayed empty with no
+        // error until the compositor restarted.
+        if discovery_stale(self.discovering, Self::discovery_in_progress(objects)) {
+            self.discovering = false;
+        }
         let wanted = enabled.unwrap_or(!self.discovering);
         if wanted == self.discovering {
             return Ok(());
         }
-        let read = match objects {
-            Some(_) => None,
-            None => self.objects(),
-        };
         // Nothing to stop, and nothing this compositor started: leave the
-        // radio alone rather than calling StopDiscovery into an error.
-        let Some(adapter) = objects
-            .or(read.as_ref())
+        // radio alone rather than calling StopDiscovery into an error. A
+        // stop reaching this has had its cache cleared by the reconciliation
+        // above, so leaving the radio alone cannot leave the picker believing
+        // in a scan that is not there.
+        let adapter = objects
             .and_then(|objects| first_adapter(objects.iter()))
             .map(|(path, _)| path.clone())
-        else {
+            .or_else(|| self.adapter());
+        let Some(adapter) = adapter else {
             return if wanted {
                 Err("there is no Bluetooth adapter".to_owned())
             } else {
@@ -834,6 +860,28 @@ impl Worker {
         proxy.method::<(), ()>(method, &()).map_err(complaint)?;
         self.discovering = wanted;
         Ok(())
+    }
+
+    /// `Discovering` as the adapter reports it, off a tree already read.
+    ///
+    /// Read rather than remembered, for the reason [`Self::set_power`] reads
+    /// `Powered`: a scan ends without anything here hearing about it — the
+    /// radio goes away, BlueZ ends it, `rfkill` takes the adapter down — so
+    /// `Discovering` is the only answer that says whether the scan
+    /// `Worker::discovering` remembers still exists. A tree BlueZ will not
+    /// answer and an adapter missing from it both read as nothing running: a
+    /// scan cannot outlive the radio it runs on, and believing a scan is
+    /// running when it is not is exactly the state that leaves the next
+    /// picker open with nothing to show.
+    ///
+    /// The property comes off the caller's tree rather than a `GetProperties`
+    /// of its own: the read `set_discovery` already made to find the adapter
+    /// answers this too.
+    fn discovery_in_progress(objects: Option<&Objects>) -> bool {
+        objects
+            .and_then(|objects| first_adapter(objects.iter()))
+            .and_then(|(_, interfaces)| interfaces.get("org.bluez.Adapter1"))
+            .is_some_and(|adapter| flag(adapter, "Discovering"))
     }
 
     /// Switch the adapter on or off; `None` toggles.
@@ -1162,6 +1210,21 @@ fn discovering_after_power(discovering: bool, powered: bool) -> bool {
     discovering && powered
 }
 
+/// Whether a cached "this compositor is discovering" has to be discarded
+/// because the adapter says no scan is running.
+///
+/// Only this direction is corrected. `Discovering` is the adapter's state and
+/// not this process's — it is true while another program scans as well — so a
+/// cache that says false while the radio is busy is left alone: that scan is
+/// not this picker's to stop, and `Worker::discovering` keeps its meaning of
+/// "a scan this compositor started". A cache that says true with nothing
+/// running behind it is the stale one, and the one that must go: it is what
+/// makes the next open of the picker skip `StartDiscovery` and leave the list
+/// empty without an error.
+fn discovery_stale(cached: bool, running: bool) -> bool {
+    cached && !running
+}
+
 /// The adapter the picker and every adapter control both use.
 ///
 /// `GetManagedObjects` is a map, so iteration order is not stable between the
@@ -1221,6 +1284,9 @@ fn complaint<E: Into<zbus::Error>>(error: E) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// One command per burst, however many signals arrive while the worker is
     /// inside the previous read.
@@ -1899,5 +1965,251 @@ mod tests {
         assert!(idle.watching);
         idle.watch(false);
         assert!(!idle.watching);
+    }
+
+    /// The discovery cache is only as good as the adapter behind it. A stop
+    /// that found no adapter, or that BlueZ refused, leaves it saying
+    /// "discovering"; believing that is what made every later picker open
+    /// skip `StartDiscovery` and draw an empty list with no error until the
+    /// compositor restarted. So the cache is kept only while the adapter
+    /// reports a scan, and dropped in that direction alone: the radio being
+    /// busy with another program's scan is not this picker's scan to stop,
+    /// and clearing the cache for it would have this compositor claiming a
+    /// scan it never started.
+    #[test]
+    fn a_cached_discovery_is_dropped_when_the_adapter_has_none_running() {
+        assert!(
+            discovery_stale(true, false),
+            "a stop that failed or found no adapter leaves nothing behind"
+        );
+        assert!(
+            !discovery_stale(true, true),
+            "a scan that is really there is kept"
+        );
+        assert!(
+            !discovery_stale(false, true),
+            "another program's scan is not this compositor's"
+        );
+        assert!(!discovery_stale(false, false));
+    }
+
+    /// A BlueZ of this test's own: a private bus, an adapter that answers as
+    /// the real one does, and a worker talking to both.
+    ///
+    /// A bus of its own, for the reason `tests/remote_desktop.rs` gives: a
+    /// test that claimed `org.bluez` on the developer's bus would be fighting
+    /// the desktop it is running on. `None` where there is no `dbus-daemon` to
+    /// start, which the caller reports rather than passing quietly.
+    struct FakeBluez {
+        /// Served objects die with this connection, and the worker's
+        /// connection dies with the bus: all three are held only for their
+        /// lifetimes, hence the names.
+        _serve: crate::dbus::sync::Connection,
+        worker: Worker,
+        /// What the fake was asked to do, across the two served objects and
+        /// the assertions.
+        state: Arc<AdapterState>,
+        _bus: Bus,
+    }
+
+    /// A private message bus, killed on drop: these run in one process, and a
+    /// failed test unwinds through here rather than leaving a daemon behind.
+    struct Bus {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Bus {
+        /// Start one, or say why not. The address is the first line the daemon
+        /// prints, which it does as soon as it is listening — so reading it is
+        /// also the wait for the socket to exist.
+        fn start() -> Option<Self> {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let mut address = String::new();
+            if std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .is_err()
+                || address.trim().is_empty()
+            {
+                let _ = child.kill();
+                return None;
+            }
+            Some(Self {
+                child,
+                address: address.trim().to_owned(),
+            })
+        }
+    }
+
+    /// What the fake adapter has been asked to do, and what it claims to be
+    /// doing. Shared by the two served objects rather than owned by either:
+    /// `GetManagedObjects` describes the adapter, and `Adapter1` is the adapter.
+    #[derive(Default)]
+    struct AdapterState {
+        discovering: AtomicBool,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        /// Refuse `StopDiscovery` without clearing the scan, the way BlueZ
+        /// refuses one for a discovery that has already ended.
+        refuse_stop: AtomicBool,
+        /// Whether `GetManagedObjects` still lists an adapter at all — an
+        /// unplugged radio, or one `rfkill` has taken away.
+        plugged: AtomicBool,
+    }
+
+    struct FakeAdapter(Arc<AdapterState>);
+
+    #[zbus::interface(name = "org.bluez.Adapter1")]
+    impl FakeAdapter {
+        fn start_discovery(&self) {
+            self.0.starts.fetch_add(1, Ordering::Relaxed);
+            self.0.discovering.store(true, Ordering::Relaxed);
+        }
+
+        fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+            self.0.stops.fetch_add(1, Ordering::Relaxed);
+            if self.0.refuse_stop.load(Ordering::Relaxed) {
+                return Err(zbus::fdo::Error::Failed("Not Ready".to_owned()));
+            }
+            self.0.discovering.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+
+        #[zbus(property)]
+        fn discovering(&self) -> bool {
+            self.0.discovering.load(Ordering::Relaxed)
+        }
+    }
+
+    struct FakeTree(Arc<AdapterState>);
+
+    #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+    impl FakeTree {
+        /// The whole tree the worker reads, which for a test is one adapter
+        /// and no devices.
+        fn get_managed_objects(&self) -> Objects {
+            let mut objects = Objects::new();
+            if !self.0.plugged.load(Ordering::Relaxed) {
+                return objects;
+            }
+            let mut properties = HashMap::new();
+            properties.insert(
+                "Discovering".to_owned(),
+                zbus::OwnedVariant::from(self.0.discovering.load(Ordering::Relaxed)),
+            );
+            objects.insert(
+                path("/org/bluez/hci0"),
+                HashMap::from([("org.bluez.Adapter1".to_owned(), properties)]),
+            );
+            objects
+        }
+    }
+
+    fn fake_bluez() -> Option<FakeBluez> {
+        use crate::dbus::sync::connection::BuildBlocking as _;
+        use crate::dbus::sync::ObjectServerExt as _;
+
+        let bus = Bus::start()?;
+        let state = Arc::new(AdapterState {
+            plugged: AtomicBool::new(true),
+            ..AdapterState::default()
+        });
+
+        // The fake is served on a connection of its own, so the worker's calls
+        // are real calls between two peers on the bus rather than ones zbus
+        // could answer without it.
+        let serve = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .ok()?;
+        zbus::block_on(serve.request_name("org.bluez")).ok()?;
+        serve
+            .object_server()
+            .at_blocking(path("/"), FakeTree(state.clone()))
+            .ok()?;
+        serve
+            .object_server()
+            .at_blocking(path("/org/bluez/hci0"), FakeAdapter(state.clone()))
+            .ok()?;
+
+        let client = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .ok()?;
+        // Nothing here is sent a snapshot, and a sender with no receiver is
+        // allowed to send into nothing.
+        let (events, _) = smithay::reexports::calloop::channel::channel::<Message>();
+        Some(FakeBluez {
+            _serve: serve,
+            worker: Worker::new(client, events),
+            state,
+            _bus: bus,
+        })
+    }
+
+    /// A stop that leaves nothing running must not cost the next open its
+    /// scan: `set_discovery` used to return early on `self.discovering` alone,
+    /// so a close whose stop BlueZ refused — or whose adapter had gone — left
+    /// the cache saying "discovering" and every later open skipped
+    /// `StartDiscovery` without an error, drawing an empty list until the
+    /// compositor restarted.
+    ///
+    /// The calls are counted on a BlueZ of this test's own, so this is the
+    /// sequence of calls issued rather than a decision read back to itself.
+    #[test]
+    fn a_stop_that_left_nothing_running_does_not_cost_the_next_open_its_scan() {
+        let Some(mut fake) = fake_bluez() else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+
+        // Open: the first scan is this compositor's.
+        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(fake.state.starts.load(Ordering::Relaxed), 1);
+        assert!(fake.state.discovering.load(Ordering::Relaxed));
+
+        // A stop BlueZ refuses — the scan ended between the read that said it
+        // was running and the call that would have ended it — returns Err and
+        // clears nothing. The scan is gone all the same.
+        fake.state.refuse_stop.store(true, Ordering::Relaxed);
+        assert!(fake.worker.set_discovery(None, Some(false)).is_err());
+        assert_eq!(fake.state.stops.load(Ordering::Relaxed), 1);
+        fake.state.discovering.store(false, Ordering::Relaxed);
+        fake.state.refuse_stop.store(false, Ordering::Relaxed);
+
+        // So the reopen has to start a scan of its own instead of believing
+        // the cache: that belief is the bug, and the empty list it draws has
+        // nothing on it to say why.
+        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(
+            fake.state.starts.load(Ordering::Relaxed),
+            2,
+            "the reopened picker must issue StartDiscovery"
+        );
+
+        // The other way a stop leaves nothing behind: the radio was unplugged
+        // between the open and the close, so there was no adapter to send the
+        // stop to at all.
+        fake.state.plugged.store(false, Ordering::Relaxed);
+        fake.state.discovering.store(false, Ordering::Relaxed);
+        assert_eq!(fake.worker.set_discovery(None, Some(false)), Ok(()));
+        fake.state.plugged.store(true, Ordering::Relaxed);
+        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(
+            fake.state.starts.load(Ordering::Relaxed),
+            3,
+            "the reopen after the adapter came back must scan"
+        );
     }
 }
