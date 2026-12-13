@@ -12336,6 +12336,57 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
   }
 
+  /* --- opening one radio picker closes the other ----------------------
+   * The two are one surface twice, and they dock to the same output: two of
+   * them up is one dialog drawn over another, with both radios transmitting
+   * for a list the older of the two no longer lets anybody read — the newer
+   * one took the keyboard, so the arrows do not steer the older and Escape
+   * never reaches it. The settings panel and the launcher close what they
+   * are drawn over; these two closing each other is the same rule applied
+   * between the pair that has no other way in.
+   * ------------------------------------------------------------------- */
+  {
+    const netEl = () => globalThis.__shell.networkEl;
+    const btEl = () => globalThis.__shell.bluetoothEl;
+
+    emit({ type: 'network.update', available: true, wireless: true,
+      enabled: true, access_points: [
+        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
+      ] });
+    emit({ type: 'bluetooth.update', available: true, powered: true,
+      discovering: true, adapter: 'thinkpad', devices: [] });
+
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('the wireless picker is up before the other is asked for',
+      netEl().hidden === false && netEl().children.length === 1);
+
+    let before = sent.length;
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('opening the Bluetooth picker takes the wireless one down',
+      netEl().hidden === true && netEl().children.length === 0);
+    check('and stops the scan it had running',
+      sent.slice(before).some((m) => m.type === 'network.scan' &&
+        m.enabled === false));
+    check('while the Bluetooth picker is the one on screen',
+      btEl().hidden === false && stops(btEl().children[0]).length > 0);
+    check('and the one the keyboard is on',
+      stops(btEl().children[0])[0]._focused === true);
+
+    before = sent.length;
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('opening the wireless picker takes the Bluetooth one down',
+      btEl().hidden === true && btEl().children.length === 0);
+    check('and stops the discovery it had running',
+      sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
+        m.enabled === false));
+    check('and keeps the keyboard on itself',
+      stops(netEl().children[0] ?? null)[0]?._focused === true);
+
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('and the toggle still closes the surface it opened',
+      netEl().hidden === true);
+  }
+
   /* --- the two surfaces whose keyboard is a text field --- */
   {
     /* The launcher is a list *and* a field, and the caret belongs in the
