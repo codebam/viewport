@@ -527,7 +527,7 @@
         # (since `buildDepsOnly` forces `cargoArtifacts = null`) so shared
         # pure-Rust deps (`serde`, `tracing`, `anyhow`, `thiserror`) are never
         # compiled twice.
-        mkShellCrate = { name, nativeBuildInputs ? [ ], buildInputs ? [ ], baseArtifacts ? null }:
+        mkShellCrate = { name, nativeBuildInputs ? [ ], buildInputs ? [ ], baseArtifacts ? null, extraSrcFiles ? [ ] }:
           let
             targetArgs = "-p ${name}";
             deps =
@@ -564,7 +564,7 @@
               ./crates/viewport-ipc
               ./crates/viewport-shell-bridge
               ./crates/${name}
-            ] [ ];
+            ] extraSrcFiles;
             inherit cargoVendorDir nativeBuildInputs buildInputs;
             cargoArtifacts = deps;
             strictDeps = true;
@@ -587,6 +587,10 @@
           name = "viewport-shell-gtk";
           nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = with pkgs; [ gtk4 webkitgtk_6_0 ];
+          # `main.rs` embeds the fallback page at compile time
+          # (`include_str!("../../../data/fallback.html")`), so it must be in
+          # this crate's source tree or the build cannot find it.
+          extraSrcFiles = [ ./data/fallback.html ];
         };
 
         # Compositor compile-time dependencies ONLY — no runtime-only tools
