@@ -32,7 +32,9 @@ const TILING_MODES = ['manual', 'master-stack', 'spiral', 'bsp', 'grid'];
  * split the same ways — and differ only in the weights a divider drag put on
  * them. That is the test worth having: rebuilding is what resets weights, so
  * the arrangement should be swapped in only when it would actually look
- * different.
+ * different. `layout` is part of the shape for the same reason: a tabbed or
+ * stacked root with the right children is not an applied arrangement, and
+ * `adoptArrangement` clearing it to 'split' is the only thing that ever does.
  *
  * This replaced a cache keyed on the window list. The window list is not the
  * whole input — the aspect of the screen is the other half, and bsp reads it —
@@ -43,7 +45,7 @@ const TILING_MODES = ['manual', 'master-stack', 'spiral', 'bsp', 'grid'];
  * which the old cache could not do either. */
 function shapeOf(node) {
   if (node.type === 'leaf') return String(node.id);
-  return `(${node.dir}:${node.children.map(shapeOf).join(' ')})`;
+  return `(${node.dir}/${node.layout ?? 'split'}:${node.children.map(shapeOf).join(' ')})`;
 }
 
 /* Every window id in a subtree, in tree order.
@@ -316,7 +318,7 @@ function arrangeWorkspace(workspace) {
      drag changes weights and nothing else, so the shape is unchanged on every
      one of the relayouts it runs. */
   const before = shapeOf(root);
-  const after = shapeOf({ type: 'split', dir: wanted.dir, children: wanted.children });
+  const after = shapeOf({ type: 'split', dir: wanted.dir, layout: 'split', children: wanted.children });
   if (before === after) return;
 
   adoptArrangement(root, wanted);
