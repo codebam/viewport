@@ -1282,6 +1282,23 @@ impl ViewportState {
                     let _ = reply.try_send(Err("the session is locked".to_owned()));
                     return;
                 }
+                // Bounded before queued, not after — the same discipline the
+                // screencopy and image-capture doors keep. Every entry on this
+                // vector is a whole-screen read-back in a later frame, so a
+                // caller asking in a loop would otherwise leave the pass
+                // serving a backlog nobody will look at, and the applications
+                // behind it waiting on calls that are never answered. A
+                // request past the cap is told now.
+                let queued = self.pending_screenshots.len();
+                if queued >= crate::screenshot::MAX_PENDING_SCREENSHOTS {
+                    tracing::debug!(
+                        "{queued} portal screenshot requests already queued; refusing another"
+                    );
+                    let _ = reply.try_send(Err(format!(
+                        "the compositor is already holding {queued} unanswered screenshots"
+                    )));
+                    return;
+                }
                 let output = self
                     .active_output
                     .as_deref()
@@ -1293,6 +1310,7 @@ impl ViewportState {
                         output,
                         window_id: None,
                         reply,
+                        queued_at: std::time::Instant::now(),
                     });
                 // An idle desktop draws nothing, and a screenshot of an idle
                 // desktop is the ordinary case. Without a frame there is no
@@ -2858,5 +2876,155 @@ mod shortcuts_teardown_tests {
         );
         assert!(state.picker.is_some());
         assert!(state.shortcuts.is_empty(), "nothing was granted");
+    }
+}
+
+#[cfg(test)]
+mod screenshot_request_tests {
+    use super::*;
+
+    fn harness_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        // No control socket, for the reason the shortcuts harness gives: these
+        // paths never touch IPC.
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    /// One mapped output, so a screenshot request that names it is servable:
+    /// the expiry below must be what drops a request, not the reap's other arm.
+    fn harness_output(state: &mut ViewportState) -> smithay::output::Output {
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::utils::Transform;
+
+        let output = Output::new(
+            "UNIT-1".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        state.map_output_at(&output, (0, 0));
+        output
+    }
+
+    fn capture() -> (
+        crate::screenshot::Message,
+        async_channel::Receiver<Result<String, String>>,
+    ) {
+        let (reply, answer) = async_channel::bounded(1);
+        (
+            crate::screenshot::Message::Capture {
+                interactive: false,
+                modal: false,
+                reply,
+            },
+            answer,
+        )
+    }
+
+    /// The vector is fed by a door with no flow control, so it is bounded
+    /// before it is queued: a request past the cap is refused now rather than
+    /// held with the others, where it would cost a full-screen read-back and
+    /// leave an application waiting behind a backlog nobody will look at.
+    #[test]
+    fn a_flood_of_portal_screenshots_is_refused_past_the_cap() {
+        let mut state = harness_state();
+
+        let mut waiting = Vec::new();
+        for _ in 0..crate::screenshot::MAX_PENDING_SCREENSHOTS {
+            let (message, answer) = capture();
+            state.handle_screenshot(message);
+            waiting.push(answer);
+        }
+        assert_eq!(
+            state.pending_screenshots.len(),
+            crate::screenshot::MAX_PENDING_SCREENSHOTS,
+            "the vector holds what it was given while there is room"
+        );
+
+        let (message, refused) = capture();
+        state.handle_screenshot(message);
+        assert_eq!(
+            state.pending_screenshots.len(),
+            crate::screenshot::MAX_PENDING_SCREENSHOTS,
+            "one past the cap is not queued"
+        );
+        let answer = refused
+            .try_recv()
+            .expect("a request past the cap is answered at once");
+        assert!(answer.is_err(), "and the answer is a refusal: {answer:?}");
+        // Nothing was taken away from the requests already waiting.
+        for waiting in &waiting {
+            assert!(
+                waiting.try_recv().is_err(),
+                "a queued request was answered by somebody else's refusal"
+            );
+        }
+    }
+
+    /// A request that has waited out its deadline is dropped, which closes its
+    /// reply channel and ends the application's portal call. Without that arm
+    /// of the housekeeping tick a stalled capture pass leaves the entry and the
+    /// call waiting for the rest of the session.
+    #[test]
+    fn a_request_past_its_deadline_is_dropped_and_answers_failed() {
+        let mut state = harness_state();
+        let output = harness_output(&mut state);
+
+        // Exactly at the deadline: late, by the same boundary the portal
+        // call's own wait ends on.
+        let (reply, expired) = async_channel::bounded(1);
+        state
+            .pending_screenshots
+            .push(crate::screenshot::PendingScreenshot {
+                output: Some(output.clone()),
+                window_id: None,
+                reply,
+                queued_at: std::time::Instant::now() - crate::screenshot::SCREENSHOT_TIMEOUT,
+            });
+        // And one inside its window, which must survive the same tick: it is
+        // the request the capture pass is still going to serve.
+        let (reply, waiting) = async_channel::bounded(1);
+        state
+            .pending_screenshots
+            .push(crate::screenshot::PendingScreenshot {
+                output: Some(output),
+                window_id: None,
+                reply,
+                queued_at: std::time::Instant::now(),
+            });
+
+        state.reap_pending_screenshots();
+
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "the expired request is gone and the live one is kept"
+        );
+        assert!(
+            matches!(expired.try_recv(), Err(async_channel::TryRecvError::Closed)),
+            "its reply channel is closed, which the portal answers as a failed capture"
+        );
+        assert!(
+            matches!(waiting.try_recv(), Err(async_channel::TryRecvError::Empty)),
+            "the request still inside its window is untouched"
+        );
     }
 }
