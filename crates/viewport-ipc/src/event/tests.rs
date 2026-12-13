@@ -2080,3 +2080,91 @@ fn omitted_and_null_optional_fields_deserialise_to_the_same_event() {
         assert_eq!(&decoded, expected, "{raw}");
     }
 }
+
+/// The journal every process on the machine can read is not a place to put a
+/// clipboard, a notification's text or a one-time OAuth code. `Event` is
+/// printed whole at debug for everything posted to a shell
+/// (`state/frame_clock.rs`), so the private payloads have to be redacted by
+/// the `Debug` they go through.
+#[test]
+fn debug_redacts_what_is_private_over_the_wire() {
+    let notification = Notification {
+        id: 9,
+        app_name: "Chat".into(),
+        icon: String::new(),
+        summary: "Alice".into(),
+        body: "meet me at the pier".into(),
+        urgency: 2,
+        timeout: -1,
+        actions: Vec::new(),
+        at: 12,
+    };
+    let cases: Vec<(Event, &str)> = vec![
+        (
+            Event::ClipboardHistory {
+                entries: vec![ClipboardEntry {
+                    id: 4,
+                    text: "correct horse battery staple".into(),
+                }],
+            },
+            "correct horse battery staple",
+        ),
+        (
+            Event::NotificationAdd(notification.clone()),
+            "meet me at the pier",
+        ),
+        (
+            Event::NotificationHistory {
+                entries: vec![notification],
+            },
+            "meet me at the pier",
+        ),
+        (
+            Event::SessionRestore {
+                state: r#"{"views":[{"title":"secret"}]}"#.into(),
+            },
+            "views",
+        ),
+        (
+            Event::AiAuth {
+                provider: "openai".into(),
+                state: "pending".into(),
+                url: Some("https://example.invalid/device".into()),
+                code: Some("WXYZ-1234".into()),
+                message: None,
+            },
+            "WXYZ-1234",
+        ),
+    ];
+    for (event, secret) in &cases {
+        assert!(event.is_private(), "{event:?} should be private");
+        let printed = format!("{event:?}");
+        assert!(
+            !printed.contains(secret),
+            "Debug printed a private payload: {printed}"
+        );
+    }
+
+    // A public event is printed with its fields intact — the redaction is for
+    // the payloads `is_private` keeps off other clients, not for every string
+    // an event carries.
+    let focused = format!("{:?}", Event::ViewFocused { id: 7 });
+    assert!(focused.contains('7'), "{focused}");
+
+    // A login's progress is not a secret; the code and the address it is
+    // redeemed at are.
+    let auth = format!(
+        "{:?}",
+        Event::AiAuth {
+            provider: "openai".into(),
+            state: "pending".into(),
+            url: Some("https://example.invalid/device".into()),
+            code: Some("WXYZ-1234".into()),
+            message: None,
+        }
+    );
+    assert!(
+        auth.contains("\"pending\"") && !auth.contains("example.invalid"),
+        "{auth}"
+    );
+}

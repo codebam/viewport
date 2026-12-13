@@ -65,7 +65,7 @@ impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match serde_json::to_value(self) {
             Ok(mut value) => {
-                redact_secrets(&mut value);
+                redact_secrets(&mut value, &["password", "passphrase"]);
                 write!(f, "{value}")
             }
             // A float JSON cannot carry (a NaN layout scale) is the one way
@@ -75,21 +75,30 @@ impl std::fmt::Debug for Request {
     }
 }
 
-/// Replace the value under every known secret key with `<secret>`.
-fn redact_secrets(value: &mut serde_json::Value) {
+/// Replace the value under every key in `secret` with `<secret>`, at any
+/// depth.
+///
+/// Both `Debug` implementations in this crate print through it: `Request` for
+/// the password on `session.unlock` and the passphrase on `network.connect`,
+/// and `Event` for the payloads its `is_private` keeps off the broadcast
+/// channel (clipboard text, notification bodies, the saved session, an AI
+/// login's device code). Walking the *serialised* message rather than the
+/// struct is what covers a secret nested inside a list — `clipboard.history`'s
+/// entries — with the same rule as a field on the variant.
+pub(crate) fn redact_secrets(value: &mut serde_json::Value, secret: &[&str]) {
     match value {
         serde_json::Value::Object(fields) => {
             for (name, field) in fields.iter_mut() {
-                if name == "password" || name == "passphrase" {
+                if secret.contains(&name.as_str()) {
                     *field = serde_json::Value::String("<secret>".to_owned());
                 } else {
-                    redact_secrets(field);
+                    redact_secrets(field, secret);
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                redact_secrets(item);
+                redact_secrets(item, secret);
             }
         }
         _ => {}
