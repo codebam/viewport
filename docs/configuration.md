@@ -2501,10 +2501,14 @@ Text only, and only the clipboard. Recording the primary selection would mean
 an entry for every word dragged over with a mouse, and images are megabytes
 each with nowhere to draw them in a list of lines. Entries are capped at 256
 KiB — a clipboard holds what a person copied, and what a person copied fits on
-a screen. The history as a whole is capped at 2 MiB and at 10 000 entries,
-dropping the oldest first whatever the file says: the list lives in the
-compositor's memory and is sent to the shell whole on every copy, so a limit on
-entries alone is no limit on either.
+a screen. The history as a whole is capped at 2 MiB of retained text and at
+10 000 entries, dropping the oldest first whatever the file says: the list
+lives in the compositor's memory, so a limit on entries alone is no limit on
+either. The list is still sent to the shell whole on every copy, but each
+entry travels as a preview of at most 4096 bytes — the first 4 KiB a row
+shows — while `clipboard.paste` answers by id with the full retained text.
+The 2 MiB ceiling therefore bounds what is kept, and so what a paste can
+serve, rather than what each `clipboard.history` message costs.
 
 `"clipboard_history": 0` turns it off: nothing is read and nothing is kept, for
 a session that would rather run cliphist or one that does not want a copy of
