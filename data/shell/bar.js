@@ -291,6 +291,15 @@ function syncButtons(container, items, activate) {
     if (item.label && button.getAttribute?.('aria-label') !== item.label) {
       button.setAttribute?.('aria-label', item.label);
     }
+    /* The tooltip, for the same reason the tabs carry one (tiling.js): the
+       taskbar ellipsises (`.taskbar button` in shell.css, capped at 16rem),
+       so a long title's tail is reachable only by hover — `aria-label` alone
+       is invisible to a pointer. `label` is the full text for every item
+       here: the workspace pill's is the workspace name, a taskbar entry's
+       the window title (with ", floating" appended for a floating window —
+       the tooltip saying so is correct). The carrier's label says how much
+       is hidden, which is what its tooltip should say too. */
+    if (item.label && button.title !== item.label) button.title = item.label;
     if (item.current !== undefined) {
       const current = item.current ? 'true' : 'false';
       if (button.getAttribute?.('aria-current') !== current) {

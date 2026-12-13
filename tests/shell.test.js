@@ -18327,6 +18327,32 @@ emit({ type: 'view.removed', id: 4 });
       carriersOf(out.taskbarEl).length === 0
       && keysOf(out.taskbarEl).join(' ') === taskbarKeys(opening).join(' '));
 
+    /* The tooltip (t_3b06edbf): the taskbar ellipsises at 16rem (shell.css),
+       so a long title is reachable only by hover — syncButtons carries the
+       full label in `title` as well as `aria-label`, the way the tab strip
+       does (tiling.js). `label` is the full text: for a floating window it
+       appends ", floating", and the tooltip saying so is correct. */
+    relayout(3840, 2160);
+    const longTitle = 'a taskbar title long enough to ellipsise well past sixteen rem';
+    emit({
+      type: 'view.added', id: 9410,
+      title: longTitle,
+      app_id: 'longtitle', tag: null, output: out.name, min_width: 0,
+      min_height: 0, floating: false, minimized: false, width: 640, height: 400,
+    });
+    const longButton = buttonFor(out.taskbarEl, 9410);
+    check('a taskbar button carries its full title as a tooltip, not only as aria-label',
+      longButton !== undefined && longButton.title === longTitle
+      && longButton.getAttribute('aria-label') === longTitle);
+    emit({ type: 'view.props', id: 9410, title: 'renamed window', app_id: 'longtitle' });
+    check('renaming the window retitles the tooltip with it',
+      buttonFor(out.taskbarEl, 9410)?.title === 'renamed window');
+    emit({ type: 'view.focused', id: 9410 });
+    emit({ type: 'shell.command', command: 'layout.float.toggle' });
+    check('and a floating window says so in its tooltip, as it does for a reader',
+      buttonFor(out.taskbarEl, 9410)?.title === 'renamed window, floating');
+    emit({ type: 'view.removed', id: 9410 });
+
     /* 2. A workspace added, renamed and removed leaves no node behind. The
        bar is given a wide output for this half: the point here is the pill's
        lifecycle, and a strip that is already clipping would hide the very
