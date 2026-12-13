@@ -1992,6 +1992,7 @@ impl ViewportState {
                 input: None,
                 notifications: None,
                 magnify: None,
+                extensions: None,
             },
             bar_items_config: None,
             layer_rules: crate::layer::Rules::default(),
@@ -4657,6 +4658,17 @@ impl ViewportState {
                 description: binding.description.clone(),
             })
             .collect();
+        // The live extension policy, not a stale copy: `config.extensions`
+        // mutates `extensions_policy`/`extensions_hot_reload` directly and
+        // nothing else writes `config.extensions`, so stamping it here is
+        // what makes a runtime disable visible to the panel — and, once
+        // `config.save` is asked, durable.
+        config.extensions = Some(viewport_ipc::event::Extensions {
+            enabled: Some(self.extensions_policy.enabled),
+            hot_reload: Some(self.extensions_hot_reload),
+            enable: Some(self.extensions_policy.enable.clone()),
+            disable: Some(self.extensions_policy.disable.clone()),
+        });
         let event = Event::Config(Box::new(config));
         self.notify(&event);
     }
