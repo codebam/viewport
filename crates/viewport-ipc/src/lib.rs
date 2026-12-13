@@ -466,9 +466,10 @@ mod tests {
     #[test]
     fn every_request_type_is_known() {
         let declared = crate::schema::request_variants();
-        assert!(
-            declared.len() >= 35,
-            "the enum was not read properly: {declared:?}"
+        assert_eq!(
+            declared.len(),
+            114,
+            "Request variant count drifted: {declared:?}"
         );
         for variant in declared {
             assert!(
@@ -477,6 +478,40 @@ mod tests {
                 variant.wire_name
             );
         }
+    }
+
+    /// Exact wire vocabulary: 114 `Request` + 46 `Event` = 156 distinct
+    /// names, with 4 bidirectional overlaps. Pinning the counts (rather
+    /// than `>=` floors) makes enum/classifier/docs drift fail here.
+    #[test]
+    fn wire_vocabulary_counts_and_bidirectional_set_are_exact() {
+        use std::collections::HashSet;
+        let request: HashSet<&str> = crate::schema::request_variants()
+            .iter()
+            .map(|v| v.wire_name)
+            .collect();
+        let event: HashSet<&str> = crate::schema::event_variants()
+            .iter()
+            .map(|v| v.wire_name)
+            .collect();
+        assert_eq!(request.len(), 114, "Request count drifted");
+        assert_eq!(event.len(), 46, "Event count drifted");
+        let overlap: HashSet<&str> = request.intersection(&event).copied().collect();
+        assert_eq!(
+            overlap,
+            HashSet::from([
+                "session.lock",
+                "session.unlock",
+                "shell.command",
+                "tray.menu.closed",
+            ]),
+            "bidirectional set drifted"
+        );
+        assert_eq!(
+            request.union(&event).count(),
+            156,
+            "distinct wire-name count drifted"
+        );
     }
 
     #[test]

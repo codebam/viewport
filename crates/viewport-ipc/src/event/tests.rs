@@ -923,7 +923,7 @@ fn only_content_bearing_variants_are_private() {
 }
 
 #[test]
-fn all_forty_three_event_variants_round_trip_and_name_their_wire_type() {
+fn all_event_variants_round_trip_and_name_their_wire_type() {
     let missing_from_c_table = [
         (
             Event::ViewAnr {
@@ -1868,9 +1868,10 @@ fn every_event_variant_round_trips_with_its_documented_wire_shape() {
         .iter()
         .map(|v| v.wire_name)
         .collect();
-    assert!(
-        declared.len() >= 43,
-        "the enum was not read properly: {declared:?}"
+    assert_eq!(
+        declared.len(),
+        46,
+        "Event variant count drifted: {declared:?}"
     );
     let pinned: Vec<&str> = table
         .iter()
