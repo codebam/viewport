@@ -11498,11 +11498,17 @@ if (mode === 'scrolling') {
 
   /* Every shape the compositor accepts, each taken straight back out of the
      refusal — the empty string included, because it is how a picture is taken
-     away. */
+     away. The last five are `looks_like_css` shapes a narrower check once
+     refused — nested parens, a vendor prefix, an underscore, a digit-led
+     name — which disabled Save panel-wide over a wallpaper the desktop was
+     already running. */
   for (const value of ['#1a1b26', 'transparent', 'rgb(1,2,3)',
     'linear-gradient(#1a1b26, #24283b)', 'url(/pic/wall.png)',
     'file:///pic/w.png', '~/Pictures/w.png', '/pic/w.png',
-    'holiday (1).png', '']) {
+    'holiday (1).png', '',
+    'linear-gradient(rgb(26,27,38),rgb(36,40,59))',
+    '-webkit-linear-gradient(red,blue)', '_custom(x)', 'linear_gradient(x)',
+    '2d-gradient(x)']) {
     type(picture, value);
     check(`"${value}" is a wallpaper the compositor can be given`,
       notice('Picture') === undefined && save().disabled === false);
