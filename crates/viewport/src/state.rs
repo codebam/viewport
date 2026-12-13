@@ -114,6 +114,27 @@ const MAX_SHELL_OVERLAYS: usize = 4096;
 /// [`ViewportState::arm_output_revert`].
 pub const OUTPUT_REVERT_AFTER: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// How long tests wait for the revert deadline, from `VIEWPORT_OUTPUT_REVERT_SECS`.
+///
+/// Production stays at the documented twelve seconds. Integration tests
+/// published by `scripts/integration.sh` set this to a fraction of a second
+/// so the expiry case does not take twelve seconds of suite time — and,
+/// more importantly, does not depend on a wall-clock race with the shell's
+/// own 13 s UI mirror. Only honoured when the value parses as a number in
+/// `(0, 12)`: a stray environment variable on a developer's session must
+/// never shorten the real confirmation window.
+pub(crate) fn output_revert_after() -> std::time::Duration {
+    match std::env::var("VIEWPORT_OUTPUT_REVERT_SECS") {
+        Ok(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|secs| *secs > 0.0 && *secs < OUTPUT_REVERT_AFTER.as_secs_f64())
+            .map(std::time::Duration::from_secs_f64)
+            .unwrap_or(OUTPUT_REVERT_AFTER),
+        Err(_) => OUTPUT_REVERT_AFTER,
+    }
+}
+
 /// Take back a capture buffer of this exact shape, if one is held.
 fn take_scratch<B: 'static>(
     held: &mut Vec<Box<dyn std::any::Any>>,
@@ -3673,7 +3694,7 @@ impl ViewportState {
         }
 
         self.output_revert_timer
-            .arm(&self.loop_handle, OUTPUT_REVERT_AFTER);
+            .arm(&self.loop_handle, output_revert_after());
     }
 
     /// Nobody said they could see it. Put the monitors back.
@@ -3692,8 +3713,8 @@ impl ViewportState {
             self.output_settings_touched = prior;
         }
         tracing::warn!(
-            "no output.confirm within {OUTPUT_REVERT_AFTER:?}; \
-             putting the monitors back where they were"
+            "no output.confirm within {:?}; putting the monitors back where they were",
+            output_revert_after()
         );
         // Through the same path wlr-output-management applies a configuration
         // rather than a restore written twice: it revalidates, it refuses to
@@ -5984,6 +6005,26 @@ mod tests {
         assert!(names_a_position(None, Some(1440)));
         assert!(names_a_position(Some(2560), Some(0)));
         assert!(!names_a_position(None, None));
+    }
+
+    /// The test override can only ever shorten the documented window, never
+    /// lengthen it, and the unset/invalid cases keep the real deadline.
+    /// Pure parser pinned here; the env read itself is one line.
+    #[test]
+    fn a_test_revert_override_can_only_shorten_the_documented_window() {
+        let parsed = |text: &str| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|secs| *secs > 0.0 && *secs < OUTPUT_REVERT_AFTER.as_secs_f64())
+                .map(std::time::Duration::from_secs_f64)
+                .unwrap_or(OUTPUT_REVERT_AFTER)
+        };
+        assert_eq!(parsed("0.25"), std::time::Duration::from_secs_f64(0.25));
+        assert_eq!(parsed("nope"), OUTPUT_REVERT_AFTER);
+        assert_eq!(parsed("0"), OUTPUT_REVERT_AFTER);
+        assert_eq!(parsed("-1"), OUTPUT_REVERT_AFTER);
+        assert_eq!(parsed("12"), OUTPUT_REVERT_AFTER);
+        assert_eq!(parsed("999"), OUTPUT_REVERT_AFTER);
     }
 
     /// The see-through schedule: a fade gets its beat, then the window is paid

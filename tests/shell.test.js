@@ -10727,6 +10727,65 @@ if (mode === 'scrolling') {
   check('and Revert takes it back without waiting out the deadline',
     sent.slice(before).some((m) => m.type === 'output.revert'));
 
+  /* The expiry half, end to end in the stubbed DOM. `settingsPending`
+     arms a 13 s mirror of the compositor's 12 s deadline: when it lapses
+     with no answer, the Keep bar and the disabled Save must retire
+     together — a bar that outlives the decision it waited for would let
+     somebody confirm a change the compositor has already undone. And
+     after Keep, the cleared timer must not fire late and take the (now
+     settled) panel back to asking. */
+  {
+    const realTimeout = global.setTimeout;
+    const realClearTimeout = global.clearTimeout;
+    const timers = new Map();
+    let nextTimer = 0;
+    global.setTimeout = (fn, ms) => {
+      const id = ++nextTimer;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    global.clearTimeout = (id) => timers.delete(id);
+
+    before = sent.length;
+    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
+    check('a provisional change reaching the shell raises the Keep bar',
+      sent.slice(before).some((m) => m.type === 'output.configure' &&
+        m.name === 'DP-1' && m.transform === '90') &&
+      all(dialog(), 'settings-confirm').length === 1);
+    check('the panel mirrors the deadline a touch past the compositor\'s 12 s',
+      [...timers.values()].some((t) => t.ms === 13000));
+    check('and Save stays disabled while the question is outstanding',
+      dialog().querySelector('.settings-save')?.disabled === true);
+
+    /* Let the mirror expire with no answer: doing nothing is Revert. */
+    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
+    timers.clear();
+    check('expiry retires the Keep bar on its own',
+      all(dialog(), 'settings-confirm').length === 0);
+    check('and re-enables Save, because the change is settled either way',
+      dialog().querySelector('.settings-save')?.disabled === false);
+    check('and expiry itself sends nothing — the compositor already undid it',
+      !sent.slice(before).some((m) => m.type === 'output.revert') &&
+      !sent.slice(before).some((m) => m.type === 'output.confirm'));
+
+    /* Keep again, then fire whatever the fake clock still holds: the
+       cleared mirror must not resurrect the question. */
+    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
+    check('a fresh provisional change asks again',
+      all(dialog(), 'settings-confirm').length === 1);
+    before = sent.length;
+    click(all(dialog(), 'settings-button').find((b) => b.textContent === 'Keep'));
+    check('Keep sends output.confirm (cancels the compositor revert)',
+      sent.slice(before).some((m) => m.type === 'output.confirm'));
+    [...timers.values()].forEach((t) => t.fn());
+    timers.clear();
+    check('a late timer firing after Keep does not bring the question back',
+      all(dialog(), 'settings-confirm').length === 0);
+
+    global.setTimeout = realTimeout;
+    global.clearTimeout = realClearTimeout;
+  }
+
   /* Saving. The panel says where, because the overlay file is a thing
      somebody may want to go and look at — or delete, which is how the config
      file is put back in charge. */

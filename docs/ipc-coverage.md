@@ -121,8 +121,8 @@ acceptance plus liveness rather than an error.
 | `workspace.list` | `xkcd workspace.test.sh` (`workspace.test.sh`) | — | pass (existing) |
 | `output.configure` | `control_socket` (mirror, scale, revert) | — | pass (existing) |
 | `output.hdr` | `msg_cli` (unknown output) | `config-output-ipc` (unknown output, and the headless renderer refusal). Success needs a colour-managed renderer, the drm backend and a capable head, so headless can only refuse — and the renderer is the first reason. | pass (error paths) |
-| `output.confirm` | `control_socket` | — | pass (existing) |
-| `output.revert` | `control_socket` | — | pass (existing) |
+| `output.confirm` | `output-revert` (Keep holds past the deadline; shell expiry mirror in `shell.test.js`), `control_socket` | — | pass |
+| `output.revert` | `output-revert` (timer expiry with no answer restores the previous mode), `control_socket` | — | pass |
 | `output.active` | — | `config-output-ipc` (active flags; unknown refused) | pass |
 | `gesture.capture` | — | `shell-session-ipc` (`-t` with and without `--gestures`, and `--raw`). Takes effect only at the next real `gesture.begin`. | pass |
 | `output.query` | `control_socket`, `output-order`, `msg_cli` | helper | pass |

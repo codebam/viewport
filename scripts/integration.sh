@@ -148,6 +148,7 @@ run color-representation "$root/tests/color-representation.test.sh" \
 run color-management "$root/tests/color-management.test.sh" \
 	"$VIEWPORT" "$work/color-management-client"
 run output-order "$root/tests/output-order.test.sh" "$VIEWPORT"
+run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 
 # The screencast frontend is Rust — it speaks D-Bus rather than Wayland, so it
 # is a cargo example beside the compositor's own crate rather than one more
