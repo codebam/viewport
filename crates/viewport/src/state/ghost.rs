@@ -1339,6 +1339,20 @@ mod tests {
         drop((buffer, xdg_surface, surface));
     }
 
+    /// Turn windowsOut on with a fade long enough that nothing here races the
+    /// clock.
+    fn fade_motion(h: &mut Harness) {
+        h.state.config.motion = Some(viewport_ipc::event::Motion {
+            enabled: Some(true),
+            windows_out: Some(viewport_ipc::event::MotionCategory {
+                style: Some("fade".to_owned()),
+                duration: Some(300.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
     /// Both fade queues are drained only from the render path, and the
     /// backends return before it while the screens are blanked — so going dark
     /// has to let them go itself, or a close queued before the blank keeps its
@@ -1453,6 +1467,156 @@ mod tests {
             ids[4..].to_vec(),
             "the oldest closes went first, the newest is kept"
         );
+    }
+
+    /// A close the compositor could not have photographed keeps nothing.
+    ///
+    /// `close_fade_eligible` is what decides this, and the log line the
+    /// integration suite watches only says a fade followed, so none of the
+    /// three refusals was pinned: a minimized window is off the desk, a hidden
+    /// one the shell has taken off it, and a window whose rule forbids capture
+    /// must not have its pixels kept either way. Each closes the same way — the
+    /// view leaves `views` and `space` at once — and leaves `closing_views`
+    /// empty for the render pass that follows. The last window is the control:
+    /// same harness and same close, only not hidden, and it does queue a
+    /// snapshot — so the assertions cannot pass because closes stopped reaching
+    /// the queue at all.
+    #[test]
+    fn a_close_nobody_could_have_photographed_queues_no_snapshot() {
+        let mut h = Harness::new("gate");
+        fade_motion(&mut h);
+
+        let (minimized, min_surface, min_xdg, min_toplevel, min_buffer) =
+            h.create_and_map(100, 80, "gate-minimized");
+        h.state
+            .handle_request(viewport_ipc::Request::ViewMinimized {
+                id: minimized,
+                minimized: true,
+            });
+        min_toplevel.destroy();
+        h.pump();
+        assert!(
+            h.state.views.get(minimized).is_none(),
+            "a minimized window still closes"
+        );
+        assert!(
+            h.state.closing_views.is_empty(),
+            "a minimized close queued a snapshot"
+        );
+
+        let (hidden, hidden_surface, hidden_xdg, hidden_toplevel, hidden_buffer) =
+            h.create_and_map(100, 80, "gate-hidden");
+        h.state.handle_request(viewport_ipc::Request::ViewVisible {
+            id: hidden,
+            visible: false,
+        });
+        hidden_toplevel.destroy();
+        h.pump();
+        assert!(
+            h.state.views.get(hidden).is_none(),
+            "a hidden window still closes"
+        );
+        assert!(
+            h.state.closing_views.is_empty(),
+            "a close of a window the shell had hidden queued a snapshot"
+        );
+
+        let (denied, denied_surface, denied_xdg, denied_toplevel, denied_buffer) =
+            h.create_and_map(100, 80, "gate-capture");
+        h.state.handle_request(viewport_ipc::Request::ViewCapture {
+            id: denied,
+            capture: false,
+        });
+        denied_toplevel.destroy();
+        h.pump();
+        assert!(
+            h.state.views.get(denied).is_none(),
+            "a capture-denied window still closes"
+        );
+        assert!(
+            h.state.closing_views.is_empty(),
+            "a close of a window whose rule forbids capture queued a snapshot"
+        );
+
+        let (shown, shown_surface, shown_xdg, shown_toplevel, shown_buffer) =
+            h.create_and_map(100, 80, "gate-control");
+        shown_toplevel.destroy();
+        h.pump();
+        assert_eq!(
+            h.state.closing_views.len(),
+            1,
+            "the control close must queue a snapshot, or the refusals above prove nothing"
+        );
+        assert_eq!(h.state.closing_views[0].id, shown);
+
+        drop((
+            min_surface,
+            min_xdg,
+            min_buffer,
+            hidden_surface,
+            hidden_xdg,
+            hidden_buffer,
+            denied_surface,
+            denied_xdg,
+            denied_buffer,
+            shown_surface,
+            shown_xdg,
+            shown_buffer,
+        ));
+    }
+
+    /// Two windows closing in one frame each queue their own snapshot.
+    ///
+    /// `snapshot_closing_views` drains the queue with one `mem::take` and then
+    /// loops, so a second close must not replace the first — a queue that holds
+    /// only the last window closed would fade one of them and drop the other
+    /// without a frame ever being kept for it.
+    #[test]
+    fn two_closes_in_one_frame_both_queue_a_snapshot() {
+        let mut h = Harness::new("two-close");
+        fade_motion(&mut h);
+        let (left, left_surface, left_xdg, left_toplevel, left_buffer) =
+            h.create_and_map(100, 80, "two-left");
+        let (right, right_surface, right_xdg, right_toplevel, right_buffer) =
+            h.create_and_map(120, 90, "two-right");
+        assert_eq!(h.state.space.elements().count(), 2);
+
+        left_toplevel.destroy();
+        right_toplevel.destroy();
+        h.pump();
+
+        assert_eq!(h.state.space.elements().count(), 0);
+        assert!(h.state.views.get(left).is_none() && h.state.views.get(right).is_none());
+        let mut queued: Vec<u32> = h
+            .state
+            .closing_views
+            .iter()
+            .map(|closing| closing.id)
+            .collect();
+        queued.sort_unstable();
+        let mut want = vec![left, right];
+        want.sort_unstable();
+        assert_eq!(
+            queued, want,
+            "both closes in one frame must queue a snapshot"
+        );
+
+        // And neither is expired before its fade: they queued together.
+        h.state.expire_ghosts();
+        assert_eq!(
+            h.state.closing_views.len(),
+            2,
+            "a fresh close must not expire before its fade"
+        );
+
+        drop((
+            left_surface,
+            left_xdg,
+            left_buffer,
+            right_surface,
+            right_xdg,
+            right_buffer,
+        ));
     }
 
     #[test]

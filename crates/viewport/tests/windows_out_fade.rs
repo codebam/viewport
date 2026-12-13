@@ -253,10 +253,22 @@ fn place_window(
     queue: &mut EventQueue<Client>,
     app_id: &str,
 ) -> u64 {
+    place_window_at(ipc, client, queue, app_id, 100)
+}
+
+/// The same, at an x of the test's choosing: two windows that must both be
+/// photographed want distinct rectangles.
+fn place_window_at(
+    ipc: &mut common::Client,
+    client: &mut Client,
+    queue: &mut EventQueue<Client>,
+    app_id: &str,
+    x: i32,
+) -> u64 {
     make_window(client, queue, app_id, 400, 300);
     let id = view_id_for(ipc, app_id);
     ipc.send(&format!(
-        r#"{{"type":"view.layout","id":{id},"x":100,"y":100,"width":400,"height":300}}"#
+        r#"{{"type":"view.layout","id":{id},"x":{x},"y":100,"width":400,"height":300}}"#
     ));
     ipc.send(&format!(r#"{{"type":"view.focus","id":{id}}}"#));
     assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(id));
@@ -276,9 +288,30 @@ fn ghost_count(compositor: &Compositor) -> usize {
     compositor.log().matches("windowsOut: view").count()
 }
 
+/// The views the compositor says it photographed for a fade.
+///
+/// The snapshot line names the window it kept a frame of, so this says *which*
+/// windows faded and not merely how many: a queue that kept the last close and
+/// dropped the one before it would still log a count.
+fn faded_views(compositor: &Compositor) -> Vec<u64> {
+    let mut ids: Vec<u64> = compositor
+        .log()
+        .lines()
+        .filter_map(|line| {
+            line.split("windowsOut: view ")
+                .nth(1)?
+                .split_whitespace()
+                .next()
+        })
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 fn test_mode() {
-    // Two independent compositors, one window each: a close with the motion on
-    // keeps a ghost to fade, and a close with it off removes at once. Separate
+    // Independent compositors, a window each: a close with the motion on keeps
+    // a ghost to fade, and a close with it off removes at once. Separate
     // sessions keep a destroyed-but-lingering surface from one case out of the
     // next's configure serials.
     run_case(
@@ -287,9 +320,13 @@ fn test_mode() {
         true,
     );
     run_case("instant", r#"{"motion":{"enabled":false}}"#, false);
+    // Two closes in one frame: both windows fade, and each keeps its own frame.
+    run_two_ghost_case();
 }
 
-fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
+/// A headless compositor running this binary as its shell, with the motion
+/// config the case is about.
+fn start(tag: &str, config_json: &str) -> Compositor {
     let exe = std::env::current_exe().expect("current exe");
     let dir = std::env::temp_dir().join(format!("viewport-out-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("test dir");
@@ -310,7 +347,11 @@ fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
         "the fake shell never mapped:\n{}",
         compositor.log()
     );
+    compositor
+}
 
+/// A window client connected to `compositor`, with its globals read.
+fn open_wayland(compositor: &Compositor) -> (Connection, EventQueue<Client>, Client) {
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
@@ -324,6 +365,12 @@ fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
     connection.display().get_registry(&qh, ());
     let mut client = Client::default();
     queue.roundtrip(&mut client).expect("globals");
+    (connection, queue, client)
+}
+
+fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
+    let compositor = start(tag, config_json);
+    let (_connection, mut queue, mut client) = open_wayland(&compositor);
     let mut ipc = compositor.connect();
 
     // The client destroys its toplevel the way an application closes; the
@@ -352,9 +399,20 @@ fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
     );
 
     if expect_ghost {
+        // The line names the window it kept a frame of: a ghost of some other
+        // window, or one of these closes photographing twice, is not this.
         assert!(
-            compositor.saw("windowsOut: view", Duration::from_secs(5)),
-            "a close with the motion on kept no ghost:\n{}",
+            compositor.saw(
+                &format!("windowsOut: view {id} fades"),
+                Duration::from_secs(5)
+            ),
+            "a close with the motion on kept no ghost of view {id}:\n{}",
+            compositor.log()
+        );
+        assert_eq!(
+            faded_views(&compositor),
+            vec![id],
+            "exactly one ghost, and this window's:\n{}",
             compositor.log()
         );
         assert!(
@@ -384,4 +442,61 @@ fn run_case(tag: &str, config_json: &str, expect_ghost: bool) {
         );
         println!("ok: a close with windowsOut off removes at once, no ghost");
     }
+}
+
+/// Two windows closed in one frame: both fade, each with its own frame.
+///
+/// The queue is drained in a single render pass (`snapshot_closing_views`
+/// takes everything pending and then loops), so a close must not evict the one
+/// before it. Both toplevels are destroyed in one roundtrip, so both closes
+/// reach the compositor before the next snapshot tick. The log line names the
+/// view that was photographed, so this asserts the set of ids and not a count:
+/// one window photographed twice would also raise a count.
+fn run_two_ghost_case() {
+    let compositor = start(
+        "two",
+        r#"{"motion":{"windows_out":{"style":"fade","duration":300}}}"#,
+    );
+    let (_connection, mut queue, mut client) = open_wayland(&compositor);
+    let mut ipc = compositor.connect();
+
+    let left = place_window_at(&mut ipc, &mut client, &mut queue, "out-left", 100);
+    let right = place_window_at(&mut ipc, &mut client, &mut queue, "out-right", 700);
+    let before = ghost_count(&compositor);
+
+    client.toplevels[0].destroy();
+    client.toplevels[1].destroy();
+    queue.roundtrip(&mut client).expect("close roundtrip");
+
+    let mut removed = vec![
+        ipc.expect("view.removed")["id"]
+            .as_u64()
+            .expect("a removed view id"),
+        ipc.expect("view.removed")["id"]
+            .as_u64()
+            .expect("a removed view id"),
+    ];
+    removed.sort_unstable();
+    let mut want = vec![left, right];
+    want.sort_unstable();
+    assert_eq!(removed, want, "both closes must reach the shell");
+
+    // Both snapshots are photographed on the frame after the closes queue.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && faded_views(&compositor) != want {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        faded_views(&compositor),
+        want,
+        "both closes must keep a frame to fade, each its own:\n{}",
+        compositor.log()
+    );
+    assert_eq!(
+        ghost_count(&compositor),
+        before + 2,
+        "exactly one ghost per close:\n{}",
+        compositor.log()
+    );
+    println!("ok: two closes in one frame each keep their own frame to fade");
 }
