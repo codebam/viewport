@@ -145,7 +145,9 @@ struct AutoHdrApplied {
 /// plan runs in the tests against a recorder: the decision table says what a
 /// turn decides, and this says that a decided release or engage reaches the
 /// switch, in that order, and that only a switch that succeeded changes the
-/// record of what this code switched.
+/// record of what this code switched. A refusal is reported rather than
+/// returned, because the turn still has to finish the other switches and then
+/// put itself back on the clock — see `retry_auto_hdr`.
 fn apply_auto_hdr_plan(
     plan: AutoHdrPlan,
     tracked: &mut std::collections::HashMap<String, u32>,
@@ -161,6 +163,9 @@ fn apply_auto_hdr_plan(
             }
             // The entry stays, so the next turn retries restoring SDR instead
             // of leaving the panel stuck in HDR with nothing tracking it.
+            // `retry_auto_hdr` below is what makes "the next turn" happen for a
+            // refusal: the flag was cleared at the top of this sync and nothing
+            // else sets it for a failed commit.
             Err(e) => applied.release_failed.push((name, format!("{e:#}"))),
         }
     }
@@ -177,6 +182,37 @@ fn apply_auto_hdr_plan(
         }
     }
     applied
+}
+
+/// How many times a refused switch is tried again before it is left alone.
+///
+/// An atomic commit refused while the connector is in the middle of something
+/// answers again within a second or two, which [`retry_delay`] covers with room
+/// to spare. A refusal that outlives the whole run is one of the permanent
+/// ones — a renderer with no colour pipeline, colour management switched off, a
+/// panel that does not offer PQ — and asking again for the rest of the session
+/// would be a warning and a connector read per attempt for ever.
+const AUTO_HDR_RETRIES: u32 = 8;
+
+/// The longest the retry run waits between two attempts.
+const RETRY_DELAY_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long after the refusal the `attempt`-th retry is due.
+///
+/// Quick at first, because what a busy connector does is say no for a moment,
+/// doubling up to [`RETRY_DELAY_MAX`] so a panel that keeps saying no is not
+/// asked again four times a second. `None` once the run is spent: the attempts
+/// that are left are the permanent refusals, and `retry_auto_hdr` says so
+/// rather than waking the loop for another one.
+///
+/// The whole run lasts about twenty seconds — longer than a modeset takes to
+/// finish, shorter than anyone would sit watching a screen stay in HDR.
+fn retry_delay(attempt: u32) -> Option<std::time::Duration> {
+    (attempt < AUTO_HDR_RETRIES).then(|| {
+        std::time::Duration::from_millis(250)
+            .saturating_mul(1u32 << attempt.min(4))
+            .min(RETRY_DELAY_MAX)
+    })
 }
 
 impl ViewportState {
@@ -291,6 +327,12 @@ impl ViewportState {
         });
         self.auto_hdr = tracked;
 
+        // Whether this turn had a switch refused, either way round: a release
+        // that could not give a panel back and an engage the connector turned
+        // down both leave something owed. Read before the reports below, which
+        // move the vectors out of `applied`.
+        let refused = !applied.release_failed.is_empty() || !applied.engage_failed.is_empty();
+
         for (name, why) in applied.release_failed {
             tracing::warn!("{name}: could not leave HDR: {why}");
         }
@@ -312,6 +354,23 @@ impl ViewportState {
 
         for (name, id, why) in applied.engage_failed {
             tracing::warn!("{name}: could not switch to HDR for view {id}: {why}");
+        }
+
+        // A turn that refused something has to put itself back on the clock.
+        // `auto_hdr_pending` was cleared at the top and the only things that
+        // set it are window and configuration changes — a commit that failed is
+        // not one, and a game that has just closed is not going to make one.
+        // Without this a single refused release left the panel in BT.2020/PQ
+        // until something unrelated moved.
+        if refused {
+            self.retry_auto_hdr();
+        } else {
+            // Nothing is owed any more, so whatever run of refusals there was is
+            // over: stop the clock and let the next one start with a full set
+            // of attempts.
+            self.auto_hdr_timer.cancel();
+            self.auto_hdr_watch = false;
+            self.auto_hdr_retries = 0;
         }
     }
 
@@ -404,6 +463,55 @@ impl ViewportState {
             &view.title(),
             view.tag.as_deref(),
         ) == Some(true)
+    }
+
+    /// Put a refused switch back on the clock, a bounded number of times.
+    ///
+    /// `sync_auto_hdr` clears `auto_hdr_pending` as it starts, and every setter
+    /// of it is a window or configuration change. So a release refused once — a
+    /// commit rejected because the connector was mid-something — was never
+    /// tried again: the game's window was already gone, and no window change
+    /// was coming to re-arm the flag, so the panel stayed in BT.2020/PQ until
+    /// something unrelated happened to move. The wait comes from [`retry_delay`],
+    /// so the attempts are paced rather than made on every loop turn, and they
+    /// stop: see [`AUTO_HDR_RETRIES`].
+    ///
+    /// [`DeadlineTimer`](crate::timer::DeadlineTimer) rather than a calloop
+    /// timer, for the reason `arm_frame_clock` gives: under the web engine GLib
+    /// owns the blocking poll, and a wheel entry it cannot see would fire only
+    /// whenever something else woke the loop — which, with a game gone, is the
+    /// very thing that is not coming.
+    fn retry_auto_hdr(&mut self) {
+        // One is already on the clock from an earlier refused turn, and it will
+        // ask: arming a second would make two attempts where one is owed.
+        if self.auto_hdr_watch {
+            return;
+        }
+        let Some(delay) = retry_delay(self.auto_hdr_retries) else {
+            // Said at debug, not as a warning: each attempt already reported its
+            // own refusal, and a panel that will never accept the switch would
+            // otherwise write this on every window change forever.
+            tracing::debug!(
+                "auto-hdr: {} retries spent; the switch waits for the next window change",
+                self.auto_hdr_retries
+            );
+            return;
+        };
+        // `arm` warns by itself if the timer cannot be armed.
+        if self.auto_hdr_timer.arm(&self.loop_handle, delay) {
+            self.auto_hdr_retries += 1;
+            self.auto_hdr_watch = true;
+        }
+    }
+
+    /// The retry's deadline passed: ask the ordinary loop turn to look again.
+    ///
+    /// It only re-arms the flag, so the decision and the commits stay in
+    /// `sync_auto_hdr` where the tests pin them, and the turn that follows
+    /// either succeeds — ending the run — or refuses and arms the next one.
+    pub(crate) fn auto_hdr_retry_tick(&mut self) {
+        self.auto_hdr_watch = false;
+        self.auto_hdr_pending = true;
     }
 }
 
@@ -763,6 +871,91 @@ mod tests {
             "the screen a view claims is the one its whole rectangle covers, and the loop \
              has to resolve it with the rule the tests above pin"
         );
+        assert!(
+            body.contains("self.retry_auto_hdr()"),
+            "a refused switch has to put the turn back on the clock; clearing the \
+             flag with nothing setting it again was the bug"
+        );
+        assert!(
+            body.contains("self.auto_hdr_retries = 0"),
+            "a turn that refuses nothing has to end the retry run"
+        );
+    }
+
+    /// The wait has to be worth arming: quick enough to catch a connector that
+    /// was busy for a moment, paced rather than per-turn so it does not hammer
+    /// a display, and over — a permanent refusal (a renderer with no colour
+    /// pipeline, colour management off) would otherwise be retried, with a
+    /// warning each time, for the rest of the session.
+    #[test]
+    fn the_retry_run_is_quick_at_first_bounded_and_ends() {
+        let first = retry_delay(0).expect("a first retry");
+        assert!(
+            first < std::time::Duration::from_secs(1),
+            "a refusal that was a busy connector clears in a moment: {first:?}"
+        );
+        assert!(retry_delay(1).unwrap() > first, "the waits grow");
+        assert!(
+            retry_delay(2).unwrap() > retry_delay(1).unwrap(),
+            "the waits grow"
+        );
+        for attempt in 5..AUTO_HDR_RETRIES {
+            assert_eq!(
+                retry_delay(attempt).unwrap(),
+                RETRY_DELAY_MAX,
+                "the last waits are capped, not minutes"
+            );
+        }
+        assert_eq!(retry_delay(AUTO_HDR_RETRIES), None, "the run ends");
+        assert_eq!(retry_delay(AUTO_HDR_RETRIES + 100), None, "and stays ended");
+
+        // Long enough for a modeset to finish, short enough that a screen is
+        // not left switching itself back and forth — or woken — for minutes.
+        let total: std::time::Duration = (0..AUTO_HDR_RETRIES).filter_map(retry_delay).sum();
+        assert!(total >= std::time::Duration::from_secs(10), "{total:?}");
+        assert!(total <= std::time::Duration::from_secs(30), "{total:?}");
+    }
+
+    /// The attempts are counted, so a run cannot go on forever, and a turn that
+    /// owes nothing ends it. The harness is the one the screencast tests use; a
+    /// display is only there because the constructor wants one.
+    #[test]
+    fn a_refused_switch_puts_itself_back_on_the_clock() {
+        let (mut event_loop, mut state) = dispatchable_state();
+
+        // What `sync_auto_hdr` does for a release the connector refused.
+        state.retry_auto_hdr();
+        assert!(
+            state.auto_hdr_watch,
+            "a refused switch is owed another attempt, and a failed commit is \
+             not a window change that would ask for one"
+        );
+        assert_eq!(state.auto_hdr_retries, 1);
+
+        // A second refusal before the deadline must not book a second attempt
+        // for the one that is owed.
+        state.retry_auto_hdr();
+        assert_eq!(state.auto_hdr_retries, 1, "the timer is not armed twice");
+
+        // The deadline has to wake the loop: the bug is a panel that stays in
+        // HDR because nothing runs again, so an arming that never fires is no
+        // fix. A calloop timer wheel entry is skipped by GLib's poll.
+        for _ in 0..40 {
+            event_loop
+                .dispatch(Some(std::time::Duration::from_millis(25)), &mut state)
+                .expect("dispatch");
+            if state.auto_hdr_pending {
+                break;
+            }
+        }
+        assert!(
+            state.auto_hdr_pending,
+            "the retry has to ask the ordinary loop turn to look again"
+        );
+        assert!(
+            !state.auto_hdr_watch,
+            "and the timer that fired is not still armed"
+        );
     }
 
     #[test]
@@ -878,5 +1071,42 @@ mod tests {
              after the frame leaves that frame composed for the old description \
              and scanned out through the new colour space"
         );
+    }
+
+    #[test]
+    fn a_spent_retry_run_arms_nothing_and_a_clean_turn_ends_it() {
+        let (_event_loop, mut state) = dispatchable_state();
+
+        // Spent: no attempt left. A permanent refusal — a renderer with no
+        // colour pipeline, colour management off — is not asked for for ever.
+        state.auto_hdr_retries = AUTO_HDR_RETRIES;
+        state.retry_auto_hdr();
+        assert!(!state.auto_hdr_watch, "a spent run arms nothing");
+
+        // A turn that owes nothing is the end of the run it belonged to, so the
+        // next refusal gets the full set of attempts again.
+        state.auto_hdr_retries = 0;
+        state.retry_auto_hdr();
+        assert!(state.auto_hdr_watch);
+        state.sync_auto_hdr();
+        assert!(
+            !state.auto_hdr_watch,
+            "a turn that refuses nothing stops it"
+        );
+        assert_eq!(state.auto_hdr_retries, 0, "and the next run starts fresh");
+    }
+
+    fn dispatchable_state() -> (
+        smithay::reexports::calloop::EventLoop<'static, ViewportState>,
+        ViewportState,
+    ) {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        // No control socket, for the reason the screencast harness gives: a
+        // temp-dir socket path is rejected once it outgrows `sun_path`.
+        let state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        (event_loop, state)
     }
 }
