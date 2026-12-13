@@ -397,7 +397,11 @@ the page when it came from there.
 `output.configure` checks what it can before it commits: a scale of zero or
 less is refused, the last output left on cannot be turned off, and a mode is
 matched against the ones the connector advertised before a custom modeline is
-programmed. That is not the same as knowing the picture will come back, and
+programmed. A mode that matches nothing and carries no rate to build a custom
+one from (`999x999@0`) is refused as well: it used to report success, change
+nothing, and arm the countdown below for a desktop that had not moved — so the
+whole message is refused, and a position or scale beside it is not applied
+either. That is not the same as knowing the picture will come back, and
 nothing is — so a configuration that commits is provisional: it reverts after
 twelve seconds unless an `output.confirm` arrives, because a wrong mode blanks
 the very screen you would need in order to undo it. `output.revert` is the same
