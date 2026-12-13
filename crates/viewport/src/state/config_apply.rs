@@ -177,6 +177,17 @@ impl ViewportState {
                     dirs_changed = true;
                 }
             }
+            // The effective policy, as the magnifier's clamped values are
+            // carried above: the panel shows what is actually in force, and
+            // `config.save` writes the same shape the file reads. A policy
+            // the file never named stays at its live values — only what the
+            // file contains replaces them, like every other block.
+            self.config.extensions = Some(viewport_ipc::event::Extensions {
+                enabled: Some(self.extensions_policy.enabled),
+                hot_reload: Some(self.extensions_hot_reload),
+                enable: Some(self.extensions_policy.enable.clone()),
+                disable: Some(self.extensions_policy.disable.clone()),
+            });
             if ext_changed {
                 self.sync_shell_extensions(None, false);
             }
