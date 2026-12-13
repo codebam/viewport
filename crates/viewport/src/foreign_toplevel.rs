@@ -296,12 +296,22 @@ impl ForeignToplevelState {
         let Some(client) = manager.client() else {
             return;
         };
-        let Ok(handle) = client.create_resource::<ZwlrForeignToplevelHandleV1, HandleData, D>(
+        let handle = match client.create_resource::<ZwlrForeignToplevelHandleV1, HandleData, D>(
             dh,
             manager.version(),
             HandleData { id },
-        ) else {
-            return;
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // The window exists and the client asked for the list, but no
+                // handle can be made for it: a taskbar keeps a hole where that
+                // window should be, and clicking the gap does nothing. A
+                // compositor that says nothing here leaves a person to guess.
+                tracing::warn!(
+                    "foreign-toplevel: could not publish window {id} to a client: {error}"
+                );
+                return;
+            }
         };
         manager.toplevel(&handle);
         handle.title(toplevel.title.clone());
