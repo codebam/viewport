@@ -21,7 +21,7 @@
 // before the compositor is built, so this runs in a session that already has
 // one — which is the only session where there is anything to talk to.
 
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -746,10 +746,50 @@ fn read_event(
     reader: &mut BufReader<UnixStream>,
     partial: &mut String,
 ) -> Result<Incoming, String> {
+    read_event_within(reader, partial, MAX_LINE)
+}
+
+/// The most one compositor line may occupy before the peer is treated as
+/// something other than the compositor.
+///
+/// The compositor drops a client whose unsent backlog passes 64 MiB
+/// (`ipc.rs` `HARD_BACKLOG`), so a line larger than that cannot be delivered
+/// whole by a healthy one, and the shell bridge bounds the same read at the
+/// same size (`crates/viewport-shell-bridge/src/lib.rs`, `MAX_LINE`). Here it
+/// is the reader's own accumulator that needs the bound: `partial` survives a
+/// read timeout by design, so a peer that dribbles one line across timeouts
+/// grew this process for as long as it kept writing.
+const MAX_LINE: usize = 64 << 20;
+
+/// Read one event, with the line accumulator bounded at `max` bytes.
+fn read_event_within(
+    reader: &mut impl BufRead,
+    partial: &mut String,
+    max: usize,
+) -> Result<Incoming, String> {
     loop {
-        match reader.read_line(partial) {
+        // `read_line` appends, so what it may still take is what is left of
+        // the bound — plus the newline that may end the line on its last
+        // allowed byte. A timeout that left `partial` half full leaves that
+        // much less room, which is the point: the half line survives the
+        // timeout, so the bound has to survive with it.
+        let room = max + 1 - partial.len();
+        match reader.by_ref().take(room as u64).read_line(partial) {
             Ok(0) => return Ok(Incoming::Eof),
             Ok(_) => {
+                // A read that filled the bound and still has no newline is a
+                // line this process is not willing to hold: the whole point of
+                // the `take` is that the rest of it is never read, so there is
+                // nothing to parse and no way to finish the line later.
+                //
+                // A short read with no newline is not that — it is the peer
+                // closing mid-line, which every reader of this socket has
+                // always parsed as a line, and still does.
+                if !partial.ends_with('\n') && partial.len() > max {
+                    return Err(format!(
+                        "the compositor sent a line longer than {max} bytes"
+                    ));
+                }
                 let line = std::mem::take(partial);
                 let line = line.trim();
                 // The compositor writes one message per line, but a blank line

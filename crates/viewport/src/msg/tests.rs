@@ -845,6 +845,70 @@ fn a_read_timeout_does_not_eat_the_line_it_landed_in() {
 }
 
 #[test]
+fn a_line_past_the_cap_is_refused_instead_of_read_to_the_end() {
+    // The accumulator is the caller's, so an endless line used to grow for as
+    // long as the peer kept writing. The bound has to stop the read itself,
+    // not just the parse that follows it.
+    let mut runaway = std::io::Cursor::new(vec![b'x'; 64 * 1024]);
+    let mut partial = String::new();
+    match read_event_within(&mut runaway, &mut partial, 8) {
+        Err(e) => assert!(
+            e.contains("longer than 8 bytes"),
+            "a line past the cap was read whole instead: {e}"
+        ),
+        other => panic!("a line past the cap was accepted: {other:?}"),
+    }
+    assert_eq!(
+        runaway.position(),
+        9,
+        "the reader buffered more than cap + 1 bytes"
+    );
+}
+
+#[test]
+fn a_timeout_does_not_let_the_line_grow_past_the_cap() {
+    // The dribble: each read fits under the cap and only the sum of them does
+    // not. `partial` carrying across timeouts is what made the sum unbounded.
+    let (mine, theirs) = UnixStream::pair().expect("a socket pair");
+    mine.set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("a read timeout");
+    let mut reader = BufReader::new(mine);
+    let mut partial = String::new();
+
+    (&theirs).write_all(br#"{"type"#).expect("the first half");
+    assert!(matches!(
+        read_event_within(&mut reader, &mut partial, 8),
+        Ok(Incoming::Timeout)
+    ));
+    assert_eq!(partial.len(), 6, "the half line should have been kept");
+
+    (&theirs).write_all(b"\":\"x\"}\n").expect("the rest");
+    match read_event_within(&mut reader, &mut partial, 8) {
+        Err(e) => assert!(e.contains("longer than 8 bytes"), "unexpected: {e}"),
+        other => panic!("the line grew past the cap across a timeout: {other:?}"),
+    }
+}
+
+#[test]
+fn a_line_of_exactly_the_cap_is_still_an_event() {
+    // The newline gets the last byte, so the cap counts the line itself: a
+    // message of exactly `max` bytes is readable and one byte more is not.
+    let mut at_cap = std::io::Cursor::new(b"{\"type\":\"x\"}\n".to_vec());
+    let mut partial = String::new();
+    match read_event_within(&mut at_cap, &mut partial, 12) {
+        Ok(Incoming::Event(event)) => assert_eq!(kind_of(&event), "x"),
+        other => panic!("a line of exactly the cap was refused: {other:?}"),
+    }
+
+    let mut one_past = std::io::Cursor::new(b"{\"type\":\"x\"}\n".to_vec());
+    let mut partial = String::new();
+    assert!(
+        read_event_within(&mut one_past, &mut partial, 11).is_err(),
+        "a line one byte past the cap was accepted"
+    );
+}
+
+#[test]
 fn the_barrier_is_a_message_the_compositor_runs_nothing_for() {
     // It has to be refused — that refusal is the round trip — and the
     // refusal has to name it, because that is what tells the barrier's own
