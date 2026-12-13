@@ -185,9 +185,13 @@ entry naming a larger positive number creates it lazily. The shipped shell keeps
 at most 512 workspaces. `shell layout.model`
 and `shell layout.mode` change the active workspace rather than a session-wide
 global; those mutable choices and each workspace's last output home are saved in
-existing `session.json`. Names and empty dynamically created workspaces are saved
-there too. Config rules remain defaults, so restored mutable state wins for that
-session.
+the existing `session-<display>.json` state file
+(`$XDG_STATE_HOME/viewport/session-<display>.json`, or
+`~/.local/state/viewport/session-<display>.json`). Names and empty dynamically
+created workspaces are saved there too — with a `.bak` beside it,
+`session-<display>.json.bak`, holding the previous layout and loaded when the
+primary is missing or unusable. Config rules remain defaults, so restored
+mutable state wins for that session.
 
 `reload` re-reads the config file *and* reloads the shell, so a changed
 keybinding takes effect without a restart. Only keys the file actually contains
@@ -2861,9 +2865,9 @@ viewport msg -t shell.command --command special.move --args notes
 `special.toggle NAME` shows or hides that space as an overlay on the active
 output; with no argument it does nothing, because a name is the whole point.
 `special.move NAME` sends the focused window there, hidden like the
-scratchpad. Named specials are saved in `session.json` with the window, so a
-restart brings them back where they were — still hidden until toggled, and
-still on the output they were shown on.
+scratchpad. Named specials are saved in `session-<display>.json` with the
+window, so a restart brings them back where they were — still hidden until
+toggled, and still on the output they were shown on.
 
 `pseudotile: true` reserves the ordinary full tiled slot but centres the client
 at the rule's `width` and `height`, or its natural size where either is absent.
