@@ -70,6 +70,15 @@ function toggleNetworkPicker() {
     closeNetworkPicker();
     return;
   }
+  /* The other radio goes before this one opens, the way the launcher closes
+     what it is drawn over. The two dock to the same output, so both up is one
+     dialog drawn over another with both radios transmitting, and the newer
+     one takes the keyboard — which leaves the older listed, scanning, and
+     reachable by neither the arrows nor Escape. Before `keyNavOpen` rather
+     than after, because closing a surface hands the keyboard back to the
+     window and opening one asks for it: reversed, the hand-back would arrive
+     last and take the keys off the picker that just opened. */
+  closeBluetoothPicker();
   networkOpen = true;
   /* The keyboard, so the arrow keys reach the rows. The passphrase box used
      to be the only thing here that asked, which meant a list of networks
@@ -402,6 +411,10 @@ function toggleBluetoothPicker() {
     closeBluetoothPicker();
     return;
   }
+  /* The wireless picker goes, for the reason toggleNetworkPicker gives for
+     closing this one: two dialogs on one output, two radios running, and the
+     older of the two off the keyboard. */
+  closeNetworkPicker();
   bluetoothOpen = true;
   keyNavOpen('bluetooth');
   /* Discovery starts with the picker and stops with it. Nothing else in this
