@@ -2488,8 +2488,10 @@ few is reading what is already being offered.
 stylesheet already open in the editor, like the notifications. Choosing an
 entry puts it back on the clipboard with the compositor as the selection's
 owner, which is the whole point: the application that copied it may have exited
-hours ago. A row's ✕ forgets that entry and the footer forgets everything,
-which is what somebody asks for after copying a password.
+hours ago. A row draws the start of an entry — the first 4 KiB of it, which is
+more than one line can show — while choosing it pastes all of it. A row's ✕
+forgets that entry and the footer forgets everything, which is what somebody
+asks for after copying a password.
 
 Text only, and only the clipboard. Recording the primary selection would mean
 an entry for every word dragged over with a mouse, and images are megabytes

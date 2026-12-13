@@ -284,7 +284,9 @@ pub enum Event {
     /// A snapshot for the same reason the tray is one: it is a short list the
     /// shell redraws in a single pass, and reconciling three message kinds
     /// would be work spent to save a few hundred bytes on a message sent when
-    /// somebody presses copy.
+    /// somebody presses copy. Each entry carries a preview of its text rather
+    /// than all of it — see `ClipboardEntry::text`, and `clipboard.paste`,
+    /// which names an entry and gets the text the compositor kept.
     #[serde(rename = "clipboard.history")]
     ClipboardHistory { entries: Vec<ClipboardEntry> },
 
