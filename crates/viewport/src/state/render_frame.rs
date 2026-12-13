@@ -1099,7 +1099,9 @@ impl ViewportState {
                 let millis = self.start_time.elapsed().as_millis() as u64;
                 match self.cursor_theme.image(
                     shape.name(),
-                    scale.ceil().clamp(1.0, f64::from(i32::MAX)) as i32,
+                    // The same key `preload` loaded this shape under; a
+                    // different rounding here is a permanent miss.
+                    crate::cursor::render_scale(scale),
                     millis,
                 ) {
                     Some(step) => {

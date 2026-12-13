@@ -426,6 +426,11 @@ impl Theme {
     /// next frame from: a spinner the theme animated has nothing else to ask
     /// for a redraw on a desktop where nothing is moving. `None` there is a
     /// still cursor and schedules nothing.
+    ///
+    /// A cache miss here loads a shape — directory walks, a file read, a PNG
+    /// decode — on whatever thread called it, which is the render thread. See
+    /// [`Theme::preload`]: everything [`SHAPES`] names is loaded when the
+    /// theme is applied, so the render path only ever hits the cache.
     pub fn image(&mut self, name: &str, scale: i32, millis: u64) -> Option<Step> {
         let cursor = self.load(name, scale)?;
         let (image, next) = cursor.frame_at(millis);
@@ -434,6 +439,48 @@ impl Theme {
             next,
         })
     }
+
+    /// Load every shape the pointer can be given, at each of `scales`.
+    ///
+    /// [`Theme::image`] runs in the render path, once per frame, and a miss
+    /// there is an XCursor directory walk, a file read and a PNG decode on the
+    /// thread that owes the output a frame — a visible hitch the first time a
+    /// window edge is grabbed, a link is hovered or a page sets a crosshair.
+    /// The theme is a configuration value, so the cost belongs where it is
+    /// applied: after this returns, every name in [`SHAPES`] is either loaded
+    /// or recorded as missing at that scale, and a frame that asks for one
+    /// only reads the cache.
+    ///
+    /// A shape the theme does not ship is cached as absent rather than
+    /// retried, exactly as a miss from the render path would have been — the
+    /// difference is that the walk happens once, here, and not inside a frame.
+    pub fn preload(&mut self, scales: impl IntoIterator<Item = i32>) {
+        for scale in scales {
+            // The same clamp `load` applies, so a hostile scale cannot make
+            // the preload and the frame cache under different keys.
+            let scale = scale.max(1);
+            for name in SHAPES {
+                let _ = self.load(name, scale);
+            }
+        }
+    }
+}
+
+/// The scale a themed cursor is loaded at, from an output's fractional scale.
+///
+/// [`Theme::image`] keys its cache by this integer, and the preload has to ask
+/// for the same key or every cursor it loaded sits under a scale no frame ever
+/// looks up — the miss would be back on the render thread and the preload
+/// would be pure cost. One function so the two cannot drift: fractional scales
+/// round up, which is what an output at 1.25 draws (2), and a non-finite or
+/// non-positive scale is the 1 the frame's own geometry already falls back to.
+pub(crate) fn render_scale(scale: f64) -> i32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    scale.ceil().clamp(1.0, f64::from(i32::MAX)) as i32
 }
 
 /// A measurement from an image the theme shipped at `have`, in the physical
@@ -525,6 +572,57 @@ const ALIASES: &[&[&str]] = &[
         "h_double_arrow",
         "sb_h_double_arrow",
     ],
+];
+
+/// Every shape a client can ask the pointer for, by the name the protocol's
+/// `CursorIcon` gives it.
+///
+/// `CursorImageStatus::Named` is built from `smithay::input::pointer::
+/// CursorIcon` — `cursor-shape-v1`, and every toolkit that speaks it — so this
+/// is the complete set of names the render path can look up, and what
+/// [`Theme::preload`] loads when the theme is applied.
+///
+/// Written out rather than derived because the enum cannot be iterated. A
+/// variant added to `cursor-icon` is a name that loads from the render path
+/// again; the round-trip test below is what keeps these spellings honest, and
+/// a new variant is a line to add here rather than a new failure.
+pub(crate) const SHAPES: &[&str] = &[
+    "default",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "e-resize",
+    "n-resize",
+    "ne-resize",
+    "nw-resize",
+    "s-resize",
+    "se-resize",
+    "sw-resize",
+    "w-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "col-resize",
+    "row-resize",
+    "all-scroll",
+    "zoom-in",
+    "zoom-out",
+    "dnd-ask",
+    "all-resize",
 ];
 
 /// Where the pointer may go: the union of every mapped output.
@@ -1334,6 +1432,147 @@ mod tests {
         assert!(
             !tick.contains("self.needs_render = true;"),
             "an animated cursor must not recomposite every output"
+        );
+    }
+
+    /// A theme name nothing will ever install, so the cache below is filled
+    /// with whatever this machine happens to have under the fallback names.
+    /// Which shapes resolve is not what these tests assert — that the *cache
+    /// is consulted* is, and a miss is cached exactly like a hit.
+    fn test_theme() -> Theme {
+        Theme::named("viewport-unit-test-missing-theme", 24, false)
+    }
+
+    #[test]
+    fn every_shape_name_is_the_name_the_icon_crate_uses() {
+        use smithay::input::pointer::CursorIcon;
+        // A typo here would cache an absent cursor under a name the render
+        // path never asks for, and the shape it does ask for would load from
+        // inside a frame — the preload would look done and be useless.
+        //
+        // `dnd-ask` and `all-resize` are named by the enum but not accepted by
+        // its parser, so the rest are round-tripped and those two checked
+        // against the enum directly.
+        for name in SHAPES {
+            match (*name).parse::<CursorIcon>() {
+                Ok(icon) => assert_eq!(icon.name(), *name, "{name} round-trips"),
+                Err(_) => assert!(
+                    matches!(*name, "dnd-ask" | "all-resize"),
+                    "{name} is neither parseable nor one of the two unparseable names"
+                ),
+            }
+        }
+        assert_eq!(CursorIcon::DndAsk.name(), "dnd-ask");
+        assert_eq!(CursorIcon::AllResize.name(), "all-resize");
+
+        // Duplicates would be a second load under the same key, and a missing
+        // shape would be one the preload does not cover.
+        let mut unique = SHAPES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), SHAPES.len(), "no shape is listed twice");
+    }
+
+    #[test]
+    fn preloading_caches_every_shape_at_each_scale() {
+        // The point of the preload: once the theme is applied, a frame that
+        // asks for any shape the protocol can name finds an answer in the
+        // cache. "The theme has no such cursor" is an answer too — the render
+        // path must not walk the theme directories again to hear it.
+        let mut theme = test_theme();
+        theme.preload([1, 2]);
+        for name in SHAPES {
+            let by_scale = theme
+                .loaded
+                .get(*name)
+                .unwrap_or_else(|| panic!("{name} was not preloaded"));
+            assert!(by_scale.contains_key(&1), "{name} at scale 1");
+            assert!(by_scale.contains_key(&2), "{name} at scale 2");
+        }
+        assert_eq!(
+            theme.loaded.len(),
+            SHAPES.len(),
+            "one entry per shape, not one per load"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_asks_for_a_preloaded_shape_loads_nothing() {
+        // The render path is the thing being kept out of the loader, so this
+        // measures the cache rather than timing: a frame must not add a key.
+        let mut theme = test_theme();
+        theme.preload([1]);
+        let names = theme.loaded.len();
+        let scales: usize = theme.loaded.values().map(|by_scale| by_scale.len()).sum();
+
+        let _ = theme.image("default", 1, 0);
+        let _ = theme.image("n-resize", 1, 16);
+
+        assert_eq!(theme.loaded.len(), names, "a frame added a shape");
+        assert_eq!(
+            theme
+                .loaded
+                .values()
+                .map(|by_scale| by_scale.len())
+                .sum::<usize>(),
+            scales,
+            "a frame added a scale"
+        );
+
+        // And the same measurement does see a load when the name was not
+        // preloaded, so the assertions above are not vacuously true: an
+        // unlisted name is still loaded — and cached — from the frame.
+        let _ = theme.image("not-a-cursor-name", 1, 0);
+        assert_eq!(
+            theme.loaded.len(),
+            names + 1,
+            "a name outside the preload still loads from the render path"
+        );
+    }
+
+    #[test]
+    fn the_cursor_scale_is_the_key_the_render_path_asks_for() {
+        // Fractional scales round up, which is what an output at 1.25 draws:
+        // the 2x images.
+        assert_eq!(render_scale(1.0), 1);
+        assert_eq!(render_scale(1.25), 2);
+        assert_eq!(render_scale(2.0), 2);
+        // A scale that is not a number is the 1 the frame's own geometry falls
+        // back to. Anything else here would cache under a key no frame
+        // computes, and the preload would be pure cost.
+        assert_eq!(render_scale(0.0), 1);
+        assert_eq!(render_scale(-2.0), 1);
+        assert_eq!(render_scale(f64::NAN), 1);
+        assert_eq!(render_scale(f64::INFINITY), 1);
+        // And a hostile scale saturates rather than wrapping into a negative
+        // key that libxcursor would then be asked for.
+        assert_eq!(render_scale(1e30), i32::MAX);
+    }
+
+    #[test]
+    fn the_render_path_and_the_preload_use_the_same_scale() {
+        // The two halves of this fix agree on a cache key. Asking for the
+        // shape at a differently rounded scale would leave every preloaded
+        // cursor under a key no frame looks up: the loading cost paid in full
+        // and the miss back on the render thread — the defect, plus waste.
+        let render = include_str!("state/render_frame.rs");
+        let start = render.find("fn cursor_for(").expect("cursor_for");
+        let body = &render[start..];
+        let end = body.find("\n    }\n").expect("the end of cursor_for");
+        assert!(
+            body[..end].contains("crate::cursor::render_scale(scale)"),
+            "cursor_for must ask for the shape at the scale the preload loaded"
+        );
+
+        let state = include_str!("state.rs");
+        let start = state
+            .find("pub fn preload_cursors(")
+            .expect("preload_cursors");
+        let body = &state[start..];
+        let end = body.find("\n    }\n").expect("the end of preload_cursors");
+        assert!(
+            body[..end].contains("crate::cursor::render_scale("),
+            "the preload must use the same key the frame asks for"
         );
     }
 }

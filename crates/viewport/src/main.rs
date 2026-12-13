@@ -570,6 +570,13 @@ fn run() -> Result<()> {
         winit::init(&mut event_loop, &mut state)?;
     }
 
+    // The cursor theme was loaded by `apply_config` before any output
+    // existed, so nothing has asked it for a shape at the scale these
+    // screens draw at yet. Do it now, on every backend: the alternative is
+    // the first frame that needs a resize or a text cursor doing directory
+    // walks and a PNG decode on the render thread.
+    state.preload_cursors();
+
     // Child processes should reach this compositor rather than the host one.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
 

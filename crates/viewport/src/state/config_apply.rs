@@ -1478,6 +1478,11 @@ impl ViewportState {
             // mid-getenv, run on every change to the block whether it moved
             // the cursor or only its hide deadline.
             self.cursor_theme = crate::cursor::Theme::named(theme, size, hyprcursor);
+            // Every shape the pointer can be given, at the scales on screen,
+            // loaded here rather than by the first frame that asks for one.
+            // The old theme's cache went with it, so this is the only chance
+            // to keep the loading out of the render path.
+            self.preload_cursors();
             self.appearance
                 .set_cursor(self.cursor_theme.name(), self.cursor_theme.size() as i32);
             // The pointer on screen is still the old image, and the compositor

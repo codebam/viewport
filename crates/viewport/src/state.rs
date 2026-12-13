@@ -4077,6 +4077,10 @@ impl ViewportState {
                 }),
             );
         }
+        // An output that has just been configured — plugged in, woken, or
+        // restored from the file — may be at a scale the shapes were never
+        // loaded for. Before the next frame asks for one.
+        self.preload_cursors();
         self.output_config_replay = was_replay;
         self.output_config = outputs;
     }
@@ -4973,6 +4977,27 @@ impl ViewportState {
             .map(|view| view.id)
     }
 
+    /// Load every shape the pointer can be given, for each output's scale.
+    ///
+    /// [`crate::cursor::Theme::image`] runs in the render path and a miss
+    /// there is a directory walk and a PNG decode on the thread that owes the
+    /// frame. The theme and the outputs are both configuration, so this runs
+    /// at the moments they change — a new theme, an output appearing or
+    /// reshaping — and the frame that first needs a shape finds it loaded.
+    ///
+    /// Deduplicated by scale: two monitors at the same scale are one set of
+    /// shapes, and the load is what this exists to stop paying twice.
+    pub fn preload_cursors(&mut self) {
+        let mut scales: Vec<i32> = self
+            .space
+            .outputs()
+            .map(|output| crate::cursor::render_scale(output.current_scale().fractional_scale()))
+            .collect();
+        scales.sort_unstable();
+        scales.dedup();
+        self.cursor_theme.preload(scales);
+    }
+
     /// An output has changed shape: a new mode, a new scale, or a rotation.
     ///
     /// Two things stop describing the screen the moment that happens, and
@@ -5020,6 +5045,9 @@ impl ViewportState {
         }
         self.needs_render = true;
         self.notify_output_layout();
+        // A new scale draws the pointer at a size the theme has not been asked
+        // for yet, and the frame that first asks would do the loading.
+        self.preload_cursors();
         tracing::info!(
             "{}: reshaped to {:?}",
             output.name(),
