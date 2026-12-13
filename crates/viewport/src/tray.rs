@@ -1103,12 +1103,13 @@ impl Worker {
                     self.menu_event(&id, item, "clicked");
                     // The pointer chose a row, so this menu is over. The shell
                     // took it down itself — which is why it sent no
-                    // `tray.menu.closed` — and the submenus the keyboard left
-                    // open go with it. No root `closed` follows a `clicked`:
-                    // the application knows why the menu ended.
-                    if let Some(index) = self.open_menus.iter().position(|menu| menu.id == id) {
-                        self.close_open_menu(index);
-                    }
+                    // `tray.menu.closed` — so what the application is owed is
+                    // told from here: the levels the keyboard left open
+                    // innermost first, then the root's own `closed`, the same
+                    // pair of events Enter sends. A menu that ends without a
+                    // `closed` leaves an application serving it until
+                    // something else opens one.
+                    self.forget_menu(&id);
                 }
                 Command::MenuKey { id, key, item } => self.menu_key(&id, &key, item),
                 Command::MenuClosed { id } => {
@@ -1576,8 +1577,9 @@ impl Worker {
 
     /// Take one menu out of the record, closing the submenus it left open.
     ///
-    /// The root's own `closed` is left to the caller, because what is told
-    /// depends on why the menu went: a chosen row says `clicked` instead.
+    /// Only the levels are told from here; the root's own `closed` is sent by
+    /// the caller afterwards, so a menu that goes is walked back out before it
+    /// is told it is gone.
     fn close_open_menu(&mut self, index: usize) {
         let mut menu = self.open_menus.remove(index);
         let Some(proxy) = self.menu_proxy(&menu.service, &menu.path) else {
