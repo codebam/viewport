@@ -933,9 +933,13 @@ impl Worker {
         // Everything but a pairing needs to know whether the device is
         // already paired before it can say what to ask; a pairing asks
         // `Paired` off the device itself so that a stale list cannot
-        // trick it into connecting first and pairing never.
+        // trick it into connecting first and pairing never. A read that
+        // fails is refused rather than read as unpaired: `false` here
+        // would expand `connect` into Pair+Trust+Connect — or re-pair an
+        // already-paired device — and that compound can fail where a
+        // plain `Connect` would have worked.
         let paired = if matches!(action, DeviceAction::Pair | DeviceAction::Connect) {
-            device.property::<bool>("Paired").unwrap_or(false)
+            device.property::<bool>("Paired").map_err(complaint)?
         } else {
             false
         };
