@@ -68,6 +68,11 @@ impl ViewportState {
             mimes.clone(),
             crate::clipboard::Owner::History,
         );
+        // The offer serves the entry a picker moved, and the mark that names it
+        // now lives as long as this offer: a copy read back later no longer
+        // retires it (see `Clipboard::record`), so an offer that carries a
+        // different text — one a remote session copied — has to spend it here.
+        self.clipboard.offer_made();
         // And the same news to Xwayland, which holds the X11 selection on this
         // end's behalf. A selection the compositor sets itself goes around
         // `SelectionHandler::new_selection`, so this is the only place that

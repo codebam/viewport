@@ -1034,3 +1034,32 @@ against a real client. Base `e1b95a6d`.
   write-only and non-regular descriptors, invalid text, offset-zero semantics
   and ignored trailing bytes. Fixed in the Smithay fork at `e61b7f7a`; both
   Viewport Smithay pins and the lockfile now name that commit.
+
+- [x] **97. A paste out of the picker served the newest entry instead of the
+  text that was picked.** `Clipboard::record` retired the paste mark (`ours`)
+  on any arriving capture, and a capture is not the event that ends the offer.
+  A client's selection is captured from an idle after `new_selection` and read
+  back on a reader thread, so a capture begun *before* a picker paste lands
+  after it: `take` had just made the picked entry the offer's text and the
+  seat went on advertising the compositor's `Owner::History` offer, but the
+  late capture cleared the mark and `paste_text` fell through to
+  `entries.first()` — the client that pasted got somebody else's text, and a
+  blank capture from before the paste did the same.
+  The mark now lives exactly as long as the offer it belongs to. `offer_made`
+  is called by `offer_clipboard` and spends a mark naming a text the new offer
+  does not carry (a remote session's copy fills the history without a picker,
+  so the offer is the newest entry); `offer_ended` is called by
+  `SelectionHandler::new_selection` — a client's copy, a clipboard manager's,
+  or a client giving the selection up — and by Xwayland's `new_selection`,
+  which sets the seat's selection without going through the Wayland handler.
+  `record` no longer touches the mark: an identical copy while the offer is
+  live is still that offer and is not re-recorded, while a fresh copy of the
+  same text is recorded once the clipboard changes hands, which is the property
+  `FIXES` #18 asked for. Guard tests
+  `clipboard::tests::a_capture_that_lands_after_the_paste_leaves_the_offer_alone`,
+  `a_blank_capture_that_lands_after_the_paste_leaves_the_offer_alone`,
+  `a_replaced_selection_ends_the_paste_mark`,
+  `an_offer_serves_the_newest_entry_when_the_mark_names_an_older_one` and
+  `handlers::selection::tests::a_paste_is_served_the_live_offers_text`: the
+  first two fail on the unmodified logic (`left: None, right: Some("older")` —
+  the offer had nothing of its own left to serve) and pass on the fix.
