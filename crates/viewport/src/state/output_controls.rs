@@ -40,10 +40,16 @@ impl ViewportState {
 
     /// Whether an output's display would accept HDR at all.
     ///
-    /// Read from the connector rather than remembered, because it is a
-    /// property of whatever is plugged in — the answer changes when the cable
-    /// moves. A shell that offers the toggle on a display that cannot take it
-    /// offers a key that does nothing.
+    /// The connector half of the answer is not read here: it was read once
+    /// when the connector was brought up, and lives on the output's `Surface`
+    /// as `hdr_capable` — two full property enumerations per screen is not
+    /// something to repeat for every output in every layout snapshot. It is
+    /// invalidated by a hotplug the only way it can be: the `Surface` goes
+    /// with the cable and the replacement reads the connector again.
+    ///
+    /// What is asked every time is this session's own state, because it is a
+    /// fact about the session rather than the display. A shell that offers the
+    /// toggle on a display that cannot take it offers a key that does nothing.
     pub fn hdr_capable(&self, name: &str) -> bool {
         // Nothing to offer while the pipeline is off: HDR is one of the
         // things it manages, and a toggle that cannot be honoured is a
@@ -67,10 +73,9 @@ impl ViewportState {
                 // second card reports a display that does support HDR as one
                 // that does not — or answers from an unrelated connector that
                 // happens to share the handle.
-                let (id, connector) = udev
+                let (id, surface) = udev
                     .outputs()
-                    .find(|(_, surface)| surface.output.name() == name)
-                    .map(|(id, surface)| (id, surface.connector))?;
+                    .find(|(_, surface)| surface.output.name() == name)?;
                 let gpu = udev.devices.get(id.device)?;
                 // And the renderer on that card: the session has one answer
                 // above, but a second card can have fallen back to GLES while
@@ -78,8 +83,7 @@ impl ViewportState {
                 if !gpu.renderer.colour_managed() {
                     return None;
                 }
-                let device = gpu.manager.device();
-                Some(crate::hdr::capable(device, connector))
+                Some(surface.hdr_capable)
             })
             .unwrap_or(false)
     }
@@ -486,6 +490,27 @@ mod output_control_tests {
         assert!(
             resume.find("self.restore_hdr();") < resume.find("self.render(id);"),
             "the panel has to be put back before the first frame is drawn into it"
+        );
+    }
+
+    /// The connector's answer is cached on its `Surface` (`udev::Surface::
+    /// hdr_capable`), read when the output came up. This function answers from
+    /// the snapshot on every layout change — once per output, twice per
+    /// `notify_output_layout` with one shell — so asking the connector here
+    /// was fifty-six DRM ioctls per screen for a bar's exclusive zone moving.
+    /// A `ViewportState` with a DRM backend cannot be built in a unit test, so
+    /// the wiring is checked against the source, as the frame-barrier and
+    /// auto-HDR guards are.
+    #[test]
+    fn hdr_capability_is_answered_from_the_cached_connector_read() {
+        let body = method_body(include_str!("output_controls.rs"), "pub fn hdr_capable");
+        assert!(
+            body.contains("surface.hdr_capable"),
+            "the answer must come from the Surface's cached connector read"
+        );
+        assert!(
+            !body.contains("crate::hdr::capable"),
+            "the layout snapshot must not enumerate the connector properties again"
         );
     }
 

@@ -109,6 +109,19 @@ pub struct Surface {
     dumped: bool,
     /// Whether this output has been switched into HDR.
     pub hdr: bool,
+    /// Whether this connector would accept HDR at all: a `Colorspace`
+    /// property offering the BT.2020 variant, and an `HDR_OUTPUT_METADATA`.
+    ///
+    /// Read once, when the connector is brought up, rather than every time the
+    /// shell is told the layout. The answer is two full connector property
+    /// enumerations — eighteen properties on each of the outputs this was
+    /// measured on, fifty-six ioctls — and the output snapshot that answers
+    /// `notify_output_layout` asks per output on every call, a bar's exclusive
+    /// zone moving included. Neither property changes while the cable is in: a
+    /// monitor that goes takes its `Surface` with it, and the one built when it
+    /// comes back reads the connector again, so this is cached for exactly as
+    /// long as it is true.
+    pub hdr_capable: bool,
     /// Whether this output's backlight is on. Off means DPMS off — the panel
     /// sleeps — while the output keeps its place in the layout.
     pub powered: bool,
@@ -1674,6 +1687,15 @@ impl ViewportState {
                         &plane_formats,
                     );
 
+                    // Read here, where the connector is the thing being
+                    // brought up, instead of in every layout snapshot: two
+                    // full property enumerations per screen is affordable
+                    // once per hotplug and not once per exclusive-zone
+                    // change. See `Surface::hdr_capable`.
+                    let hdr_capable = crate::hdr::capable(
+                        udev.devices[index].manager.device(),
+                        connector.handle(),
+                    );
                     udev.devices[index].surfaces.insert(
                         crtc,
                         Surface {
@@ -1685,6 +1707,7 @@ impl ViewportState {
                             drawn: false,
                             dumped: false,
                             hdr: false,
+                            hdr_capable,
                             powered: true,
                             tearing: false,
                             tearing_failures: 0,
@@ -3383,6 +3406,39 @@ mod tests {
         assert!(
             body.contains("self.space.map_output(&output, (x, y))"),
             "the remembered y must reach the space, not only the x"
+        );
+    }
+
+    /// The connector's HDR answer is read where the connector is brought up,
+    /// not where the layout is announced. `hdr_capable` answers the shell from
+    /// this cached flag on every layout change, so a `Surface` built without
+    /// it reports every display as unable to take HDR — the toggle quietly
+    /// disappears. `scan_device` is also what runs when a monitor comes back,
+    /// which is what re-reads the connector after the cable moves.
+    #[test]
+    fn the_scan_reads_the_connector_hdr_capability() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let rest = &source[start..];
+        let end = rest
+            .find("fn finish_unplugged(")
+            .expect("the end of scan_device");
+        let body = &rest[..end];
+
+        let read = body
+            .find("crate::hdr::capable(")
+            .expect("the scan has to read the connector's HDR properties");
+        let built = body.find("Surface {").expect("the scan builds the Surface");
+        assert!(
+            read < built,
+            "the capability is read before the Surface is built, so the cached answer is in it"
+        );
+        assert!(
+            body.contains("hdr_capable,"),
+            "the answer has to reach the Surface, not be thrown away"
         );
     }
 
