@@ -741,6 +741,27 @@ impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for RoundedRenderElement
         self.element.underlying_storage(renderer)
     }
 
+    /// The capture a framebuffer effect asks for, forwarded whole — and it has
+    /// to stay whole.
+    ///
+    /// This is not another way of drawing this element. Only an element that
+    /// reports itself a framebuffer effect is ever asked (see
+    /// `is_framebuffer_effect`, which is forwarded too), and in this tree that
+    /// is the blur behind a client's surface (`background_effect.rs`). The
+    /// call blits the frame *under* the element into the effect's own
+    /// offscreen target; the effect then draws its blur out of that target in
+    /// `draw`, once, over the bands above — each band sampling the part of the
+    /// capture underneath itself (`background_effect::captured_source`).
+    ///
+    /// So what the capture has to be is a rectangle that *contains* every
+    /// band, and the tracker offers exactly one rectangle per element per
+    /// frame: it calls `capture_framebuffer` with the element's `src()` and
+    /// `geometry(scale)` and then `draw` once, the split living inside that
+    /// draw. Capturing band by band would not split anything: an effect keeps
+    /// a single captured rectangle and a single texture, so each band's
+    /// capture would overwrite the previous one, and every band but the last
+    /// would then find its rectangle outside the capture and draw no blur at
+    /// all.
     fn capture_framebuffer(
         &self,
         frame: &mut R::Frame<'_, '_>,
@@ -1467,6 +1488,63 @@ mod tests {
                 vec![Rectangle::from_size(piece.dst.size)],
                 "a band is damaged over the whole of itself"
             );
+        }
+    }
+
+    /// The rectangle the tracker captures is one that contains every band, and
+    /// the bands are a proper part of it — which is why the capture cannot be
+    /// issued per band.
+    ///
+    /// Smithay asks a framebuffer effect for its capture once per element per
+    /// frame, with `src()` and `geometry(scale)` (`DamageTracker::render_output`
+    /// in `backend/renderer/damage/mod.rs`), and only then calls `draw`, where
+    /// this element splits into the bands. An effect keeps a single captured
+    /// rectangle and a single texture, so capturing per band would keep only
+    /// the last one and the later draws would find their bands outside it and
+    /// paint no blur at all. The one capture is the whole element, and every
+    /// band falls inside it.
+    #[test]
+    fn the_capture_the_tracker_asks_for_contains_every_band() {
+        let geometry = rect(40, 30, 120, 90);
+        for radius in [0, 1, 2, 4, 8, 12, 16] {
+            let element = rounded(geometry, radius);
+
+            // Exactly what `capture_framebuffer` is handed, and then `draw`.
+            let captured = element.geometry(1.0.into());
+            assert_eq!(captured, geometry);
+
+            let damage = [Rectangle::from_size(geometry.size)];
+            let pieces = element.pieces(element.element.src(), captured, &damage, &[]);
+            assert_eq!(
+                pieces.len(),
+                element.bands.len(),
+                "radius {radius}: every band of a fully damaged window is a piece"
+            );
+            for (band, piece) in element.bands.iter().zip(&pieces) {
+                assert_eq!(piece.dst, *band);
+                assert_eq!(
+                    band.intersection(captured),
+                    Some(*band),
+                    "radius {radius}: {band:?} falls outside the one capture"
+                );
+            }
+
+            // Past a radius that insets a single pixel the bands are smaller
+            // than the rectangle: a capture of the bands is not even the same
+            // rectangle as the one the tracker hands over, and one capture
+            // per band has nowhere to go.
+            if radius >= 4 {
+                let bands: i64 = element
+                    .bands
+                    .iter()
+                    .map(|band| i64::from(band.size.w) * i64::from(band.size.h))
+                    .sum();
+                let whole = i64::from(geometry.size.w) * i64::from(geometry.size.h);
+                assert!(
+                    bands < whole,
+                    "radius {radius}: the bands cover the whole rectangle, so nothing is cut"
+                );
+            }
         }
     }
 
