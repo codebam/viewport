@@ -25,7 +25,9 @@ use pw::spa;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Buffer as _;
 use smithay::reexports::calloop::ping::Ping;
-use smithay::utils::{Physical, Size};
+use smithay::utils::{Physical, Rectangle, Size};
+
+use crate::screencast::damage;
 
 /// How many buffers a stream cycles through.
 ///
@@ -373,9 +375,13 @@ impl Stream {
     /// go out, and composites into it. That is the whole difference between
     /// this and `push` — the shared-memory path pulls a whole screen back
     /// across the bus and then writes it out again, thirty times a second.
+    ///
+    /// `damaged` is what `fill` changed, in the frame's own coordinates, for a
+    /// consumer that repaints by region; see [`Self::push`].
     pub fn with_target<F>(
         &mut self,
         size: Size<i32, Physical>,
+        damaged: &[Rectangle<i32, Physical>],
         loop_: &pw::thread_loop::ThreadLoop,
         fill: F,
     ) where
@@ -445,12 +451,28 @@ impl Stream {
         *chunk.size_mut() = layout.size;
         *chunk.stride_mut() = layout.stride;
         *chunk.offset_mut() = layout.offset;
+
+        write_damage(&buffer, size, damaged);
     }
 
+    /// Hand a frame of pixels to whoever is watching.
+    ///
+    /// `damaged` is the part of the frame that changed since the last one, in
+    /// the frame's own coordinates, and empty when the caller cannot name it.
+    /// It travels beside the pixels rather than instead of them: a consumer
+    /// that reads it repaints only those regions, and one that does not gets
+    /// the whole frame as it always did.
+    ///
+    /// The compositor composites each cast frame afresh, so today every caller
+    /// passes nothing — and a hint of nothing means the whole frame, which is
+    /// exactly what a consumer must assume when it is told nothing at all. The
+    /// regions become real the moment a source can name them; the fallback is
+    /// what keeps a share correct until then.
     pub fn push(
         &mut self,
         pixels: &[u8],
         size: Size<i32, Physical>,
+        damaged: &[Rectangle<i32, Physical>],
         loop_: &pw::thread_loop::ThreadLoop,
     ) {
         self.last = Some(std::time::Instant::now());
@@ -539,8 +561,45 @@ impl Stream {
             *chunk.offset_mut() = 0;
         }
 
+        write_damage(&buffer, size, damaged);
+
         // Handed back by dropping it, which is what the binding does for us.
         drop(buffer);
+    }
+}
+
+/// Put the frame's damage hint in the buffer the consumer is about to read.
+///
+/// The array is the consumer's: it allocated the slot when it agreed the
+/// buffers, sized from the damage meta this stream advertises — see
+/// [`damage_meta`]. A consumer that asked for none has no slot, so there is
+/// nothing to write and nothing to fall back to: it treats the whole frame as
+/// new, which is what the hint would have said anyway.
+fn write_damage(
+    buffer: &pw::buffer::Buffer<'_>,
+    size: Size<i32, Physical>,
+    damaged: &[Rectangle<i32, Physical>],
+) {
+    let Some(meta) = buffer.find_meta::<spa::buffer::meta::MetaVideoDamage>() else {
+        return;
+    };
+    let meta = meta.as_raw();
+    let entry = std::mem::size_of::<spa::sys::spa_meta_region>();
+    // Sized by the consumer, not by this end: a slot too small to hold one
+    // region is one nothing can be said in.
+    if meta.data.is_null() || (meta.size as usize) < entry {
+        return;
+    }
+    let count = meta.size as usize / entry;
+    let entries =
+        std::ptr::slice_from_raw_parts_mut(meta.data.cast::<spa::sys::spa_meta_region>(), count);
+    // SAFETY: `data` and `size` are the damage array PipeWire allocated for
+    // this meta in this buffer, which is this end's to fill while the buffer is
+    // dequeued and which outlives this call — it is freed with the buffer, not
+    // with the stream. `count` whole entries fit inside it by construction, and
+    // each is written exactly once.
+    unsafe {
+        damage::fill(&mut *entries, size, damaged);
     }
 }
 
@@ -920,12 +979,26 @@ impl Pipewire {
                 );
 
                 match buffer_params(size, chosen) {
-                    Ok(params) => {
-                        let Some(pod) = spa::pod::Pod::from_bytes(&params) else {
+                    Ok(described) => {
+                        // The damage slot rides beside the buffers, in the same
+                        // message: it is what sizes the array a consumer reads
+                        // a frame's changed regions out of, and offering it
+                        // after the buffers were agreed would be a slot no
+                        // buffer of this format has.
+                        let mut described = vec![described];
+                        match damage_meta() {
+                            Ok(meta) => described.push(meta),
+                            Err(e) => tracing::warn!("screencast: {e}"),
+                        }
+                        let mut params: Vec<_> = described
+                            .iter()
+                            .filter_map(|bytes| spa::pod::Pod::from_bytes(bytes))
+                            .collect();
+                        if params.len() != described.len() {
                             tracing::warn!("screencast: the buffer parameters are not a pod");
                             return;
-                        };
-                        if let Err(e) = stream.update_params(&mut [pod]) {
+                        }
+                        if let Err(e) = stream.update_params(&mut params) {
                             tracing::warn!("screencast: buffer parameters refused: {e}");
                         } else {
                             tracing::debug!("screencast: buffer parameters published");
@@ -1433,6 +1506,45 @@ fn buffer_params(size: Size<i32, Physical>, dmabuf: Option<Layout>) -> anyhow::R
 
     let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object))
         .map_err(|e| anyhow::anyhow!("describing the stream buffers: {e}"))?;
+    Ok(cursor.into_inner())
+}
+
+/// The damage array a consumer may read a frame's changed regions out of.
+///
+/// Published beside the buffers because it is what sizes the slot inside them:
+/// a consumer that wants the hint asks for a meta of this type and this size,
+/// and finds one in every buffer it imports. One that does not want it is
+/// unaffected — the array is then absent from the buffer, and absent reads as
+/// "all of it changed", which is the meaning that cannot show a stale picture.
+///
+/// The size is the whole array, [`damage::MAX_REGIONS`] entries of one region
+/// each: the consumer allocates that much per buffer, so it is also what this
+/// end may write, and what [`write_damage`] checks before it writes anything.
+fn damage_meta() -> anyhow::Result<Vec<u8>> {
+    use spa::pod::serialize::PodSerializer;
+    use spa::pod::Value;
+
+    let entry = std::mem::size_of::<spa::sys::spa_meta_region>();
+    let size = entry
+        .checked_mul(damage::MAX_REGIONS)
+        .and_then(|bytes| i32::try_from(bytes).ok())
+        .ok_or_else(|| anyhow::anyhow!("a damage array this compositor cannot describe"))?;
+    // Built from the raw keys for the same reason the buffer parameters are:
+    // the binding has names for format properties and not for these.
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoDamage)),
+            ),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_META_size, Value::Int(size)),
+        ],
+    };
+
+    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object))
+        .map_err(|e| anyhow::anyhow!("describing the damage metadata: {e}"))?;
     Ok(cursor.into_inner())
 }
 
