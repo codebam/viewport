@@ -1099,3 +1099,148 @@ fn scaled_popup_confinement_respects_parent_view_scale_and_focus() {
         "unfocusing owning view must clear popup's remembered_confinement"
     );
 }
+
+/// A confinement that is torn down and rebuilt mid-capture still holds the
+/// cursor.
+///
+/// Xwayland's grab mirror is destroyed and rebuilt during a capture, and a
+/// motion that lands in that window resolves to no confinement at all — the
+/// surface under the cursor carries no constraint of its own yet. The last
+/// region a motion did resolve (`remembered_confinement`) is the only thing
+/// standing between that gap and a free move: without it the cursor kept the
+/// delta and crossed onto the next monitor at the output edge
+/// (`FIXES` #57).
+///
+/// The rebuilt surface here is a fresh popup over the cursor: it is a live
+/// surface with no constraint on it, which is what the rebuild window looks
+/// like from the hit test's side. The window itself never moved, so the
+/// memory is still anchored when the motion arrives.
+#[test]
+fn a_rebuilt_confinement_keeps_the_cursor_held_mid_capture() {
+    let mut h = Harness::new("rebuilt-confine");
+    let (id, root_surface, root_xdg, _top, _buf) = h.create_and_map(400, 300, "rb-root");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+
+    root_xdg.set_window_geometry(0, 0, 400, 300);
+    root_surface.commit();
+    h.pump();
+
+    // Window at (100, 500), 400x300, confined to its own (0, 0, 200, 200) box
+    // — screen (100..300, 500..700).
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(100),
+                y: Some(500),
+                width: Some(400),
+                height: Some(300),
+            },
+            scale: None,
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, 200, 200);
+    let _confined = constraints.confine_pointer(
+        &root_surface,
+        &pointer,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    root_surface.commit();
+    h.pump();
+
+    // Park inside the region, then take one step so the constraint activates
+    // and the compositor resolves — and remembers — the region.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id });
+    h.state.inject_pointer(210.0, 610.0);
+    h.pump();
+    h.state.inject_pointer_relative(1.0, 1.0);
+    h.pump();
+    assert!(
+        h.state.remembered_confinement.is_some(),
+        "the constraint was never resolved, so there is nothing to hold"
+    );
+    assert_eq!(
+        h.state.seat.get_pointer().unwrap().current_location(),
+        Point::from((211.0, 611.0)),
+        "the pointer did not land where it was sent"
+    );
+
+    // The rebuild: a fresh surface over the cursor, carrying no constraint of
+    // its own. Its positioner puts it at window-local (110, 110), i.e. screen
+    // (210, 610) — the pointer's own corner.
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(200, 200);
+    pos.set_anchor_rect(100, 100, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let mirror_surface = compositor.create_surface(&qh, ());
+    let mirror_xdg = wm_base.get_xdg_surface(&mirror_surface, &qh, ());
+    let _mirror = mirror_xdg.get_popup(Some(&root_xdg), &pos, &qh, ());
+    mirror_surface.commit();
+    h.pump();
+    let mirror_serial = h.client.configure_serials.pop().expect("popup configure");
+    mirror_xdg.ack_configure(mirror_serial);
+    let mirror_buffer = make_shm_buffer(&shm, &qh, 200, 200, "rb-mirror");
+    mirror_surface.attach(Some(&mirror_buffer), 0, 0);
+    mirror_surface.commit();
+    h.pump();
+
+    // A motion that lands on it resolves to no confinement — this is the
+    // moment `remembered_confinement` exists for. The cursor may not take the
+    // delta: it stays inside the region the client nominated.
+    h.state.inject_pointer_relative(1.0, 1.0);
+    h.pump();
+    assert_eq!(
+        h.state.seat.get_pointer().unwrap().current_location(),
+        Point::from((212.0, 612.0)),
+        "a step inside the region must still be allowed"
+    );
+    // Popup-local (2, 2) for a cursor at screen (212, 612) on a surface whose
+    // top-left is (210, 610): the rebuild surface is what the pointer is on,
+    // not the window it belongs to. Root-local coordinates here would mean
+    // this never reached the rebuild window at all.
+    assert_eq!(
+        h.client.pointer_pos,
+        Some((2.0, 2.0)),
+        "the cursor did not land on the rebuilt surface, so this is not the \
+         rebuild window"
+    );
+
+    // And a push for the next monitor: with no memory this lands at the
+    // output edge, (1919, 1079). The remembered region holds it at its own
+    // far corner instead.
+    h.state.inject_pointer_relative(1500.0, 800.0);
+    h.pump();
+    let loc = h.state.seat.get_pointer().unwrap().current_location();
+    assert_eq!(
+        loc,
+        Point::from((299.0, 699.0)),
+        "the rebuilt confinement let the cursor leave its region: {loc:?}"
+    );
+    assert_eq!(
+        h.client.pointer_pos,
+        Some((89.0, 89.0)),
+        "the client was told the cursor left the region"
+    );
+}
