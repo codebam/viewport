@@ -13,6 +13,12 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- The barrier clock's quiet stretch is now a second of wall time, not sixty
+  ticks. The tick is armed at the fastest output's period, so counting ticks
+  stopped the clock after a quarter of a second of empty rounds on a 240 Hz
+  desk instead of the documented second — the backstop that keeps a
+  commit-timing client from waiting on a compositor that stopped looking
+  expired four times early.
 - A tabbed or stacked workspace root could survive forever in a dynamic
   tiling mode. `shapeOf` compared only direction and children, so when the
   children already matched the wanted arrangement `arrangeWorkspace` skipped

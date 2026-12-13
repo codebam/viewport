@@ -1498,8 +1498,14 @@ pub struct ViewportState {
     /// Calloop registration token for the active extensions inotify source so
     /// changing `extensions.dirs` on config reload can replace the watch cleanly.
     pub extensions_watch_token: Option<smithay::reexports::calloop::RegistrationToken>,
-    /// How many ticks in a row have released nothing.
-    pub barrier_quiet: u32,
+    /// When the barrier clock last released something, for the quiet
+    /// stretch: the clock stops once a full [`Self::QUIET`] of wall time has
+    /// passed here with nothing released. An instant rather than an
+    /// `Instant` of ticks — the tick is armed at the fastest output's
+    /// period, so a tick count would stop the clock after a quarter of a
+    /// second on a 240 Hz desk. `None` until the first release, which the
+    /// first empty round then stamps.
+    pub barrier_quiet_since: Option<std::time::Instant>,
     /// Whether any surface has ever been seen holding fifo or commit-timing
     /// state, which is what makes [`Self::barriers_outstanding`] a constant
     /// answer from then on.
@@ -2306,7 +2312,7 @@ impl ViewportState {
                 Self::extensions_settled,
             ),
             extensions_watch_token: None,
-            barrier_quiet: 0,
+            barrier_quiet_since: None,
             barrier_ever_armed: std::cell::Cell::new(false),
             _security_context_state: security_context_state,
             _xdg_toplevel_icon_manager: xdg_toplevel_icon_manager,

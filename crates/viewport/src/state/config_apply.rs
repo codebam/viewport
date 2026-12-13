@@ -1064,9 +1064,13 @@ impl ViewportState {
         }
     }
 
-    /// How many empty ticks before the barrier clock stops. A second at sixty
-    /// hertz, and a commit starts it again.
-    pub(super) const QUIET: u32 = 60;
+    /// How long the barrier clock may run without releasing anything before
+    /// it stops. A second of wall time, however fast or slow the outputs
+    /// are: the tick is armed at the fastest output's period
+    /// (`frame_interval`), so counting ticks instead would stop the clock
+    /// after a quarter of a second on a 240 Hz desk. A commit starts it
+    /// again.
+    pub(super) const QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 }
 
 /// The keyboard description and repeat settings a config asks for, ready for
