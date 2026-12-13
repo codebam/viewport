@@ -47,7 +47,11 @@ pub struct Ramp {
 /// is refused rather than padded: a ramp that is half zeroes is a black screen,
 /// and a client that miscounted would have no way to tell what happened.
 pub fn split(bytes: &[u8], size: usize) -> Option<Ramp> {
-    if size == 0 || bytes.len() != size * 3 * 2 {
+    // `size` comes from the CRTC, but the multiplication is still checked: a
+    // wrapped length could match a short buffer in a release build, after
+    // which the slicing below reads past it.
+    let wanted = size.checked_mul(3)?.checked_mul(2)?;
+    if size == 0 || bytes.len() != wanted {
         return None;
     }
     let values: Vec<u16> = bytes
@@ -73,10 +77,12 @@ pub fn identity(size: usize) -> Ramp {
             if size <= 1 {
                 u16::MAX
             } else {
-                // Rounded through u64 rather than computed in u16, which would
-                // overflow at the top of the ramp and wrap to black — and
-                // through u32, which wraps the same way past ~65k entries.
-                ((i as u32 * u16::MAX as u32) / (size as u32 - 1)) as u16
+                // Rounded through u128 rather than computed in u16, which
+                // would overflow at the top of the ramp and wrap to black —
+                // and through u32, which wraps the same way past ~65k
+                // entries.
+                let top = u128::from(u16::MAX);
+                ((i as u128 * top) / (size as u128 - 1)) as u16
             }
         })
         .collect();
@@ -162,6 +168,12 @@ impl Ramp {
 /// A ramp with a single live entry anywhere is a curve, however dark, and is
 /// kept.
 pub fn effective_ramp(calibration: Option<&Ramp>, client: Option<&Ramp>, size: usize) -> Ramp {
+    // Degenerate tables are dropped before the match, so every arm below —
+    // composition included — sees only curves that mean something. Left in,
+    // an all-zero client ramp would compose to black over a calibration
+    // instead of falling back to it.
+    let calibration = calibration.filter(|ramp| !ramp.is_degenerate());
+    let client = client.filter(|ramp| !ramp.is_degenerate());
     match (calibration, client) {
         // The client's table is what is being mapped, so the result has the
         // client's length; fitted below if that is not this CRTC's.
