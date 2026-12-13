@@ -1361,8 +1361,22 @@ impl crate::state::ViewportState {
             }
             CaptureRoute::AllowedBinding => {
                 // Evaluate the allowed binding against the live modifiers held
-                // during capture, then restore the pre-capture local modifier
-                // state if capture is still active.
+                // during capture, then put the local modifier state back.
+                //
+                // The binding can end the capture from inside this call: a
+                // `lock` chord runs `lock_with_shell`, which suspends it. Its
+                // teardown only lets go of the keys the capture was holding, so
+                // the restore cannot be conditioned on the capture still being
+                // there — a modifier the capture toggled (Caps Lock, Num Lock)
+                // is in the mask lent to the seat below and nowhere else, and
+                // would otherwise be left in the seat for good.
+                //
+                // What that teardown does clear is every key the seat has down
+                // (`release_held_keys`), which is exactly what a depressed
+                // modifier in the snapshot is: putting one back would depress a
+                // key that is already up, and its physical release is swallowed.
+                // A depressed modifier therefore only goes back if the seat
+                // still has it.
                 let restore = self
                     .input_capture_connections
                     .active
@@ -1375,10 +1389,19 @@ impl crate::state::ViewportState {
                         Some((keyboard, local))
                     });
                 self.process_input_event(event);
-                if self.input_capture_connections.active.is_some() {
-                    if let Some((keyboard, local)) = restore {
-                        keyboard.set_modifier_state(local);
-                    }
+                if let Some((keyboard, local)) = restore {
+                    let now = keyboard.modifier_state();
+                    keyboard.set_modifier_state(ModifiersState {
+                        ctrl: local.ctrl && now.ctrl,
+                        alt: local.alt && now.alt,
+                        shift: local.shift && now.shift,
+                        logo: local.logo && now.logo,
+                        iso_level3_shift: local.iso_level3_shift && now.iso_level3_shift,
+                        iso_level5_shift: local.iso_level5_shift && now.iso_level5_shift,
+                        caps_lock: local.caps_lock,
+                        num_lock: local.num_lock,
+                        serialized: local.serialized,
+                    });
                 }
             }
         }
@@ -2214,6 +2237,14 @@ mod tests {
     const LEFT_ALT: u32 = 56;
     const RIGHT_ALT: u32 = 100;
     const ESCAPE: u32 = 1;
+    /// Caps Lock, the one modifier that stays in the seat once its key is up
+    /// — releasing it cannot undo the toggle a capture made.
+    const CAPS_LOCK: u32 = 58;
+    /// Super: a modifier `release_held_keys` lets go of when a lock ends the
+    /// capture.
+    const SUPER: u32 = 125;
+    /// The key every `allow_input_capture` test chord ends on.
+    const Q: u32 = 16;
 
     /// A key event from a backend the tests invent: the real ones wrap FFI
     /// handles nobody can fabricate, and everything under test reads only the
@@ -2526,6 +2557,149 @@ mod tests {
                 .suppressed_keys
                 .contains(&LEFT_CTRL),
             "a pre-capture release is not the capture's to swallow"
+        );
+    }
+
+    /// A modifier the capture toggled belongs to the capture, not the desk. A
+    /// binding that ends the capture from inside the event — `lock` runs
+    /// `lock_with_shell`, which suspends it synchronously — must still put the
+    /// local snapshot back. The teardown releases the keys the capture held,
+    /// but a lock bit is not undone by releasing its key, so without the
+    /// restore the seat keeps the capture's Caps Lock into the lock screen and
+    /// everything after it.
+    #[test]
+    fn a_lock_binding_ending_capture_restores_the_local_modifiers() {
+        let mut state = test_state();
+        let keyboard = state.seat.get_keyboard().expect("keyboard");
+        for key_state in [KeyState::Pressed, KeyState::Released] {
+            keyboard.input::<(), _>(
+                &mut state,
+                smithay::input::keyboard::Keycode::new(CAPS_LOCK + 8),
+                key_state,
+                SERIAL_COUNTER.next_serial(),
+                smithay::backend::input::InputTime::now(),
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        let local = keyboard.modifier_state();
+        assert!(local.caps_lock, "Caps Lock is on before the capture");
+
+        state.input_capture_connections.active = Some(Active {
+            modifiers: local,
+            ..capture(&test_session())
+        });
+        // The capture takes a Caps Lock press, so its mask holds the toggle
+        // off while the seat's local state is restored to on after each of
+        // them.
+        capture_key(&mut state, CAPS_LOCK, KeyState::Pressed);
+        capture_key(&mut state, CAPS_LOCK, KeyState::Released);
+        assert!(
+            !state
+                .input_capture_connections
+                .active
+                .as_ref()
+                .expect("active")
+                .modifiers
+                .caps_lock,
+            "the capture holds Caps Lock off"
+        );
+        assert!(
+            keyboard.modifier_state().caps_lock,
+            "and the seat still has it on"
+        );
+
+        state.bindings =
+            vec![crate::binding::parse("allow_input_capture+q=lock").expect("binding")];
+        state.process_local_input_event(key_event(Q, KeyState::Pressed));
+
+        assert!(state.locked, "the allowed binding locked the session");
+        assert!(
+            state.input_capture_connections.active.is_none(),
+            "and the lock ended the capture"
+        );
+        assert!(
+            keyboard.modifier_state().caps_lock,
+            "the local snapshot comes back, not the capture's mask"
+        );
+    }
+
+    /// The restore is not conditional on the capture surviving: an allowed
+    /// binding that leaves the session running still has to hand the seat's
+    /// local state back, or the next local keystroke carries the capture's
+    /// modifiers.
+    #[test]
+    fn an_allowed_binding_that_keeps_capture_restores_the_local_modifiers() {
+        let mut state = test_state();
+        let keyboard = state.seat.get_keyboard().expect("keyboard");
+        for key_state in [KeyState::Pressed, KeyState::Released] {
+            keyboard.input::<(), _>(
+                &mut state,
+                smithay::input::keyboard::Keycode::new(CAPS_LOCK + 8),
+                key_state,
+                SERIAL_COUNTER.next_serial(),
+                smithay::backend::input::InputTime::now(),
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        let local = keyboard.modifier_state();
+        state.input_capture_connections.active = Some(Active {
+            modifiers: local,
+            ..capture(&test_session())
+        });
+        capture_key(&mut state, CAPS_LOCK, KeyState::Pressed);
+        capture_key(&mut state, CAPS_LOCK, KeyState::Released);
+        state.bindings =
+            vec![crate::binding::parse("allow_input_capture+q=close").expect("binding")];
+
+        state.process_local_input_event(key_event(Q, KeyState::Pressed));
+
+        assert!(
+            state.input_capture_connections.active.is_some(),
+            "the capture survives the binding it allowed"
+        );
+        assert!(
+            keyboard.modifier_state().caps_lock,
+            "and the seat is back to the local state, not the capture's mask"
+        );
+    }
+
+    /// The other half of the same teardown: a modifier the lock lets go of is
+    /// not brought back by the restore. The snapshot was taken with Super down
+    /// before the capture began, and `release_held_keys` releases every key the
+    /// seat is holding before the capture is suspended. Putting the snapshot
+    /// back whole would leave Super depressed with no key behind it — its
+    /// physical release is absorbed, so it would stay down for good.
+    #[test]
+    fn a_lock_binding_does_not_revive_a_modifier_it_let_go_of() {
+        let mut state = test_state();
+        let keyboard = state.seat.get_keyboard().expect("keyboard");
+        keyboard.input::<(), _>(
+            &mut state,
+            smithay::input::keyboard::Keycode::new(SUPER + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            smithay::backend::input::InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
+        let local = keyboard.modifier_state();
+        assert!(local.logo, "Super is down before the capture");
+
+        state.input_capture_connections.active = Some(Active {
+            modifiers: local,
+            ..capture(&test_session())
+        });
+        state.bindings =
+            vec![crate::binding::parse("allow_input_capture+Mod4+q=lock").expect("binding")];
+        state.process_local_input_event(key_event(Q, KeyState::Pressed));
+
+        assert!(state.locked, "the allowed binding locked the session");
+        assert!(
+            state.input_capture_connections.active.is_none(),
+            "and the lock ended the capture"
+        );
+        assert!(
+            !keyboard.modifier_state().logo,
+            "the lock let go of Super, and the seat stays that way"
         );
     }
 
