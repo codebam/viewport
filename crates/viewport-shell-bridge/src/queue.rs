@@ -148,6 +148,16 @@ impl EventQueue {
         std::mem::take(&mut self.dropped)
     }
 
+    /// How many events have been shed since the last call to
+    /// [`Self::take_dropped`], without resetting the counter.
+    ///
+    /// A drain reports the count when a page takes what is left; a driver
+    /// exiting on an attach exhaustion is the last moment the loss can be
+    /// said, and it must not consume a count another drain may still owe.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
     /// Take the next event in arrival order.
     ///
     /// The delivery primitive: the event leaves the queue, the document is
