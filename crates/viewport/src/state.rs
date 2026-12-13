@@ -3678,30 +3678,13 @@ impl ViewportState {
     /// messages is the ordinary case of that, not a corner.
     pub fn arm_output_revert(&mut self) {
         if self.output_revert.is_none() {
+            // One head's worth of "put it back" is `Head::as_change`, which
+            // carries the head's VRR *policy* rather than the protocol's
+            // boolean: `fullscreen` restored from a bit comes back as `always`.
             let before: Vec<crate::output_management::HeadChange> = self
                 .heads()
                 .into_iter()
-                .map(|head| {
-                    let mode = head.output.current_mode();
-                    crate::output_management::HeadChange {
-                        name: head.output.name(),
-                        enabled: head.enabled,
-                        mode,
-                        // Whether going back would mean programming a modeline
-                        // the connector never offered. It cannot, for a mode
-                        // the connector is driving right now — but the field is
-                        // what `apply_output_configuration` uses to tell a mode
-                        // that may not work from one that is known to, and
-                        // answering it from the list rather than assuming keeps
-                        // the restore honest on a nested backend, where custom
-                        // modes are real.
-                        custom_mode: mode.is_some_and(|mode| !head.output.modes().contains(&mode)),
-                        position: Some(head.position),
-                        transform: Some(head.output.current_transform()),
-                        scale: Some(head.output.current_scale().fractional_scale()),
-                        adaptive_sync: Some(head.adaptive_sync),
-                    }
-                })
+                .map(|head| head.as_change())
                 .collect();
             self.output_revert_prior_touched = Some(self.output_settings_touched.clone());
             self.output_revert = Some(before);
