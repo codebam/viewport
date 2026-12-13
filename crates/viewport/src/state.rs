@@ -744,6 +744,13 @@ pub struct ViewportState {
     pub cursor_hide_armed: bool,
     /// One-shot deadline timer for hiding the pointer when idle.
     pub cursor_hide_timer: crate::timer::DeadlineTimer<Self>,
+    /// One-shot deadline timer for the next frame of an animated cursor.
+    ///
+    /// The theme says how long each frame lasts; this is armed for the frame
+    /// currently on the screen and re-armed by its own expiry, so a spinner
+    /// keeps turning on a desktop where nothing else is drawing. See
+    /// [`Self::arm_cursor_frame`].
+    pub cursor_frame_timer: crate::timer::DeadlineTimer<Self>,
     /// The position the pointer was at when focus last changed via
     /// `follow_mouse`. Used to enforce the distance threshold so small
     /// tremors do not cause focus churn.
@@ -2080,6 +2087,10 @@ impl ViewportState {
             cursor_hide_timer: crate::timer::DeadlineTimer::new(
                 "cursor hide",
                 Self::cursor_hide_tick,
+            ),
+            cursor_frame_timer: crate::timer::DeadlineTimer::new(
+                "cursor frame",
+                Self::cursor_frame_tick,
             ),
             follow_mouse_pos: None,
             follow_mouse: false,
@@ -3565,6 +3576,46 @@ impl ViewportState {
             }
             crate::cursor::Tick::Nothing => {}
         }
+    }
+
+    /// Ask for the frame that replaces an animated cursor's current one.
+    ///
+    /// The theme says how long the frame on screen lasts, and nothing else will
+    /// ask for the next one: a themed cursor is drawn by this compositor, so it
+    /// has no client committing and makes no damage, and on a still desktop the
+    /// desktop simply stopped rendering. A spinner therefore sat frozen until
+    /// some unrelated input forced a frame, and then jumped several frames at
+    /// once. Called from the render path with the delay the timeline gave for
+    /// the frame it just drew.
+    ///
+    /// Never sooner than one refresh: the delay is what the theme asked for,
+    /// but a frame cannot be shown sooner than the screen can present it, and a
+    /// theme with a 1ms delay would otherwise have the compositor build frames
+    /// it throws away.
+    fn arm_cursor_frame(&mut self, next: Option<std::time::Duration>) {
+        let Some(next) = next else {
+            // A still cursor: one frame, or a theme that shipped no timing
+            // data. Nothing is due and nothing should be scheduled.
+            return;
+        };
+        let wait = next.max(self.frame_interval());
+        self.cursor_frame_timer.arm(&self.loop_handle, wait);
+    }
+
+    /// One turn of the cursor animation: draw the frame that has come due.
+    ///
+    /// The image itself is selected in the render path from the time the frame
+    /// is built, so there is no frame counter to keep here — this only has to
+    /// make sure a frame gets built, and the one it builds arms the next
+    /// deadline. A pointer that went away in the meantime draws nothing and
+    /// schedules nothing, which is what stops the animation.
+    fn cursor_frame_tick(&mut self) {
+        if self.cursor_hide.hidden() {
+            return;
+        }
+        self.needs_render = true;
+        self.render_if_needed();
+        let _ = self.display_handle.flush_clients();
     }
 
     /// Snapshot the monitors and start the clock on putting them back.

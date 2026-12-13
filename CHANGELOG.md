@@ -11,6 +11,20 @@ to summarise rather than to duplicate.
 
 ## [Unreleased]
 
+### Fixed
+
+- An animated cursor keeps turning on a desktop where nothing else is drawing.
+  The compositor picks the frame from the theme's own per-frame delays, and
+  every frame it presents asks for the one after it; before this the frame was
+  chosen by the wall clock at whatever moment some unrelated damage forced a
+  frame, so a wait spinner sat on one frame until the pointer moved and then
+  skipped several. A cursor hidden by `cursor.hide_after_ms`, by a key press, by
+  a touch or by the client's own `Hidden` schedules nothing and stops; a theme
+  that ships one frame, or several with no delays between them, is drawn as a
+  still cursor rather than animating at a rate it never asked for. The next
+  frame is never armed sooner than one refreshes the panel, so a theme with a
+  1 ms delay cannot have the compositor building frames it throws away.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added
