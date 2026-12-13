@@ -709,8 +709,15 @@ function settingsToggle(on, onChange) {
 
 /* A row of choices, one of them current. Used for the wallpaper fitting, the
  * scales and the rotations: all three are a handful of named values where a
- * dropdown would hide the options behind a click. */
-function settingsChoice(options, current, onChange) {
+ * dropdown would hide the options behind a click.
+ *
+ * `disabled` draws every button greyed and out of the Tab order and refuses
+ * the click besides: a disabled button is not a guarantee — keyboard
+ * activation and a scripted click reach the handler all the same — so the
+ * handler owes the refusal the drawing already made. Its one user today is
+ * the scale and rotation rows of a display that is switched off; see
+ * settingsDisplays. */
+function settingsChoice(options, current, onChange, disabled = false) {
   const group = document.createElement('span');
   group.className = 'settings-choice';
   for (const [value, label] of options) {
@@ -721,6 +728,10 @@ function settingsChoice(options, current, onChange) {
     button.className = 'settings-option'
       + (isCurrent ? ' active' : '');
     button.textContent = label;
+    button.disabled = disabled;
+    if (disabled) {
+      button.title = 'Turn this display on to change this setting';
+    }
     button.addEventListener('click', (e) => {
       e.stopPropagation?.();
       /* The one already in use is not an edit, and saying so matters more
@@ -729,7 +740,7 @@ function settingsChoice(options, current, onChange) {
          would raise the Keep bar over a change that never happened and hold
          Save off until it lapsed. The compositor no-ops the configure, but
          the panel does not get to ask somebody to confirm a no-op. */
-      if (isCurrent) return;
+      if (disabled || isCurrent) return;
       onChange(value);
     });
     group.append(button);
@@ -1212,7 +1223,20 @@ function settingsDisplays() {
       send({ type: 'output.configure', name, vrr });
     })));
 
-    section.append(settingsRow('Mode', settingsModeSelect(name, output)));
+    /* A display that is off is drawn with its geometry rows shut.
+     *
+     * The compositor maps a head back into the space the moment a mode, a
+     * scale or a rotation is named for it — `output_configure` applies the
+     * geometry and `map_output_at` puts it on screen, revert window and all
+     * (`apply/output.rs`) — so one of these rows used on a switched-off
+     * monitor does not pre-configure a standby screen, it turns the screen
+     * on under somebody who asked for it dark. The rows stay drawn, disabled,
+     * with the value the head carries lit: what the monitor is set to is
+     * still worth seeing, and the way back is the Enabled switch just above,
+     * which is the one control that stays live. */
+    const displayOff = output.info?.enabled === false;
+
+    section.append(settingsRow('Mode', settingsModeSelect(name, output, displayOff)));
 
     section.append(settingsRow('Scale', settingsChoice(
       SETTINGS_SCALES.map((scale) => [scale, `${scale}×`]),
@@ -1221,6 +1245,7 @@ function settingsDisplays() {
         send({ type: 'output.configure', name, scale });
         settingsPending();
       },
+      displayOff,
     )));
 
     const recommended = recommendedOutputScale(output.info);
@@ -1228,8 +1253,13 @@ function settingsDisplays() {
       const useRecommended = document.createElement('button');
       useRecommended.className = 'settings-button';
       useRecommended.textContent = `Use ${recommended}×`;
+      useRecommended.disabled = displayOff;
+      if (displayOff) {
+        useRecommended.title = 'Turn this display on to change this setting';
+      }
       useRecommended.addEventListener('click', (e) => {
         e.stopPropagation?.();
+        if (displayOff) return;
         send({ type: 'output.configure', name, scale: recommended });
         settingsPending();
       });
@@ -1243,13 +1273,14 @@ function settingsDisplays() {
         send({ type: 'output.configure', name, transform });
         settingsPending();
       },
+      displayOff,
     )));
   }
 
   return section;
 }
 
-function settingsModeSelect(name, output) {
+function settingsModeSelect(name, output, disabled = false) {
   const modes = Array.isArray(output.info?.modes) ? output.info.modes : [];
   if (modes.length === 0) {
     const none = document.createElement('span');
@@ -1263,6 +1294,10 @@ function settingsModeSelect(name, output) {
 
   const select = document.createElement('select');
   select.className = 'settings-select';
+  select.disabled = disabled;
+  if (disabled) {
+    select.title = 'Turn this display on to change this setting';
+  }
   for (const mode of modes) {
     const option = document.createElement('option');
     /* The value carries the three numbers rather than an index into the list,
@@ -1277,6 +1312,10 @@ function settingsModeSelect(name, output) {
   select.value = currentModeValue(modes);
   select.addEventListener('change', (e) => {
     e.stopPropagation?.();
+    /* A switched-off display's mode row is drawn shut (see settingsDisplays);
+       the native `disabled` already keeps it out of reach, and this is the
+       same refusal at the handler, for a change event that arrives anyway. */
+    if (disabled) return;
     const [size, refresh] = String(select.value ?? '').split('@');
     const [width, height] = size.split('x');
     const w = Number(width);

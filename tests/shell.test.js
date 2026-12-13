@@ -11671,6 +11671,112 @@ if (mode === 'scrolling') {
   check('and pressing it again with nothing open does nothing at all',
     globalThis.__shell.settingsEl.hidden === true);
 
+  /* A switched-off display's geometry rows stay drawn but shut.
+     *
+     * Naming a mode, a scale or a rotation for a dark head maps it back into
+     * the compositor's space and arms the revert (`apply/output.rs`), so a
+     * live row here would turn a standby monitor on under somebody who asked
+     * for it dark. The Enabled switch above is the way back on, and it alone
+     * stays live; everything geometry-named refuses at the handler too,
+     * because the stub's `click` dispatches straight to the listener and a
+     * real keyboard activation is no better behaved than that promise. */
+  emit({ type: 'output.layout', outputs: [
+    { name: 'DP-1', make: '', model: 'Screen', serial: '',
+      physical_width_mm: 344, physical_height_mm: 194,
+      x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 0, usable_width: 1920, usable_height: 1080,
+      scale: 1, transform: 'normal', enabled: false,
+      modes: [
+        { width: 1920, height: 1080, refresh: 60000,
+          preferred: true, current: true },
+        { width: 1920, height: 1080, refresh: 143998,
+          preferred: false, current: false },
+      ] },
+    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
+      physical_width_mm: 600, physical_height_mm: 340,
+      x: 1920, y: 0, width: 1280, height: 720,
+      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
+      scale: 1, transform: 'normal', enabled: true,
+      modes: [{ width: 1280, height: 720, refresh: 60000,
+        preferred: true, current: true }] },
+  ] });
+  emit({ type: 'shell.command', command: 'settings', args: [] });
+  check('a switched-off display still opens the panel',
+    globalThis.__shell.settingsEl.hidden === false);
+
+  const offSelect = all(dialog(), 'settings-select')[0];
+  check('and its mode row is drawn disabled',
+    offSelect?.disabled === true);
+  check('and says why',
+    offSelect?.title === 'Turn this display on to change this setting');
+  check('and still shows the value the head carries',
+    offSelect?.value === '1920x1080@60000');
+
+  const offScale = controls('Scale')[0]?.children ?? [];
+  check('and its scale row is drawn disabled',
+    offScale.length > 0 && offScale.every((b) => b.disabled === true));
+  check('with the carried scale still marked current',
+    offScale.some((b) => b._classes.has('active') && b.textContent === '1×'));
+
+  const offRotation = controls('Rotation')[0]?.children ?? [];
+  check('and its rotation row is drawn disabled',
+    offRotation.length > 0 && offRotation.every((b) => b.disabled === true));
+
+  const offRecommended = controls('Recommended scale')[0];
+  check('and the recommended-scale button is drawn disabled',
+    offRecommended?.disabled === true);
+
+  before = sent.length;
+  click(offScale.find((b) => b.textContent === '2×'));
+  check('clicking a scale on a dark display sends no configure',
+    !sent.slice(before).some((m) => m.type === 'output.configure'));
+  check('and raises no Keep bar',
+    all(dialog(), 'settings-confirm').length === 0);
+
+  before = sent.length;
+  click(offRotation.find((b) => b.textContent === '90°'));
+  check('clicking a rotation on a dark display sends no configure',
+    !sent.slice(before).some((m) => m.type === 'output.configure'));
+
+  before = sent.length;
+  click(offRecommended);
+  check('the recommended scale on a dark display sends no configure',
+    !sent.slice(before).some((m) => m.type === 'output.configure'));
+
+  before = sent.length;
+  offSelect.value = '1920x1080@143998';
+  (offSelect.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
+  check('changing the mode on a dark display sends no configure',
+    !sent.slice(before).some((m) => m.type === 'output.configure'));
+  check('and leaves Save enabled, because nothing is outstanding',
+    dialog().querySelector('.settings-save')?.disabled === false);
+
+  /* The way back on is the switch, which stays live: it is the one control
+     on a dark display that may name the head. */
+  const enabledSwitch = controls('Enabled')[0];
+  check('and the Enabled switch itself stays live',
+    enabledSwitch?.disabled !== true && enabledSwitch?.textContent === 'Off');
+  before = sent.length;
+  click(enabledSwitch);
+  check('and turning it on sends the power configure for that head',
+    sent.slice(before).some((m) => m.type === 'output.configure' &&
+      m.name === 'DP-1' && m.enabled === true));
+
+  /* That click is a real provisional change, so it arms the Keep question
+     (`settingsPending`) like any other: answer it, or the outstanding bar
+     and the blocked Save would follow the panel into the next block and
+     read as that block's own refusals. Keep is the answer that settles it
+     without needing the compositor to echo a layout. */
+  click(all(dialog(), 'settings-confirm-button')
+    .find((b) => b.textContent === 'Keep'));
+  check('and answering it leaves Save offered again',
+    dialog().querySelector('.settings-save')?.disabled === false);
+
+  /* Escape closes it again, so the teardown and the sections after this one
+     see the panel shut. */
+  (documentListeners.keydown ?? []).forEach((fn) =>
+    fn({ key: 'Escape', preventDefault() {} }));
+
   /* Put the desktop back the way the sections after this one expect it.
      This block replaced the window rules and the monitor's mode list, and a
      config message replaces the rules wholesale.
