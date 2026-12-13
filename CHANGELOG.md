@@ -18,6 +18,17 @@ to summarise rather than to duplicate.
   Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector
   on the other engines) — unlike `VIEWPORT_ALLOW_REMOTE_SHELL`, which has
   always required `1`. The `--inspector` flag is unchanged.
+- A Chromium shell whose attach was exhausted waited for ever. Once the
+  browser had refused `Target.attachToTarget` the bounded number of times
+  (or a dropped reply spent the last attempt, or a failed `install_bridge`
+  write spent the session id on a half-installed bridge), the attach was
+  cleared with nothing left to say so: the announcements that restart the
+  attempt may never come, so the shell sat unattached while its pre-load
+  queue shed past its bound in silence. The session now reports the
+  exhaustion (`attach_exhausted`), and the Chromium driver arms its
+  recovery deadline on it — and on startup, where no pipe loss exists to
+  arm one — so a browser that neither attaches nor exits is exited within
+  the settle window for a fresh shell process, with the shed count named.
 - A not-responding dialog could be answered only by a user, and only by a
   deliberate click or Escape: it had no lifetime, it is drawn over the windows,
   and it holds the keyboard while it is up — so a user who missed it left it

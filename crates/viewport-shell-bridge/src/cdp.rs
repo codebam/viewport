@@ -169,6 +169,21 @@ pub struct CdpSession {
     /// the reply to that ask, so a page announced in the meantime (or an
     /// ordinary `targetCreated`) attaches once, not twice.
     get_targets: Option<GetTargets>,
+    /// Set when the bounded attach has been spent and nothing will ask again.
+    ///
+    /// Two roads lead here and they are the same dead end: `attach_again`
+    /// spent the last of [`ATTACH_ATTEMPTS`] (every refusal, or every dropped
+    /// reply, answered the same way), and an `install_bridge` whose write
+    /// failed after the reply was taken — the session id was spent on a
+    /// half-installed bridge and keeping it would evaluate the desktop into
+    /// a page with no binding. Clearing `attach` alone said nothing: the
+    /// announcements that restart the count may never come, so the shell
+    /// waited for ever while the queue shed past its bound. Drivers read
+    /// [`CdpSession::attach_exhausted`] and arm their recovery deadline on
+    /// it; cleared by a successful install, by a fresh attach, and by
+    /// `handle_disconnect` — a new transport is a new budget, not another
+    /// answer to the spent one.
+    exhausted: bool,
     /// Whether compositor events can be evaluated directly into the page.
     ready: bool,
     /// Compositor events waiting until the shell document is attached and loaded.
@@ -206,6 +221,7 @@ impl CdpSession {
             session: None,
             attach: None,
             get_targets: None,
+            exhausted: false,
             ready: false,
             queued: EventQueue::with_default_limit(),
             pending_reload: false,
@@ -228,6 +244,36 @@ impl CdpSession {
     /// Whether compositor events are being evaluated into a loaded page.
     pub fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    /// Whether the bounded attach is spent and nothing will ask again.
+    ///
+    /// Set when [`ATTACH_ATTEMPTS`] attach requests have been refused or
+    /// their replies dropped, and when an `install_bridge` failed after the
+    /// attach reply was taken. It is the one state the shell can sit in
+    /// for ever otherwise: the attach that installs the bridge is asked
+    /// for only by a page announcement, and a browser that has stopped
+    /// announcing pages — or never announced one this transport — gives
+    /// no further signal while the queue sheds past its bound. Drivers
+    /// arm their recovery deadline on this and exit for a fresh shell
+    /// process, whose compositor connection is its own.
+    ///
+    /// Cleared by a successful install, by a fresh attach, and by
+    /// [`CdpSession::handle_disconnect`]: a new page announcement is a
+    /// fresh budget, and a new transport is a fresh browser to ask.
+    pub fn attach_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// How many queued compositor events have been shed past the bound
+    /// since the last drain reported them.
+    ///
+    /// The count is normally spoken once, when a page finally loads and
+    /// takes what is left. A shell whose attach was exhausted may never
+    /// load, and its deadline exit is the last moment the loss can be
+    /// said — so the driver reads the count there without consuming it.
+    pub fn queued_dropped(&self) -> usize {
+        self.queued.dropped()
     }
 
     /// Forget a transport that has ended, keeping the events that were waiting
@@ -254,6 +300,10 @@ impl CdpSession {
         // comes back is asked again from `Target.targetCreated`.
         self.attach = None;
         self.get_targets = None;
+        // …and so did the spent budget: the next browser is asked afresh,
+        // and an exhaustion carried across it would hand an exiting shell
+        // to a page that had not refused anything yet.
+        self.exhausted = false;
         self.ready = false;
         self.waiting_for_url = true;
         self.doc.guard.forget_url();
@@ -437,7 +487,17 @@ impl CdpSession {
                 return Ok(());
             }
             tracing::info!("attached to the page");
-            self.install_bridge(sink, &id)?;
+            // The session id is stored only once the bridge is in: a write
+            // that fails part-way through `install_bridge` spends the id on
+            // a half-installed page, and keeping it would evaluate the
+            // desktop into a document with no binding. The error still
+            // reaches the caller, and the exhaustion is what lets it arm
+            // recovery instead of waiting for a pipe that may not end.
+            if let Err(error) = self.install_bridge(sink, &id) {
+                self.exhausted = true;
+                return Err(error);
+            }
+            self.exhausted = false;
             self.session = Some(id);
             if self.pending_reload {
                 self.trigger_reload(sink)?;
@@ -559,6 +619,9 @@ impl CdpSession {
             "method": "Target.attachToTarget",
             "params": {"targetId": target, "flatten": true},
         }))?;
+        // A fresh attempt is a fresh budget: the exhaustion a spent attach
+        // left behind belongs to the page that refused, not to this one.
+        self.exhausted = false;
         self.attach = Some(Attach {
             id,
             target: target.to_owned(),
@@ -589,6 +652,12 @@ impl CdpSession {
             return Ok(());
         };
         if attach.attempts >= ATTACH_ATTEMPTS {
+            // Nothing will ask again: the announcements that restart the
+            // count may never come, and a cleared `attach` alone said
+            // nothing. Leave the exhaustion standing for the driver to
+            // arm its recovery deadline on — the queue sheds silently
+            // for the life of the session otherwise.
+            self.exhausted = true;
             tracing::error!(
                 "the browser would not attach to the page in {} tries; there is no document \
                  to evaluate into until it announces a page again",
@@ -1097,6 +1166,13 @@ mod tests {
             session.attach.is_none(),
             "and the session has stopped waiting for a reply"
         );
+        assert!(
+            session.attach_exhausted(),
+            "…but a bounded exhaustion must still be visible to the caller: \
+             nothing else asks for the attach, so the session cannot wait for \
+             an announcement that may never come — the driver arms recovery \
+             on this"
+        );
 
         cdp.sent.clear();
         session
@@ -1107,6 +1183,93 @@ mod tests {
             ["Target.attachToTarget"],
             "a page announcement is another opportunity, not another answer"
         );
+    }
+
+    /// The dropped-reply path takes the same bounded road as a refusal: each
+    /// lost reply re-asks, and the last one leaves the attach exhausted rather
+    /// than merely cleared — a cleared attach says nothing, which is why the
+    /// shell waited for ever while its queue shed.
+    #[test]
+    fn a_dropped_reply_exhausts_the_bounded_attach_too() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session.handle_disconnect();
+        assert!(
+            !session.attach_exhausted(),
+            "a disconnect is not an exhaustion"
+        );
+
+        session
+            .handle_cdp(&mut cdp, &out, page_created("T1"))
+            .expect("page target");
+        for _ in 1..ATTACH_ATTEMPTS {
+            session
+                .handle_dropped_reply(&mut cdp)
+                .expect("the lost reply");
+        }
+        assert_eq!(
+            session.attach.as_ref().map(|attach| attach.attempts),
+            Some(ATTACH_ATTEMPTS),
+            "the last attempt is outstanding"
+        );
+        assert!(!session.attach_exhausted());
+
+        session
+            .handle_dropped_reply(&mut cdp)
+            .expect("the final lost reply");
+        assert!(session.attach.is_none());
+        assert!(
+            session.attach_exhausted(),
+            "a lost reply on the last attempt is the same exhaustion as a refusal"
+        );
+
+        // The budget is per-attached-page, not per-process: a disconnect
+        // clears the exhaustion with the attachment it belonged to.
+        session.handle_disconnect();
+        assert!(!session.attach_exhausted());
+    }
+
+    /// A failed `install_bridge` is the same terminal state as an exhausted
+    /// attach, and it is the one nobody could see: the attach reply was taken
+    /// (`attach` cleared, `session` not yet stored) and a pipe write failed
+    /// part-way through Page.enable / Runtime.addBinding / the shim evaluate.
+    /// The caller gets the error — it always did — but the next transport
+    /// loss is not a failed attempt either, so without a flag the session
+    /// sits cleared with no page and no timer. A FailingCdp sink is the
+    /// failed write.
+    #[test]
+    fn a_failed_install_bridge_leaves_the_attach_exhausted() {
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        // Fail the shim evaluate install_bridge ends on — the only
+        // Runtime.evaluate it sends.
+        let mut failing = FailingCdp::failing_at(1);
+        let error = session
+            .handle_cdp(
+                &mut failing,
+                &out,
+                json!({"id": 1, "result": {"sessionId": "S1"}}),
+            )
+            .expect_err("a failed install is reported to the caller");
+        assert!(format!("{error}").contains("went away"), "{error}");
+        assert_eq!(session.session, None, "the half-installed page is not kept");
+        assert!(session.attach.is_none());
+        assert!(
+            session.attach_exhausted(),
+            "an install the pipe would not take is an attach that will not come back"
+        );
+
+        // Success clears it, and a later failure on the drain road — a
+        // refused evaluate mid-drain — does not set it: that session is
+        // attached and the events requeue.
+        let mut cdp = MockCdp::default();
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("a later attach installs cleanly");
+        assert!(!session.attach_exhausted(), "success clears the exhaustion");
     }
 
     /// A reply the transport dropped never reaches the session, so the attach

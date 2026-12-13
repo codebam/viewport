@@ -95,6 +95,17 @@ const RECONNECT_CAP: Duration = Duration::from_secs(8);
 /// which is the slowest thing being waited for.
 const RECONNECT_SETTLE: Duration = Duration::from_secs(15);
 
+/// How long recovery has after the session reports its attach exhausted.
+///
+/// The browser is still there — it refused every `Target.attachToTarget`, or
+/// its reply cost the bridge its install — and the announcements that would
+/// restart the attempt may never come, so the session cannot wait for
+/// another. The same settle window as a restarted browser gets: long enough
+/// for a page announcement that is genuinely on its way, bounded enough that
+/// the queue's silent shedding ends with an exit the compositor can answer
+/// with a fresh shell process on a connection of its own.
+const ATTACH_SETTLE: Duration = Duration::from_secs(15);
+
 /// Where the browser is.
 fn chromium_binary() -> String {
     std::env::var("VIEWPORT_CHROMIUM_BIN").unwrap_or_else(|_| "chromium".to_owned())
@@ -244,10 +255,21 @@ struct Shell<'a> {
     /// browser that cannot take this process's compositor connection over; see
     /// `lost`.
     restart_pending: bool,
-    /// When a browser this process started has to have shown a page by, if one
+    /// When a browser this process [started has to have shown a page by][deadline], if one
     /// is on its way. A browser that neither attaches nor exits reports
     /// nothing at all, so the main loop waits on this instead of on the
     /// channel alone; see [`RECONNECT_SETTLE`].
+    ///
+    /// Two things arm it: the restart path, when this process brought a
+    /// browser back after a pipe loss, and `attach_exhausted` on the
+    /// session — the browser refused every attach, or its reply cost the
+    /// bridge its install, and the announcements that restart the count
+    /// may never come. The first startup arm covers the same shape
+    /// before any loss: a browser that starts and neither attaches nor
+    /// exits reports nothing, and at startup there is no `Lost` to arm
+    /// the deadline on.
+    ///
+    /// [deadline]: Shell::has_to_show_a_page_by
     restart_deadline: Option<Instant>,
     /// Set by the reader when frame bookkeeping was dropped under load.
     stale: Arc<AtomicBool>,
@@ -276,6 +298,12 @@ impl Shell<'_> {
         // asked to announce its targets, and the attach that follows is what
         // installs the bridge.
         self.session.start(&mut self.browser)?;
+        // The first browser is a browser this process started too, and it is
+        // owed the same settle window as a restarted one: one that starts and
+        // neither attaches nor exits reports nothing at all, and at startup
+        // there is no pipe loss to arm the deadline on. Fifteen seconds is
+        // several times a cold page load (see `RECONNECT_SETTLE`).
+        self.restart_deadline = Some(Instant::now() + RECONNECT_SETTLE);
 
         loop {
             let event = match self.restart_deadline {
@@ -286,10 +314,22 @@ impl Shell<'_> {
                     match self.rx.recv_timeout(left) {
                         Ok(event) => event,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let dropped = self.session.queued_dropped();
+                            let shed = if dropped > 0 {
+                                format!(", after shedding {dropped} queued compositor event(s)")
+                            } else {
+                                String::new()
+                            };
                             return Err(anyhow!(
                                 "the browser this process started has not shown a page within \
-                                 {RECONNECT_SETTLE:?} and has not exited; the compositor starts \
-                                 a new shell process"
+                                 {:?}{shed} {} and has not exited; the compositor starts a \
+                                 new shell process",
+                                self.has_to_show_a_page_by(deadline),
+                                if self.session.attach_exhausted() {
+                                    "— the browser exhausted its attach attempts"
+                                } else {
+                                    ""
+                                },
                             ));
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -332,7 +372,39 @@ impl Shell<'_> {
                 self.backoff.reset();
                 self.restart_pending = false;
                 self.restart_deadline = None;
+            } else if self.session.attach_exhausted()
+                && self
+                    .restart_deadline
+                    .is_none_or(|deadline| deadline <= Instant::now())
+            {
+                // The browser refused every attach, or its reply cost the
+                // bridge its install, and nothing will ask again on its
+                // own: the announcements that restart the count may never
+                // come, so this is the last signal there will be. Arm the
+                // recovery deadline — a page announcement genuinely on its
+                // way still has its window, and when it lapses the exit
+                // below hands the shell to the compositor for a fresh
+                // process, instead of waiting for ever while the queue
+                // sheds. A deadline already armed (the restart window, the
+                // startup window) is kept, not extended past itself.
+                self.restart_deadline = Some(Instant::now() + ATTACH_SETTLE);
             }
+        }
+    }
+
+    /// The wait a deadline was armed with, for the exit that names it.
+    ///
+    /// `Instant` carries no memory of the `Duration` it was set with, and
+    /// the exit line has always named that duration. The two arming
+    /// windows are the same fifteen seconds by design
+    /// ([`RECONNECT_SETTLE`] and [`ATTACH_SETTLE`] are the same value),
+    /// so an attach exhaustion reads within it rather than inventing one.
+    fn has_to_show_a_page_by(&self, deadline: Instant) -> Duration {
+        let _ = deadline;
+        if self.session.attach_exhausted() {
+            ATTACH_SETTLE
+        } else {
+            RECONNECT_SETTLE
         }
     }
 
