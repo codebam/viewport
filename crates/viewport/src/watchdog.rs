@@ -168,6 +168,23 @@ impl Watchdog {
 }
 
 #[cfg(test)]
+impl Watchdog {
+    /// The deadline the live arming carries, if the shell still owes
+    /// something.
+    ///
+    /// Test-only: the event loop gets this from [`Watchdog::arm`] and never
+    /// reads it back. A test needs it to hand a deadline to the fire path
+    /// without waiting out [`TIMEOUT`], which is the only way to pin what a
+    /// lock screen does to an arming.
+    pub fn pending(&self) -> Option<u64> {
+        if self.shutting_down || self.waiting.is_empty() {
+            return None;
+        }
+        Some(self.epoch)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
