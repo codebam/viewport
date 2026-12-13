@@ -14127,6 +14127,27 @@ if (mode !== 'scrolling') {
     check('a window going takes its dialog with it', anrEl.hidden === true);
   }
 
+  /* A dialog can now come down with no user action at all: the compositor
+   * answers an unanswered one as "wait" once its grace is up
+   * (crates/viewport/src/anr.rs, ANR_GRACE). It holds the keyboard while it is
+   * up, so an eased dialog that forgot to hand it back would swallow every key
+   * meant for the window underneath — the opposite of what easing it is for. */
+  {
+    emit({ type: 'view.added', id: 101, title: 'Behind', app_id: 'behind',
+      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 800, height: 600 });
+    emit({ type: 'view.focused', id: 101 });
+    emit({ type: 'view.anr', id: 100, app_id: 'stuck', title: 'Stuck' });
+    check('the dialog holds the keyboard it took', anrEl.hidden === false);
+    const easedFrom = sent.length;
+    emit({ type: 'view.anr_resolved', id: 100 });
+    check('a dialog the compositor eased takes itself down',
+      anrEl.hidden === true);
+    check('and hands the keyboard back to the window it took it from',
+      sent.slice(easedFrom).some((m) => m.type === 'view.focus' && m.id === 101));
+    emit({ type: 'view.removed', id: 101 });
+  }
+
   /* One relayout per frame while a hand is down, and the two ways that ends.
    *
    * Driven through gestureRelayout directly rather than through a drag: which

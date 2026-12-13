@@ -1769,9 +1769,16 @@ within five seconds is flagged, and the shell draws a dialog over the windows
 asking whether to **Wait** or **Force Quit**. Wait leaves the window be and
 asks again on a later round if it stays quiet; Force Quit disconnects the
 client with the protocol's unresponsive error. A window that answers its ping
-again takes the dialog down on its own. Only xdg windows are pinged — an X11
-window has no such ping, so it is left alone. Set `false` to leave a quiet
-window untouched.
+again takes the dialog down on its own, however late the answer is — the ping
+it never replied to stays pending at the client.
+
+A dialog nobody answers is resolved as **Wait** ten seconds after it went up:
+the compositor takes it down and asks the window again. Silence is never read
+as Force Quit, so a client that stalled under load — for longer than the five
+seconds, as a browser's main thread can — comes back to its window instead of
+being disconnected over a card the user did not get to. Only xdg windows are
+pinged — an X11 window has no such ping, so it is left alone. Set `false` to
+leave a quiet window untouched.
 
 ## Window opacity
 

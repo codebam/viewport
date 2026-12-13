@@ -530,9 +530,10 @@ pub struct ViewportState {
     /// Mapped xdg windows waiting on a pong, by view id, with the time the
     /// ping went out. A pong overdue past the deadline is flagged.
     pub anr_pending: std::collections::HashMap<u32, std::time::Instant>,
-    /// Windows the shell has been told are not responding, by view id, until
-    /// they pong again or the dialog is answered.
-    pub anr_flagged: std::collections::HashSet<u32>,
+    /// Windows the shell has been told are not responding, by view id, with
+    /// the time its dialog went up: unanswered past the grace it is resolved
+    /// as "wait", and its pong clears it early. See `crate::anr`.
+    pub anr_flagged: std::collections::HashMap<u32, std::time::Instant>,
     /// Per-window opacity fades (fadeDim) and popup arrival fades (fadePopups).
     pub fades: crate::fade::FadeTracker,
     /// Per-compositor-instance input suppression, web-key, and scroll cache bookkeeping.
@@ -2047,7 +2048,7 @@ impl ViewportState {
             current_input_device: None,
             anr_enabled: true,
             anr_pending: std::collections::HashMap::new(),
-            anr_flagged: std::collections::HashSet::new(),
+            anr_flagged: std::collections::HashMap::new(),
             fades: crate::fade::FadeTracker::default(),
             input_bookkeeping: crate::input::InputBookkeeping::default(),
             long_press_pending: std::collections::HashMap::new(),
