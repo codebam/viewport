@@ -1101,6 +1101,69 @@ impl ViewportState {
             .any(|shell| matches!(shell.child.try_wait(), Ok(None)))
     }
 
+    /// Notice a page that is still running but has lost its control
+    /// connection, and bring it back.
+    ///
+    /// The poll [`Self::check_client_shell`] does covers a process that
+    /// exited. It does not cover the other way a shell goes away: the process
+    /// stays up, keeps its surface, keeps painting — and the socket it talks
+    /// to this compositor over is closed. That happens for real, from this
+    /// side: `ipc.rs` kills a connection that stops taking what is sent to it,
+    /// and a shell that cannot read cannot be told to draw a lock screen,
+    /// cannot say it has, and cannot deliver a password to PAM.
+    ///
+    /// While a session is locked with a lock screen this compositor drew
+    /// through that page, that is the fall-through this whole path exists to
+    /// prevent, so the page stops being the lock screen (`lock_shell_gone`)
+    /// and is restarted. The restart is the ordinary one — this tick's death
+    /// scan, or the next one, sees the exit, counts it against the page's
+    /// budget and starts a new process, which connects and asks for the
+    /// session (and so for a lock screen) on its own. `crate::lock::stray_shell`
+    /// is the decision, including why nothing else counts.
+    ///
+    /// A connection `ipc.rs` has killed but not yet reaped still answers
+    /// `client_for_pid`, and `Ipc::housekeep` runs after this tick — so the
+    /// answer can be one second stale. That is the tick the screen goes black
+    /// on, not a lock that lets go: nothing here releases the session.
+    fn check_shell_connections(&mut self) {
+        let drawn = self.lock_shell_drawn.is_some();
+        let Some(at) = self.shell_clients.iter().position(|shell| {
+            let connected = shell
+                .pid()
+                .is_some_and(|pid| self.ipc.client_for_pid(pid).is_some());
+            matches!(
+                crate::lock::stray_shell(
+                    self.locked,
+                    self.lock_owned_by_shell,
+                    shell.desktop,
+                    drawn,
+                    connected,
+                ),
+                crate::lock::Stray::Restart
+            )
+        }) else {
+            return;
+        };
+
+        // Withdrawn before the process is signalled, so the frames it paints
+        // while it is being brought down are not accepted as a lock screen:
+        // the renderer reads the same flag this clears.
+        self.lock_shell_gone("its control connection dropped");
+        if let Some(pid) = self.shell_clients[at].pid() {
+            tracing::error!(
+                "shell {at}: its control connection is gone but the process is \
+                 still up; restarting it — a page nothing can talk to cannot \
+                 draw a lock screen or unlock the session"
+            );
+            // SAFETY: a plain `kill(2)` on a pid this process owns and has not
+            // yet reaped, so the pid cannot have been reused. SIGTERM and not
+            // SIGKILL: a page that can still save something deserves the
+            // chance, and one that ignores it stays black rather than being
+            // given a frame it does not deserve. See `stop_client_shells`.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+
     /// Notice the shell process dying, and start it again.
     ///
     /// Polled rather than driven by `SIGCHLD`: the compositor has no signal
@@ -1111,6 +1174,12 @@ impl ViewportState {
         // where they died, because this tick cannot block and that path runs
         // on the event loop. See `REAPING`.
         reap_killed_shells();
+
+        // Before the death scan, because a page that has not exited can be
+        // just as gone: a shell whose control connection was closed is one
+        // nothing can be said to, and it is the connection that carries the
+        // lock screen both ways.
+        self.check_shell_connections();
 
         // One at a time. Both pages dying in the same second is a real case —
         // a GPU reset takes every process using it — and restarting them one
@@ -1145,7 +1214,15 @@ impl ViewportState {
         // compositor stops drawing it and shows black until whatever comes
         // back has drawn a real one. The session stays locked throughout —
         // killing the shell is not a way past the lock.
-        self.forget_lock_screen();
+        //
+        // Only for the desktop page. The built-in lock screen is one buffer
+        // across the whole layout, drawn by the page that runs the desktop, and
+        // a `--url` page on another monitor crashing is not a page the lock
+        // screen was drawn by — withdrawing on its death blacked a locked desk
+        // that nothing was going to ask to draw again.
+        if desktop {
+            self.lock_shell_gone(&format!("shell {at} exited with {status}"));
+        }
         self.shell_clients.remove(at);
         // The answers this shell gave are no longer worth anything: it is not
         // here to re-resolve a window whose identity changes. Fall back to the
@@ -1487,11 +1564,16 @@ impl ViewportState {
             return false;
         };
         tracing::info!("shell {at}: its toplevel went away");
+        let desktop = self.shell_clients[at].desktop;
         // Nothing of it is on screen any more, so nothing of it is a lock
         // screen any more. The session stays locked; see `forget_lock_screen`.
-        self.forget_lock_screen();
+        // Only the desktop page's toplevel is the lock screen's: the buffer is
+        // one across the whole layout and the page that draws the desktop is
+        // the page that draws it.
+        if desktop {
+            self.lock_shell_gone("its toplevel went away");
+        }
         let shell = &mut self.shell_clients[at];
-        let desktop = shell.desktop;
         shell.toplevel = None;
         shell.configured = None;
         shell.owned = None;
@@ -1830,6 +1912,77 @@ mod tests {
         assert!(shell_covers_output(right, right));
         assert!(!shell_covers_output(left, right));
         assert!(!shell_covers_output(right, left));
+    }
+
+    /// A shell that goes away takes the lock screen with it, and only the
+    /// desktop page's going away is the lock screen's going.
+    ///
+    /// Three paths stop being the page on screen — the process exiting, its
+    /// toplevel going, its control connection dropping — and every one of them
+    /// has to withdraw through `lock_shell_gone` rather than touch the lock
+    /// itself. The connection one is the easiest to lose: nothing kills a
+    /// process that is still painting, so the tick has to ask.
+    #[test]
+    fn every_way_a_shell_goes_away_withdraws_the_lock_screen() {
+        let source = include_str!("shell_client.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        // The death scan: gated on the desktop page, and through the one path.
+        let death = source
+            .find("pub fn check_client_shell(")
+            .expect("check_client_shell");
+        let death_body = &source[death..];
+        let death_body = &death_body[..death_body
+            .find("pub fn start_due_shells(")
+            .expect("the end of check_client_shell")];
+        assert!(
+            death_body
+                .contains("self.lock_shell_gone(&format!(\"shell {at} exited with {status}\"))"),
+            "a dead page must withdraw the lock screen through the one path"
+        );
+        assert!(
+            !death_body.contains("self.forget_lock_screen();"),
+            "and not withdraw a lock screen a page-only shell never drew"
+        );
+
+        // The toplevel going, the same way.
+        let toplevel = source
+            .find("pub fn shell_toplevel_destroyed(")
+            .expect("shell_toplevel_destroyed");
+        let toplevel_body = &source[toplevel..];
+        let toplevel_body = &toplevel_body[..toplevel_body
+            .find("\n}\n")
+            .expect("the end of shell_toplevel_destroyed")];
+        assert!(
+            toplevel_body.contains("if desktop {")
+                && toplevel_body.contains("self.lock_shell_gone(\"its toplevel went away\");"),
+            "a page whose toplevel went must withdraw through the one path"
+        );
+
+        // The connection being asked, on the tick that runs the death scan.
+        assert!(
+            death_body.contains("self.check_shell_connections();"),
+            "the one-second tick must ask whether the shell can still be talked to"
+        );
+        let stray = source
+            .find("fn check_shell_connections(")
+            .expect("check_shell_connections");
+        let stray_body = &source[stray..];
+        let stray_body = &stray_body[..stray_body
+            .find("pub fn check_client_shell(")
+            .expect("the end of check_shell_connections")];
+        assert!(
+            stray_body.contains("crate::lock::stray_shell("),
+            "and ask the rule rather than deciding again here"
+        );
+        assert!(
+            stray_body.contains("self.lock_shell_gone("),
+            "a page that cannot be talked to stops being the lock screen"
+        );
+        assert!(
+            stray_body.contains("libc::kill(pid, libc::SIGTERM)"),
+            "and is brought back, rather than left up and unusable"
+        );
     }
 
     #[test]

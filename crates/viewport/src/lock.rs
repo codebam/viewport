@@ -84,6 +84,50 @@ impl Mode {
     }
 }
 
+/// What to do about a page that has lost its control connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stray {
+    /// Nothing: either the page is still connected, or it is not the page that
+    /// draws this compositor's lock screen.
+    Leave,
+    /// Withdraw what it drew and bring the page back.
+    Restart,
+}
+
+/// Whether a page that has lost its control connection has to be restarted.
+///
+/// The socket is the only half of the built-in lock screen this compositor can
+/// observe. It is how a page is told to draw one, how it says it has, and how a
+/// password gets to PAM. A page that keeps painting without it is a page whose
+/// next frames are whatever it likes — and the gate that decides whether to put
+/// a locked session on screen (`lock_screen_is_drawing`) would go on accepting
+/// them, because the last thing that page is known to have said was that it had
+/// drawn a lock screen. That is the fall-through-to-the-desktop this exists to
+/// stop, and the reason the answer is "restart" rather than "carry on": a page
+/// nobody can talk to cannot be asked to draw again, and cannot unlock.
+///
+/// Everything the decision rests on is a fact about *which* page this is:
+///
+/// * Only the desktop page draws the built-in lock screen, so a `--url` page on
+///   another monitor has no connection of the lock's to lose.
+/// * Only a lock this compositor owns is drawn out of a shell's buffer; an
+///   `ext-session-lock-v1` locker has surfaces of its own.
+/// * `drawn` is the proof the page was connected once — `session.lock.drawn`
+///   can only have arrived down that socket. A page that never said it had
+///   drawn is already black, and restarting it would tell nobody anything new.
+pub fn stray_shell(
+    locked: bool,
+    lock_owned_by_shell: bool,
+    desktop: bool,
+    drawn: bool,
+    connected: bool,
+) -> Stray {
+    if !desktop || !(locked && lock_owned_by_shell) || !drawn || connected {
+        return Stray::Leave;
+    }
+    Stray::Restart
+}
+
 /// One password, and which lock it was typed at.
 pub struct Attempt {
     pub generation: u64,
@@ -558,6 +602,49 @@ mod tests {
     fn an_empty_lock_command_is_not_a_locker() {
         assert_eq!(Mode::from_command(Some("")), Mode::BuiltIn);
         assert_eq!(Mode::from_command(Some("   ")), Mode::BuiltIn);
+    }
+
+    /// A lock screen whose page loses its control socket is withdrawn and the
+    /// page brought back — and the lock is never released by any of it.
+    ///
+    /// The sequence is the one a disconnect produces, replayed from the state
+    /// the compositor holds: the desktop page is up, it has drawn the lock
+    /// screen it was asked for, and then the socket goes. Killing the page is
+    /// the way past a lock screen, so a page that cannot be told anything and
+    /// cannot ask PAM for a verdict must not go on being drawn as one.
+    #[test]
+    fn a_page_that_loses_its_socket_stops_being_the_lock_screen() {
+        // Connected, drawn, under a lock this compositor owns: nothing to do.
+        assert_eq!(stray_shell(true, true, true, true, true), Stray::Leave);
+
+        // The connection drops. Whatever it paints now is not known to be a
+        // lock screen, and it cannot say so either.
+        assert_eq!(
+            stray_shell(true, true, true, true, false),
+            Stray::Restart,
+            "a disconnected page must be withdrawn and restarted"
+        );
+
+        // Withdrawn and restarted: `drawn` is cleared, so the next tick does
+        // not kill the replacement before it has had a chance to draw.
+        assert_eq!(stray_shell(true, true, true, false, false), Stray::Leave);
+    }
+
+    /// Nothing but the page that draws this compositor's lock screen is the
+    /// subject of that decision.
+    #[test]
+    fn only_the_desktop_page_of_an_owned_lock_is_restarted() {
+        // A page-only shell on another monitor: the lock screen is not drawn
+        // out of its buffer, and restarting it would withdraw nothing.
+        assert_eq!(stray_shell(true, true, false, true, false), Stray::Leave);
+        // An `ext-session-lock-v1` locker holds the session; the shell is not
+        // the lock screen and is not this compositor's to restart over one.
+        assert_eq!(stray_shell(true, false, true, true, false), Stray::Leave);
+        // Unlocked: a page that has lost its socket is a fault, but it is not
+        // a lock screen that has to fail closed, and restarting on it would be
+        // a new policy rather than this one.
+        assert_eq!(stray_shell(false, true, true, true, false), Stray::Leave);
+        assert_eq!(stray_shell(false, false, true, true, false), Stray::Leave);
     }
 
     /// A password must not be printable by accident.
