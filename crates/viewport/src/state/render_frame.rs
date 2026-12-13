@@ -797,7 +797,7 @@ impl ViewportState {
             }
         }
 
-        let cursor = self.cursor_for(output, output_geometry, scale);
+        let (cursor, cursor_deadline) = self.cursor_for(output, output_geometry, scale);
 
         // Whichever backend painted it: a DMA-BUF, a rectangle in the layout
         // and a damage bag, which is all the element below needs. It does not
@@ -999,6 +999,7 @@ impl ViewportState {
             background,
             overlay,
             cursor,
+            cursor_deadline,
             // The magnified region, on the output the pointer is on and no
             // other. `output_geometry` rather than the output's own mode: the
             // magnifier works in the layout's logical coordinates, which is
@@ -1032,12 +1033,17 @@ impl ViewportState {
     }
 
     /// The pointer image for an output, resolved but not imported.
+    ///
+    /// The second half is the deadline for the frame after this one when the
+    /// image is animated: resolved here because this is where the theme's
+    /// timeline is read, but returned rather than armed, because building a
+    /// frame is not presenting it — a screencopy builds the same frame.
     fn cursor_for(
         &mut self,
         output: &Output,
         output_geometry: Rectangle<i32, Logical>,
         scale: f64,
-    ) -> crate::render::Cursor {
+    ) -> (crate::render::Cursor, Option<std::time::Duration>) {
         use smithay::input::pointer::CursorImageStatus;
 
         let _ = output;
@@ -1046,14 +1052,14 @@ impl ViewportState {
         // pointer being on the screen at all — a text field's I-beam parked
         // over a film is the same thing it is there to remove.
         if self.cursor_hide.hidden() {
-            return crate::render::Cursor::Hidden;
+            return (crate::render::Cursor::Hidden, None);
         }
         let Some(pointer) = self.seat.get_pointer() else {
-            return crate::render::Cursor::Hidden;
+            return (crate::render::Cursor::Hidden, None);
         };
         let at = pointer.current_location();
         if !output_geometry.to_f64().contains(at) {
-            return crate::render::Cursor::Hidden;
+            return (crate::render::Cursor::Hidden, None);
         }
         let local = (at - output_geometry.loc.to_f64()).to_physical(scale);
 
@@ -1063,7 +1069,7 @@ impl ViewportState {
         ));
 
         match status {
-            CursorImageStatus::Hidden => crate::render::Cursor::Hidden,
+            CursorImageStatus::Hidden => (crate::render::Cursor::Hidden, None),
             CursorImageStatus::Surface(surface) => {
                 let hotspot = smithay::wayland::compositor::with_states(&surface, |states| {
                     states
@@ -1080,7 +1086,8 @@ impl ViewportState {
                 // `build` subtracts the hotspot — so this carries the pointer
                 // position folded in.
                 let at = local.to_i32_round();
-                crate::render::Cursor::Surface(surface, cursor_surface_offset(hotspot, scale, at))
+                let offset = cursor_surface_offset(hotspot, scale, at);
+                (crate::render::Cursor::Surface(surface, offset), None)
             }
             CursorImageStatus::Named(shape) => {
                 let millis = self.start_time.elapsed().as_millis() as u64;
@@ -1090,21 +1097,25 @@ impl ViewportState {
                     millis,
                 ) {
                     Some(step) => {
-                        // Ask for the frame that replaces this one. A themed
-                        // cursor is the only thing on the desktop that changes
-                        // with nothing behind it — a spinner has no client
-                        // committing and no damage to draw it — so the
-                        // compositor has to be the one keeping time. Nothing
-                        // is armed for a still cursor, or for one that is
-                        // about to be hidden.
-                        self.arm_cursor_frame(step.next);
+                        // The frame that replaces this one is asked for by
+                        // whoever presents it, from the deadline handed back
+                        // here. A themed cursor is the only thing on the
+                        // desktop that changes with nothing behind it — a
+                        // spinner has no client committing and no damage to
+                        // draw it — so the compositor has to be the one
+                        // keeping time. Nothing is due for a still cursor, or
+                        // for one that is about to be hidden.
                         let image = step.image;
                         let at: Point<i32, Physical> = local.to_i32_round();
                         let at = Point::from((
                             at.x.saturating_sub(image.hotspot.x),
                             at.y.saturating_sub(image.hotspot.y),
                         ));
-                        crate::render::Cursor::Image(image, at)
+                        (
+                            crate::render::Cursor::Image(image, at),
+                            // The deadline the presenting backend arms.
+                            step.next,
+                        )
                     }
                     None => {
                         if !self.cursor_warned {
@@ -1114,7 +1125,7 @@ impl ViewportState {
                                 shape.name()
                             );
                         }
-                        crate::render::Cursor::Hidden
+                        (crate::render::Cursor::Hidden, None)
                     }
                 }
             }
