@@ -382,12 +382,20 @@ fn main() -> Result<()> {
         .build();
 
     let failure: Rc<std::cell::RefCell<Option<anyhow::Error>>> = Rc::new(Default::default());
+    // The supervisor exit status (87/88) the web-process handler asked to
+    // leave with. GLib's `quit` carries no status of its own — `g_application_run`
+    // returns 0 however the loop was left — so the handler stashes the code
+    // here, quits through the application so GTK and WebKit tear down in
+    // order, and `main` applies it once the loop has unwound. Exiting from
+    // inside the signal handler instead would skip that teardown entirely.
+    let exit_code: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
 
     {
         let options = options.clone();
         let failure = failure.clone();
+        let exit_code = exit_code.clone();
         app.connect_activate(move |app| {
-            if let Err(e) = activate(app, &options) {
+            if let Err(e) = activate(app, &options, &exit_code) {
                 *failure.borrow_mut() = Some(e);
                 app.quit();
             }
@@ -399,13 +407,26 @@ fn main() -> Result<()> {
     if let Some(e) = failure.borrow_mut().take() {
         return Err(e);
     }
+    // The loop has unwound and GTK/WebKit have shut down in order, so the
+    // process exit the handler asked for can happen now, from here, with the
+    // code it carried out. `fn main() -> Result<()>` maps an `Err` to 1, and
+    // 1 is not 87 or 88: the compositor reads 87 as "restart without the
+    // DMA-BUF renderer" and 88 as "this slot has given up", so returning the
+    // error instead would lose the whole decision.
+    if let Some(code) = exit_code.get() {
+        std::process::exit(code);
+    }
     if code != gtk::glib::ExitCode::SUCCESS {
         return Err(anyhow!("the shell exited with {code:?}"));
     }
     Ok(())
 }
 
-fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
+fn activate(
+    app: &gtk::Application,
+    options: &Options,
+    exit_code: &Rc<std::cell::Cell<Option<i32>>>,
+) -> Result<()> {
     let manager = webkit6::UserContentManager::new();
     // This is the outbound half of the bridge, and it is the real thing rather
     // than the shim `viewport_web::BRIDGE_SHIM` installs for an engine without
@@ -552,6 +573,8 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     {
         let counts = std::cell::Cell::new(TerminationCounts::default());
         let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
+        let exit_code = exit_code.clone();
+        let app = app.clone();
         view.connect_web_process_terminated(move |view, reason| {
             let mut state = counts.get();
             let action =
@@ -610,7 +633,15 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
                             state.died
                         );
                     }
-                    std::process::exit(code);
+                    // Quit through the application, carrying the code in
+                    // `exit_code` for `main` to apply once the loop has
+                    // unwound, rather than exiting here: from inside a
+                    // signal handler `process::exit` would skip GTK and
+                    // WebKitGTK's teardown, leaving the web process, the
+                    // window and the Wayland surface to be cleaned up by
+                    // the kernel closing the sockets instead.
+                    exit_code.set(Some(code));
+                    app.quit();
                 }
             }
         });
