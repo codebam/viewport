@@ -13,6 +13,16 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- `viewport msg` fails when the compositor never confirms the message was taken,
+  instead of exiting 0. A message nothing answers is followed by a synthetic
+  `viewport.msg.barrier` — a type no build dispatches, refused before dispatch on
+  that connection alone — and only that refusal proves the message in front of it
+  was handled. When it never came back (a compositor wedged, or still busy with
+  something ahead of the barrier) the client reported success for a message it
+  had no idea about, so a script could not tell a command that landed from one
+  that was never read. Silence is now a non-zero exit with the type named, and
+  `--timeout` is how long the confirmation is given. `quit` is unaffected: a
+  compositor that exits closes the socket, and a close still reads as success.
 - An animated cursor keeps turning on a desktop where nothing else is drawing.
   The compositor picks the frame from the theme's own per-frame delays, and
   every frame it presents asks for the one after it; before this the frame was

@@ -858,6 +858,98 @@ fn the_barrier_is_a_message_the_compositor_runs_nothing_for() {
     }
 }
 
+/// A fake compositor listening on `path`, reachable only by this user — what
+/// `--socket` insists on before it connects at all.
+fn listen(path: &Path) -> std::os::unix::net::UnixListener {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let listener = UnixListener::bind(path).expect("a socket");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .expect("a mode only this user can reach");
+    listener
+}
+
+/// The invocation `run` is handed: one message nothing answers, at `socket`,
+/// waiting `timeout` for the barrier behind it.
+fn sending(socket: &Path, sent: &str, timeout: Duration) -> Invocation {
+    Invocation {
+        message: Some(format!(r#"{{"type":"{sent}","id":1}}"#)),
+        watching: Vec::new(),
+        reply: Reply::None,
+        socket: Some(socket.to_path_buf()),
+        timeout: Some(timeout),
+        pretty: false,
+        json: false,
+        sent: sent.to_owned(),
+    }
+}
+
+#[test]
+fn a_barrier_that_never_comes_back_is_a_failure() {
+    // A compositor that took the connection and then said nothing: wedged,
+    // or still working on the message in front of the barrier. Nothing in
+    // that is an answer, so exit 0 would claim the message was handled when
+    // the client has no idea — the same lie as exiting 0 for a read error.
+    let dir = scratch("barrier-unanswered");
+    let socket = dir.join("viewport-unanswered.sock");
+    let listener = listen(&socket);
+    let held = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("a client");
+        // Held open past the client's own wait: a close is an answer, and the
+        // point of this one is that no answer arrives.
+        std::thread::sleep(Duration::from_millis(500));
+    });
+
+    let mut printed = Printer::new(false, false);
+    let complaint = run(
+        sending(&socket, "view.visible", Duration::from_millis(100)),
+        &mut printed,
+    )
+    .expect_err("a silence is not the message having been taken");
+    assert!(complaint.contains("view.visible"), "{complaint}");
+    assert!(complaint.contains("confirm"), "{complaint}");
+
+    held.join().expect("the fake compositor");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_barrier_that_comes_back_is_the_message_having_been_handled() {
+    // The other side of the same wait: the barrier's own refusal is the
+    // proof, and it still has to read as success.
+    let dir = scratch("barrier-answered");
+    let socket = dir.join("viewport-answered.sock");
+    let listener = listen(&socket);
+    let answered = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("a client");
+        let mut reader = BufReader::new(stream.try_clone().expect("a clone"));
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let barrier = line.contains(BARRIER_CONTEXT);
+            line.clear();
+            if barrier {
+                let refusal = format!(
+                    r#"{{"type":"error","context":"{BARRIER_CONTEXT}","message":"no message by that name"}}"#
+                );
+                (&stream)
+                    .write_all(format!("{refusal}\n").as_bytes())
+                    .expect("the barrier's refusal");
+                return;
+            }
+        }
+    });
+
+    let mut printed = Printer::new(false, false);
+    run(
+        sending(&socket, "view.visible", Duration::from_secs(2)),
+        &mut printed,
+    )
+    .expect("the barrier's own refusal is the message having been taken");
+
+    answered.join().expect("the fake compositor");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_query_waits_for_the_event_that_answers_it() {
     assert!(matches!(

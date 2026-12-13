@@ -631,6 +631,52 @@ fn a_query_with_no_compositor_behind_the_socket_times_out_rather_than_hanging() 
     let _ = std::fs::remove_file(&path);
 }
 
+/// A message nothing answers is only ever confirmed by the barrier sent behind
+/// it, so a compositor that says nothing at all leaves the outcome unknown —
+/// and an unknown outcome is not a success. Exit 0 there would be a claim the
+/// client cannot make; `--timeout` is how long it gives the confirmation.
+#[test]
+fn a_message_the_compositor_never_confirms_is_a_failure() {
+    let path = format!("/tmp/viewport-msg-{}-silent.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let accepting = std::thread::spawn(move || {
+        // Taken and then silent, held open past the client's own wait: a close
+        // would be an answer, and the point of this one is that none arrives.
+        let _kept = listener.accept();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args([
+            "msg",
+            "--socket",
+            &path,
+            "--timeout",
+            "0.5",
+            "-t",
+            "view.visible",
+            "--id",
+            "1",
+        ])
+        .output()
+        .expect("could not run viewport msg");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("view.visible"),
+        "the complaint names the message nobody confirmed: {}",
+        stderr(&output)
+    );
+
+    let _ = accepting.join();
+    let _ = std::fs::remove_file(&path);
+}
+
 /// `$VIEWPORT_SOCKET` is what the compositor exports, so anything started from
 /// a session is already pointed at that session and needs no flag.
 #[test]
