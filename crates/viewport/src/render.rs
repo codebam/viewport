@@ -650,10 +650,20 @@ where
                 // the arithmetic above cancels and the list lands at the
                 // window's corner — off the screen when the window's corner is
                 // near an edge. `crate::text` places it at the caret and holds
-                // it inside this output instead.
-                let at =
-                    input_method_popup_location(&popup, *location, frame.output_geometry, scale)
-                        .unwrap_or(asked);
+                // it inside this output instead — and only draws it here when
+                // the caret is on this output, so a window straddling two
+                // monitors gets one list rather than one clamped into each.
+                let at = match input_method_popup_placement(
+                    &popup,
+                    *location,
+                    geometry.size,
+                    frame.output_geometry,
+                    scale,
+                ) {
+                    PopupPlacement::At(at) => at,
+                    PopupPlacement::Smithay => asked,
+                    PopupPlacement::Elsewhere => continue,
+                };
                 // fadePopups: a popup eases in over its leaf's duration. The
                 // alpha was worked out by the frame builder, which is where
                 // the state the fade reads lives.
@@ -1040,32 +1050,48 @@ where
     CropRenderElement::from_element(element, scale, crop)
 }
 
+/// What this output does with a popup, as far as an input method is concerned.
+enum PopupPlacement {
+    /// Not an input method popup. Smithay's arithmetic is right for a menu:
+    /// it is a pure translation, so both outputs a straddling window is drawn
+    /// on put the menu in the same place and only the one under it shows it.
+    Smithay,
+    /// An input method popup whose caret is on another output: this output
+    /// draws nothing. See `crate::text::text_input_popup_origin_on_caret_output`.
+    Elsewhere,
+    /// An input method popup that belongs on this output, at this point.
+    At(Point<i32, Physical>),
+}
+
 /// Where an input method's popup goes, in this output's physical coordinates.
 ///
-/// `None` for every popup with a positioner of its own, and for one whose
-/// output has no area — the caller then keeps Smithay's arithmetic, which is
-/// right for a menu and is also what an input method popup got before this
-/// existed.
+/// [`PopupPlacement::Smithay`] for every popup with a positioner of its own,
+/// and for one whose output has no area — the caller then keeps Smithay's
+/// arithmetic, which is right for a menu and is also what an input method popup
+/// got before this existed.
 ///
 /// An input method popup is positioned by the compositor: `text_input_rectangle`
 /// is the caret, already in the parent surface's own coordinates — the protocol
 /// says "surface local", so a client's geometry inset is not subtracted a second
 /// time — and the placement decision is left here. `parent_at` is where that
-/// surface is drawn, and the answer is held inside `output` by
-/// [`crate::text::text_input_popup_origin`].
-fn input_method_popup_location(
+/// surface is drawn, and the answer is held inside the output that holds the
+/// caret by [`crate::text::text_input_popup_origin`]. A window drawn on two
+/// outputs reaches this once per output with the same caret, so the one that
+/// does not hold it is told so rather than clamping a second list into itself.
+fn input_method_popup_placement(
     popup: &smithay::desktop::PopupKind,
     parent_at: Point<i32, Physical>,
+    parent_size: Size<i32, Logical>,
     output: Rectangle<i32, Logical>,
     scale: f64,
-) -> Option<Point<i32, Physical>> {
+) -> PopupPlacement {
     use smithay::backend::renderer::utils::with_renderer_surface_state;
 
     let smithay::desktop::PopupKind::InputMethod(text_input) = popup else {
-        return None;
+        return PopupPlacement::Smithay;
     };
     if output.size.w <= 0 || output.size.h <= 0 {
-        return None;
+        return PopupPlacement::Smithay;
     }
     // A popup with no buffer yet has no size to hold inside the screen; the
     // caret still does, so the list opens where the text is on the frame it
@@ -1075,9 +1101,28 @@ fn input_method_popup_location(
         .unwrap_or_default();
     let caret = text_input.text_input_rectangle();
     let parent_origin = parent_at.to_f64().to_logical(scale).to_i32_round();
-    let caret = Rectangle::new(parent_origin + caret.loc, caret.size);
-    let at = crate::text::text_input_popup_origin(Rectangle::from_size(output.size), caret, size);
-    Some(at.to_f64().to_physical(scale).to_i32_round())
+    // The caret is client input and the origin comes from the layout, so the
+    // sum is taken where it cannot wrap.
+    let caret = Rectangle::new(
+        Point::from((
+            clamp_i32(i64::from(parent_origin.x) + i64::from(caret.loc.x)),
+            clamp_i32(i64::from(parent_origin.y) + i64::from(caret.loc.y)),
+        )),
+        caret.size,
+    );
+    // Everything below is stated relative to this output's own origin, which
+    // is what the physical coordinates here mean; the output expressed that way
+    // is its size at zero.
+    let placed = crate::text::text_input_popup_origin_on_caret_output(
+        Rectangle::from_size(output.size),
+        Rectangle::new(parent_origin, parent_size),
+        caret,
+        size,
+    );
+    match placed {
+        Some(at) => PopupPlacement::At(at.to_f64().to_physical(scale).to_i32_round()),
+        None => PopupPlacement::Elsewhere,
+    }
 }
 
 /// A layer surface uses the same tree as a window, plus its native popups in
@@ -1097,17 +1142,27 @@ where
     R: Renderer + ImportAll + ImportMem + BackgroundEffectRenderer,
     <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
 {
+    use smithay::backend::renderer::utils::with_renderer_surface_state;
     use smithay::desktop::PopupManager;
     let mut elements = Vec::new();
+    // The layer's own box, which is what a caret the client stated outside it
+    // is held inside. A layer surface belongs to one output, so this only says
+    // where its own area is.
+    let layer_size = with_renderer_surface_state(layer.wl_surface(), |state| state.surface_size())
+        .flatten()
+        .unwrap_or_default();
     for (popup, popup_offset) in PopupManager::popups_for_surface(layer.wl_surface()) {
         let offset = (popup_offset - popup.geometry().loc)
             .to_f64()
             .to_physical(scale)
             .to_i32_round();
         // A layer surface's input method popup is placed the same way a
-        // toplevel's is: from the caret, inside the output.
-        let at = input_method_popup_location(&popup, location, output, scale)
-            .unwrap_or(location + offset);
+        // toplevel's is: from the caret, inside the output that holds it.
+        let at = match input_method_popup_placement(&popup, location, layer_size, output, scale) {
+            PopupPlacement::At(at) => at,
+            PopupPlacement::Smithay => location + offset,
+            PopupPlacement::Elsewhere => continue,
+        };
         elements.extend(render_surface_tree_with_effect(
             renderer,
             popup.wl_surface(),

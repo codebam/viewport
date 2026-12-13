@@ -108,6 +108,64 @@ pub(crate) fn text_input_popup_origin(
     Point::from((clamp(x), clamp(y)))
 }
 
+/// The point that claims an output for an input method's popup.
+///
+/// `caret` is client input: `text_input_rectangle` may name a point outside the
+/// window it belongs to, which is what a text field scrolled past its own caret
+/// reports. Holding it inside `window` keeps the answer to one output — the
+/// window is drawn where its text is — and keeps the list for a caret the
+/// client put off every screen instead of dropping it.
+fn caret_claim(
+    window: Rectangle<i32, Logical>,
+    caret: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    // i64 throughout: the caret is a client's number and the window is the
+    // shell's, and `i32::MIN` minus a width is not a coordinate.
+    let left = i64::from(window.loc.x);
+    let top = i64::from(window.loc.y);
+    let right = left + i64::from(window.size.w).max(0) - 1;
+    let bottom = top + i64::from(window.size.h).max(0) - 1;
+    // A window with no area has no nearest point to hold a caret to.
+    if right < left || bottom < top {
+        return caret.loc;
+    }
+    let x = i64::from(caret.loc.x).clamp(left, right) as i32;
+    let y = i64::from(caret.loc.y).clamp(top, bottom) as i32;
+    Point::from((x, y))
+}
+
+/// Where an input method's popup goes on this output, or `None` when the caret
+/// belongs to a different one.
+///
+/// A window straddling two monitors is drawn on both, so the renderer's popup
+/// loop runs once per output and [`text_input_popup_origin`] clamps the list
+/// into each: one candidate list at the caret and a second one pinned to the
+/// seam edge of the monitor the text is not on. The caret is the only thing on
+/// the desktop that says which output the list points at, so the output that
+/// does not hold it draws nothing.
+///
+/// `window` is the box the popup belongs to, in the same space as `output` and
+/// `caret`; see [`caret_claim`] for a caret that is not inside it.
+pub(crate) fn text_input_popup_origin_on_caret_output(
+    output: Rectangle<i32, Logical>,
+    window: Rectangle<i32, Logical>,
+    caret: Rectangle<i32, Logical>,
+    popup: Size<i32, Logical>,
+) -> Option<Point<i32, Logical>> {
+    let claim = caret_claim(window, caret);
+    // Half-open, as `Rectangle::contains` is, so two monitors whose edges meet
+    // claim exactly one point: the one on the right (or bottom) of the seam.
+    let left = i64::from(output.loc.x);
+    let top = i64::from(output.loc.y);
+    let width = i64::from(output.size.w).max(0);
+    let height = i64::from(output.size.h).max(0);
+    let held = i64::from(claim.x) >= left
+        && i64::from(claim.x) < left + width
+        && i64::from(claim.y) >= top
+        && i64::from(claim.y) < top + height;
+    held.then(|| text_input_popup_origin(output, caret, popup))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +302,76 @@ mod tests {
             let at = text_input_popup_origin(screen, caret(1918, 1078, 2, 2), popup);
             assert_inside(screen, popup, at);
         }
+    }
+
+    /// A window straddling two monitors is drawn on both. The caret picks the
+    /// one output the candidate list is drawn on; the other draws nothing,
+    /// rather than clamping a second list to its edge of the seam.
+    #[test]
+    fn text_input_popup_is_drawn_on_the_caret_output_only() {
+        let left = output(0, 0, 1920, 1080);
+        let right = output(1920, 0, 1920, 1080);
+        // The window spans the seam: 1000 wide, from x = 1500 to x = 2500.
+        // `window` is in the layout's coordinates, like the outputs.
+        let straddling = Rectangle::new((1500, 100).into(), (1000, 800).into());
+        let popup: Size<i32, Logical> = (300, 200).into();
+
+        // Typing on the left half of the window.
+        let caret_left = caret(1600, 300, 6, 24);
+        let at = text_input_popup_origin_on_caret_output(left, straddling, caret_left, popup)
+            .expect("the left output holds the caret");
+        assert_inside(left, popup, at);
+        assert_eq!(
+            text_input_popup_origin_on_caret_output(right, straddling, caret_left, popup),
+            None,
+            "the right output must not draw a list pinned to the seam"
+        );
+
+        // Typing on the right half: the other way round.
+        let caret_right = caret(2400, 300, 6, 24);
+        assert_eq!(
+            text_input_popup_origin_on_caret_output(left, straddling, caret_right, popup),
+            None
+        );
+        let at = text_input_popup_origin_on_caret_output(right, straddling, caret_right, popup)
+            .expect("the right output holds the caret");
+        assert_inside(right, popup, at);
+    }
+
+    /// Where the monitors meet, exactly one of them holds the caret: the one
+    /// whose half-open rectangle starts at the seam. Two lists on the seam
+    /// edge is the fault this placement exists to avoid.
+    #[test]
+    fn text_input_popup_on_a_seam_caret_claims_one_output() {
+        let left = output(0, 0, 1920, 1080);
+        let right = output(1920, 0, 1920, 1080);
+        let straddling = Rectangle::new((1500, 100).into(), (1000, 800).into());
+        let popup: Size<i32, Logical> = (300, 200).into();
+        let caret = caret(1920, 300, 6, 24);
+
+        assert_eq!(
+            text_input_popup_origin_on_caret_output(left, straddling, caret, popup),
+            None
+        );
+        assert!(text_input_popup_origin_on_caret_output(right, straddling, caret, popup).is_some());
+    }
+
+    /// A caret the client states outside the window — a text field scrolled
+    /// past its own cursor — still claims the one output the window is on, so
+    /// a fullscreen window keeps its list instead of losing it.
+    #[test]
+    fn text_input_popup_keeps_a_caret_outside_the_window_on_the_output() {
+        let screen = output(0, 0, 1920, 1080);
+        let fullscreen = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let popup: Size<i32, Logical> = (300, 200).into();
+
+        // Scrolled above the screen: the caret is in the window's own
+        // coordinates and lands off it.
+        let above = caret(500, -40, 6, 24);
+        let at = text_input_popup_origin_on_caret_output(screen, fullscreen, above, popup)
+            .expect("the window's output holds a caret held inside the window");
+        assert_inside(screen, popup, at);
+        assert_eq!(at.y, 24, "clamped to the top edge, still under the caret");
     }
 
     /// The caret is client input: `text_input_rectangle` is a pair of numbers
