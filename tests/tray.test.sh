@@ -193,6 +193,48 @@ check "a submenu comes with it, rather than in a second round trip" yes \
 check "a row marked invisible is not sent at all" no \
 	"$(case "$menu" in *'"Hidden"'*) echo yes ;; *) echo no ;; esac)"
 
+# Keyboard navigation, as the shell sends it (`data/shell/bar.js`
+# `bindTrayMenuKeys`): a step onto a row hovers it at the application, and
+# `escape` ends the menu — the open submenus first, then the root — and is
+# answered with `tray.menu.closed` on the socket. The menu is still open here
+# (`tray.menu.click` below is the pointer path the same checks use next), so
+# subscribe to that answer before sending the keys.
+"$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.menu.closed \
+	>"$workdir/menu-closed.json" 2>&1 &
+subscribe_pid=$!
+sleep 0.5
+"$viewport" msg --socket "$socket" -t tray.menu.key --id "$id" --key down --item 4 \
+	>/dev/null 2>&1
+for _ in $(seq 1 100); do
+	grep -q "^menu event 4 hovered" "$workdir/item.log" && break
+	sleep 0.1
+done
+check "stepping onto a row with the keyboard hovers it at the application" yes \
+	"$(grep -q "^menu event 4 hovered" "$workdir/item.log" && echo yes || echo no)"
+
+# Open the submenu first, so `escape` has a level to close: `right` opens the
+# row the shell named, and `escape` walks back out, innermost first.
+"$viewport" msg --socket "$socket" -t tray.menu.key --id "$id" --key right --item 5 \
+	>/dev/null 2>&1
+"$viewport" msg --socket "$socket" -t tray.menu.key --id "$id" --key escape \
+	>/dev/null 2>&1
+for _ in $(seq 1 100); do
+	grep -q '"tray.menu.closed"' "$workdir/menu-closed.json" && break
+	sleep 0.1
+done
+kill "$subscribe_pid" 2>/dev/null
+wait "$subscribe_pid" 2>/dev/null
+check "escape closes the open submenus and answers tray.menu.closed on the socket" yes \
+	"$(grep -q "^menu event 5 opened" "$workdir/item.log" && grep -q "^menu event 5 closed" "$workdir/item.log" && grep -q '"tray.menu.closed"' "$workdir/menu-closed.json" && echo yes || echo no)"
+# `tray.menu.key escape` has already told the application the menu closed and
+# forgotten it; the pointer-path checks below reopen it with a fresh fetch.
+"$viewport" msg --socket "$socket" -t tray.activate --id "$id" \
+	--button menu --x 40 --y 30 >/dev/null 2>&1
+for _ in $(seq 1 100); do
+	grep -q "^menu about to show" "$workdir/item.log" && break
+	sleep 0.1
+done
+
 "$viewport" msg --socket "$socket" -t tray.menu.click --id "$id" --item 6 \
 	>/dev/null 2>&1
 "$viewport" msg --socket "$socket" -t tray.menu.closed --id "$id" >/dev/null 2>&1

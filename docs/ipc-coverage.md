@@ -20,15 +20,19 @@ side (`tests/shell.test.js` stubs the DOM — it never starts a compositor).
 - **156 distinct wire names at current tip** (114 `Request` variants in
   `crates/viewport-ipc/src/request.rs` and 46 `Event` variants in
   `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock`,
-  `shell.command` and `tray.menu.closed` appear in both). The original 2026-11-11 sweep below covered
-  the 115 wire types that existed then (74 `Request` + 41 `Event`); variants
-  added since (`view.blur`, `view.confine_pointer`, `view.anr_resolve`,
-  `view.decorations`, `view.anr`, `view.anr_resolved`, and the 32 runtime
-  `config.*` setters) are listed in `docs/ipc.md` and exercised in
+  `shell.command` and `tray.menu.closed` appear in both). The original
+  2026-11-11 sweep below covered the 115 wire types that existed then
+  (74 `Request` + 41 `Event`); variants added since (`view.blur`,
+  `view.confine_pointer`, `view.anr_resolve`, `view.decorations`,
+  `view.anr`, `view.anr_resolved`, and the 32 runtime `config.*` setters)
+  are listed in `docs/ipc.md` and exercised in
   `crates/viewport/tests/control_socket.rs`, `anr_dialog.rs`,
-  `confine_pointer_rule.rs`, and `tests/shell.test.js`. The page bridge
-  (`js.rs` / `BRIDGE_SHIM`) carries the same set as the UNIX socket, so
-  "both transports" adds no new names.
+  `confine_pointer_rule.rs`, and `tests/shell.test.js`. Every variant has
+  a row in the tables below — the `control_socket` test
+  `every_wire_name_is_enumerated_in_the_coverage_audit` fails if a variant
+  is added without one — and each row names the headless test that drives
+  it (or why none can). The page bridge (`js.rs` / `BRIDGE_SHIM`) carries
+  the same set as the UNIX socket, so "both transports" adds no new names.
 - **Integration means headless `apply` + wire**: a test that starts
   a `--headless` compositor and sends the message over the control socket
   (`viewport msg` in `tests/*.test.sh`, raw lines in
@@ -80,7 +84,11 @@ acceptance plus liveness rather than an error.
 | `view.opacity_rule` | — | `view-ipc` (`-t` and `--raw`) | pass |
 | `view.capture` | `capture.test.sh` (private grant survives retitle) | — (reused: nonexistent-id silent case in `view-ipc`) | pass (existing) |
 | `view.tearing` | — | `view-ipc` (`-t` and `--raw`) | pass |
+| `view.blur` | `window-rule-blur` (shell-resolved rule end to end) | `view-ipc` (`-t` and `--raw`, with the window still listed) | pass |
 | `view.idle_inhibit` | — | `view-ipc` (`-t` and `--raw`) | pass |
+| `view.confine_pointer` | `confine_pointer_rule.rs` (confines while focused; a client's own pointer lock still wins) | — | pass (existing) |
+| `view.anr_resolve` | `anr_dialog.rs` (`wait` leaves the window running and re-asks; `quit` closes it with the unresponsive error) | — | pass (existing) |
+| `view.decorations` | — | `view-ipc` (`-t` with `decorate: false`, and `--raw` with it absent — `null` hands the decision back; window still listed) | pass (acceptance) |
 | `view.query` | `control_socket`, `msg_cli`, `capture`, warp tests | helper in every new test | pass |
 | `background.focus` | `background.rs` (log: keyboard moves) | — | pass (existing) |
 | `shell.focus` | — | `shell-session-ipc` (`view.focused` 0) | pass |
@@ -116,6 +124,7 @@ acceptance plus liveness rather than an error.
 | `bluetooth.device` | — | `services-ipc` (unknown action ignored, acceptance) | pass |
 | `tray.menu.click` | `tray.test.sh` | — | pass (existing) |
 | `tray.menu.closed` | `tray.test.sh` | — | pass (existing) |
+| `tray.menu.key` | — | `tray.test.sh` (`down` hovers a row over dbusmenu; `escape` closes the open submenus and answers `tray.menu.closed` on the socket) | pass |
 | `tray.scroll` | `tray.test.sh` | — | pass (existing) |
 | `shell.overlay` | `xwayland-capture-overlay` (hit-test) | — (same path as `screencast.rect`, which is covered) | pass (existing) |
 | `workspace.list` | `xkcd workspace.test.sh` (`workspace.test.sh`) | — | pass (existing) |
@@ -141,8 +150,43 @@ acceptance plus liveness rather than an error.
 | `config.gaps` | `control_socket` (persistence only) | `config-output-ipc` (next-config fields; atomic refusal) | pass |
 | `config.border` | — | `config-output-ipc` (next-config fields; atomic refusal) | pass |
 | `config.wallpaper` | `wallpaper.rs` | `config-output-ipc` (shell parity: fields, atomic refusals, removal) | pass |
+| `config.wallpaper_options` | — | `control_socket` `the_remaining_config_setters_land_and_read_back` (options object read back whole; absent clears it) | pass |
 | `config.dark_mode` | `control_socket` + `appearance.test.sh` | — | pass (existing) |
+| `config.game_mode` | — | `control_socket` (named value absolute; absent toggles) | pass |
+| `config.cursor` | `control_socket` (hide deadline, warp policy; read back and refused whole) | — | pass (existing) |
+| `config.motion` | `control_socket` (pace read back; negative refused whole) | — | pass (existing) |
+| `config.group` | — | `control_socket` (`auto_group` read back off the `config` event) | pass (read-back) |
+| `config.clock` | — | `control_socket` (`locale`/`hour12`/`format` read back off the `config` event) | pass (read-back) |
+| `config.bar` | — (file value read back in `control_socket`'s `a_config_file_reaches_the_shell`; the setter itself had no row) | `control_socket` (`mode` read back off the `config` event) | pass (read-back) |
+| `config.bar_blur` | — (file value read back in `control_socket`'s `a_config_file_reaches_the_shell`; the setter itself had no row) | `control_socket` (named value; absent toggles) | pass |
+| `config.bar_widgets` | — | `control_socket` (tagged widget read back; an unknown kind refused whole) | pass |
+| `config.bar_items` | — | `control_socket` (bare module read back and superseding `bar_widgets`; an unknown kind refused whole) | pass |
+| `config.logo` | — (default read back in `control_socket`'s `view_query_answers_with_the_config`) | `control_socket` (named value; re-naming it still answers) | pass |
+| `config.tutorial` | — (default read back in `control_socket`'s `view_query_answers_with_the_config`) | `control_socket` (named value read back) | pass |
+| `config.tiling_mode` | `control_socket` (unknown mode refused) | — | pass (existing) |
+| `config.layout` | `control_socket` (unknown layout refused) | — | pass (existing) |
+| `config.layout_extensions` | `control_socket` (remote URL and built-in replacement refused; a relative path resolved to `file://`) | — | pass (existing) |
+| `config.focus_crosses_outputs` | — | `control_socket` (named value; absent toggles back) | pass |
+| `config.osk` | `control_socket` (unknown mode refused) | — | pass (existing) |
+| `config.tray` | `tray.test.sh` (file-off half: watcher name left alone) | `control_socket` (off/on read back off the `config` event) | pass |
+| `config.clipboard_history` | — | `control_socket` (limit read back; an unbounded one refused whole) | pass |
+| `config.icon_theme` | — | `control_socket` (theme read back off the `config` event) | pass (read-back) |
+| `config.theme` | — | `control_socket` (replacement object read back whole) | pass (read-back) |
+| `config.rules` | — | `control_socket` (replacement rule set read back whole) | pass (read-back) |
+| `config.layer_rules` | `msg_cli` (empty replacement over `viewport msg -t`, success only); `layer_rules.rs` (file reload adopts policy, no socket setter) | `control_socket` (empty replacement reads back as `[]`; a set that does not compile refused whole) | pass |
+| `config.decorations` | — | `control_socket` (`client` read back off the `config` event) | pass (read-back) |
+| `config.workspaces` | `msg_cli` (empty replacement over `viewport msg -t`, success only) | `control_socket` (numbered rule read back off the `config` event) | pass |
+| `config.opacity` | — | `control_socket` (multipliers read back; a negative refused whole) | pass |
+| `config.idle` | `control_socket` (deadlines read back; negative refused whole) | — | pass (existing) |
+| `config.lid` | `control_socket` (action read back; unknown refused) | — | pass (existing) |
+| `config.keyboard` | `control_socket` + `msg_cli` (keymap recompiled and read back; a refused layout leaves the old one standing) | — | pass (existing) |
+| `config.input` | `control_socket` (per-device entry read back; unnamed device refused) | — | pass (existing) |
+| `config.notifications` | `control_socket` (sound/history read back) | — | pass (existing) |
+| `config.magnify` | `control_socket` (step/ceiling read back, clamped; non-positive refused) | — | pass (existing) |
 | `config.save` | `control_socket` (persistence) | `config-output-ipc` (`config.saved` path, overlay contents, config untouched) | pass |
+| `extensions.query` | — | `control_socket` `the_extension_messages_round_trip_over_the_socket` (answers `extensions.list` naming the discovered probe) | pass |
+| `extensions.reload` | — | `control_socket` (named reload broadcasts `extensions.changed` with a bumped revision; a malformed id refused) | pass |
+| `config.extensions` | — | `control_socket` (disabling the probe removes it and broadcasts `extensions.changed`; an invalid id refused whole) | pass |
 
 Error paths are asserted alongside the success paths above (not as a
 separate suite): unknown type over `-t` and over `--raw` (usage errors,
@@ -159,6 +203,8 @@ already covered in `control_socket.rs`; it cannot be produced through
 | --- | --- | --- | --- |
 | `view.added` | `control_socket` (watchdog), `xwayland-float` (subscribe), `view.query` | `view-ipc` (fields) | pass |
 | `view.removed` | — | `view-ipc` (after `view.close`) | pass |
+| `view.anr` | `anr_dialog.rs` (a window that does not pong is flagged; `view.query` replays the still-flagged window) | — | pass (existing) |
+| `view.anr_resolved` | `anr_dialog.rs` (a late pong takes the dialog down) | — | pass (existing) |
 | `view.props` | `shell.test.js` only | `view-ipc` (retitle → props + query agree) | pass |
 | `view.parent` | — | — (needs an xdg-foreign dialog; neither test client creates one) | **not tested (client limit)** |
 | `view.configured` | — | `view-ipc` (Foot 1x1 → 6x13; in-minimum silence) | pass |
@@ -176,6 +222,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `notification.history` | `notification-centre` | helper | pass |
 | `tray.update` | `tray.test.sh` | — | pass (existing) |
 | `tray.menu` | `tray.test.sh` | — | pass (existing) |
+| `tray.menu.closed` | — | `tray.test.sh` (the `tray.menu.key` `escape` answer, heard on a subscribed socket) | pass |
 | `clipboard.history` | `clipboard.test.sh` | — | pass (existing) |
 | `launcher.list` | — | `config-output-ipc` | pass |
 | `mpris.update` | `mpris.test.sh` | — | pass (existing) |
@@ -193,6 +240,8 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `screencast.active` | — | `shell-session-ipc` (replay: `active: false`) | pass |
 | `shortcuts.pick`/`shortcuts.pick.done` | — | — (need the portal + a chooser dialogue; see `global_shortcuts.rs` for the bus half) | **not tested (chooser)** |
 | `shell.reload` | — | — (only from `--watch-shell` file changes / reconnect; `input.key` cannot reach the configured `reload` binding, so there is no socket trigger) | **not tested (trigger limit)** |
+| `extensions.list` | — | `control_socket` `the_extension_messages_round_trip_over_the_socket` (answer to `extensions.query`; also replayed by `view.query`) | pass |
+| `extensions.changed` | — | `control_socket` (broadcast by `extensions.reload` with the bumped revision, and by `config.extensions` disabling the probe) | pass |
 | `error` | `control_socket` (malformed, unknown, bad type) + `msg_cli` (`--raw`) | new error paths via `viewport msg` (exit 2 / exit 1 strings) | pass |
 
 ## Documentation gaps closed alongside
