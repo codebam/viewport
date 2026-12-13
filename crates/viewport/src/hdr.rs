@@ -30,6 +30,15 @@
 // backwards — is refused rather than committed. A display handed a frame
 // nothing defines shows whatever it likes, which is black, and nothing in the
 // log says why; staying in SDR is the failure a person can see and switch off.
+//
+// And once the commit returns, the connector is read back rather than believed:
+// a return code says the kernel took the request, not that the connector ended
+// up holding it. A driver is free to resolve a property to something else, and
+// a later modeset rebuilds connector state from what the compositor passes to
+// it — neither of which the return code knows anything about. The caller
+// records the output as HDR on the strength of this function returning `Ok`,
+// and every client and the shell are told the same, so the state has to be the
+// one the connector actually states.
 
 use smithay::reexports::drm::control::{connector, property, Device as ControlDevice};
 
@@ -406,6 +415,136 @@ fn enum_value(
         .map(|(value, _)| *value)
 }
 
+/// The connector's state as the kernel holds it now, rather than as it was
+/// asked to be.
+struct Current {
+    /// The `Colorspace` property, so a variant's value can be resolved against
+    /// the same driver that resolved the one that was written.
+    colorspace_handle: property::Handle,
+    colorspace: property::RawValue,
+    /// The `HDR_OUTPUT_METADATA` slot: zero cleared, anything else a blob.
+    metadata: property::RawValue,
+    /// The bytes behind it, or `None` when the slot is cleared or could not be
+    /// read.
+    frame: Option<Vec<u8>>,
+}
+
+/// Read the two connector properties back from the kernel.
+///
+/// Both have to be there: without them the connector cannot state either half
+/// of an HDR switch, and a state it cannot state is one this compositor must
+/// not record. A missing property is reported rather than treated as "off",
+/// because the difference between a connector that says SDR and one that says
+/// nothing is the difference between a screen a person can fix and one that is
+/// lying to everything downstream.
+fn read_back(device: &impl ControlDevice, connector: connector::Handle) -> anyhow::Result<Current> {
+    let Some((colorspace_handle, _, colorspace)) = find_property(device, connector, "Colorspace")
+    else {
+        anyhow::bail!("the connector no longer lists a Colorspace property");
+    };
+    let Some((_, _, metadata)) = find_property(device, connector, "HDR_OUTPUT_METADATA") else {
+        anyhow::bail!("the connector no longer lists an HDR_OUTPUT_METADATA property");
+    };
+    // Zero is the cleared slot; anything else is a blob the connector holds.
+    // Reading it is what turns "a blob is set" into "the frame it states",
+    // which is the only form a driver's own bytes can be compared in.
+    let frame = if metadata == 0 {
+        None
+    } else {
+        Some(
+            device
+                .get_property_blob(metadata)
+                .map_err(|e| anyhow::anyhow!("reading the HDR metadata back: {e}"))?,
+        )
+    };
+    Ok(Current {
+        colorspace_handle,
+        colorspace,
+        metadata,
+        frame,
+    })
+}
+
+/// Why the connector's read-back state is not the one that was committed, or
+/// `None` when it is.
+///
+/// Cut out of the read-back so it can be pinned without a display: the read is
+/// one `ioctl`, and what it means is this. The frame is compared through the
+/// decoder it was built with rather than byte for byte, because what the panel
+/// acts on is the frame the bytes state — the primaries this compositor leaves
+/// unset are zeros a driver is free not to carry.
+fn committed_mismatch(
+    wanted_colorspace: property::RawValue,
+    read_colorspace: property::RawValue,
+    wanted_frame: Option<[u8; FRAME_BYTES]>,
+    read_metadata: property::RawValue,
+    read_frame: Option<&[u8]>,
+) -> Option<&'static str> {
+    if read_colorspace != wanted_colorspace {
+        return Some("the Colorspace property reads back as another value");
+    }
+    match wanted_frame {
+        // Entering HDR hands the connector a blob. An empty slot is the driver
+        // having dropped what it was given: the panel is in SDR while the
+        // caller is about to record it as HDR and tell every client so.
+        Some(frame) => {
+            if read_metadata == 0 {
+                return Some("the HDR metadata slot reads back empty");
+            }
+            let Some(read) = read_frame else {
+                return Some("the HDR metadata blob could not be read back");
+            };
+            if Metadata::decode(read) != Metadata::decode(&frame) {
+                return Some("the HDR metadata blob reads back as another frame");
+            }
+        }
+        // Leaving HDR clears the slot. A blob still in it is the same lie the
+        // other way round: a screen recorded as SDR that is still being fed a
+        // PQ frame.
+        None => {
+            if read_metadata != 0 {
+                return Some("the HDR metadata slot reads back with a blob still in it");
+            }
+        }
+    }
+    None
+}
+
+/// Whether the connector states the request right now, read from the kernel.
+///
+/// An output's own HDR flag is this compositor's memory of what it did, and it
+/// is what makes a repeated request free. But a modeset rebuilds connector
+/// state from what the compositor hands it, and a driver may resolve a property
+/// to something else, so that memory can outlive the state it describes — and a
+/// request for the state it already claims then skips itself forever. Asking
+/// the connector is what lets such a screen be put back.
+///
+/// Leaving HDR is judged by the metadata slot alone: that is the thing this
+/// compositor sets, and a display that was never in HDR may well name its own
+/// default colorspace rather than `Default`.
+pub fn states(device: &impl ControlDevice, connector: connector::Handle, enabled: bool) -> bool {
+    let Ok(now) = read_back(device, connector) else {
+        return false;
+    };
+    if !enabled {
+        return now.metadata == 0;
+    }
+    let Some(want) = enum_value(device, now.colorspace_handle, "BT2020_RGB") else {
+        return false;
+    };
+    let Some(frame) = hdr_metadata_bytes() else {
+        return false;
+    };
+    committed_mismatch(
+        want,
+        now.colorspace,
+        Some(frame),
+        now.metadata,
+        now.frame.as_deref(),
+    )
+    .is_none()
+}
+
 /// Whether this connector can be driven in HDR at all.
 ///
 /// Both properties have to exist. A display with `Colorspace` and no
@@ -481,7 +620,9 @@ pub fn properties(
 ///
 /// One atomic commit carrying both properties, tested before it is kept: a
 /// display that refuses must be left showing what it was showing rather than
-/// going dark while someone works out why (`src/hdr.c:145`).
+/// going dark while someone works out why (`src/hdr.c:145`). And read back
+/// afterwards, because a commit the kernel accepted is not a connector holding
+/// it: `Ok` is what the caller records the output as HDR on.
 pub fn set(
     device: &impl ControlDevice,
     connector: connector::Handle,
@@ -529,6 +670,33 @@ pub fn set(
         )
         .and_then(|()| device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request));
 
+    // And then read back what the connector states. The return code says the
+    // kernel took the request; it does not say the connector is holding it. A
+    // driver may resolve a property to something else, and a blob it dropped
+    // leaves the panel in SDR while this function reports HDR — which the
+    // caller records, and every client and the shell are told. Only a
+    // successful commit is read: a refused one leaves the connector showing
+    // what it was showing, which is the state that is correct.
+    let committed = match result {
+        Ok(()) => match read_back(device, connector) {
+            Ok(now) => match committed_mismatch(
+                values[0],
+                now.colorspace,
+                frame,
+                now.metadata,
+                now.frame.as_deref(),
+            ) {
+                Some(why) => Err(anyhow::anyhow!(
+                    "the display did not end up in the state it was committed to: {why}"
+                )),
+                None => Ok(()),
+            },
+            Err(e) => Err(e),
+        },
+        Err(e) if enabled => Err(anyhow::anyhow!("the display refused HDR: {e}")),
+        Err(e) => Err(anyhow::anyhow!("the display refused to leave HDR: {e}")),
+    };
+
     // The blob is the kernel's now if the commit landed, and ours to drop if
     // it did not; destroying it after a successful commit is correct either
     // way, because the kernel holds its own reference.
@@ -536,7 +704,7 @@ pub fn set(
         let _ = device.destroy_property_blob(id);
     }
 
-    result.map_err(|e| anyhow::anyhow!("the display refused HDR: {e}"))
+    committed
 }
 
 #[cfg(test)]
@@ -800,5 +968,137 @@ mod tests {
         // output stays on the picture it already had instead of being handed a
         // curve nothing defines.
         assert_eq!(request(true, None), ("Default", None));
+    }
+
+    /// Two raw `Colorspace` values. Only equality is ever asked of them — the
+    /// driver decides what a variant is worth — so any two distinct numbers
+    /// stand for "the one asked for" and "another one".
+    const WANTED_COLORSPACE: property::RawValue = 11;
+    const OTHER_COLORSPACE: property::RawValue = 12;
+
+    #[test]
+    fn a_read_back_that_states_the_commit_is_accepted() {
+        let frame = hdr_metadata_bytes().expect("the frame this file sends reads back");
+        // What a connector that took the commit reads back as: the colorspace
+        // that was asked for, and a blob holding the frame that was sent.
+        assert_eq!(
+            committed_mismatch(
+                WANTED_COLORSPACE,
+                WANTED_COLORSPACE,
+                Some(frame),
+                7,
+                Some(&frame)
+            ),
+            None
+        );
+        // And leaving HDR: the slot cleared, no blob to read.
+        assert_eq!(
+            committed_mismatch(WANTED_COLORSPACE, WANTED_COLORSPACE, None, 0, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_read_back_that_does_not_state_the_commit_is_refused() {
+        let frame = hdr_metadata_bytes().expect("the frame this file sends reads back");
+
+        // A driver that resolved Colorspace to something else. The panel is not
+        // in the colour space this compositor is converting for.
+        assert!(
+            committed_mismatch(
+                WANTED_COLORSPACE,
+                OTHER_COLORSPACE,
+                Some(frame),
+                7,
+                Some(&frame)
+            )
+            .is_some(),
+            "a colorspace that reads back as another value"
+        );
+
+        // A driver that took the commit and dropped the metadata blob: the
+        // panel is in SDR while the caller is about to record it as HDR and
+        // tell every client so. This is the case the return code cannot see.
+        assert!(
+            committed_mismatch(WANTED_COLORSPACE, WANTED_COLORSPACE, Some(frame), 0, None)
+                .is_some(),
+            "an HDR request whose metadata slot reads back empty"
+        );
+
+        // A blob that holds another frame — a driver that wrote its own, or one
+        // this compositor did not send.
+        let mut other = frame;
+        other[field(std::mem::offset_of!(HdrMetadataInfoframe, eotf))] = Eotf::Hlg.code();
+        assert!(
+            committed_mismatch(
+                WANTED_COLORSPACE,
+                WANTED_COLORSPACE,
+                Some(frame),
+                7,
+                Some(&other)
+            )
+            .is_some(),
+            "a blob that states another frame"
+        );
+
+        // And a blob that does not state a frame at all: the wrong size is what
+        // the kernel itself refuses, and the reads that never saw it.
+        assert!(
+            committed_mismatch(
+                WANTED_COLORSPACE,
+                WANTED_COLORSPACE,
+                Some(frame),
+                7,
+                Some(&frame[1..])
+            )
+            .is_some(),
+            "a blob that is not a frame"
+        );
+
+        // A slot holding a blob whose bytes could not be read back: nothing
+        // states a frame there, so nothing may be recorded from it.
+        assert!(
+            committed_mismatch(WANTED_COLORSPACE, WANTED_COLORSPACE, Some(frame), 7, None)
+                .is_some(),
+            "a blob that could not be read"
+        );
+
+        // Leaving HDR but the slot still holding a blob: a screen recorded as
+        // SDR that is still being fed a PQ frame.
+        assert!(
+            committed_mismatch(WANTED_COLORSPACE, WANTED_COLORSPACE, None, 7, Some(&frame))
+                .is_some(),
+            "an SDR request whose metadata slot kept its blob"
+        );
+    }
+
+    /// `set` is the only place a display is programmed and it cannot run without
+    /// hardware, so the shape of the one function that has to read the connector
+    /// back is checked against the source, as the blank-path guard in
+    /// `output_controls` is. A commit's return code alone is the defect.
+    #[test]
+    fn set_reads_the_connector_back_before_reporting_success() {
+        let source = include_str!("hdr.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source.find("pub fn set(").expect("set in the source");
+        let body = &source[start..];
+
+        let commit = body.find("atomic_commit").expect("set commits");
+        let read = body
+            .find("read_back(device, connector)")
+            .expect("set has to read the connector back");
+        assert!(read > commit, "the read-back has to follow the commit");
+        assert!(
+            body.contains("let committed = match result {"),
+            "and it is the commit's result that decides whether it is read"
+        );
+        assert!(
+            body.contains("Ok(()) => match read_back(device, connector)"),
+            "only a commit that reported success is read back"
+        );
+        assert!(
+            body.trim_end().ends_with("committed\n}"),
+            "the read-back is what set returns, not the commit's return code"
+        );
     }
 }
