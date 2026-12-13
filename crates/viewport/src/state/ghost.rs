@@ -384,7 +384,7 @@ impl ViewportState {
         announced: bool,
     ) {
         self.anr_pending.remove(&id);
-        if self.anr_flagged.remove(&id) {
+        if self.anr_flagged.remove(&id).is_some() {
             self.notify(&Event::ViewAnrResolved { id });
         }
         if let Some(foreign) = foreign {
@@ -1020,7 +1020,7 @@ mod tests {
         h.pump();
 
         h.state.anr_pending.insert(id, std::time::Instant::now());
-        h.state.anr_flagged.insert(id);
+        h.state.anr_flagged.insert(id, std::time::Instant::now());
         h.state
             .handle_request(viewport_ipc::Request::ViewFocus { id });
         assert_eq!(h.state.focused, id);
@@ -1048,7 +1048,7 @@ mod tests {
         assert_eq!(h.state.space.elements().count(), 0);
         assert!(h.state.window_capture_geometry(id).is_none());
         assert!(!h.state.anr_pending.contains_key(&id));
-        assert!(!h.state.anr_flagged.contains(&id));
+        assert!(!h.state.anr_flagged.contains_key(&id));
         assert!(h.client.popup_done_count >= 1, "unmap must dismiss popups");
 
         // Stale ViewLayout and ViewFocus while unmapped must not map or focus.

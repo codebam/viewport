@@ -85,7 +85,7 @@ of what was asked.
 | `view.parent` | `id`, and `parent` when it has one — whose dialog this is, said after the window was announced. `view.added` carries it when it is known by then; a portal window (a file chooser, in another process) is parented over xdg-foreign long after it maps, and this is the only way the shell hears about it |
 | `view.removed` | `id` |
 | `view.anr` | `id`, `app_id`, `title` — the window has stopped answering the compositor's ping (`misc.enable_anr_dialog`); the shell shows a wait-or-force-quit dialog and answers with `view.anr_resolve` |
-| `view.anr_resolved` | `id` — a window flagged `view.anr` has answered its ping again, so the shell takes its dialog down |
+| `view.anr_resolved` | `id` — the dialog for a window flagged `view.anr` comes down: it answered its ping again, or nobody answered the dialog within its grace and the compositor resolved it as `wait`, so the shell takes it down |
 | `view.focused` | `id` (`0` means the shell itself holds focus) |
 | `output.layout` | `outputs[]` with `name`, `make`, `model`, `serial`, optional EDID `physical_width_mm` and `physical_height_mm`, `enabled`, `active` (the one the shell last named through `output.active`), `x`, `y`, `width`, `height`, `usable_x`, `usable_y`, `usable_width`, `usable_height`, `hdr`, `hdr_capable`, `scale`, `transform`, `modes[]` |
 | `workspace.request` | `action` (`activate`, `deactivate`, `assign`, `remove`, `create`), optional `id`, `name`, `output` — a client outside the shell asked for something through `ext-workspace-v1`. See [Workspaces](#workspaces) |

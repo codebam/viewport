@@ -13,6 +13,19 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- A not-responding dialog could be answered only by a user, and only by a
+  deliberate click or Escape: it had no lifetime, it is drawn over the windows,
+  and it holds the keyboard while it is up — so a user who missed it left it
+  there over a window that had usually recovered, with Force Quit and stray
+  presses meant for the app as the only ways out. A dialog nobody answers is now
+  resolved as `wait` ten seconds after it goes up: the compositor takes it down,
+  the shell hands the keyboard back to the window it took it from, and the
+  window is pinged again — so a client that stalled under load (a browser's main
+  thread can stall past the five-second deadline) comes back to its window
+  instead of being disconnected over a card the user never got to. A ping
+  Smithay refuses because the earlier one is still unanswered now keeps the
+  window watched too, which is what makes a quiet window asked about again on a
+  later round rather than silently dropped from the watchdog.
 - `viewport msg` fails when the compositor never confirms the message was taken,
   instead of exiting 0. A message nothing answers is followed by a synthetic
   `viewport.msg.barrier` — a type no build dispatches, refused before dispatch on

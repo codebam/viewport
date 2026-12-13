@@ -13,13 +13,21 @@
 //
 // Only xdg windows are pinged: the ping/pong liveness contract is
 // `xdg_wm_base`'s. An X11 window has no such ping, so it is left alone.
+//
+// The dialog is a question, so silence must never be read as the destructive
+// answer: a flag that nobody answers is resolved as "wait" after
+// [`ANR_GRACE`]. Waiting is also what a merely slow client needs — under load
+// a browser's main thread can stall for longer than [`ANR_TIMEOUT`] and still
+// come back, and the ping it never answered stays pending at the client, so
+// its pong clears the flag however late it arrives.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ShellClient;
+use smithay::wayland::shell::PingError;
 
 use crate::state::ViewportState;
 use viewport_ipc::Event;
@@ -30,6 +38,17 @@ use viewport_ipc::Event;
 /// a load — is not mistaken for a dead one.
 const PING_INTERVAL: Duration = Duration::from_secs(1);
 const ANR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the dialog may stay up unanswered before the compositor answers it
+/// itself, as "wait".
+///
+/// The only safe reading of a question nobody answered is the one that leaves
+/// the client alone: a window must never be force-closed by inaction. Ten
+/// seconds is long enough to read the card and pick Force Quit deliberately,
+/// and short enough that a window which recovered from its stall does not keep
+/// the dialog — and the keyboard with it — over a desk somebody has gone back
+/// to using.
+const ANR_GRACE: Duration = Duration::from_secs(10);
 
 /// What one ping round should do with one window.
 ///
@@ -43,25 +62,63 @@ enum AnrStep {
     Wait,
     /// The pong is overdue: flag the window and tell the shell, once.
     Flag,
-    /// Already flagged. The shell has a dialog up; pinging it again (or
-    /// telling the shell again) would either nag the client or stack dialogs.
+    /// Already flagged and still inside the dialog's grace period: the shell
+    /// has the question up, and nothing else is announced. No ping goes out
+    /// either — Smithay refuses a second one while the unanswered ping is
+    /// held, and that older ping is the recovery probe: its pong clears the
+    /// flag however late it arrives.
     Flagged,
+    /// Flagged for longer than the dialog's grace period and still no pong:
+    /// nobody answered, so the compositor answers "wait" for itself.
+    AutoWait,
 }
 
 /// The decision for one window in one ping round.
 ///
-/// `now` and `timeout` are passed in rather than read here so the transitions
-/// can be exercised without a `ViewportState` or a real clock. `saturating_`
-/// guards the "ping sent in the future" case rather than panicking on it.
-fn anr_step(flagged: bool, pending: Option<Instant>, now: Instant, timeout: Duration) -> AnrStep {
-    if flagged {
-        // A dialog is already up: no second ping, no second `view.anr`.
-        return AnrStep::Flagged;
+/// `now`, `timeout` and `grace` are passed in rather than read here so the
+/// transitions can be exercised without a `ViewportState` or a real clock.
+/// `saturating_` guards the "sent in the future" case rather than panicking on
+/// it.
+fn anr_step(
+    flagged_at: Option<Instant>,
+    pending: Option<Instant>,
+    now: Instant,
+    timeout: Duration,
+    grace: Duration,
+) -> AnrStep {
+    if let Some(at) = flagged_at {
+        // The dialog has had its say: past the grace the silence is taken as
+        // "wait" rather than held against the window forever.
+        return if now.saturating_duration_since(at) >= grace {
+            AnrStep::AutoWait
+        } else {
+            AnrStep::Flagged
+        };
     }
     match pending {
         Some(sent) if now.saturating_duration_since(sent) >= timeout => AnrStep::Flag,
         Some(_) => AnrStep::Wait,
         None => AnrStep::Ping,
+    }
+}
+
+/// Whether a window is waiting on an answer after a ping attempt.
+///
+/// A ping that went out certainly is. So is one Smithay refused because the
+/// client still has an unanswered ping (`PingAlreadyPending`): that refusal is
+/// the same silence this watchdog exists for, and a client that never answers
+/// keeps the older ping pending for good — so without this, dropping the
+/// window on the refusal is what would stop it ever being asked about again.
+///
+/// Kept as a pure decision so both outcomes — watched, and not watched — can
+/// be exercised without a `ViewportState`.
+fn anr_waiting_on(sent: Result<(), PingError>) -> bool {
+    match sent {
+        Ok(()) | Err(PingError::PingAlreadyPending(_)) => true,
+        // A ping that never left, for a reason that says nothing about the
+        // client, is not an overdue pong. Only a dead surface lands here, and
+        // there is no window left to ask about.
+        Err(PingError::DeadSurface) => false,
     }
 }
 
@@ -71,16 +128,25 @@ fn anr_step(flagged: bool, pending: Option<Instant>, now: Instant, timeout: Dura
 /// Dropping the pending pings is what stops a window from being flagged the
 /// instant the policy is switched back on: a ping sent before the switch was
 /// never answered, but it is not evidence of silence *after* it.
-fn anr_policy_off(pending: &mut HashMap<u32, Instant>, flagged: &mut HashSet<u32>) -> Vec<u32> {
+fn anr_policy_off(
+    pending: &mut HashMap<u32, Instant>,
+    flagged: &mut HashMap<u32, Instant>,
+) -> Vec<u32> {
     pending.clear();
-    flagged.drain().collect()
+    let resolved = flagged.keys().copied().collect();
+    flagged.clear();
+    resolved
 }
 
 /// A pong arrived for `id`: stop waiting on its ping, and report whether a
 /// dialog was up — the caller resolves it exactly once.
-fn anr_ack(pending: &mut HashMap<u32, Instant>, flagged: &mut HashSet<u32>, id: u32) -> bool {
+fn anr_ack(
+    pending: &mut HashMap<u32, Instant>,
+    flagged: &mut HashMap<u32, Instant>,
+    id: u32,
+) -> bool {
     pending.remove(&id);
-    flagged.remove(&id)
+    flagged.remove(&id).is_some()
 }
 
 impl ViewportState {
@@ -99,8 +165,9 @@ impl ViewportState {
         }
     }
 
-    /// One ping round: ping the windows not already waiting on a pong, and
-    /// flag the ones whose pong is overdue.
+    /// One ping round: ping the windows not already waiting on a pong, flag
+    /// the ones whose pong is overdue, and answer for a dialog that nobody
+    /// did.
     pub fn anr_tick(&mut self) {
         if !self.anr_enabled {
             // Draining on disable: flagged windows get their dialog taken
@@ -124,35 +191,52 @@ impl ViewportState {
 
         for id in candidates {
             let step = anr_step(
-                self.anr_flagged.contains(&id),
+                self.anr_flagged.get(&id).copied(),
                 self.anr_pending.get(&id).copied(),
                 now,
                 ANR_TIMEOUT,
+                ANR_GRACE,
             );
             match step {
-                // Flagged: the dialog is up; waiting: the client is still
-                // inside its grace period.
+                // A dialog is up, or the client is still inside its grace
+                // period on the ping it was sent.
                 AnrStep::Flagged | AnrStep::Wait => {}
                 AnrStep::Flag => {
                     self.anr_pending.remove(&id);
-                    self.anr_flagged.insert(id);
+                    self.anr_flagged.insert(id, now);
                     self.notify_anr(id);
                 }
-                AnrStep::Ping => {
-                    let Some(view) = self.views.get(id) else {
-                        continue;
-                    };
-                    let Some(toplevel) = view.window.toplevel() else {
-                        continue;
-                    };
-                    let serial = SERIAL_COUNTER.next_serial();
-                    // Only a ping that actually went out is waited on; a
-                    // failed send must not become an overdue pong.
-                    if toplevel.client().send_ping(serial).is_ok() {
-                        self.anr_pending.insert(id, now);
-                    }
+                // Nobody answered the dialog. Take it down as "wait" — the
+                // answer that leaves the client alone — and ask the window
+                // again, so a client that has come back is asked afresh
+                // instead of sitting under a question nobody will answer.
+                AnrStep::AutoWait => {
+                    self.anr_flagged.remove(&id);
+                    tracing::debug!("view {id} was not answered: leaving it be");
+                    self.notify(&Event::ViewAnrResolved { id });
+                    self.anr_ping(id, now);
                 }
+                AnrStep::Ping => self.anr_ping(id, now),
             }
+        }
+    }
+
+    /// Ask `id` whether it is alive, and start (or restart) the wait on its
+    /// answer. Shared by the ordinary round and by the grace expiry, which is
+    /// the same ask after an unanswered dialog.
+    fn anr_ping(&mut self, id: u32, now: Instant) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        let Some(toplevel) = view.window.toplevel() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        // A refusal because an earlier ping is still unanswered is the same
+        // silence; only a ping that never left for a reason that says nothing
+        // about the client is not waited on.
+        if anr_waiting_on(toplevel.client().send_ping(serial)) {
+            self.anr_pending.insert(id, now);
         }
     }
 
@@ -216,7 +300,7 @@ mod tests {
     fn policy_off_clears_pings_and_resolves_each_flagged_window_once() {
         let now = Instant::now();
         let mut pending = HashMap::from([(1, now), (2, now)]);
-        let mut flagged = HashSet::from([3, 4]);
+        let mut flagged = HashMap::from([(3, now), (4, now)]);
 
         let mut resolved = anr_policy_off(&mut pending, &mut flagged);
         resolved.sort_unstable();
@@ -236,22 +320,23 @@ mod tests {
     }
 
     /// A window that never answers is flagged once and then left alone — not
-    /// re-pinged and not re-announced every second — while a client that is
-    /// merely slow is only ever waited on.
+    /// re-announced every second — while a client that is merely slow is only
+    /// ever waited on.
     #[test]
     fn an_overdue_pong_is_flagged_exactly_once() {
         let id = 7;
         let start = Instant::now();
         let mut pending = HashMap::new();
-        let mut flagged = HashSet::new();
+        let mut flagged = HashMap::new();
 
         // Round one: nothing outstanding, so the window is pinged.
         assert_eq!(
             anr_step(
-                flagged.contains(&id),
+                flagged.get(&id).copied(),
                 pending.get(&id).copied(),
                 start,
-                ANR_TIMEOUT
+                ANR_TIMEOUT,
+                ANR_GRACE
             ),
             AnrStep::Ping
         );
@@ -260,41 +345,96 @@ mod tests {
         // Inside the deadline it is a slow client, not a dead one.
         assert_eq!(
             anr_step(
-                false,
+                None,
                 pending.get(&id).copied(),
                 start + ANR_TIMEOUT / 2,
-                ANR_TIMEOUT
+                ANR_TIMEOUT,
+                ANR_GRACE
             ),
             AnrStep::Wait
         );
 
         // Drive the round the way `anr_tick` does, a ping interval at a time,
         // for five times the deadline: exactly one flag, on the round the
-        // deadline is reached, and never again.
+        // deadline is reached, and never again while the grace runs.
         let mut flags = 0;
         let mut at = start;
         while at <= start + ANR_TIMEOUT * 5 {
             match anr_step(
-                flagged.contains(&id),
+                flagged.get(&id).copied(),
                 pending.get(&id).copied(),
                 at,
                 ANR_TIMEOUT,
+                ANR_GRACE,
             ) {
                 AnrStep::Flag => {
                     flags += 1;
                     pending.remove(&id);
-                    flagged.insert(id);
+                    flagged.insert(id, at);
                 }
                 AnrStep::Ping => panic!("a flagged window must not be pinged again at {at:?}"),
-                AnrStep::Wait | AnrStep::Flagged => {}
+                AnrStep::Wait | AnrStep::Flagged | AnrStep::AutoWait => {}
             }
             at += PING_INTERVAL;
         }
         assert_eq!(flags, 1, "one dialog, not one per ping round");
-        assert!(flagged.contains(&id));
+        assert!(flagged.contains_key(&id));
         assert!(
             !pending.contains_key(&id),
             "a flagged window is no longer waiting on its pong"
+        );
+    }
+
+    /// A dialog nobody answers is resolved as "wait" once its grace is up —
+    /// never held against the window until somebody finds the card, and never
+    /// force-quit. Eased, the window is an ordinary one again: it is pinged,
+    /// not accused on the spot.
+    #[test]
+    fn an_unanswered_dialog_falls_back_to_wait_after_the_grace() {
+        let flagged_at = Instant::now();
+        let still_up = |offset: Duration| {
+            anr_step(
+                Some(flagged_at),
+                None,
+                flagged_at + offset,
+                ANR_TIMEOUT,
+                ANR_GRACE,
+            )
+        };
+
+        assert_eq!(
+            still_up(Duration::ZERO),
+            AnrStep::Flagged,
+            "the dialog is up while somebody may still answer it"
+        );
+        assert_eq!(
+            still_up(ANR_GRACE - Duration::from_millis(1)),
+            AnrStep::Flagged,
+            "and stays up for the whole grace"
+        );
+        assert_eq!(
+            still_up(ANR_GRACE),
+            AnrStep::AutoWait,
+            "past the grace, silence is answered as wait"
+        );
+        assert_eq!(
+            still_up(ANR_GRACE * 100),
+            AnrStep::AutoWait,
+            "and stays answered: no window is left flagged forever"
+        );
+
+        // Once it has been eased there is no flag left, so the round asks the
+        // window again instead of flagging it for a stall it may have
+        // recovered from.
+        assert_eq!(
+            anr_step(
+                None,
+                None,
+                flagged_at + ANR_GRACE * 100,
+                ANR_TIMEOUT,
+                ANR_GRACE
+            ),
+            AnrStep::Ping
         );
     }
 
@@ -305,7 +445,7 @@ mod tests {
     fn a_matching_pong_resolves_the_dialog_once() {
         let id = 7;
         let mut pending = HashMap::from([(id, Instant::now())]);
-        let mut flagged = HashSet::from([id]);
+        let mut flagged = HashMap::from([(id, Instant::now())]);
 
         assert!(
             anr_ack(&mut pending, &mut flagged, id),
@@ -329,12 +469,33 @@ mod tests {
         // Responding again means the next round starts over with a ping.
         assert_eq!(
             anr_step(
-                false,
+                None,
                 pending.get(&id).copied(),
                 Instant::now(),
-                ANR_TIMEOUT
+                ANR_TIMEOUT,
+                ANR_GRACE
             ),
             AnrStep::Ping
+        );
+    }
+
+    /// A ping that Smithay refused because the client never answered the
+    /// previous one is the same silence, and has to keep the window watched:
+    /// the client that never pongs keeps that ping pending for good, so
+    /// dropping the window on the refusal is what would stop it from ever
+    /// being flagged — or asked about — again.
+    #[test]
+    fn a_refused_ping_still_counts_as_silence() {
+        use smithay::utils::Serial;
+
+        assert!(anr_waiting_on(Ok(())), "a ping that went out is waited on");
+        assert!(
+            anr_waiting_on(Err(PingError::PingAlreadyPending(Serial::from(7)))),
+            "a refused ping is an unanswered one, not an answer"
+        );
+        assert!(
+            !anr_waiting_on(Err(PingError::DeadSurface)),
+            "a dead surface says nothing about the client"
         );
     }
 
@@ -347,12 +508,18 @@ mod tests {
         let sent = Instant::now();
         let later = sent + ANR_TIMEOUT * 10;
         let mut pending = HashMap::from([(id, sent)]);
-        let mut flagged = HashSet::new();
+        let mut flagged = HashMap::new();
 
         // This is the transition the clearing below has to prevent: across the
         // disable window, the stale ping reads as overdue.
         assert_eq!(
-            anr_step(false, pending.get(&id).copied(), later, ANR_TIMEOUT),
+            anr_step(
+                None,
+                pending.get(&id).copied(),
+                later,
+                ANR_TIMEOUT,
+                ANR_GRACE
+            ),
             AnrStep::Flag
         );
 
@@ -362,8 +529,45 @@ mod tests {
         // Re-enabled long after: ping afresh instead of accusing a window
         // that was never asked while the policy was off.
         assert_eq!(
-            anr_step(false, pending.get(&id).copied(), later, ANR_TIMEOUT),
+            anr_step(
+                None,
+                pending.get(&id).copied(),
+                later,
+                ANR_TIMEOUT,
+                ANR_GRACE
+            ),
             AnrStep::Ping
+        );
+    }
+
+    /// The dialog coming down on its own is only worth anything if the shell
+    /// is told: it is the page that draws the card and holds the keyboard with
+    /// it. Eased without a `view.anr_resolved`, the card would stay over a
+    /// window nobody is asking about any more, and every key meant for the app
+    /// would land on it.
+    #[test]
+    fn an_eased_dialog_is_reported_to_the_shell() {
+        let source = include_str!("anr.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = production.find("pub fn anr_tick(").expect("anr_tick");
+        let rest = &production[start..];
+        let end = rest
+            .find("    /// Ask `id` whether it is alive")
+            .expect("the end of anr_tick");
+        let body = &rest[..end];
+
+        let eased = body
+            .split("AnrStep::AutoWait =>")
+            .nth(1)
+            .expect("the auto-wait arm");
+        let arm = &eased[..eased.find("AnrStep::").unwrap_or(eased.len())];
+        assert!(
+            arm.contains("Event::ViewAnrResolved"),
+            "an unanswered dialog must be taken down on the page"
+        );
+        assert!(
+            arm.contains("anr_ping("),
+            "and the window asked again, not dropped from the watchdog"
         );
     }
 
@@ -376,7 +580,9 @@ mod tests {
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         let start = production.find("pub fn anr_tick(").expect("anr_tick");
         let rest = &production[start..];
-        let end = rest.find("pub fn anr_pong(").expect("the end of anr_tick");
+        let end = rest
+            .find("    /// Ask `id` whether it is alive")
+            .expect("the end of anr_tick");
         let body = &rest[..end];
 
         assert!(
@@ -390,6 +596,57 @@ mod tests {
         assert!(
             !body.contains("duration_since("),
             "the deadline comparison belongs to `anr_step`"
+        );
+    }
+
+    /// End to end over a real client: a window whose pong was overdue is
+    /// flagged, and if nobody answers the dialog the round eases it as "wait"
+    /// and asks the window again. Dropped from the watchdog instead — the flag
+    /// kept and no ping sent — a window that had recovered would sit under a
+    /// stale card, and one that had not would never be offered a force quit
+    /// again.
+    #[test]
+    fn an_unanswered_dialog_is_eased_and_the_window_asked_again() {
+        let mut h = crate::handlers::test_client::Harness::new("anr-grace");
+        let (id, _surface, _xdg, _toplevel, _buffer) = h.create_and_map(400, 300, "anr-grace");
+        h.layout(id, 400, 300, false);
+        h.pump();
+
+        // The window's ping went unanswered for longer than the deadline.
+        h.state
+            .anr_pending
+            .insert(id, Instant::now() - ANR_TIMEOUT - Duration::from_millis(1));
+        h.state.anr_tick();
+        assert!(
+            h.state.anr_flagged.contains_key(&id),
+            "a window that missed its ping is flagged"
+        );
+
+        // Nobody answers the dialog; past the grace the compositor answers
+        // "wait" for itself.
+        h.state
+            .anr_flagged
+            .insert(id, Instant::now() - ANR_GRACE - Duration::from_millis(1));
+        h.state.anr_tick();
+        assert!(
+            !h.state.anr_flagged.contains_key(&id),
+            "a dialog nobody answers must come down as wait"
+        );
+        assert!(
+            h.state.anr_pending.contains_key(&id),
+            "and the window must be asked again"
+        );
+
+        // It is alive: it answers the ping that follows the grace, so the
+        // stall it recovered from does not flag it a second time.
+        h.pump();
+        assert!(
+            !h.state.anr_pending.contains_key(&id),
+            "a live client answers the ping sent after the grace"
+        );
+        assert!(
+            h.state.views.get(id).is_some(),
+            "and the client was never force-quit"
         );
     }
 }
