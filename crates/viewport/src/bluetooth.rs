@@ -61,6 +61,12 @@ pub enum Message {
 pub struct Bluetooth {
     worker: Option<mpsc::Sender<Command>>,
     events: Option<smithay::reexports::calloop::channel::Sender<Message>>,
+    /// Whether the worker is meant to be watching, kept here as well as on the
+    /// worker thread. A thread that died took its `watching` with it, and a
+    /// replacement starts not watching — which is a state that drops every
+    /// command the open picker sends. The compositor's own copy is what the
+    /// replacement is told from.
+    watching: bool,
 }
 
 impl Bluetooth {
@@ -79,6 +85,7 @@ impl Bluetooth {
     /// it is why this is a message the shell sends rather than something
     /// inferred here.
     pub fn watch(&mut self, on: bool) {
+        self.watching = on;
         if !on && self.worker.is_none() {
             return;
         }
@@ -96,6 +103,21 @@ impl Bluetooth {
         self.send(Command::Device { address, action });
     }
 
+    /// Hand a command to the worker, starting it if this is the first one.
+    ///
+    /// A worker that has gone is replaced rather than kept. [`start`] hands
+    /// the receiver to the thread it spawns, so the one way `send` fails is
+    /// that the thread has ended — and a thread that ended by panicking is
+    /// the panic paths this file had: the pairing state's lock, and the agent
+    /// path parsed for publication. Keeping the dead sender made every later
+    /// picker action a no-op for the rest of the session — the picker still
+    /// opened, onto the snapshot the last close left — which is Bluetooth
+    /// support ending with nothing in front of anybody to say so.
+    ///
+    /// The replacement is told to watch first, and before the command: a
+    /// fresh thread is not watching, and a worker that is not watching drops
+    /// every `Device` command, which is exactly the one somebody is waiting
+    /// on when they tap a row.
     fn send(&mut self, command: Command) {
         if self.worker.is_none() {
             let Some(events) = self.events.clone() else {
@@ -103,9 +125,28 @@ impl Bluetooth {
             };
             self.worker = Some(start(events));
         }
-        if let Some(worker) = self.worker.as_ref() {
-            let _ = worker.send(command);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let command = match worker.send(command) {
+            Ok(()) => {
+                self.worker = Some(worker);
+                return;
+            }
+            // Handed back by the failed send, which is the only way to still
+            // own it: the thread it was addressed to is gone.
+            Err(mpsc::SendError(command)) => command,
+        };
+        tracing::warn!("bluetooth: the worker had ended; starting another");
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        let worker = start(events);
+        if self.watching && !matches!(command, Command::Watch(true)) {
+            let _ = worker.send(Command::Watch(true));
         }
+        let _ = worker.send(command);
+        self.worker = Some(worker);
     }
 }
 
@@ -315,7 +356,7 @@ impl PairingAgent {
     /// rather than waved through: an agent that says yes to everything is
     /// a pairing prompt that never shows.
     fn request_authorization(&self, device: zbus::OwnedObjectPath) -> Result<(), zbus::fdo::Error> {
-        if self.0.lock().expect("pairing state").authorize(&device) {
+        if crate::dbus_util::lock_unpoisoned(&self.0).authorize(&device) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::Failed(
@@ -332,7 +373,7 @@ impl PairingAgent {
         device: zbus::OwnedObjectPath,
         _uuid: String,
     ) -> Result<(), zbus::fdo::Error> {
-        if self.0.lock().expect("pairing state").authorize(&device) {
+        if crate::dbus_util::lock_unpoisoned(&self.0).authorize(&device) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::Failed(
@@ -345,7 +386,7 @@ impl PairingAgent {
     /// device it was for, so the worker does not go on to trust and connect
     /// a pairing that never happened.
     fn cancel(&self) {
-        self.0.lock().expect("pairing state").cancel();
+        crate::dbus_util::lock_unpoisoned(&self.0).cancel();
     }
 }
 
@@ -847,25 +888,29 @@ impl Worker {
         // worker thread is the one that knows which device it started
         // pairing, and the agent thread is the one BlueZ asks.
         let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
-        if let Err(e) = self.connection.object_server().at_blocking(
-            zbus::ObjectPath::try_from(AGENT_PATH)
-                .expect("a valid agent path")
-                .into(),
-            PairingAgent(pairing.clone()),
-        ) {
-            tracing::warn!("bluetooth: the pairing agent could not be published: {e}");
-            return;
-        }
-        self.pairing = Some(pairing);
-        let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
-            return;
-        };
+        // Parsed once, and refused rather than panicked on. `AGENT_PATH` is a
+        // constant this file can see is a path, so the error is unreachable in
+        // practice — but a panic here would end the worker thread, and with it
+        // Bluetooth support, where the same failure a line below is reported
+        // and returned from.
         let path = match zbus::ObjectPath::try_from(AGENT_PATH) {
             Ok(path) => path,
             Err(e) => {
                 tracing::warn!("bluetooth: {AGENT_PATH} is not an object path: {e}");
                 return;
             }
+        };
+        if let Err(e) = self
+            .connection
+            .object_server()
+            .at_blocking(path.clone().into(), PairingAgent(pairing.clone()))
+        {
+            tracing::warn!("bluetooth: the pairing agent could not be published: {e}");
+            return;
+        }
+        self.pairing = Some(pairing);
+        let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
+            return;
         };
         // See the note on `PairingAgent` for why this capability, and why
         // `RequestDefaultAgent` is not called after it.
@@ -880,7 +925,7 @@ impl Worker {
     /// `RequestAuthorization` the worker is blocked in the `Pair` call.
     fn begin_pairing(&mut self, path: &zbus::OwnedObjectPath) {
         if let Some(pairing) = self.pairing.as_ref() {
-            let mut state = pairing.lock().expect("pairing state");
+            let mut state = crate::dbus_util::lock_unpoisoned(pairing);
             state.pending = Some(path.clone());
             state.cancelled = None;
         }
@@ -893,7 +938,7 @@ impl Worker {
         let Some(pairing) = self.pairing.as_ref() else {
             return false;
         };
-        let mut state = pairing.lock().expect("pairing state");
+        let mut state = crate::dbus_util::lock_unpoisoned(pairing);
         let cancelled = state.was_cancelled(path);
         if state.pending.as_ref() == Some(path) {
             state.pending = None;
@@ -1539,5 +1584,76 @@ mod tests {
             .is_signal_read(),
             "so is a device action, whatever it asks for"
         );
+    }
+
+    /// A panic under the pairing lock must not make the next call panic too.
+    ///
+    /// The state is shared between the worker thread and the agent object
+    /// BlueZ calls, so a panic while either holds it poisons the mutex — and
+    /// an `expect` on that lock turns the following `RequestAuthorization`
+    /// into a second panic on the bus thread rather than the plain refusal it
+    /// should be. Driven through the real agent methods, which is what BlueZ
+    /// reaches.
+    #[test]
+    fn a_poisoned_pairing_lock_refuses_rather_than_panicking() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        // Poisoned the way a panicking holder poisons it: a panic while the
+        // guard is alive, caught here so it does not end the test.
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = shared.lock().expect("an unpoisoned lock");
+            panic!("a holder died with the pairing state locked");
+        }));
+        assert!(died.is_err(), "the holder panicked");
+        assert!(shared.is_poisoned(), "and left the lock poisoned");
+
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let agent = PairingAgent(shared.clone());
+        assert!(matches!(
+            agent.request_authorization(headset.clone()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+        assert!(matches!(
+            agent.authorize_service(headset, "1101".to_owned()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+        // And a cancellation through the same lock returns rather than
+        // panicking on its way out.
+        agent.cancel();
+    }
+
+    /// A worker whose thread has ended is not kept.
+    ///
+    /// The sender a dead thread left behind can never deliver anything, so
+    /// keeping it made every later picker action a no-op — Bluetooth support
+    /// ending for the session with nothing in front of anybody to say so. A
+    /// channel with a live receiver must still get the command it was handed,
+    /// and the watching state the replacement is told from is remembered even
+    /// when there is no worker to tell yet.
+    #[test]
+    fn a_dead_worker_is_dropped_and_a_live_one_is_kept() {
+        let (worker, inbox) = mpsc::channel();
+        let mut bluetooth = Bluetooth {
+            worker: Some(worker),
+            events: None,
+            watching: false,
+        };
+        bluetooth.send(Command::Power(Some(true)));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Power(Some(true)))));
+        assert!(bluetooth.worker.is_some(), "a live worker is kept");
+
+        drop(inbox);
+        bluetooth.send(Command::Power(Some(false)));
+        assert!(
+            bluetooth.worker.is_none(),
+            "a worker that had ended must not be kept"
+        );
+
+        // A picker that opens and closes without a worker standing up still
+        // leaves the state a replacement would be given.
+        let mut idle = Bluetooth::default();
+        idle.watch(true);
+        assert!(idle.watching);
+        idle.watch(false);
+        assert!(!idle.watching);
     }
 }
