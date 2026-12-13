@@ -788,6 +788,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      worth checking are the ones no stubbed getBoundingClientRect can produce —
      a 32:9 and a monitor on its end. */
   + ' gridForTest: { rows: gridRows, counts: gridCounts, build: grid },'
+  + ' adaptiveForTest: typeof cachedArrangement !== "undefined" ? cachedArrangement : undefined,'
   /* Custom bar widgets registered by a user script, and the registry and
      manifest that hold them. Guarded because the feature is being built in
      parallel with these tests: before it lands the names do not exist in the
@@ -4531,6 +4532,57 @@ if (mode === 'tiling') {
     check('and a window opening does rebuild it',
       root().children[0].weight === 1);
     emit({ type: 'view.removed', id: 91 });
+  }
+
+  {
+    /* The arrangement cache: a relayout that changed nothing — a focus
+       bounce here, every gesture frame in the field — must not rebuild the
+       tree. Rebuilding is the O(N²) nest, the shape strings and the live
+       aspect measure; the cache serves the last build keyed on window
+       order, mode and aspect, and the shape comparison in arrangeWorkspace
+       still decides adoption, so a weight set by a divider drag survives
+       and an external mutation is still re-adopted from cache. */
+    const share = globalThis.__shell;
+    const cached = share.adaptiveForTest;
+    const home = root();
+    check('the arrangement cache is wired up', typeof cached === 'function');
+
+    const area = share.outputs
+      .get(share.activeOutput).windowsEl;
+    let measures = 0;
+    const origRect = area.getBoundingClientRect.bind(area);
+    area.getBoundingClientRect = () => { measures++; return origRect(); };
+
+    const orderNow = share.dynamicOrderForTest(home);
+    const before = cached(1, orderNow, home).wanted;
+    /* Prime the aspect memo through the relayout the priming call just ran:
+       the second call below is the gesture frame being modelled, and it must
+       be the one that spends no measure. Counting only its own reads keeps
+       the check honest about the frame it names. */
+    emit({ type: 'view.focused', id: orderNow[0] });
+    measures = 0;
+    const again = cached(1, orderNow, home).wanted;
+    /* The second call still reads the area's live size to key on — the memo
+       is keyed on the numbers, so it cannot know they are unchanged without
+       reading them — but it must not rebuild: the same object comes back. */
+    const servedFromCache = before === again && measures <= 1;
+
+    const reordered = [...orderNow].reverse();
+    const rebuilt = cached(1, reordered, home).wanted;
+    const orderMatters = rebuilt !== before;
+
+    /* Back through the original order: the one-entry cache rebuilt for the
+       reversal, so this is a fresh build of the same shape, not a hit. */
+    const restored = cached(1, orderNow, home).wanted;
+    const orderRestored = restored !== rebuilt
+      && share.shapeOfForTest(
+        { type: 'split', dir: restored.dir, children: restored.children })
+        === share.shapeOfForTest(
+          { type: 'split', dir: before.dir, children: before.children });
+
+    area.getBoundingClientRect = origRect;
+    check('an unchanged relayout serves the cached arrangement without rebuilding',
+      servedFromCache && orderMatters && orderRestored);
   }
 
   /* Back to manual, and the tree is left alone again. */

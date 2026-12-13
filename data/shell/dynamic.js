@@ -245,15 +245,34 @@ function grid(ids, w, h) {
  * ever got. On 16:9 that is invisible — bspPick compares w against h and
  * nothing else, so the guess and the truth agree at every level — which is why
  * it survived. On a rotated monitor it inverts the very first cut, and on a
- * 32:9 it is wrong by a factor of two from the start. */
+ * 32:9 it is wrong by a factor of two from the start.
+ *
+ * The last measured aspect is memoised per workspace as the pair it last
+ * returned. A relayout reads the tiling area's size once per workspace —
+ * including every frame of a gesture, where nothing about the area can have
+ * moved — and the memo keeps the pair it already returned, so the arrangement
+ * cache below keys on stable numbers rather than a fresh pair each frame.
+ * The entry is dropped when the workspace is not on screen, so it keeps the
+ * landscape guess and the next on-screen read is a live one. */
+const aspectMemo = new Map();
+
 function workspaceAspect(workspace) {
+  const cached = aspectMemo.get(workspace);
+  /* windowsAreaOf is null off-screen, which is also where there is nothing to
+     measure: the guess stands, and the entry goes with the host so a return
+     to screen re-measures rather than reviving a stale pair. */
   const area = windowsAreaOf(workspace);
-  if (area) {
-    const w = area.right - area.left;
-    const h = area.bottom - area.top;
-    if (w > 0 && h > 0) return [w, h];
+  if (!area) {
+    aspectMemo.delete(workspace);
+    return [16, 9];
   }
-  return [16, 9];
+  const w = area.right - area.left;
+  const h = area.bottom - area.top;
+  if (!(w > 0 && h > 0)) return [16, 9];
+  if (cached && cached[0] === w && cached[1] === h) return cached;
+  const aspect = [w, h];
+  aspectMemo.set(workspace, aspect);
+  return aspect;
 }
 
 /* Whether this workspace's tree is generated rather than made by hand.
@@ -269,15 +288,45 @@ function dynamicArrangementActive(workspace) {
 
 /* What one workspace's shape should be, given its windows in tree order and
  * its screen. `root` is the workspace's tree, which masterStack sets the
- * direction of in place; the returned shape carries it as well. */
-function arrangementFor(workspace, ids, root) {
+ * direction of in place; the returned shape carries it as well.
+ *
+ * Cached per workspace and keyed on the whole input — window order, mode and
+ * aspect — because building it is not free: the nest is O(N²) slice-recursion
+ * and the arrangement is rebuilt on every relayout, gesture frames included,
+ * even when nothing it depends on has changed. A hit returns the cached tree
+ * without rebuilding; the caller still compares its shape against the live
+ * tree, so an arrangement adopted earlier and then mutated elsewhere is
+ * re-adopted from cache rather than rebuilt, and a weight a divider drag set
+ * is still preserved whenever the shapes match. The cache is one entry per
+ * workspace — the last arrangement it built — so a mode switch away and back
+ * rebuilds once, exactly as a window opening does. */
+const arrangementCache = new Map();
+
+function cachedArrangement(workspace, ids, root) {
+  const mode = tilingModeOf(workspace);
+  const aspect = mode === 'master-stack' ? null : workspaceAspect(workspace);
+  const key = `${mode}|${aspect ? aspect.join('x') : ''}|${ids.join(',')}`;
+  const hit = arrangementCache.get(workspace);
+  if (hit && hit.key === key) return hit;
+  const wanted = arrangementFor(workspace, ids, root, aspect);
+  const entry = {
+    key, wanted,
+    shape: shapeOf({ type: 'split', dir: wanted.dir, layout: 'split', children: wanted.children }),
+  };
+  arrangementCache.set(workspace, entry);
+  return entry;
+}
+
+/* `aspect` is workspaceAspect()'s answer when the caller already took it for
+ * the cache key; arrangementFor takes it so building never measures twice. */
+function arrangementFor(workspace, ids, root, aspect = null) {
   const mode = tilingModeOf(workspace);
 
   if (mode === 'master-stack') {
     return { dir: 'horizontal', children: masterStack(ids, root) };
   }
 
-  const [w, h] = workspaceAspect(workspace);
+  const [w, h] = aspect ?? workspaceAspect(workspace);
 
   if (mode === 'grid') return grid(ids, w, h);
 
@@ -310,18 +359,19 @@ function arrangeWorkspace(workspace) {
   const root = workspaces.get(workspace);
   if (!root) return;
 
-  const wanted = arrangementFor(workspace, dynamicOrder(root), root);
+  const entry = cachedArrangement(workspace, dynamicOrder(root), root);
 
-  /* Nothing to do if it already looks like this. Cheaper than it reads — the
-     candidate is a couple of dozen small objects and is thrown away — and it
-     is what keeps a divider drag from resetting the weight it is setting: a
-     drag changes weights and nothing else, so the shape is unchanged on every
-     one of the relayouts it runs. */
-  const before = shapeOf(root);
-  const after = shapeOf({ type: 'split', dir: wanted.dir, layout: 'split', children: wanted.children });
-  if (before === after) return;
+  /* Nothing to do if it already looks like this. The candidate is now the
+     cached tree with its shape already taken, so a relayout that changed
+     nothing costs one shape string and no allocation; and the comparison is
+     what keeps a divider drag from resetting the weight it is setting: a
+     drag changes weights and nothing else, so the shape is unchanged on
+     every relayout it runs. `layout` rides in that shape, so a tabbed or
+     stacked root whose children already match still mismatches and the
+     adopt below is what clears it to 'split'. */
+  if (shapeOf(root) === entry.shape) return;
 
-  adoptArrangement(root, wanted);
+  adoptArrangement(root, entry.wanted);
 }
 
 /* Move one window one place through the order an arrangement is built from.
@@ -350,7 +400,7 @@ function moveLeafInOrder(workspace, id, direction) {
   if (target < 0 || target >= ids.length) return false;
 
   [ids[index], ids[target]] = [ids[target], ids[index]];
-  adoptArrangement(root, arrangementFor(workspace, ids, root));
+  adoptArrangement(root, cachedArrangement(workspace, ids, root).wanted);
   return true;
 }
 
