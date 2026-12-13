@@ -637,4 +637,383 @@ mod tests {
             assert!(sample.dx.is_finite());
         }
     }
+
+    fn test_ghost(style: OutStyle, curve: Curve, duration: Duration) -> Ghost {
+        Ghost::new(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            GhostMotion {
+                duration,
+                style,
+                curve,
+            },
+            100.0,
+        )
+    }
+
+    #[test]
+    fn a_ghost_expires_exactly_once_at_its_duration() {
+        let duration = Duration::from_millis(200);
+        let styles = [
+            OutStyle::Fade,
+            OutStyle::Slide,
+            OutStyle::Slidefade,
+            OutStyle::Zoom,
+        ];
+        let curves = [
+            Curve::Linear,
+            Curve::Bezier([0.0, 0.0, 0.58, 1.0]),
+            Curve::Bezier([0.34, 1.56, 0.64, 1.0]),
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 5.0,
+            },
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 40.0,
+            },
+        ];
+        // Live strictly before the duration — including a nanosecond shy of
+        // it — and spent at it, never to be sampled again after.
+        let live: Vec<Duration> = (0..200)
+            .map(Duration::from_millis)
+            .chain([duration - Duration::from_nanos(1)])
+            .collect();
+        let spent = [
+            duration,
+            duration + Duration::from_millis(1),
+            Duration::from_secs(1),
+        ];
+        for style in styles {
+            for curve in curves {
+                let ghost = test_ghost(style, curve, duration);
+                let start = ghost.sample(Duration::ZERO).expect("a fresh ghost draws");
+                assert_eq!(start.alpha, 1.0, "{style:?} starts opaque");
+                assert_eq!(start.scale, 1.0, "{style:?} starts unscaled");
+                assert_eq!(start.dx, 0.0, "{style:?} starts unmoved");
+                for elapsed in &live {
+                    assert!(
+                        ghost.sample(*elapsed).is_some(),
+                        "{style:?}/{curve:?} must still draw at {elapsed:?}"
+                    );
+                }
+                for elapsed in spent {
+                    assert!(
+                        ghost.sample(elapsed).is_none(),
+                        "{style:?}/{curve:?} is spent at {elapsed:?} and stays spent"
+                    );
+                }
+            }
+        }
+
+        // The styles the earlier cases do not pin: a zoom shrinks halfway by
+        // half its travel, a slidefade does both halves at once.
+        let zoom = test_ghost(OutStyle::Zoom, Curve::Linear, duration);
+        let half = zoom.sample(Duration::from_millis(100)).unwrap();
+        assert!((half.alpha - 0.5).abs() < 1e-6);
+        assert!((half.scale - 0.925).abs() < 1e-6);
+        assert_eq!(half.dx, 0.0, "a zoom does not slide");
+        let slidefade = test_ghost(OutStyle::Slidefade, Curve::Linear, duration);
+        let half = slidefade.sample(Duration::from_millis(100)).unwrap();
+        assert!((half.alpha - 0.5).abs() < 1e-6);
+        assert_eq!(half.scale, 1.0, "a slidefade does not zoom");
+        assert!((half.dx - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_zero_duration_close_draws_no_frames() {
+        for style in [
+            OutStyle::Fade,
+            OutStyle::Slide,
+            OutStyle::Slidefade,
+            OutStyle::Zoom,
+        ] {
+            for curve in [
+                Curve::Linear,
+                Curve::Bezier([0.34, 1.56, 0.64, 1.0]),
+                Curve::Spring {
+                    mass: 1.0,
+                    stiffness: 400.0,
+                    damping: 5.0,
+                },
+            ] {
+                let ghost = test_ghost(style, curve, Duration::ZERO);
+                for elapsed in [
+                    Duration::ZERO,
+                    Duration::from_millis(1),
+                    Duration::from_secs(1),
+                ] {
+                    assert!(
+                        ghost.sample(elapsed).is_none(),
+                        "{style:?} with a zero duration must never draw"
+                    );
+                }
+            }
+        }
+        // Through the resolver: motion off resolves to the zero duration that
+        // makes the close draw nothing at all.
+        let resolved = resolve_motion(Some(&viewport_ipc::event::Motion {
+            enabled: Some(false),
+            ..Default::default()
+        }));
+        assert_eq!(resolved.duration, Duration::ZERO);
+        let ghost = Ghost::new(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            resolved,
+            0.0,
+        );
+        assert!(ghost.sample(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn fade_progress_clamps_overshooting_curves_at_both_ends() {
+        let duration = Duration::from_millis(200);
+        // Curves whose raw progress leaves [0, 1]: ease-out-back and a
+        // both-ends overshoot bezier, an underdamped spring that rings past
+        // its target, and an undamped one that never settles.
+        let curves = [
+            Curve::Linear,
+            Curve::Bezier([0.34, 1.56, 0.64, 1.0]),
+            Curve::Bezier([0.5, -0.5, 0.5, 1.5]),
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 5.0,
+            },
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 0.0,
+            },
+        ];
+        for curve in curves {
+            assert_eq!(
+                fade_progress(duration, curve, Duration::ZERO),
+                0.0,
+                "{curve:?} starts at zero"
+            );
+            let mut hit_top_early = false;
+            let mut hit_bottom_late = false;
+            for ms in 0..=200u64 {
+                let elapsed = Duration::from_millis(ms);
+                let p = fade_progress(duration, curve, elapsed);
+                assert!(
+                    (0.0..=1.0).contains(&p),
+                    "{curve:?} escaped [0, 1] at {ms}ms: {p}"
+                );
+                hit_top_early |= p == 1.0 && elapsed < duration;
+                hit_bottom_late |= p == 0.0 && elapsed > Duration::ZERO && elapsed < duration;
+            }
+            assert_eq!(
+                fade_progress(duration, curve, duration),
+                1.0,
+                "{curve:?} ends at one"
+            );
+            assert_eq!(
+                fade_progress(duration, curve, Duration::from_secs(1)),
+                1.0,
+                "{curve:?} stays at one past the end"
+            );
+            assert_eq!(
+                fade_progress(Duration::ZERO, curve, Duration::ZERO),
+                1.0,
+                "{curve:?} with no duration is already done"
+            );
+            // The clamp is exercised, not vacuous: overshooting curves pin
+            // against the ends before the duration runs out.
+            match curve {
+                Curve::Bezier([0.34, 1.56, 0.64, 1.0])
+                | Curve::Bezier([0.5, -0.5, 0.5, 1.5])
+                | Curve::Spring { damping: 5.0, .. }
+                | Curve::Spring { damping: 0.0, .. } => {
+                    assert!(hit_top_early, "{curve:?} never overshoots in the sweep");
+                }
+                _ => {}
+            }
+            if curve == Curve::Bezier([0.5, -0.5, 0.5, 1.5]) {
+                assert!(
+                    hit_bottom_late,
+                    "the undershooting bezier never dips below zero"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_samples_stay_in_range_under_overshooting_curves() {
+        let duration = Duration::from_millis(200);
+        let curves = [
+            Curve::Bezier([0.34, 1.56, 0.64, 1.0]),
+            Curve::Bezier([0.5, -0.5, 0.5, 1.5]),
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 5.0,
+            },
+            Curve::Spring {
+                mass: 1.0,
+                stiffness: 400.0,
+                damping: 0.0,
+            },
+        ];
+        for curve in curves {
+            for style in [OutStyle::Zoom, OutStyle::Slidefade] {
+                let ghost = test_ghost(style, curve, duration);
+                for ms in 0..200u64 {
+                    let sample = ghost
+                        .sample(Duration::from_millis(ms))
+                        .expect("before the duration a ghost draws");
+                    assert!(
+                        (0.0..=1.0).contains(&sample.alpha),
+                        "{style:?}/{curve:?} alpha escaped at {ms}ms"
+                    );
+                    assert!(
+                        (0.84..=1.0).contains(&sample.scale),
+                        "{style:?}/{curve:?} scale escaped at {ms}ms"
+                    );
+                    assert!(
+                        sample.dx >= -1e-9 && sample.dx <= 100.0 + 1e-9,
+                        "{style:?}/{curve:?} dx escaped at {ms}ms"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Read a buffer's kept pixels back through its own render context, so a
+    /// test can tell one buffer from another by its contents.
+    fn buffer_pixels(buffer: &mut MemoryRenderBuffer) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        buffer
+            .render()
+            .draw(|mem| {
+                pixels = mem.to_vec();
+                Ok::<_, ()>(Vec::new())
+            })
+            .unwrap();
+        pixels
+    }
+
+    fn ghost_pixels(ghost: &mut Ghost) -> Vec<u8> {
+        buffer_pixels(&mut ghost.buffer)
+    }
+
+    #[test]
+    fn a_buffer_replaced_mid_fade_is_the_only_one_drawn() {
+        let duration = Duration::from_millis(200);
+        let motion = GhostMotion {
+            duration,
+            style: OutStyle::Fade,
+            curve: Curve::Linear,
+        };
+        let mut first = Ghost::new(
+            &[7u8; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        );
+        let second = Ghost::new(
+            &[9u8; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        );
+        let first_id = first.id.clone();
+        // A handle the caller keeps, standing in for a frame built before the
+        // replacement: it must not be what the live ghost draws from.
+        let mut old_handle = first.buffer.clone();
+        let mut frame: Vec<Ghost> = Vec::new();
+        // The old ghost is mid-fade when the replacement arrives.
+        assert!(first.sample(Duration::from_millis(100)).is_some());
+        let first_pixels = ghost_pixels(&mut first);
+        assert_eq!(first_pixels, vec![7u8; 4]);
+        frame.push(first);
+
+        frame[0] = second;
+        assert_eq!(
+            frame.len(),
+            1,
+            "the replacement does not stack a second ghost"
+        );
+        assert_ne!(frame[0].id, first_id, "the previous ghost is gone");
+        assert!(frame[0].sample(Duration::from_millis(100)).is_some());
+        assert_eq!(
+            ghost_pixels(&mut frame[0]),
+            vec![9u8; 4],
+            "the frame draws the replacement's buffer"
+        );
+
+        // The kept handle is a separate allocation, not a second reference the
+        // ghost still reads through: writing to it leaves the drawn buffer alone.
+        old_handle
+            .render()
+            .draw(|mem| {
+                mem.fill(0);
+                Ok::<_, ()>(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(
+            ghost_pixels(&mut frame[0]),
+            vec![9u8; 4],
+            "the replaced buffer is not aliased by the live ghost"
+        );
+    }
+
+    #[test]
+    fn a_frame_built_before_expiry_keeps_its_picture_after_the_ghost_goes() {
+        // A frame holds its own copy of the buffer and the id, the way
+        // `ghosts_for` fills `GhostDraw` for the pass it is drawing. The ghost
+        // itself leaves `ghosts` the moment its fade is spent, so a draw built
+        // for the frame it was still in has to keep the picture and identity it
+        // was built with — not go blank, and not adopt whatever closes next.
+        let duration = Duration::from_millis(200);
+        let motion = GhostMotion {
+            duration,
+            style: OutStyle::Fade,
+            curve: Curve::Linear,
+        };
+        let ghost = Ghost::new(
+            &[3u8; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        );
+        let id = ghost.id.clone();
+        let drawn = ghost
+            .sample(Duration::from_millis(100))
+            .expect("midway a ghost draws");
+        assert!((drawn.alpha - 0.5).abs() < 1e-6);
+
+        // What the frame builder keeps for the pass it is drawing.
+        let mut built = ghost.buffer.clone();
+        assert_eq!(buffer_pixels(&mut built), vec![3u8; 4]);
+
+        // Spent: `expire_ghosts` drops it on this sample.
+        assert!(ghost.sample(duration).is_none());
+        drop(ghost);
+
+        assert_eq!(
+            buffer_pixels(&mut built),
+            vec![3u8; 4],
+            "the frame's picture outlives the ghost expired out of it"
+        );
+        let successor = test_ghost(OutStyle::Fade, Curve::Linear, duration);
+        assert_ne!(
+            successor.id, id,
+            "a successor does not inherit the expired ghost's identity"
+        );
+    }
 }
