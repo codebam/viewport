@@ -1354,6 +1354,8 @@ pub(super) fn apply_config(
                     }
                 }
             }
+            let changed =
+                enabled.is_some() || hot_reload.is_some() || enable.is_some() || disable.is_some();
             if let Some(enabled) = enabled {
                 state.extensions_policy.enabled = enabled;
             }
@@ -1366,7 +1368,24 @@ pub(super) fn apply_config(
             if let Some(disable) = disable {
                 state.extensions_policy.disable = disable;
             }
+            // Any field present is a runtime change the panel means, so the
+            // whole effective policy is what `config.save` writes — a
+            // partial message (a bare `--disable`) must not leave the other
+            // fields to the file, which is the silent-revert this setter
+            // existed to avoid. The `config` event carries the same values
+            // (`notify_config` stamps the live policy), so the panel reads
+            // back what it just set.
             state.sync_shell_extensions(None, false);
+            if changed {
+                state.settings_touched.insert(SettingKey::Extensions);
+                state.config.extensions = Some(viewport_ipc::event::Extensions {
+                    enabled: Some(state.extensions_policy.enabled),
+                    hot_reload: Some(state.extensions_hot_reload),
+                    enable: Some(state.extensions_policy.enable.clone()),
+                    disable: Some(state.extensions_policy.disable.clone()),
+                });
+                state.notify_config();
+            }
         }
 
         other => return Err(Box::new(other)),
@@ -1588,6 +1607,9 @@ fn config_save(state: &mut ViewportState) {
             .flatten(),
         magnify: has(SettingKey::Magnify)
             .then(|| state.config.magnify.clone())
+            .flatten(),
+        extensions: has(SettingKey::Extensions)
+            .then(|| state.config.extensions.clone())
             .flatten(),
         outputs: Default::default(),
     };

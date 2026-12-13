@@ -56,6 +56,7 @@ fn minimal_config() -> Config {
         input: None,
         notifications: None,
         magnify: None,
+        extensions: None,
     }
 }
 

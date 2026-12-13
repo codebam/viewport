@@ -352,6 +352,12 @@ pub struct Config {
     /// can write it back. Absent means the compositor keeps whatever it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnify: Option<Magnify>,
+
+    /// The user shell-extension policy, as the `extensions` block in the
+    /// config file. Carried so the panel can show what it is and `config.save`
+    /// can write it back. Absent means the compositor keeps whatever it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Extensions>,
 }
 
 /// Global multipliers applied to the shell-owned per-window opacity.
@@ -796,6 +802,33 @@ impl Default for Magnify {
             max: 8.0,
         }
     }
+}
+
+/// The user shell-extension policy, as `extensions` in the config file,
+/// carried so the panel can show what it is and `config.save` can write it
+/// back.
+///
+/// Every field optional so an absent one leaves what the compositor had
+/// standing — the same rule `configApply`'s extensions block states.
+/// `enabled` is the master switch (absent is on); `hot_reload` is whether
+/// edits under the scanned directories push `extensions.changed` (absent is
+/// on); `enable`/`disable` are extension IDs the policy forces on or off,
+/// `disable` winning, as the file spells them. `dirs` is deliberately not
+/// carried: it names where extensions are found, not whether they run, and
+/// `config.extensions` cannot change it — persisting a resolved absolute
+/// scan path beside the file would freeze one machine's layout into the
+/// overlay. The file's own `dirs` stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extensions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable: Option<Vec<String>>,
 }
 
 /// How the shell animates, as `motion` in the config file, carried to the
