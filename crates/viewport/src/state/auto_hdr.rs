@@ -193,6 +193,11 @@ impl ViewportState {
         }
 
         let plan = auto_hdr_plan(enabled, views, &self.auto_hdr, |name| {
+            // The cached flag, which `set_hdr` and `restore_hdr` keep in step
+            // with the connector: a screen a VT switch handed back in SDR
+            // answers false here once the session has come back, so the window
+            // on it gets its screen again instead of being skipped as one this
+            // code already switched.
             self.hdr_enabled(name)
         });
 

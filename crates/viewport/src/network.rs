@@ -518,7 +518,7 @@ impl Worker {
         // network. Dropped rather than patched by hand so that the next read
         // takes the daemon's answer — including whatever name it gave the
         // connection it just created.
-        self.known_at = None;
+        self.cache.known_at = None;
         Ok(())
     }
 

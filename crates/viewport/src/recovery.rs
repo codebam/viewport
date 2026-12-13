@@ -607,6 +607,12 @@ impl ViewportState {
         // The reset cleared every gamma ramp, and the client that set one has no
         // way to know.
         self.restore_gamma();
+        // And the same reset cleared the connectors' HDR properties. Taking the
+        // device back here is the same pass a VT switch back makes, so the same
+        // state has to be put back — a card that was driving an HDR panel comes
+        // back in SDR otherwise, while the flag the render loop converts for
+        // still says HDR.
+        self.restore_hdr();
         for id in ids {
             self.render(id);
         }

@@ -5,6 +5,14 @@
 use super::*;
 
 impl ViewportState {
+    /// Whether an output is recorded as being in HDR.
+    ///
+    /// The cached half of the pair: asked of the connector it costs a DRM
+    /// property read, and this is called for every screen on every layout
+    /// announcement, every config reload and every auto-HDR decision. It is
+    /// kept in step with the connector at the only two moments they can drift —
+    /// `restore_hdr` after a VT switch or a GPU reset, and `set_hdr`, which asks
+    /// the connector and corrects this when they disagree.
     pub fn hdr_enabled(&self, name: &str) -> bool {
         self.udev
             .as_ref()
@@ -111,31 +119,65 @@ impl ViewportState {
             anyhow::bail!("no such output");
         };
 
-        // The surface's own flag is what this function records its decision in,
-        // so a request for the state the output already holds is a no-op — and
-        // does not pay for the two atomic commits below. A reload that leaves
-        // the HDR setting alone used to program it again on every head.
-        //
-        // It is a no-op only when the connector still states that state, which
-        // is why the flag alone does not decide it. A modeset rebuilds
-        // connector state from what the compositor passes to it, and a driver
-        // may resolve a property to something else, so the record can outlive
-        // the state it describes — and a request to put the screen back then
-        // skips itself forever, leaving a panel in SDR that every client and
-        // the shell are told is in HDR. Reading the connector costs one ioctl
-        // per request, and only requests pay it.
-        let recorded = udev
-            .surface(crtc)
-            .is_some_and(|surface| surface.hdr == enabled);
-
         // The card this screen is on. A connector handle means nothing on any
         // other, so asking the primary about a monitor plugged into the second
         // card either finds nothing — and reports a display that does support
         // HDR as one that does not — or finds an unrelated connector with the
         // same handle and turns HDR on for the wrong screen.
-        let Some(gpu) = udev.devices.get_mut(crtc.device) else {
+        let Some(gpu) = udev.devices.get(crtc.device) else {
             anyhow::bail!("no such gpu");
         };
+        let device = gpu.manager.device();
+
+        // What this compositor recorded it did, and what the connector is in
+        // now — two different things. A VT switch hands every connector back at
+        // the console's own state, `Colorspace` at its default and the metadata
+        // cleared, in the same pass that resets the gamma ramps, while the flag
+        // that records the decision survives it. Reading the connector costs
+        // one ioctl per request, and only requests pay it.
+        //
+        // Both halves of the connector's answer are asked, because neither one
+        // is the pair: `enabled` names the colorspace, `states` compares the
+        // metadata frame with the one this compositor would send.
+        let recorded = udev.surface(crtc).is_some_and(|surface| surface.hdr) == enabled;
+        let current = crate::hdr::enabled(device, connector);
+
+        // A request for the state the output already holds is a no-op, and does
+        // not pay for the two atomic commits below — a reload that leaves the
+        // HDR setting alone used to program it again on every head.
+        //
+        // The record alone does not decide it. A modeset rebuilds connector
+        // state from what this compositor passes to it, and a driver may
+        // resolve a property to something else, so the record can outlive the
+        // state it describes — and a request to put the screen back then skips
+        // itself forever, leaving a panel in SDR that every client and the
+        // shell are told is in HDR. So the connector has to state the requested
+        // state as well; that is also what makes this work after a VT switch,
+        // where the panel is back in SDR while the flag still says HDR.
+        if recorded && crate::hdr::states(device, connector, enabled) && current == enabled {
+            return Ok(());
+        }
+
+        // The record agrees with nothing here, but the panel may already hold
+        // the requested state — the case the flag-only guard could never leave:
+        // after a VT switch it made both the `output.hdr` toggle and automatic
+        // HDR ask for an HDR screen and be told there was nothing to do, while
+        // the panel stayed in SDR. Nothing has to be committed, but the record
+        // disagrees with the panel and everything else answers from it: the
+        // render loop converts into whatever it says, and the badge and every
+        // client are told. Correct it here and announce it, rather than
+        // committing a state the panel already holds — a refused commit would
+        // return early and leave the record lying.
+        if current == enabled && crate::hdr::states(device, connector, enabled) {
+            if let Some(surface) = udev.surface_mut(crtc) {
+                surface.hdr = enabled;
+            }
+            self.notify_output_colour(name);
+            self.notify_output_layout();
+            self.needs_render = true;
+            return Ok(());
+        }
+
         // The session-level answer above is not enough for this screen: this
         // card can have fallen back to GLES while the first one is Vulkan.
         if !gpu.renderer.colour_managed() {
@@ -146,10 +188,6 @@ impl ViewportState {
             );
             tracing::warn!("{reason}");
             anyhow::bail!(reason);
-        }
-        let device = gpu.manager.device();
-        if recorded && crate::hdr::states(device, connector, enabled) {
-            return Ok(());
         }
         if !crate::hdr::capable(device, connector) {
             anyhow::bail!("the display does not offer BT.2020 with PQ metadata");
@@ -193,6 +231,62 @@ impl ViewportState {
         // Everything on screen was drawn for the old colour space.
         self.needs_render = true;
         Ok(())
+    }
+
+    /// Put back the HDR connector state that a handover of the device dropped.
+    ///
+    /// A VT switch and a GPU reset are the same pass over the card: the
+    /// compositor loses the device, and everything it had programmed on the
+    /// connectors goes with it. The gamma ramp is restored because the kernel
+    /// reset it and the client that set one has no way to know; `Colorspace`
+    /// and `HDR_OUTPUT_METADATA` are reset by the same handover, and a screen
+    /// this compositor had switched into HDR came back in SDR while the flag it
+    /// records the decision in — what the render loop converts for, what the
+    /// badge draws and what every client is told — still said HDR.
+    ///
+    /// The flag is what names the screens to ask about: it is the only record
+    /// of which ones were in HDR, and `set_hdr` commits only where the
+    /// connector disagrees, so a screen the kernel handed back still in HDR
+    /// costs a property read and nothing else.
+    pub fn restore_hdr(&mut self) {
+        let Some(udev) = self.udev.as_ref() else {
+            return;
+        };
+        let names: Vec<String> = udev
+            .surfaces()
+            .filter(|surface| surface.hdr)
+            .map(|surface| surface.output.name())
+            .collect();
+
+        for name in names {
+            if let Err(e) = self.set_hdr(&name, true) {
+                // The panel is not in HDR, so nothing may go on saying it is —
+                // and no client or badge may be left reading the flag. Give the
+                // switch up rather than reporting a screen lit in PQ that is
+                // not: this is the same rule `hdr::set` follows when the frame
+                // it would send does not read back, applied one level up.
+                tracing::warn!("{name}: could not put HDR back after the handover: {e:#}");
+                if let Some(udev) = self.udev.as_mut() {
+                    if let Some(surface) = udev
+                        .surfaces_mut()
+                        .find(|surface| surface.output.name() == name)
+                    {
+                        surface.hdr = false;
+                    }
+                }
+                // Nothing here put this screen in HDR any more, so the next
+                // decision has to be free to claim it again.
+                self.auto_hdr.remove(&name);
+                self.notify_output_colour(&name);
+                self.notify_output_layout();
+            }
+        }
+
+        // A re-decision is owed either way: the screens were switched for
+        // windows that a pause and a resume did not move, and whatever was
+        // recorded about the session the switches were made in is stale.
+        self.auto_hdr_pending = true;
+        self.needs_render = true;
     }
 
     /// Turn variable refresh on or off for every output that supports it.
@@ -303,6 +397,96 @@ impl ViewportState {
 
 #[cfg(test)]
 mod output_control_tests {
+    /// One method of `ViewportState`, out of its source, up to its own closing
+    /// brace: inner blocks close deeper, so the first line that holds four
+    /// spaces and a brace is the end of the method.
+    fn method_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} in the source"));
+        let rest = &source[start..];
+        let end = rest.find("\n    }").map_or(rest.len(), |end| end + 6);
+        &rest[..end]
+    }
+
+    /// A request for the state the connector already holds is a no-op, so what
+    /// decides that has to be the connector. A guard on the cached flag made the
+    /// switch do nothing in the one case it is needed: a VT switch hands the
+    /// panel back in SDR and leaves the flag saying HDR, and then both the
+    /// `output.hdr` toggle and automatic HDR were told there was nothing to do.
+    #[test]
+    fn the_hdr_guard_asks_the_connector_not_the_cached_flag() {
+        let body = method_body(include_str!("output_controls.rs"), "pub fn set_hdr");
+        assert!(
+            body.contains("crate::hdr::enabled("),
+            "the no-op guard has to read the connector, which a VT switch resets"
+        );
+        assert!(
+            !body.contains("surface.hdr == enabled"),
+            "the cached flag is not the connector: it survives a switch the panel does not"
+        );
+        assert!(
+            body.contains("notify_output_colour(") && body.contains("notify_output_layout("),
+            "a stale record corrected without a commit still has to be told to the clients \
+             and the shell badge that read it"
+        );
+    }
+
+    /// Putting the connector state back is only worth half as much if the
+    /// cached flag is left saying HDR when the commit was refused: the render
+    /// loop converts for the flag, and the badge and every client are told from
+    /// it. The panel is the thing that can be seen.
+    #[test]
+    fn a_refused_restore_gives_the_switch_up_rather_than_the_panel() {
+        let body = method_body(include_str!("output_controls.rs"), "pub fn restore_hdr");
+        assert!(
+            body.contains("self.set_hdr(&name, true)"),
+            "the state to put back is the one the flag records"
+        );
+        assert!(
+            body.contains("surface.hdr = false"),
+            "a screen the commit could not put back is not one to report as HDR"
+        );
+        assert!(
+            body.contains("auto_hdr.remove("),
+            "a screen this code no longer holds in HDR has to be claimable again"
+        );
+        assert!(
+            body.contains("auto_hdr_pending = true"),
+            "the decision was made about a session that no longer exists"
+        );
+    }
+
+    /// Both handovers reset the same connector properties in the same pass that
+    /// resets the gamma ramps, and both used to restore only the ramp. Checked
+    /// at both sites, because fixing one and not the other is a panel that comes
+    /// back dark in HDR on a VT switch and not after a GPU reset — the kind of
+    /// difference nobody finds on purpose.
+    #[test]
+    fn both_paths_that_hand_the_device_back_put_hdr_back() {
+        let resume = method_body(include_str!("../udev.rs"), "pub fn on_session_resumed");
+        let reset = method_body(include_str!("../recovery.rs"), "fn reactivate_device");
+        for (path, body) in [
+            ("a session resume", resume),
+            ("a device reactivation after a reset", reset),
+        ] {
+            assert!(
+                body.contains("self.restore_gamma();"),
+                "{path}: the pass this is about is the one that restores the ramp"
+            );
+            assert!(
+                body.contains("self.restore_hdr();"),
+                "{path}: the same pass reset the HDR connector properties, so it has to \
+                 put them back too"
+            );
+        }
+        assert!(
+            resume.find("self.restore_hdr();") < resume.find("self.render(id);"),
+            "the panel has to be put back before the first frame is drawn into it"
+        );
+    }
+
     /// The blank path is the one that changes power without any client asking,
     /// and it is exactly the path that used to leave output-power watchers
     /// reading On. The helper's truth table cannot catch a missing `changed`

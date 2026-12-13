@@ -3159,6 +3159,12 @@ impl ViewportState {
         // The kernel reset every gamma ramp when the session was handed over,
         // and the client that set one has no way to know.
         self.restore_gamma();
+        // The same handover reset the HDR connector properties, and the flag
+        // that says which screens were in HDR survived it: put those back
+        // before the first frame is drawn into a panel that is no longer in it,
+        // and let the auto-HDR decision run again — a window that has gone
+        // while the VT was away owes its screen back.
+        self.restore_hdr();
         for id in crtcs {
             self.render(id);
         }
