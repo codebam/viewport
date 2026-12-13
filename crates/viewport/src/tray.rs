@@ -110,6 +110,15 @@ const MAX_THEME_PATH: usize = 4096;
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
 /// The most the resolved-icon cache may hold, in bytes of data URLs.
 const MAX_ICON_CACHE_BYTES: usize = 8 << 20;
+/// The most every icon in one snapshot may contribute together.
+///
+/// [`MAX_ICON_CACHE_BYTES`] bounds what is cached, not what is sent: an item
+/// keeps its own copy of its URL, so [`MAX_ITEMS`] items at the per-icon
+/// budget would still be several megabytes serialised into a single
+/// `tray.update`. Past this, an item is sent without its icon — the row keeps
+/// its label, which is how an item that has no icon already looks — rather
+/// than the message growing with the number of applications on the bus.
+const MAX_SNAPSHOT_ICON_BYTES: usize = 4 << 20;
 
 /// How many items the tray will hold.
 ///
@@ -1712,9 +1721,31 @@ impl Worker {
     }
 
     fn publish(&self) {
-        let items = self.entries.iter().map(|e| e.item.clone()).collect();
+        let items = snapshot(self.entries.iter().map(|entry| entry.item.clone()));
         let _ = self.events.send(Message::Items(items));
     }
+}
+
+/// One snapshot: every item, with its icon charged against
+/// [`MAX_SNAPSHOT_ICON_BYTES`].
+///
+/// Icons are taken in registration order and an item past the budget is sent
+/// with no icon rather than left out: the rows are the applications that
+/// registered, and the picture is the part of a row a bounded message can
+/// afford to lose.
+fn snapshot(items: impl IntoIterator<Item = TrayItem>) -> Vec<TrayItem> {
+    let mut budget = MAX_SNAPSHOT_ICON_BYTES;
+    items
+        .into_iter()
+        .map(|mut item| {
+            if item.icon.len() > budget {
+                item.icon.clear();
+            } else {
+                budget -= item.icon.len();
+            }
+            item
+        })
+        .collect()
 }
 
 /// Remember one resolved icon in `icons`, evicting when either cap is
@@ -1768,21 +1799,26 @@ fn icon_by_name_cached(
     // process walks. Bound them before that, not after a lookup.
     let name = truncate(name, MAX_ICON_NAME, "tray icon name");
     let theme_path = truncate(theme_path, MAX_THEME_PATH, "tray icon theme path");
-    let path = crate::icon::lookup(
+    // Through the candidate list, not just the best one: the best-scored
+    // candidate is the theme's scalable icon at every size, and one SVG is
+    // tens of kilobytes of base64 in the message the bar is drawn from where
+    // the size-matched PNG behind it is a couple. The first candidate that
+    // fits the message budget is the icon; nothing that fits means no icon.
+    let (path, url) = crate::icon::lookup_url(
         &name,
         (!theme_path.is_empty()).then_some(theme_path.as_str()),
         theme,
         ICON_SIZE,
+        crate::icon::MAX_ICON_URL,
     )?;
     let Some(key) = icon_cache_key(&path) else {
         // No stable key means no cache entry, not no icon: a lookup that
         // cannot be named is still worth answering.
-        return crate::icon::data_url(&path);
+        return Some(url);
     };
     if let Some(url) = icons.get(&key) {
         return Some(url.clone());
     }
-    let url = crate::icon::data_url(&path)?;
     cache_icon(icons, bytes, key, url.clone());
     Some(url)
 }
@@ -2420,6 +2456,86 @@ mod tests {
             inbox.try_recv(),
             Ok(Command::ItemChanged { force: false, .. })
         ));
+    }
+
+    /// A scalable icon scores best at every size, so it is the one a plain
+    /// theme lookup answers — and a theme's SVG is tens of kilobytes of base64
+    /// in the message that carries it, where the size-matched PNG behind it is
+    /// a handful. The name resolves to a candidate that fits the message, not
+    /// to the first answer.
+    #[test]
+    fn a_named_icon_over_the_message_budget_falls_to_the_png_behind_it() {
+        let dir =
+            std::env::temp_dir().join(format!("viewport-tray-icon-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scalable = dir.join("scalable/apps");
+        let sized = dir.join("22x22/apps");
+        std::fs::create_dir_all(&scalable).expect("the scalable directory");
+        std::fs::create_dir_all(&sized).expect("the sized directory");
+        // Over the 32 KiB icon budget once base64'd, and a fine SVG otherwise.
+        let mut svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+        svg.resize(40 * 1024, b' ');
+        svg.extend_from_slice(b"</svg>");
+        std::fs::write(scalable.join("viewport-test-tray.svg"), &svg).expect("the SVG");
+        std::fs::write(
+            sized.join("viewport-test-tray.png"),
+            b"\x89PNG\r\n\x1a\nsmall",
+        )
+        .expect("the PNG");
+
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        let url = icon_by_name_cached(
+            &mut icons,
+            &mut bytes,
+            "hicolor",
+            "viewport-test-tray",
+            dir.to_str().expect("a UTF-8 path"),
+        )
+        .expect("an icon");
+
+        assert!(
+            url.len() <= 32 * 1024,
+            "{} bytes of base64 in one tray message",
+            url.len()
+        );
+        assert!(
+            url.starts_with("data:image/png;base64,"),
+            "the png behind the SVG, not the SVG: {url:.40}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The snapshot is one message, so the icons in it share one budget: an
+    /// item past it is sent without an icon rather than the message growing
+    /// with the number of applications on the bus.
+    #[test]
+    fn a_snapshot_stops_carrying_icons_at_its_budget() {
+        let item = |id: &str, icon: String| TrayItem {
+            id: id.to_owned(),
+            title: String::new(),
+            status: "active".to_owned(),
+            icon,
+            tooltip: String::new(),
+            is_menu: false,
+            has_menu: false,
+        };
+        // Three icons of half the snapshot budget: the first two fit, the
+        // third does not, and the item after them has nothing to charge.
+        let big = "x".repeat(MAX_SNAPSHOT_ICON_BYTES / 2);
+        let items = snapshot(vec![
+            item("a", big.clone()),
+            item("b", big.clone()),
+            item("c", big),
+            item("d", String::new()),
+        ]);
+        assert_eq!(items.len(), 4, "every item is still sent");
+        assert_eq!(items[0].icon.len(), MAX_SNAPSHOT_ICON_BYTES / 2);
+        assert_eq!(items[1].icon.len(), MAX_SNAPSHOT_ICON_BYTES / 2);
+        assert!(items[2].icon.is_empty(), "past the snapshot budget");
+        assert!(items[3].icon.is_empty());
+        assert_eq!(items[2].id, "c", "the row keeps its identity");
     }
 
     #[test]
