@@ -62,6 +62,16 @@
  * value nobody but you wants. */
 const SETTINGS_SCALES = [1, 1.25, 1.5, 1.75, 2];
 
+/* The ceiling a whole-pixel field is held to: `config.gaps` and
+ * `config.border` are both validated against `0..=1 << 20` in the compositor
+ * (`crates/viewport/src/apply/config.rs`), and it is the same number
+ * `MAX_INBOUND_PX` snaps inbound lengths to. A tighter bound here is not a
+ * safety net, it is a disagreement: a gap of 4000 set from the config file or
+ * the CLI is applied and drawn, then refused by the box as soon as somebody
+ * commits that box back — and a refused box turns Save off for the whole
+ * panel. The panel refuses exactly what the compositor refuses, no more. */
+const SETTINGS_MAX_PX = 1 << 20;
+
 /* Derive a conservative UI scale from EDID and the mode actually being used.
  * Bad EDID is common, so no recommendation is safer than a precise-looking
  * answer from a zero, wildly implausible, or internally inconsistent size. */
@@ -310,10 +320,13 @@ function settingsMarkInvalid(input, notice, problem) {
  *
  * The bounds are the ones the box declares and the compositor enforces: a
  * negative gap comes back as an `error` over a value the panel had already
- * drawn, and the ceiling is the box's own sanity bound — a gap or a radius of
- * a thousand pixels is already nonsense. Saying which bound was missed is the
- * whole point of refusing here rather than quietly putting the old number
- * back. */
+ * drawn, and the ceiling is the compositor's own (`SETTINGS_MAX_PX`) rather
+ * than a smaller number of the panel's own choosing. A gap or a radius that
+ * high is nonsense on screen, but it is nonsense the compositor applies, so a
+ * tighter bound here would refuse a value the desktop is already running and
+ * turn Save off for every other setting with it. Saying which bound was
+ * missed is the whole point of refusing here rather than quietly putting the
+ * old number back. */
 function settingsWholeNumberIssue(text) {
   const trimmed = String(text ?? '').trim();
   if (trimmed === '') return 'Enter a whole number of pixels.';
@@ -325,7 +338,7 @@ function settingsWholeNumberIssue(text) {
   const n = Number(trimmed);
   if (!Number.isFinite(n)) return 'Enter a whole number of pixels.';
   if (n < 0) return 'Cannot be negative.';
-  if (n > 1000) return 'Cannot be more than 1000.';
+  if (n > SETTINGS_MAX_PX) return `Cannot be more than ${SETTINGS_MAX_PX}.`;
   return null;
 }
 
@@ -663,7 +676,9 @@ function settingsNumber(value, onChange) {
   input.type = 'number';
   input.className = 'settings-number';
   input.min = '0';
-  input.max = '1000';
+  /* The same ceiling the validator refuses past, so the box's own spinner and
+     the message beside it never disagree about where the limit is. */
+  input.max = String(SETTINGS_MAX_PX);
   input.value = String(value);
 
   const notice = settingsNotice();
@@ -682,9 +697,10 @@ function settingsNumber(value, onChange) {
     const n = Number(String(input.value ?? '').trim());
     /* A negative one is refused by the compositor, which would come back as an
        error over a value the panel had already drawn. Refusing it here as well
-       means the box simply does not accept it. The ceiling is only a sanity
-       bound: a gap or radius of a thousand pixels is already nonsense, and
-       past it is a geometry the compositor would have to undo. */
+       means the box simply does not accept it. The ceiling is the
+       compositor's own `0..=1 << 20` — the same one a config-file or CLI gap
+       already came in on — so a box the compositor filled in is never a box
+       this panel refuses to send back. */
     const problem = settingsWholeNumberIssue(input.value);
     settingsMarkInvalid(input, notice, problem);
     if (problem !== null) return;
