@@ -85,7 +85,7 @@ class El {
      arrow key chose it — so a stub with no `click()` would make every keyboard
      test silently assert nothing at all. */
   click() { this.dispatch('click', {}); }
-  scrollIntoView() {}
+  scrollIntoView(...args) { this._scrollIntoView = args; }
   dispatch(type, event = {}) {
     for (const fn of this.listeners[type] ?? []) {
       fn({ target: this, preventDefault() {}, stopPropagation() {}, ...event });
@@ -585,6 +585,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' groupElementForTest: (node) => groupEls.get(node) ?? null,'
   + ' finishWindowDragForTest: finishWindowDrag,'
   + ' mergeGroupsForTest: mergeGroups,'
+  + ' syncWindowTitleForTest: typeof syncWindowTitle !== "undefined" ? syncWindowTitle : undefined,'
   + ' layoutContextForTest: layoutContext,'
   + ' workspaceLayoutOptsForTest: workspaceLayoutOpts,'
   + ' springAdvanceForTest: (state, spring, dt) => springAdvance(state, spring, dt),'
@@ -10908,6 +10909,17 @@ if (mode !== 'scrolling') {
     check('each title is one --tab tall',
       sheet.value(tabs[0], 'height') ===
         sheet.custom(documentElement, '--tab'));
+    /* The strip scrolls rather than squashing: tabs keep a floor and
+       ellipsise, the strip takes the overflow. */
+    check('the tab strip scrolls horizontally when it overflows',
+      sheet.value(strip, 'overflow-x') === 'auto'
+      && sheet.value(strip, 'min-width') === '0');
+    check('a tab ellipsises instead of pushing its neighbours',
+      sheet.value(tabs[0], 'text-overflow') === 'ellipsis'
+      && sheet.value(tabs[0], 'white-space') === 'nowrap'
+      && sheet.value(tabs[0], 'overflow') === 'hidden');
+    check('and keeps a readable floor, so the ellipsis has text to eat',
+      sheet.value(tabs[0], 'min-inline-size') === '6rem');
 
     emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
   }
@@ -12468,6 +12480,125 @@ if (mode === 'tiling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
     group: { drag_into_group: true, merge_groups_on_drag: true,
       group_on_movetoworkspace: false } });
+}
+
+/* --- title ellipsis, tooltips, and the overflowing tab strip ----------
+ *
+ * The tab strip is the only place the shell draws a title, so it is
+ * where a long title has to ellipsise without pushing its neighbours
+ * (or, in a narrow split, off the screen), where the full text has to
+ * stay reachable as a tooltip/ accessible name, and where many tabs
+ * have to scroll with the active one kept in view. Structure only:
+ * the stub has no layout, so what is checked is the attributes the
+ * render writes, the scroll call it makes, and — through the CSS
+ * sweep's own resolver — the declarations that make the strip scroll
+ * and the tab ellipsise. */
+if (mode === 'tiling') {
+  const sh = globalThis.__shell;
+  const LONG_TITLE = 'A very long document title that will not fit in a narrow tab';
+  const openTitled = (id, title, app_id) => emit({ type: 'view.added', id,
+    title, app_id, tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+    floating: false, width: 400, height: 300 });
+  const leafParent = (node, id) => {
+    if (!node || node.type === 'leaf') return null;
+    for (const child of node.children) {
+      if (child.type === 'leaf' && child.id === id) return node;
+      const found = leafParent(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  for (const [id, t] of [[980, LONG_TITLE], [981, 'short'], [982, 'third tab here']]) {
+    openTitled(id, t, `app-${id}`);
+  }
+  const tWs = sh.workspaceOfForTest(980);
+  const tSaved = sh.workspaces.get(tWs);
+  sh.workspaces.set(tWs, {
+    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
+    children: [{
+      type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
+      children: [
+        { type: 'leaf', id: 980, weight: 1 },
+        { type: 'leaf', id: 981, weight: 1 },
+        { type: 'leaf', id: 982, weight: 1 },
+      ],
+    }],
+  });
+  emit({ type: 'view.focused', id: 981 });
+  const tabGroup = sh.workspaces.get(tWs)?.children?.[0];
+  const stripEl = sh.groupElementForTest(tabGroup);
+  const tabsEl = stripEl?.children?.[0];
+  const tabEls = (tabsEl?.children ?? []).filter((el) => el.classList?.contains('tab'));
+
+  check('an overflowing tab strip is built from every tab',
+    tabEls.length === 3);
+  check('each tab carries the full title as its tooltip',
+    tabEls[0]?.title === LONG_TITLE && tabEls[1]?.title === 'short'
+    && tabEls[2]?.title === 'third tab here');
+  check('and as its accessible name',
+    tabEls[0]?.getAttribute?.('aria-label') === LONG_TITLE
+    && tabEls[1]?.getAttribute?.('aria-label') === 'short');
+  check('the visible text is still the title (CSS ellipsises it)',
+    tabEls[0]?.textContent === LONG_TITLE);
+  check('the active tab (the focused window) is marked current',
+    tabEls[1]?.classList?.contains('active')
+    && tabEls[1]?.getAttribute?.('aria-current') === 'true'
+    && tabEls[0]?.getAttribute?.('aria-current') === null);
+  check('rendering scrolls the active tab into view',
+    tabEls[1]?._scrollIntoView?.[0]?.inline === 'nearest'
+    && tabEls[1]?._scrollIntoView?.[0]?.block === 'nearest');
+  check('and does not scroll the inactive tabs',
+    tabEls[0]?._scrollIntoView === undefined
+    && tabEls[2]?._scrollIntoView === undefined);
+
+  /* A title change (view.props) must reach the tooltip on the window
+     itself, through the same sync the tab render above uses. */
+  emit({ type: 'view.props', id: 980, title: 'Renamed — still far too long for one tab',
+    app_id: 'app-980' });
+  const renamed = sh.views.get(980);
+  check('a renamed window carries the new title as its tooltip',
+    renamed?.el?.title === 'Renamed — still far too long for one tab'
+    && renamed?.el?.getAttribute?.('aria-label')
+      === 'Renamed — still far too long for one tab');
+  check('syncWindowTitle falls back to app_id when the title is empty',
+    (() => {
+      const v = sh.views.get(981);
+      const prev = v.title;
+      v.title = '';
+      sh.syncWindowTitleForTest(v);
+      const ok = v.el.title === v.app_id
+        && v.el.getAttribute?.('aria-label') === v.app_id;
+      v.title = prev;
+      sh.syncWindowTitleForTest(v);
+      return ok && v.el.title === prev;
+    })());
+
+  /* Stacked: same strip, one title per row — the tooltip must ride
+     there too, and the strip must stay a vertical scroller. */
+  sh.workspaces.set(tWs, {
+    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
+    children: [{
+      type: 'split', dir: 'vertical', layout: 'stacked', active: 0, weight: 1,
+      children: [
+        { type: 'leaf', id: 980, weight: 1 },
+        { type: 'leaf', id: 981, weight: 1 },
+      ],
+    }],
+  });
+  emit({ type: 'view.focused', id: 980 });
+  const stackedGroup = sh.workspaces.get(tWs)?.children?.[0];
+  const stackedTabs = (sh.groupElementForTest(stackedGroup)?.children?.[0]?.children ?? [])
+    .filter((el) => el.classList?.contains('tab'));
+  check('a stacked title also carries its full text as a tooltip',
+    stackedTabs[0]?.title === 'Renamed — still far too long for one tab'
+    && stackedTabs[0]?.getAttribute?.('aria-label')
+      === 'Renamed — still far too long for one tab');
+
+  for (const id of [980, 981, 982]) emit({ type: 'view.removed', id });
+  if (tSaved !== undefined) sh.workspaces.set(tWs, tSaved);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  void leafParent;
 }
 
 /* --- pure layout-tree characterization (tiling, collapse, dynamic) ---- */
