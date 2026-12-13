@@ -17,6 +17,16 @@ function togglePowerPicker() {
     closePowerPicker();
     return;
   }
+  /* The other docked pickers go, for the reason toggleNetworkPicker gives for
+     closing Bluetooth: they dock to the same output with both radios
+     transmitting, and the newer one takes the keyboard — which leaves the
+     older listed, scanning, and reachable by neither the arrows nor Escape.
+     Before `keyNavOpen` rather than after, because closing a surface hands
+     the keyboard back to the window and opening one asks for it: reversed,
+     the hand-back would arrive last and take the keys off the picker that
+     just opened. */
+  closeNetworkPicker();
+  closeBluetoothPicker();
   powerOpen = true;
   /* The keyboard, so the arrow keys reach the rows rather than the window
      under the dialog. The battery widget opens this with the pointer, which
