@@ -17,10 +17,10 @@ side (`tests/shell.test.js` stubs the DOM — it never starts a compositor).
 
 ## How the count was done
 
-- **150 distinct wire names at current tip** (110 `Request` variants in
-  `crates/viewport-ipc/src/request.rs` and 43 `Event` variants in
-  `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock` and
-  `shell.command` appear in both). The original 2026-11-11 sweep below covered
+- **156 distinct wire names at current tip** (114 `Request` variants in
+  `crates/viewport-ipc/src/request.rs` and 46 `Event` variants in
+  `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock`,
+  `shell.command` and `tray.menu.closed` appear in both). The original 2026-11-11 sweep below covered
   the 115 wire types that existed then (74 `Request` + 41 `Event`); variants
   added since (`view.blur`, `view.confine_pointer`, `view.anr_resolve`,
   `view.decorations`, `view.anr`, `view.anr_resolved`, and the 32 runtime
