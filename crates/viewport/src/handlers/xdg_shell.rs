@@ -540,6 +540,11 @@ impl ViewportState {
         }
         let id = view.id;
         let parent = self.views.parent_id_of(view);
+        // The taskbar's list carries it too: a window that is claimed by
+        // another one after it mapped — an xdg-foreign import is how a
+        // portal's chooser gets there — is listed as its own program until it
+        // is told.
+        self.foreign_management_state.set_parent(id, parent);
         self.notify(&Event::ViewParent { id, parent });
     }
 

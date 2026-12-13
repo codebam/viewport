@@ -82,6 +82,17 @@ to summarise rather than to duplicate.
   finally receive anything, and the disallowed-origin discard that empties the
   queue reports what it discarded instead of leaving the tally behind.
 
+- A dialogue opened by another window is listed under it rather than as its own
+  program. The foreign-toplevel global has advertised version 3 — whose only
+  addition is the `parent` event — since it was written and never sent one, so a
+  taskbar binding it showed a save dialogue, or a portal's file chooser, under
+  its own app id as though the user had started it. A handle is now told which
+  handle is its parent's when the window is announced, when the taskbar starts
+  after the window exists, when a parent is announced after its dialogue, and
+  when a window is claimed by another one after it mapped; it is told the parent
+  is gone when that window closes. A manager that binds below version 3 is sent
+  nothing its protocol does not have.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added

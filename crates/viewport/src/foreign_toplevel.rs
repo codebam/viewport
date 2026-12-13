@@ -33,6 +33,11 @@ use crate::state::trusted_native;
 
 /// Version 3: `parent` arrived there, and a taskbar that cannot see which
 /// window a dialogue belongs to lists it as though it were its own program.
+///
+/// That event is the only thing version 3 adds, so advertising it is a promise
+/// to send one — which is what [`ForeignToplevelState::announce_parent`] does.
+/// A manager that binds below it is told everything else and nothing about a
+/// parent, because an event its protocol does not have is a protocol error.
 pub(crate) const VERSION: u32 = 3;
 
 /// One window, as the outside sees it.
@@ -47,6 +52,12 @@ pub struct Toplevel {
     /// The outputs it is on, so a taskbar per monitor can show its own
     /// windows.
     pub outputs: Vec<Output>,
+    /// The window this one belongs to, if it is a dialog, as a view id.
+    ///
+    /// This is what version 3 is for: a taskbar that is not told keeps
+    /// listing a save dialogue, or a file chooser opened on behalf of a
+    /// browser, as though the user had started it as its own program.
+    pub parent: Option<u32>,
 }
 
 /// What the compositor has to be able to do for a request to mean anything.
@@ -111,6 +122,16 @@ impl ForeignToplevelState {
     /// [`ForeignToplevelState::set_outputs`] keeps it true afterwards, as the
     /// shell moves it between screens. Without both halves a taskbar drawn
     /// per monitor cannot tell which of its lists a window belongs in.
+    ///
+    /// `parent` is the window a dialogue belongs to, if it belongs to one, and
+    /// it goes out as the version 3 `parent` event once both handles exist —
+    /// see [`ForeignToplevelState::announce_parent`]. It is not carried by the
+    /// handle's own announcement because the event names another handle
+    /// object, which may not have been made yet.
+    // Every parameter is one fact the announcement carries: a title, an app
+    // id, four state flags, the screens and the window it belongs to. The
+    // handle's own events take them one at a time; this is the batch.
+    #[allow(clippy::too_many_arguments)]
     pub fn add<D>(
         &mut self,
         dh: &DisplayHandle,
@@ -119,6 +140,7 @@ impl ForeignToplevelState {
         app_id: &str,
         state: (bool, bool, bool, bool),
         outputs: Vec<Output>,
+        parent: Option<u32>,
     ) where
         D: Dispatch<ZwlrForeignToplevelHandleV1, HandleData> + 'static,
     {
@@ -131,6 +153,7 @@ impl ForeignToplevelState {
             minimized,
             fullscreen,
             outputs,
+            parent,
         };
         self.prune();
         let previous = self.toplevels.insert(id, toplevel.clone());
@@ -142,6 +165,7 @@ impl ForeignToplevelState {
             // vec would gain an entry that nothing reclaims; refresh what the
             // handles that already exist say instead.
             let (entered, left) = output_delta(&previous.outputs, &toplevel.outputs);
+            let reparented = previous.parent != toplevel.parent;
             let handles = self.handles.get(&id).cloned().unwrap_or_default();
             for entry in &handles {
                 let Some(client) = entry.resource.client() else {
@@ -156,6 +180,9 @@ impl ForeignToplevelState {
                     toplevel.minimized,
                     toplevel.fullscreen,
                 ));
+                if reparented {
+                    self.send_parent(entry, toplevel.parent);
+                }
                 entry.resource.done();
             }
             return;
@@ -164,6 +191,22 @@ impl ForeignToplevelState {
         let managers = self.managers.clone();
         for manager in managers {
             self.publish::<D>(dh, &manager, id, &toplevel);
+        }
+        // Its own batch, after the ones that announced the handle: a dialog
+        // that is put in the list under the program it belongs to only once
+        // both handles exist.
+        self.announce_parent(id);
+        // And the other way round, which a client can arrange: a dialogue may
+        // map before the window it belongs to, in which case it was announced
+        // with a parent no handle could name yet. This is that window.
+        let children: Vec<u32> = self
+            .toplevels
+            .iter()
+            .filter(|(other, toplevel)| **other != id && toplevel.parent == Some(id))
+            .map(|(other, _)| *other)
+            .collect();
+        for child in children {
+            self.announce_parent(child);
         }
     }
 
@@ -220,6 +263,29 @@ impl ForeignToplevelState {
         }
     }
 
+    /// The window this one belongs to changed.
+    ///
+    /// A toplevel may be given a parent after it mapped — an xdg-foreign
+    /// export and import is how a portal's file chooser is claimed by the
+    /// program that asked for it — and a taskbar that is not told shows the
+    /// dialog as a separate application until it closes.
+    pub fn set_parent(&mut self, id: u32, parent: Option<u32>) {
+        self.prune();
+        let Some(toplevel) = self.toplevels.get_mut(&id) else {
+            return;
+        };
+        if toplevel.parent == parent {
+            return;
+        }
+        toplevel.parent = parent;
+
+        for entry in self.handles.get(&id).into_iter().flatten() {
+            if self.send_parent(entry, parent) {
+                entry.resource.done();
+            }
+        }
+    }
+
     /// It is gone.
     ///
     /// `closed` rather than a silent destroy: a client that is not told keeps
@@ -229,6 +295,27 @@ impl ForeignToplevelState {
         self.toplevels.remove(&id);
         for entry in self.handles.remove(&id).into_iter().flatten() {
             entry.resource.closed();
+        }
+
+        // The dialogs that called it their parent have lost it. The protocol
+        // has no way to name a window outside the list, so a child left
+        // pointing at a handle that is gone is a child a taskbar draws under
+        // nothing at all.
+        let orphans: Vec<u32> = self
+            .toplevels
+            .iter()
+            .filter(|(_, toplevel)| toplevel.parent == Some(id))
+            .map(|(other, _)| *other)
+            .collect();
+        for child in orphans {
+            if let Some(toplevel) = self.toplevels.get_mut(&child) {
+                toplevel.parent = None;
+            }
+            for entry in self.handles.get(&child).into_iter().flatten() {
+                if self.send_parent(entry, None) {
+                    entry.resource.done();
+                }
+            }
         }
     }
 
@@ -334,6 +421,56 @@ impl ForeignToplevelState {
             resource: handle,
         });
     }
+
+    /// Tell this window's handles which handle is its parent's.
+    ///
+    /// A batch of its own, because it can only be said once the parent's own
+    /// handles exist: in [`ForeignToplevelState::add`] that is true before
+    /// this is called, and at bind time the windows arrive in no order at
+    /// all.
+    fn announce_parent(&self, id: u32) {
+        let Some(parent) = self.toplevels.get(&id).and_then(|toplevel| toplevel.parent) else {
+            return;
+        };
+        for entry in self.handles.get(&id).into_iter().flatten() {
+            if self.send_parent(entry, Some(parent)) {
+                entry.resource.done();
+            }
+        }
+    }
+
+    /// The `parent` of one handle, if this manager can name it.
+    ///
+    /// The event names another handle object rather than a window, and a
+    /// client has one handle per window per manager, so the parent's is the
+    /// one that manager made — a handle from a second manager is a different
+    /// object and would be a protocol error to send here. Nothing is sent
+    /// when this manager has no handle for the parent yet: it is not that the
+    /// window has no parent, only that this list cannot name one, and a
+    /// later [`ForeignToplevelState::announce_parent`] says it.
+    fn send_parent(&self, entry: &Handle, parent: Option<u32>) -> bool {
+        // Version 3 is where the event lives. A manager that bound below it
+        // has no such event in its protocol and would see a protocol error.
+        if entry.resource.version() < 3 {
+            return false;
+        }
+        let Some(parent) = parent else {
+            entry.resource.parent(None);
+            return true;
+        };
+        let Some(handle) = self
+            .handles
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .find(|other| other.manager == entry.manager)
+            .map(|other| other.resource.clone())
+        else {
+            return false;
+        };
+        entry.resource.parent(Some(&handle));
+        true
+    }
 }
 
 /// What a handle has to be told about a move: the screens the window has left,
@@ -421,10 +558,16 @@ where
             .iter()
             .map(|(id, toplevel)| (*id, toplevel.clone()))
             .collect();
-        for (id, toplevel) in existing {
+        for (id, toplevel) in &existing {
             state
                 .foreign_toplevel_state()
-                .publish::<D>(dh, &manager, id, &toplevel);
+                .publish::<D>(dh, &manager, *id, toplevel);
+        }
+        // Then the parent links, in a pass of their own: the map above has no
+        // order, so a dialogue can be published before the window it belongs
+        // to and would have no handle to name.
+        for (id, _) in &existing {
+            state.foreign_toplevel_state().announce_parent(*id);
         }
     }
 
@@ -631,6 +774,11 @@ mod tests {
         /// in the order they arrived.
         entered: Vec<ObjectId>,
         left: Vec<ObjectId>,
+        /// The handle it was last told is its parent's, and how many times it
+        /// was told anything about a parent at all — which is what tells a
+        /// `parent` of `None` from never having been told.
+        parent: Option<ObjectId>,
+        parent_events: usize,
     }
 
     /// The client half: one connection that binds the manager and records what
@@ -743,6 +891,11 @@ mod tests {
                 }
                 handle_events::Event::Done => state.log_mut(id).done_events += 1,
                 handle_events::Event::Closed => state.log_mut(id).closed = true,
+                handle_events::Event::Parent { parent } => {
+                    let log = state.log_mut(id);
+                    log.parent = parent.map(|handle| handle.id());
+                    log.parent_events += 1;
+                }
                 handle_events::Event::OutputEnter { output } => {
                     state.log_mut(id).entered.push(output.id())
                 }
@@ -933,11 +1086,18 @@ mod tests {
         }
 
         fn bind_manager(&mut self) -> ClientManager {
+            self.bind_manager_up_to(3)
+        }
+
+        fn bind_manager_up_to(&mut self, highest: u32) -> ClientManager {
             let (name, version) = self.client.globals["zwlr_foreign_toplevel_manager_v1"];
             let qh = self.queue.handle();
-            let manager =
-                self.registry
-                    .bind::<ClientManager, (), TestClient>(name, version.min(3), &qh, ());
+            let manager = self.registry.bind::<ClientManager, (), TestClient>(
+                name,
+                version.min(highest),
+                &qh,
+                (),
+            );
             self.pump();
             manager
         }
@@ -969,10 +1129,34 @@ mod tests {
             state: (bool, bool, bool, bool),
             outputs: Vec<Output>,
         ) {
+            self.add_on_parented(id, title, app_id, state, outputs, None);
+        }
+
+        /// A window that belongs to another one, on no particular screen.
+        fn add_parented(
+            &mut self,
+            id: u32,
+            title: &str,
+            app_id: &str,
+            state: (bool, bool, bool, bool),
+            parent: Option<u32>,
+        ) {
+            self.add_on_parented(id, title, app_id, state, Vec::new(), parent);
+        }
+
+        fn add_on_parented(
+            &mut self,
+            id: u32,
+            title: &str,
+            app_id: &str,
+            state: (bool, bool, bool, bool),
+            outputs: Vec<Output>,
+            parent: Option<u32>,
+        ) {
             let dh = self.dh.clone();
             self.state
                 .foreign
-                .add::<TestCompositor>(&dh, id, title, app_id, state, outputs);
+                .add::<TestCompositor>(&dh, id, title, app_id, state, outputs, parent);
             self.pump();
         }
 
@@ -982,6 +1166,17 @@ mod tests {
 
         fn log(&self) -> &HandleLog {
             &self.client.toplevels[0].2
+        }
+
+        /// The object a client holds for a window, which is what a `parent`
+        /// event names.
+        fn handle_for(&self, title: &str) -> ObjectId {
+            self.client
+                .toplevels
+                .iter()
+                .find(|(_, _, log)| log.title == title)
+                .map(|(_, handle, _)| handle.clone())
+                .expect("a handle with that title")
         }
 
         fn log_for(&self, title: &str) -> &HandleLog {
@@ -1307,6 +1502,123 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_is_told_which_window_it_belongs_to() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Editor", "editor", (true, false, false, false));
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+
+        assert_eq!(h.client.toplevels.len(), 2);
+        let editor = h.handle_for("Editor");
+        assert_eq!(
+            h.log_for("Save").parent,
+            Some(editor),
+            "the dialogue names the handle of the window it belongs to"
+        );
+        assert_eq!(h.log_for("Save").parent_events, 1);
+        assert_eq!(
+            h.log_for("Editor").parent_events,
+            0,
+            "an ordinary window has no parent to name"
+        );
+        assert_eq!(h.state.foreign.toplevels[&2].parent, Some(1));
+    }
+
+    #[test]
+    fn a_taskbar_that_starts_later_is_told_the_same() {
+        // Both windows are already open when the taskbar binds, so every
+        // handle is made in one pass over a map with no order in it: the
+        // dialogue can be published before the window it belongs to.
+        let mut h = Harness::new();
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+        h.bind_manager();
+
+        assert_eq!(h.client.toplevels.len(), 2);
+        assert_eq!(h.log_for("Save").parent, Some(h.handle_for("Editor")));
+        assert_eq!(h.log_for("Save").parent_events, 1);
+    }
+
+    #[test]
+    fn a_dialog_announced_before_its_parent_is_told_once_it_appears() {
+        // A dialogue may map before the window it belongs to — its parent has
+        // a view and a name but nothing painted yet — and its handle is made
+        // at a time when there is no other handle to name.
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+        assert_eq!(h.log_for("Save").parent_events, 0);
+        assert_eq!(h.log_for("Save").parent, None);
+
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        assert_eq!(h.log_for("Save").parent, Some(h.handle_for("Editor")));
+        assert_eq!(h.log_for("Save").parent_events, 1);
+    }
+
+    #[test]
+    fn a_dialog_is_told_when_its_parent_is_gone() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+        assert_eq!(h.log_for("Save").parent_events, 1);
+
+        h.state.foreign.remove(1);
+        h.pump();
+        assert_eq!(
+            h.log_for("Save").parent,
+            None,
+            "a taskbar left pointing at a closed window draws the dialogue under nothing"
+        );
+        assert_eq!(h.log_for("Save").parent_events, 2);
+        assert_eq!(h.state.foreign.toplevels[&2].parent, None);
+    }
+
+    #[test]
+    fn a_dialog_reparented_after_it_mapped_is_told() {
+        // What an xdg-foreign import does: the portal's chooser is mapped
+        // first and only then claimed by the program that asked for it.
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        h.add(
+            2,
+            "Open File",
+            "xdg-desktop-portal",
+            (false, false, false, false),
+        );
+        assert_eq!(h.log_for("Open File").parent_events, 0);
+
+        h.state.foreign.set_parent(2, Some(1));
+        h.pump();
+        assert_eq!(h.log_for("Open File").parent, Some(h.handle_for("Editor")));
+        assert_eq!(h.state.foreign.toplevels[&2].parent, Some(1));
+
+        // And the same parent again is not a change.
+        h.state.foreign.set_parent(2, Some(1));
+        h.pump();
+        assert_eq!(h.log_for("Open File").parent_events, 1);
+    }
+
+    #[test]
+    fn a_manager_below_version_3_is_not_sent_a_parent() {
+        // `parent` is the whole of what version 3 added. A manager that bound
+        // at 2 has no such event in its protocol, so sending it would be a
+        // protocol error rather than a convenience.
+        let mut h = Harness::new();
+        h.bind_manager_up_to(2);
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+
+        assert_eq!(h.client.toplevels.len(), 2);
+        assert_eq!(h.log_for("Editor").title, "Editor");
+        assert_eq!(h.log_for("Save").title, "Save");
+        for log in h.logs() {
+            assert_eq!(log.parent_events, 0);
+        }
+    }
+
+    #[test]
     fn a_stopped_manager_is_not_written_to_again() {
         let mut h = Harness::new();
         let manager = h.bind_manager();
@@ -1387,6 +1699,7 @@ mod tests {
             "c",
             (false, false, false, false),
             Vec::new(),
+            None,
         );
         assert!(
             h.state.foreign.handles.values().all(Vec::is_empty),
