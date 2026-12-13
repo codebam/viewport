@@ -28,6 +28,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use viewport_ipc::event::{AccessPoint, NetworkSnapshot};
@@ -208,6 +209,43 @@ impl Command {
     }
 }
 
+/// Whether a signal-driven refresh is already queued.
+///
+/// The match rule covers every `PropertiesChanged` NetworkManager emits — each
+/// access point's strength, each device's state, the manager's own — and a
+/// scan answers it with one message per access point it found. A read is four
+/// property round trips per access point on a bus, so one `Refresh` per message
+/// is a channel that grows faster than the worker drains it: a scan burst
+/// leaves a backlog that a `Watch(false)` from a closing picker sits behind,
+/// and the radio goes on being read for a picker that has gone. The bit is the
+/// only queue there is. A burst becomes one read, and the one command it queues
+/// is swallowed whole by the not-watching arm if the picker closed first.
+///
+/// `dbus_util::pump` takes a plain `fn`, so this is a static rather than a
+/// captured flag; there is one network worker per process.
+static NETWORK_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Note that something changed, coalescing a burst into one queued refresh.
+fn note_refresh(commands: &mpsc::Sender<Command>) {
+    if !NETWORK_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        let _ = commands.send(Command::Refresh);
+    }
+}
+
+/// Take the coalescing bit for the `Refresh` that [`note_refresh`] queued,
+/// answering whether the worker should read.
+///
+/// Cleared before the read rather than after it: a signal that arrives while
+/// `read` is on the bus is about something that read may not have seen, and
+/// arming the bit again is what gets it a second read. Cleared whether or not
+/// anything is watching, because the command is taken whether or not anything
+/// is watching — a bit left set by a refresh nobody wanted would silence every
+/// signal until the picker was reopened.
+fn take_refresh(watching: bool) -> bool {
+    NETWORK_REFRESH_PENDING.store(false, Ordering::Release);
+    watching
+}
+
 fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc::Sender<Command> {
     let (commands, inbox) = mpsc::channel();
 
@@ -253,7 +291,8 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // is a reason to read again: a strength that moved, a device that
             // associated, a connection somebody added from nmcli.
             // Over-receiving costs a read that finds nothing changed and is
-            // dropped by the comparison in `refresh`; missing one is a picker
+            // dropped by the comparison in `refresh`, and `note_refresh`
+            // collapses a burst of them into one; missing one is a picker
             // that says a network is still there after the radio was switched
             // off.
             if let Err(e) = crate::dbus_util::pump(
@@ -261,9 +300,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 worker_commands.clone(),
                 "network-signals",
                 format!("type='signal',interface='org.freedesktop.DBus.Properties',sender='{NM}'"),
-                |_, commands| {
-                    let _ = commands.send(Command::Refresh);
-                },
+                |_, commands| note_refresh(commands),
             ) {
                 tracing::warn!("network: could not follow NetworkManager's signals: {e:#}");
             }
@@ -447,8 +484,17 @@ impl Worker {
                 // `viewport msg network.connect|disconnect|radio` verbs — and
                 // gating those on `watching`, which starts false, made the
                 // CLI silently inert unless a picker happened to be open.
-                command if !self.watching && command.is_signal_read() => {}
-                Command::Refresh => self.refresh(),
+                command if !self.watching && command.is_signal_read() => {
+                    // The command is taken even though the read is not: that
+                    // is what brings the coalescing bit down. A bit left set
+                    // by a refresh nobody wanted would silence every later
+                    // signal until the picker was reopened.
+                    take_refresh(false);
+                }
+                Command::Refresh => {
+                    take_refresh(true);
+                    self.refresh();
+                }
                 Command::Connect { ssid, passphrase } => {
                     // An empty SSID is a usage error from the caller, not a
                     // NetworkManager failure: report it the same way (next
@@ -1762,6 +1808,59 @@ mod tests {
             ask.left(at + std::time::Duration::from_secs(45)),
             std::time::Duration::ZERO,
             "past the bound there is nothing left to wait for"
+        );
+    }
+
+    /// A signal burst is one queued read, and taking that command brings the
+    /// coalescing bit back down whether or not anything was watching.
+    ///
+    /// This is the burst a scan produces — `PropertiesChanged` per access
+    /// point, each of which used to put its own `Refresh` behind the previous
+    /// one, so a closing picker's `Watch(false)` waited out the whole backlog
+    /// while the worker kept reading the radio. Collapsing the burst is only
+    /// half of it: the bit left set by a refresh the not-watching arm swallowed
+    /// would silence every later signal for the life of the session.
+    #[test]
+    fn a_signal_burst_queues_one_refresh_and_does_not_go_quiet() {
+        let (commands, inbox) = mpsc::channel();
+        NETWORK_REFRESH_PENDING.store(false, Ordering::Release);
+        note_refresh(&commands);
+        note_refresh(&commands);
+        note_refresh(&commands);
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Refresh)),
+            "the first signal of a burst queues a read"
+        );
+        assert!(
+            inbox.try_recv().is_err(),
+            "a scan burst must coalesce into one command, not one per access point"
+        );
+        assert!(
+            NETWORK_REFRESH_PENDING.load(Ordering::Acquire),
+            "the burst is coalesced, not dropped"
+        );
+        // The worker takes the command with no picker up: it reads nothing,
+        // and the next signal must still be heard.
+        assert!(
+            !take_refresh(false),
+            "nothing watching means the queued read must not happen"
+        );
+        assert!(
+            !NETWORK_REFRESH_PENDING.load(Ordering::Acquire),
+            "taking the command is what brings the bit down"
+        );
+        note_refresh(&commands);
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Refresh)),
+            "a refresh swallowed while nothing watched silenced the next signal"
+        );
+        // And with the picker up, taking the command is the read.
+        NETWORK_REFRESH_PENDING.store(false, Ordering::Release);
+        note_refresh(&commands);
+        assert!(matches!(inbox.try_recv(), Ok(Command::Refresh)));
+        assert!(
+            take_refresh(true),
+            "a picker up means the queued refresh is read"
         );
     }
 }
