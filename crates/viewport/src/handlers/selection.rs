@@ -3,17 +3,82 @@
 // Selection, clipboard, drag-and-drop, primary-selection, and data-control
 // handlers.
 
-use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
+use smithay::input::dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source};
 use smithay::input::pointer::Focus;
 use smithay::input::Seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::Serial;
+use smithay::utils::{Logical, Point, Serial};
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 
+use crate::clipboard::{Clipboard, Holder, Owner};
 use crate::state::ViewportState;
+
+/// What an X client's claim on the clipboard does to the selection the
+/// compositor is offering.
+///
+/// X allows a client to own a selection and offer no target at all, and
+/// Xwayland reports that arrival as an empty type list. There is nothing to
+/// serve from such a claim, so installing it would answer the next Wayland
+/// paste with an offer that has no bytes behind it — and would drop whatever
+/// the compositor was already holding, which for a paste out of the history is
+/// the entry the user just chose. So the two answers are named, and the
+/// handler asks rather than deciding inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// The X client owns the clipboard now: its bytes are the newest copy.
+    Take,
+    /// Nothing to take. The compositor keeps the offer it is already making.
+    Keep,
+}
+
+/// Who owns the clipboard after an X client claims it, given who holds it now.
+///
+/// The compositor's own offer wins over an X11 one that has nothing behind it,
+/// and only in that case: an X client that really copied something owns the
+/// X11 selection and has to be advertised, or a Wayland paste after an X copy
+/// — the direction Xwayland exists for — stops working. The asymmetry is the
+/// point. A history entry is still the text somebody picked, while an empty X
+/// claim is a selection that vanished between the X client taking it and this
+/// message arriving.
+///
+/// A Wayland client's own selection is not the compositor's to keep, so an X
+/// claim always takes that one: from then on the X side holds the clipboard
+/// and a paste is answered from there.
+pub(crate) fn x11_claim(holder: Holder, mimes: &[String]) -> Claim {
+    match holder {
+        Holder::History if mimes.is_empty() => Claim::Keep,
+        _ => Claim::Take,
+    }
+}
+
+/// Whether Xwayland's news — its selection is gone — applies to the selection
+/// the seat holds.
+///
+/// Only while the seat still names Xwayland. The X client that exits may have
+/// been the owner before the user pasted out of the history, and the
+/// compositor is the owner now: clearing on that news would wipe a live
+/// selection the X side never had. A client's own selection is not
+/// Xwayland's to clear either, and a holder the compositor cannot name is
+/// answered by the same "no" rather than by a guess.
+pub(crate) fn x11_may_retract(holder: Holder) -> bool {
+    holder == Holder::Xwayland
+}
+
+/// The text a paste out of the compositor's own selection is served.
+///
+/// `current` is the entry a picker handed over. A selection the compositor
+/// took because a remote session copied fills the history but not that field,
+/// so the newest entry is the fallback — otherwise a local paste after a
+/// remote copy had nothing to serve. A cleared history has neither, and that
+/// is a client that gets its pipe closed rather than a stall.
+pub(crate) fn paste_text(clipboard: &Clipboard) -> Option<String> {
+    clipboard
+        .current()
+        .or_else(|| clipboard.entries().first().map(|entry| entry.text.clone()))
+}
 
 /// Selections: what is copied, and who owns what the compositor is offering.
 ///
@@ -117,26 +182,15 @@ impl SelectionHandler for ViewportState {
             // selection to every Wayland client and then answered nothing when
             // one asked: copying in an X application and pasting in a Wayland
             // one did nothing at all.
-            crate::clipboard::Owner::Xwayland => {
+            Owner::Xwayland => {
                 let Some(xwm) = self.xwm.as_mut() else { return };
                 if let Err(e) = xwm.send_selection(ty, mime_type, fd) {
                     tracing::warn!("could not hand over the X selection: {e}");
                 }
             }
             // Ours, out of the history, and already in memory.
-            crate::clipboard::Owner::History => {
-                // `current` is the entry the picker handed over. A selection
-                // the compositor took because a remote session copied fills
-                // the history but not that field, so fall back to the newest
-                // entry — otherwise a local paste after a remote copy had
-                // nothing to serve.
-                let text = self.clipboard.current().or_else(|| {
-                    self.clipboard
-                        .entries()
-                        .first()
-                        .map(|entry| entry.text.clone())
-                });
-                let Some(text) = text else {
+            Owner::History => {
+                let Some(text) = paste_text(&self.clipboard) else {
                     return;
                 };
                 crate::clipboard::serve(text, fd);
@@ -151,7 +205,37 @@ impl DataDeviceHandler for ViewportState {
     }
 }
 
-impl DndGrabHandler for ViewportState {}
+/// Drag and drop: a drag carries a source of its own, and neither way it can
+/// end touches what the session has copied.
+///
+/// Both hooks are here, rather than left to the trait's defaults, because this
+/// is the compositor's one chance to break the clipboard on a gesture nobody
+/// meant as a copy. Smithay releases the grab itself — the pointer or touch
+/// comes back to the surface under it, and the icon goes with the drag — so
+/// there is nothing to tidy up, and in particular nothing to clear: the
+/// selection a cancelled drag was carrying is what somebody copied before it.
+impl DndGrabHandler for ViewportState {
+    /// The drag was released, over a target that accepted the drop or one
+    /// that did not.
+    ///
+    /// A drop moves data into one client; it is not a copy on the clipboard,
+    /// so the session's selection stays what it was.
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+    }
+
+    /// The drag was abandoned rather than released.
+    ///
+    /// The grab is already gone by the time this runs. A cancelled drag moved
+    /// data nowhere, and "helpfully" clearing the selection here would mean
+    /// changing your mind mid-drag costs you what you last copied.
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {}
+}
 
 impl WaylandDndGrabHandler for ViewportState {
     fn dnd_requested<S: Source>(
@@ -221,5 +305,171 @@ impl smithay::wayland::selection::ext_data_control::DataControlHandler for Viewp
         &mut self,
     ) -> &mut smithay::wayland::selection::ext_data_control::DataControlState {
         &mut self.ext_data_control_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mimes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|mime| (*mime).to_owned()).collect()
+    }
+
+    /// An X client can own a selection and offer nothing at all, and Xwayland
+    /// reports that as an empty type list. It must not take the clipboard from
+    /// a paste out of the history: there is nothing behind it to serve, and
+    /// the history entry is the text the user just chose.
+    #[test]
+    fn an_x_claim_with_nothing_behind_it_cannot_take_the_history() {
+        assert_eq!(x11_claim(Holder::History, &[]), Claim::Keep);
+        assert_eq!(
+            x11_claim(Holder::History, &mimes(&["image/png"])),
+            Claim::Take,
+            "an X client that really copied something owns the selection"
+        );
+        assert_eq!(
+            x11_claim(Holder::History, &mimes(&["UTF8_STRING"])),
+            Claim::Take
+        );
+    }
+
+    /// And the other way round is decided too: with no compositor offer to
+    /// protect, an X claim takes the selection whether or not it has anything
+    /// to offer — a Wayland client's own copy is not the compositor's to keep.
+    #[test]
+    fn an_x_claim_takes_a_selection_the_compositor_does_not_hold() {
+        assert_eq!(x11_claim(Holder::Client, &[]), Claim::Take);
+        assert_eq!(
+            x11_claim(Holder::Client, &mimes(&["text/plain"])),
+            Claim::Take
+        );
+        assert_eq!(x11_claim(Holder::Xwayland, &[]), Claim::Take);
+        assert_eq!(
+            x11_claim(Holder::Xwayland, &mimes(&["STRING"])),
+            Claim::Take
+        );
+    }
+
+    /// Xwayland's news that its selection is gone only applies while it is
+    /// still the owner. An X client exiting after the user pasted out of the
+    /// history must not wipe the selection the compositor holds.
+    #[test]
+    fn only_xwaylands_own_offer_answers_to_xwayland() {
+        assert!(x11_may_retract(Holder::Xwayland));
+        assert!(
+            !x11_may_retract(Holder::History),
+            "a paste out of the history outlives the X client that had the selection before it"
+        );
+        assert!(
+            !x11_may_retract(Holder::Client),
+            "a Wayland client's selection is not Xwayland's to clear"
+        );
+    }
+
+    /// The seat's user data names the compositor's own offers only. Anything
+    /// else — a client's own selection, and any value this build does not
+    /// recognise — is a client's, which is the answer that serves and clears
+    /// nothing on somebody else's behalf and cannot panic.
+    #[test]
+    fn a_holder_the_compositor_cannot_name_is_a_clients() {
+        assert_eq!(Holder::of(None), Holder::Client);
+        assert_eq!(Holder::of(Some(&Owner::History)), Holder::History);
+        assert_eq!(Holder::of(Some(&Owner::Xwayland)), Holder::Xwayland);
+    }
+
+    /// What a paste is served, and what happens when the history is cleared:
+    /// the offer goes with it rather than leaving a claim with nothing behind
+    /// it — the client gets its pipe closed instead of a stale entry.
+    #[test]
+    fn clearing_the_history_drops_the_offer() {
+        let mut clipboard = Clipboard::default();
+        assert_eq!(paste_text(&clipboard), None, "nothing copied yet");
+
+        clipboard.record("one".to_owned());
+        assert_eq!(paste_text(&clipboard).as_deref(), Some("one"));
+
+        clipboard.clear();
+        assert_eq!(paste_text(&clipboard), None);
+    }
+
+    /// A picker's answer is what the next paste gets, even though the entry
+    /// that was copied last is a different one.
+    #[test]
+    fn a_paste_serves_the_entry_the_picker_moved() {
+        let mut clipboard = Clipboard::default();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        let older = clipboard.entries()[1].id;
+        assert_eq!(clipboard.take(older).as_deref(), Some("one"));
+        assert_eq!(paste_text(&clipboard).as_deref(), Some("one"));
+    }
+
+    /// A copy a remote session made fills the history but never the field a
+    /// picker sets, so a local paste has to fall back to the newest entry
+    /// rather than serving nothing.
+    #[test]
+    fn a_remote_copy_with_no_picked_entry_serves_the_newest() {
+        let mut clipboard = Clipboard::default();
+        clipboard.record("remote".to_owned());
+        assert_eq!(clipboard.current(), None, "nobody picked this one");
+        assert_eq!(paste_text(&clipboard).as_deref(), Some("remote"));
+    }
+
+    /// A drag that ends, either way, leaves the selection alone. The grab is
+    /// released by smithay and the icon goes with the drag; the compositor's
+    /// own hooks must not clear or re-offer anything, or abandoning a drag
+    /// would cost the user what they last copied.
+    #[test]
+    fn a_drag_that_ends_never_touches_the_selection() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("impl DndGrabHandler for ViewportState")
+            .expect("the drag-and-drop handler");
+        let end = src[start..]
+            .find("impl WaylandDndGrabHandler for ViewportState")
+            .expect("the Wayland drag request hook after it");
+        let body = &src[start..start + end];
+
+        assert!(
+            body.contains("fn cancelled("),
+            "a cancel is answered at all"
+        );
+        assert!(body.contains("fn dropped("), "and so is a drop");
+        for forbidden in [
+            "clear_data_device_selection",
+            "set_data_device_selection",
+            "offer_clipboard",
+            "self.clipboard",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "a finished drag must not touch the selection ({forbidden})"
+            );
+        }
+    }
+
+    /// A drag that cannot start releases its source instead of leaving a grab
+    /// half-made: a client that asked to drag has to be told it is over, or it
+    /// waits on a grab that never comes.
+    #[test]
+    fn a_drag_that_cannot_start_cancels_its_source() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("fn dnd_requested").expect("the drag request hook");
+        let end = src[start..]
+            .find("fn primary_selection_state")
+            .expect("the next handler after it");
+        let body = &src[start..start + end];
+
+        assert!(
+            body.matches("source.cancel()").count() >= 2,
+            "the pointer and touch paths both release a drag they cannot start"
+        );
+        assert!(
+            body.contains("set_grab"),
+            "and a drag that can start takes the grab, which is what a cancel releases"
+        );
     }
 }

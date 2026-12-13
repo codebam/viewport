@@ -79,6 +79,47 @@ pub enum Owner {
     History,
 }
 
+/// Who the seat says is holding the selection the compositor set.
+///
+/// A third state, because the seat's user data cannot describe everything:
+/// `Owner` is only installed for a selection the compositor set itself, so a
+/// selection a Wayland client owns has no user data at all. Both sides of a
+/// selection turn on telling those apart — an X client's news may replace, or
+/// clear, its own offer and nothing else — and the classification is written
+/// out here rather than at each call site because one of them has to answer
+/// for a value the compositor cannot account for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// The compositor's own offer: the history, or a paste out of it through
+    /// a data-control manager. The bytes are already in memory.
+    History,
+    /// An X client's, fetched back over the X connection.
+    Xwayland,
+    /// A Wayland client's own source, or nobody at all. There is no
+    /// compositor-side offer to serve and none to drop.
+    Client,
+}
+
+impl Holder {
+    /// Which holder `user_data` describes.
+    ///
+    /// `None` is the ordinary case rather than an error: a client set the
+    /// selection itself, so there is no owner of the compositor's to name.
+    /// It is also what any selection this build cannot account for looks
+    /// like, and that is deliberately the client's answer — a claim the
+    /// compositor cannot name is one it must not serve from memory it does
+    /// not hold, and must not retract on somebody else's behalf. Treating the
+    /// two the same way is also what stops an unfamiliar value from being a
+    /// panic in the middle of a paste.
+    pub fn of(user_data: Option<&Owner>) -> Self {
+        match user_data {
+            Some(Owner::History) => Holder::History,
+            Some(Owner::Xwayland) => Holder::Xwayland,
+            None => Holder::Client,
+        }
+    }
+}
+
 /// The history, and the current entry.
 pub struct Clipboard {
     /// Newest first, which is the order a picker shows them in.
