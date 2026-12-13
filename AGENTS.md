@@ -3,6 +3,7 @@
 ## Workspace & Toolchain
 - Language: Rust (edition 2021) + vanilla JS/CSS/HTML (`data/shell/`, classic scripts loaded in `data/shell/index.html` order).
 - Dev shell: run all Cargo/Node commands inside `nix develop .#rust` (plain `nix develop` pulls WPE/Servo closures; `.#wpe` builds `wpewebkit-2.54.2` from source).
+- **Parallel checkouts**: every worktree builds into its own `target/` (cargo's default; `.gitignore` covers it). Never share `CARGO_TARGET_DIR` between checkouts — a task body that prescribes `/home/codebam/git/viewport/target` for a worktree is wrong, ignore it. Cargo hashes a workspace member's path relative to the workspace root, so one shared directory gives two checkouts the same artifact file, and mtime freshness then makes one run the other's test binary and report it green. `scripts/cargo-worktree` refuses a shared directory; `docs/worktrees.md` has the measurement and cleanup.
 - Workspace members (`Cargo.toml`): `viewport`, `viewport-ipc`, `viewport-shell-bridge`, `viewport-shell-chromium`, `viewport-shell-gtk`, `viewport-shell-servoshell`, `viewport-web`.
 - Excluded crates (own `Cargo.lock` + `[workspace]`): `viewport-shell-cef` (needs `CEF_PATH`), `viewport-shell-servo` (compiles `servo` from source).
 - External pins:
@@ -40,6 +41,7 @@
 
 ## Reference Index
 - Per-crate summaries: `crates/*/AGENTS.md`
+- Worktrees and build directories: `docs/worktrees.md`
 - IPC contract & wire tables: `docs/ipc.md`, `docs/stability.md`
 - Shell architecture & script load order: `data/shell/shell.md`, `data/shell/index.html`
 - Known defects & audit history: `FIXES.md`, `docs/audit-2026-11-13.md`, `docs/audit-2026-11-24.md`, `docs/audit-2026-11-25.md`
