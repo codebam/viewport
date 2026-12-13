@@ -2866,18 +2866,29 @@ impl ViewportState {
     /// here is marked as placed, so the watchdog does not fire again for the
     /// same windows — the moment a real `view.layout` arrives it overrides
     /// this.
+    ///
+    /// A locked session draws none of it, so the deadline is armed again
+    /// instead of being spent; see the note on the first branch.
     pub fn watchdog_fire(&mut self, deadline: u64) {
+        // Behind a lock screen nothing but the lock surface is drawn, so a
+        // rescue laid out now is a screen nobody can see. It is also the one
+        // early return that cannot simply drop the deadline: the arming is
+        // one-shot, and the shell is exactly as broken after the unlock as it
+        // was before it — so taking it here would leave a window that mapped
+        // into the lock unplaced for good, until another window happened to
+        // map. Arm again instead and let the deadline that comes due after the
+        // lock is gone do the rescue. `arm_watchdog` re-derives what is still
+        // owed, so a shell that placed everything behind the lock leaves no
+        // timer running at all.
+        if self.locked {
+            self.arm_watchdog();
+            return;
+        }
         let Some(waiting) = self.watchdog.fire(deadline) else {
             // Stale, already fired, or superseded by the quit. A deadline that
             // is not the live arming has nothing to say about this desktop.
             return;
         };
-        // Behind a lock screen nothing but the lock surface is drawn, so a
-        // rescue layout is not a screen anybody can see; and a window the shell
-        // answered for after the deadline was armed is not a rescue either.
-        if self.locked {
-            return;
-        }
         let ids: Vec<u32> = self
             .views
             .iter()
@@ -5996,6 +6007,59 @@ mod tests {
     use config_apply::{
         motion_category, validated_bezier, MOTION_WINDOW_STYLES, MOTION_WORKSPACE_STYLES,
     };
+
+    /// A window that maps behind a lock screen is not abandoned.
+    ///
+    /// Nothing but the lock surface is drawn while the session is locked, so
+    /// the rescue layout is skipped — but the deadline is one-shot, and the
+    /// shell is exactly as broken after the unlock as it was before it.
+    /// Taking the arming for a rescue that was never drawn leaves the window
+    /// unplaced for good: nothing arms a new deadline unless another window
+    /// happens to map. The arming has to survive the lock.
+    #[test]
+    fn a_window_that_maps_into_a_lock_is_still_owed_a_rescue() {
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("watchdog-lock");
+        let (id, _surface, _xdg_surface, _toplevel, _buffer) = h.create_and_map(300, 200, "locked");
+        let deadline = h
+            .state
+            .watchdog
+            .pending()
+            .expect("a window the shell has not placed is watched");
+        assert!(!h.state.views.get(id).expect("view").placed);
+
+        // The session locks with the deadline still running, and it comes due
+        // behind the lock screen.
+        h.state.locked = true;
+        h.state.watchdog_fire(deadline);
+
+        assert!(
+            !h.state.views.get(id).expect("view").placed,
+            "a rescue laid out behind a lock screen is a screen nobody can see"
+        );
+        let after_lock = h
+            .state
+            .watchdog
+            .pending()
+            .expect("the lock must not spend the arming: the window is still owed a rectangle");
+        assert_ne!(
+            after_lock, deadline,
+            "the deadline that fired is spent; the lock has to leave a live one behind"
+        );
+
+        // Unlocked: the deadline left behind comes due, as it would in the loop.
+        h.state.locked = false;
+        h.state.watchdog_fire(after_lock);
+
+        let view = h.state.views.get(id).expect("view");
+        assert!(view.placed, "the rescue happens once the lock is gone");
+        assert_eq!(
+            (view.box_.width, view.box_.height),
+            (1920, 1080),
+            "the rescue gives it the whole output, as it would have without the lock"
+        );
+    }
 
     /// A request that names an axis is an arrangement; one that names neither
     /// is about the mode, the scale or the rotation and must leave the
