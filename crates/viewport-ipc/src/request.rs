@@ -659,6 +659,30 @@ pub enum Request {
     #[serde(rename = "tray.menu.closed")]
     TrayMenuClosed { id: String },
 
+    /// A key pressed while a tray item's menu is open.
+    ///
+    /// The shell draws and steers the menu — it holds the rows and the arrow
+    /// keys — but `com.canonical.dbusmenu` makes the *host* say what happened
+    /// to it, so each key the shell acts on is reported here, naming the row
+    /// it happened to. The compositor remembers the highlight and the
+    /// submenus left open, passes the change on to the application as
+    /// `hovered`, `opened`, `closed` or `clicked`, and closes every open level
+    /// when the menu goes away. `enter` and `escape` end the menu, which is
+    /// answered with `tray.menu.closed`.
+    #[serde(rename = "tray.menu.key")]
+    TrayMenuKey {
+        /// Which item's menu, as `tray.update` named it.
+        id: String,
+        /// `"up"`, `"down"`, `"left"`, `"right"`, `"enter"` or `"escape"`.
+        /// Anything else does nothing rather than guessing.
+        key: String,
+        /// The row the key happened to, as `tray.menu` named it. Required for
+        /// the keys that move or open something; absent for `escape`, which
+        /// belongs to the menu rather than to a row.
+        #[serde(default)]
+        item: Option<i32>,
+    },
+
     /// The wheel turned over a tray item.
     #[serde(rename = "tray.scroll")]
     TrayScroll {

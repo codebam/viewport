@@ -566,9 +566,6 @@ let trayMenuCoords = null;
  * see closeTrayMenu. Null while no menu is open. */
 let trayMenuOwner = null;
 let trayMenuFocusReturn = null;
-/* Whether the submenu keys have been bound to the page-level menu element.
- * See trayMenuSubmenuKey. */
-let trayMenuKeysBound = false;
 
 /* Where the tray icon standing for one item id is, or null when the item is
  * not on any bar — an application that exited with its own menu open. The
@@ -642,69 +639,87 @@ function showTrayMenu(message) {
   if (!reopening) keyNavOpen('tray-menu');
   bindKeyNav('tray-menu', trayMenuEl,
     { dismiss: () => closeTrayMenu(true, true) });
-  /* Left and Right, for the submenus this draws in place. Bound once on the
-     page-level element, which outlives every menu: a listener per opening
-     would be a handler per opening, and the fifth menu would open its
-     submenu five times. */
-  if (!trayMenuKeysBound) {
-    trayMenuKeysBound = true;
-    trayMenuEl.addEventListener('keydown', trayMenuSubmenuKey);
-  }
+  /* After the keys, so the highlight has already moved when this reads it. */
+  bindTrayMenuKeys();
 
   setOverlay('tray-menu', trayMenuEl);
 }
 
-/* Left and Right, for the submenus the accordion draws.
+/* The keyboard moves this menu, but the application owns it: dbusmenu gives
+ * the host the job of saying which row was hovered, which submenu opened and
+ * which rows are still open underneath when the menu goes. keys.js already
+ * steers, so this only reports where it went — the highlight stays the
+ * shell's, and is not sent back for redrawing.
  *
+ * Left and Right are the other half, for the submenus the accordion draws.
  * Enter on a row with children already opens and closes it — that is what a
- * click on that row does, and the keyboard goes through the same handler.
- * What the keyboard could not do is leave a submenu without wrapping round
- * the whole list to the row above it, which is a long way back in a menu of
- * any size. These are the two keys every menu uses for it: Right opens the
- * submenu under the keyboard and steps into it, Left closes the submenu the
- * keyboard is inside and steps back out onto its parent. Left on the first
- * level is a no-op, because taking the whole menu down is Escape's job and a
- * surface that also closed on Left could not hold a horizontal control.
+ * click on that row does, and the keyboard goes through the same handler —
+ * but it leaves the keyboard on the parent, which is the wrong place to be
+ * when the submenu is what is being read. Right opens the submenu under the
+ * keyboard and steps into it; Left closes the submenu the keyboard is inside
+ * and steps back out onto the row that owns it. Left on the first level is a
+ * no-op, because taking the whole menu down is Escape's job and a surface
+ * that also closed on Left could not hold a horizontal control. The rows are
+ * the ones keys.js walks, so a closed submenu's rows are skipped exactly as
+ * they are for the up and down keys.
  *
- * The rows are the ones keys.js walks, so a closed submenu's rows are skipped
- * exactly as they are for the up and down keys. */
-function trayMenuSubmenuKey(e) {
-  if (trayMenuOpen === null) return;
-  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-  const row = keyNavRow('tray-menu');
-  if (!row) return;
+ * Bound after `bindKeyNav` and re-bound on every open, for the same reason
+ * that file gives: `#tray-menu` outlives every menu, so a listener left on it
+ * would see the next menu's keys too, and one registered before keys.js would
+ * read the highlight before the arrow moved it. */
+let trayMenuKeyHandler = null;
+function bindTrayMenuKeys() {
+  if (trayMenuKeyHandler) {
+    trayMenuEl.removeEventListener?.('keydown', trayMenuKeyHandler);
+  }
+  trayMenuKeyHandler = (e) => {
+    if (trayMenuOpen === null) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      const row = keyNavRow('tray-menu');
+      if (!row) return;
 
-  if (e.key === 'ArrowRight') {
-    if (!row.classList.contains('parent')) return;
-    /* The same click the pointer would deliver, so the accordion opens by
-       exactly one path. */
-    if (!row.classList.contains('open')) row.click();
-    const rows = keyNavRows(trayMenuEl);
-    const at = rows.indexOf(row);
-    const next = rows[at + 1];
-    /* Its own first child, not merely whatever row is next: a parent whose
-       children are all disabled has nothing to step into, and the row after
-       it is a sibling. */
-    if (next && next._parentRow === row) {
-      keyNavSelect('tray-menu', at + 1);
-    }
-  } else {
-    const parent = row._parentRow ?? null;
-    if (parent === null) {
-      /* Top level: closing an open submenu from its own row, or standing on
-         the first level and leaving the menu alone. */
-      if (row.classList.contains('open')) {
-        row.click();
-        e.preventDefault?.();
+      if (e.key === 'ArrowRight') {
+        if (!row.classList.contains('parent')) return;
+        /* The same click the pointer would deliver, so the accordion opens by
+           exactly one path — and the row's click handler reports the open to
+           the application, by the id it gave the row, the way it reports a
+           pointer's. */
+        if (!row.classList.contains('open')) row.click();
+        const rows = keyNavRows(trayMenuEl);
+        const at = rows.indexOf(row);
+        const next = rows[at + 1];
+        /* Its own first child, not merely whatever row is next: a parent whose
+           children are all disabled has nothing to step into, and the row after
+           it is a sibling. */
+        if (next && next._parentRow === row) {
+          keyNavSelect('tray-menu', at + 1);
+        }
+      } else {
+        const parent = row._parentRow ?? null;
+        if (parent === null) {
+          /* Top level: closing an open submenu from its own row, or standing
+             on the first level and leaving the menu alone. */
+          if (row.classList.contains('open')) {
+            row.click();
+            e.preventDefault?.();
+          }
+          return;
+        }
+        if (parent.classList.contains('open')) parent.click();
+        const rows = keyNavRows(trayMenuEl);
+        const at = rows.indexOf(parent);
+        if (at >= 0) keyNavSelect('tray-menu', at);
       }
+      e.preventDefault?.();
       return;
     }
-    if (parent.classList.contains('open')) parent.click();
-    const rows = keyNavRows(trayMenuEl);
-    const at = rows.indexOf(parent);
-    if (at >= 0) keyNavSelect('tray-menu', at);
-  }
-  e.preventDefault?.();
+    const key = e.key === 'ArrowDown' ? 'down' : e.key === 'ArrowUp' ? 'up' : null;
+    if (key === null) return;
+    const row = keyNavRows(trayMenuEl)[keyNavIndex('tray-menu')];
+    if (row?._itemId === undefined) return;
+    send({ type: 'tray.menu.key', id: trayMenuOpen, key, item: row._itemId });
+  };
+  trayMenuEl.addEventListener('keydown', trayMenuKeyHandler);
 }
 
 /* The output the click landed on, in layout coordinates, so a menu can be
@@ -756,6 +771,9 @@ function buildTrayMenuRows(list, items, depth) {
 
     const row = document.createElement('button');
     row.className = 'tray-menu-row';
+    /* The application's own id, so what the keyboard reports about a row —
+       hovered, opened, chosen — can name it rather than a position. */
+    row._itemId = item.id;
     keyNavRowEl(row, item.label);
     /* A menu's rows are menu items, not list options — the difference matters
        to a reader, which announces "menu item 3 of 9" for one and "option" for
@@ -803,13 +821,22 @@ function buildTrayMenuRows(list, items, depth) {
       if (!item.enabled) return;
       if (item.children?.length) {
         /* Open in place. The rectangle the compositor was given grows with
-           the menu, so it is re-reported after the rows appear. */
+           the menu, so it is re-reported after the rows appear. The
+           application is told the same thing the keyboard would have told it
+           — a submenu opened or closed on this row — so a menu driven by the
+           pointer and one driven by the arrow keys reach it alike. */
         const open = row.classList.contains('open');
         row.classList.toggle('open', !open);
         for (const child of [...list.children]) {
           if (child._parentRow === row) child.hidden = open;
         }
         row.setAttribute('aria-expanded', open ? 'false' : 'true');
+        send({
+          type: 'tray.menu.key',
+          id: trayMenuOpen,
+          key: open ? 'left' : 'right',
+          item: item.id,
+        });
         /* The rows the keyboard can stop at just changed — a run of them
            appeared or went — so the highlight is clamped back onto the list
            that now exists. */

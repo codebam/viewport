@@ -269,6 +269,15 @@ pub enum Event {
         items: Vec<TrayMenuItem>,
     },
 
+    /// The menu the compositor took down itself, because Enter or Escape
+    /// arrived over the control socket rather than from the page.
+    ///
+    /// The application has already been told through `com.canonical.dbusmenu`,
+    /// so this is not a request to close anything: the menu is gone, and the
+    /// shell takes it off the screen.
+    #[serde(rename = "tray.menu.closed")]
+    TrayMenuClosed { id: String },
+
     /// The clipboard history, whole, whenever it changes — and in answer to
     /// `clipboard.query`, which is what a picker asks when it opens.
     ///

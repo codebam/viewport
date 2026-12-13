@@ -187,6 +187,7 @@ fn is_known_type(name: &str) -> bool {
             | "bluetooth.device"
             | "tray.menu.click"
             | "tray.menu.closed"
+            | "tray.menu.key"
             | "output.configure"
             | "output.hdr"
             | "output.confirm"
