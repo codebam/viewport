@@ -392,7 +392,12 @@ type and says which member did not fit — `view.focus: invalid type: string
 "seven", expected u32`. Absence is the only thing that takes a documented
 default. An unknown message type, or one whose `type` is missing or not a
 string, is answered with an `error` — to the socket client that sent it, or to
-the page when it came from there.
+the page when it came from there. An unknown type is named in that `error`'s
+context and message, truncated to 64 bytes plus `…` when the name is longer:
+the longest name either side dispatches is 28 bytes, so every real type is
+still named in full, and a client cannot make the compositor echo an
+arbitrarily long string back at itself (or into its log) with every refused
+message.
 
 `output.configure` checks what it can before it commits: a scale of zero or
 less is refused, the last output left on cannot be turned off, and a mode is

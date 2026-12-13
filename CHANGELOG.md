@@ -35,6 +35,14 @@ to summarise rather than to duplicate.
   recovery deadline on it — and on startup, where no pipe loss exists to
   arm one — so a browser that neither attaches nor exits is exited within
   the settle window for a fresh shell process, with the shed count named.
+- An unknown IPC message type now has its name truncated before it is echoed
+  back. The name a refused message reports itself under was carried in the
+  error event's `context`, repeated in its message, and written to the debug
+  log on every refusal with no cap, so a 100 KB `type` string — well inside
+  the 1 MiB framing bound — was copied into all three per refused message.
+  Names past 64 bytes are now shown as a char-boundary prefix plus `…`; the
+  longest name either side dispatches is 28 bytes, so every real type is
+  still named in full.
 - A not-responding dialog could be answered only by a user, and only by a
   deliberate click or Escape: it had no lifetime, it is drawn over the windows,
   and it holds the keyboard while it is up — so a user who missed it left it
