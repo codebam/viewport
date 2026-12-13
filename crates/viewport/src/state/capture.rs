@@ -1211,23 +1211,48 @@ impl ViewportState {
     /// application waits on the portal for the rest of the session. Dropping
     /// the request closes its reply channel, which the portal maps to a
     /// failed reply.
+    ///
+    /// The same tick ages requests out. A pass that is stalled rather than
+    /// absent — a read-back that never returns — leaves every request behind
+    /// it on the vector, and each one holds an application's open portal call;
+    /// past [`crate::screenshot::SCREENSHOT_TIMEOUT`] the request is dropped
+    /// instead, which is the answer `screenshot_request_servable` gives the
+    /// requests whose output went away. The portal call has the same deadline
+    /// of its own, so a compositor that has stopped ticking does not rely on
+    /// this tick to end it.
     pub fn reap_pending_screenshots(&mut self) {
         if self.pending_screenshots.is_empty() {
             return;
         }
+        let now = std::time::Instant::now();
         let before = self.pending_screenshots.len();
+        let mut expired = 0usize;
         let mut live = Vec::with_capacity(before);
         for request in std::mem::take(&mut self.pending_screenshots) {
+            // The deadline first: a request that has waited out its time is
+            // dropped whatever its output is doing, so the account below does
+            // not call an expired request unservable.
+            if request.has_expired(now) {
+                expired += 1;
+                continue;
+            }
             if self.screenshot_request_servable(&request) {
                 live.push(request);
             }
             // The rest are dropped, closing their reply channels.
         }
         self.pending_screenshots = live;
-        if self.pending_screenshots.len() != before {
+        if expired > 0 {
+            tracing::warn!(
+                "answered {} portal screenshot request(s) failed after {:?} without a frame",
+                expired,
+                crate::screenshot::SCREENSHOT_TIMEOUT
+            );
+        }
+        if self.pending_screenshots.len() + expired != before {
             tracing::debug!(
                 "reaped {} portal screenshot request(s) whose output is gone or off",
-                before - self.pending_screenshots.len()
+                before - self.pending_screenshots.len() - expired
             );
         }
     }

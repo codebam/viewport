@@ -17,12 +17,48 @@ const RESPONSE_SUCCESS: u32 = 0;
 const RESPONSE_CANCELLED: u32 = 1;
 const RESPONSE_FAILED: u32 = 2;
 
+/// How many portal screenshot requests may wait for a frame at once.
+///
+/// A queued request holds its reply channel, and with it the application's
+/// open D-Bus call, until a render pass reads an output back for it. The door
+/// has no flow control: an application asking in a loop, or one that never
+/// takes its answer, would otherwise leave one entry on the vector per call
+/// for as long as it kept asking. Eight is the bound this tree already puts on
+/// queued screencopies, image-capture frames and encoders, and a request past
+/// it is refused now — the portal hears a failure rather than waiting behind a
+/// backlog nobody will look at.
+pub const MAX_PENDING_SCREENSHOTS: usize = 8;
+
+/// How long a portal screenshot request may wait for a frame.
+///
+/// Both sides of the channel use this number. The compositor drops a request
+/// that has waited this long, on the housekeeping tick that also reaps the
+/// ones whose output is gone (see `ViewportState::reap_pending_screenshots`),
+/// which closes the reply channel and ends the application's call; and the
+/// call stops waiting by itself at the same deadline, so a compositor that has
+/// stopped ticking — a read-back that never returns, a GPU that stopped
+/// answering — still answers the portal instead of holding the call for the
+/// rest of the session. Ten seconds is two rounds of the encoder budget at
+/// 4K: generous for a capture pass that is merely slow, short enough to be an
+/// answer.
+pub const SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A screenshot request queued for the renderer.
 #[derive(Debug)]
 pub struct PendingScreenshot {
     pub output: Option<Output>,
     pub window_id: Option<u32>,
     pub reply: async_channel::Sender<Result<String, String>>,
+    /// When it was queued, so the housekeeping tick can expire it. See
+    /// [`SCREENSHOT_TIMEOUT`].
+    pub queued_at: std::time::Instant,
+}
+
+impl PendingScreenshot {
+    /// Whether this request has waited out [`SCREENSHOT_TIMEOUT`] by `now`.
+    pub fn has_expired(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.queued_at) >= SCREENSHOT_TIMEOUT
+    }
 }
 
 /// Messages from the D-Bus portal interface to the compositor loop.
@@ -65,6 +101,132 @@ fn capture_options(options: &HashMap<String, OwnedVariant>) -> Option<(bool, boo
 pub struct Screenshot {
     sender: smithay::reexports::calloop::channel::Sender<Message>,
     sessions: crate::screencast::portal::Sessions,
+}
+
+/// A deadline that lapses after a fixed wait, fired by one shared thread.
+///
+/// The bus side has no clock to wait on. zbus drives its executor with a
+/// reactor of its own and hands out no timer, the compositor's own loop is
+/// exactly the thing the deadline is there in case of, and a thread that
+/// blocked on the reply would stop the executor answering anything else — the
+/// note on `async-channel` in `Cargo.toml` is why that matters. So waiting for
+/// a bounded time needs something that can sleep, and one thread for the whole
+/// process does it: each wait says when it is due, and the thread sleeps until
+/// the earliest deadline in that set.
+struct Deadline {
+    /// Sends once, when the deadline lapses.
+    expiry: async_channel::Receiver<()>,
+    /// Held only when no clock thread took the job, so that a closed channel
+    /// is not mistaken for a deadline that has already passed. Never read.
+    _unscheduled: Option<async_channel::Sender<()>>,
+}
+
+impl Deadline {
+    fn after(timeout: std::time::Duration) -> Self {
+        let (sender, expiry) = async_channel::bounded(1);
+        let job = (std::time::Instant::now() + timeout, sender.clone());
+        match clock().map(|clock| clock.send(job)) {
+            Some(Ok(())) => Self {
+                expiry,
+                _unscheduled: None,
+            },
+            // The thread would not start. There is no local deadline then, and
+            // the compositor's own expiry — the same number, see
+            // `SCREENSHOT_TIMEOUT` — is what answers the call.
+            _ => Self {
+                expiry,
+                _unscheduled: Some(sender),
+            },
+        }
+    }
+}
+
+/// A registered deadline: when it is due, and where to wake.
+type DeadlineJob = (std::time::Instant, async_channel::Sender<()>);
+
+/// The process's deadline thread, started on the first wait that needs one.
+fn clock() -> Option<&'static std::sync::mpsc::Sender<DeadlineJob>> {
+    static CLOCK: std::sync::OnceLock<Option<std::sync::mpsc::Sender<DeadlineJob>>> =
+        std::sync::OnceLock::new();
+    CLOCK
+        .get_or_init(|| {
+            let (commands, jobs) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("portal-screenshot-clock".to_owned())
+                .spawn(move || fire_deadlines(jobs))
+                .ok()
+                .map(|_| commands)
+        })
+        .as_ref()
+}
+
+/// Sleep until the earliest registered deadline and wake every wait that is
+/// due, for the life of the process.
+///
+/// The registry's sender lives in a `OnceLock`, so it never closes and this
+/// loop never ends on its own. With nothing registered it blocks rather than
+/// polls: a desktop that takes no screenshots should not have a thread waking
+/// up to say so.
+fn fire_deadlines(jobs: std::sync::mpsc::Receiver<DeadlineJob>) {
+    let mut due: std::collections::BTreeMap<std::time::Instant, Vec<async_channel::Sender<()>>> =
+        std::collections::BTreeMap::new();
+    loop {
+        let now = std::time::Instant::now();
+        // Everything at or before `now` first, in deadline order — a wake that
+        // is late is still a wake, and one for a call that has since been
+        // answered lands on a dropped channel and is ignored.
+        while let Some(&at) = due.keys().next() {
+            if at > now {
+                break;
+            }
+            for wake in due.remove(&at).into_iter().flatten() {
+                let _ = wake.try_send(());
+            }
+        }
+        let job = match due.keys().next() {
+            Some(&at) => jobs.recv_timeout(at.saturating_duration_since(std::time::Instant::now())),
+            None => jobs
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        match job {
+            Ok((at, wake)) => due.entry(at).or_default().push(wake),
+            // The earliest deadline came due: the top of the loop fires it.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// What waiting on a screenshot reply produced.
+enum Answer {
+    /// The compositor answered. The inner error is the reply channel closing
+    /// under the wait, which is how a request the compositor dropped —
+    /// expired, or waiting on an output that went away — comes back.
+    Replied(Result<Result<String, String>, async_channel::RecvError>),
+    /// [`SCREENSHOT_TIMEOUT`] lapsed with no answer, so nothing is coming.
+    Expired,
+}
+
+/// Wait for the compositor's answer, for no longer than [`SCREENSHOT_TIMEOUT`].
+async fn await_answer(
+    reply: &async_channel::Receiver<Result<String, String>>,
+    deadline: &Deadline,
+) -> Answer {
+    use std::future::Future as _;
+
+    let mut answered = std::pin::pin!(reply.recv());
+    let mut expired = std::pin::pin!(deadline.expiry.recv());
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(answer) = answered.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Answer::Replied(answer));
+        }
+        if expired.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Answer::Expired);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 impl Screenshot {
@@ -114,13 +276,31 @@ impl Screenshot {
             return (RESPONSE_FAILED, HashMap::new());
         }
 
-        match reply_rx.recv().await {
-            Ok(answer) => portal_response(answer),
-            // The channel closed without an answer: the request was reaped
-            // because the output it waited on went away or was powered off
-            // (`reap_pending_screenshots`), or the compositor loop stopped.
-            // There is no reason string to log, but it is still a failure.
-            Err(_) => (RESPONSE_FAILED, HashMap::new()),
+        // The compositor answers from the loop that draws, and that loop is
+        // the reason this wait has a deadline: a capture pass that never
+        // finishes would otherwise leave the application's call open for the
+        // rest of the session. The compositor expires the same request on its
+        // own tick — see `SCREENSHOT_TIMEOUT` — so whichever side gets there
+        // first, the answer is a failed capture and never a promise.
+        let deadline = Deadline::after(SCREENSHOT_TIMEOUT);
+        match await_answer(&reply_rx, &deadline).await {
+            // A named answer goes through `portal_response`, which keeps the
+            // uri on success and answers a failure with RESPONSE_FAILED plus a
+            // `tracing::warn!` of the reason it carries. There is no picker
+            // behind this method, so no named reason is the user cancelling.
+            Answer::Replied(Ok(answer)) => portal_response(answer),
+            // The channel closed without a named answer: the request was
+            // reaped because the output it waited on went away or was powered
+            // off (`reap_pending_screenshots`), or the compositor loop
+            // stopped. There is no reason string to log, but it is still a
+            // failure.
+            Answer::Replied(Err(_)) => (RESPONSE_FAILED, HashMap::new()),
+            Answer::Expired => {
+                tracing::warn!(
+                    "screenshot: the compositor did not answer within {SCREENSHOT_TIMEOUT:?}"
+                );
+                (RESPONSE_FAILED, HashMap::new())
+            }
         }
     }
 }
@@ -471,6 +651,112 @@ pub(crate) fn remove_screenshot_file(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive one future to completion on this thread.
+    ///
+    /// The waits under test are woken from the deadline thread, so a waker
+    /// that does nothing plus a spin is enough — and the wall-clock guard turns
+    /// a deadline that never fires into a failed test rather than a hung suite.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut future = std::pin::pin!(future);
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the wait never completed"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// A reply that is already there is the answer: the deadline exists for a
+    /// compositor that never answers, and must not turn a served screenshot
+    /// into a failure.
+    #[test]
+    fn an_answer_that_arrives_is_not_raced_by_the_deadline() {
+        let (reply, answers) = async_channel::bounded(1);
+        reply
+            .try_send(Ok("file:///shot.png".to_owned()))
+            .expect("the portal's reply channel takes one answer");
+
+        // Longer than the wait will take, so only the reply can end it.
+        let deadline = Deadline::after(std::time::Duration::from_secs(30));
+        match block_on(await_answer(&answers, &deadline)) {
+            Answer::Replied(Ok(Ok(uri))) => assert_eq!(uri, "file:///shot.png"),
+            _ => panic!("the answer the compositor sent is the answer the portal gets"),
+        }
+    }
+
+    /// No answer ever comes — the capture pass that would have served the
+    /// request stalled. The wait has to end by itself, or the application's
+    /// portal call stays open for the rest of the session.
+    #[test]
+    fn a_wait_with_no_answer_ends_at_the_deadline() {
+        // The sender stays alive: the channel is open and simply empty, which
+        // is the stalled compositor's case rather than a dropped request.
+        let (_reply, answers) = async_channel::bounded::<Result<String, String>>(1);
+        let deadline = Deadline::after(std::time::Duration::from_millis(20));
+
+        let started = std::time::Instant::now();
+        assert!(
+            matches!(block_on(await_answer(&answers, &deadline)), Answer::Expired),
+            "a wait with nothing coming ends at its deadline"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "and ends when the deadline lapses, not when the guard fires"
+        );
+    }
+
+    /// A request the compositor dropped closes the reply channel. That is a
+    /// failed capture and the call ends at once — waiting out the deadline
+    /// would only delay an answer that is already known.
+    #[test]
+    fn a_dropped_request_answers_at_once() {
+        let (reply, answers) = async_channel::bounded(1);
+        drop(reply);
+
+        // Far longer than the test will take, so a call that waited for it
+        // would trip the guard.
+        let deadline = Deadline::after(std::time::Duration::from_secs(30));
+        assert!(
+            matches!(
+                block_on(await_answer(&answers, &deadline)),
+                Answer::Replied(Err(_))
+            ),
+            "a closed reply channel is a failed capture"
+        );
+    }
+
+    /// A queued request is expired exactly at its deadline and not a moment
+    /// before: the compositor must not drop a capture that is still inside the
+    /// window its own caller is still waiting on.
+    #[test]
+    fn a_request_expires_at_its_deadline_and_not_before() {
+        let (reply, _answers) = async_channel::bounded(1);
+        let queued_at = std::time::Instant::now();
+        let request = PendingScreenshot {
+            output: None,
+            window_id: None,
+            reply,
+            queued_at,
+        };
+
+        assert!(!request.has_expired(queued_at), "fresh");
+        assert!(
+            !request
+                .has_expired(queued_at + SCREENSHOT_TIMEOUT - std::time::Duration::from_millis(1)),
+            "a millisecond inside the window is still waiting"
+        );
+        assert!(request.has_expired(queued_at + SCREENSHOT_TIMEOUT));
+        assert!(
+            request.has_expired(queued_at + SCREENSHOT_TIMEOUT + std::time::Duration::from_secs(1))
+        );
+    }
 
     fn options(entries: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         entries
