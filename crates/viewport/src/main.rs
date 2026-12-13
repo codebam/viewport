@@ -1367,6 +1367,24 @@ fn run() -> Result<()> {
         // And the capture buffers, once there is nothing left to capture for.
         state.release_capture_scratch();
 
+        // A fullscreen window that asks for HDR switches its screen, and the
+        // screen goes back when it leaves: Hyprland's `render:cm_auto_hdr`.
+        // Deferred to the loop turn because the switch costs two atomic
+        // commits and does not belong inside the commit handler that noticed
+        // the window change.
+        //
+        // Before the frame, not after it: `set_hdr` records the new space in
+        // the output surface's `hdr` flag, and `udev::render` takes the
+        // description it converts into from that flag. A sync that ran after
+        // `render_if_needed` had already queued a frame composed for the old
+        // description, and the switched connector then scanned that frame out
+        // through the new colour space — one frame of misinterpretation at
+        // each transition. Here the frame this turn composes is already drawn
+        // for the space the connector is being switched into.
+        if state.auto_hdr_pending {
+            state.sync_auto_hdr();
+        }
+
         let at = mark();
         state.render_if_needed();
         let rendered = since(at);
@@ -1388,15 +1406,6 @@ fn run() -> Result<()> {
         // on the ordinary turn, a bounded scan when it is true.
         if state.see_through_pending {
             state.settle_see_through_views();
-        }
-
-        // A fullscreen window that asks for HDR switches its screen, and the
-        // screen goes back when it leaves: Hyprland's `render:cm_auto_hdr`.
-        // Deferred to the loop turn because the switch costs two atomic
-        // commits and does not belong inside the commit handler that noticed
-        // the window change.
-        if state.auto_hdr_pending {
-            state.sync_auto_hdr();
         }
 
         if let Some(log) = state.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
