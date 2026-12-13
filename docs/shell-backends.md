@@ -194,6 +194,21 @@ comparing this backend's numbers against the other two.
 
 `VIEWPORT_CHROMIUM_ARGS` adds arguments to the browser's command line.
 
+**A browser that goes away is started again**, because the pipe is the only
+thing between the shell and its page: the shell waits 250ms, then 500ms, a
+second, two seconds, and starts the browser again after each, holding the
+compositor's events in the pre-load queue rather than dropping them. The page
+target is announced again (`Target.setDiscoverTargets`), the bridge is
+installed into the new document, and its load event replays the queue. What it
+cannot do is take over the compositor connection the shell process was given —
+that is one socketpair, inserted as the shell's client when the process was
+started — so a browser that keeps dying, or one that has not shown a page
+within fifteen seconds, ends the recovery: the shell logs what happened and
+exits non-zero, and the compositor starts a new process on a new connection
+through its ordinary restart backoff. Never with status 88: that means "leave
+this page down", and a browser that can be restarted as a new process has not
+earned it.
+
 ## servo — the engine embedded, and compiled
 
 `crates/viewport/src/shell_client.rs`, `crates/viewport-shell-servo/`. A

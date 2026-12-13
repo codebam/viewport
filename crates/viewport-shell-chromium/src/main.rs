@@ -32,21 +32,68 @@
 // *port* is a socket on the machine that anything local can connect to, and
 // what it can do there is drive the desktop; the pipe is two file descriptors
 // that only this process holds.
+//
+// A pipe that ends is not the end of this process. The browser is started
+// again behind a bounded, doubling wait, the page target is announced again,
+// and the compositor events that arrived while there was no page are replayed
+// into the new document when it loads — see `Shell::lost`. What that cannot do
+// is take over the compositor connection this process was given. That
+// connection is a socketpair created for one shell process and inserted as the
+// shell's client at that moment (the compositor's `shell_client`), and this
+// process keeps its end open for as long as it lives — so a second browser
+// speaking on it would re-announce object ids the compositor still holds, and
+// the compositor would answer the collision with a protocol error. A browser
+// that cannot be brought back from here is therefore handed to the compositor,
+// which starts a new process on a new connection. That handover is an exit,
+// and it says what it was for.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::Value;
 
 use viewport_shell_bridge::cdp::{CdpSession, CdpSink};
 use viewport_shell_bridge::{
-    extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir, DEFAULT_QUEUE_LIMIT,
+    extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir, Sender,
+    DEFAULT_QUEUE_LIMIT,
 };
+
+/// How many times the browser is started again in this process before the
+/// shell says it cannot be brought back from here.
+///
+/// The same order as the compositor's own restart budget (`shell_client`'s
+/// `RESTART_LIMIT`), for the same reason: a browser that has died four times
+/// with a doubling wait between the tries is not something another try fixes.
+const RECONNECT_LIMIT: u32 = 4;
+
+/// The first wait before starting the browser again, doubled for each attempt
+/// after it: 250ms, 500ms, 1s, 2s.
+///
+/// Short, because unlike a restart from the compositor this path keeps the
+/// queued events in memory — every millisecond of it is a millisecond the
+/// desktop has no page, and a browser start is the only thing being waited
+/// for. What the wait is *for* is the fault that needs a moment: a browser
+/// that died of the GPU or of memory pressure, where asking again immediately
+/// asks the same resource again.
+const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+
+/// The longest a restart is ever put off.
+const RECONNECT_CAP: Duration = Duration::from_secs(8);
+
+/// How long a browser that has come back has to show a page.
+///
+/// A browser that starts and then neither attaches nor exits is the one shape
+/// of failure no event will report: nothing is reading the pipe, so there is no
+/// loss, and the desktop would stay blank forever with events piling into the
+/// queue. Fifteen seconds is several times a cold page load on this compositor,
+/// which is the slowest thing being waited for.
+const RECONNECT_SETTLE: Duration = Duration::from_secs(15);
 
 /// Where the browser is.
 fn chromium_binary() -> String {
@@ -66,14 +113,31 @@ fn main() -> Result<()> {
     // fails.
     let profile = PrivateDir::new("viewport-shell")?;
 
-    let mut browser = Browser::start(&options, profile.path())?;
-    let result = run(&mut browser, &options);
+    let browser = Browser::start(&options, profile.path())?;
 
     // Whatever happened, do not leave a browser running against a compositor
-    // that is no longer listening to it. Stop the browser before `profile`
-    // drops and deletes its user-data directory.
-    browser.stop();
-    result
+    // that is no longer listening to it. The shell's state stops it when it
+    // drops — after the last restart attempt, and before `profile` deletes the
+    // user-data directory underneath it.
+    run(browser, &options, profile.path())
+}
+
+/// Why the browser's half of the DevTools pipe ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lost {
+    /// The browser closed its end. In practice it is exiting.
+    Closed,
+    /// Reading it failed.
+    Read(String),
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the browser closed the pipe"),
+            Self::Read(e) => write!(f, "reading the pipe failed: {e}"),
+        }
+    }
 }
 
 /// What the main loop is woken by.
@@ -82,8 +146,8 @@ enum Incoming {
     Cdp(Value),
     /// A line from the compositor, or its socket closing.
     Compositor(Line),
-    /// The browser exited.
-    Gone,
+    /// The browser's half of the DevTools pipe ended.
+    Lost(Lost),
 }
 
 /// Hand one compositor line to the main loop, without letting a flood grow
@@ -107,7 +171,7 @@ impl CdpSink for Browser {
     }
 }
 
-fn run(browser: &mut Browser, options: &Options) -> Result<()> {
+fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
     // Bounded like the GTK and servo backends' inbound queues. The two
     // readers — the compositor socket and the DevTools pipe — are both
     // producers, and the main loop can block writing a command to a browser
@@ -131,38 +195,401 @@ fn run(browser: &mut Browser, options: &Options) -> Result<()> {
         })?
     };
 
-    let mut session = CdpSession::new();
-    session.start(browser)?;
+    Shell {
+        browser,
+        options,
+        profile,
+        session: CdpSession::new(),
+        out,
+        backoff: Backoff::default(),
+        restart_pending: false,
+        restart_deadline: None,
+        stale: guard_stale,
+        drop_warned: devtools_drop_warned,
+        tx,
+        rx,
+    }
+    .run()
+}
 
-    while let Ok(event) = rx.recv() {
-        if guard_stale.swap(false, Ordering::AcqRel) {
-            session.handle_stale_guard(browser)?;
-        }
-        match event {
-            Incoming::Gone => {
-                tracing::info!("the browser exited; stopping");
-                return Ok(());
+/// Whether the shell's main loop has anything left to do.
+enum Step {
+    Continue,
+    Stop,
+}
+
+/// Whether a wait ended because it was over, or because the session was.
+enum Wait {
+    Due,
+    Stop,
+}
+
+/// The shell's state, and the loop that drives it.
+///
+/// Owns the browser, because a restart replaces the process and every way out
+/// of here has to leave no browser behind — including the `?`. `Drop` is what
+/// makes that hold for all of them.
+struct Shell<'a> {
+    browser: Browser,
+    options: &'a Options,
+    profile: &'a Path,
+    session: CdpSession,
+    out: Sender,
+    backoff: Backoff,
+    /// Set when the browser running is one this process started after a loss,
+    /// and it has not shown a page yet. A second loss with this set is a
+    /// browser that cannot take this process's compositor connection over; see
+    /// `lost`.
+    restart_pending: bool,
+    /// When a browser this process started has to have shown a page by, if one
+    /// is on its way. A browser that neither attaches nor exits reports
+    /// nothing at all, so the main loop waits on this instead of on the
+    /// channel alone; see [`RECONNECT_SETTLE`].
+    restart_deadline: Option<Instant>,
+    /// Set by the reader when frame bookkeeping was dropped under load.
+    stale: Arc<AtomicBool>,
+    /// Set by the reader the first time a DevTools message was dropped.
+    drop_warned: Arc<AtomicBool>,
+    tx: mpsc::SyncSender<Incoming>,
+    rx: mpsc::Receiver<Incoming>,
+}
+
+impl Drop for Shell<'_> {
+    fn drop(&mut self) {
+        self.browser.stop();
+    }
+}
+
+impl Shell<'_> {
+    /// The main loop: one event in, one step forward.
+    fn run(mut self) -> Result<()> {
+        // The page target is discovered rather than assumed: the browser is
+        // asked to announce its targets, and the attach that follows is what
+        // installs the bridge.
+        self.session.start(&mut self.browser)?;
+
+        loop {
+            let event = match self.restart_deadline {
+                // A restart is in flight: wait for the channel, but not
+                // forever. Nothing reports a browser that is up and silent.
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match self.rx.recv_timeout(left) {
+                        Ok(event) => event,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            return Err(anyhow!(
+                                "the browser this process started has not shown a page within \
+                                 {RECONNECT_SETTLE:?} and has not exited; the compositor starts \
+                                 a new shell process"
+                            ));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                }
+                None => match self.rx.recv() {
+                    Ok(event) => event,
+                    Err(_) => return Ok(()),
+                },
+            };
+            if self.stale.swap(false, Ordering::AcqRel) {
+                self.session.handle_stale_guard(&mut self.browser)?;
             }
-            Incoming::Compositor(Line::Closed) => {
-                tracing::info!("the compositor closed the socket; stopping");
-                return Ok(());
+            match event {
+                Incoming::Lost(cause) => {
+                    if let Step::Stop = self.lost(cause)? {
+                        return Ok(());
+                    }
+                }
+                Incoming::Compositor(Line::Closed) => {
+                    tracing::info!("the compositor closed the socket; stopping");
+                    return Ok(());
+                }
+                Incoming::Compositor(Line::Event(json)) => {
+                    self.session
+                        .handle_compositor_event(&mut self.browser, json)?;
+                }
+                Incoming::Cdp(message) => {
+                    self.session
+                        .handle_cdp(&mut self.browser, &self.out, message)?;
+                }
             }
-            Incoming::Compositor(Line::Event(json)) => {
-                session.handle_compositor_event(browser, json)?;
-            }
-            Incoming::Cdp(message) => {
-                session.handle_cdp(browser, &out, message)?;
+            if self.session.is_ready() {
+                // A page that is up and being evaluated into ends the run of
+                // losses: the next one starts its waits over, whatever restart
+                // produced this page has arrived, and its deadline is done.
+                self.backoff.reset();
+                self.restart_pending = false;
+                self.restart_deadline = None;
             }
         }
     }
-    Ok(())
+
+    /// The DevTools pipe ended: bring the browser back, or say why not.
+    ///
+    /// The session is forgotten before anything else, and the queue it holds
+    /// is not: events that arrive from the compositor between here and the new
+    /// page's load are what the drop would otherwise lose, and they wait in
+    /// the same place events wait during startup.
+    fn lost(&mut self, cause: Lost) -> Result<Step> {
+        let page_was_ready = self.session.is_ready();
+        tracing::error!("the browser's devtools pipe ended ({cause})");
+        self.session.handle_disconnect();
+        // The old browser is reaped before a new one is started: its command
+        // pipe is the shutdown request, and leaving it open would leave a
+        // process holding the profile directory the next one needs.
+        self.browser.stop();
+
+        if self.restart_pending && !page_was_ready {
+            // The browser this process started last time never got as far as
+            // a page, which is what a browser on a spent compositor connection
+            // looks like from in here. Another one from this process would do
+            // the same thing; the compositor can start a shell on a connection
+            // of its own. Not exit 88: that means "leave this page down", and
+            // this is the opposite of a page that is out of tries.
+            return Err(anyhow!(
+                "the browser this process started exited before it could attach, so it \
+                 cannot take over the compositor connection this shell was given; \
+                 the compositor starts a new shell process. Last cause: {cause}"
+            ));
+        }
+        self.restart(cause)
+    }
+
+    /// Start the browser again, after the wait, without losing the queue.
+    fn restart(&mut self, cause: Lost) -> Result<Step> {
+        loop {
+            let Some(delay) = self.backoff.next() else {
+                tracing::error!(
+                    "the browser could not be started again in {} tries; the compositor \
+                     starts a new shell process",
+                    self.backoff.attempts()
+                );
+                return Err(anyhow!(
+                    "the browser could not be brought back after {} tries \
+                     (last cause: {cause}); the compositor starts a new shell process",
+                    self.backoff.attempts()
+                ));
+            };
+            if let Wait::Stop = self.wait(delay)? {
+                return Ok(Step::Stop);
+            }
+            match Browser::start(self.options, self.profile) {
+                Ok(browser) => {
+                    self.browser = browser;
+                    if let Err(e) = self.start_over() {
+                        tracing::warn!("the browser came back but would not take commands: {e:#}");
+                        self.browser.stop();
+                        continue;
+                    }
+                    tracing::warn!(
+                        "the browser is back after {delay:?}; the page is attached again and \
+                         the events queued while it was gone are replayed on load"
+                    );
+                    self.restart_pending = true;
+                    self.restart_deadline = Some(Instant::now() + RECONNECT_SETTLE);
+                    return Ok(Step::Continue);
+                }
+                Err(e) => tracing::warn!("could not start the browser again: {e:#}"),
+            }
+        }
+    }
+
+    /// Wire a browser this process just started to the loop.
+    ///
+    /// Its reader on a thread of its own, and the page target enabled from
+    /// scratch: `setDiscoverTargets` is what makes a browser announce a page
+    /// that already exists, which is the whole of "attach to it again".
+    fn start_over(&mut self) -> Result<()> {
+        self.browser.read_into(
+            self.tx.clone(),
+            Arc::clone(&self.stale),
+            Arc::clone(&self.drop_warned),
+        )?;
+        self.session.start(&mut self.browser)
+    }
+
+    /// Wait out the backoff while still taking what the compositor says.
+    ///
+    /// These are the events the whole path exists to keep, so they are queued
+    /// in the session — which has no page to evaluate into until it attaches
+    /// again — rather than dropped. `Line::Closed` is the session ending, and
+    /// ends the wait.
+    fn wait(&mut self, delay: Duration) -> Result<Wait> {
+        let deadline = Instant::now() + delay;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(event) => match event {
+                    Incoming::Compositor(Line::Event(json)) => {
+                        self.session
+                            .handle_compositor_event(&mut self.browser, json)?;
+                    }
+                    Incoming::Compositor(Line::Closed) => {
+                        tracing::info!("the compositor closed the socket; stopping");
+                        return Ok(Wait::Stop);
+                    }
+                    // Nothing is reading the pipe any more, and anything that
+                    // arrived before the loss belongs to the session that is
+                    // gone. The reader's own report was the loss.
+                    Incoming::Cdp(_) | Incoming::Lost(_) => {}
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Wait::Due),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Wait::Stop),
+            }
+            if Instant::now() >= deadline {
+                return Ok(Wait::Due);
+            }
+        }
+    }
+}
+
+/// Bounded exponential backoff for starting the browser again.
+///
+/// The compositor keeps one of these for whole shell processes and it never
+/// gives up, on purpose. This one is the inner loop of the same fault and does
+/// give up: a browser that cannot be started four times over, with a doubling
+/// wait between the tries, is a fault for the outer loop to answer — with a
+/// new process on a new compositor connection — rather than something to keep
+/// retrying from a shell whose connection is already spoken for.
+#[derive(Debug, Default)]
+struct Backoff {
+    attempts: u32,
+}
+
+impl Backoff {
+    /// The wait before the next attempt, or `None` when the budget is spent.
+    fn next(&mut self) -> Option<Duration> {
+        if self.attempts >= RECONNECT_LIMIT {
+            return None;
+        }
+        let wait = delay_for(self.attempts);
+        self.attempts = self.attempts.saturating_add(1);
+        Some(wait)
+    }
+
+    /// A page that came back ends the run: the next loss starts over.
+    fn reset(&mut self) {
+        self.attempts = 0;
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts
+    }
+}
+
+/// The wait before attempt `attempt`, counted from zero:
+/// [`RECONNECT_BACKOFF`] doubled per attempt and held at [`RECONNECT_CAP`].
+fn delay_for(attempt: u32) -> Duration {
+    RECONNECT_BACKOFF
+        .saturating_mul(1 << attempt.min(16))
+        .min(RECONNECT_CAP)
+}
+
+/// Read the browser's half of the protocol on a thread of its own.
+///
+/// A pipe and a sender are the whole of its input, which is what makes it
+/// testable without a browser: a test writes a message into a pipe and closes
+/// it, and gets a message and a [`Lost`] back.
+fn read_devtools(
+    read: OwnedFd,
+    tx: mpsc::SyncSender<Incoming>,
+    guard_stale: Arc<AtomicBool>,
+    drop_warned: Arc<AtomicBool>,
+) {
+    const MAX_CDP_MESSAGE: usize = 64 << 20;
+    let mut file = std::fs::File::from(read);
+    let mut pending = Vec::new();
+    let mut discarding = false;
+    let mut buffer = [0u8; 16 * 1024];
+    let lost = loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break Lost::Closed,
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("reading from the browser: {e}");
+                break Lost::Read(e.to_string());
+            }
+        };
+        let mut slice = &buffer[..read];
+        if discarding {
+            if let Some(end) = slice.iter().position(|byte| *byte == 0) {
+                discarding = false;
+                slice = &slice[end + 1..];
+            } else {
+                continue;
+            }
+        }
+        if pending.len().saturating_add(slice.len()) > MAX_CDP_MESSAGE {
+            pending.clear();
+            if !guard_stale.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "devtools message exceeded {MAX_CDP_MESSAGE} bytes; \
+                     discarding until next NUL and waiting for a fresh frame tree"
+                );
+            }
+            if let Some(end) = slice.iter().position(|byte| *byte == 0) {
+                slice = &slice[end + 1..];
+            } else {
+                discarding = true;
+                continue;
+            }
+        }
+        pending.extend_from_slice(slice);
+        // Messages are NUL-terminated rather than newline delimited: the
+        // protocol carries JSON that may contain a newline inside a string,
+        // and does not escape it.
+        while let Some(end) = pending.iter().position(|byte| *byte == 0) {
+            let message: Vec<u8> = pending.drain(..=end).collect();
+            let message = &message[..message.len() - 1];
+            match serde_json::from_slice::<Value>(message) {
+                Ok(value) => match tx.try_send(Incoming::Cdp(value)) {
+                    Ok(()) => {}
+                    // The main loop is behind. Dropping here is what keeps
+                    // this thread draining the browser's pipe, which is what
+                    // lets a browser that is blocked writing finish and read
+                    // commands again. Frame bookkeeping is the part that must
+                    // not vanish unnoticed.
+                    Err(mpsc::TrySendError::Full(message)) => {
+                        let Incoming::Cdp(value) = message else {
+                            // Only `Cdp` is sent here; another variant in a
+                            // full queue cannot happen and has no policy to
+                            // run.
+                            return;
+                        };
+                        if DocumentGuard::is_guard_critical(&value) {
+                            if !guard_stale.swap(true, Ordering::AcqRel) {
+                                tracing::warn!(
+                                    "the shell's incoming queue is full; a frame update was \
+                                     dropped, waiting for a frame tree"
+                                );
+                            }
+                        } else if !drop_warned.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "the shell's incoming queue is full; dropping a devtools message"
+                            );
+                        }
+                    }
+                    // The main loop has stopped; nothing is left to deliver
+                    // to.
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                },
+                Err(e) => tracing::warn!("undecodable devtools message: {e}"),
+            }
+        }
+    };
+    // The browser is gone. The main loop must hear it even if the queue is
+    // full, so this one waits for a slot.
+    let _ = tx.send(Incoming::Lost(lost));
 }
 
 /// The browser process, and the pipe the protocol travels over.
 struct Browser {
     child: Child,
-    /// Commands out. The read half is the browser's fd 3.
-    write: std::fs::File,
+    /// Commands out. The read half is the browser's fd 3. `None` once the pipe
+    /// has been dropped, which is how a restart begins: the old browser's
+    /// halves are closed before a new one is started, or the old one never
+    /// sees the EOF that asks it to go.
+    write: Option<std::fs::File>,
     /// Replies and events in. The write half is the browser's fd 4.
     read: Option<OwnedFd>,
 }
@@ -254,7 +681,7 @@ impl Browser {
 
         Ok(Self {
             child,
-            write: std::fs::File::from(to_browser_write),
+            write: Some(std::fs::File::from(to_browser_write)),
             read: Some(from_browser_read),
         })
     }
@@ -272,105 +699,21 @@ impl Browser {
             .ok_or_else(|| anyhow!("the event pipe is already being read"))?;
         std::thread::Builder::new()
             .name("devtools".into())
-            .spawn(move || {
-                const MAX_CDP_MESSAGE: usize = 64 << 20;
-                let mut file = std::fs::File::from(read);
-                let mut pending = Vec::new();
-                let mut discarding = false;
-                let mut buffer = [0u8; 16 * 1024];
-                loop {
-                    let read = match file.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) => {
-                            tracing::error!("reading from the browser: {e}");
-                            break;
-                        }
-                    };
-                    let mut slice = &buffer[..read];
-                    if discarding {
-                        if let Some(end) = slice.iter().position(|byte| *byte == 0) {
-                            discarding = false;
-                            slice = &slice[end + 1..];
-                        } else {
-                            continue;
-                        }
-                    }
-                    if pending.len().saturating_add(slice.len()) > MAX_CDP_MESSAGE {
-                        pending.clear();
-                        if !guard_stale.swap(true, Ordering::AcqRel) {
-                            tracing::warn!(
-                                "devtools message exceeded {MAX_CDP_MESSAGE} bytes; \
-                                 discarding until next NUL and waiting for a fresh frame tree"
-                            );
-                        }
-                        if let Some(end) = slice.iter().position(|byte| *byte == 0) {
-                            slice = &slice[end + 1..];
-                        } else {
-                            discarding = true;
-                            continue;
-                        }
-                    }
-                    pending.extend_from_slice(slice);
-                    // Messages are NUL-terminated rather than newline
-                    // delimited: the protocol carries JSON that may contain a
-                    // newline inside a string, and does not escape it.
-                    while let Some(end) = pending.iter().position(|byte| *byte == 0) {
-                        let message: Vec<u8> = pending.drain(..=end).collect();
-                        let message = &message[..message.len() - 1];
-                        match serde_json::from_slice::<Value>(message) {
-                            Ok(value) => match tx.try_send(Incoming::Cdp(value)) {
-                                Ok(()) => {}
-                                // The main loop is behind. Dropping here is
-                                // what keeps this thread draining the
-                                // browser's pipe, which is what lets a
-                                // browser that is blocked writing finish and
-                                // read commands again. Frame bookkeeping is
-                                // the part that must not vanish unnoticed.
-                                Err(mpsc::TrySendError::Full(message)) => {
-                                    let Incoming::Cdp(value) = message else {
-                                        // Only `Cdp` is sent here; another
-                                        // variant in a full queue cannot
-                                        // happen and has no policy to run.
-                                        return;
-                                    };
-                                    if DocumentGuard::is_guard_critical(&value) {
-                                        if !guard_stale.swap(true, Ordering::AcqRel) {
-                                            tracing::warn!(
-                                                "the shell's incoming queue is full; a frame \
-                                                 update was dropped, waiting for a frame tree"
-                                            );
-                                        }
-                                    } else if !drop_warned.swap(true, Ordering::Relaxed) {
-                                        tracing::warn!(
-                                            "the shell's incoming queue is full; dropping a \
-                                             devtools message"
-                                        );
-                                    }
-                                }
-                                // The main loop has stopped; nothing is left
-                                // to deliver to.
-                                Err(mpsc::TrySendError::Disconnected(_)) => return,
-                            },
-                            Err(e) => tracing::warn!("undecodable devtools message: {e}"),
-                        }
-                    }
-                }
-                // The browser is gone. The main loop must hear it even if the
-                // queue is full, so this one waits for a slot.
-                let _ = tx.send(Incoming::Gone);
-            })
+            .spawn(move || read_devtools(read, tx, guard_stale, drop_warned))
             .context("starting the devtools reader")?;
         Ok(())
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        let Some(write) = self.write.as_mut() else {
+            return Err(anyhow!("the devtools pipe is closed"));
+        };
         let mut bytes = serde_json::to_vec(message).context("encoding a devtools command")?;
         bytes.push(0);
         // One owned File for the browser's life: every command writes through
         // it directly, so no fd is duplicated per command. Dropping it in
         // `stop()` closes the pipe — the EOF that asks the browser to exit.
-        self.write
+        write
             .write_all(&bytes)
             .context("writing a devtools command")?;
         Ok(())
@@ -381,11 +724,16 @@ impl Browser {
     /// Closing the command pipe is how a browser started this way is asked to
     /// exit: it sees EOF on fd 3 and shuts down on its own, which is the
     /// graceful path. Killing it is what happens if it will not.
-    fn stop(mut self) {
+    ///
+    /// `&mut self` rather than `self` because a restart runs this on the
+    /// browser being replaced, and because the shell's own drop runs it on
+    /// whatever is left: both halves are taken, so a second call has nothing
+    /// left to close and only reaps what is already gone.
+    fn stop(&mut self) {
         // Both halves: the write end is the request, and the read end is held
         // here only when the reader thread never started.
-        drop(self.write);
-        drop(self.read);
+        drop(self.write.take());
+        drop(self.read.take());
 
         // Three seconds of patience, checked in hundred-millisecond steps,
         // before reaching for the kill switch. `try_wait` reaps on sight.
@@ -420,5 +768,58 @@ mod tests {
         });
         assert!(forward_compositor(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// The reader is what decides a loss from a message, and a pipe is all it
+    /// needs to say so: this is the fake transport, without a browser.
+    #[test]
+    fn the_devtools_reader_reports_a_pipe_that_closed() {
+        let (read, write) = rustix::pipe::pipe().expect("a pipe");
+        let (tx, rx) = mpsc::sync_channel(8);
+        let reader = std::thread::spawn(move || {
+            read_devtools(
+                read,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+
+        let mut file = std::fs::File::from(write);
+        file.write_all(b"{\"id\":1,\"result\":{}}\0")
+            .expect("writing a message");
+        let first = rx.recv().expect("the message");
+        assert!(
+            matches!(&first, Incoming::Cdp(value) if value["id"] == 1),
+            "the message came through the pipe intact"
+        );
+
+        // The browser going away is the end of the reader, and it has to be
+        // reported as a loss rather than as a closed channel: the main loop
+        // restarts a browser and does nothing at all about a dead channel.
+        drop(file);
+        assert!(matches!(rx.recv(), Ok(Incoming::Lost(Lost::Closed))));
+        reader.join().expect("the reader");
+    }
+
+    #[test]
+    fn the_backoff_starts_quick_doubles_and_is_bounded() {
+        assert_eq!(delay_for(0), RECONNECT_BACKOFF);
+        assert_eq!(delay_for(1), RECONNECT_BACKOFF * 2);
+        assert!(delay_for(1) > delay_for(0));
+        assert!(delay_for(2) > delay_for(1));
+        assert_eq!(delay_for(100), RECONNECT_CAP);
+    }
+
+    #[test]
+    fn the_backoff_gives_up_at_the_cap_and_a_live_page_starts_it_over() {
+        let mut backoff = Backoff::default();
+        let waits: Vec<Duration> = std::iter::from_fn(|| backoff.next()).collect();
+        assert_eq!(waits.len(), RECONNECT_LIMIT as usize);
+        assert_eq!(backoff.attempts(), RECONNECT_LIMIT);
+        assert_eq!(backoff.next(), None, "the budget is spent");
+
+        backoff.reset();
+        assert_eq!(backoff.next(), Some(RECONNECT_BACKOFF));
     }
 }

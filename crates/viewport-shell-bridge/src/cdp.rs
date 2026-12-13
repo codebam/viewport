@@ -94,6 +94,38 @@ impl CdpSession {
         }))
     }
 
+    /// Whether compositor events are being evaluated into a loaded page.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Forget a transport that has ended, keeping the events that were waiting
+    /// on it.
+    ///
+    /// A DevTools pipe that drops takes the session id, the attachment, the
+    /// frame tree and the known URL with it: they all name a document that
+    /// went away with the browser. What must *not* go with it is the queue —
+    /// events keep arriving from the compositor while there is no page to
+    /// evaluate them into, and this puts the session back in the state a
+    /// startup is in, so they wait there instead of being dropped or evaluated
+    /// into a context that no longer exists. Nothing new is needed to replay
+    /// them: the next attach installs the bridge again, a fresh frame tree
+    /// names the document, and its load event drains the queue through the
+    /// path that already exists.
+    ///
+    /// The load gate is shut for the same reason it is shut across a reload: a
+    /// new browser is a new document even at the same URL, and its scripts
+    /// have not run until its load event says they have. `ready` is false from
+    /// here until then.
+    pub fn handle_disconnect(&mut self) {
+        self.session = None;
+        self.attaching = false;
+        self.ready = false;
+        self.waiting_for_url = true;
+        self.doc.guard.forget_url();
+        self.doc.gate.reload_requested();
+    }
+
     /// Fail closed after a guard-critical DevTools message was dropped under
     /// load: forget the URL, hold events, and ask for a fresh frame tree.
     pub fn handle_stale_guard(&mut self, sink: &mut impl CdpSink) -> Result<()> {
@@ -693,6 +725,79 @@ mod tests {
             cdp.evaluated_expressions(),
             [viewport_ipc::js::dispatch(
                 r#"{"type":"view.focused","id":3}"#
+            )]
+        );
+    }
+
+    /// A pipe that drops takes the document with it and leaves the queue where
+    /// it is. What arrives while no page is up is what a reconnect exists to
+    /// keep, and it is replayed by the load event of the page that comes back.
+    #[test]
+    fn a_dropped_transport_keeps_queued_events_for_the_next_attach() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        // A page that is up: attached, enabled, loaded, on an allowed URL.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.is_ready());
+
+        // The transport ended. Everything that names the old document goes;
+        // the attachment is forgotten so the next browser is attached afresh.
+        session.handle_disconnect();
+        assert!(!session.is_ready());
+        assert_eq!(session.session, None);
+        assert!(session.waiting_for_url);
+        assert_eq!(session.doc.guard.main_url, None);
+
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":2}"#.into())
+            .expect("an event while there is no page");
+        assert_eq!(session.queued.len(), 1, "queued rather than dropped");
+        assert!(
+            cdp.sent.is_empty(),
+            "nothing is evaluated into a document that is gone"
+        );
+
+        // The browser that comes back is a new page session, and the bridge is
+        // installed into it from scratch — `Page.enable` and the binding
+        // register again, which is the page target being enabled again.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
+            .expect("attach to the new page");
+        assert_eq!(cdp.methods().first().copied(), Some("Page.enable"));
+        assert_eq!(session.session.as_deref(), Some("S2"));
+        assert!(!session.is_ready(), "the new document has not loaded yet");
+        assert_eq!(session.queued.len(), 1, "held until it has");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("fresh frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(9))
+            .expect("new context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.is_ready());
+        assert!(session.queued.is_empty());
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.added","id":2}"#
             )]
         );
     }
