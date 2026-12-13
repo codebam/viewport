@@ -633,14 +633,8 @@ fn bridge(
                 // here, and waiting for every subresource would hold the
                 // desktop's state back behind a slow image.
                 loaded.set(true);
-                let dropped = {
-                    let mut queue = queue.borrow_mut();
-                    let dropped = queue.take_dropped();
-                    for json in queue.drain() {
-                        post(view, &json);
-                    }
-                    dropped
-                };
+                let dropped = queue.borrow_mut().take_dropped();
+                drain_queue(view.clone(), &queue);
                 // Said here rather than per drop: a busy desktop behind a page
                 // that never commits sheds hundreds of events a second, and
                 // each line would be the same line.
@@ -703,7 +697,15 @@ fn bridge(
                             continue;
                         }
                         if loaded.get() {
-                            post(&view, &json);
+                            // The answer arrives after this call; a document
+                            // that went away in between reports the failure
+                            // here. The events behind it queue meanwhile, as
+                            // `loaded` flips on the next `Started`.
+                            post(&view, &json, |result| {
+                                if let Err(error) = result {
+                                    tracing::warn!("the page refused an event: {error}");
+                                }
+                            });
                         } else {
                             queue.borrow_mut().push(json);
                         }
@@ -724,12 +726,52 @@ fn bridge(
     Ok(())
 }
 
+/// What the page answered about one delivery: `Ok` when the document took the
+/// event, `Err` with the browser's reason when it did not, which is the one
+/// thing a drain needs in order to put the event back.
+type Answer = Result<(), String>;
+
+/// The completion half of a delivery. WebKit calls it after the call that
+/// started the evaluation has returned.
+type Answerer = Box<dyn FnOnce(Answer)>;
+
+/// A page that queued events are handed to.
+///
+/// `deliver` says whether the event was even attempted — the outbound origin
+/// gate refuses a document that navigated away — and reports what the document
+/// did with it through `done`, because WebKit's evaluation answers
+/// asynchronously and a return value could not.
+trait Page {
+    fn deliver(&self, json: &str, done: Answerer) -> bool;
+}
+
+impl Page for webkit6::WebView {
+    fn deliver(&self, json: &str, done: Answerer) -> bool {
+        post(self, json, done)
+    }
+}
+
 /// Deliver one event to the page.
 ///
 /// The script is built by `viewport_ipc::js`, which is also what the in-process
 /// WPE backend evaluates — the shell must not be able to tell which engine is
 /// underneath it from the message it receives.
-fn post(view: &webkit6::WebView, json: &str) {
+///
+/// A delivery can fail, and a drain has to be able to put a failed one back in
+/// the queue — so `done` carries the answer instead of it being discarded.
+/// WebKit evaluates asynchronously, which is why the answer cannot be the
+/// return value: it arrives long after this call, and a caller looping over a
+/// queue cannot know from a return value which events the document received.
+/// `Err` is the document going away underneath the delivery — a reload, an
+/// error page, a web-process crash.
+///
+/// Returns `false` when nothing was attempted because the document is not one
+/// events are handed to: it navigated away from a shell origin. `done` is never
+/// called in that case.
+fn post<F>(view: &webkit6::WebView, json: &str, done: F) -> bool
+where
+    F: FnOnce(Answer) + 'static,
+{
     // The inbound half checks the current URI on every message; the outbound
     // half needs the same check, because a page that navigated to a remote
     // origin would otherwise be handed the desktop's private events.
@@ -737,15 +779,76 @@ fn post(view: &webkit6::WebView, json: &str) {
         .uri()
         .is_some_and(|uri| viewport_ipc::js::shell_url_allowed(&uri));
     if !allowed {
-        return;
+        // Once, not per event: a page on the wrong origin refuses every event,
+        // and the same line at event rate is not more informative.
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "not handing compositor events to a page that left the allowed shell origin; \
+                 set {}=1 to allow a remote shell",
+                viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
+            );
+        }
+        return false;
     }
     view.evaluate_javascript(
         &viewport_ipc::js::dispatch(json),
         None,
         None,
         gtk::gio::Cancellable::NONE,
-        |_| {},
+        move |result| done(result.map(|_| ()).map_err(|error| error.to_string())),
     );
+    true
+}
+
+/// Hand the page the events that arrived before it could take them.
+///
+/// One at a time, oldest first, and the next only once the page has reported
+/// taking the one before. That is not politeness: `evaluate_javascript`
+/// answers asynchronously, so draining the queue up front would hand over
+/// events that the document — going away under a reload, crashed, or on an
+/// error page — never received, with no way to tell which.
+///
+/// A refusal puts its event back at the front and stops the drain: it arrived
+/// first and the document still has not seen it, and the events behind it stay
+/// behind it, in order, for the document that comes back and commits. Leaving
+/// them in the queue is the whole point — breaking out of [`EventQueue::drain`]
+/// sheds everything it had not yielded, which is how the tail used to be lost.
+///
+/// Re-entering from the completion callback costs one stack frame per event
+/// only for a page that answers before returning, which WebKit never does.
+///
+/// A commit that arrives while a delivery is still in flight starts a second
+/// pass. The two cannot hand out the same event — each `pop` takes it — and a
+/// refusal reported by the older pass puts its event back at the front of the
+/// queue, in arrival order, for the next pass to pick up.
+fn drain_queue<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>)
+where
+    P: Page + Clone + 'static,
+{
+    let Some(json) = queue.borrow_mut().pop() else {
+        return;
+    };
+    let undelivered = json.clone();
+    let next_page = page.clone();
+    let next_queue = queue.clone();
+    let attempted = page.deliver(
+        &json,
+        Box::new(move |result| match result {
+            Ok(()) => drain_queue(next_page, &next_queue),
+            Err(error) => {
+                tracing::warn!("the page refused a queued event: {error}");
+                next_queue.borrow_mut().requeue(undelivered);
+            }
+        }),
+    );
+    if !attempted {
+        // The document is not one events are handed to, and that is a property
+        // of the page, not of this event: the rest of the queue is refused for
+        // the same reason, so it stays in arrival order for a page that comes
+        // back inside the shell's origin.
+        queue.borrow_mut().requeue(json);
+    }
 }
 
 #[cfg(test)]
@@ -955,9 +1058,143 @@ mod tests {
             ],
             "the degraded waits no longer double"
         );
+
         assert_eq!(
             degraded_died(&mut counts),
             TerminationAction::Exit(DEGRADED_EXHAUSTED)
         );
+    }
+
+    /// A document that records what it is handed and answers at once, the way
+    /// WebKit answers later. `answers` holds one entry per delivery, in
+    /// delivery order: `None` is a document that took the event, `Some` is one
+    /// that refused it and reports why. Past the end every delivery succeeds.
+    type Answers =
+        std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Option<&'static str>>>>;
+
+    #[derive(Clone)]
+    struct Recording {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        answers: Answers,
+    }
+
+    impl Recording {
+        fn new(seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>, answers: Answers) -> Self {
+            Self { seen, answers }
+        }
+    }
+
+    impl Page for Recording {
+        fn deliver(&self, json: &str, done: Answerer) -> bool {
+            self.seen.borrow_mut().push(json.to_string());
+            let refused = self.answers.borrow_mut().pop_front().flatten();
+            done(match refused {
+                Some(reason) => Err(reason.to_string()),
+                None => Ok(()),
+            });
+            true
+        }
+    }
+
+    /// A document the outbound origin gate will not hand anything to.
+    #[derive(Clone)]
+    struct OffOrigin;
+
+    impl Page for OffOrigin {
+        fn deliver(&self, _json: &str, _done: Answerer) -> bool {
+            false
+        }
+    }
+
+    fn queued(events: &[&str]) -> std::rc::Rc<std::cell::RefCell<EventQueue>> {
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(EventQueue::new(8)));
+        for event in events {
+            queue.borrow_mut().push((*event).to_string());
+        }
+        queue
+    }
+
+    /// What is still queued, in arrival order, without spending it: the queue
+    /// only hands events out through `pop`, so they go back the way they came.
+    fn contents(queue: &std::rc::Rc<std::cell::RefCell<EventQueue>>) -> Vec<String> {
+        let mut queue = queue.borrow_mut();
+        let items: Vec<String> = std::iter::from_fn(|| queue.pop()).collect();
+        for item in items.iter().rev() {
+            queue.requeue(item.clone());
+        }
+        items
+    }
+
+    /// The drain hands the queue over one event at a time, oldest first, and
+    /// stops at the end of it.
+    #[test]
+    fn the_drain_hands_the_queue_to_the_page_in_arrival_order() {
+        let queue = queued(&["view.added", "view.focused", "output.layout"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Recording::new(seen.clone(), Answers::default());
+
+        drain_queue(page, &queue);
+
+        assert_eq!(
+            *seen.borrow(),
+            ["view.added", "view.focused", "output.layout"]
+        );
+        assert!(queue.borrow().is_empty());
+        assert_eq!(queue.borrow_mut().take_dropped(), 0);
+    }
+
+    /// The failure this fixes: a document that goes away under the drain must
+    /// not take the events it had not been handed with it. They stay queued, in
+    /// arrival order, and the next commit resumes where the drain stopped.
+    #[test]
+    fn a_refused_delivery_keeps_the_events_the_drain_had_not_reached() {
+        let queue = queued(&["first", "second", "third"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        // The document takes "first", then goes away under "second".
+        let answers: Answers =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                None,
+                Some("the document went away"),
+            ])));
+        let refusing = Recording::new(seen.clone(), answers);
+
+        drain_queue(refusing, &queue);
+
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+        assert_eq!(
+            contents(&queue),
+            ["second", "third"],
+            "the refused event and everything behind it are still the document's"
+        );
+        assert_eq!(
+            queue.borrow_mut().take_dropped(),
+            0,
+            "a retry is not a shed event"
+        );
+
+        // The document that comes back takes them, in the order they arrived.
+        let recovered = Recording::new(seen.clone(), Answers::default());
+        drain_queue(recovered, &queue);
+
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "second", "second", "third"],
+            "the next commit resumes where the drain stopped"
+        );
+        assert!(queue.borrow().is_empty());
+    }
+
+    /// An event the outbound origin gate would not attempt is put back too:
+    /// nothing is shed by a delivery that never happened, and the gate refusing
+    /// one event refuses the whole queue, so the drain stops after it.
+    #[test]
+    fn a_document_outside_the_shell_origin_keeps_the_queue() {
+        let queue = queued(&["first", "second"]);
+
+        drain_queue(OffOrigin, &queue);
+
+        assert_eq!(queue.borrow().len(), 2);
+        assert_eq!(queue.borrow_mut().take_dropped(), 0);
+        assert_eq!(contents(&queue), ["first", "second"]);
     }
 }
