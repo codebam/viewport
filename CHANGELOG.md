@@ -19,6 +19,12 @@ to summarise rather than to duplicate.
   the adopt that resets `layout` to `split` — the root stayed tabbed under
   master-stack/spiral/bsp/grid. `shapeOf` now includes each split's `layout`,
   so a mismatch forces the adopt that clears it.
+- Dynamic arrangements are cached by window order, mode and aspect instead
+  of being rebuilt on every relayout. A gesture frame previously paid the
+  O(N²) nest rebuild, two shape strings and a live area measure only to
+  discover nothing had changed; the last build is now keyed on its whole
+  input, the aspect memo keeps the pair it last returned, and the shape
+  comparison still decides adoption, so divider-drag weights survive.
 - `VIEWPORT_SHELL_INSPECTOR` now requires exactly `1` to enable the inspector.
   The check was presence-only, so `0`, empty, or any other value opened
   Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector
