@@ -76,6 +76,12 @@ impl WlrLayerShellHandler for ViewportState {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        // A menu hanging off this surface has lost its anchor. The popup tree
+        // is hung from the surface that is going away, so this callback is the
+        // last moment it can be reached; a client that is never told leaves a
+        // menu up that nothing draws, holding a pointer and keyboard grab
+        // aimed at a surface that no longer exists.
+        self.dismiss_surface_popups_and_focus(surface.wl_surface());
         crate::layer::clear_owner(surface.wl_surface());
         let outputs = self.physical_outputs();
         let found = outputs.iter().find_map(|output| {
@@ -137,9 +143,16 @@ impl WlrLayerShellHandler for ViewportState {
         // instead of sliding into it. The resolver inside reads the layer's
         // geometry from the surface's owner, which `get_popup` recorded.
         self.unconstrain_popup(&surface);
-        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
-            tracing::warn!("could not track a layer popup: {error}");
-            return;
+        // The xdg half of this popup — `xdg_surface.get_popup` — arrived
+        // first, and the manager already holds it as an unmapped popup; the
+        // first commit is what moves it into the tree. Tracking it a second
+        // time here put the one popup in the tree twice, so a bar's menu was
+        // drawn twice and every geometry walk saw it double.
+        if self.popups.find_popup(surface.wl_surface()).is_none() {
+            if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+                tracing::warn!("could not track a layer popup: {error}");
+                return;
+            }
         }
         if crate::layer::inherit_owner(surface.wl_surface(), parent.wl_surface()) {
             crate::layer::register_popup(&surface);
@@ -353,4 +366,333 @@ fn log_policy(layer: &LayerSurface, policy: crate::layer::Policy) {
         policy.blur,
         policy.z_index
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::test_client::{make_shm_buffer, Harness};
+    use smithay::output::Scale;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerSurface;
+    use smithay::utils::{Logical, Rectangle};
+    use wayland_client::protocol::wl_surface;
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer as ClientLayer;
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_surface_v1, zwlr_layer_surface_v1::Anchor,
+    };
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Map one layer surface and answer where the compositor put it.
+    ///
+    /// The buffer is sized to the configure the compositor sent, so the
+    /// rectangle read back is the one a real client would be drawn into rather
+    /// than the size it asked for.
+    fn map_panel(
+        h: &mut Harness,
+        namespace: &str,
+        anchor: Anchor,
+        size: (u32, u32),
+        exclusive: i32,
+    ) -> (
+        zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        wl_surface::WlSurface,
+    ) {
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.clone().expect("compositor");
+        let layer_shell = h.client.layer_shell.clone().expect("layer shell");
+        let shm = h.client.shm.clone().expect("shm");
+
+        let surface = compositor.create_surface(&qh, ());
+        let layer = layer_shell.get_layer_surface(
+            &surface,
+            None,
+            ClientLayer::Top,
+            namespace.to_owned(),
+            &qh,
+            (),
+        );
+        layer.set_anchor(anchor);
+        layer.set_exclusive_zone(exclusive);
+        layer.set_size(size.0, size.1);
+        surface.commit();
+        h.pump();
+
+        let serial = h
+            .client
+            .layer_configure_serials
+            .pop()
+            .expect("initial layer configure");
+        let (configured_width, configured_height) =
+            h.client.layer_sizes.pop().expect("configured layer size");
+        layer.ack_configure(serial);
+        let buffer = make_shm_buffer(
+            &shm,
+            &qh,
+            configured_width as i32,
+            configured_height as i32,
+            namespace,
+        );
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        h.pump();
+        (layer, surface)
+    }
+
+    fn panel_geometry(h: &Harness, namespace: &str) -> Rectangle<i32, Logical> {
+        let map = layer_map_for_output(&h._output);
+        let layer = map
+            .layers()
+            .find(|layer| layer.namespace() == namespace)
+            .unwrap_or_else(|| panic!("{namespace} is not mapped"));
+        map.layer_geometry(layer)
+            .unwrap_or_else(|| panic!("{namespace} has no geometry"))
+    }
+
+    fn server_surface(h: &Harness, namespace: &str) -> ServerSurface {
+        let map = layer_map_for_output(&h._output);
+        let surface = map
+            .layers()
+            .find(|layer| layer.namespace() == namespace)
+            .unwrap_or_else(|| panic!("{namespace} is not mapped"))
+            .wl_surface()
+            .clone();
+        surface
+    }
+
+    /// An open menu hanging off a layer surface: the client half of it.
+    fn open_popup(
+        h: &mut Harness,
+        bar: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    ) -> wl_surface::WlSurface {
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.clone().expect("compositor");
+        let wm_base = h.client.wm_base.clone().expect("wm_base");
+        let shm = h.client.shm.clone().expect("shm");
+
+        let positioner = wm_base.create_positioner(&qh, ());
+        positioner.set_size(100, 50);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        positioner
+            .set_anchor(wayland_protocols::xdg::shell::client::xdg_positioner::Anchor::BottomLeft);
+        positioner.set_gravity(
+            wayland_protocols::xdg::shell::client::xdg_positioner::Gravity::BottomRight,
+        );
+
+        let popup_surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+        // The xdg half first, with no parent: a layer surface is not an
+        // xdg_surface, and the parent is recorded by the layer request below.
+        let popup = xdg_surface.get_popup(None, &positioner, &qh, ());
+        bar.get_popup(&popup);
+        popup_surface.commit();
+        h.pump();
+
+        let serial = h.client.configure_serials.pop().expect("popup configure");
+        xdg_surface.ack_configure(serial);
+        let buffer = make_shm_buffer(&shm, &qh, 100, 50, "popup");
+        popup_surface.attach(Some(&buffer), 0, 0);
+        popup_surface.commit();
+        h.pump();
+        popup_surface
+    }
+
+    #[test]
+    fn exclusive_zone_reserves_its_edge_and_is_released_on_destroy() {
+        let mut h = Harness::new("zone-edge");
+        assert_eq!(h.state.usable_area(&h._output), rect(0, 0, 1920, 1080));
+
+        let (layer, surface) = map_panel(
+            &mut h,
+            "bar",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        assert_eq!(panel_geometry(&h, "bar"), rect(0, 0, 1920, 30));
+        assert_eq!(
+            h.state.usable_area(&h._output),
+            rect(0, 30, 1920, 1050),
+            "a top bar's exclusive zone has to come off the top of the output"
+        );
+
+        // The role object first: that is what the compositor is told about,
+        // and it is where the popup tree and the reserved strip are hung from.
+        layer.destroy();
+        surface.destroy();
+        h.pump();
+
+        assert_eq!(
+            h.state.usable_area(&h._output),
+            rect(0, 0, 1920, 1080),
+            "the space a bar reserved is usable again once it is gone"
+        );
+    }
+
+    #[test]
+    fn two_panels_on_one_edge_reserve_additively() {
+        let mut h = Harness::new("zone-additive");
+        map_panel(
+            &mut h,
+            "bar-a",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        assert_eq!(h.state.usable_area(&h._output), rect(0, 30, 1920, 1050));
+
+        map_panel(
+            &mut h,
+            "bar-b",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 24),
+            24,
+        );
+
+        assert_eq!(
+            panel_geometry(&h, "bar-b"),
+            rect(0, 30, 1920, 24),
+            "the second bar is placed below the first, not on top of it"
+        );
+        assert_eq!(
+            h.state.usable_area(&h._output),
+            rect(0, 54, 1920, 1026),
+            "both strips are reserved: the zones add up rather than replace"
+        );
+    }
+
+    #[test]
+    fn anchors_place_a_panel_on_a_scaled_output() {
+        let mut h = Harness::new("scaled");
+        // 1920x1080 at scale 2 is 960x540 logical, and layer surfaces are
+        // arranged in logical coordinates.
+        h._output
+            .change_current_state(None, None, Some(Scale::Fractional(2.0)), None);
+        assert_eq!(h.state.usable_area(&h._output), rect(0, 0, 960, 540));
+
+        map_panel(
+            &mut h,
+            "top-bar",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        assert_eq!(
+            panel_geometry(&h, "top-bar"),
+            rect(0, 0, 960, 30),
+            "stretched across the logical width, not the physical one"
+        );
+
+        // Anchored to two edges with margins on both: the surface sits inside
+        // them rather than under them.
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.clone().expect("compositor");
+        let layer_shell = h.client.layer_shell.clone().expect("layer shell");
+        let surface = compositor.create_surface(&qh, ());
+        let corner = layer_shell.get_layer_surface(
+            &surface,
+            None,
+            ClientLayer::Top,
+            "corner".to_owned(),
+            &qh,
+            (),
+        );
+        corner.set_anchor(Anchor::Bottom | Anchor::Right);
+        corner.set_margin(0, 10, 5, 0);
+        corner.set_size(200, 100);
+        surface.commit();
+        h.pump();
+        let serial = h.client.layer_configure_serials.pop().expect("configure");
+        corner.ack_configure(serial);
+        let shm = h.client.shm.clone().expect("shm");
+        let buffer = make_shm_buffer(&shm, &qh, 200, 100, "corner");
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        h.pump();
+
+        assert_eq!(
+            panel_geometry(&h, "corner"),
+            rect(960 - 10 - 200, 540 - 5 - 100, 200, 100),
+            "bottom-right anchor with margins, in the scaled output's space"
+        );
+    }
+
+    #[test]
+    fn a_layer_popup_is_tracked_once() {
+        let mut h = Harness::new("popup-once");
+        let (bar, _surface) = map_panel(
+            &mut h,
+            "bar",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        let bar_server = server_surface(&h, "bar");
+        let popup_surface = open_popup(&mut h, &bar);
+
+        // Both `xdg_surface.get_popup` and `zwlr_layer_surface.get_popup` see
+        // the one popup. Registering it on each put it in the menu tree twice,
+        // so it was drawn twice and every damage and geometry walk saw double.
+        assert_eq!(
+            smithay::desktop::PopupManager::popups_for_surface(&bar_server).count(),
+            1,
+            "one layer popup is one entry in the menu tree"
+        );
+
+        popup_surface.destroy();
+        h.pump();
+        assert_eq!(
+            smithay::desktop::PopupManager::popups_for_surface(&bar_server).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_popup_whose_parent_is_destroyed_is_dismissed() {
+        let mut h = Harness::new("popup-orphan");
+        let (bar, bar_surface) = map_panel(
+            &mut h,
+            "bar",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        let bar_server = server_surface(&h, "bar");
+        let popup_surface = open_popup(&mut h, &bar);
+        assert!(!h.client.popup_done);
+
+        // The bar goes away under its own menu. The client has to be told:
+        // nothing draws a popup anchored to a surface that no longer exists,
+        // and a client that is not told never destroys it, so the grab it took
+        // stays aimed at nothing.
+        bar.destroy();
+        bar_surface.destroy();
+        h.pump();
+        assert!(
+            h.client.popup_done,
+            "the compositor must dismiss a popup whose layer parent is gone"
+        );
+        assert_eq!(
+            smithay::desktop::PopupManager::popups_for_surface(&bar_server).count(),
+            0,
+            "the dismissed popup must not still be reachable through the dead parent"
+        );
+
+        // A popup that has not yet acted on the dismissal still commits; that
+        // must be uneventful rather than a read of the parent that has gone.
+        let qh = h.queue.handle();
+        let shm = h.client.shm.clone().expect("shm");
+        let buffer = make_shm_buffer(&shm, &qh, 100, 50, "orphan");
+        popup_surface.attach(Some(&buffer), 0, 0);
+        popup_surface.commit();
+        assert!(
+            h.try_pump().is_ok(),
+            "committing an orphaned popup must not fault on its dead parent"
+        );
+
+        popup_surface.destroy();
+        assert!(h.try_pump().is_ok());
+    }
 }
