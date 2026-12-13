@@ -210,7 +210,13 @@ impl Power {
         if self.action_in_flight {
             // An in-flight action belongs to a live worker; a dead one's
             // completion will never arrive, so the gate is stale, not busy.
-            if self.worker_dead() {
+            // Liveness is asked twice because the flag alone can lie: it is
+            // set as the thread finishes unwinding, so a queue whose reader
+            // is already gone can still read as alive, and then the gate
+            // would be answered `AlreadyInFlight` for good. A send is the
+            // only thing that sees a dropped receiver, and a ping keeps that
+            // check from becoming a second power action.
+            if self.worker_dead() || !self.worker_listening() {
                 tracing::warn!(
                     "power: the worker died with an action in flight; forgetting the handle"
                 );
@@ -253,6 +259,18 @@ impl Power {
         match &self.worker_alive {
             Some(alive) => !alive.load(Ordering::Acquire),
             None => self.worker.is_none(),
+        }
+    }
+
+    /// Whether the worker is still reading its queue. `std::sync::mpsc` has
+    /// no "is the receiver gone" question, so ask it the one way it answers:
+    /// send, and read the refusal. The command carries no work
+    /// ([`Command::Ping`]), so a live worker that is busy with an action
+    /// queues nothing that logind would ever see.
+    fn worker_listening(&self) -> bool {
+        match self.worker.as_ref() {
+            Some(worker) => worker.send(Command::Ping).is_ok(),
+            None => false,
         }
     }
 
@@ -484,6 +502,12 @@ enum Command {
     Enable(bool),
     SetProfile(String),
     Action(Action),
+    /// Not work: the compositor's liveness probe. A `mpsc` send is the only
+    /// question a `Sender` answers about a dropped receiver, and the one
+    /// moment the compositor has to ask is while an action is in flight —
+    /// when a real command would be a second power action. The worker drops
+    /// it on the floor.
+    Ping,
 }
 
 fn start(
@@ -647,6 +671,9 @@ impl Worker {
                         self.refresh();
                     }
                 }
+                // Only its arrival matters: it is how the compositor learns
+                // this queue still has a reader.
+                Command::Ping => {}
             }
         }
     }
@@ -1007,6 +1034,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// Drain a worker's queue and count the power actions in it. The
+    /// compositor's liveness pings land in the same queue ([`Command::Ping`]);
+    /// they are not work, and only actions reach logind.
+    fn actions_in(inbox: &mpsc::Receiver<Command>) -> usize {
+        let mut actions = 0;
+        while let Ok(command) = inbox.try_recv() {
+            if matches!(command, Command::Action(_)) {
+                actions += 1;
+            }
+        }
+        actions
+    }
+
     #[test]
     fn lid_names() {
         assert_eq!(LidAction::parse("ignore"), Some(LidAction::Ignore));
@@ -1275,7 +1315,7 @@ mod tests {
             assert_eq!(power.act(verb), Err(Refusal::AlreadyInFlight), "{verb}");
         }
         assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
-        assert!(inbox.try_recv().is_err(), "exactly one action queued");
+        assert_eq!(actions_in(&inbox), 0, "exactly one action queued");
 
         // The worker finishing the call frees the gate.
         power.complete_action();
@@ -1334,7 +1374,7 @@ mod tests {
         assert_eq!(power.reboot(), Err(Refusal::AlreadyInFlight));
         assert_eq!(power.poweroff(), Err(Refusal::AlreadyInFlight));
         assert!(matches!(inbox.recv(), Ok(Command::Action(_))));
-        assert!(inbox.try_recv().is_err());
+        assert_eq!(actions_in(&inbox), 0, "no action queued behind the first");
     }
 
     /// A worker that died before its completion arrived frees the gate on
