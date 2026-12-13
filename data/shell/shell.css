@@ -1118,6 +1118,22 @@ html.behind .desktop {
 }
 .settings-option:hover { background: var(--fill-hover); }
 .settings-option.active { color: var(--accent); border-color: var(--accent); }
+/* A choice on a switched-off display (see settingsChoice's `disabled`): the
+   buttons are drawn greyed through the native `disabled` rather than left
+   looking live, with the current value still lit so what the head carries
+   stays readable. Matches the Save button's disabled treatment above. */
+.settings-option:disabled,
+.settings-toggle:disabled,
+.settings-button:disabled,
+.settings-select:disabled {
+  opacity: .45;
+  cursor: default;
+  color: var(--muted);
+  border-color: var(--border);
+}
+.settings-option:disabled:hover,
+.settings-button:disabled:hover { background: transparent; }
+.settings-option:disabled.active { color: var(--muted); border-color: var(--border); }
 
 .settings-number,
 .settings-text,
