@@ -594,6 +594,43 @@ pub(crate) fn write_screenshot_file(path: &Path, bytes: &[u8]) -> Result<(), Str
     }
 }
 
+/// The `file:` URI naming an on-disk screenshot.
+///
+/// The portal hands this back to the requesting application, which opens the
+/// URI rather than the path it stands for — so the path's bytes have to be
+/// escaped the way a URI requires, not pasted in. `Path::display` is not a
+/// URI: a runtime directory holding a space or `#` (the fragment separator
+/// truncates the path at it), a `%` (the receiver reads the next two bytes as
+/// an escape), or a byte that is not UTF-8 at all (`display` flattens it to
+/// U+FFFD, which names a different file) each produced something the
+/// application could not open while the reply still reported the screenshot
+/// as a success. Everything outside RFC 3986's unreserved set is
+/// percent-encoded, and `/` stays the separator it is.
+pub(crate) fn screenshot_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // From `OsStr`'s bytes, not from `display`: a name that is not UTF-8 is
+    // encoded as the bytes it actually is, and stays the file it names.
+    let bytes = path.as_os_str().as_bytes();
+    let mut uri = String::with_capacity("file://".len() + bytes.len());
+    uri.push_str("file://");
+    for &byte in bytes {
+        match byte {
+            // RFC 3986 unreserved, plus the separator the path is made of.
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(char::from(byte));
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                uri.push('%');
+                uri.push(char::from(HEX[usize::from(byte >> 4)]));
+                uri.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+    uri
+}
+
 /// Whether `path` is safe for the housekeeping tick to take back: a regular
 /// file (never a symlink) directly inside the screenshot directory.
 ///
@@ -1165,6 +1202,45 @@ mod tests {
             vec![std::ffi::OsString::from("shot.png")],
             "no sibling temporary survives a publish"
         );
+    }
+
+    /// The portal answers with a URI and the asking application opens exactly
+    /// that, so the path is escaped rather than pasted in: a runtime directory
+    /// with a space, `#` or `%` in it — or a name that is not UTF-8 at all —
+    /// must arrive escaped. Pasted in raw, the space made the URI invalid, `#`
+    /// truncated it at a fragment, `%` started an escape the receiver then
+    /// mis-decoded, and `display` flattened a non-UTF-8 byte to U+FFFD, which
+    /// names a different file. The reply said success for all of them.
+    #[test]
+    fn a_screenshot_path_is_percent_encoded_into_its_uri() {
+        assert_eq!(
+            screenshot_uri(Path::new("/run/user/1000/viewport-screenshots/shot.png")),
+            "file:///run/user/1000/viewport-screenshots/shot.png",
+            "a plain path keeps its slashes and dots and gains a third one"
+        );
+
+        // The three that survive `display` intact and still break the
+        // receiver's parse: space, the fragment separator, the escape marker.
+        assert_eq!(
+            screenshot_uri(Path::new("/run/My Dir/viewport-screenshots/a#b%c.png")),
+            "file:///run/My%20Dir/viewport-screenshots/a%23b%25c.png"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            // A byte that is not UTF-8 is encoded as the byte it is, not as
+            // the replacement character `display` would have handed over.
+            let path = PathBuf::from(OsStr::from_bytes(
+                b"/run/user/1000/viewport-screenshots/\xff\xfe.png",
+            ));
+            assert_eq!(
+                screenshot_uri(&path),
+                "file:///run/user/1000/viewport-screenshots/%FF%FE.png"
+            );
+        }
     }
 
     /// The housekeeping tick only takes back files that are still ours:
