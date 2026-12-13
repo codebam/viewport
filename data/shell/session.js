@@ -324,13 +324,26 @@ function restoreSessionImpl(text) {
     console.error('viewport: saved layout is not valid JSON, ignoring');
     return;
   }
-  if (!saved || saved.version !== 1) return;
+  /* Both refusals below are silent returns in a function the compositor has
+     already announced as "restoring layout", so a desktop that came back
+     empty used to have that announcement as its last line and nothing saying
+     why nothing was restored. Each one names itself and its reason. */
+  if (!saved || saved.version !== 1) {
+    const version = saved && typeof saved === 'object' ? saved.version : undefined;
+    console.warn('viewport: not restoring the saved layout: it is version '
+      + `${JSON.stringify(version) ?? 'missing'}, this shell reads version 1`);
+    return;
+  }
 
   notificationDndManual = saved.notification_dnd === true;
 
   /* Only into an empty session. Restoring over windows that are already open
      would move them somewhere they were never asked to be. */
-  if (views.size > 0) return;
+  if (views.size > 0) {
+    console.warn(`viewport: not restoring the saved layout: ${views.size} `
+      + `window${views.size === 1 ? ' is' : 's are'} already open`);
+    return;
+  }
 
   for (const entry of Array.isArray(saved.workspace_catalog)
     ? saved.workspace_catalog.slice(0, MAX_WORKSPACES) : []) {

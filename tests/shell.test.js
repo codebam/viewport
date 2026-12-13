@@ -1178,6 +1178,31 @@ if (sessionTest) {
     check('a wrong-version restore also leaves the layout alone',
       ws(1201) === liveWs && leafCount(1201) === 1);
 
+    /* Both refusals are silent returns in a function the compositor has
+     * already announced as a restore, so before this an empty desktop left
+     * that announcement as the last line in the log, with nothing saying why
+     * the saved layout did not come back. The reason has to be in the line. */
+    {
+      const refusals = [];
+      const realWarn = console.warn;
+      console.warn = (...args) => { refusals.push(args.join(' ')); };
+      const openCount = globalThis.__shell.views.size;
+      try {
+        emit({ type: 'session.restore',
+          state: '{"version":2,"notification_dnd":true}' });
+        emit({ type: 'session.restore', state: JSON.stringify({
+          version: 1, layout: mode, workspaces: {}, outputs: {}, floating: [] }) });
+      } finally {
+        console.warn = realWarn;
+      }
+      check('a wrong-version restore logs the version it found and the one it reads',
+        refusals.some((line) => line.includes('version 2')
+          && line.includes('version 1')));
+      check('a restore refused over open windows logs how many are open',
+        refusals.some((line) => line.includes('already open')
+          && new RegExp(`\\b${openCount} windows?\\b`).test(line)));
+    }
+
     /* Duplicate saved slots for one app resolve in saved order, once each. */
     globalThis.__shell.views.clear();
     emit({ type: 'session.restore', state: JSON.stringify({
