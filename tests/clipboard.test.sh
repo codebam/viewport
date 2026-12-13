@@ -146,6 +146,33 @@ entries=$(history_json)
 check "forgetting empties the history" no \
 	"$(case "$entries" in *'the second thing'*) echo yes ;; *) echo no ;; esac)"
 
+# Forgetting is about the clipboard and not only about the list. What the
+# compositor was offering a moment ago was the entry that was just pasted, and
+# an offer whose text is gone is not an empty clipboard — it is one that still
+# looks real: `wl-paste --list-types` lists every text type it can answer, and
+# the transfer then reads zero bytes. A clipboard manager that forgot a
+# password has to withdraw the offer, or the next paste finds a selection that
+# claims to be text and hands the application nothing.
+types=
+for _ in $(seq 1 50); do
+	types=$(timeout 5 wl-paste --list-types 2>/dev/null)
+	[ -z "$types" ] && break
+	sleep 0.1
+done
+check "forgetting withdraws the offer rather than leaving one with no data" "" "$types"
+check "so nothing pastes" "" "$(timeout 5 wl-paste --no-newline 2>/dev/null)"
+
+# And the clipboard still works afterwards, because forgetting is not a
+# one-way door: the next copy is offered and pasted like any other.
+printf 'after forgetting' | wl-copy
+pasted=
+for _ in $(seq 1 50); do
+	pasted=$(timeout 5 wl-paste --no-newline 2>/dev/null)
+	[ "$pasted" = 'after forgetting' ] && break
+	sleep 0.1
+done
+check "and a copy made after it is what clients paste" 'after forgetting' "$pasted"
+
 kill "$viewport_pid" 2>/dev/null
 wait "$viewport_pid" 2>/dev/null
 viewport_pid=

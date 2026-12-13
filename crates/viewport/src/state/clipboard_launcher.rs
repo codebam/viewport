@@ -95,7 +95,27 @@ impl ViewportState {
                 tracing::warn!("could not hand the clipboard history to Xwayland: {e}");
             }
         }
+        self.deliver_xwayland_selection();
         crate::screencast::remote::local_selection_changed(mimes);
+    }
+
+    /// Wake Xwayland's event thread so the selection it was just told about
+    /// reaches it now.
+    ///
+    /// Xwayland's connection is written to by the compositor and read by its
+    /// event thread, and that thread flushes the write buffer only when an X
+    /// event wakes it: a `new_selection` on its own sits in the buffer until
+    /// something unrelated happens on the X side. For an offer that is an X11
+    /// application that cannot see the selection yet; after a retraction it is
+    /// a clipboard still owned by a claimant with nothing behind it — measured
+    /// as the X selection naming this end's window 1s after a forget, and gone
+    /// only once a new X window was mapped. `get_randr_primary_output` is the
+    /// property read that makes the server answer, and it changes nothing.
+    fn deliver_xwayland_selection(&mut self) {
+        let Some(xwm) = self.xwm.as_mut() else { return };
+        if let Err(e) = xwm.get_randr_primary_output() {
+            tracing::debug!("the round-trip that delivers the clipboard to Xwayland failed: {e}");
+        }
     }
 
     /// Withdraw the compositor's own offer once the history has nothing left
@@ -139,6 +159,14 @@ impl ViewportState {
                 tracing::warn!("could not retract the clipboard from Xwayland: {e}");
             }
         }
+        // The recorded offer goes with it, and before the round-trip below: a
+        // selection given up is what `Offers` keeps `None` for, so an Xwayland
+        // that starts after this does not say the withdrawn offer again
+        // (`announce_selection_to_xwayland`) on behalf of a clipboard the
+        // history no longer holds.
+        self.selection_offers
+            .record(smithay::wayland::selection::SelectionTarget::Clipboard, None);
+        self.deliver_xwayland_selection();
     }
 
     /// Forget one entry, or the whole history, and take the offer back with it.
