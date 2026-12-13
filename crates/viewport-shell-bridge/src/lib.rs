@@ -157,6 +157,28 @@ struct Queued {
 /// compositor to turn the shell process into an unbounded buffer.
 const MAX_QUEUED: usize = 4 * 1024 * 1024;
 
+impl Outbound {
+    /// Close the write half of the socket for good, and let the writer go.
+    ///
+    /// Whatever is still queued is dropped rather than left for a socket that
+    /// cannot take it, `send` becomes a no-op, and a writer parked on an empty
+    /// queue is woken so the thread can exit. Idempotent, and callable from any
+    /// thread: the decision is made under the queue lock, so a producer that is
+    /// mid-`send` either sees `closed` or has its message dropped here.
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed {
+            return;
+        }
+        queue.closed = true;
+        queue.messages.clear();
+        queue.bytes = 0;
+        drop(queue);
+        let _ = self.socket.shutdown(Shutdown::Write);
+        self.ready.notify_all();
+    }
+}
+
 impl Sender {
     /// Queue one already-serialised message without blocking the engine.
     ///
@@ -171,12 +193,8 @@ impl Sender {
             return;
         }
         if size > MAX_QUEUED || queue.bytes.saturating_add(size) > MAX_QUEUED {
-            queue.closed = true;
-            queue.messages.clear();
-            queue.bytes = 0;
             drop(queue);
-            let _ = self.0.socket.shutdown(Shutdown::Write);
-            self.0.ready.notify_one();
+            self.0.close();
             tracing::error!(
                 "the compositor is not draining shell messages; closing the control socket"
             );
@@ -186,6 +204,17 @@ impl Sender {
         queue.messages.push_back(json);
         drop(queue);
         self.0.ready.notify_one();
+    }
+
+    /// Close the write half of the control socket for good.
+    ///
+    /// Same end state as the overflow path above, and the writer calls it
+    /// itself when a write fails. Exposed because a parked writer thread is
+    /// otherwise unreachable from outside `connect`: nothing else can wake it,
+    /// so a shell that has decided its session is over cannot make it exit.
+    /// After this, `send` is a no-op and the reader is unaffected.
+    pub fn close(&self) {
+        self.0.close();
     }
 }
 
@@ -320,6 +349,13 @@ where
             while let Some(batch) = take_batch(&writer) {
                 if let Err(e) = socket.write_all(&batch) {
                     tracing::error!("writing to the compositor: {e}");
+                    // Nothing this thread writes can be delivered now. Closing
+                    // here is what tells the producers: without it `send` keeps
+                    // queueing into a dead socket, and the only thing that
+                    // notices is the 4 MiB overflow path — which then blames a
+                    // compositor that is not draining rather than a socket that
+                    // is gone.
+                    writer.close();
                     return;
                 }
             }
@@ -521,6 +557,76 @@ mod tests {
         assert!(queue.closed);
         assert_eq!(queue.bytes, 0);
         assert!(queue.messages.is_empty());
+    }
+
+    /// `close` has to be able to end the writer on its own: a writer with
+    /// nothing queued is parked in `take_batch`, and no message will ever wake
+    /// it once the socket is gone.
+    #[test]
+    fn closing_wakes_a_parked_writer_and_refuses_later_messages() {
+        let (sender, outbound) = sender();
+        let parked = {
+            let outbound = outbound.clone();
+            std::thread::spawn(move || take_batch(&outbound))
+        };
+
+        sender.close();
+
+        assert!(
+            parked.join().expect("the parked writer").is_none(),
+            "a closed queue must not hand the writer another batch"
+        );
+        // A producer that arrives after the close is told nothing and adds
+        // nothing, the same way the overflow path behaves.
+        sender.send(r#"{"type":"view.layout","id":1}"#.to_owned());
+        let queue = outbound.queue.lock().expect("the queue");
+        assert!(queue.closed);
+        assert!(queue.messages.is_empty());
+        assert_eq!(queue.bytes, 0);
+    }
+
+    /// A write that fails must close the queue itself. Left open, the writer
+    /// thread is gone while `send` keeps accepting messages, and the only
+    /// thing that ever notices is the 4 MiB overflow path — which reports a
+    /// compositor that is not draining rather than a socket that is gone.
+    #[test]
+    fn a_failed_write_closes_the_queue() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("vbw{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("a control socket");
+
+        let sender = connect(&path, |_| {}).expect("both halves of the connection");
+        // The compositor goes away. Rust's runtime ignores `SIGPIPE`, so the
+        // next write is an `EPIPE` the writer has to handle.
+        let (peer, _) = listener.accept().expect("the shell to connect");
+        drop(peer);
+        sender.send(r#"{"type":"view.layout","id":1}"#.to_owned());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sender.0.queue.lock().expect("the queue").closed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a failed write left the queue open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let queue = sender.0.queue.lock().expect("the queue");
+        assert!(queue.messages.is_empty(), "the dead socket kept a batch");
+        assert_eq!(queue.bytes, 0);
+        drop(queue);
+
+        sender.send(r#"{"type":"view.layout","id":2}"#.to_owned());
+        assert!(sender
+            .0
+            .queue
+            .lock()
+            .expect("the queue")
+            .messages
+            .is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
