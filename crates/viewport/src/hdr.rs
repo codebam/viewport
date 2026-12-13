@@ -41,6 +41,20 @@
 // one the connector actually states.
 
 use smithay::reexports::drm::control::{connector, property, Device as ControlDevice};
+use viewport_vulkan::color::{Description, Primaries, TransferFunction};
+
+/// What an output driven in HDR is drawn in: BT.2020 primaries and the PQ
+/// transfer function, at the 203 cd/m² the SDR range is defined against.
+///
+/// One definition because it is stated in two places — `state::output_controls`
+/// records the switch, and `udev::render` sets the description the frame is
+/// drawn with from that record. Two copies of the literal drifted apart in
+/// silence, and either one alone converts a screen into the wrong space.
+pub const HDR_DESCRIPTION: Description = Description {
+    primaries: Primaries::BT2020,
+    transfer: TransferFunction::Pq,
+    reference_luminance: 203.0,
+};
 
 /// `struct hdr_output_metadata` as the kernel reads it, with the
 /// `hdr_metadata_infoframe` it contains. From `include/uapi/drm/drm_mode.h`.
@@ -803,6 +817,25 @@ mod tests {
                 .all(|b| *b == 0),
             "luminance was invented"
         );
+    }
+
+    #[test]
+    fn the_hdr_description_is_bt2020_pq() {
+        // The description both call sites draw through: the switch recorded in
+        // `state::output_controls`, and the frame `udev::render` sets it at.
+        // Pinned here so a change to it is a decision rather than one call site
+        // drifting away from the other in silence.
+        assert_eq!(HDR_DESCRIPTION.primaries, Primaries::BT2020);
+        assert_eq!(HDR_DESCRIPTION.transfer, TransferFunction::Pq);
+        // PQ is absolute and carries its own luminance, so the reference is
+        // only ever the SDR default's: the two descriptions differ in the space
+        // they name and nothing else.
+        assert!(HDR_DESCRIPTION.transfer.is_absolute());
+        assert_eq!(
+            HDR_DESCRIPTION.reference_luminance,
+            Description::default().reference_luminance
+        );
+        assert_ne!(HDR_DESCRIPTION, Description::default());
     }
 
     #[test]

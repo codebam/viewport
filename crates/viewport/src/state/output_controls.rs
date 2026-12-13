@@ -203,22 +203,15 @@ impl ViewportState {
         // be told what that now is — otherwise every window is reinterpreted
         // rather than converted, which is the washed-out look this exists to
         // avoid.
-        let description = if enabled {
-            viewport_vulkan::color::Description {
-                primaries: viewport_vulkan::color::Primaries::BT2020,
-                transfer: viewport_vulkan::color::TransferFunction::Pq,
-                reference_luminance: 203.0,
-            }
-        } else {
-            viewport_vulkan::color::Description::default()
-        };
+        //
         // Not set here: the renderer has one output description and both
         // monitors draw through it, so setting it when a single display went
         // HDR converted everything on both — an SDR desktop reinterpreted as
         // PQ, which is the washed-out white the other screen showed. The
         // description belongs to whichever output is being drawn, so it is
-        // set per frame in `udev::render` from that surface's own state.
-        let _ = description;
+        // set per frame in `udev::render` from that surface's own state, using
+        // `hdr::HDR_DESCRIPTION` — the one definition of it, so the switch
+        // recorded above and the frame actually drawn can never disagree.
 
         // The clients, too. They were told what this output was when they
         // connected and have no way to notice it changed, so a screen switched
