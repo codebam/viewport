@@ -328,9 +328,31 @@ function passphraseBox(ssid) {
   join.className = 'radio-join';
   join.textContent = 'Join';
 
+  /* Why an empty submit was refused, attached only while it has something
+     to say — the same shape settingsMarkInvalid uses, so an empty field
+     does not leave a permanent empty element taking up the box. */
+  const refused = document.createElement('div');
+  refused.className = 'radio-passphrase-error';
+  const refuseEmpty = () => {
+    refused.textContent = 'Enter a passphrase to join.';
+    input.setAttribute('aria-invalid', 'true');
+    if (!refused.parentElement) box.append(refused);
+  };
+  const clearRefusal = () => {
+    refused.remove();
+    input.removeAttribute('aria-invalid');
+  };
+
   const submit = () => {
     const passphrase = String(input.value ?? '');
-    if (passphrase.length === 0) return;
+    /* Not a silent return: an Enter that does nothing visible reads as a
+       frozen picker, where every settings field states its refusal under
+       the row it belongs to. Nothing is sent, and the box stays up with
+       the reason in it. */
+    if (passphrase.length === 0) {
+      refuseEmpty();
+      return;
+    }
     send({ type: 'network.connect', ssid, passphrase });
     /* The picker stays up. Joining a network takes several seconds and fails
        often enough to matter — a mistyped passphrase is the usual reason —
@@ -340,6 +362,12 @@ function passphraseBox(ssid) {
     renderNetworkPicker();
   };
 
+  /* A keystroke that makes the field non-empty takes the refusal away:
+     leaving "Enter a passphrase" up under a passphrase that is now there
+     would be the same kind of lie the silent return was. */
+  input.addEventListener('input', () => {
+    if (String(input.value ?? '').length !== 0) clearRefusal();
+  });
   input.addEventListener('keydown', (e) => {
     /* Every press, not only the ones handled below: the picker's own arrow
        navigation is bound on the dialog this box is inside, and a Down

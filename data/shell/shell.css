@@ -1401,9 +1401,20 @@ html.behind .desktop {
    its own: what is being typed into stays next to the name it is for. */
 .radio-passphrase {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: .4rem;
   padding: .35rem .6rem .5rem;
+}
+/* Why an empty Join was refused, on its own line under the field and the
+   button rather than squeezed beside them: the box is one row high until
+   somebody submits nothing, and a refusal in its third column would wrap
+   into a word at a time. */
+.radio-passphrase-error {
+  flex-basis: 100%;
+  padding-top: .3rem;
+  color: var(--urgent);
+  font-size: .78rem;
 }
 .radio-input {
   flex: 1;
