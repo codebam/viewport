@@ -3116,6 +3116,145 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     !overlayRects().some((r) => r.width > 0 && r.height > 0));
 }
 
+/* Repeated notifications from one application with one title are one card.
+ *
+ * A program that fires the same message every few seconds should not cover the
+ * corner of the screen once per message. Consecutive repeats — same app, same
+ * title, on the same output — collapse into a counted card: collapsed it shows
+ * the newest body, expanded it shows each body, and dismissing it clears every
+ * message it holds. The record is untouched: the centre still asks the
+ * compositor for one row per notification, and draws what it is given. */
+{
+  const sh = globalThis.__shell;
+  const strip = () => sh.outputs.get('DP-1').notificationsEl;
+  const cards = () => strip().children;
+  const notify = (id, app, summary, body = '') => emit({
+    type: 'notification.add', id, app_name: app, summary, body,
+    urgency: 1, timeout: 0, actions: [] });
+  const countOf = (card) => card.querySelector('.notification-count');
+  const expandOf = (card) => card.querySelector('.notification-expand');
+  const dismissOf = (card) => card.querySelector('.notification-dismiss');
+  const bodiesOf = (card) => (card.querySelector('.notification-bodies')?.children ?? [])
+    .map((item) => item.querySelector('.notification-body')?.textContent ?? '');
+
+  notify(201, 'mail', 'New message', 'first');
+  notify(202, 'mail', 'New message', 'second');
+  check('a consecutive repeat from one app with one title joins the card',
+    cards().length === 1);
+  check('the card counts the notifications it holds',
+    countOf(cards()[0])?.textContent === '2' && countOf(cards()[0])?.hidden === false);
+  check('the title is drawn once, above the bodies',
+    cards()[0].querySelector('.notification-summary')?.textContent === 'New message');
+  check('collapsed, the card shows the newest body only',
+    bodiesOf(cards()[0]).length === 1 && bodiesOf(cards()[0])[0] === 'second');
+
+  expandOf(cards()[0]).dispatch('mousedown', {});
+  check('expanding the card shows every body, oldest first',
+    JSON.stringify(bodiesOf(cards()[0])) === JSON.stringify(['first', 'second']));
+  check('and the toggle says it will collapse them again',
+    expandOf(cards()[0]).textContent === 'Show less'
+    && expandOf(cards()[0]).getAttribute('aria-expanded') === 'true');
+
+  const before = sent.length;
+  dismissOf(cards()[0]).dispatch('mousedown', {});
+  const dismissed = sent.slice(before)
+    .filter((m) => m.type === 'notification.dismiss').map((m) => m.id).sort();
+  check('dismissing the group tells every sender it was dismissed',
+    JSON.stringify(dismissed) === JSON.stringify([201, 202]));
+  check('and the card leaves the screen once', cards().length === 0);
+
+  /* A click on the card is the other way out, and it means the same thing. */
+  notify(214, 'mail', 'New message', 'body one');
+  notify(215, 'mail', 'New message', 'body two');
+  const clickBefore = sent.length;
+  cards()[0].dispatch('mousedown', {});
+  const clicked = sent.slice(clickBefore)
+    .filter((m) => m.type === 'notification.dismiss').map((m) => m.id).sort();
+  check('clicking the card dismisses every message in it too',
+    JSON.stringify(clicked) === JSON.stringify([214, 215]) && cards().length === 0);
+
+  /* "Consecutive" is literal: an unrelated notification in between starts a
+     new card rather than joining the one before it. */
+  notify(203, 'mail', 'New message', 'third');
+  notify(204, 'chat', 'Ping', 'other');
+  notify(205, 'mail', 'New message', 'fourth');
+  check('an unrelated message between two repeats starts a new card',
+    cards().length === 3);
+  check('and neither of the later repeats is counted into the first card',
+    countOf(cards()[0]).hidden === true && countOf(cards()[2]).hidden === true);
+  for (const id of [203, 204, 205]) emit({ type: 'notification.close', id });
+
+  notify(206, 'mail', 'Same title', 'a');
+  notify(207, 'chat', 'Same title', 'b');
+  check('the same title from a different application does not join',
+    cards().length === 2);
+  for (const id of [206, 207]) emit({ type: 'notification.close', id });
+
+  notify(212, 'Mail', 'Caps', 'x');
+  notify(213, 'mail', 'Caps', 'y');
+  check('an app name is matched without case, like the output it lands on',
+    cards().length === 1 && countOf(cards()[0])?.textContent === '2');
+  for (const id of [212, 213]) emit({ type: 'notification.close', id });
+
+  /* One message of a group can still be withdrawn by its sender without
+     taking the others with it. */
+  notify(208, 'news', 'Update', 'one');
+  notify(209, 'news', 'Update', 'two');
+  emit({ type: 'notification.close', id: 208 });
+  check('an application withdrawing one leaves the card and the count drops',
+    cards().length === 1 && countOf(cards()[0]).hidden === true);
+  check('with the remaining message still drawn', bodiesOf(cards()[0])[0] === 'two');
+  emit({ type: 'notification.close', id: 209 });
+  check('and the card goes when its last message does', cards().length === 0);
+
+  /* The centre is the record, not the card: the compositor's history holds one
+     entry per notification and the centre draws one row each, however they were
+     collapsed on screen. */
+  notify(210, 'news', 'Update', 'one');
+  notify(211, 'news', 'Update', 'two');
+  emit({ type: 'notification.history', entries: [
+    { id: 211, app_name: 'news', summary: 'Update', body: 'two', urgency: 1, at: 100 },
+    { id: 210, app_name: 'news', summary: 'Update', body: 'one', urgency: 1, at: 90 },
+  ] });
+  emit({ type: 'shell.command', command: 'notifications', args: [] });
+  const centreRows = sh.notificationCentreEl.children[0]?.children[0]?.children
+    ?? [];
+  check('the centre keeps one row per notification, not one per card',
+    centreRows.filter((el) => el._classes.has('notification-centre-row')).length === 2);
+  emit({ type: 'shell.command', command: 'notifications', args: [] });
+  for (const id of [210, 211]) emit({ type: 'notification.close', id });
+  emit({ type: 'notification.history', entries: [] });
+
+  /* The extension hooks still run for every message, including the ones that
+     only raise a count: the filter decides membership, and the render hook
+     decorates the card it is handed. */
+  const reg = sh.registerNotification;
+  const select = sh.applyNotificationExtension;
+  if (typeof reg === 'function' && typeof select === 'function') {
+    const seen = [];
+    reg('notifgroup-test', {
+      filter: (n) => n.body !== 'filtered',
+      render: ({ notification, el }) => {
+        seen.push(notification.body);
+        el.classList.add('notif-group-probe');
+      },
+    });
+    select('notifgroup-test');
+    notify(220, 'probe', 'Grouped', 'g1');
+    notify(221, 'probe', 'Grouped', 'g2');
+    check('the render hook is handed every message in a group',
+      seen.includes('g1') && seen.includes('g2'));
+    check('and its decoration survives the repeat joining the card',
+      cards()[0]?._classes.has('notif-group-probe'));
+    notify(222, 'probe', 'Grouped', 'filtered');
+    check('a filtered repeat does not raise the count',
+      countOf(cards()[0])?.textContent === '2' && !seen.includes('filtered'));
+    select(null);
+    emit({ type: 'notification.close', id: 220 });
+    emit({ type: 'notification.close', id: 221 });
+  }
+}
+
 /* A notification lands on the output where its source window is. A chat client
  * open on the right monitor should not pop its message in the left one's
  * corner, and the reverse. Resolved by app_id; a window placed on one output

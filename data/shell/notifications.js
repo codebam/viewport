@@ -328,12 +328,17 @@ function notificationPopupsSuppressed(output) {
  * stack that was already empty. */
 function suppressNotificationPopups(output = null) {
   let removed = false;
-  for (const [id, entry] of notifications) {
-    if (output && entry.output !== output.name) continue;
-    clearTimeout(entry.timer);
-    clearTimeout(entry.fallback);
-    entry.el.remove();
-    notifications.delete(id);
+  for (const group of [...notificationGroups]) {
+    if (output && group.output !== output.name) continue;
+    for (const record of group.messages) {
+      const entry = notifications.get(record.id);
+      if (entry) clearTimeout(entry.timer);
+      notifications.delete(record.id);
+    }
+    group.messages.length = 0;
+    clearTimeout(group.fallback);
+    group.el.remove();
+    notificationGroups.splice(notificationGroups.indexOf(group), 1);
     removed = true;
   }
   if (removed) reportNotificationRect();
@@ -350,14 +355,268 @@ function setScreencastActive(value) {
   if (notificationPopupsSuppressedEverywhere()) suppressNotificationPopups();
 }
 
+/* ------------------------------------------------------------------------
+ * Popup cards
+ * --------------------------------------------------------------------- */
+
+/* The cards on screen, oldest first.
+ *
+ * A card holds one notification, or several repeats of it. A program that
+ * fires the same message every few seconds should not cover the corner of the
+ * screen once per message, so consecutive notifications from the same app with
+ * the same title collapse into one counted card. Nothing else is merged: the
+ * compositor's history keeps one entry per notification, and the centre draws
+ * one row each.
+ *
+ * The group is the card; `notifications` maps each message id to the card it is
+ * drawn in and to its own expiry timer. "Consecutive" is per output and literal
+ * — the card a message joins is the last one drawn on that output — so an
+ * unrelated notification in between starts a new card rather than joining a
+ * stale one. */
+const notificationGroups = [];
+
+/* What makes two notifications the same message for grouping: one app and one
+ * title. The app name is compared without case, the same way the output a
+ * popup belongs to is resolved. */
+function notificationGroupKey(message) {
+  return `${String(message.app_name || '').toLowerCase()}\u0000${message.summary || ''}`;
+}
+
+function lastNotificationGroupOn(outputName) {
+  for (let i = notificationGroups.length - 1; i >= 0; i -= 1) {
+    if (notificationGroups[i].output === outputName) return notificationGroups[i];
+  }
+  return null;
+}
+
+/* How long one message stays, from what the sender said. See
+ * NOTIFICATION_TIMEOUT_MS for the spec's -1 and 0 and the critical rule. */
+function notificationTimeoutMs(message) {
+  const timeout = message.timeout;
+  const critical = (message.urgency ?? 1) >= 2;
+  return timeout > 0 ? timeout
+    : (timeout === 0 || critical ? 0 : NOTIFICATION_TIMEOUT_MS);
+}
+
+/* One message inside a card: its body and its own action buttons. */
+function notificationItem(record) {
+  const item = document.createElement('div');
+  item.className = 'notification-item';
+
+  if (record.message.body) {
+    const body = document.createElement('div');
+    body.className = 'notification-body';
+    /* textContent, not innerHTML: a notification body is text from an arbitrary
+       program, and the shell is a web page. Rendering it as markup would let
+       any application that can send a notification run script in the desktop. */
+    body.textContent = record.message.body;
+    item.append(body);
+  }
+
+  const actions = (record.message.actions ?? []).filter((a) => a.key !== 'default');
+  if (actions.length > 0) {
+    const row = document.createElement('div');
+    row.className = 'notification-actions';
+    for (const action of actions) {
+      const button = document.createElement('button');
+      button.textContent = action.label || action.key;
+      button.addEventListener('mousedown', (event) => {
+        event.stopPropagation();
+        send({ type: 'notification.action', id: record.id, action: action.key });
+        dropNotification(record.id, false);
+      });
+      row.append(button);
+    }
+    item.append(row);
+  }
+
+  return item;
+}
+
+/* Count, toggle and bodies, from the group's messages.
+ *
+ * Collapsed shows the newest body only: the repeat is what is new, and the
+ * older messages are still one row each in the centre. Expanded shows every
+ * body with its own message's actions. A card that has fallen back to a single
+ * message draws exactly like an ordinary popup. */
+function syncNotificationGroup(group) {
+  const many = group.messages.length > 1;
+  group.countEl.hidden = !many;
+  group.countEl.textContent = many ? `${group.messages.length}` : '';
+  group.expandEl.hidden = !many;
+  group.expandEl.textContent = group.expanded ? 'Show less' : 'Show all';
+  group.expandEl.setAttribute('aria-expanded', group.expanded ? 'true' : 'false');
+
+  group.bodies.replaceChildren();
+  const records = group.expanded ? group.messages : group.messages.slice(-1);
+  for (const record of records) group.bodies.append(notificationItem(record));
+}
+
+/* The card itself, built once.
+ *
+ * A repeat only rewrites the count and the bodies, never the head: an
+ * extension's render hook decorates this element, and replacing it would throw
+ * that decoration away each time another message joined. */
+function buildNotificationGroup(output, message) {
+  const el = document.createElement('div');
+  el.className = 'notification urgency-' + (message.urgency ?? 1);
+
+  const head = document.createElement('div');
+  head.className = 'notification-head';
+
+  const app = document.createElement('span');
+  app.className = 'notification-app';
+  app.textContent = message.app_name || 'notification';
+  head.append(app);
+
+  const countEl = document.createElement('span');
+  countEl.className = 'notification-count';
+  countEl.hidden = true;
+  head.append(countEl);
+
+  const expandEl = document.createElement('button');
+  expandEl.className = 'notification-close notification-expand';
+  expandEl.hidden = true;
+  head.append(expandEl);
+
+  const close = document.createElement('button');
+  close.className = 'notification-close notification-dismiss';
+  close.textContent = '×';
+  head.append(close);
+  el.append(head);
+
+  if (message.summary) {
+    const summary = document.createElement('div');
+    summary.className = 'notification-summary';
+    summary.textContent = message.summary;
+    el.append(summary);
+  }
+
+  /* Every body the group holds, one after another. The container is what a
+     repeat rewrites; the summary above it is the title all of them share. */
+  const bodies = document.createElement('div');
+  bodies.className = 'notification-bodies';
+  el.append(bodies);
+
+  const group = {
+    key: notificationGroupKey(message),
+    output: output.name,
+    el,
+    countEl,
+    expandEl,
+    bodies,
+    messages: [],
+    expanded: false,
+    fallback: null,
+    leaving: false,
+  };
+
+  expandEl.addEventListener('mousedown', (event) => {
+    event.stopPropagation();
+    group.expanded = !group.expanded;
+    syncNotificationGroup(group);
+    reportNotificationRect();
+  });
+
+  close.addEventListener('mousedown', (event) => {
+    event.stopPropagation();
+    dismissNotificationGroup(group);
+  });
+
+  /* Clicking the card does what clicking a popup always did: the newest
+     message's default action, or dismiss. Dismiss here means the whole group —
+     a count is a claim that these are one thing, and closing one of five from
+     the card would leave the other four with no way off the screen but the
+     close button. */
+  el.addEventListener('mousedown', () => {
+    const latest = group.messages[group.messages.length - 1];
+    if (!latest) return;
+    const fallback = (latest.message.actions ?? [])
+      .find((a) => a.key === 'default');
+    if (fallback) {
+      send({ type: 'notification.action', id: latest.id, action: 'default' });
+      dropNotification(latest.id, false);
+    } else {
+      dismissNotificationGroup(group);
+    }
+  });
+
+  return group;
+}
+
+/* Register a message in a card, with its own expiry timer. */
+function addNotificationToGroup(group, message) {
+  group.messages.push({ id: message.id, message });
+  const ms = notificationTimeoutMs(message);
+  notifications.set(message.id, {
+    group,
+    timer: ms > 0
+      ? setTimeout(() => dropNotification(message.id, true), ms)
+      : null,
+  });
+  syncNotificationGroup(group);
+  reportNotificationRect();
+}
+
+/* Take a card off the screen for good, once.
+ *
+ * `immediate` skips the exit tween for the reason a cap eviction always has:
+ * a sender can arrive faster than an exit tween finishes, and the element and
+ * its timer must not outlive the account that justified them. */
+function retireNotificationGroup(group, immediate = false) {
+  if (group.leaving) return;
+  group.leaving = true;
+  const at = notificationGroups.indexOf(group);
+  if (at >= 0) notificationGroups.splice(at, 1);
+
+  let removed = false;
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    clearTimeout(group.fallback);
+    group.el.remove();
+    reportNotificationRect();
+  };
+  if (immediate) {
+    remove();
+  } else {
+    /* The exit is a tween, and a tween runs on animation frames — which stop
+       while the screens are off, because a client that is not being invited to
+       draw is not drawing. A notification dismissed as the monitor goes to
+       sleep has its removal frozen part way through, and what comes back with
+       the screen is an element nothing on it accounts for: the strip still has
+       a child, so the compositor is still told to draw that rectangle of shell
+       over the windows, and no click and no timer will ever take it away.
+       setTimeout is not on the animation clock, so this is the one that
+       lands. */
+    group.fallback = setTimeout(remove, NOTIFICATION_EXIT_FALLBACK_MS);
+    animateNotificationOut(group.el, remove);
+  }
+  reportNotificationRect();
+}
+
+/* Close every message in a card, telling each sender it was dismissed. The
+ * card itself leaves once. */
+function dismissNotificationGroup(group) {
+  const ids = group.messages.map((record) => record.id);
+  for (const record of group.messages) {
+    const entry = notifications.get(record.id);
+    if (entry) clearTimeout(entry.timer);
+    notifications.delete(record.id);
+  }
+  group.messages.length = 0;
+  retireNotificationGroup(group);
+  for (const id of ids) send({ type: 'notification.dismiss', id });
+}
+
 function showNotification(message) {
   dropNotification(message.id, false);
 
   /* A notification is drawn over the output its source window is on, not over
      some global one — a message from an app sitting on the left monitor
      belongs in that monitor's corner, not the right one's. Resolved by the
-     app that sent it; a notification from an app with no window (a daemon, a
-     background service) falls back to the output being looked at.
+     app that sent it; a notification from an app with no window (a daemon,
+     a background service) falls back to the output being looked at.
 
      Resolved before the gate is asked, because which screen this lands on is
      what decides whether anything covers it. */
@@ -371,7 +630,9 @@ function showNotification(message) {
   /* A notification extension may keep this popup off screen. The notification
      still reaches the centre and the history — only the popup is filtered. A
      throw is contained and the popup shows, so a bad filter cannot silence the
-     desktop. */
+     desktop. A filtered repeat never joins a card: the filter answered about
+     this message, and a count that included a message nobody was shown would
+     be a lie. */
   const notifExt = typeof activeNotificationDescriptor === 'function'
     ? activeNotificationDescriptor() : null;
   if (notifExt && typeof notifExt.filter === 'function') {
@@ -384,159 +645,68 @@ function showNotification(message) {
     if (!show) return;
   }
 
-  const el = document.createElement('div');
-  el.className = 'notification urgency-' + (message.urgency ?? 1);
-
-  const head = document.createElement('div');
-  head.className = 'notification-head';
-
-  const app = document.createElement('span');
-  app.className = 'notification-app';
-  app.textContent = message.app_name || 'notification';
-  head.append(app);
-
-  const close = document.createElement('button');
-  close.className = 'notification-close';
-  close.textContent = '×';
-  close.addEventListener('mousedown', (event) => {
-    event.stopPropagation();
-    send({ type: 'notification.dismiss', id: message.id });
-    dropNotification(message.id, false);
-  });
-  head.append(close);
-  el.append(head);
-
-  if (message.summary) {
-    const summary = document.createElement('div');
-    summary.className = 'notification-summary';
-    summary.textContent = message.summary;
-    el.append(summary);
-  }
-  if (message.body) {
-    const body = document.createElement('div');
-    body.className = 'notification-body';
-    /* textContent, not innerHTML: a notification body is text from an arbitrary
-       program, and the shell is a web page. Rendering it as markup would let
-       any application that can send a notification run script in the desktop. */
-    body.textContent = message.body;
-    el.append(body);
+  /* The cap counts messages, not cards, and eviction runs before this one
+     joins a card: an eviction can empty a card and take it off the screen, and
+     joining a card that is no longer there would draw a message nobody can
+     see. */
+  while (notifications.size >= MAX_NOTIFICATION_POPUPS) {
+    const oldest = notifications.keys().next().value;
+    if (oldest === undefined) break;
+    dropNotification(oldest, true, true);
   }
 
-  const actions = (message.actions ?? []).filter((a) => a.key !== 'default');
-  if (actions.length > 0) {
-    const row = document.createElement('div');
-    row.className = 'notification-actions';
-    for (const action of actions) {
-      const button = document.createElement('button');
-      button.textContent = action.label || action.key;
-      button.addEventListener('mousedown', (event) => {
-        event.stopPropagation();
-        send({ type: 'notification.action', id: message.id, action: action.key });
-        dropNotification(message.id, false);
-      });
-      row.append(button);
-    }
-    el.append(row);
+  const key = notificationGroupKey(message);
+  let group = lastNotificationGroupOn(output.name);
+  if (!group || group.key !== key) {
+    group = buildNotificationGroup(output, message);
+    notificationGroups.push(group);
+    hostEl.append(group.el);
+    animateNotificationIn(group.el);
   }
-
-  /* Clicking the body invokes the default action if there is one, which is what
-     every notification daemon does and what applications expect. */
-  el.addEventListener('mousedown', () => {
-    const fallback = (message.actions ?? []).find((a) => a.key === 'default');
-    if (fallback) {
-      send({ type: 'notification.action', id: message.id, action: 'default' });
-    } else {
-      send({ type: 'notification.dismiss', id: message.id });
-    }
-    dropNotification(message.id, false);
-  });
+  addNotificationToGroup(group, message);
 
   /* A notification extension may decorate the popup the shell built — add a
      badge, recolour it, attach its own controls. It is handed the element and
      the notification; a throw leaves the default popup intact rather than
-     taking the notification down with it. */
+     taking the notification down with it. A grouped notification is handed the
+     card it joined: every message is offered to the hook, and what it added on
+     an earlier one is still on the element because a repeat only rewrites the
+     bodies. */
   if (notifExt && typeof notifExt.render === 'function') {
     try {
-      notifExt.render({ notification: message, el });
+      notifExt.render({ notification: message, el: group.el });
     } catch (error) {
       console.error(`notification extension render: ${error?.message ?? error}`);
     }
   }
-
-  hostEl.append(el);
-  animateNotificationIn(el);
-
-  const timeout = message.timeout;
-  const critical = (message.urgency ?? 1) >= 2;
-  const ms = timeout > 0 ? timeout
-    : (timeout === 0 || critical ? 0 : NOTIFICATION_TIMEOUT_MS);
-
-  /* The oldest goes before this one is registered: a permanent popup is a
-     thing a sender can ask for, but not an unbounded number of them. */
-  while (notifications.size >= MAX_NOTIFICATION_POPUPS) {
-    const oldest = notifications.keys().next().value;
-    if (oldest === undefined) break;
-    /* The map is what the cap counts, but the element and its fallback timer
-       are not bounded by it: a sender can evict faster than an exit tween
-       finishes. A cap eviction removes synchronously instead. */
-    dropNotification(oldest, true, true);
-  }
-
-  notifications.set(message.id, {
-    el,
-    output: output.name,
-    timer: ms > 0
-      ? setTimeout(() => dropNotification(message.id, true), ms)
-      : null,
-    /* Set when it is on its way out; see dropNotification. */
-    fallback: null,
-  });
-  /* The stack grew, so where it is has changed. Reported after the entry
-     is registered, because the rectangle is measured from the DOM. */
-  reportNotificationRect();
 }
 
-/* Remove one from the screen. `expired` distinguishes a timer running out from
- * a user acting, because the sending application is told which happened. */
+/* Remove one message. `expired` distinguishes a timer running out from a user
+ * acting, because the sending application is told which happened.
+ *
+ * A grouped message leaves its card, not the screen: the count drops by one and
+ * the card goes when the last message in it has. Only then is the card's exit
+ * animated, and only once. */
 function dropNotification(id, expired, immediate = false) {
   const entry = notifications.get(id);
   if (!entry) return;
 
   clearTimeout(entry.timer);
-  /* Dropped from the map now, kept on screen a moment longer. The map is what
-     answers a second dismissal, a late expiry and a replacement arriving under
-     the same id, and all three should find this notification already gone —
-     but the element it names is still there being animated away, so the
-     removal is what the animation is handed rather than something that has
-     already happened by the time it starts. */
+  /* Dropped from the map now, so a second dismissal, a late expiry and a
+     replacement arriving under the same id all find this message already
+     gone. */
   notifications.delete(id);
 
-  let removed = false;
-  const remove = () => {
-    if (removed) return;
-    removed = true;
-    clearTimeout(entry.fallback);
-    entry.el.remove();
+  const group = entry.group;
+  const at = group ? group.messages.findIndex((record) => record.id === id) : -1;
+  if (group && at >= 0) group.messages.splice(at, 1);
+
+  if (group && group.messages.length === 0) {
+    retireNotificationGroup(group, immediate);
+  } else if (group) {
+    syncNotificationGroup(group);
     reportNotificationRect();
-  };
-  /* The exit is a tween, and a tween runs on animation frames — which stop
-     while the screens are off, because a client that is not being invited to
-     draw is not drawing. A notification dismissed as the monitor goes to sleep
-     has its removal frozen part way through, and what comes back with the
-     screen is an element nothing on it accounts for: the strip still has a
-     child, so the compositor is still told to draw that rectangle of shell
-     over the windows, and no click and no timer will ever take it away.
-     setTimeout is not on the animation clock, so this is the one that lands. */
-  if (immediate) {
-    /* Called for a cap eviction, where the tween must not be the thing that
-       decides when the element and its timer go: 20 senders can arrive while
-       one exit runs. The map key is already gone; take the element with it. */
-    remove();
-  } else {
-    entry.fallback = setTimeout(remove, NOTIFICATION_EXIT_FALLBACK_MS);
-    animateNotificationOut(entry.el, remove);
   }
-  reportNotificationRect();
 
   if (expired) send({ type: 'notification.expire', id });
 }
@@ -562,18 +732,23 @@ const NOTIFICATION_EXIT_FALLBACK_MS = 2000;
 function rehomeNotifications(gone) {
   const host = [...outputs.values()][0] ?? null;
 
-  for (const [id, entry] of notifications) {
-    if (entry.output !== gone) continue;
+  for (const group of [...notificationGroups]) {
+    if (group.output !== gone) continue;
     if (!host) {
-      clearTimeout(entry.timer);
-      clearTimeout(entry.fallback);
-      entry.el.remove();
-      notifications.delete(id);
-      send({ type: 'notification.dismiss', id });
+      for (const record of group.messages) {
+        const entry = notifications.get(record.id);
+        if (entry) clearTimeout(entry.timer);
+        notifications.delete(record.id);
+        send({ type: 'notification.dismiss', id: record.id });
+      }
+      group.messages.length = 0;
+      clearTimeout(group.fallback);
+      group.el.remove();
+      notificationGroups.splice(notificationGroups.indexOf(group), 1);
       continue;
     }
-    entry.output = host.name;
-    host.notificationsEl.append(entry.el);
+    group.output = host.name;
+    host.notificationsEl.append(group.el);
   }
   reportNotificationRect();
 }
