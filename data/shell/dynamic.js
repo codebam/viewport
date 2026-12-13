@@ -254,14 +254,24 @@ function workspaceAspect(workspace) {
   return [16, 9];
 }
 
-/* What one workspace's shape should be, given its windows and its screen. */
-function arrangementFor(workspace, root) {
-  const ids = dynamicOrder(root);
+/* Whether this workspace's tree is generated rather than made by hand.
+ *
+ * A window move has to agree with this: a permutation of the order is the
+ * input an arrangement is built from, and a structural splice is exactly what
+ * the next rebuild throws away. The rebuild and the move below ask the same
+ * question through the same function, so the two cannot drift apart. */
+function dynamicArrangementActive(workspace) {
+  return layoutModeOf(workspace) === 'tiling'
+    && tilingModeOf(workspace) !== 'manual';
+}
+
+/* What one workspace's shape should be, given its windows in tree order and
+ * its screen. `root` is the workspace's tree, which masterStack sets the
+ * direction of in place; the returned shape carries it as well. */
+function arrangementFor(workspace, ids, root) {
   const mode = tilingModeOf(workspace);
 
   if (mode === 'master-stack') {
-    /* masterStack sets the root's direction itself, which is why it is handed
-       the root rather than asked for children alone. */
     return { dir: 'horizontal', children: masterStack(ids, root) };
   }
 
@@ -282,15 +292,23 @@ function arrangementFor(workspace, root) {
   };
 }
 
+/* Put a tree into the shape an arrangement asked for. */
+function adoptArrangement(root, wanted) {
+  root.dir = wanted.dir;
+  root.children = wanted.children;
+  root.layout = 'split';
+  treeGeneration++;
+}
+
 /* Rebuild one workspace's shape, if the mode asks for one and what it asks for
  * is not what is already there. */
 function arrangeWorkspace(workspace) {
-  if (layoutModeOf(workspace) !== 'tiling' || tilingModeOf(workspace) === 'manual') return;
+  if (!dynamicArrangementActive(workspace)) return;
 
   const root = workspaces.get(workspace);
   if (!root) return;
 
-  const wanted = arrangementFor(workspace, root);
+  const wanted = arrangementFor(workspace, dynamicOrder(root), root);
 
   /* Nothing to do if it already looks like this. Cheaper than it reads — the
      candidate is a couple of dozen small objects and is thrown away — and it
@@ -301,10 +319,37 @@ function arrangeWorkspace(workspace) {
   const after = shapeOf({ type: 'split', dir: wanted.dir, children: wanted.children });
   if (before === after) return;
 
-  root.dir = wanted.dir;
-  root.children = wanted.children;
-  root.layout = 'split';
-  treeGeneration++;
+  adoptArrangement(root, wanted);
+}
+
+/* Move one window one place through the order an arrangement is built from.
+ *
+ * A dynamic mode regenerates the tree from window order on every relayout, so
+ * the splice moveLeaf makes for a hand-made tree is undone by that rebuild: a
+ * leaf inside a generated frame only steps within the frame, and once it is
+ * re-parented into the order slot the arrangement hands it, every further
+ * press is a no-op. The order is the whole input the arrangement reads, so the
+ * move has to be a permutation of that — the shape is then rebuilt from the
+ * new order, and the next relayout finds nothing left to change.
+ *
+ * Returns false at either end of the order, the same contract moveLeaf has at
+ * the edge of a manual tree, so the caller can carry the window to the next
+ * output.
+ */
+function moveLeafInOrder(workspace, id, direction) {
+  const root = workspaces.get(workspace);
+  if (!root) return false;
+
+  const ids = dynamicOrder(root);
+  const index = ids.indexOf(id);
+  if (index < 0) return false;
+
+  const target = index + (direction === 'right' || direction === 'down' ? 1 : -1);
+  if (target < 0 || target >= ids.length) return false;
+
+  [ids[index], ids[target]] = [ids[target], ids[index]];
+  adoptArrangement(root, arrangementFor(workspace, ids, root));
+  return true;
 }
 
 /* Every workspace, on the way into a relayout. */

@@ -462,13 +462,23 @@ function insertLeaf(workspace, id) {
 
 /* Move within the tree. Along the parent's axis it swaps with its neighbour;
  * across it, the window is promoted into the grandparent — which is what lets
- * repeated moves walk out of a nested split instead of getting stuck. */
+ * repeated moves walk out of a nested split instead of getting stuck.
+ *
+ * A dynamic arrangement is not a tree anyone moves through: it regenerates
+ * the tree from window order on every relayout, so a splice here would be
+ * re-parented back into the same order slot and the next press would do
+ * nothing. There the move is a permutation of that order — one place per
+ * press — which is the input the arrangement is built from. */
 function moveLeaf(id, direction) {
   dissolveSwallow(id);
   const found = findLeaf(id);
   if (!found) return false;
 
   const { parent, workspace, leaf } = found;
+
+  if (dynamicArrangementActive(workspace)) {
+    return moveLeafInOrder(workspace, id, direction);
+  }
   const axis = (direction === 'left' || direction === 'right')
     ? 'horizontal' : 'vertical';
   const forward = direction === 'right' || direction === 'down';
