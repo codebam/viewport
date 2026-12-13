@@ -960,16 +960,35 @@ function settingsOptionControl(opt, value, setOption) {
     if (opt.step !== undefined) input.step = String(opt.step);
     const fallback = String(value ?? opt.default ?? 0);
     input.value = fallback;
+
+    /* Refuse, do not clamp — the doctrine settingsNumber and
+       settingsWholeNumberIssue follow for the panel's own fields. An
+       extension's declared bounds are where the refusal comes from, and a
+       value past them stays in the box with the reason beside it and Save
+       off, rather than going out as the bound itself. The bounds were
+       checked finite at registration (validOptionsSchema), so these
+       comparisons are real ones. */
+    const notice = settingsNotice();
+    const issue = () => {
+      const n = Number.parseFloat(String(input.value ?? ''));
+      if (!Number.isFinite(n)) return 'Enter a number.';
+      if (opt.min !== undefined && n < opt.min) return `Cannot be less than ${opt.min}.`;
+      if (opt.max !== undefined && n > opt.max) return `Cannot be more than ${opt.max}.`;
+      return null;
+    };
+    const validate = () => settingsMarkInvalid(input, notice, issue());
+
     /* One edit, one commit — see settingsNumber: Enter commits and the
-       following blur (and the `change` it fires) must not send it again. */
+       following blur (and the `change` it fires) must not send it again.
+       Latched only by a commit that sent something, so a box refusing a
+       value can still be corrected and committed. */
     let committed = false;
     const commit = () => {
       if (committed) return;
-      let n = Number.parseFloat(String(input.value ?? ''));
-      if (!Number.isFinite(n)) { input.value = fallback; return; }
-      if (opt.min !== undefined && n < opt.min) n = opt.min;
-      if (opt.max !== undefined && n > opt.max) n = opt.max;
-      /* Latched only by a commit that sent something — see settingsNumber. */
+      const problem = issue();
+      settingsMarkInvalid(input, notice, problem);
+      if (problem !== null) return;
+      const n = Number.parseFloat(String(input.value ?? ''));
       if (n !== value) { committed = true; setOption(opt.key, n); }
     };
     input.addEventListener('keydown', (e) => {
@@ -979,8 +998,10 @@ function settingsOptionControl(opt, value, setOption) {
         e.preventDefault?.(); e.stopPropagation?.();
         committed = false;
         input.value = fallback;
+        settingsMarkInvalid(input, notice, null);
       }
     });
+    input.addEventListener('input', validate);
     input.addEventListener('change', commit);
     input.addEventListener('blur', commit);
     return input;
