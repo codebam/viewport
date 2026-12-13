@@ -133,12 +133,26 @@ impl ViewportState {
                     .with_compositor(|compositor| compositor.vrr_enabled());
                 self.output_vrr_effective.insert(name.clone(), effective);
                 self.output_vrr_wanted.insert(name.clone(), wanted);
+                surface.vrr_refused = None;
                 surface.clear_tearing_refusal();
                 tracing::info!("{name}: VRR {}", if effective { "on" } else { "off" });
             }
             Err(e) => {
-                self.output_vrr_wanted.insert(name.clone(), wanted);
-                tracing::debug!("VRR unavailable on {name}: {e}");
+                // Deliberately not recorded in `output_vrr_wanted`: that map is
+                // what the display *accepted*, and the guard at the top of this
+                // function reads a hit there as "this request is already in
+                // force". Writing the refused value made one unsupported or
+                // transient `use_vrr` the last thing the session ever asked of
+                // the panel — nothing reached the hardware, and nothing asked
+                // again, so adaptive sync stayed wherever it happened to be.
+                // Leaving the map alone means the next frame asks again, which
+                // is also how it heals once whatever the commit was refused
+                // under changes. Only the refusal is remembered, so retrying
+                // every frame does not write a line every frame.
+                if surface.vrr_refused != Some(wanted) {
+                    surface.vrr_refused = Some(wanted);
+                    tracing::debug!("VRR unavailable on {name}: {e}");
+                }
             }
         }
         if self
@@ -1549,6 +1563,62 @@ mod output_mode_tests {
         assert!(
             h.state.apply_output_configuration(&[], true),
             "a 3840x1080 desk is not a layout worth refusing"
+        );
+    }
+
+    /// The guard at the top of `update_output_vrr` reads a hit in
+    /// `output_vrr_wanted` as "this request is already in force", so recording
+    /// a *refused* request there ended the conversation: `use_vrr` never ran,
+    /// the display was left doing whatever it was doing, and nothing asked
+    /// again — one unsupported or transient refusal pinned adaptive sync for
+    /// the rest of the session. Only the acceptance may be recorded; the
+    /// refusal is remembered on the surface for the log alone. A real DRM rig
+    /// cannot be built in a unit test, so — as the guards above do — this
+    /// pins the two arms in the source they are written in, with comments
+    /// stripped so prose quoting either line cannot satisfy it.
+    #[test]
+    fn a_refused_vrr_request_is_asked_again_instead_of_recorded() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn update_output_vrr(")
+            .expect("update_output_vrr in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+
+        let accepted = block_at(
+            &body,
+            body.find("Ok(()) =>")
+                .expect("the Ok arm of update_output_vrr"),
+        );
+        assert!(
+            accepted.contains("self.output_vrr_wanted.insert("),
+            "an accepted request is what the guard compares against, so it has to be recorded"
+        );
+        assert!(
+            accepted.contains("surface.vrr_refused = None;"),
+            "a request that got through has to clear the refusal it was logged under, or a \
+             later refusal of the same value goes unreported"
+        );
+
+        let refused = block_at(
+            &body,
+            body.find("Err(e) =>")
+                .expect("the Err arm of update_output_vrr"),
+        );
+        assert!(
+            !refused.contains("self.output_vrr_wanted.insert("),
+            "a refused VRR request must not be recorded as the applied one: the guard at the \
+             top of update_output_vrr would read it as already in force and suppress every \
+             later attempt, for the rest of the session"
+        );
+        assert!(
+            refused.contains("surface.vrr_refused = Some(wanted)"),
+            "the refusal still has to be remembered on the surface, so retrying it every frame \
+             does not write a log line every frame"
+        );
+        assert!(
+            refused.contains("tracing::debug!"),
+            "the surface cannot do this is worth a line in the log, once"
         );
     }
 

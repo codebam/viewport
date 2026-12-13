@@ -134,6 +134,17 @@ pub struct Surface {
     /// own answer to a display that tears badly, and a latch set before it
     /// would otherwise outlive them for the rest of the session.
     pub refused_under: Option<(bool, Option<smithay::output::Mode>)>,
+    /// The adaptive-sync value this display has already refused.
+    ///
+    /// A refused `use_vrr` is not recorded as the applied request — the guard
+    /// in `update_output_vrr` would read it as already in force and never ask
+    /// again — so a panel that cannot do VRR is asked every frame. That is
+    /// what makes a refusal heal the moment the state it was measured under
+    /// changes, but it must not print a line per frame: this is the memory of
+    /// which refusal has already been reported, cleared by the next attempt
+    /// that gets through. It lives on the surface, so a replugged panel starts
+    /// clean without a name-keyed map to reap.
+    pub vrr_refused: Option<bool>,
     /// Whether this output is switched on.
     ///
     /// A client can turn a monitor off through wlr-output-management — kanshi
@@ -1686,6 +1697,7 @@ impl ViewportState {
                             tearing_failures: 0,
                             refuses_tearing: false,
                             refused_under: None,
+                            vrr_refused: None,
                             enabled: true,
                             pending: false,
                             queued_at: None,
