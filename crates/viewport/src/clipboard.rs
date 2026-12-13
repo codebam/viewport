@@ -117,6 +117,12 @@ impl Clipboard {
     /// which is what a configuration that does not want one asks for.
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
+        if limit == 0 {
+            // Nothing is kept, read back, or served while the history is off:
+            // a paste mark left behind would keep serving a text the
+            // configuration has asked to forget.
+            self.ours = None;
+        }
         self.trim();
     }
 
@@ -186,12 +192,18 @@ impl Clipboard {
     /// shell has anything new to be told.
     pub fn record(&mut self, text: String) -> bool {
         if self.limit == 0 {
+            // The history is off, so nothing is kept — and a paste mark from
+            // before it was turned off must not survive to be served.
+            self.ours = None;
             return false;
         }
         // Whitespace alone is what a double-click on an empty line offers, and
         // an entry a picker draws as a blank row is one nobody can choose on
-        // purpose.
+        // purpose. It is still a client copy, though: it retires any paste
+        // mark rather than leaving one behind to swallow a later real copy
+        // of the same text.
         if text.trim().is_empty() {
+            self.ours = None;
             return false;
         }
         // Our own paste coming back round. Taken here rather than only when
@@ -205,8 +217,14 @@ impl Clipboard {
         // Copying the same thing twice moves it to the top rather than filling
         // the history with it. Several applications set the selection more
         // than once for one copy — a browser does it as the page settles — and
-        // without this a single ^C fills a quarter of the list.
-        self.entries.retain(|entry| entry.text != text);
+        // without this a single ^C fills a quarter of the list. The entry keeps
+        // its id: a picker still holding that id must land on the same entry,
+        // now at the top, rather than on a fresh one it has never seen.
+        if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
+            let entry = self.entries.remove(index);
+            self.entries.insert(0, entry);
+            return true;
+        }
 
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
@@ -242,13 +260,29 @@ impl Clipboard {
 
     /// Forget one entry.
     pub fn remove(&mut self, id: u32) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|entry| entry.id != id);
-        self.entries.len() != before
+        let index = match self.entries.iter().position(|entry| entry.id == id) {
+            Some(index) => index,
+            None => return false,
+        };
+        let entry = self.entries.remove(index);
+        // Forgetting the entry a paste came from retires its paste mark: the
+        // text is no longer in the history, so a paste must not keep serving
+        // it, and re-copying it afterwards is a fresh copy.
+        if self.ours.as_deref() == Some(entry.text.as_str()) {
+            self.ours = None;
+        }
+        true
     }
 
     fn trim(&mut self) {
         self.entries.truncate(self.limit);
+        // An entry the trim drops is forgotten like any other: if the paste
+        // came from it, the paste mark goes with it.
+        if let Some(ours) = &self.ours {
+            if !self.entries.iter().any(|entry| &entry.text == ours) {
+                self.ours = None;
+            }
+        }
     }
 }
 
@@ -570,6 +604,180 @@ mod tests {
         clipboard.clear();
         assert!(clipboard.entries().is_empty());
         assert_eq!(clipboard.current(), None);
+    }
+
+    /// The first external copy after one of ours retires the paste mark,
+    /// whatever it is: the mark exists to tell the copy the paste itself
+    /// caused from a copy a person made, and once a client-copy at all has
+    /// come back in, the next identical copy is a person's. A blank copy
+    /// never reaches the mark — it is not a copy anybody chose — but it must
+    /// not leave a stale mark behind to swallow a later real one.
+    #[test]
+    fn a_new_client_copy_retires_the_paste_mark() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+
+        // A different text is recorded as the new copy it is, and the take
+        // is spent: it does not stay current, so a paste answers the newest
+        // entry rather than a text nobody owns any more.
+        assert!(clipboard.record("three".to_owned()));
+        assert_eq!(clipboard.current(), None);
+        // And one of ours previously stopped the same text being recorded
+        // again as a fresh copy; once spent, copying it is a copy.
+        assert!(clipboard.record("two".to_owned()));
+        assert_eq!(clipboard.entries()[0].text, "two");
+
+        // A blank offer retires the mark the same way, without being history.
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+        assert!(!clipboard.record("   ".to_owned()));
+        assert_eq!(clipboard.current(), None);
+        assert!(clipboard.record("two".to_owned()));
+    }
+
+    /// Forgetting the entry a paste came from retires its paste mark, so a
+    /// paste does not keep serving a text the history has forgotten — and
+    /// re-copying the same text afterwards is a fresh copy, not a swallowed
+    /// echo of our own paste.
+    #[test]
+    fn forgetting_the_pasted_entry_retires_its_mark() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+
+        assert!(clipboard.remove(id));
+        assert_eq!(clipboard.current(), None);
+        assert!(clipboard.record("two".to_owned()));
+        assert_eq!(clipboard.entries()[0].text, "two");
+    }
+
+    /// Turning the history off forgets what is on the clipboard too: with
+    /// the limit at zero nothing is kept, read back, or served.
+    #[test]
+    fn turning_the_history_off_forgets_the_current_paste_too() {
+        let mut clipboard = clipboard();
+        clipboard.record("two".to_owned());
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+
+        clipboard.set_limit(0);
+        assert_eq!(clipboard.current(), None);
+        assert!(!clipboard.record("two".to_owned()));
+        assert!(!clipboard.enabled());
+    }
+
+    /// Three distinct copies sit newest first as one list, and ids stay with
+    /// their entry as others move around them.
+    #[test]
+    fn entries_are_listed_newest_first_by_recency() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        clipboard.record("three".to_owned());
+        let texts: Vec<&str> = clipboard
+            .entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(texts, ["three", "two", "one"]);
+
+        let oldest_id = clipboard.entries()[2].id;
+        assert!(clipboard.record("one".to_owned()));
+        assert_eq!(clipboard.entries().len(), 3);
+        assert_eq!(clipboard.entries()[0].text, "one");
+        assert_eq!(clipboard.entries()[0].id, oldest_id);
+        assert_eq!(clipboard.entries()[1].text, "three");
+        assert_eq!(clipboard.entries()[2].text, "two");
+    }
+
+    /// The default limit keeps the documented 25 entries, dropping the
+    /// oldest as new copies arrive.
+    #[test]
+    fn the_default_history_keeps_twenty_five_entries() {
+        let mut clipboard = clipboard();
+        for n in 0..30 {
+            clipboard.record(format!("copy-{n}"));
+        }
+        assert_eq!(clipboard.entries().len(), 25);
+        assert_eq!(clipboard.entries()[0].text, "copy-29");
+        assert_eq!(clipboard.entries()[24].text, "copy-5");
+    }
+
+    /// Lowering the limit drops only the oldest entries.
+    #[test]
+    fn lowering_the_limit_drops_the_oldest_entries_first() {
+        let mut clipboard = clipboard();
+        for text in ["one", "two", "three", "four"] {
+            clipboard.record(text.to_owned());
+        }
+        clipboard.set_limit(2);
+        let texts: Vec<&str> = clipboard
+            .entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(texts, ["four", "three"]);
+    }
+
+    /// Forgetting by id takes exactly that entry, wherever it sits, and a
+    /// missing id changes nothing.
+    #[test]
+    fn forgetting_by_id_takes_only_that_entry() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        clipboard.record("three".to_owned());
+        let middle_id = clipboard.entries()[1].id;
+
+        assert!(clipboard.remove(middle_id));
+        let texts: Vec<&str> = clipboard
+            .entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(texts, ["three", "one"]);
+        assert!(!clipboard.remove(9999));
+        assert_eq!(clipboard.entries().len(), 2);
+    }
+
+    /// The mime preference walks the text spellings in order: a source
+    /// offering only a late spelling gets that one, an unsupported one gets
+    /// nothing, and the offered spelling is used verbatim even when its case
+    /// differs from ours.
+    #[test]
+    fn a_missing_text_mime_falls_back_in_preference_order() {
+        let mimes =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|m| (*m).to_owned()).collect() };
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["text/plain;charset=UTF-8"])).as_deref(),
+            Some("text/plain;charset=UTF-8")
+        );
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["image/png", "STRING"])).as_deref(),
+            Some("STRING")
+        );
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["image/png", "text/plain"])).as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["TEXT"])).as_deref(),
+            Some("TEXT")
+        );
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["Utf8_String"])).as_deref(),
+            Some("Utf8_String")
+        );
+        assert_eq!(
+            Clipboard::text_mime(&mimes(&["image/png", "text/html"])),
+            None
+        );
+        assert_eq!(Clipboard::text_mime(&[]), None);
     }
 
     /// What is offered when the compositor owns the clipboard is every
