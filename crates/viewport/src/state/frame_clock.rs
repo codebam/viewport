@@ -778,6 +778,18 @@ mod framing_tests {
                 "the vblank invitation walk does not cover {needle}"
             );
         }
+        // The render-pass throttle is this output's own half period, the same
+        // value `send_frame_callbacks` uses — not the fastest output's whole
+        // period, which Smithay's strict `>` comparison turns into ~15%
+        // dropped invitations and which paces a 60 Hz screen at 240 Hz.
+        assert!(
+            vblank.contains("self.frame_interval_of(output) / 2"),
+            "the render-pass throttle must be half of this output's own period"
+        );
+        assert!(
+            !vblank.contains("Some(self.frame_interval()"),
+            "the fastest output's whole period must not throttle this output"
+        );
     }
 }
 

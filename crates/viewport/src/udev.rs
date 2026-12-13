@@ -3060,7 +3060,15 @@ impl ViewportState {
         // that already had a callback within it, so a client that wants to
         // paint every frame still can, and one waiting on an invitation still
         // gets one.
-        let throttle = Some(self.frame_interval());
+        //
+        // Half of this output's own period, not the whole period of the
+        // fastest output: Smithay drops an invitation unless *more than*
+        // `throttle` has passed since the last one, strictly, so a full
+        // period laid on a jittering clock throws away the invitations that
+        // arrive a hair early — the ~15% the frame-clock comment in
+        // `send_frame_callbacks` documents. `frame_interval` is the fastest
+        // output's period, so it would also pace a 60 Hz screen at 240 Hz.
+        let throttle = Some(self.frame_interval_of(output) / 2);
         let _ = submitted;
 
         // A mirror is a second physical scanout of one logical desktop, not a
