@@ -957,25 +957,42 @@ mod live_lock_walk_tests {
     /// way it does anywhere else. The list is per-file rather than "wherever
     /// a surface list is walked" because the accessors are defined in
     /// `shell_client.rs` and `background.rs`, and a definition is not a walk.
+    ///
+    /// `background_surface_for` is the same rule for one screen's wallpaper:
+    /// it is asked per output, so it yields one surface rather than a list and
+    /// its callers filter it inline instead of through `live_surfaces`.
+    /// `render_frame.rs` builds the frame's wallpaper from it, and was the one
+    /// walk that handed the result straight to the renderer.
     #[test]
     fn every_client_surface_walk_keeps_the_live_ones() {
         for (name, whole) in [
             ("state/frame_barriers.rs", include_str!("frame_barriers.rs")),
             ("state/frame_clock.rs", include_str!("frame_clock.rs")),
+            ("state/render_frame.rs", include_str!("render_frame.rs")),
             ("udev.rs", include_str!("../udev.rs")),
             ("winit.rs", include_str!("../winit.rs")),
             ("headless.rs", include_str!("../headless.rs")),
         ] {
             let source = whole.split("#[cfg(test)]").next().unwrap_or(whole);
-            for (at, line) in source.lines().enumerate() {
-                if !line.contains("shell_client_surfaces()")
-                    && !line.contains("background_surfaces()")
-                {
+            let lines: Vec<&str> = source.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                let Some(needle) = [
+                    "shell_client_surfaces()",
+                    "background_surfaces()",
+                    "background_surface_for(",
+                ]
+                .into_iter()
+                .find(|needle| line.contains(needle)) else {
                     continue;
-                }
+                };
+                // A list walk filters on its own line; a single-surface walk
+                // filters on the line after the accessor, inside the same
+                // chain, so look past the call itself.
+                let hi = (at + 4).min(lines.len());
+                let window = lines[at..hi].join("\n");
                 assert!(
-                    line.contains("live_surfaces("),
-                    "{name}:{} walks a client surface list without keeping only the live ones",
+                    window.contains("live_surfaces(") || window.contains("IsAlive::alive"),
+                    "{name}:{} walks {needle} without keeping only the live ones",
                     at + 1
                 );
             }
