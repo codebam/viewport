@@ -106,6 +106,21 @@ function serialiseSession() {
 
 let saveTimer = null;
 
+/* The control socket's line cap: `MAX_PENDING` in `crates/viewport/src/framing.rs`.
+ * A client that crosses it is disconnected — the whole shell connection, not
+ * the one message — so a save that cannot be framed must not be sent at all.
+ *
+ * The saved layout is JSON inside a JSON field, so every quote in it is
+ * escaped a second time on the way out: a layout well under the compositor's
+ * own state-file cap (`MAX_SESSION_BYTES`, also 1 MiB) can be nearly twice that
+ * on the wire. The frame is what gets measured, not the state.
+ *
+ * One read's worth is held back. The accumulator is checked before a chunk is
+ * split into lines, so the message has to leave room for its newline and for
+ * whatever line follows it inside the same read.
+ */
+const MAX_SAVE_FRAME_BYTES = (1 << 20) - (4 << 10);
+
 /* A session file is state on disk: hand-editable, written by whichever version
  * ran last, and handed back by the compositor unread. Restoring it is
  * therefore a parser for untrusted data — a tree deeper than any layout this
@@ -185,13 +200,36 @@ function sanitizeCanvasState(saved) {
   return { places, viewports };
 }
 
+/* The bytes the socket will count for this frame. A title or application name
+ * need not be ASCII, and the control socket counts UTF-8. */
+function sessionFrameBytes(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+/* Send the arrangement, or keep the previous one.
+ *
+ * Refusing is the recoverable failure: the compositor keeps the layout it
+ * already has, and nothing is lost but this save. Sending it instead costs the
+ * shell connection, and with it every window's placement the next time the
+ * page comes back. */
+function sendSessionSave() {
+  const state = JSON.stringify(serialiseSession());
+  const bytes = sessionFrameBytes(JSON.stringify({ type: 'session.save', state }));
+  if (bytes > MAX_SAVE_FRAME_BYTES) {
+    console.warn(`viewport: the layout is too large to save (${bytes} bytes on `
+      + `the wire, the socket takes ${MAX_SAVE_FRAME_BYTES}); keeping the previous one`);
+    return;
+  }
+  send({ type: 'session.save', state });
+}
+
 /* Debounced: the layout changes many times a second while dragging, and the
  * state only has to be right by the time the compositor next dies. */
 function saveSession() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    send({ type: 'session.save', state: JSON.stringify(serialiseSession()) });
+    sendSessionSave();
   }, 1000);
 }
 
@@ -207,7 +245,7 @@ function flushSessionSave() {
   if (saveTimer === null) return;
   clearTimeout(saveTimer);
   saveTimer = null;
-  send({ type: 'session.save', state: JSON.stringify(serialiseSession()) });
+  sendSessionSave();
 }
 
 /* Rebuild the tree from a saved one, as slots waiting to be claimed.
