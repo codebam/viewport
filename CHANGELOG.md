@@ -103,6 +103,90 @@ to summarise rather than to duplicate.
   when a window is claimed by another one after it mapped; it is told the parent
   is gone when that window closes. A manager that binds below version 3 is sent
   nothing its protocol does not have.
+- The control socket takes at most 64 clients. Each connection costs a
+  descriptor shared with the Wayland clients, a framer, and up to 64 MiB of
+  events it has not read, so a same-user process opening the socket in a loop
+  spent the descriptors until the session stopped taking Wayland clients at
+  all. Past the cap a connection is now closed as it is accepted, before it
+  is given any of the three; the shell this compositor itself spawned is
+  exempt, so a squatter cannot keep the desktop from reconnecting after a
+  restart. A script that leaves connections open is refused the same way
+  until it closes some.
+- `clipboard.history` carries a bounded preview of each entry — its first
+  4096 bytes, backed up to a character boundary — instead of the whole text.
+  The picker draws one line per row and cuts each entry itself, and
+  `clipboard.paste` answers by id with the whole entry the compositor kept,
+  so nothing pasted changes; what goes away is a default history of capped
+  entries serialising to over six megabytes on the socket's one-megabyte
+  backlog, which could get a momentarily slow shell dropped for being stuck.
+- The clipboard history is bounded in bytes as well as in entries, and the
+  limit a config file asks for is clamped to the same ceiling the socket
+  refuses against (10,000). Counting entries alone allowed ten thousand
+  256 KiB entries — gigabytes of compositor memory — and a file saying an
+  absurd limit turned trimming off entirely; the history now drops its
+  oldest entries until it is under 2 MiB, always keeping the entry just
+  copied, and the `config` event reports the limit actually in force.
+- `output.configure` refuses a mode that resolves to no modeline. A size
+  the connector never advertised, with no refresh to build a custom mode
+  from (`999x999@0`), used to report success, apply nothing, and arm the
+  twelve-second revert countdown for a desktop that had not moved. The
+  whole message is refused before anything becomes provisional, so a
+  position or scale carried beside it is not applied either; a zero refresh
+  still means any rate at a size the connector does offer.
+- `output.configure` refuses a power change on a mirror sink. Turning one
+  off left a head that was enabled, absent from the layout, and had no
+  `wl_output` global — a monitor no client could name, recoverable only by
+  detaching the mirror. Power now joins mode, scale, transform and
+  position among the fields an attached group refuses; asking for the
+  power the head already has stays a no-op, and the change applies once
+  the mirror is detached.
+- `network.connect`, `network.disconnect` and `network.radio` act with no
+  picker open, and so do `bluetooth.power` and `bluetooth.device`. The
+  documented `viewport msg` verbs were started and then silently dropped
+  until a picker opened, telling the caller nothing. They now run and
+  report through the `network.update` / `bluetooth.update` snapshot that
+  follows them — the only path their `error` has to reach a caller. Only
+  the signal-driven refresh still waits for a picker.
+- An encrypted network is never classified, or joined, as an open one.
+  Enhanced Open (OWE/OWE-TM) now classifies as `owe` — drawn with a lock,
+  joined with a `key-mgmt=owe` section and no passphrase box — EAP Suite B
+  192 joins the enterprise branch, and any other unrecognised key
+  management falls through to `wpa-psk` rather than the open answer.
+  Joining that classification from the socket with no saved connection and
+  no passphrase is refused with an error instead of persisting an open
+  profile NetworkManager would then keep activating, shadowing the real
+  join for that SSID; a saved connection still activates, and an open
+  network still joins as before.
+- A disk that cannot be measured no longer reads as a disk that is full.
+  A failed `statvfs` answered zero free and zero total — exactly a
+  completely full filesystem — so the bar's disk widget vanished at the
+  one reading it exists for. It now answers `-1`, the unavailable sentinel
+  the other numeric levels use, and a genuinely full disk draws `0B`.
+- `viewport msg` bounds the line its reader accumulates at 64 MiB, the
+  same bound the shell bridge reads at and the size at which the compositor
+  drops a client's backlog. A peer that kept writing a line it never
+  terminated grew the client without limit, a byte at a time across read
+  timeouts if it liked; a line past the bound is now refused instead of
+  parsed, a line of exactly the bound still parses, and a short
+  unterminated line from a peer closing mid-line still parses as it did.
+- The saved layout lives in `session-<display>.json`, one file per
+  compositor instance named for its Wayland display socket, written
+  through a per-process temporary file. Every instance of a user used to
+  share `session.json` and its fixed temporary name, so a nested compositor
+  removed the desktop's staged file between write and rename — or replaced
+  the desktop's arrangement the first time one of its windows moved. Two
+  instances can no longer reach each other's file; a layout saved under the
+  old fixed name is not read by the new one, so the first start after this
+  comes up with an empty layout for that display.
+- The layout a save replaces is kept as that file's `.bak`, one generation
+  deep, and loaded when the primary is missing or is not a layout at all.
+  A complete document can still describe nothing — a page that lost track
+  of its windows writes `{"version":1,"workspaces":{}}`, which parses — so
+  the previous arrangement is moved aside before the rename into place
+  (after the new blob is written in full, so a failed save touches neither
+  file) rather than being the only copy that ever existed. The primary
+  still wins when it is a layout; two broken generations read as no saved
+  layout rather than a startup failure.
 
 ## [0.12.0] - 2026-11-29
 
