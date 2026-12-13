@@ -1036,10 +1036,10 @@ mod tests {
         let small = dir.join("small.png");
         // A PNG that passes the content check and is far over the budget once
         // base64'd, next to one that is nowhere near it.
-        let mut oversized = png(1, 1, &[0, 0, 0, 0]);
+        let mut oversized = png(1, 1, &[0, 0, 0, 0]).expect("a png");
         oversized.resize(48 * 1024, 0);
         std::fs::write(&big, &oversized).expect("the oversized icon");
-        std::fs::write(&small, png(1, 1, &[0, 0, 0, 0])).expect("the small icon");
+        std::fs::write(&small, png(1, 1, &[0, 0, 0, 0]).expect("a png")).expect("the small icon");
 
         let budget = 8 * 1024;
         let found = first_within(vec![big.clone(), small.clone()], budget).expect("the small icon");
