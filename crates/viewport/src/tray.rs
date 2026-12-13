@@ -112,6 +112,20 @@ const MAX_ICON_CACHE_BYTES: usize = 8 << 20;
 /// the ceiling is this process's: a desk with more than this many tray icons is
 /// not a desk whose bar can draw them.
 const MAX_ITEMS: usize = 256;
+
+/// How many pixmaps one `IconPixmap`/`AttentionIconPixmap` may list, and how
+/// many bytes of ARGB data they may carry between them.
+///
+/// The variant has already been deserialised when `pixmap_url` sees it, so a
+/// cap here does not un-allocate what the bus handed over — but it does bound
+/// what gets copied into a second `Vec`, scanned by `icon::pixmap_url`'s
+/// filter, or encoded, and it refuses the shapes no honest item sends: GNOME's
+/// items offer four sizes, and a 16 MiB ARGB payload at 4 bytes a pixel is
+/// already a 2048x2048 picture. With both caps, `raw` is dropped before any
+/// per-pixmap work, so a hostile property costs the deserialisation the bus
+/// already paid for and nothing beyond it.
+const MAX_PIXMAPS: usize = 32;
+const MAX_PIXMAP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// The longest object path a path-form registration may name.
 ///
 /// An object path is client-chosen, and the key built from it is stored in
@@ -1386,114 +1400,15 @@ impl Worker {
         const MAX_MENU_DEPTH: usize = 16;
         const MAX_MENU_ITEMS: usize = 512;
         let mut budget = MAX_MENU_ITEMS;
-        self.menu_items_bounded(children, 0, MAX_MENU_DEPTH, &mut budget)
-    }
-
-    fn menu_items_bounded(
-        &mut self,
-        children: &[zbus::OwnedVariant],
-        depth: usize,
-        max_depth: usize,
-        budget: &mut usize,
-    ) -> Vec<viewport_ipc::event::TrayMenuItem> {
-        if depth >= max_depth || *budget == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for child in children {
-            if *budget == 0 {
-                break;
-            }
-            let Ok(node) = MenuNode::try_from(child.clone()) else {
-                continue;
-            };
-            if let Some(item) = self.menu_item_bounded(&node, depth, max_depth, budget) {
-                out.push(item);
-            }
-        }
-        out
-    }
-
-    /// One row, or nothing where the application asked for it not to be shown.
-    fn menu_item_bounded(
-        &mut self,
-        node: &MenuNode,
-        depth: usize,
-        max_depth: usize,
-        budget: &mut usize,
-    ) -> Option<viewport_ipc::event::TrayMenuItem> {
-        if *budget == 0 {
-            return None;
-        }
-        let props = &node.1;
-        let text = |name: &str| -> String {
-            props
-                .get(name)
-                .and_then(|value| <&str>::try_from(value).ok())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let flag = |name: &str, default: bool| -> bool {
-            props
-                .get(name)
-                .and_then(|value| bool::try_from(value).ok())
-                .unwrap_or(default)
-        };
-
-        // Both default to true, which is the specification's way of saying
-        // that the common row carries no properties at all.
-        if !flag("visible", true) {
-            return None;
-        }
-        *budget = budget.saturating_sub(1);
-
-        let kind = match text("type").as_str() {
-            "separator" => "separator".to_owned(),
-            _ => "standard".to_owned(),
-        };
-
-        // The icon: a theme name, or a PNG the row carries itself. Menus use
-        // the second far more than tray items do, because a row's icon is
-        // usually part of the application rather than part of the desktop.
-        let icon = self
-            .icon_by_name(&text("icon-name"), "")
-            .or_else(|| {
-                props
-                    .get("icon-data")
-                    .and_then(|value| <Vec<u8>>::try_from(value.clone()).ok())
-                    .and_then(|bytes| crate::icon::png_data_url(&bytes))
-            })
-            .unwrap_or_default();
-
-        let toggle = match text("toggle-type").as_str() {
-            "checkmark" => "checkmark".to_owned(),
-            "radio" => "radio".to_owned(),
-            _ => String::new(),
-        };
-        // Three states, not two: 1 is on, 0 is off and -1 is "this row does
-        // not say", which is drawn as off.
-        let checked = props
-            .get("toggle-state")
-            .and_then(|value| i32::try_from(value).ok())
-            .is_some_and(|state| state == 1);
-
-        let raw_label = text("label");
-        let label = strip_mnemonics(&crate::text::truncate(
-            &raw_label,
-            MAX_TITLE,
-            "tray menu label",
-        ));
-
-        Some(viewport_ipc::event::TrayMenuItem {
-            id: node.0,
-            label,
-            kind,
-            enabled: flag("enabled", true),
-            toggle,
-            checked,
-            icon,
-            children: self.menu_items_bounded(&node.2, depth + 1, max_depth, budget),
-        })
+        menu_items_bounded(
+            children,
+            &mut self.icons,
+            &mut self.icon_bytes,
+            &self.theme,
+            0,
+            MAX_MENU_DEPTH,
+            &mut budget,
+        )
     }
 
     /// A proxy onto one item's menu object.
@@ -1513,56 +1428,16 @@ impl Worker {
         self.icon_bytes = 0;
     }
 
-    /// Remember one resolved icon, evicting when either cap is reached.
-    ///
-    /// Which entry goes is arbitrary: every value is a cache of what the file
-    /// on disk already says, so eviction only decides what is read again.
-    fn cache_icon(&mut self, key: IconCacheKey, url: String) {
-        if url.len() > MAX_ICON_CACHE_BYTES {
-            return;
-        }
-        while !self.icons.is_empty()
-            && (self.icons.len() >= MAX_ICON_CACHE_ENTRIES
-                || self.icon_bytes + url.len() > MAX_ICON_CACHE_BYTES)
-        {
-            let Some(evicted) = self.icons.keys().next().cloned() else {
-                break;
-            };
-            if let Some(old) = self.icons.remove(&evicted) {
-                self.icon_bytes -= old.len();
-            }
-        }
-        self.icon_bytes += url.len();
-        self.icons.insert(key, url);
-    }
-
     /// An icon name resolved through the themes, cached by where the name
     /// resolved to rather than by the strings that named it.
     fn icon_by_name(&mut self, name: &str, theme_path: &str) -> Option<String> {
-        if name.is_empty() {
-            return None;
-        }
-        // Both strings are the item's own, and both are joined into paths this
-        // process walks. Bound them before that, not after a lookup.
-        let name = truncate(name, MAX_ICON_NAME, "tray icon name");
-        let theme_path = truncate(theme_path, MAX_THEME_PATH, "tray icon theme path");
-        let path = crate::icon::lookup(
-            &name,
-            (!theme_path.is_empty()).then_some(theme_path.as_str()),
+        icon_by_name_cached(
+            &mut self.icons,
+            &mut self.icon_bytes,
             &self.theme,
-            ICON_SIZE,
-        )?;
-        let Some(key) = icon_cache_key(&path) else {
-            // No stable key means no cache entry, not no icon: a lookup that
-            // cannot be named is still worth answering.
-            return crate::icon::data_url(&path);
-        };
-        if let Some(url) = self.icons.get(&key) {
-            return Some(url.clone());
-        }
-        let url = crate::icon::data_url(&path)?;
-        self.cache_icon(key, url.clone());
-        Some(url)
+            name,
+            theme_path,
+        )
     }
 
     /// Call a method on an item, ignoring what it answers.
@@ -1610,6 +1485,228 @@ impl Worker {
         let items = self.entries.iter().map(|e| e.item.clone()).collect();
         let _ = self.events.send(Message::Items(items));
     }
+}
+
+/// Remember one resolved icon in `icons`, evicting when either cap is
+/// reached, with `bytes` kept as the sum of the cached URLs.
+///
+/// Which entry goes is arbitrary: every value is a cache of what the file
+/// on disk already says, so eviction only decides what is read again.
+fn cache_icon(
+    icons: &mut HashMap<IconCacheKey, String>,
+    bytes: &mut usize,
+    key: IconCacheKey,
+    url: String,
+) {
+    if url.len() > MAX_ICON_CACHE_BYTES {
+        return;
+    }
+    // Re-inserting the same key replaces its value: credit the old bytes
+    // first, or the running total double-counts the entry and evicts live
+    // icons early (and the cap stops meaning what it says).
+    if let Some(old) = icons.remove(&key) {
+        *bytes = bytes.saturating_sub(old.len());
+    }
+    while !icons.is_empty()
+        && (icons.len() >= MAX_ICON_CACHE_ENTRIES
+            || bytes.saturating_add(url.len()) > MAX_ICON_CACHE_BYTES)
+    {
+        let Some(evicted) = icons.keys().next().cloned() else {
+            break;
+        };
+        if let Some(old) = icons.remove(&evicted) {
+            *bytes = bytes.saturating_sub(old.len());
+        }
+    }
+    *bytes = bytes.saturating_add(url.len());
+    icons.insert(key, url);
+}
+
+/// An icon name resolved through the themes, cached by where the name
+/// resolved to rather than by the strings that named it.
+fn icon_by_name_cached(
+    icons: &mut HashMap<IconCacheKey, String>,
+    bytes: &mut usize,
+    theme: &str,
+    name: &str,
+    theme_path: &str,
+) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    // Both strings are the item's own, and both are joined into paths this
+    // process walks. Bound them before that, not after a lookup.
+    let name = truncate(name, MAX_ICON_NAME, "tray icon name");
+    let theme_path = truncate(theme_path, MAX_THEME_PATH, "tray icon theme path");
+    let path = crate::icon::lookup(
+        &name,
+        (!theme_path.is_empty()).then_some(theme_path.as_str()),
+        theme,
+        ICON_SIZE,
+    )?;
+    let Some(key) = icon_cache_key(&path) else {
+        // No stable key means no cache entry, not no icon: a lookup that
+        // cannot be named is still worth answering.
+        return crate::icon::data_url(&path);
+    };
+    if let Some(url) = icons.get(&key) {
+        return Some(url.clone());
+    }
+    let url = crate::icon::data_url(&path)?;
+    cache_icon(icons, bytes, key, url.clone());
+    Some(url)
+}
+
+/// One level of a menu, and everything under it, bounded in depth and total
+/// row count so a hostile or cyclic D-Bus menu cannot overflow the worker
+/// stack or balloon IPC memory. Every node examined — visible or not — is
+/// charged against `budget`, so an invisible subtree cannot hide unbounded
+/// rows from the cap.
+fn menu_items_bounded(
+    children: &[zbus::OwnedVariant],
+    icons: &mut HashMap<IconCacheKey, String>,
+    icon_bytes: &mut usize,
+    theme: &str,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Vec<viewport_ipc::event::TrayMenuItem> {
+    if depth >= max_depth || *budget == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for child in children {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(node) = MenuNode::try_from(child.clone()) else {
+            // A malformed node is still a row the application sent: charge
+            // it, so a layout of nothing but junk cannot walk the whole
+            // tree uncharged and push the visible rows past the cap.
+            *budget = budget.saturating_sub(1);
+            continue;
+        };
+        if let Some(item) =
+            menu_item_bounded(&node, icons, icon_bytes, theme, depth, max_depth, budget)
+        {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// One row, or nothing where the application asked for it not to be shown.
+/// The row's own budget is charged before the visibility check: an invisible
+/// row is still a row the application sent, and its children are still work.
+fn menu_item_bounded(
+    node: &MenuNode,
+    icons: &mut HashMap<IconCacheKey, String>,
+    icon_bytes: &mut usize,
+    theme: &str,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Option<viewport_ipc::event::TrayMenuItem> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget = budget.saturating_sub(1);
+    let props = &node.1;
+    let text = |name: &str| -> String {
+        props
+            .get(name)
+            .and_then(|value| <&str>::try_from(value).ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let flag = |name: &str, default: bool| -> bool {
+        props
+            .get(name)
+            .and_then(|value| bool::try_from(value).ok())
+            .unwrap_or(default)
+    };
+
+    // Both default to true, which is the specification's way of saying
+    // that the common row carries no properties at all.
+    if !flag("visible", true) {
+        return None;
+    }
+
+    let kind = match text("type").as_str() {
+        "separator" => "separator".to_owned(),
+        _ => "standard".to_owned(),
+    };
+
+    // The icon: a theme name, or a PNG the row carries itself. Menus use
+    // the second far more than tray items do, because a row's icon is
+    // usually part of the application rather than part of the desktop.
+    let icon = icon_by_name_cached(icons, icon_bytes, theme, &text("icon-name"), "")
+        .or_else(|| {
+            props
+                .get("icon-data")
+                .and_then(|value| <Vec<u8>>::try_from(value.clone()).ok())
+                .and_then(|bytes| crate::icon::png_data_url(&bytes))
+        })
+        .unwrap_or_default();
+
+    let toggle = match text("toggle-type").as_str() {
+        "checkmark" => "checkmark".to_owned(),
+        "radio" => "radio".to_owned(),
+        _ => String::new(),
+    };
+    // Three states, not two: 1 is on, 0 is off and -1 is "this row does
+    // not say", which is drawn as off.
+    let checked = props
+        .get("toggle-state")
+        .and_then(|value| i32::try_from(value).ok())
+        .is_some_and(|state| state == 1);
+
+    let raw_label = text("label");
+    let label = strip_mnemonics(&crate::text::truncate(
+        &raw_label,
+        MAX_TITLE,
+        "tray menu label",
+    ));
+
+    Some(viewport_ipc::event::TrayMenuItem {
+        id: node.0,
+        label,
+        kind,
+        enabled: flag("enabled", true),
+        toggle,
+        checked,
+        icon,
+        children: menu_items_bounded(
+            &node.2,
+            icons,
+            icon_bytes,
+            theme,
+            depth.saturating_add(1),
+            max_depth,
+            budget,
+        ),
+    })
+}
+
+/// A menu built from `children` with the production caps — what
+/// `Worker::menu_items` does, minus the worker. Icon names in the test
+/// trees are empty, so no theme resolution happens.
+#[cfg(test)]
+fn menu_items_from(children: &[zbus::OwnedVariant]) -> Vec<viewport_ipc::event::TrayMenuItem> {
+    const MAX_MENU_DEPTH: usize = 16;
+    const MAX_MENU_ITEMS: usize = 512;
+    let mut budget = MAX_MENU_ITEMS;
+    let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+    let mut bytes = 0usize;
+    menu_items_bounded(
+        children,
+        &mut icons,
+        &mut bytes,
+        "hicolor",
+        0,
+        MAX_MENU_DEPTH,
+        &mut budget,
+    )
 }
 
 /// The cache key for an icon that resolved to `path`.
@@ -1694,16 +1791,46 @@ fn tooltip(value: &zbus::OwnedVariant) -> String {
 }
 
 /// The pixmaps an item published, as a data URL.
+///
+/// Refuses — before copying anything — a list longer than [`MAX_PIXMAPS`] or
+/// carrying more than [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB between them, and
+/// skips a pixmap whose byte count is not exactly `width * height * 4`:
+/// neither short (read past the end) nor long (trailing bytes claiming a
+/// different picture than the dimensions describe). Dimension caps and the
+/// downscale itself live in [`crate::icon::pixmap_url`].
 fn pixmap_url(value: &zbus::OwnedVariant) -> Option<String> {
     let raw = <Vec<(i32, i32, Vec<u8>)>>::try_from(value.clone()).ok()?;
-    let pixmaps: Vec<crate::icon::Pixmap> = raw
-        .into_iter()
-        .map(|(width, height, argb)| crate::icon::Pixmap {
+    if raw.len() > MAX_PIXMAPS {
+        return None;
+    }
+    let total: usize = raw
+        .iter()
+        .map(|(_, _, argb)| argb.len())
+        .fold(0usize, usize::saturating_add);
+    if total > MAX_PIXMAP_TOTAL_BYTES {
+        return None;
+    }
+    let mut pixmaps = Vec::with_capacity(raw.len());
+    for (width, height, argb) in raw {
+        let Some(expected) = (width > 0 && height > 0)
+            .then(|| {
+                (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+            })
+            .flatten()
+        else {
+            continue;
+        };
+        if argb.len() != expected {
+            continue;
+        }
+        pixmaps.push(crate::icon::Pixmap {
             width,
             height,
             argb,
-        })
-        .collect();
+        });
+    }
     crate::icon::pixmap_url(&pixmaps, ICON_SIZE)
 }
 
@@ -1887,5 +2014,274 @@ mod tests {
         assert_eq!(icon_cache_key(&file), icon_cache_key(&roundabout));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn pixmap_variant(pixmaps: Vec<(i32, i32, Vec<u8>)>) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::try_from(zbus::Variant::from(pixmaps)).expect("pixmap variant")
+    }
+
+    /// A well-formed pixmap becomes a data URL.
+    #[test]
+    fn a_well_formed_pixmap_becomes_a_data_url() {
+        let url = pixmap_url(&pixmap_variant(vec![(2, 2, vec![0xff; 16])])).expect("a data URL");
+        assert!(url.starts_with("data:image/png;base64,"));
+    }
+
+    /// More entries than the cap is refused whole, before any of them is
+    /// looked at: the count is app-controlled and the scan is per-pixmap work.
+    #[test]
+    fn a_pixmap_list_beyond_the_count_cap_is_refused() {
+        let pixmaps = (0..MAX_PIXMAPS + 1)
+            .map(|_| (1, 1, vec![0xff; 4]))
+            .collect();
+        assert_eq!(pixmap_url(&pixmap_variant(pixmaps)), None);
+    }
+
+    /// ARGB bytes past the total cap are refused whole even when every entry
+    /// is individually well-formed and under the per-pixmap limits.
+    #[test]
+    fn pixmaps_beyond_the_total_byte_cap_are_refused() {
+        // Two 2048x1024 pixmaps and a 1x1 tail: each of the pair is exactly
+        // MAX_PIXMAP_TOTAL_BYTES / 2 and each passes the encoder's own
+        // per-pixmap cap, but together they exceed what one property may
+        // carry. (Two halves alone sum to exactly the cap, which is allowed.)
+        let half = vec![0u8; MAX_PIXMAP_TOTAL_BYTES / 2];
+        let pixmaps = vec![
+            (2048, 1024, half.clone()),
+            (2048, 1024, half),
+            (1, 1, vec![0; 4]),
+        ];
+        assert_eq!(pixmap_url(&pixmap_variant(pixmaps)), None);
+    }
+
+    /// Malformed ARGB data — short, long, zero or negative dimensions, or
+    /// dimensions whose pixel count overflows — never panics and never
+    /// yields a URL. A malformed sibling does not sink a well-formed one.
+    #[test]
+    fn malformed_argb_is_skipped_without_panicking() {
+        let short = pixmap_variant(vec![(16, 16, vec![0; 4])]);
+        assert_eq!(pixmap_url(&short), None, "short ARGB");
+
+        let long = pixmap_variant(vec![(2, 2, vec![0; 17])]);
+        assert_eq!(pixmap_url(&long), None, "trailing ARGB bytes");
+
+        let zero = pixmap_variant(vec![(0, 4, Vec::new()), (4, 0, Vec::new())]);
+        assert_eq!(pixmap_url(&zero), None, "zero dimensions");
+
+        let negative = pixmap_variant(vec![(-1, 4, Vec::new()), (4, -1, Vec::new())]);
+        assert_eq!(pixmap_url(&negative), None, "negative dimensions");
+
+        let overflow = pixmap_variant(vec![(i32::MAX, i32::MAX, Vec::new())]);
+        assert_eq!(pixmap_url(&overflow), None, "overflowing dimensions");
+
+        let mixed = pixmap_variant(vec![
+            (i32::MAX, i32::MAX, Vec::new()),
+            (16, 16, vec![0; 4]),
+            (2, 2, vec![0xff; 16]),
+        ]);
+        assert!(
+            pixmap_url(&mixed).is_some(),
+            "the well-formed pixmap survives its malformed siblings"
+        );
+    }
+
+    /// A pixmap past the encoder's dimension cap is filtered there, not
+    /// encoded whole: the tray layer forwards it and the encoder refuses it.
+    #[test]
+    fn an_oversized_pixmap_is_not_encoded_whole() {
+        let wide = pixmap_variant(vec![(
+            crate::icon::MAX_PIXMAP_DIM + 1,
+            1,
+            vec![0; (crate::icon::MAX_PIXMAP_DIM + 1) as usize * 4],
+        )]);
+        assert_eq!(pixmap_url(&wide), None);
+    }
+
+    fn menu_node(id: i32, label: &str, children: Vec<zbus::OwnedVariant>) -> zbus::OwnedVariant {
+        menu_node_visible(id, label, true, children)
+    }
+
+    fn menu_node_visible(
+        id: i32,
+        label: &str,
+        visible: bool,
+        children: Vec<zbus::OwnedVariant>,
+    ) -> zbus::OwnedVariant {
+        let mut props: HashMap<String, zbus::OwnedVariant> = HashMap::new();
+        props.insert(
+            "label".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(label.to_owned())).expect("label"),
+        );
+        props.insert(
+            "visible".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(visible)).expect("visible"),
+        );
+        zbus::OwnedVariant::try_from(zbus::Variant::from((id, props, children))).expect("menu node")
+    }
+
+    /// Rebuilding a menu from a fresh layout keeps the application's ids:
+    /// they are the identity a click is routed by, so a rebuilt menu must
+    /// carry the same ids for the same rows. An icon change is that rebuild:
+    /// the icon is re-resolved, the ids are not reassigned.
+    #[test]
+    fn menu_item_ids_survive_a_rebuild() {
+        let children = vec![
+            menu_node(7, "Open", vec![menu_node(8, "Copy", Vec::new())]),
+            menu_node(9, "Quit", Vec::new()),
+        ];
+
+        let first = menu_items_from(&children);
+        let second = menu_items_from(&children);
+
+        fn ids_of(items: &[viewport_ipc::event::TrayMenuItem]) -> Vec<i32> {
+            items
+                .iter()
+                .flat_map(|item| {
+                    let mut ids = vec![item.id];
+                    ids.extend(ids_of(&item.children));
+                    ids
+                })
+                .collect()
+        }
+
+        assert_eq!(ids_of(&first), vec![7, 8, 9]);
+        assert_eq!(ids_of(&second), vec![7, 8, 9], "a rebuild keeps its ids");
+    }
+
+    /// An invisible row is not shown and does not pass its children through,
+    /// but it is still charged against the menu budget: a tree of hidden
+    /// rows must not be able to hide unbounded work from the cap.
+    #[test]
+    fn invisible_menu_rows_still_count_against_the_budget() {
+        // 600 invisible rows followed by a visible one: the cap is 512, so
+        // the budget is spent hiding rows and the visible tail is never
+        // reached. Charged before the visibility check, a hidden row costs
+        // the same as a shown one; charged after, as this used to be, the
+        // tail would survive and this test would fail.
+        let mut children: Vec<_> = (0..600)
+            .map(|n| menu_node_visible(1000 + n, "hidden", false, Vec::new()))
+            .collect();
+        children.push(menu_node(2000, "tail", Vec::new()));
+
+        let items = menu_items_from(&children);
+        assert!(
+            items.is_empty(),
+            "the visible tail behind 600 hidden rows must be cut off by the budget"
+        );
+
+        // And a hidden row's children do not leak through it.
+        let hidden: Vec<_> = (0..600)
+            .map(|n| menu_node_visible(1000 + n, "hidden", false, Vec::new()))
+            .collect();
+        let children = vec![menu_node(1, "parent", hidden)];
+        let items = menu_items_from(&children);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 1);
+        assert!(
+            items[0].children.is_empty(),
+            "invisible children are not shown"
+        );
+    }
+
+    /// Depth past the cap yields no rows rather than unbounded recursion.
+    #[test]
+    fn a_menu_deeper_than_the_cap_is_cut_off() {
+        fn nested(depth: usize) -> zbus::OwnedVariant {
+            if depth == 0 {
+                menu_node(1, "leaf", Vec::new())
+            } else {
+                menu_node(1, "level", vec![nested(depth - 1)])
+            }
+        }
+        let children = vec![nested(40)];
+
+        let items = menu_items_from(&children);
+        fn depth_of(items: &[viewport_ipc::event::TrayMenuItem]) -> usize {
+            items
+                .iter()
+                .map(|item| 1 + depth_of(&item.children))
+                .max()
+                .unwrap_or(0)
+        }
+        assert!(depth_of(&items) <= 16, "depth {}", depth_of(&items));
+    }
+
+    /// Malformed menu nodes are charged against the budget too: a layout
+    /// holding more junk than the row cap, followed by one well-formed
+    /// row, yields nothing — the junk cannot be walked for free to reach
+    /// the tail.
+    #[test]
+    fn malformed_menu_rows_still_count_against_the_budget() {
+        let junk =
+            zbus::OwnedVariant::try_from(zbus::Variant::from(1u32)).expect("a malformed node");
+        let mut children: Vec<_> = (0..600).map(|_| junk.clone()).collect();
+        children.push(menu_node(2000, "tail", Vec::new()));
+
+        let items = menu_items_from(&children);
+        assert!(
+            items.is_empty(),
+            "600 malformed rows must spend the 512-row budget before the tail"
+        );
+    }
+
+    /// Re-inserting an icon under the same cache key replaces it: the
+    /// byte total tracks the live values, not every value ever inserted,
+    /// so a refreshed icon cannot evict the whole cache by double-count.
+    #[test]
+    fn replacing_a_cached_icon_does_not_double_count_its_bytes() {
+        let key = (std::path::PathBuf::from("/icons/a.png"), 4u64, 0u128);
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        cache_icon(&mut icons, &mut bytes, key.clone(), "aaaa".to_owned());
+        assert_eq!(bytes, 4);
+        cache_icon(&mut icons, &mut bytes, key, "bbbbbb".to_owned());
+        assert_eq!(icons.len(), 1);
+        assert_eq!(bytes, 6, "the replaced value's bytes, not 4 + 6");
+        assert_eq!(icons.values().next().map(String::as_str), Some("bbbbbb"));
+    }
+
+    /// Changing an item's icon (a status flip, a refresh) rebuilds its
+    /// menu from a fresh layout: the new layout's ids are carried, the
+    /// old layout's are gone, and an unchanged layout through the same
+    /// rebuild keeps stable ids. Menu ids are the application's own, so
+    /// the tray must neither invent nor reshuffle them.
+    #[test]
+    fn an_icon_change_rebuilds_the_menu_with_the_new_layouts_ids() {
+        let before = vec![
+            menu_node(7, "Open", Vec::new()),
+            menu_node(9, "Quit", Vec::new()),
+        ];
+        let after = vec![
+            menu_node(11, "Resume", Vec::new()),
+            menu_node(9, "Quit", Vec::new()),
+            menu_node(12, "Settings", vec![menu_node(13, "Audio", Vec::new())]),
+        ];
+
+        let first = menu_items_from(&before);
+        let rebuilt = menu_items_from(&after);
+        let unchanged = menu_items_from(&after);
+
+        fn ids_of(items: &[viewport_ipc::event::TrayMenuItem]) -> Vec<i32> {
+            items
+                .iter()
+                .flat_map(|item| {
+                    let mut ids = vec![item.id];
+                    ids.extend(ids_of(&item.children));
+                    ids
+                })
+                .collect()
+        }
+
+        assert_eq!(ids_of(&first), vec![7, 9]);
+        assert_eq!(
+            ids_of(&rebuilt),
+            vec![11, 9, 12, 13],
+            "the rebuild carries the new layout's ids, in order"
+        );
+        assert_eq!(
+            ids_of(&unchanged),
+            ids_of(&rebuilt),
+            "an unchanged layout rebuilds with stable ids"
+        );
     }
 }

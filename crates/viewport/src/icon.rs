@@ -587,7 +587,7 @@ const OVERSAMPLE: u32 = 4;
 /// the bar can draw rather than by what the application felt like sending.
 /// Upper bounds for D-Bus tray pixmaps so a peer cannot force multi-hundred-MB
 /// allocations or synchronous downscale stalls on the tray worker.
-const MAX_PIXMAP_DIM: i32 = 2048;
+pub(crate) const MAX_PIXMAP_DIM: i32 = 2048;
 const MAX_PIXMAP_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn pixmap_url(pixmaps: &[Pixmap], want: u32) -> Option<String> {
