@@ -625,8 +625,18 @@ writing over the desktop's arrangement the first time one of its windows moves.
 Each file is written through a temporary file named for the process doing the
 write and renamed into place, so a compositor that dies mid-write leaves the
 previous layout intact rather than half of a new one, and two instances cannot
-remove each other's staged file between that write and its rename. Its contents
-are the shell's own format: the compositor stores and returns the blob without
+remove each other's staged file between that write and its rename.
+
+The layout a save replaces is moved aside to the `.bak` beside that file first,
+one generation deep, because a document can be complete and still describe
+nothing: a page that lost track of its windows writes
+`{"version":1,"workspaces":{}}`, that parses, and no amount of shape checking
+here can tell it from a desktop the user emptied on purpose. The backup is the
+recourse, and it is also what loads when the primary is not a layout at all —
+cut off by a crash, half edited by hand, replaced with something that is not a
+file — or is missing after a crash between the two renames. Deleting both files
+is how a desktop starts empty. Its contents are the shell's own format: the
+compositor stores and returns the blob without
 interpreting it, because the layout model belongs to the shell and the
 compositor should not gain an opinion about workspaces just to store them. It
 does insist the blob be a complete JSON object, which is the one thing every

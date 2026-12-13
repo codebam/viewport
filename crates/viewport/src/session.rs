@@ -8,12 +8,20 @@
 // hands the text back unread.
 //
 // Unread, but not unchecked. The layout model belongs to the shell, so
+// Unread, but not unchecked. The layout model belongs to the shell, so
 // nothing here parses it into its parts, but the shape the restore path reads
 // off the top level — a `version` of 1 and a `workspaces` object — is the one
 // thing every version of that format has in common and the one thing a
 // half-finished write or a page that never built a layout cannot fake.
 // [`check_layout`] is the boundary: a blob that is not one is never written
 // over a good layout and is never handed back as one.
+//
+// A complete document can still be the wrong one: a page that lost track of
+// its windows saves a layout with nothing in it, and that parses. So the
+// layout a save replaces is also moved aside as the `.bak` beside it, one
+// generation deep, and [`load_at`] falls back to it when the primary is not
+// there or is not a layout — the last good arrangement is then recoverable
+// even though nothing here could tell that the replacement was empty.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -216,6 +224,17 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The name the layout a save is replacing is kept under, beside the primary.
+///
+/// One generation, not a history: the point is not to browse back through
+/// sessions but to have the layout that was working this morning still on
+/// disk after a save that was complete and wrong.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
 /// Save the layout for `display`, or say why it was not written.
 ///
 /// The reason goes back to the caller as well as to the log: `session.save`
@@ -378,14 +397,25 @@ fn save_at(path: &Path, state: &str) -> std::io::Result<()> {
 /// Stage `fill`'s output at a temp name and rename it into place, cleaning the
 /// temp up on any failure so a half-layout is never left in the state
 /// directory for the next save to wonder about.
+///
+/// The layout being replaced is moved to [`backup_path`] first, and only once
+/// the new one has been written out in full. A save that fails while staging
+/// therefore still touches nothing, while a save that *succeeds* leaves the
+/// previous layout one rename away from being restored — which is the only
+/// recourse there is when the new blob is a complete document describing an
+/// empty desktop.
 fn publish(
     path: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let (temp, file) = create_stage(path)?;
-    let staged = write_durable(&temp, file, fill).and_then(|()| std::fs::rename(&temp, path));
+    let staged = write_durable(&temp, file, fill)
+        .and_then(|()| keep_previous(path))
+        .and_then(|()| std::fs::rename(&temp, path));
     if staged.is_err() {
         let _ = std::fs::remove_file(&temp);
+    } else {
+        sync_parent(path);
     }
     staged
 }
@@ -415,6 +445,38 @@ fn create_stage(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
         // The fixed name's error is the one worth reporting: it is the name
         // the next save will reach for first too.
         Err(_) => Err(occupied),
+    }
+}
+
+/// Move the layout at `path` aside to [`backup_path`], if there is one.
+///
+/// A rename rather than a copy: it is atomic and costs no bytes, and if the
+/// process dies before the replacement lands the only copy on disk is a
+/// complete previous layout under a name [`load_at`] falls back to, rather
+/// than no layout at all.
+///
+/// Anything that is not a regular file is left for the rename below to refuse:
+/// [`save_at`] has already turned away a directory or a symlink here, and a
+/// second opinion in this direction would only move a link's *name* around.
+fn keep_previous(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::rename(path, backup_path(path)),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sync the directory holding `path`, best effort.
+///
+/// ext4 and its kin journal metadata on their own schedule, and the parent's
+/// entry is the part that says a name exists at all — without this a rename
+/// that returned successfully can be undone by a power cut.
+fn sync_parent(path: &Path) {
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
     }
 }
 
@@ -452,14 +514,9 @@ fn write_durable(
     fill(&mut file)?;
     file.sync_all()?;
     drop(file);
-    // And the directory entry too, best effort: ext4 and its kin journal
-    // metadata on their own schedule, and the parent's entry is the part that
-    // says the new layout exists at all.
-    if let Some(dir) = temp.parent() {
-        if let Ok(dir) = std::fs::File::open(dir) {
-            let _ = dir.sync_all();
-        }
-    }
+    // And the directory entry too, so the staged name is on disk before the
+    // rename into place is attempted.
+    sync_parent(temp);
     Ok(())
 }
 
@@ -529,31 +586,72 @@ pub fn load(display: &OsStr) -> String {
 /// Split from [`load`] so the startup read can be exercised against a file the
 /// test made rather than the user's real state directory.
 ///
+/// The primary is read first, and [`backup_path`] second. The fallback is what
+/// makes a save that replaced a good layout with a complete but useless one
+/// survivable: the compositor cannot tell that the new blob describes an empty
+/// desktop — it is a valid document from this format's point of view — but the
+/// document it replaced is still on disk, and a desktop that comes back with
+/// the windows it had a moment ago is the better failure. It also covers the
+/// case the two renames in [`publish`] leave open: a crash between them leaves
+/// no primary at all and a complete backup.
+///
 /// A stored blob that fails [`check_layout`] is ignored rather than returned:
 /// it is not something the shell can restore, and handing it back would make
-/// the compositor's log claim a restore that did not happen. The file is left
-/// where it is, because a corrupt layout is the one piece of evidence for why
-/// the desktop came back empty.
+/// the compositor's log claim a restore that did not happen. The files are left
+/// where they are, because a corrupt layout is the one piece of evidence for
+/// why the desktop came back empty.
 fn load_at(path: &Path) -> String {
+    match stored_at(path) {
+        Stored::Layout(contents) => {
+            tracing::info!("restoring layout from {}", path.display());
+            return contents;
+        }
+        Stored::Missing => tracing::debug!("no saved layout at {}", path.display()),
+        Stored::Unusable(reason) => {
+            tracing::warn!("ignoring the saved layout at {}: {reason}", path.display());
+        }
+    }
+
+    let backup = backup_path(path);
+    match stored_at(&backup) {
+        Stored::Layout(contents) => {
+            tracing::warn!("restoring the previous layout from {}", backup.display());
+            contents
+        }
+        // No backup is not news: a first run has neither file.
+        Stored::Missing => String::new(),
+        Stored::Unusable(reason) => {
+            tracing::warn!(
+                "ignoring the previous layout at {}: {reason}",
+                backup.display()
+            );
+            String::new()
+        }
+    }
+}
+
+/// What is on disk at a session path.
+///
+/// [`Missing`](Stored::Missing) is kept apart from
+/// [`Unusable`](Stored::Unusable) because only the first is the ordinary first
+/// run; the second is a file that exists and cannot be trusted, which is worth
+/// a warning and worth falling back from.
+enum Stored {
+    Layout(String),
+    Missing,
+    Unusable(String),
+}
+
+/// Read `path` and decide whether what is there is a layout, without saying
+/// anything about it: the callers differ on how loud each outcome is.
+fn stored_at(path: &Path) -> Stored {
     match read_bounded(path) {
         Ok(contents) => match check_layout(&contents) {
-            Ok(()) => {
-                tracing::info!("restoring layout from {}", path.display());
-                contents
-            }
-            Err(reason) => {
-                tracing::warn!("ignoring the saved layout at {}: {reason}", path.display());
-                String::new()
-            }
+            Ok(()) => Stored::Layout(contents),
+            Err(reason) => Stored::Unusable(reason),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!("no saved layout at {}", path.display());
-            String::new()
-        }
-        Err(e) => {
-            tracing::warn!("could not read the saved layout at {}: {e}", path.display());
-            String::new()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::Missing,
+        Err(e) => Stored::Unusable(format!("could not read it: {e}")),
     }
 }
 
@@ -1141,9 +1239,16 @@ mod tests {
             "nothing inside the entry in the way is touched"
         );
 
-        // And the staging name used instead is renamed away like any other.
+        // And the staging name used instead is renamed away like any other. The
+        // replaced layout is the one entry the save is meant to leave: it is
+        // kept as the `.bak` beside the primary.
         let session_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let squatter_name = squatter
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let backup_name = backup_path(&path)
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -1157,11 +1262,53 @@ mod tests {
                     .to_string_lossy()
                     .into_owned()
             })
-            .filter(|name| *name != session_name && *name != squatter_name)
+            .filter(|name| *name != session_name && *name != squatter_name && *name != backup_name)
             .collect();
         assert!(
             leftovers.is_empty(),
             "a save must not leave its stage behind: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The layout a save replaces is kept beside it, one generation deep.
+    ///
+    /// This is the recourse for the one failure [`check_layout`] cannot see: a
+    /// blob that is a complete document and describes nothing. The file itself
+    /// is still replaced — an emptied desktop is a real desktop — but the
+    /// arrangement it replaced is no longer gone the moment the rename lands.
+    #[test]
+    fn a_save_keeps_the_layout_it_replaced_as_a_backup() {
+        let dir = scratch("backup-kept");
+        let file = dir.join("session.json");
+        let backup = backup_path(&file);
+
+        save_at(&file, LAYOUT).expect("a first layout");
+        assert!(
+            !backup.exists(),
+            "a first save has no previous layout to keep"
+        );
+
+        let empty = r#"{"version":1,"workspaces":{}}"#;
+        save_at(&file, empty).expect("a save with nothing in it");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the primary"),
+            empty,
+            "the new layout is the one that loads"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("the replaced layout"),
+            LAYOUT,
+            "the layout the save replaced is kept beside it"
+        );
+
+        // One generation, not a history: the third save takes the second one's
+        // place as the backup and the first is gone.
+        save_at(&file, LAYOUT).expect("a third layout");
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("the replaced layout"),
+            empty
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1205,5 +1352,81 @@ mod tests {
             Some(0),
             "a failure after a successful save is reported at once"
         );
+    }
+
+    /// A primary that is no longer a layout — truncated by a crash, half edited
+    /// by hand, not a regular file at all — is not the end of the saved
+    /// arrangement: the generation it replaced is still there and is what comes
+    /// back.
+    #[test]
+    fn an_unusable_primary_falls_back_to_the_previous_layout() {
+        let dir = scratch("fallback");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a real layout");
+        save_at(&file, r#"{"version":1,"workspaces":{}}"#).expect("a second one");
+
+        // The shapes a crash, a hand edit or another process can leave at the
+        // primary path. None of them is a layout.
+        for broken in [&LAYOUT[..LAYOUT.len() / 2], "", "null", "[]", "1"] {
+            std::fs::write(&file, broken).expect("a broken primary");
+            assert_eq!(
+                load_at(&file),
+                LAYOUT,
+                "{broken:?} is not a layout, so the previous one restores"
+            );
+        }
+
+        // And a primary that is not a file: the read refuses it for the same
+        // reason a save does, and the fallback still holds.
+        std::fs::remove_file(&file).expect("clear the way for a directory");
+        std::fs::create_dir(&file).expect("a directory in the file's place");
+        assert_eq!(load_at(&file), LAYOUT, "a directory is not a layout either");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash between the two renames in [`publish`] leaves no primary at all.
+    /// The backup is then the only layout on disk, and it is the one that
+    /// comes back rather than an empty desktop.
+    #[test]
+    fn a_missing_primary_restores_the_previous_layout() {
+        let dir = scratch("missing-primary");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a real layout");
+        save_at(&file, r#"{"version":1,"workspaces":{}}"#).expect("a second one");
+
+        std::fs::remove_file(&file).expect("the crash between the renames");
+        assert_eq!(
+            load_at(&file),
+            LAYOUT,
+            "the backup is the only layout left, so it must be the one restored"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two broken generations is still an empty session rather than a startup
+    /// failure — the rule the primary alone followed before there was a backup.
+    #[test]
+    fn two_broken_generations_read_as_no_saved_layout() {
+        let dir = scratch("both-broken");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a real layout");
+        save_at(&file, r#"{"version":1,"workspaces":{}}"#).expect("a second one");
+
+        std::fs::write(&file, "{\"version\":1,").expect("a half-written primary");
+        std::fs::write(backup_path(&file), "{\"version\":1,").expect("a half-written backup");
+        assert_eq!(load_at(&file), "", "nothing usable is no saved layout");
+
+        // A symlink where the backup should be is not followed, for the same
+        // reason the primary is not: the read is bounded and the target is not
+        // the compositor's to trust.
+        std::fs::remove_file(backup_path(&file)).expect("remove the broken backup");
+        let target = dir.join("managed.json");
+        std::fs::write(&target, LAYOUT).expect("the managed file");
+        std::os::unix::fs::symlink(&target, backup_path(&file)).expect("a managed symlink");
+        assert_eq!(load_at(&file), "", "a symlinked backup is not followed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
