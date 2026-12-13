@@ -13,6 +13,11 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- `VIEWPORT_SHELL_INSPECTOR` now requires exactly `1` to enable the inspector.
+  The check was presence-only, so `0`, empty, or any other value opened
+  Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector
+  on the other engines) — unlike `VIEWPORT_ALLOW_REMOTE_SHELL`, which has
+  always required `1`. The `--inspector` flag is unchanged.
 - A not-responding dialog could be answered only by a user, and only by a
   deliberate click or Escape: it had no lifetime, it is drawn over the windows,
   and it holds the keyboard while it is up — so a user who missed it left it
