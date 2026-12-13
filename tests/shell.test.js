@@ -11256,6 +11256,48 @@ if (mode === 'scrolling') {
     check('a late timer firing after Keep does not bring the question back',
       all(dialog(), 'settings-confirm').length === 0);
 
+    /* Close/reopen inside the window: the unanswered state must survive.
+       closeSettings used to clear the timer and flag, so reopening
+       re-enabled Save with no Keep bar and config.save silently skipped
+       the unconfirmed head while the footer claimed Saved. */
+    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
+    check('a provisional change before close raises the Keep bar',
+      all(dialog(), 'settings-confirm').length === 1);
+    check('and Save is disabled while it is outstanding',
+      dialog().querySelector('.settings-save')?.disabled === true);
+    emit({ type: 'shell.command', command: 'settings', args: [] });
+    check('closing the panel hides it',
+      globalThis.__shell.settingsEl.hidden === true);
+    emit({ type: 'shell.command', command: 'settings', args: [] });
+    check('reopening inside the window restores the Keep bar',
+      all(dialog(), 'settings-confirm').length === 1);
+    check('and Save stays disabled until the question is answered',
+      dialog().querySelector('.settings-save')?.disabled === true);
+    check('and the Save title still names the display question',
+      dialog().querySelector('.settings-save')?.title ===
+        'Answer the display question before saving');
+    /* The mirror kept running while closed: firing it after reopen must
+       retire the bar and re-enable Save (timer survived the close). */
+    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
+    timers.clear();
+    check('the surviving mirror retires the bar on expiry after reopen',
+      all(dialog(), 'settings-confirm').length === 0);
+    check('and re-enables Save once settled',
+      dialog().querySelector('.settings-save')?.disabled === false);
+    /* A change made, closed over, and reopened after its mirror has
+       expired (while closed) must not resurrect a stale bar or a dead Save. */
+    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
+    check('a fresh provisional change asks again before the second close',
+      all(dialog(), 'settings-confirm').length === 1);
+    emit({ type: 'shell.command', command: 'settings', args: [] });
+    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
+    timers.clear();
+    emit({ type: 'shell.command', command: 'settings', args: [] });
+    check('reopening after the mirror expired while closed shows no stale bar',
+      all(dialog(), 'settings-confirm').length === 0);
+    check('and Save is enabled, because the change is settled',
+      dialog().querySelector('.settings-save')?.disabled === false);
+
     global.setTimeout = realTimeout;
     global.clearTimeout = realClearTimeout;
   }
@@ -11312,6 +11354,15 @@ if (mode === 'scrolling') {
     refusedChange?.textContent.includes('no such mode'));
   check('and says it was not applied rather than not saved',
     refusedChange?.textContent.startsWith('Not applied:'));
+  /* The configure was refused, so the compositor armed no revert and
+     nothing is waiting to be confirmed: the Keep bar the click raised
+     must retire with the refusal, or it would outlive the panel's close
+     (closeSettings preserves an outstanding question) and block Save in
+     the next block, whose premise is a panel opening with nothing refused. */
+  check('and the Keep bar retires with the refusal, since nothing was armed',
+    all(dialog(), 'settings-confirm').length === 0);
+  check('and Save is offered again, because there is nothing to confirm',
+    dialog().querySelector('.settings-save')?.disabled === false);
 
   emit({ type: 'error', context: 'config.wallpaper',
     message: 'the wallpaper could not be set' });

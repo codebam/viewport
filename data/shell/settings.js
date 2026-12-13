@@ -184,13 +184,17 @@ function closeSettings() {
      the compositor's deadline is still running and will put the monitors
      back, which is the safe half of the two — closing the panel is not
      somebody saying they can see the screen.
-     The question goes with the panel all the same, because the panel cannot
-     tell whether the deadline has since lapsed, and a Keep button that
-     confirms nothing is worse than no button. Reopening inside the window and
-     wanting to keep the change means setting it again, which is twelve
-     seconds of inconvenience against a screen nobody can read. */
-  settingsClearConfirmTimer();
-  settingsConfirming = false;
+     The question is NOT retired with the panel, though. The compositor's
+     timer is still running whether the panel is drawn or not, so the
+     mirror (`settingsPending`'s 13 s) keeps running too, and reopening
+     inside the window finds the Keep bar and the blocked Save where they
+     were left. Clearing either here would re-enable Save with no bar to
+     answer, and `config.save` silently skips the unconfirmed head
+     (`head_is_unconfirmed` in `apply/config.rs`) while the footer claims
+     Saved — the one lie this panel must never tell. If the mirror lapses
+     while the panel is closed its callback clears the flag without
+     rendering (see `settingsPending`), so a later reopen never resurrects
+     a stale bar. */
   settingsSaved = null;
   settingsSaveError = null;
   settingsEl.replaceChildren();
@@ -408,6 +412,19 @@ function settingsWasSaved(path) {
  * Keep bar, and a refused Arrange left half the desk moved with no word. */
 function settingsRefused(context, message) {
   const request = typeof context === 'string' ? context : '';
+  /* A refused `output.configure` armed no revert in the compositor, so
+     there is nothing left to confirm: retire the Keep question the panel
+     raised when it sent the change, and stop its mirror with it. Without
+     this the bar and the blocked Save would outlive the refusal until the
+     13 s mirror lapsed — and now that `closeSettings` preserves an
+     outstanding question across a close, that stale bar would follow the
+     panel into its next opening and block a Save that has nothing to wait
+     for. A `config.wallpaper` refusal never raised the bar, and a
+     `config.save` refusal must not retire a question it did not settle. */
+  if (request === 'output.configure') {
+    settingsClearConfirmTimer();
+    settingsConfirming = false;
+  }
   settingsSaveError = {
     context: request,
     message: typeof message === 'string' && message !== ''
