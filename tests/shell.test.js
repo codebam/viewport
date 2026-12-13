@@ -10116,6 +10116,91 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
   }
 
+  /* --- a tray menu's submenus, and where the keyboard goes back to -------
+   *
+   * The arrows stop only at what can be chosen and Enter travels the row's
+   * own click handler; what is left is the shape of the menu itself. A
+   * submenu opens in place, so getting back out of one is a key of its own
+   * rather than a wrap round the whole list — and a tray menu is the one
+   * surface here that is opened from the bar, which is where the keyboard
+   * has to land again when it goes.
+   * --------------------------------------------------------------------- */
+  {
+    const menu = () => globalThis.__shell.trayMenuEl;
+    const rows = () => stops(menu());
+    const icon = () =>
+      globalThis.__shell.outputs.get('DP-1').modules.tray.children[0];
+
+    /* The keyboard is the shell's before this menu opens — the compositor
+       naming no window as focused is what that looks like from here — so
+       there is no window for the menu to hand it back to. */
+    emit({ type: 'view.focused', id: 0 });
+    emit({ type: 'tray.update', items: [
+      { id: ':1.9/StatusNotifierItem', title: 'Steam', status: 'active',
+        icon: '', tooltip: '', is_menu: true },
+    ] });
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [
+        { id: 1, label: 'Open', kind: 'standard', enabled: true },
+        { id: 4, label: 'Recent', kind: 'standard', enabled: true, children: [
+          { id: 5, label: 'notes.md', kind: 'standard', enabled: true },
+        ] },
+      ] });
+    check('a tray menu opens with the arrows on its first row',
+      rows().length === 2 && here(rows()) === 0);
+
+    key(menu(), 'ArrowDown');
+    check('an arrow moves the highlight one row at a time', here(rows()) === 1);
+
+    /* Right opens and steps in. Enter on a parent toggles it too — it is the
+       row's own click — but it leaves the keyboard on the parent, which is
+       the wrong place to be when the submenu is what is being read. */
+    key(menu(), 'ArrowRight');
+    check('Right opens the submenu and steps into it',
+      rows().length === 3 && here(rows()) === 2);
+    check('and the row that owns it says it opened',
+      rows()[1].getAttribute('aria-expanded') === 'true');
+
+    key(menu(), 'ArrowLeft');
+    check('Left closes it and steps back out to the row that owns it',
+      rows().length === 2 && here(rows()) === 1);
+    check('and the row that owns it says it closed again',
+      rows()[1].getAttribute('aria-expanded') === 'false');
+
+    /* Left on the first level is not a second way to dismiss the menu: Escape
+       is that, and a surface that also closed on Left could not hold a
+       horizontal control. */
+    key(menu(), 'ArrowLeft');
+    check('Left on the first level leaves the menu standing',
+      menu().hidden === false);
+
+    let before = sent.length;
+    key(menu(), 'Escape');
+    check('Escape takes the menu down', menu().hidden === true);
+    check('and puts the page\'s focus back on the tray icon it came from',
+      icon()._focused === true);
+    check('and, with no window to give the keyboard to, keeps it by asking the shell',
+      sent.slice(before).some((m) => m.type === 'shell.focus'));
+
+    /* The other ending: a row was chosen, so the application is told and the
+       menu goes without a second message saying it did. */
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 1, label: 'Open', kind: 'standard', enabled: true }] });
+    before = sent.length;
+    key(menu(), 'Enter');
+    check('Enter chooses the row and tells the application',
+      sent.slice(before).some((m) => m.type === 'tray.menu.click' &&
+        m.item === 1));
+    check('and does not send a closed event as well',
+      !sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
+    check('and the keyboard is back on the icon for the next press',
+      icon()._focused === true);
+
+    emit({ type: 'tray.update', items: [] });
+    /* Whatever runs after this expects the window it focused to have it. */
+    emit({ type: 'view.focused', id: 90 });
+  }
+
   /* --- the wireless picker --- */
   {
     const dialog = () => globalThis.__shell.networkEl.children[0];

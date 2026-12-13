@@ -397,6 +397,31 @@ function syncTray(output) {
  */
 let trayMenuCoords = null;
 
+/* The tray icon the open menu belongs to, and what had the keyboard before it
+ * took it. Both are for giving the keyboard back where the menu found it —
+ * see closeTrayMenu. Null while no menu is open. */
+let trayMenuOwner = null;
+let trayMenuFocusReturn = null;
+/* Whether the submenu keys have been bound to the page-level menu element.
+ * See trayMenuSubmenuKey. */
+let trayMenuKeysBound = false;
+
+/* Where the tray icon standing for one item id is, or null when the item is
+ * not on any bar — an application that exited with its own menu open. The
+ * menu is opened by a message naming the item, so the icon it belongs to is
+ * found by that id rather than remembered from the click: an item can change
+ * places on the bar between the click and the menu arriving. */
+function trayItemElement(id) {
+  for (const [, output] of outputs) {
+    const container = trayElement(output);
+    if (!container) continue;
+    for (const el of container.children) {
+      if (el._tray?.id === id) return el;
+    }
+  }
+  return null;
+}
+
 function positionTrayMenuAt(x, y, bounds) {
   const width = 240;
   const left = snapI32(Math.max(bounds.left, Math.min(x, bounds.right - width))) ?? 0;
@@ -414,6 +439,14 @@ function showTrayMenu(message) {
     return;
   }
   const reopening = trayMenuOpen === message.id;
+  if (!reopening) {
+    /* Before keyNavOpen, which is what sends the focus request: what had the
+       keyboard when the menu arrived is what gets it back when the menu goes.
+       A menu redrawn in place — a submenu answered with more rows — keeps
+       both, or the redraw would forget the icon it belongs to. */
+    trayMenuOwner = trayItemElement(message.id);
+    trayMenuFocusReturn = focusedId;
+  }
   trayMenuOpen = message.id;
   trayMenuCoords = { x: message.x, y: message.y };
   trayMenuEl.replaceChildren();
@@ -443,9 +476,71 @@ function showTrayMenu(message) {
      and it must not reset the keyboard to the top of a list somebody has
      already steered down. */
   if (!reopening) keyNavOpen('tray-menu');
-  bindKeyNav('tray-menu', trayMenuEl, { dismiss: closeTrayMenu });
+  bindKeyNav('tray-menu', trayMenuEl,
+    { dismiss: () => closeTrayMenu(true, true) });
+  /* Left and Right, for the submenus this draws in place. Bound once on the
+     page-level element, which outlives every menu: a listener per opening
+     would be a handler per opening, and the fifth menu would open its
+     submenu five times. */
+  if (!trayMenuKeysBound) {
+    trayMenuKeysBound = true;
+    trayMenuEl.addEventListener('keydown', trayMenuSubmenuKey);
+  }
 
   setOverlay('tray-menu', trayMenuEl);
+}
+
+/* Left and Right, for the submenus the accordion draws.
+ *
+ * Enter on a row with children already opens and closes it — that is what a
+ * click on that row does, and the keyboard goes through the same handler.
+ * What the keyboard could not do is leave a submenu without wrapping round
+ * the whole list to the row above it, which is a long way back in a menu of
+ * any size. These are the two keys every menu uses for it: Right opens the
+ * submenu under the keyboard and steps into it, Left closes the submenu the
+ * keyboard is inside and steps back out onto its parent. Left on the first
+ * level is a no-op, because taking the whole menu down is Escape's job and a
+ * surface that also closed on Left could not hold a horizontal control.
+ *
+ * The rows are the ones keys.js walks, so a closed submenu's rows are skipped
+ * exactly as they are for the up and down keys. */
+function trayMenuSubmenuKey(e) {
+  if (trayMenuOpen === null) return;
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const row = keyNavRow('tray-menu');
+  if (!row) return;
+
+  if (e.key === 'ArrowRight') {
+    if (!row.classList.contains('parent')) return;
+    /* The same click the pointer would deliver, so the accordion opens by
+       exactly one path. */
+    if (!row.classList.contains('open')) row.click();
+    const rows = keyNavRows(trayMenuEl);
+    const at = rows.indexOf(row);
+    const next = rows[at + 1];
+    /* Its own first child, not merely whatever row is next: a parent whose
+       children are all disabled has nothing to step into, and the row after
+       it is a sibling. */
+    if (next && next._parentRow === row) {
+      keyNavSelect('tray-menu', at + 1);
+    }
+  } else {
+    const parent = row._parentRow ?? null;
+    if (parent === null) {
+      /* Top level: closing an open submenu from its own row, or standing on
+         the first level and leaving the menu alone. */
+      if (row.classList.contains('open')) {
+        row.click();
+        e.preventDefault?.();
+      }
+      return;
+    }
+    if (parent.classList.contains('open')) parent.click();
+    const rows = keyNavRows(trayMenuEl);
+    const at = rows.indexOf(parent);
+    if (at >= 0) keyNavSelect('tray-menu', at);
+  }
+  e.preventDefault?.();
 }
 
 /* The output the click landed on, in layout coordinates, so a menu can be
@@ -559,7 +654,9 @@ function buildTrayMenuRows(list, items, depth) {
         return;
       }
       send({ type: 'tray.menu.click', id: trayMenuOpen, item: item.id });
-      closeTrayMenu(false);
+      /* Chosen, so the application already knows: no closed event, but the
+         keyboard still has to come back from a menu that is going. */
+      closeTrayMenu(false, true);
     });
     list.append(row);
 
@@ -579,16 +676,39 @@ function buildTrayMenuRows(list, items, depth) {
 }
 
 /* Take the menu down. `notify` is false when the application already knows —
- * it was told by the click that chose a row. */
-function closeTrayMenu(notify = true) {
+ * it was told by the click that chose a row.
+ *
+ * `release` says the menu ended because somebody finished with it rather than
+ * because the keyboard went somewhere else. That is the one case where it is
+ * this code's job to hand the keyboard on: `keyNavClose` gives it back to the
+ * window that had it, when that window is still there, and a menu opened from
+ * the bar has no window to go back to — the keyboard is the shell's. So the
+ * icon that opened the menu is where the page's focus goes, and the shell asks
+ * for the keyboard it is already keeping. Neither is sent when the menu was
+ * closed by a window taking focus: that window is where the keyboard belongs,
+ * and a menu that pulled it back would make choosing a window a keystroke
+ * away from choosing the bar again. */
+function closeTrayMenu(notify = true, release = false) {
   if (trayMenuOpen === null) return;
   if (notify) send({ type: 'tray.menu.closed', id: trayMenuOpen });
   trayMenuOpen = null;
   trayMenuCoords = null;
+  const owner = trayMenuOwner;
+  const restore = trayMenuFocusReturn;
+  trayMenuOwner = null;
+  trayMenuFocusReturn = null;
   keyNavClose('tray-menu');
+  /* Back to the bar: the icon, and the keyboard request that keeps the page
+     able to act on the key that lands on it. `keyNavClose` has already given
+     the keyboard to the window that had it, where there still is one. */
+  const backToBar = release && (restore === null || !views.has(restore));
   trayMenuEl.replaceChildren();
   trayMenuEl.hidden = true;
   setOverlay('tray-menu', null);
+  if (backToBar) {
+    send({ type: 'shell.focus' });
+    owner?.focus?.();
+  }
 }
 
 /* An item's input, bound once at build.
