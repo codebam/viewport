@@ -1239,7 +1239,13 @@ impl ViewportState {
     /// the request closes its reply channel, which the portal maps to a failed
     /// reply — the same answer the client would get from a render that could
     /// not read the screen.
-    pub(super) fn drop_pending_screenshots_for(&mut self, output: &Output) {
+    ///
+    /// `pub(crate)` rather than `pub(super)` because the heads leaving the
+    /// desktop live outside this module: the DRM scan, the GPU-gone path and
+    /// the virtual-output removal each take their head out of the space and
+    /// call this, so the portal call is answered then rather than on the next
+    /// housekeeping tick.
+    pub(crate) fn drop_pending_screenshots_for(&mut self, output: &Output) {
         if self.pending_screenshots.is_empty() {
             return;
         }
@@ -2070,5 +2076,287 @@ mod screenshot_encoder_budget_tests {
         // A slot released by a thread that finished lets the next request in.
         drop(slots);
         assert!(EncoderSlot::acquire().is_some());
+    }
+}
+
+/// Which portal screenshot requests a render pass can still serve, and the two
+/// places that give up on the rest.
+///
+/// A request is answered by a render pass for the output it named, and that
+/// pass never runs for a head that has been unplugged or switched off — so a
+/// request left in the queue is a portal call waiting on pixels that are never
+/// coming. Dropping the request closes its reply channel, which the interface
+/// reads as a failure. There are two ways out by design: the housekeeping
+/// sweep (`reap_pending_screenshots`), and the same answer at the moment a
+/// head goes away (`drop_pending_screenshots_for`), so a portal call does not
+/// sit out the tick to learn that the screen it asked for is gone.
+#[cfg(test)]
+mod portal_screenshot_tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    use smithay::utils::Transform;
+
+    /// The state these tests need: an event loop and a display, no compositor
+    /// around them. No control socket, so the harness is constructible
+    /// whatever `TMPDIR` the runner points at (see `harness_state` in
+    /// `state/screencast.rs`).
+    fn harness_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    /// A head as the backend hands one over: named, with a mode, not yet in
+    /// the space. `output_powered` is true for a head no `udev` knows about,
+    /// which is what makes these requests servable.
+    fn head(name: &str) -> Output {
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        output
+    }
+
+    /// A queued request and the channel the interface is waiting on, so a test
+    /// can tell "still waiting" from "answered" (closed, or a reply).
+    fn request(
+        output: Option<&Output>,
+    ) -> (
+        crate::screenshot::PendingScreenshot,
+        async_channel::Receiver<Result<String, String>>,
+    ) {
+        let (reply, answer) = async_channel::bounded(1);
+        (
+            crate::screenshot::PendingScreenshot {
+                output: output.cloned(),
+                window_id: None,
+                reply,
+            },
+            answer,
+        )
+    }
+
+    /// A request for a head that is mapped can still be served, so the sweep
+    /// leaves it — and its portal call — alone.
+    #[test]
+    fn a_request_for_a_mapped_head_survives_the_sweep() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        state.map_output_at(&output, (0, 0));
+
+        let (queued, answer) = request(Some(&output));
+        state.pending_screenshots.push(queued);
+        state.reap_pending_screenshots();
+
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "a mapped, powered head is still drawn, so the request is answerable"
+        );
+        assert!(!answer.is_closed(), "its portal call is still waiting");
+    }
+
+    /// The sweep is the second line of defence: a request whose head has gone
+    /// is dropped rather than left holding a portal call for the session.
+    #[test]
+    fn the_sweep_answers_a_request_whose_head_was_unplugged() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        state.map_output_at(&output, (0, 0));
+        let (queued, answer) = request(Some(&output));
+        state.pending_screenshots.push(queued);
+
+        // What `finish_unplugged` does with the head itself.
+        state.space.unmap_output(&output);
+        state.reap_pending_screenshots();
+
+        assert!(
+            state.pending_screenshots.is_empty(),
+            "nothing will draw that head again"
+        );
+        assert!(
+            matches!(answer.try_recv(), Err(async_channel::TryRecvError::Closed)),
+            "the reply channel is closed, which the interface maps to a failed call"
+        );
+    }
+
+    /// The drop path is the same answer without the wait: the request for the
+    /// head that is going away is answered now, and a request for another head
+    /// is untouched.
+    #[test]
+    fn dropping_for_a_head_answers_it_before_the_sweep() {
+        let mut state = harness_state();
+        let going = head("UNIT-1");
+        let staying = head("UNIT-2");
+        state.map_output_at(&going, (0, 0));
+        state.map_output_at(&staying, (1920, 0));
+
+        let (queued_going, answered) = request(Some(&going));
+        let (queued_staying, untouched) = request(Some(&staying));
+        state.pending_screenshots.push(queued_going);
+        state.pending_screenshots.push(queued_staying);
+
+        state.drop_pending_screenshots_for(&going);
+
+        assert!(
+            matches!(
+                answered.try_recv(),
+                Err(async_channel::TryRecvError::Closed)
+            ),
+            "the portal call for the unplugged head is answered at once, not on the next tick"
+        );
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "the other head's request is not this head's to drop"
+        );
+        assert!(
+            !untouched.is_closed(),
+            "the request waiting on a live head keeps waiting"
+        );
+    }
+
+    /// A request that named no head is served by the first one in the space,
+    /// and by no other: it follows the first head, not a head of its own.
+    #[test]
+    fn a_request_that_named_no_head_follows_the_first_one() {
+        let mut state = harness_state();
+        let first = head("UNIT-1");
+        let second = head("UNIT-2");
+        state.map_output_at(&first, (0, 0));
+        state.map_output_at(&second, (1920, 0));
+        assert_eq!(
+            state.space.outputs().next().map(Output::name).as_deref(),
+            Some("UNIT-1"),
+            "these tests place the heads, so the first one is known"
+        );
+
+        let (queued, answer) = request(None);
+        state.pending_screenshots.push(queued);
+
+        state.reap_pending_screenshots();
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "the first head can serve it, so it is answerable"
+        );
+
+        state.drop_pending_screenshots_for(&second);
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "a request that named no head does not wait on the second one"
+        );
+
+        state.drop_pending_screenshots_for(&first);
+        assert!(
+            state.pending_screenshots.is_empty(),
+            "it waits on the first head, so that head going away answers it"
+        );
+        assert!(answer.is_closed());
+    }
+
+    /// The portal path here has no window arm, so a request that named a
+    /// window can never be served and the sweep must not leave it queued.
+    #[test]
+    fn a_request_for_a_window_is_never_servable() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        state.map_output_at(&output, (0, 0));
+
+        let (reply, answer) = async_channel::bounded(1);
+        state
+            .pending_screenshots
+            .push(crate::screenshot::PendingScreenshot {
+                output: Some(output.clone()),
+                window_id: Some(7),
+                reply,
+            });
+
+        state.reap_pending_screenshots();
+
+        assert!(state.pending_screenshots.is_empty());
+        assert!(
+            answer.is_closed(),
+            "the interface never queues a window request, and this path cannot answer one"
+        );
+    }
+
+    /// The item of `source` whose signature contains `marker`, up to the next
+    /// item at the same level. A source guard rather than a behavioural one:
+    /// the unplug sites are backend-shaped (a DRM device mid-scan, a GPU that
+    /// has just gone) and cannot be driven from a unit test, so what is pinned
+    /// is that each one drops the waiting requests where it takes the head out
+    /// of the space.
+    fn function_body<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} is gone from the source"));
+        let rest = &source[start..];
+        let end = [
+            "\n    fn ",
+            "\n    pub fn ",
+            "\nfn ",
+            "\npub fn ",
+            "\nimpl ",
+            "\nmod ",
+        ]
+        .iter()
+        .filter_map(|next| rest.find(next))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// Every way a head leaves the desktop — a monitor unplugged, a GPU gone,
+    /// a virtual output removed — answers the portal calls waiting on it. The
+    /// housekeeping tick covers each of them a second later; a portal call
+    /// that hangs for a second on a screen that is already gone is what this
+    /// closes, and a path that forgets it is a call that waits out the tick.
+    #[test]
+    fn every_unplug_site_drops_the_heads_waiting_requests() {
+        for (source, marker) in [
+            (include_str!("../udev.rs"), "fn finish_unplugged"),
+            (include_str!("../recovery.rs"), "fn drop_device_outputs"),
+            (include_str!("../headless.rs"), "pub fn remove"),
+        ] {
+            let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+            let body = function_body(source, marker);
+            let unmapped = body.find("space.unmap_output").unwrap_or_else(|| {
+                panic!("{marker} no longer unmaps its head; this guard needs moving")
+            });
+            let dropped = body
+                .find("drop_pending_screenshots_for")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{marker} takes the head out of the space without answering the \
+                     portal calls waiting on it: they wait out the housekeeping tick"
+                    )
+                });
+            assert!(
+                dropped > unmapped,
+                "{marker} must drop the requests after the head leaves the space: a \
+                 request that named no head has to see the head that is left"
+            );
+        }
     }
 }

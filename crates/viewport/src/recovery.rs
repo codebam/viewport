@@ -961,6 +961,11 @@ impl ViewportState {
                 }
             }
             self.space.unmap_output(&output);
+            // The same answer as a monitor unplugged: a portal request for
+            // this head's picture waits on a render pass that will not come,
+            // so it is failed now rather than on the next housekeeping tick.
+            // See `finish_unplugged` in `udev.rs`.
+            self.drop_pending_screenshots_for(&output);
             self.output_removed(&output.name());
             // Whatever named this screen has to stop naming it — see the same
             // handling for an unplugged monitor in `scan_device`.

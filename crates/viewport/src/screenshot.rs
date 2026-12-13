@@ -893,4 +893,171 @@ mod tests {
             b"outside".to_vec()
         );
     }
+
+    /// A header for a call to this interface, from `sender` if one is named.
+    ///
+    /// The bus stamps the real one on when a message arrives; building the
+    /// message here is what lets these tests say who is calling without a bus.
+    /// It leaks so the header can borrow from it for `'static`, as
+    /// `notification.rs`'s tests do.
+    fn header(sender: Option<&str>) -> zbus::message::Header<'static> {
+        let mut builder =
+            zbus::Message::method_call("/org/freedesktop/portal/desktop", "Screenshot");
+        if let Some(sender) = sender {
+            builder = builder.sender(sender);
+        }
+        let message = builder.build(&()).expect("a message to hang a header off");
+        Box::leak(Box::new(message)).header()
+    }
+
+    /// The object as it is served, and the other end of the channel the
+    /// compositor loop reads its requests from.
+    fn interface(
+        frontend: Option<&str>,
+    ) -> (
+        Screenshot,
+        smithay::reexports::calloop::channel::Channel<Message>,
+    ) {
+        let (sender, channel) = smithay::reexports::calloop::channel::channel();
+        let sessions: crate::screencast::portal::Sessions = Default::default();
+        if let Some(frontend) = frontend {
+            sessions
+                .lock()
+                .expect("the frontend table is not poisoned")
+                .frontend_is(frontend);
+        }
+        (Screenshot::new(sender, sessions), channel)
+    }
+
+    fn path(name: &str) -> ObjectPath<'static> {
+        ObjectPath::try_from(name.to_owned()).expect("a well-formed object path")
+    }
+
+    /// Call the D-Bus method the way zbus would, on this thread.
+    fn call(
+        interface: &Screenshot,
+        sender: Option<&str>,
+        options: HashMap<String, OwnedVariant>,
+    ) -> (u32, HashMap<String, OwnedVariant>) {
+        crate::dbus::sync::block_on(interface.screenshot(
+            path("/org/freedesktop/portal/desktop"),
+            path("/org/freedesktop/portal/desktop/session/1_1/app"),
+            "app",
+            "",
+            options,
+            header(sender),
+        ))
+    }
+
+    /// The compositor end: take the queued request, and answer it — or, with
+    /// `None`, drop it unanswered, which is what a request dropped because its
+    /// output went away does.
+    fn compositor(
+        channel: smithay::reexports::calloop::channel::Channel<Message>,
+        answer: Option<Result<String, String>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let Message::Capture { reply, .. } =
+                channel.recv().expect("the interface queues a capture");
+            if let Some(answer) = answer {
+                let _ = reply.try_send(answer);
+            }
+        })
+    }
+
+    /// Nothing on the session bus but the portal frontend may ask this
+    /// compositor for a screen — and a call that is refused must not reach the
+    /// compositor loop, even as a request it would then have to answer.
+    #[test]
+    fn a_call_from_anyone_but_the_frontend_is_refused_without_asking_the_compositor() {
+        let options = || HashMap::new();
+        for frontend in [Some(":1.42"), None] {
+            for sender in [Some(":1.9"), None] {
+                if frontend == sender {
+                    continue;
+                }
+                let (interface, channel) = interface(frontend);
+                let (code, results) = call(&interface, sender, options());
+                assert_eq!(
+                    code, RESPONSE_CANCELLED,
+                    "a call from {sender:?} with the frontend at {frontend:?} is refused"
+                );
+                assert!(results.is_empty(), "a refusal carries no result");
+                assert!(
+                    channel.try_recv().is_err(),
+                    "a refused call never becomes a request to answer"
+                );
+            }
+        }
+    }
+
+    /// The picker this method cannot show is refused at the interface too: it
+    /// is the caller's request for something else, not a capture of an output
+    /// that happens to be there.
+    #[test]
+    fn an_interactive_call_is_failed_without_asking_the_compositor() {
+        let (interface, channel) = interface(Some(":1.42"));
+        let (code, results) = call(
+            &interface,
+            Some(":1.42"),
+            options(&[("interactive", OwnedVariant::from(true))]),
+        );
+        assert_eq!(code, RESPONSE_FAILED);
+        assert!(results.is_empty());
+        assert!(channel.try_recv().is_err());
+    }
+
+    /// The ordinary call: the compositor captures the screen and answers with
+    /// the file it wrote, which the interface passes back as `uri`.
+    #[test]
+    fn a_served_capture_is_a_success_carrying_the_uri() {
+        let (interface, channel) = interface(Some(":1.42"));
+        let uri = "file:///run/user/1000/viewport-screenshots/shot.png".to_owned();
+        let answered = compositor(channel, Some(Ok(uri.clone())));
+
+        let (code, results) = call(&interface, Some(":1.42"), HashMap::new());
+        answered.join().expect("the compositor side answered");
+
+        assert_eq!(code, RESPONSE_SUCCESS);
+        let returned = results
+            .get("uri")
+            .and_then(|value| <&str>::try_from(value).ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(returned, uri);
+    }
+
+    /// A request that is dropped before it is answered — an output unplugged
+    /// between the ask and its render pass is the case in the compositor —
+    /// closes the reply channel, and the caller is told the capture failed
+    /// rather than left waiting on a call that will never return.
+    #[test]
+    fn a_dropped_capture_is_a_failure_and_not_a_hang() {
+        let (interface, channel) = interface(Some(":1.42"));
+        let dropped = compositor(channel, None);
+
+        let (code, results) = call(&interface, Some(":1.42"), HashMap::new());
+        dropped.join().expect("the compositor side ran");
+
+        assert_eq!(code, RESPONSE_FAILED);
+        assert!(results.is_empty());
+    }
+
+    /// An error the compositor reports reads as a cancellation on the wire.
+    /// This is the interface's existing mapping, pinned so that a change to
+    /// either outcome is deliberate rather than accidental.
+    #[test]
+    fn a_capture_the_compositor_could_not_take_is_a_cancellation() {
+        let (interface, channel) = interface(Some(":1.42"));
+        let refused = compositor(
+            channel,
+            Some(Err("could not write screenshot file".to_owned())),
+        );
+
+        let (code, results) = call(&interface, Some(":1.42"), HashMap::new());
+        refused.join().expect("the compositor side answered");
+
+        assert_eq!(code, RESPONSE_CANCELLED);
+        assert!(results.is_empty());
+    }
 }
