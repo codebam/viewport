@@ -38,6 +38,7 @@
 // taking the compositor with it, and the compositor can restart it without
 // restarting itself.
 
+use std::ffi::OsStr;
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
@@ -147,6 +148,38 @@ fn load_failure_action(
     }
 }
 
+/// Read one of the boolean switches this process is configured by.
+///
+/// Unset is off, and `0` is off; any other value is on. That is not a
+/// general-purpose truthiness rule but WebKit's own, followed exactly on
+/// purpose: `WEBKIT_DISABLE_DMABUF_RENDERER` is decided by
+/// `g_strcmp0(value, "0")` in
+/// `Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.cpp`, so `=0` leaves
+/// the DMA-BUF renderer *enabled* while `=false` (or an empty value) leaves
+/// it off.
+///
+/// Read by presence, as this used to be, `=0` made a shell started with the
+/// renderer explicitly enabled believe it had already been restarted without
+/// it, so it skipped the exit-87 retry — the remedy itself — and spent
+/// `DEGRADED_RELOAD_LIMIT` slow reloads before giving up with
+/// `DEGRADED_EXHAUSTED`. Agreeing with WebKit in both directions is what
+/// keeps the decision honest: claiming "not degraded" where WebKit has the
+/// renderer off would exit 87 forever, and claiming "degraded" where WebKit
+/// has it on is the dead end this fixes.
+///
+/// `VIEWPORT_SHELL_TRANSPARENT` is read the same way, which is also how the
+/// compositor reads its own `0`-means-off switches (`state.rs`). The
+/// compositor sets both to `1`.
+fn env_flag(name: &str) -> bool {
+    flag_value(std::env::var_os(name).as_deref())
+}
+
+/// The value half of [`env_flag`], split out so it can be tested without
+/// mutating this process's environment.
+fn flag_value(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| value != OsStr::new("0"))
+}
+
 fn main() -> Result<()> {
     init_tracing();
 
@@ -221,7 +254,7 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     // flash is traded for the desktop being briefly see-through while the page
     // loads, which is the right way round: one is a bug and the other is what
     // was asked for.
-    let behind = std::env::var_os("VIEWPORT_SHELL_TRANSPARENT").is_some();
+    let behind = env_flag("VIEWPORT_SHELL_TRANSPARENT");
     view.set_background_color(if behind {
         &gtk::gdk::RGBA::TRANSPARENT
     } else {
@@ -295,7 +328,7 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     {
         let crashes = std::cell::Cell::new(0u32);
         let degraded_reloads = std::cell::Cell::new(0u32);
-        let degraded = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+        let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
         view.connect_web_process_terminated(move |view, reason| {
             let count = crashes.get() + 1;
             crashes.set(count);
@@ -606,6 +639,22 @@ fn post(view: &webkit6::WebView, json: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_environment_switches_are_read_as_booleans_not_by_presence() {
+        // Unset is off, and `0` is off — the case presence-reading got wrong.
+        assert!(!flag_value(None));
+        assert!(!flag_value(Some(OsStr::new("0"))));
+        // `1` is what the compositor sets on both (`shell_client.rs`).
+        assert!(flag_value(Some(OsStr::new("1"))));
+        // Everything else stays on, `false` and an empty value included,
+        // because that is WebKit's own rule: it compares against `"0"` alone
+        // and disables the DMA-BUF renderer for any other value. Reading
+        // `=false` as off here would exit 87 against a renderer WebKit has
+        // already turned off, and be restarted into the same state forever.
+        assert!(flag_value(Some(OsStr::new("false"))));
+        assert!(flag_value(Some(OsStr::new(""))));
+    }
 
     #[test]
     fn a_failed_shell_load_shows_the_fallback_once() {
