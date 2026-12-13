@@ -13,6 +13,12 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- A tabbed or stacked workspace root could survive forever in a dynamic
+  tiling mode. `shapeOf` compared only direction and children, so when the
+  children already matched the wanted arrangement `arrangeWorkspace` skipped
+  the adopt that resets `layout` to `split` — the root stayed tabbed under
+  master-stack/spiral/bsp/grid. `shapeOf` now includes each split's `layout`,
+  so a mismatch forces the adopt that clears it.
 - `VIEWPORT_SHELL_INSPECTOR` now requires exactly `1` to enable the inspector.
   The check was presence-only, so `0`, empty, or any other value opened
   Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector

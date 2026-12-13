@@ -4582,16 +4582,16 @@ if (mode === 'tiling') {
     /* What each mode makes of them. */
     arrange('master-stack');
     check('master-stack gives the first window one side and stacks the rest',
-      shape() === '(horizontal:210 (vertical:211 212 213))');
+      shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
     arrange('spiral');
     check('spiral halves what is left, turning ninety degrees each time',
-      shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
     arrange('bsp');
     check('bsp makes the same nest, cutting the region in front of it',
-      shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+      shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
     arrange('grid');
     check('grid lays four out as two rows of two',
-      shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+      shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
 
     {
       /* Moving a window through a generated arrangement.
@@ -4615,16 +4615,16 @@ if (mode === 'tiling') {
       move('left');
       check('and three presses carry the last of the stack to the master pane',
         order() === '213,210,211,212'
-        && shape() === '(horizontal:213 (vertical:210 211 212))');
+        && shape() === '(horizontal/split:213 (vertical/split:210 211 212))');
       move('right');
       check('one press back demotes the master again',
         order() === '210,213,211,212'
-        && shape() === '(horizontal:210 (vertical:213 211 212))');
+        && shape() === '(horizontal/split:210 (vertical/split:213 211 212))');
       move('right');
       move('right');
       check('and walking it to the end restores the pinned tree',
         order() === '210,211,212,213'
-        && shape() === '(horizontal:210 (vertical:211 212 213))');
+        && shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
     }
 
     {
@@ -4637,11 +4637,11 @@ if (mode === 'tiling') {
       move('left');
       check('the first window of a spiral frame is not stuck',
         order() === '211,210,212,213'
-        && shape() === '(horizontal:211 (vertical:210 (horizontal:212 213)))');
+        && shape() === '(horizontal/split:211 (vertical/split:210 (horizontal/split:212 213)))');
       move('right');
       check('and moving it back rebuilds the arrangement it came from',
         order() === '210,211,212,213'
-        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
 
       /* And the walk through the nest, which is the same one place per press
          as the other modes: the arrangement changes shape under each press,
@@ -4650,11 +4650,11 @@ if (mode === 'tiling') {
       for (let step = 0; step < 3; step++) move('left');
       check('three presses carry the last window through the spiral to the front',
         order() === '213,210,211,212'
-        && shape() === '(horizontal:213 (vertical:210 (horizontal:211 212)))');
+        && shape() === '(horizontal/split:213 (vertical/split:210 (horizontal/split:211 212)))');
       for (let step = 0; step < 3; step++) move('right');
       check('and walking it back restores the spiral',
         order() === '210,211,212,213'
-        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
     }
 
     {
@@ -4669,28 +4669,28 @@ if (mode === 'tiling') {
       move('left');
       check('and repeated moves keep walking it to the front',
         order() === '212,210,211,213'
-        && shape() === '(horizontal:212 (vertical:210 (horizontal:211 213)))');
+        && shape() === '(horizontal/split:212 (vertical/split:210 (horizontal/split:211 213)))');
       move('right');
       move('right');
       check('and the nest is back as it was pinned',
         order() === '210,211,212,213'
-        && shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
 
       arrange('grid');
       focusOn(213);
       move('left');
       check('a move in the grid walks it one place through reading order',
         order() === '210,211,213,212'
-        && shape() === '(vertical:(horizontal:210 211) (horizontal:213 212))');
+        && shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:213 212))');
       move('left');
       check('across a row boundary too',
         order() === '210,213,211,212'
-        && shape() === '(vertical:(horizontal:210 213) (horizontal:211 212))');
+        && shape() === '(vertical/split:(horizontal/split:210 213) (horizontal/split:211 212))');
       move('right');
       move('right');
       check('and walking it back restores the pinned grid',
         order() === '210,211,212,213'
-        && shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+        && shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
 
       /* The other grid shape the desk can be in: a screen wide enough to hold
          all four in one row. Same order, same walk — the move does not care
@@ -4702,12 +4702,12 @@ if (mode === 'tiling') {
       arrange('manual');
       arrange('grid');
       check('four windows on a 32:9 screen are one row',
-        shape() === '(horizontal:210 211 212 213)');
+        shape() === '(horizontal/split:210 211 212 213)');
       focusOn(213);
       for (let step = 0; step < 3; step++) move('left');
       check('and the same three presses carry it to the front of that row',
         order() === '213,210,211,212'
-        && shape() === '(horizontal:213 210 211 212)');
+        && shape() === '(horizontal/split:213 210 211 212)');
       for (let step = 0; step < 3; step++) move('right');
       area.__rect = measured;
     }
@@ -4722,7 +4722,7 @@ if (mode === 'tiling') {
       move('left');
       check('a move past the front of the arrangement leaves it alone',
         order() === '210,211,212,213'
-        && shape() === '(horizontal:210 (vertical:211 212 213))');
+        && shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
     }
 
     {
@@ -4735,17 +4735,17 @@ if (mode === 'tiling') {
       focusOn(213);
       open(214);
       check('a window opened beside the last of the stack joins the stack',
-        shape() === '(horizontal:210 (vertical:211 212 213 214))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 213 214))');
       emit({ type: 'view.removed', id: 214 });
       check('and closing it takes it back out again',
-        shape() === '(horizontal:210 (vertical:211 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
       focusOn(211);
       open(215);
       check('a window opened mid-stack lands in the middle of it',
-        shape() === '(horizontal:210 (vertical:211 215 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:211 215 212 213))');
       emit({ type: 'view.removed', id: 215 });
       check('and closing that one restores the stack around the gap',
-        shape() === '(horizontal:210 (vertical:211 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
       check('with every window still the one it was', order() === '210,211,212,213');
     }
 
@@ -4758,17 +4758,17 @@ if (mode === 'tiling') {
       focusOn(213);
       open(214);
       check('a fifth window turns the spiral root back across',
-        shape() === '(vertical:210 (horizontal:211 (vertical:212 (horizontal:213 214))))');
+        shape() === '(vertical/split:210 (horizontal/split:211 (vertical/split:212 (horizontal/split:213 214))))');
       emit({ type: 'view.removed', id: 214 });
       check('and closing it turns it back the way it was',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
       focusOn(211);
       open(215);
       check('a window opened in the middle of the spiral is nested there',
-        shape() === '(vertical:210 (horizontal:211 (vertical:215 (horizontal:212 213))))');
+        shape() === '(vertical/split:210 (horizontal/split:211 (vertical/split:215 (horizontal/split:212 213))))');
       emit({ type: 'view.removed', id: 215 });
       check('and closing it restores the nest around the gap',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
       check('with every window still the one it was', order() === '210,211,212,213');
     }
 
@@ -4783,17 +4783,17 @@ if (mode === 'tiling') {
       focusOn(213);
       open(214);
       check('a window joining bsp extends the nest rather than the root',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:212 (vertical:213 214))))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 (vertical/split:213 214))))');
       emit({ type: 'view.removed', id: 214 });
       check('and closing it restores the nest',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
       focusOn(211);
       open(215);
       check('a window opened mid-nest is nested beside the one in focus',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:215 (vertical:212 213))))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:215 (vertical/split:212 213))))');
       emit({ type: 'view.removed', id: 215 });
       check('and closing it restores the nest around the gap',
-        shape() === '(horizontal:210 (vertical:211 (horizontal:212 213)))');
+        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
       check('with every window still the one it was', order() === '210,211,212,213');
     }
 
@@ -4805,17 +4805,17 @@ if (mode === 'tiling') {
       focusOn(213);
       open(214);
       check('a fifth window makes the grid three and two',
-        shape() === '(vertical:(horizontal:210 211 212) (horizontal:213 214))');
+        shape() === '(vertical/split:(horizontal/split:210 211 212) (horizontal/split:213 214))');
       emit({ type: 'view.removed', id: 214 });
       check('and closing it goes back to two rows of two',
-        shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+        shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
       focusOn(211);
       open(215);
       check('a window opened mid-grid fills the row it was opened in',
-        shape() === '(vertical:(horizontal:210 211 215) (horizontal:212 213))');
+        shape() === '(vertical/split:(horizontal/split:210 211 215) (horizontal/split:212 213))');
       emit({ type: 'view.removed', id: 215 });
       check('and closing it leaves no hole behind',
-        shape() === '(vertical:(horizontal:210 211) (horizontal:212 213))');
+        shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
       check('with every window still the one it was', order() === '210,211,212,213');
     }
 
@@ -4833,17 +4833,17 @@ if (mode === 'tiling') {
       focusOn(211);
       open(216);
       check('a window opened from the stack lands beside it, not in the master pane',
-        shape() === '(horizontal:210 (vertical:211 216 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:211 216 212 213))');
       check('and the master is still the window that was there longest',
         globalThis.__shell.dynamicOrderForTest(home())[0] === 210);
       emit({ type: 'view.removed', id: 216 });
       focusOn(210);
       open(216);
       check('opening one from the master puts it first in the stack',
-        shape() === '(horizontal:210 (vertical:216 211 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:216 211 212 213))');
       emit({ type: 'view.removed', id: 216 });
       check('and the arrangement closes back up over it',
-        shape() === '(horizontal:210 (vertical:211 212 213))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
     }
 
     {
@@ -4860,7 +4860,7 @@ if (mode === 'tiling') {
       check('moving the focused window left carries it to the front of the order',
         order() === '213,210,211,212');
       check('and the arrangement hands it the master pane',
-        shape() === '(horizontal:213 (vertical:210 211 212))');
+        shape() === '(horizontal/split:213 (vertical/split:210 211 212))');
 
       /* And the master leaving, which is the other way the pane changes
          hands: the next window in order takes it, with no gap left where the
@@ -4868,11 +4868,11 @@ if (mode === 'tiling') {
       focusOn(213);
       emit({ type: 'view.removed', id: 213 });
       check('closing the master gives the pane to the next window in order',
-        shape() === '(horizontal:210 (vertical:211 212))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212))');
       focusOn(212);
       open(217);
       check('and the arrangement closes back up over the loss',
-        shape() === '(horizontal:210 (vertical:211 212 217))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
     }
 
     {
@@ -4900,7 +4900,43 @@ if (mode === 'tiling') {
         beforeSwitch.split(',').every((id, at) =>
           globalThis.__shell.views.get(Number(id))?.el === elements[at]));
       check('with the last one back where it was pinned',
-        shape() === '(horizontal:210 (vertical:211 212 217))');
+        shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
+    }
+
+    {
+      /* A tabbed or stacked root whose children already match the wanted
+       * arrangement is not an applied arrangement: `shapeOf` used to compare
+       * only dir/children, so `arrangeWorkspace` skipped the adopt that
+       * clears `layout` to 'split', leaving the root tabbed in a dynamic mode
+       * forever. Mutating the live root's `layout` here is the same direct
+       * tree edit the later blocks in this file use (they assign
+       * `home.children`/`home.dir`). The setup needs the root's current
+       * shape to equal the arrangement `arrange('master-stack')` wants, so
+       * that without the fix the adopt is skipped; assert that precondition
+       * against the pre-fix shape (dir/children only) rather than assuming
+       * it. At this point the desk is master-stack
+       * (horizontal/split:210 (vertical/split:211 212 217)). */
+      const rootBefore = home();
+      const dirChildrenOnly = (node) => node.type === 'leaf'
+        ? String(node.id)
+        : `(${node.dir}:${node.children.map(dirChildrenOnly).join(' ')})`;
+      const preFixShape = dirChildrenOnly(rootBefore);
+      check('the tabbed-root fixture starts with the wrong layout on the right tree',
+        rootBefore.layout === 'split'
+        && preFixShape === '(horizontal:210 (vertical:211 212 217))');
+      rootBefore.layout = 'tabbed';
+      check('shapeOf now distinguishes a tabbed root from the applied arrangement',
+        shape() === '(horizontal/tabbed:210 (vertical/split:211 212 217))');
+      /* `layout.mode master-stack` here would be a no-op — it is already the
+       * mode, and the handler only relayouts on a change — so go via spiral
+       * and back, which runs `arrangeWorkspace` on the way into each. */
+      arrange('spiral');
+      arrange('master-stack');
+      check('arranging a tabbed root with matching children clears it to split',
+        home().layout === 'split'
+        && shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
+      check('and keeps every window, in the same order',
+        order() === '210,211,212,217');
     }
 
     /* Back to the desk these cases borrowed. */
