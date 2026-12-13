@@ -426,8 +426,7 @@ mod tests {
         let now = Instant::now();
         // What a client that has not answered produces: every later attempt
         // is refused because the ping Smithay holds is still outstanding.
-        let refused =
-            || anr_waiting_on(Err(PingError::PingAlreadyPending(Serial::from(7))));
+        let refused = || anr_waiting_on(Err(PingError::PingAlreadyPending(Serial::from(7))));
         assert!(refused(), "a refusal is silence, not an answer");
 
         // The ladder, round by round: the shell said "wait", so the flag comes
