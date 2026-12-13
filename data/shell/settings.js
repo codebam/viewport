@@ -346,6 +346,26 @@ function settingsWholeNumberIssue(text) {
   return null;
 }
 
+/* Whether a wallpaper is a CSS value rather than a picture to go and find —
+ * the compositor's own test (`looks_like_css` in
+ * `crates/viewport/src/config.rs`), ported rather than approximated.
+ *
+ * Three shapes: `#…`, the keyword `transparent`, and `name(…)` where the name
+ * is made of ASCII letters, digits, `-` and `_` and the value ends in `)`.
+ * The arguments are not looked at: nested calls, commas and spaces are all
+ * the compositor's business once the name says a constructor. It is the name,
+ * and only the name, that keeps `/home/me/holiday (1)` a path. */
+function settingsLooksLikeCss(value) {
+  if (value.startsWith('#') || value.toLowerCase() === 'transparent') {
+    return true;
+  }
+  if (!value.endsWith(')')) return false;
+  const open = value.indexOf('(');
+  if (open === -1) return false;
+  const name = value.slice(0, open);
+  return name !== '' && /^[A-Za-z0-9_-]+$/.test(name);
+}
+
 /* Why a wallpaper is not one the compositor can be given, or null.
  *
  * The shapes are the compositor's own (`looks_like_css` and `wallpaper_value`
@@ -357,13 +377,16 @@ function settingsWholeNumberIssue(text) {
  * A bare word is refused rather than guessed at, which is the compositor's
  * reading too: `black` is not a colour it accepts and it could equally be a
  * relative path, and there is no telling the two apart. A value with
- * whitespace in it is a path — `holiday (1).png` is a file somebody has. */
+ * whitespace in it is a path — `holiday (1).png` is a file somebody has.
+ *
+ * The CSS half of this is `settingsLooksLikeCss` above, and it has to stay
+ * the compositor's test rather than a reading of it: a narrower one refuses
+ * a nested or vendor-prefixed gradient the desktop is already running and
+ * turns Save off for the whole panel under a message about colour names. */
 function settingsWallpaperIssue(text) {
   const value = String(text ?? '').trim();
   if (value === '') return null;
-  if (value.startsWith('#')) return null;
-  if (value.toLowerCase() === 'transparent') return null;
-  if (/^[a-z][a-z-]*\([^)]*\)$/i.test(value)) return null;
+  if (settingsLooksLikeCss(value)) return null;
   if (value.includes('://')) return null;
   if (value.startsWith('~') || value.includes('/') || value.includes('.')) {
     return null;
