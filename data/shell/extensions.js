@@ -47,6 +47,22 @@ function validShellExtensionId(id) {
   return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
 }
 
+/* Whether a manifest script/style URL may be loaded: the same local-only
+   gate `commands.js` applies to the layout/widget/wallpaper/notification
+   loaders (`extensionScriptUrlAllowed` — `file:` with an empty or loopback
+   authority, plus loopback `http(s):`, credentialed URLs refused). This
+   page can send `session.unlock` and `shell.exec`, so a manifest arriving
+   over IPC must never be able to point the loader at a remote origin; the
+   CSP in index.html is the browser-enforced backstop for the same rule.
+   `commands.js` loads after this file, but the check only runs when a
+   manifest is applied — by then its declaration is in the shared scope.
+   Absent the function (a partial page), fail closed. */
+function shellExtensionAssetUrlAllowed(rawUrl) {
+  return typeof extensionScriptUrlAllowed === 'function'
+    ? extensionScriptUrlAllowed(rawUrl)
+    : false;
+}
+
 function freezeClone(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
@@ -493,6 +509,26 @@ function applyShellExtensions(entries, changedIds = [], removedIds = []) {
         || !VALID_SHELL_EXTENSION_SLOTS.has(entry.slot)
         || typeof entry.script !== 'string' || !entry.script) {
       continue;
+    }
+    /* The compositor resolves manifests to local file:// URLs, but this page
+       is the last boundary before script execution — a remote or
+       credentialed asset URL is refused here, recorded as an error for that
+       extension, and never reaches <head>. A rejected script leaves no
+       manifest behind (so reload/removal state stays honest); a rejected
+       style alone keeps the script, which the CSP would still block. */
+    if (!shellExtensionAssetUrlAllowed(entry.script)) {
+      shellExtensionStatus.set(entry.id, {
+        status: 'error',
+        error: `extension script URL is not local: ${entry.script}`,
+        revision: entry.revision,
+      });
+      console.error(`shell extension ${entry.id}: script URL is not local: ${entry.script}`);
+      continue;
+    }
+    if (entry.style !== undefined && entry.style !== null && entry.style !== ''
+        && !shellExtensionAssetUrlAllowed(entry.style)) {
+      console.error(`shell extension ${entry.id}: style URL is not local: ${entry.style}`);
+      entry = { ...entry, style: null };
     }
     incoming.set(entry.id, entry);
   }
