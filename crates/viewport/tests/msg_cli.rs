@@ -224,6 +224,104 @@ fn json_reports_a_refusal_as_one_object_and_a_failure() {
             .is_some_and(|message| message.contains("output.hdr: no such output")),
         "{printed}"
     );
+    assert_eq!(
+        printed["events"].as_array().map(Vec::len),
+        Some(0),
+        "a refusal that collected nothing still names an empty events: {printed}"
+    );
+}
+
+/// A usage mistake is a failure the caller typed, and `--json` promises one
+/// object for that too: still exit 2, so it reads as the mistake it is, but
+/// stdout parses as the one object either way.
+#[test]
+fn json_reports_a_usage_mistake_as_one_object() {
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args(["msg", "--json", "-t", "view.focus"])
+        .output()
+        .expect("could not run viewport msg");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).is_empty(),
+        "--json keeps prose off both streams: {}",
+        stderr(&output)
+    );
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert_eq!(printed["sent"], "view.focus", "{printed}");
+    assert!(
+        printed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("missing field `id`")),
+        "{printed}"
+    );
+    assert_eq!(
+        printed["events"].as_array().map(Vec::len),
+        Some(0),
+        "{printed}"
+    );
+
+    // No type was ever named, so there is nothing to name: `sent` is null
+    // and the object is still the one thing on stdout.
+    let unnamed = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args(["msg", "--json"])
+        .output()
+        .expect("could not run viewport msg");
+    assert_eq!(unnamed.status.code(), Some(2), "{}", stderr(&unnamed));
+    let printed = one_object(&unnamed);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert!(printed["sent"].is_null(), "{printed}");
+}
+
+/// `view.query` can collect some of its answer and then be refused, and the
+/// events that already arrived are part of that answer: the error object
+/// carries them rather than reporting only that the rest failed.
+#[test]
+fn json_keeps_the_events_a_failed_query_already_collected() {
+    use std::io::Write as _;
+    let path = format!("/tmp/viewport-json-{}-partial.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let accepting = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("a client");
+        let mut reader = BufReader::new(stream.try_clone().expect("a clone"));
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = (&stream).write_all(b"{\"type\":\"config\",\"layout\":\"tiling\"}\n");
+            let _ = (&stream).write_all(
+                b"{\"type\":\"error\",\"context\":\"view.query\",\"message\":\"boom after partial\"}\n",
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_viewport"))
+        .args(["msg", "--socket", &path, "-t", "view.query", "--json"])
+        .output()
+        .expect("could not run viewport msg");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    let printed = one_object(&output);
+    assert_eq!(printed["type"], "error", "{printed}");
+    assert_eq!(printed["sent"], "view.query", "{printed}");
+    assert!(
+        printed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("boom after partial")),
+        "{printed}"
+    );
+    let events = printed["events"].as_array().expect("an events array");
+    assert_eq!(events.len(), 1, "{printed}");
+    assert_eq!(events[0]["type"], "config", "{printed}");
+
+    let _ = accepting.join();
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The failure that never reaches a compositor is still one object: a script
