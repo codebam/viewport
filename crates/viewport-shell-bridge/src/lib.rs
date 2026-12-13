@@ -26,7 +26,7 @@ pub mod queue;
 mod startup;
 
 pub use guard::{DocumentGuard, FrameGuard, LoadGate};
-pub use queue::{EventQueue, DEFAULT_QUEUE_LIMIT};
+pub use queue::{EventQueue, DEFAULT_QUEUE_BYTES, DEFAULT_QUEUE_LIMIT};
 pub use startup::{extra_args_env, init_tracing, private_dir, random_hex, PrivateDir};
 
 use std::collections::VecDeque;
