@@ -814,6 +814,17 @@ function settingsWallpaper() {
   const validate = () => settingsMarkInvalid(input, notice,
     settingsWallpaperIssue(input.value));
 
+  /* The value the compositor is believed to have: what the box was drawn
+     with, and then whatever was last sent from it. One edit leaves the box
+     once — the browser fires `change` and then `blur` when a click takes the
+     caret away, and both commit here. Enter alone was not enough: clicking
+     Save takes the caret out of the box before the click lands, so a typed
+     path was never committed and Save wrote the wallpaper the compositor
+     already had, the panel redrawing over the path as it answered. Escape
+     puts the box back and resets this, so retyping a value that was backed
+     out of still goes out, since the compositor never saw it. */
+  let lastSent = typeof shellConfig.wallpaper === 'string'
+    ? shellConfig.wallpaper.trim() : '';
   const commit = () => {
     const problem = settingsWallpaperIssue(input.value);
     settingsMarkInvalid(input, notice, problem);
@@ -823,9 +834,18 @@ function settingsWallpaper() {
     if (problem !== null) return;
     /* The empty string is a real value here and means "take it away", which is
        the only way back to the shell's own gradient. */
-    send({ type: 'config.wallpaper', path: String(input.value ?? '').trim() });
+    const next = String(input.value ?? '').trim();
+    /* An untouched box is not an edit. Without this every blur would name the
+       wallpaper the compositor just resolved — a `file://` URL sent straight
+       back — and the config it answers with rebuilds the panel under the
+       hand of somebody who was only tabbing through it. */
+    if (next === lastSent) return;
+    lastSent = next;
+    send({ type: 'config.wallpaper', path: next });
   };
   input.addEventListener('input', validate);
+  input.addEventListener('change', commit);
+  input.addEventListener('blur', commit);
   input.addEventListener('keydown', (e) => {
     if (isRepeatKeydown(e)) return;
     if (isKeyChord(e, 'Enter')) {
@@ -837,6 +857,7 @@ function settingsWallpaper() {
       e.stopPropagation?.();
       input.value = typeof shellConfig.wallpaper === 'string'
         ? shellConfig.wallpaper : '';
+      lastSent = String(input.value).trim();
       settingsMarkInvalid(input, notice, null);
     }
   });
