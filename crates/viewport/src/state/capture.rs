@@ -929,7 +929,13 @@ impl ViewportState {
                             // `reserve_screenshot_path`.
                             match crate::screenshot::write_screenshot_file(&path, &png_bytes) {
                                 Ok(()) => {
-                                    let uri = format!("file://{}", path.display());
+                                    // A URI, escaped: the runtime directory
+                                    // may hold a space, `#`, `%` or a byte
+                                    // that is not UTF-8, and `display()`
+                                    // pasted in raw made the file unopenable
+                                    // while the reply still said success. See
+                                    // `screenshot_uri`.
+                                    let uri = crate::screenshot::screenshot_uri(&path);
                                     let _ = reply.try_send(Ok(uri));
                                 }
                                 Err(e) => {
