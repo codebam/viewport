@@ -958,6 +958,48 @@ if (sessionTest) {
     record?.x === 111 && record?.y === 222 &&
     record?.width === 333 && record?.height === 444);
 
+  /* Two saved places for the same application are two places. The first window
+     back takes the first of them in file order, the second the second — each
+     slot is claimed once, so a restart cannot put two windows in one place or
+     leave the second slot to be filled by whichever window starts next. */
+  globalThis.__shell.views.clear();
+  emit({ type: 'session.restore', state: JSON.stringify({
+    version: 1, layout: mode, workspaces: {}, outputs: {},
+    floating: [
+      { app: 'pavucontrol', workspace: 4,
+        x: 10, y: 20, width: 300, height: 200 },
+      { app: 'pavucontrol', workspace: 4,
+        x: 500, y: 300, width: 320, height: 210 },
+    ],
+  }) });
+  open(30, 'pavucontrol');
+  open(31, 'pavucontrol');
+  const firstSlot = globalThis.__shell.floatingForTest(30);
+  const secondSlot = globalThis.__shell.floatingForTest(31);
+  check('duplicate saved slots are each claimed once, in file order',
+    firstSlot?.x === 10 && firstSlot?.y === 20 &&
+    secondSlot?.x === 500 && secondSlot?.y === 300);
+
+  /* A saved id is not an identity. Slots are matched on application only, so a
+     stale id in the file — one that collides with a window opening now — cannot
+     hand that window a place another application left. The right application
+     still claims the slot. */
+  globalThis.__shell.views.clear();
+  emit({ type: 'session.restore', state: JSON.stringify({
+    version: 1, layout: mode, workspaces: {
+      7: { type: 'split', dir: 'horizontal', layout: 'split', weight: 1,
+        active: 0, children: [
+          { type: 'leaf', app: 'foot', id: 40, weight: 1 },
+          { type: 'leaf', app: 'firefox', id: 41, weight: 1 },
+        ] },
+    }, outputs: {},
+  }) });
+  open(40, 'ghostty');
+  check('a stale saved id does not claim a slot for another application',
+    ws(40) !== 7);
+  open(41, 'firefox');
+  check('the application that left the slot still claims it', ws(41) === 7);
+
   /* An application with no slot is placed normally rather than refused. */
   open(14, 'ghostty');
   check('an application with no saved place still opens',
