@@ -799,6 +799,11 @@ impl crate::workspace::WorkspaceOutputs for ViewportState {
 #[cfg(test)]
 mod configure_commit_tests;
 
+/// The socketpair Wayland client the handler tests drive. Shared, because more
+/// than one handler test module needs a live surface.
+#[cfg(test)]
+pub(crate) mod test_client;
+
 #[cfg(test)]
 mod grab_focus_tests {
     use super::*;
