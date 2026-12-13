@@ -991,7 +991,7 @@ impl ViewportState {
                 Ok(pixels) => {
                     // The encoding and the writing belong to nobody's frame:
                     // PNG over a full screen is tens of milliseconds at 1080p
-                    // and hundreds at 4K, and this runs between frames. A
+                    // and rather more at 4K, and this runs between frames. A
                     // short-lived thread does both and answers the portal from
                     // there — once, whichever way it goes, because exactly one
                     // `try_send` sits on each path out of it.
@@ -1053,8 +1053,26 @@ impl ViewportState {
                             // so the tick never has to guess that a slow write
                             // is over.
                             let _claim = claim;
-                            let png_bytes =
-                                crate::icon::encode_png(size.w as u32, size.h as u32, &pixels);
+                            // A buffer the encoder refuses is answered here
+                            // rather than turned into a truncated file, and
+                            // the reservation is taken back with it: nothing
+                            // is going to publish over that name now, and the
+                            // reaper's grace is for a file the portal was
+                            // handed.
+                            let png_bytes = match crate::icon::encode_png(
+                                size.w as u32,
+                                size.h as u32,
+                                &pixels,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    let _ = crate::screenshot::remove_screenshot_file(&path);
+                                    let _ = reply.try_send(Err(format!(
+                                        "could not encode the screenshot: {e}"
+                                    )));
+                                    return;
+                                }
+                            };
                             // Published, not written in place: the bytes go
                             // to a private sibling temporary and are renamed
                             // over the reserved name, so a failed or partial

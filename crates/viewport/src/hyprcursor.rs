@@ -806,7 +806,7 @@ mod tests {
     use std::io::Write;
 
     fn png_of(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-        crate::icon::encode_png(width, height, rgba)
+        crate::icon::encode_png(width, height, rgba).expect("a test png")
     }
 
     fn red(width: u32) -> Vec<u8> {
