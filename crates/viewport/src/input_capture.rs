@@ -1465,6 +1465,16 @@ impl crate::state::ViewportState {
             // held and let go under the lock screen stayed latched, and the
             // first Escape after unlocking re-fired the chord with no modifier
             // down at all — suspending every enabled session on a lone Escape.
+            //
+            // `down_keys`/`down_buttons` are the physically-down state
+            // `activate_input_capture` copies into `ignored_keys`/
+            // `ignored_buttons`, so the same bookkeeping has to happen here.
+            // Only the unlocked path used to maintain it: a key held when the
+            // screen locked and let go under it stayed in the set, so the next
+            // activation read it as held across the boundary, and the release
+            // of its captured press matched `ignored_keys` first and was routed
+            // Local. EIS kept the key down while the local client was handed a
+            // release it never saw pressed.
             match event {
                 InputEvent::Keyboard { event } => {
                     let code = event.key_code().raw().saturating_sub(8);
@@ -1474,14 +1484,23 @@ impl crate::state::ViewportState {
                         56 | 100 => self.input_capture_connections.alt = pressed,
                         _ => {}
                     }
-                    if !pressed {
+                    if pressed {
+                        self.input_capture_connections.down_keys.insert(code);
+                    } else {
+                        self.input_capture_connections.down_keys.remove(&code);
                         self.input_capture_connections.suppressed_keys.remove(&code);
                     }
                 }
-                InputEvent::PointerButton { event } if event.state() != ButtonState::Pressed => {
-                    self.input_capture_connections
-                        .suppressed_buttons
-                        .remove(&event.button_code());
+                InputEvent::PointerButton { event } => {
+                    let button = event.button_code();
+                    if event.state() == ButtonState::Pressed {
+                        self.input_capture_connections.down_buttons.insert(button);
+                    } else {
+                        self.input_capture_connections.down_buttons.remove(&button);
+                        self.input_capture_connections
+                            .suppressed_buttons
+                            .remove(&button);
+                    }
                 }
                 _ => {}
             }
@@ -2231,6 +2250,33 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct FakeDevice;
 
+    /// The button twin of `FakeKey`: nothing under test reads more than the
+    /// button code and the state.
+    struct FakeButton {
+        button: u32,
+        state: ButtonState,
+    }
+
+    impl Event<FakeBackend> for FakeButton {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl smithay::backend::input::PointerButtonEvent<FakeBackend> for FakeButton {
+        fn button_code(&self) -> u32 {
+            self.button
+        }
+
+        fn state(&self) -> ButtonState {
+            self.state
+        }
+    }
+
     impl smithay::backend::input::Device for FakeDevice {
         fn id(&self) -> String {
             "fake".into()
@@ -2259,7 +2305,7 @@ mod tests {
         type Device = FakeDevice;
         type KeyboardKeyEvent = FakeKey;
         type PointerAxisEvent = smithay::backend::input::UnusedEvent;
-        type PointerButtonEvent = smithay::backend::input::UnusedEvent;
+        type PointerButtonEvent = FakeButton;
         type PointerMotionEvent = smithay::backend::input::UnusedEvent;
         type PointerMotionAbsoluteEvent = smithay::backend::input::UnusedEvent;
         type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
@@ -2317,6 +2363,12 @@ mod tests {
                 keycode: code + 8,
                 state,
             },
+        }
+    }
+
+    fn button_event(button: u32, state: ButtonState) -> InputEvent<FakeBackend> {
+        InputEvent::PointerButton {
+            event: FakeButton { button, state },
         }
     }
 
@@ -2549,6 +2601,60 @@ mod tests {
             CaptureRoute::Local,
             "a lone Escape after unlocking is the client's again"
         );
+    }
+
+    /// `down_keys`/`down_buttons` are the physical state `activate` copies into
+    /// `ignored_keys`/`ignored_buttons`, so a release that arrives under the
+    /// lock has to close its record there too: left behind, the next activation
+    /// reads the key as held across the boundary and routes the release of its
+    /// captured press Local — EIS keeps the key down while the local client is
+    /// handed a release it never saw pressed.
+    #[test]
+    fn the_locked_path_keeps_the_physically_down_sets_honest() {
+        const KEY_A: u32 = 30;
+        const BUTTON_LEFT: u32 = 0x110;
+        let mut state = test_state();
+        // Both were down before the screen locked, and are let go under it.
+        state.input_capture_connections.down_keys.insert(KEY_A);
+        state
+            .input_capture_connections
+            .down_buttons
+            .insert(BUTTON_LEFT);
+        state.locked = true;
+        assert_eq!(
+            state.intercept_input_capture(&key_event(KEY_A, KeyState::Released)),
+            CaptureRoute::Local,
+            "a locked screen takes the release itself"
+        );
+        assert_eq!(
+            state.intercept_input_capture(&button_event(BUTTON_LEFT, ButtonState::Released)),
+            CaptureRoute::Local
+        );
+        assert!(
+            !state.input_capture_connections.down_keys.contains(&KEY_A),
+            "a key released under the lock is not held at the next activation"
+        );
+        assert!(!state
+            .input_capture_connections
+            .down_buttons
+            .contains(&BUTTON_LEFT));
+
+        // One pressed into the lock screen is held, so the next activation
+        // records it and its release stays local instead of reaching EIS as a
+        // release with no press.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(KEY_A, KeyState::Pressed)),
+            CaptureRoute::Local
+        );
+        assert_eq!(
+            state.intercept_input_capture(&button_event(BUTTON_LEFT, ButtonState::Pressed)),
+            CaptureRoute::Local
+        );
+        assert!(state.input_capture_connections.down_keys.contains(&KEY_A));
+        assert!(state
+            .input_capture_connections
+            .down_buttons
+            .contains(&BUTTON_LEFT));
     }
 
     /// What a disconnect must leave behind, whatever route tore the session
