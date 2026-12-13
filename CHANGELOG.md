@@ -34,6 +34,13 @@ to summarise rather than to duplicate.
   still cursor rather than animating at a rate it never asked for. The next
   frame is never armed sooner than one refreshes the panel, so a theme with a
   1 ms delay cannot have the compositor building frames it throws away.
+- A DEBUG-only log no longer stamps the arrival instant of every shell frame.
+  The ring behind `shell-pacing:` is read only by the line
+  `VIEWPORT_SHELL_RATE=1` prints, and `report_shell_rate` returns before it
+  computes the window when the variable is off; debug logging alone still
+  prints the `frames/s` line, so the instants that session was paying a clock
+  read per frame to record were never read by anything. The ring is now filled
+  only while the variable is set, which is the gate `shell_pacing` describes.
 
 - A CDP-driven shell says how many desktop events the pre-load queue shed. The
   queue holds what arrives before `Page.loadEventFired` and past 512 events it
