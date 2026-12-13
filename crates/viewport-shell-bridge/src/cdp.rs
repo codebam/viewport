@@ -422,7 +422,18 @@ impl CdpSession {
                 // A retried attach answered after the one before it already
                 // was. The bridge lives in the session that came first;
                 // installing it again would be a second `addBinding` and a
-                // second shim for the same document.
+                // second shim for the same document. The duplicate is let
+                // go again instead: a `Target.attachToTarget` is a session
+                // in the browser, and one a retry left behind after its
+                // reply was dropped is attached there for the process's
+                // life — holding a copy of the page with the bridge
+                // installed, and answering nothing.
+                Self::call_target(
+                    &mut self.commands,
+                    sink,
+                    "Target.detachFromTarget",
+                    json!({"sessionId": id}),
+                )?;
                 return Ok(());
             }
             tracing::info!("attached to the page");
@@ -1137,7 +1148,9 @@ mod tests {
 
     /// A retried attach can be answered after the reply it was retried for
     /// turns up late: the bridge is installed once, in the session that came
-    /// first, and the duplicate answer changes nothing.
+    /// first, and the duplicate is let go again instead of being left
+    /// attached in the browser for the process's life — a session with the
+    /// bridge installed that answers nothing.
     #[test]
     fn a_second_attach_reply_does_not_install_the_bridge_twice() {
         let mut cdp = MockCdp::default();
@@ -1157,9 +1170,15 @@ mod tests {
             Some("S1"),
             "the first session keeps the bridge"
         );
-        assert!(
-            cdp.sent.is_empty(),
-            "a second `Page.enable`/`addBinding` set is not installed"
+        assert_eq!(
+            cdp.methods(),
+            ["Target.detachFromTarget"],
+            "the duplicate is let go: no second `addBinding` set is installed, \
+             and an orphaned session is not left attached in the browser"
+        );
+        assert_eq!(
+            cdp.sent[0]["params"]["sessionId"], "S2",
+            "the session the browser is told to drop is the duplicate, not the live one"
         );
     }
 
