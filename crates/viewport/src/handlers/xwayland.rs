@@ -454,6 +454,12 @@ impl XwmHandler for ViewportState {
                     mime_types,
                     crate::clipboard::Owner::Xwayland,
                 );
+                // An X client owns the clipboard now, so the compositor's own
+                // offer — and the paste mark that belonged to it — are gone.
+                // The X side takes the selection from here on: this path does
+                // not go through `SelectionHandler::new_selection`, which is
+                // where a Wayland copy ends the offer.
+                self.clipboard.offer_ended();
                 crate::screencast::remote::local_selection_changed(mimes);
             }
             SelectionTarget::Primary => set_primary_selection(

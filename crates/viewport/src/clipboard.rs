@@ -132,6 +132,11 @@ pub struct Clipboard {
     /// caused is not recorded as a new copy — without this, pasting from the
     /// picker moves that entry to the top and the history slowly becomes one
     /// entry repeated.
+    ///
+    /// This is the paste mark, and it lives exactly as long as the offer it
+    /// belongs to: `offer_made` when the compositor makes one, `offer_ended`
+    /// when the seat's selection becomes somebody else's. A capture landing in
+    /// between is not the end of it — see `record`.
     ours: Option<String>,
     reader: Option<smithay::reexports::calloop::channel::Sender<Message>>,
 }
@@ -240,19 +245,24 @@ impl Clipboard {
         }
         // Whitespace alone is what a double-click on an empty line offers, and
         // an entry a picker draws as a blank row is one nobody can choose on
-        // purpose. It is still a client copy, though: it retires any paste
-        // mark rather than leaving one behind to swallow a later real copy
-        // of the same text.
+        // purpose.
         if text.trim().is_empty() {
-            self.ours = None;
             return false;
         }
-        // Our own paste coming back round. Taken here rather than only when
-        // the text matches: the compositor's own selection is never read back
-        // — Smithay reports only a client-set one — so `ours` would otherwise
-        // stay set until the next identical copy, which was then dropped.
-        let ours = self.ours.take();
-        if ours.as_deref() == Some(text.as_str()) {
+        // The text the compositor's own offer is already serving. Smithay
+        // never reads that selection back — it reports only a client-set one —
+        // so this is a client that copied the text the offer carries: the
+        // entry is already at the top of the history, where `take` put it, and
+        // recording it again would report a change the shell already has.
+        //
+        // Nothing else here touches the mark. A capture is not the end of the
+        // offer: it was requested from `new_selection` an idle earlier and
+        // read back on a thread, so the selection it describes may be one a
+        // client set *before* the paste. Retiring the mark on it left the
+        // offer the seat was still advertising serving the newest entry
+        // instead of the text the user chose. The offer ends where the
+        // selection is replaced — `offer_ended`, from the selection handlers.
+        if self.ours.as_deref() == Some(text.as_str()) {
             return false;
         }
         // Copying the same thing twice moves it to the top rather than filling
@@ -286,6 +296,32 @@ impl Clipboard {
         self.entries.insert(0, entry);
         self.ours = Some(text.clone());
         Some(text)
+    }
+
+    /// The compositor is offering the history as the selection now.
+    ///
+    /// An offer serves the text `take` marked — a picker's answer, which is at
+    /// the top of the history by then — and the newest entry otherwise,
+    /// because a copy a remote session made fills the history without anybody
+    /// picking it. A mark naming anything else is tied to an offer that is
+    /// gone, and leaving it would answer a paste with text this offer does not
+    /// carry.
+    pub fn offer_made(&mut self) {
+        let newest = self.entries.first().map(|entry| entry.text.as_str());
+        if newest != self.ours.as_deref() {
+            self.ours = None;
+        }
+    }
+
+    /// The compositor is not the selection's owner any more: its offer is gone,
+    /// and the mark that belongs to it goes with it.
+    ///
+    /// Called where the selection is replaced — a client's copy, an X client's,
+    /// a client giving it up, a clipboard manager setting one — rather than
+    /// where a capture of one lands. That capture arrives an idle and a reader
+    /// thread later and may describe the selection from *before* the paste.
+    pub fn offer_ended(&mut self) {
+        self.ours = None;
     }
 
     /// What a client pasting from the compositor's own selection is handed.
@@ -623,11 +659,19 @@ mod tests {
         );
         assert_eq!(clipboard.current().as_deref(), Some("one"));
 
+        // While the offer is live the text it carries is the mark, so another
+        // identical copy is that offer rather than a new entry — the entry is
+        // already at the top, so nothing is lost. It becomes an ordinary copy
+        // once the selection changes hands; see
+        // `a_replaced_selection_ends_the_paste_mark`.
         assert!(!clipboard.record("one".to_owned()), "our own selection");
         assert_eq!(clipboard.entries().len(), 2);
 
-        // But a person copying the same text again is a real copy.
-        assert!(clipboard.record("one".to_owned()));
+        clipboard.offer_ended();
+        assert!(
+            clipboard.record("one".to_owned()),
+            "a real copy, once offered no more"
+        );
     }
 
     /// Forgetting: one entry, or everything, which is what somebody asks for
@@ -647,36 +691,38 @@ mod tests {
         assert_eq!(clipboard.current(), None);
     }
 
-    /// The first external copy after one of ours retires the paste mark,
-    /// whatever it is: the mark exists to tell the copy the paste itself
-    /// caused from a copy a person made, and once a client-copy at all has
-    /// come back in, the next identical copy is a person's. A blank copy
-    /// never reaches the mark — it is not a copy anybody chose — but it must
-    /// not leave a stale mark behind to swallow a later real one.
+    /// The mark lives exactly as long as the offer it belongs to, so a copy
+    /// that comes back in does not spend it but the selection changing hands
+    /// does.
+    ///
+    /// A capture is not the selection changing hands: it is read back from a
+    /// selection a client set an idle earlier, on a thread, and may describe
+    /// the selection from before the paste — retiring the mark on it left the
+    /// offer the seat still advertises serving the newest entry (see
+    /// `a_capture_that_lands_after_the_paste_leaves_the_offer_alone`). What
+    /// does end it is somebody else owning the clipboard, which is what
+    /// `offer_ended` is told.
     #[test]
-    fn a_new_client_copy_retires_the_paste_mark() {
+    fn a_replaced_selection_ends_the_paste_mark() {
         let mut clipboard = clipboard();
         clipboard.record("one".to_owned());
         clipboard.record("two".to_owned());
         let id = clipboard.entries()[0].id;
         assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+        assert_eq!(clipboard.current().as_deref(), Some("two"));
 
-        // A different text is recorded as the new copy it is, and the take
-        // is spent: it does not stay current, so a paste answers the newest
-        // entry rather than a text nobody owns any more.
+        // A capture of some other copy leaves the mark where it is, and is
+        // history like any other copy.
         assert!(clipboard.record("three".to_owned()));
+        assert_eq!(clipboard.current().as_deref(), Some("two"));
+
+        // The clipboard changing hands is what ends it — and the same text
+        // copied afterwards is then a copy, not a swallowed echo of a paste
+        // the compositor is no longer offering.
+        clipboard.offer_ended();
         assert_eq!(clipboard.current(), None);
-        // And one of ours previously stopped the same text being recorded
-        // again as a fresh copy; once spent, copying it is a copy.
         assert!(clipboard.record("two".to_owned()));
         assert_eq!(clipboard.entries()[0].text, "two");
-
-        // A blank offer retires the mark the same way, without being history.
-        let id = clipboard.entries()[0].id;
-        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
-        assert!(!clipboard.record("   ".to_owned()));
-        assert_eq!(clipboard.current(), None);
-        assert!(clipboard.record("two".to_owned()));
     }
 
     /// Forgetting the entry a paste came from retires its paste mark, so a
@@ -695,6 +741,78 @@ mod tests {
         assert_eq!(clipboard.current(), None);
         assert!(clipboard.record("two".to_owned()));
         assert_eq!(clipboard.entries()[0].text, "two");
+    }
+
+    /// A capture that lands after the picker's paste does not change what the
+    /// live offer serves.
+    ///
+    /// The capture was read back from the selection a client had *before* the
+    /// paste — a thread was already waiting on its pipe — and arrives after
+    /// it. Retiring the paste mark on it left the offer the seat still
+    /// advertises serving the newest entry rather than the text the user
+    /// chose: the client that asks for the selection gets somebody else's
+    /// text.
+    #[test]
+    fn a_capture_that_lands_after_the_paste_leaves_the_offer_alone() {
+        let mut clipboard = clipboard();
+        clipboard.record("older".to_owned());
+        clipboard.record("newer".to_owned());
+        let chosen = clipboard.entries()[1].id;
+        assert_eq!(clipboard.take(chosen).as_deref(), Some("older"));
+
+        // The copy from before the paste comes back now.
+        assert!(clipboard.record("stale".to_owned()), "it is still history");
+        assert_eq!(
+            clipboard.current().as_deref(),
+            Some("older"),
+            "the offer serves the entry the picker moved, not what came back late"
+        );
+        assert_eq!(clipboard.entries()[0].text, "stale");
+    }
+
+    /// And a blank one does not either. A double-click on an empty line is a
+    /// selection a client set before the paste as much as any other.
+    #[test]
+    fn a_blank_capture_that_lands_after_the_paste_leaves_the_offer_alone() {
+        let mut clipboard = clipboard();
+        clipboard.record("two".to_owned());
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("two"));
+
+        assert!(!clipboard.record("   ".to_owned()), "not history");
+        assert_eq!(clipboard.current().as_deref(), Some("two"));
+    }
+
+    /// An offer made while the mark names the text of an older offer serves the
+    /// newest entry instead.
+    ///
+    /// A copy a remote session makes fills the history without anybody picking
+    /// it, so there is no picked entry to serve; the offer carries that copy.
+    /// The stale mark would otherwise answer a paste with text this offer does
+    /// not carry.
+    #[test]
+    fn an_offer_serves_the_newest_entry_when_the_mark_names_an_older_one() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        clipboard.record("two".to_owned());
+        let id = clipboard.entries()[1].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("one"));
+        clipboard.offer_made();
+        assert_eq!(
+            clipboard.current().as_deref(),
+            Some("one"),
+            "the offer carries the picker's answer"
+        );
+
+        // The remote session copies, and the compositor offers that.
+        assert!(clipboard.record("remote".to_owned()));
+        clipboard.offer_made();
+        assert_eq!(
+            clipboard.current(),
+            None,
+            "the mark named an offer that is gone"
+        );
+        assert_eq!(clipboard.entries()[0].text, "remote");
     }
 
     /// Turning the history off forgets what is on the clipboard too: with

@@ -153,6 +153,14 @@ impl SelectionHandler for ViewportState {
         if ty != SelectionTarget::Clipboard {
             return;
         }
+        // The compositor's own offer stops being the seat's selection here,
+        // whoever set this one — a Wayland client, a clipboard manager, or a
+        // client giving the selection up entirely — and the paste mark that
+        // belongs to it goes with it. This, not `record`, is where the mark
+        // ends: the capture of the new selection arrives an idle and a reader
+        // thread later, and a capture of the selection from *before* a paste
+        // can land after it.
+        self.clipboard.offer_ended();
         let Some(source) = source else { return };
         let mimes = source.mime_types();
         let mime = crate::clipboard::Clipboard::text_mime(&mimes);
@@ -461,6 +469,58 @@ mod tests {
         clipboard.record("remote".to_owned());
         assert_eq!(clipboard.current(), None, "nobody picked this one");
         assert_eq!(paste_text(&clipboard).as_deref(), Some("remote"));
+    }
+
+    /// What a paste is served is tied to the offer, not to whatever capture
+    /// last landed: a copy read back from the selection a client had before the
+    /// paste must not hand the still-advertised History selection somebody
+    /// else's text, and once the offer is gone the newest entry is what a paste
+    /// answers.
+    #[test]
+    fn a_paste_is_served_the_live_offers_text() {
+        let mut clipboard = Clipboard::default();
+        clipboard.record("picked".to_owned());
+        clipboard.record("later".to_owned());
+        let id = clipboard.entries()[1].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("picked"));
+        clipboard.offer_made();
+
+        // The capture of the selection from before the paste comes back now.
+        assert!(clipboard.record("before".to_owned()));
+        assert_eq!(paste_text(&clipboard).as_deref(), Some("picked"));
+
+        // The clipboard changes hands, and the newest entry is what is left.
+        clipboard.offer_ended();
+        assert_eq!(paste_text(&clipboard).as_deref(), Some("before"));
+    }
+
+    /// The offer ends where the seat's selection is replaced, not where a
+    /// capture lands, so the handler is what has to say so — a client that
+    /// gives the clipboard up takes the compositor's offer with it, and the
+    /// mark that named its text must not answer a later paste.
+    #[test]
+    fn a_selection_a_client_gives_up_ends_the_offer() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        // No control socket: this path never touches IPC, and a `None` path
+        // keeps the state constructible whatever `TMPDIR` the test runner
+        // points at — a `temp_dir()` socket path is rejected once the joined
+        // staging path outgrows `sun_path`.
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.clipboard.record("picked".to_owned());
+        let id = state.clipboard.entries()[0].id;
+        assert_eq!(state.clipboard.take(id).as_deref(), Some("picked"));
+        state.clipboard.offer_made();
+
+        let seat = state.seat.clone();
+        state.new_selection(SelectionTarget::Clipboard, None, seat);
+        assert_eq!(
+            state.clipboard.current(),
+            None,
+            "the offer went with the selection"
+        );
     }
 
     /// A drag that ends, either way, leaves the selection alone. The grab is
