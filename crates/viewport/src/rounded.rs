@@ -1495,6 +1495,123 @@ mod tests {
         }
     }
 
+    /// The magnifier draws every element on the output at up to
+    /// [`crate::magnify::ZOOM_CEILING`] times its own size, so its destination
+    /// is much *larger* than the geometry — the opposite direction to the
+    /// thumbnail above, which is the only other scaled draw in this file.
+    ///
+    /// Growing is where the two failures that no type checks show up: a band
+    /// that rounds away on the way up is a stripe of wallpaper across a
+    /// magnified window, and a piece that samples the wrong part of the buffer
+    /// is a window drawn at the wrong magnification. At 0.5x both can hide —
+    /// every band is a row and a row is half a pixel — so this pins the pieces
+    /// of a magnified draw: every band survives, the pieces tile the
+    /// destination's rows exactly once, each samples the part of the buffer
+    /// under it at the magnification it is drawn at, and the corner is still
+    /// cut (the top piece narrower than the middle by the radius, magnified
+    /// with everything else).
+    #[test]
+    fn a_magnified_draw_tiles_the_destination_at_the_zoom_ceiling() {
+        for (geometry, radius) in [
+            (rect(0, 0, 100, 100), 10),
+            // A full-HD window at the ceiling, which is the largest
+            // destination the magnifier asks of a real surface.
+            (rect(0, 0, 1920, 1080), 12),
+        ] {
+            let element = rounded(geometry, radius);
+            let src = element.element.src();
+            for zoom in [2.0, 7.5, crate::magnify::ZOOM_CEILING] {
+                let dst = Rectangle::new(
+                    (500, 200).into(),
+                    (
+                        (f64::from(geometry.size.w) * zoom).round() as i32,
+                        (f64::from(geometry.size.h) * zoom).round() as i32,
+                    )
+                        .into(),
+                );
+                assert!(
+                    dst.size.w > geometry.size.w && dst.size.h > geometry.size.h,
+                    "{zoom}x: the magnifier draws it larger than it is"
+                );
+
+                let damage = [Rectangle::from_size(dst.size)];
+                let pieces = element.pieces(src, dst, &damage, &[]);
+                assert_eq!(
+                    pieces.len(),
+                    element.bands.len(),
+                    "{zoom}x: every band of a fully damaged magnified window is drawn"
+                );
+
+                // The pieces tile the destination's rows: once each, with no
+                // gap, from its top edge to its bottom one.
+                let mut rows: Vec<_> = pieces.iter().map(|p| (p.dst.loc.y, p.dst.size.h)).collect();
+                rows.sort();
+                assert_eq!(
+                    rows.first().map(|r| r.0),
+                    Some(dst.loc.y),
+                    "{zoom}x: the first band starts at the destination's top: {rows:?}"
+                );
+                for pair in rows.windows(2) {
+                    assert_eq!(
+                        pair[0].0 + pair[0].1,
+                        pair[1].0,
+                        "{zoom}x: the bands meet: {rows:?}"
+                    );
+                }
+                let (last_y, last_h) = *rows.last().expect("there are bands");
+                assert_eq!(
+                    last_y + last_h,
+                    dst.loc.y + dst.size.h,
+                    "{zoom}x: the bands reach the destination's bottom: {rows:?}"
+                );
+
+                // The buffer is the geometry's size while the destination is
+                // `zoom` times larger, so a piece of the destination takes a
+                // piece of the buffer `1/zoom` as big.
+                for piece in &pieces {
+                    assert!(
+                        piece.dst.size.w > 0 && piece.dst.size.h > 0,
+                        "{zoom}x: {piece:?}"
+                    );
+                    assert_eq!(
+                        piece.dst.intersection(dst),
+                        Some(piece.dst),
+                        "{zoom}x: {piece:?} left the destination"
+                    );
+                    assert!(
+                        (piece.src.size.w - f64::from(piece.dst.size.w) / zoom).abs() < 1e-6
+                            && (piece.src.size.h - f64::from(piece.dst.size.h) / zoom).abs() < 1e-6,
+                        "{zoom}x: {piece:?} samples the wrong part of the buffer"
+                    );
+                }
+
+                // The corner survived the magnification, and by the radius the
+                // shell asked for: the top piece is the middle's width less the
+                // radius on both sides, both scaled.
+                let middle = pieces
+                    .iter()
+                    .find(|p| p.dst.size.w == dst.size.w)
+                    .expect("the middle of a rounded window is full width");
+                let top = pieces
+                    .iter()
+                    .find(|p| p.dst.loc.y == dst.loc.y)
+                    .expect("the corner is the top of the destination");
+                let inset = (f64::from(inset(radius, 0)) * zoom).round() as i32;
+                assert!(inset > 0, "{zoom}x: the top row of the corner is inset");
+                assert_eq!(
+                    top.dst.loc.x - middle.dst.loc.x,
+                    inset,
+                    "{zoom}x: the corner is cut by the magnified radius"
+                );
+                assert_eq!(
+                    middle.dst.size.w - top.dst.size.w,
+                    inset * 2,
+                    "{zoom}x: and by the same amount on both sides"
+                );
+            }
+        }
+    }
+
     /// A scale above 1 must not leave a degenerate mask.
     ///
     /// The rectangle a window is rounded inside is in physical pixels — at 2x
