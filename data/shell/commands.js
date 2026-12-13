@@ -851,6 +851,59 @@ function sanitizeInbound(message) {
       return inboundOptional(message, 'player', (v) => typeof v === 'object')
         ? message : null;
 
+    /* A radio snapshot is a list of rows the picker draws verbatim, so each
+       row is rebuilt field by field rather than passed through: a
+       non-array list refuses the whole message (the picker keeps the last
+       good snapshot), a row with no ssid/address to name or act on is
+       dropped, and every other field is typed or clamped — strength into
+       0–100, rssi into i16 — so a bad number paints a real bar instead of
+       'undefined' and cannot be sent back as a connect address. */
+    case 'network.update': {
+      if (message.access_points !== undefined && message.access_points !== null
+          && !Array.isArray(message.access_points)) {
+        return null;
+      }
+      const out = { ...message };
+      out.access_points = (Array.isArray(message.access_points)
+        ? message.access_points : [])
+        .filter((point) => point && typeof point === 'object'
+          && !Array.isArray(point) && typeof point.ssid === 'string')
+        .map((point) => ({
+          ...point,
+          strength: inboundAmount(point.strength, 0, 100) ?? 0,
+          security: typeof point.security === 'string' ? point.security : '',
+          known: point.known === true,
+          active: point.active === true,
+        }));
+      return out;
+    }
+
+    case 'bluetooth.update': {
+      if (message.devices !== undefined && message.devices !== null
+          && !Array.isArray(message.devices)) {
+        return null;
+      }
+      const out = { ...message };
+      out.devices = (Array.isArray(message.devices) ? message.devices : [])
+        .filter((device) => device && typeof device === 'object'
+          && !Array.isArray(device) && typeof device.address === 'string')
+        .map((device) => {
+          const clean = {
+            ...device,
+            name: typeof device.name === 'string' ? device.name : '',
+            icon: typeof device.icon === 'string' ? device.icon : '',
+            paired: device.paired === true,
+            trusted: device.trusted === true,
+            connected: device.connected === true,
+          };
+          const rssi = inboundAmount(device.rssi, -32768, 32767);
+          if (rssi === null) delete clean.rssi;
+          else clean.rssi = rssi;
+          return clean;
+        });
+      return out;
+    }
+
     default:
       return message;
   }

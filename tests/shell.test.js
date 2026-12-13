@@ -756,6 +756,9 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' snapI32ForTest: snapI32,'
   + ' edgeSnapRectForTest: edgeSnapRect,'
   + ' sanitizeWireRectForTest: sanitizeWireRect,'
+  + ' sanitizeInboundForTest: sanitizeInbound,'
+  + ' get networkStateForTest() { return networkState; },'
+  + ' get bluetoothStateForTest() { return bluetoothState; },'
   + ' sanitizePartialWireRectForTest: sanitizePartialWireRect,'
   + ' setOverlayForTest: setOverlay, overlaysForTest: overlays,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
@@ -18724,6 +18727,123 @@ if (mode === 'tiling') {
     } catch { threw = true; }
     check('a throwing bridge handler does not propagate out of send()',
       !threw && warns >= 1);
+  }
+
+  /* 7. Radio snapshots are sanitised like every other list: a non-array
+     *    `access_points`/`devices` refuses the message (the picker keeps the
+     *    last good snapshot instead of throwing mid-render), each row's fields
+     *    are clamped/typed so a bad strength paints a real bar rather than
+     *    'undefined', and a row with no name/address to act on is dropped. */
+  {
+    const sanitize = sh.sanitizeInboundForTest;
+    const baseNet = { type: 'network.update', available: true, wireless: true,
+      enabled: true, access_points: [] };
+    check('network.update with a non-array access_points is refused',
+      sanitize({ ...baseNet, access_points: 42 }) === null
+      && sanitize({ ...baseNet, access_points: 'junk' }) === null);
+    check('network.update rows are kept only with a string ssid, strength clamped 0-100',
+      (() => {
+        const clean = sanitize({ ...baseNet, access_points: [
+          { ssid: 'good', strength: 88, security: 'wpa2', known: true, active: true },
+          null, 'str', { strength: 50 }, { ssid: 'over', strength: 500 },
+          { ssid: 'under', strength: -50 }, { ssid: 'bad', strength: 'hi' },
+          { ssid: 'nan', strength: NaN },
+        ] });
+        return clean && clean.access_points.length === 5
+          && clean.access_points.map((p) => p.ssid).join(',') === 'good,over,under,bad,nan'
+          && clean.access_points[0].strength === 88
+          && clean.access_points[1].strength === 100
+          && clean.access_points[2].strength === 0
+          && clean.access_points[3].strength === 0
+          && clean.access_points[4].strength === 0;
+      })());
+    check('network row text fields are typed, not painted verbatim',
+      (() => {
+        const clean = sanitize({ ...baseNet, access_points: [
+          { ssid: 'x', strength: 10, security: 42, known: 'yes', active: 1 },
+        ] });
+        const row = clean?.access_points?.[0];
+        return row && row.security === '' && row.known === false
+          && row.active === false;
+      })());
+    /* The live path: a refused snapshot leaves the last good one in place, and
+       a clamped one renders rows whose bars/labels are real text. */
+    emit({ ...baseNet, access_points: [
+      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
+    ] });
+    const quietNet = (fn) => {
+      const errors = []; const warnings = [];
+      const realError = console.error; const realWarn = console.warn;
+      console.error = (...a) => errors.push(a.join(' '));
+      console.warn = (...a) => warnings.push(a.join(' '));
+      try { fn(); } finally { console.error = realError; console.warn = realWarn; }
+      return { errors, warnings };
+    };
+    const refused = quietNet(() => emit({ ...baseNet, access_points: 42 }));
+    check('a refused network.update keeps the last snapshot and never throws in the handler',
+      sh.networkStateForTest?.access_points?.[0]?.ssid === 'kitchen'
+      && refused.errors.length === 0
+      && refused.warnings.some((l) => l.includes('network.update')));
+    emit({ ...baseNet, access_points: [{ ssid: 'wobbly', strength: 'hi' }] });
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    const netDialog = globalThis.__shell.networkEl.children[0];
+    const wobblyLabel = netDialog?.children[1]?.children[0]?.children[0]?.children[1]?.textContent;
+    check('a network row with a bad strength still draws its name and a bar',
+      wobblyLabel === 'wobbly');
+    emit({ type: 'shell.command', command: 'network', args: [] });
+
+    const baseBt = { type: 'bluetooth.update', available: true, powered: true,
+      devices: [] };
+    check('bluetooth.update with a non-array devices is refused',
+      sanitize({ ...baseBt, devices: 42 }) === null
+      && sanitize({ ...baseBt, devices: 'junk' }) === null);
+    check('bluetooth rows are kept only with a string address, rssi clamped to i16',
+      (() => {
+        const clean = sanitize({ ...baseBt, devices: [
+          { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
+            paired: true, trusted: true, connected: true, rssi: -74 },
+          null, 'str', { name: 'no-address' },
+          { address: 'AA:BB:CC:DD:EE:02', rssi: 99999 },
+          { address: 'AA:BB:CC:DD:EE:03', rssi: NaN },
+          { address: 'AA:BB:CC:DD:EE:04', rssi: 'loud' },
+        ] });
+        return clean && clean.devices.length === 4
+          && clean.devices.map((d) => d.address).join(',').includes('EE:01')
+          && clean.devices[0].rssi === -74
+          && clean.devices[1].rssi === 32767
+          && !('rssi' in clean.devices[2]) && !('rssi' in clean.devices[3]);
+      })());
+    check('bluetooth row text/flag fields are typed, not painted verbatim',
+      (() => {
+        const clean = sanitize({ ...baseBt, devices: [
+          { address: 'AA:BB:CC:DD:EE:09', name: 42, icon: {}, paired: 'yes',
+            trusted: 1, connected: 1 },
+        ] });
+        const row = clean?.devices?.[0];
+        return row && row.name === '' && row.icon === ''
+          && row.paired === false && row.trusted === false && row.connected === false;
+      })());
+    emit({ ...baseBt, devices: [
+      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', paired: true, connected: true },
+    ] });
+    const refusedBt = quietNet(() => emit({ ...baseBt, devices: 42 }));
+    check('a refused bluetooth.update keeps the last snapshot and never throws in the handler',
+      sh.bluetoothStateForTest?.devices?.[0]?.address === 'AA:BB:CC:DD:EE:01'
+      && refusedBt.errors.length === 0
+      && refusedBt.warnings.some((l) => l.includes('bluetooth.update')));
+    emit({ ...baseBt, devices: [
+      { address: 'AA:BB:CC:DD:EE:07', name: '', rssi: 99999 },
+      { address: 'AA:BB:CC:DD:EE:08', name: 'quiet', rssi: NaN },
+    ] });
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    const btDialog = globalThis.__shell.bluetoothEl.children[0];
+    const btRows = btDialog?.children[1]?.children ?? [];
+    check('bluetooth rows draw address fallback and a clamped/absent rssi, never NaN dBm',
+      btRows.length === 2
+      && btRows[0].children[1].textContent === 'AA:BB:CC:DD:EE:07'
+      && btRows[0].children[2].textContent === '32767 dBm'
+      && btRows[1].children[2].textContent === '');
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
   }
 }
 
