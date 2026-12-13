@@ -169,8 +169,10 @@ impl ViewportState {
         // that starts after this does not say the withdrawn offer again
         // (`announce_selection_to_xwayland`) on behalf of a clipboard the
         // history no longer holds.
-        self.selection_offers
-            .record(smithay::wayland::selection::SelectionTarget::Clipboard, None);
+        self.selection_offers.record(
+            smithay::wayland::selection::SelectionTarget::Clipboard,
+            None,
+        );
         self.deliver_xwayland_selection();
     }
 
