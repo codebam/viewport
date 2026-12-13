@@ -1730,8 +1730,10 @@ function batteryText() {
  * the same rule the suppressed popups above follow. Ids are negative and
  * far from the compositor's D-Bus ids (which start at 1 and climb), so a
  * shell toast can never be mistaken for an application's notification or
- * answered on its behalf; dismissing one sends `notification.dismiss`
- * for an id nobody owns, which the compositor drops. */
+ * answered on its behalf; dismissing or expiring one drops it locally
+ * only, since a negative id cannot deserialize into the `u32`
+ * `notification.dismiss`/`notification.expire` fields and there is no
+ * sender to tell. */
 const LOW_BATTERY_THRESHOLDS = [
   { pct: 15, state: 'low', summary: 'Battery low' },
   { pct: 5, state: 'critical', summary: 'Battery critical' },

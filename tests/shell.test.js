@@ -3689,6 +3689,64 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('clicking the card dismisses every message in it too',
     JSON.stringify(clicked) === JSON.stringify([214, 215]) && cards().length === 0);
 
+  /* A shell-local toast (a negative id, as bar.js draws the low-battery
+   * warnings) is dropped locally only. It was never the compositor's to
+   * close, and its id cannot deserialize into the `u32`
+   * `notification.dismiss`/`notification.expire` fields — so dismissing or
+   * expiring one sends neither, while the card still leaves. A compositor
+   * notification beside it in a mixed card is still told. */
+  {
+    const show = sh.showNotification;
+    check('the shell exposes showNotification for the toast checks',
+      typeof show === 'function');
+    const realTimeout = global.setTimeout;
+    let toastTimer = null;
+    global.setTimeout = (fn, ms) => {
+      if (ms === 50) toastTimer = fn;
+      return 1;
+    };
+    try {
+      show({ id: -9001, app_name: 'Viewport', summary: 'Battery low',
+        body: 'shell toast', urgency: 1, timeout: 50, actions: [], at: 0 });
+      check('a shell-local toast draws like any popup', cards().length === 1);
+      const expireBefore = sent.length;
+      toastTimer?.();
+      check('expiring a shell toast sends no notification.expire',
+        !sent.slice(expireBefore).some((m) => m.type === 'notification.expire')
+        && cards().length === 0);
+
+      show({ id: -9002, app_name: 'Viewport', summary: 'Battery low',
+        body: 'shell toast 2', urgency: 1, timeout: 0, actions: [], at: 0 });
+      const dismissBefore = sent.length;
+      dismissOf(cards()[0]).dispatch('mousedown', {});
+      check('dismissing a shell toast sends no notification.dismiss',
+        !sent.slice(dismissBefore).some((m) => m.type === 'notification.dismiss')
+        && cards().length === 0);
+
+      /* A mixed card: the compositor message is still told, the toast is not. */
+      show({ id: -9003, app_name: 'mail', summary: 'Mixed', body: 'toast',
+        urgency: 1, timeout: 0, actions: [], at: 0 });
+      notify(216, 'mail', 'Mixed', 'real');
+      check('a shell toast and a real message can share a card',
+        cards().length === 1 && countOf(cards()[0])?.textContent === '2');
+      const mixedBefore = sent.length;
+      dismissOf(cards()[0]).dispatch('mousedown', {});
+      const mixedDismissed = sent.slice(mixedBefore)
+        .filter((m) => m.type === 'notification.dismiss').map((m) => m.id);
+      check('dismissing the mixed card tells only the compositor sender',
+        JSON.stringify(mixedDismissed) === JSON.stringify([216])
+        && cards().length === 0);
+    } finally {
+      global.setTimeout = realTimeout;
+    }
+    emit({ type: 'output.layout', outputs: [{
+      name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true }] });
+    check('the popup strip is usable again after the toast checks',
+      cards().length === 0);
+  }
+
   /* "Consecutive" is literal: an unrelated notification in between starts a
      new card rather than joining the one before it. */
   notify(203, 'mail', 'New message', 'third');

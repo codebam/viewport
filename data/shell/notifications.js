@@ -664,6 +664,17 @@ function retireNotificationGroup(group, immediate = false) {
   reportNotificationRect();
 }
 
+/* Whether an id names a notification the compositor owns, as opposed to a
+ * shell-local toast (bar.js counts the low-battery warnings down from -1).
+ * The wire fields are `u32` (`notification.dismiss`/`notification.expire` in
+ * request.rs), so a negative id cannot be sent back at all — serde refuses
+ * it rather than delivering it to nobody. A shell toast is dropped locally
+ * only: it was never the compositor's to close, and there is no sender to
+ * tell. The local removal happens either way, before this is asked. */
+function isCompositorNotificationId(id) {
+  return typeof id === 'number' && Number.isInteger(id) && id >= 0;
+}
+
 /* Close every message in a card, telling each sender it was dismissed. The
  * card itself leaves once. */
 function dismissNotificationGroup(group) {
@@ -675,7 +686,9 @@ function dismissNotificationGroup(group) {
   }
   group.messages.length = 0;
   retireNotificationGroup(group);
-  for (const id of ids) send({ type: 'notification.dismiss', id });
+  for (const id of ids) {
+    if (isCompositorNotificationId(id)) send({ type: 'notification.dismiss', id });
+  }
 }
 
 function showNotification(message) {
@@ -777,7 +790,9 @@ function dropNotification(id, expired, immediate = false) {
     reportNotificationRect();
   }
 
-  if (expired) send({ type: 'notification.expire', id });
+  if (expired && isCompositorNotificationId(id)) {
+    send({ type: 'notification.expire', id });
+  }
 }
 
 /* How long an exit animation is given before it is finished by hand. Well past
@@ -808,7 +823,9 @@ function rehomeNotifications(gone) {
         const entry = notifications.get(record.id);
         if (entry) clearTimeout(entry.timer);
         notifications.delete(record.id);
-        send({ type: 'notification.dismiss', id: record.id });
+        if (isCompositorNotificationId(record.id)) {
+          send({ type: 'notification.dismiss', id: record.id });
+        }
       }
       group.messages.length = 0;
       clearTimeout(group.fallback);
