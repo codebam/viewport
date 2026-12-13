@@ -237,7 +237,9 @@ change the
 compositor's copy of the configuration and re-announce it, without touching
 any file. That is the tier a wallpaper cycler runs on, and the tier the
 settings panel runs on: a value applies the moment it is set and is gone at
-the next restart, which is exactly what "let me try this" means. `docs/ipc.md`
+the next restart, which is exactly what "let me try this" means — unless
+`config.save` is sent, which writes the effective value (including the whole
+`extensions` policy) into the overlay below. `docs/ipc.md`
 has the shape of each message; which keys still lack a setter is tracked in
 `docs/roadmap.md` — the aim is every setting, and the ones that do not have
 one yet are listed there by name.
@@ -245,7 +247,9 @@ one yet are listed there by name.
 **Saved** — `~/.config/viewport/settings.json`, beside the bootstrap file and
 written only by `config.save`. It holds whatever the runtime tier was last
 asked for, and it is applied *over* the bootstrap file at every start and every
-reload. This is what makes a change from the settings panel stick.
+reload. This is what makes a change from the settings panel stick. The saved
+`extensions` block is the effective policy (`enabled`, `hot_reload`, `enable`,
+`disable`); it never carries `dirs`, which stays in the bootstrap file.
 
 The bootstrap file is never rewritten, deliberately. It is hand-written JSONC —
 comments, blank lines, keys grouped the way you think about them — and no round

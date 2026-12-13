@@ -101,6 +101,7 @@ pub enum SettingKey {
     Keyboard,
     Notifications,
     Magnify,
+    Extensions,
 }
 
 /// The overlay file that goes beside a config file.
@@ -274,6 +275,13 @@ pub struct Overlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnify: Option<viewport_ipc::event::Magnify>,
 
+    /// Spelled the way the `extensions` block spells it, minus `dirs` (see
+    /// `viewport_ipc::event::Extensions`): only the policy a runtime
+    /// `config.extensions` changed, so a save keeps a runtime disable
+    /// instead of letting the file's policy quietly take it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<viewport_ipc::event::Extensions>,
+
     /// The monitors, by connector name.
     ///
     /// A `BTreeMap` rather than a `HashMap` so the file comes out in the same
@@ -328,6 +336,7 @@ impl Overlay {
             input: _,
             notifications,
             magnify,
+            extensions,
             outputs: _,
         } = self;
 
@@ -439,6 +448,9 @@ impl Overlay {
         }
         if magnify.is_some() {
             keys.insert(SettingKey::Magnify);
+        }
+        if extensions.is_some() {
+            keys.insert(SettingKey::Extensions);
         }
         keys
     }
@@ -1078,6 +1090,23 @@ pub fn apply(into: &mut crate::config::File, overlay: &Overlay) {
         into.magnify.step = Some(magnify.step);
         into.magnify.max = Some(magnify.max);
     }
+    if let Some(extensions) = overlay.extensions.as_ref() {
+        // Field-by-field like `apply_config`'s extensions block, so a
+        // partial saved policy leaves the file's other fields standing.
+        // `dirs` is never carried (see `viewport_ipc::event::Extensions`).
+        if let Some(value) = extensions.enabled {
+            into.extensions.enabled = Some(value);
+        }
+        if let Some(value) = extensions.hot_reload {
+            into.extensions.hot_reload = Some(value);
+        }
+        if let Some(value) = extensions.enable.clone() {
+            into.extensions.enable = Some(value);
+        }
+        if let Some(value) = extensions.disable.clone() {
+            into.extensions.disable = Some(value);
+        }
+    }
     // Per monitor, not the whole map: the overlay holds only the monitors the
     // panel touched, and a config-file block for an untouched one has to
     // survive.
@@ -1320,6 +1349,12 @@ mod tests {
                 step: 0.25,
                 max: 6.0,
             }),
+            extensions: Some(viewport_ipc::event::Extensions {
+                enabled: Some(false),
+                hot_reload: Some(false),
+                enable: Some(vec!["clock-plus".to_owned()]),
+                disable: Some(vec!["workspace-pill".to_owned()]),
+            }),
             outputs,
         }
     }
@@ -1442,6 +1477,17 @@ mod tests {
         assert_eq!(file.notifications.dnd, Some(true));
         assert_eq!(file.magnify.step, Some(0.25));
         assert_eq!(file.magnify.max, Some(6.0));
+        assert_eq!(file.extensions.enabled, Some(false));
+        assert_eq!(file.extensions.hot_reload, Some(false));
+        assert_eq!(
+            file.extensions.enable.as_deref(),
+            Some(["clock-plus".to_owned()].as_slice())
+        );
+        assert_eq!(
+            file.extensions.disable.as_deref(),
+            Some(["workspace-pill".to_owned()].as_slice())
+        );
+        assert_eq!(file.extensions.dirs, None);
 
         let output = file
             .outputs
@@ -1806,6 +1852,19 @@ mod tests {
             into.wallpaper_options.as_ref().and_then(|o| o.get("angle")),
             Some(&serde_json::json!(45))
         );
+        // The extension policy round-trips per field; `dirs` stays absent so
+        // the file's own scan directories keep standing.
+        assert_eq!(into.extensions.enabled, Some(false));
+        assert_eq!(into.extensions.hot_reload, Some(false));
+        assert_eq!(
+            into.extensions.enable.as_deref(),
+            Some(["clock-plus".to_owned()].as_slice())
+        );
+        assert_eq!(
+            into.extensions.disable.as_deref(),
+            Some(["workspace-pill".to_owned()].as_slice())
+        );
+        assert_eq!(into.extensions.dirs, None);
     }
 
     /// `docs/ipc.md`'s "What is written" is the one user-facing statement of
