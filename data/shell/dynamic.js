@@ -354,6 +354,60 @@ function moveLeafInOrder(workspace, id, direction) {
   return true;
 }
 
+/* Move one generated frame one place through the order an arrangement is
+ * built from, taking its whole subtree with it.
+ *
+ * The leaf version swaps one window: a frame holding three is not moved by
+ * repeating it, which would scatter the frame's windows one at a time and
+ * leave the arrangement to re-group them some other way. The container's
+ * windows are contiguous in the order — the arrangement built that order
+ * from the frame — so the moved run and the sibling run next to it trade
+ * places as two runs, and the arrangement rebuilt from the result keeps
+ * the frame together. One place per press, in every direction, as
+ * moveLeafInOrder does.
+ *
+ * Which sibling it trades with is the one next to the frame in its own
+ * parent: whatever child of that parent sits before the frame, or after
+ * it. At the end of the order there is nothing to trade with, so it
+ * returns false the way moveLeafInOrder does and the caller carries the
+ * focused window to the next output.
+ *
+ * The rebuild replaces every generated frame, the moved one included, so
+ * spend the selection rather than leave it pointing at a frame that no
+ * longer exists: a stale container would swallow the next move and carry
+ * the focused window off the workspace instead of stepping it one place.
+ */
+function moveContainerInOrder(workspace, container, direction) {
+  const root = workspaces.get(workspace);
+  if (!root || container === root) return false;
+
+  const parent = findParentOf(root, container);
+  if (!parent) return false;
+
+  const forward = direction === 'right' || direction === 'down';
+  const index = parent.children.indexOf(container);
+  const sibling = parent.children[index + (forward ? 1 : -1)];
+  if (!sibling) return false;
+
+  const ids = dynamicOrder(root);
+  const block = dynamicOrder(container);
+  const run = dynamicOrder(sibling);
+  const start = ids.indexOf(block[0]);
+  const runStart = ids.indexOf(run[0]);
+  if (start < 0 || runStart < 0) return false;
+
+  const reordered = [
+    ...ids.slice(0, Math.min(start, runStart)),
+    ...(forward ? run : block),
+    ...(forward ? block : run),
+    ...ids.slice(Math.max(start + block.length, runStart + run.length)),
+  ];
+
+  clearSelection();
+  adoptArrangement(root, arrangementFor(workspace, reordered, root));
+  return true;
+}
+
 /* Every workspace, on the way into a relayout. */
 function arrangeAll() {
   for (const workspace of workspaces.keys()) arrangeWorkspace(workspace);

@@ -4747,6 +4747,55 @@ if (mode === 'tiling') {
     }
 
     {
+      /* Moving a whole container inside a generated arrangement.
+       *
+       * focus_parent selects a frame the arrangement built — the stack in
+       * master-stack, a row in the grid — and window.move then moves that
+       * frame, not the focused leaf. Splicing the generated tree cannot say
+       * that to the next relayout: arrangeAll rebuilds the tree from window
+       * order, so the splice is re-parented back into its order slot (the
+       * press does nothing) or, where the splice also changed the order,
+       * re-read as a plain reorder of the neighbouring frames. The
+       * container trades places with the sibling next to it in the order
+       * instead, whole subtrees at a time — the stack crosses the master,
+       * the lower row crosses the one above it — which is the container
+       * version of the one-place leaf move above.
+       *
+       * The rebuild replaces every generated frame, the selected one
+       * included, so a container move spends the selection: the leaf walks
+       * that restore the pinned order below would fall through to carrying
+       * the focused window off the workspace if it still pointed at a frame
+       * that no longer exists. */
+      arrange('master-stack');
+      focusOn(213);
+      emit({ type: 'shell.command', command: 'window.focus_parent' });
+      move('up');
+      check('moving the selected stack up trades it with the master in the order',
+        order() === '211,212,213,210'
+        && shape() === '(horizontal/split:211 (vertical/split:212 213 210))');
+      focusOn(210);
+      for (let step = 0; step < 3; step++) move('left');
+      check('and walking the master back restores the pinned stack',
+        order() === '210,211,212,213');
+
+      arrange('grid');
+      focusOn(212);
+      emit({ type: 'shell.command', command: 'window.focus_parent' });
+      move('up');
+      check('moving a selected grid row up trades it with the row above',
+        order() === '212,213,210,211'
+        && shape() === '(vertical/split:(horizontal/split:212 213) (horizontal/split:210 211))');
+      focusOn(210);
+      move('left');
+      move('left');
+      focusOn(211);
+      move('left');
+      move('left');
+      check('and walking both rows back restores the pinned grid',
+        order() === '210,211,212,213');
+    }
+
+    {
       /* A window opening joins the arrangement beside the focused one — where
          insertLeaf put it — and the arrangement is rebuilt around the order
          that produced. Closing it has to put the arrangement back exactly:
