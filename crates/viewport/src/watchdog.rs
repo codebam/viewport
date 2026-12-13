@@ -152,6 +152,18 @@ impl Watchdog {
         self.waiting.clear();
     }
 
+    /// Whether `epoch` is the live arming, without spending it.
+    ///
+    /// [`Self::fire`] is the spending check — it consumes the arming on
+    /// success, which is exactly what the locked path must not do. The lock
+    /// branch in `watchdog_fire` needs the same verdict without the spend:
+    /// only the live deadline may re-arm itself, or a stale timer firing
+    /// behind the lock would supersede the live arming and push the
+    /// post-unlock rescue out by a full timeout per stale fire.
+    pub fn is_live(&self, epoch: u64) -> bool {
+        !self.shutting_down && epoch == self.epoch && !self.waiting.is_empty()
+    }
+
     /// The deadline armed as `epoch` came due.
     ///
     /// Returns the windows still owed a rectangle, or `None` when this deadline
@@ -159,7 +171,7 @@ impl Watchdog {
     /// away. One-shot: a returned set consumes the arming, so the same deadline
     /// cannot lay the desktop out twice.
     pub fn fire(&mut self, epoch: u64) -> Option<Vec<u32>> {
-        if self.shutting_down || epoch != self.epoch || self.waiting.is_empty() {
+        if !self.is_live(epoch) {
             return None;
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -177,10 +189,7 @@ impl Watchdog {
     /// without waiting out [`TIMEOUT`], which is the only way to pin what a
     /// lock screen does to an arming.
     pub fn pending(&self) -> Option<u64> {
-        if self.shutting_down || self.waiting.is_empty() {
-            return None;
-        }
-        Some(self.epoch)
+        self.is_live(self.epoch).then_some(self.epoch)
     }
 }
 

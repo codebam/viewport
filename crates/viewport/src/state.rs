@@ -2903,11 +2903,17 @@ impl ViewportState {
         // was before it — so taking it here would leave a window that mapped
         // into the lock unplaced for good, until another window happened to
         // map. Arm again instead and let the deadline that comes due after the
-        // lock is gone do the rescue. `arm_watchdog` re-derives what is still
-        // owed, so a shell that placed everything behind the lock leaves no
-        // timer running at all.
+        // `arm_watchdog` re-derives what is still owed, so a shell that placed
+        // everything behind the lock leaves no timer running at all. Only the
+        // live arming may re-arm here: a queued timer cannot be taken back,
+        // so a superseded one still fires, and letting it re-arm would bump
+        // the epoch over the live deadline and push the post-unlock rescue
+        // out by a full timeout per stale fire. A stale fire behind the lock
+        // has nothing to say, exactly as it would unlocked.
         if self.locked {
-            self.arm_watchdog();
+            if self.watchdog.is_live(deadline) {
+                self.arm_watchdog();
+            }
             return;
         }
         let Some(waiting) = self.watchdog.fire(deadline) else {
@@ -6246,6 +6252,61 @@ mod tests {
             (view.box_.width, view.box_.height),
             (1920, 1080),
             "the rescue gives it the whole output, as it would have without the lock"
+        );
+    }
+
+    /// A stale deadline firing behind the lock must not re-arm over the live
+    /// arming.
+    ///
+    /// Timers cannot be un-queued, so a superseded timer still fires. The
+    /// locked branch used to re-arm unconditionally, which bumped the epoch
+    /// and replaced the live deadline with a fresh full timeout: each stale
+    /// fire behind the lock postponed the post-unlock rescue by another
+    /// [`crate::watchdog::TIMEOUT`]. A deadline that is not the live arming
+    /// has nothing to say, locked or not.
+    #[test]
+    fn a_stale_deadline_firing_under_lock_does_not_supersede_the_live_arming() {
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("wd-lock-stale");
+        let (id, _surface, _xdg_surface, _toplevel, _buffer) = h.create_and_map(300, 200, "stale");
+        let stale = h
+            .state
+            .watchdog
+            .pending()
+            .expect("a window the shell has not placed is watched");
+
+        // A second arming supersedes the first: `stale` is now a timer that
+        // will still fire, but no longer speaks for this session.
+        h.state.arm_watchdog();
+        let live = h
+            .state
+            .watchdog
+            .pending()
+            .expect("the replacement arming is the live one");
+        assert_ne!(live, stale);
+
+        // The stale timer comes due behind the lock screen.
+        h.state.locked = true;
+        h.state.watchdog_fire(stale);
+
+        assert_eq!(
+            h.state.watchdog.pending(),
+            Some(live),
+            "a stale fire behind the lock must leave the live arming untouched"
+        );
+        assert!(
+            !h.state.views.get(id).expect("view").placed,
+            "no rescue is drawn behind the lock screen"
+        );
+
+        // Unlocked: the live deadline comes due and rescues as usual, on its
+        // original schedule rather than a pushed-back one.
+        h.state.locked = false;
+        h.state.watchdog_fire(live);
+        assert!(
+            h.state.views.get(id).expect("view").placed,
+            "the rescue happens when the live deadline comes due after unlock"
         );
     }
 
