@@ -174,6 +174,28 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             );
             return;
         }
+        // A size the output never advertised, with no rate to build a custom
+        // modeline from, resolves to nothing: `resolve_output_mode` finds no
+        // advertised mode and refuses the fallback. Every check above passed it
+        // anyway, so the request armed the twelve-second revert, marked the head
+        // touched and configured, and then applied no mode at all — `999x999@0`
+        // reported success, changed nothing, and twelve seconds later the
+        // countdown warned "no output.confirm within 12s" and put back a desktop
+        // nothing had moved. Refused here, with the other per-field bounds and
+        // before the change becomes provisional, so a position or scale beside
+        // it is not applied either. Zero stays "any rate at this size" for the
+        // sizes the connector does offer; a custom modeline needs the rate.
+        if resolve_output_mode(&output, mode).is_none() {
+            reject(
+                state,
+                "output.configure",
+                &format!(
+                    "mode {}x{}@{} is not one this output carries (a custom mode needs a refresh)",
+                    mode.width, mode.height, mode.refresh
+                ),
+            );
+            return;
+        }
     }
     {
         use crate::output_management::layout_coord_ok;
@@ -606,6 +628,151 @@ fn to_smithay_transform(transform: Transform) -> SmithayTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use smithay::output::{PhysicalProperties, Subpixel};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    /// One live state with a single 1920x1080 head mapped at the origin — the
+    /// least a request needs to be servable. The event loop is returned with it
+    /// because the state holds nothing but its handle, and a deadline armed on a
+    /// handle whose loop has been dropped is not the code under test.
+    fn state_with_a_head() -> (EventLoop<'static, ViewportState>, ViewportState, Output) {
+        let mut event_loop: EventLoop<'static, ViewportState> =
+            EventLoop::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+
+        let output = Output::new(
+            "UNIT-1".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = OutputMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(SmithayTransform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        state.map_output_at(&output, (0, 0));
+        (event_loop, state, output)
+    }
+
+    fn configure(mode: Option<ModeRequest>, x: Option<i32>) -> OutputConfigure {
+        OutputConfigure {
+            name: "UNIT-1".to_owned(),
+            enabled: None,
+            mode,
+            scale: None,
+            transform: None,
+            adaptive_sync: None,
+            vrr: None,
+            mirror: None,
+            x,
+            y: None,
+        }
+    }
+
+    /// `999x999@0` names no modeline: the output never advertised that size,
+    /// and a custom mode cannot be built without a rate. It used to pass every
+    /// check, arm the twelve-second revert and then apply nothing at all — the
+    /// countdown warned "no output.confirm within 12s" and re-applied a desktop
+    /// nothing had moved, while the head was written down as configured.
+    #[test]
+    fn a_mode_that_resolves_to_nothing_is_refused_rather_than_armed() {
+        let (_loop, mut state, output) = state_with_a_head();
+        let live = output.current_mode().expect("the head carries a mode");
+
+        output_configure(
+            &mut state,
+            configure(
+                Some(ModeRequest {
+                    width: 999,
+                    height: 999,
+                    refresh: 0,
+                }),
+                None,
+            ),
+        );
+
+        assert_eq!(
+            output.current_mode(),
+            Some(live),
+            "a request that names nothing must leave the mode alone"
+        );
+        assert!(
+            state.output_revert.is_none(),
+            "a request that applies nothing must not arm the twelve-second revert"
+        );
+        assert!(
+            state.output_settings_touched.is_empty(),
+            "nothing was applied, so the head is not one somebody has an opinion about"
+        );
+        assert!(
+            !state.output_configure_applied.contains("UNIT-1"),
+            "nothing was applied, so the head must not be recorded as configured"
+        );
+    }
+
+    /// The same mode beside a position that *would* land: the request is
+    /// refused whole rather than half-applied, the way every other per-field
+    /// bound in this path is. Reached on a head that is past its first
+    /// application, where the no-op check cannot cover for it.
+    #[test]
+    fn a_mode_that_resolves_to_nothing_refuses_the_position_beside_it() {
+        let (_loop, mut state, output) = state_with_a_head();
+
+        // One real configuration first, so this is not the head's first
+        // application — that path applies whatever it is given.
+        output_configure(
+            &mut state,
+            configure(
+                Some(ModeRequest {
+                    width: 1920,
+                    height: 1080,
+                    refresh: 0,
+                }),
+                None,
+            ),
+        );
+        state.confirm_output_revert();
+        assert!(state.output_configure_applied.contains("UNIT-1"));
+
+        output_configure(
+            &mut state,
+            configure(
+                Some(ModeRequest {
+                    width: 999,
+                    height: 999,
+                    refresh: 0,
+                }),
+                Some(640),
+            ),
+        );
+
+        assert_eq!(
+            state
+                .space
+                .output_geometry(&output)
+                .map(|geometry| geometry.loc),
+            Some((0, 0).into()),
+            "a refused request must not move the output"
+        );
+        assert!(
+            state.output_revert.is_none(),
+            "a refused request must not arm the twelve-second revert"
+        );
+    }
 
     /// The shell's buffer is the whole layout, so a position has to be judged
     /// by what it does to the desk's extent and not only by where it puts one
