@@ -708,6 +708,12 @@ mod tests {
         Registry::default()
     }
 
+    /// A portal request path with the given leaf.
+    fn path(leaf: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/org/freedesktop/portal/desktop/request{leaf}"))
+            .expect("a valid path")
+    }
+
     #[test]
     fn nothing_is_held_to_begin_with() {
         assert!(!registry().inhibited());
@@ -967,5 +973,208 @@ mod tests {
             registry.release(live, None).is_some(),
             "the live hold survived"
         );
+    }
+
+    /// Every hold is named by a value no other hold in the session has.
+    ///
+    /// The cookie is the handle an application remembers for hours, and
+    /// `UnInhibit` is a bare integer on a bus every process can reach. Two
+    /// live holds sharing one would mean one client's release ends the
+    /// other's — the second's `UnInhibit` then finds nothing while its screen
+    /// darkens under the film.
+    #[test]
+    fn cookies_are_unique() {
+        let registry = registry();
+        let mut seen = std::collections::HashSet::new();
+        // Spread across owners: the per-owner ceiling is not what this is
+        // measuring, and hitting it would look like a uniqueness failure.
+        for n in 0..MAX_HOLDS_PER_OWNER * 2 {
+            let cookie = registry.hold(Some(format!(":1.{n}")), "app", "reason");
+            assert_ne!(cookie, 0, "hold {n} was refused");
+            assert!(seen.insert(cookie), "cookie {cookie} was handed out twice");
+        }
+        assert_eq!(seen.len(), MAX_HOLDS_PER_OWNER * 2);
+        assert_eq!(registry.holds(), seen.len(), "one row per cookie");
+    }
+
+    /// A cookie that was given back is not handed to the next caller.
+    ///
+    /// "Never reused within a session" is the rule the counter exists for: a
+    /// client that released and a client that then asked would otherwise name
+    /// the same row, and a stale `UnInhibit` arriving from the first would end
+    /// the second one's hold — or be indistinguishable from a double release.
+    #[test]
+    fn a_released_cookie_is_not_handed_out_again() {
+        let registry = registry();
+        let first = registry.hold(Some(":1.7".to_owned()), "mpv", "playing video");
+        assert!(registry.release(first, Some(":1.7")).is_some());
+        let second = registry.hold(Some(":1.9".to_owned()), "firefox", "playing video");
+        assert_ne!(first, second, "the released cookie came back round");
+        assert!(
+            registry.release(first, Some(":1.9")).is_none(),
+            "the stale cookie named nothing"
+        );
+        assert!(
+            registry.inhibited(),
+            "and the new hold still decides the answer"
+        );
+    }
+
+    /// Releasing the same cookie twice is answered, not failed.
+    ///
+    /// Clients call `UnInhibit` on their way out and again from some cleanup
+    /// path, and a cookie nobody holds is the state the caller wanted. What
+    /// must not happen is the second call taking a decision on someone else's
+    /// behalf: it must drop no row and so change no suspend decision.
+    #[test]
+    fn releasing_the_same_cookie_twice_is_a_no_op() {
+        let registry = registry();
+        let cookie = registry.hold(Some(":1.7".to_owned()), "mpv", "playing video");
+        let other = registry.hold(Some(":1.9".to_owned()), "firefox", "playing video");
+        assert!(registry.release(cookie, Some(":1.7")).is_some());
+        let after_first = registry.holds();
+        assert!(registry.inhibited(), "the other hold is still standing");
+        assert!(registry.release(cookie, Some(":1.7")).is_none());
+        assert!(registry.release(cookie, Some(":1.7")).is_none());
+        assert_eq!(
+            registry.holds(),
+            after_first,
+            "a stale release took a row with it"
+        );
+        assert_eq!(registry.holds(), 1);
+        assert!(
+            registry.inhibited(),
+            "the remaining hold still decides the answer"
+        );
+        assert!(registry.release(other, Some(":1.9")).is_some());
+        assert!(!registry.inhibited());
+    }
+
+    /// Closing the same portal request twice is likewise a no-op: the frontend
+    /// closes on teardown and again when the object goes, and the second close
+    /// must not take another request's row.
+    #[test]
+    fn closing_a_request_twice_is_a_no_op() {
+        let registry = registry();
+        let a = path("/1_7/a");
+        let b = path("/1_7/b");
+        assert!(registry.hold_request(
+            a.clone(),
+            Some(":1.7".to_owned()),
+            "org.gnome.Totem",
+            "video"
+        ));
+        assert!(registry.hold_request(
+            b.clone(),
+            Some(":1.7".to_owned()),
+            "org.gnome.Totem",
+            "video"
+        ));
+        assert!(registry.release_request(&a).is_some());
+        assert!(registry.release_request(&a).is_none());
+        assert_eq!(registry.holds(), 1, "the second close left b alone");
+        assert!(registry.inhibited());
+        assert!(registry.release_request(&b).is_some());
+        assert!(!registry.inhibited());
+    }
+
+    /// A client that dies loses every hold it had, and nothing else.
+    ///
+    /// One client holds more than one thing — two films, a call, a download —
+    /// and a player killed mid-film never calls `UnInhibit` for any of them.
+    /// The drop is by owner, so it has to sweep all of its cookies and all of
+    /// its request objects while leaving another client's holds standing.
+    #[test]
+    fn a_dead_client_loses_every_hold_it_had() {
+        let registry = registry();
+        let mine: Vec<u32> = (0..4)
+            .map(|_| registry.hold(Some(":1.7".to_owned()), "chromium", "playing video"))
+            .collect();
+        let request = path("/1_7/call");
+        assert!(registry.hold_request(
+            request.clone(),
+            Some(":1.7".to_owned()),
+            "chromium",
+            "call"
+        ));
+        let theirs = registry.hold(Some(":1.9".to_owned()), "firefox", "playing video");
+
+        assert_eq!(registry.drop_owner(":1.7"), vec![request.clone()]);
+        for cookie in &mine {
+            assert!(
+                registry.held_for(*cookie).is_none(),
+                "cookie {cookie} outlived its owner"
+            );
+            assert!(
+                registry.release(*cookie, Some(":1.7")).is_none(),
+                "cookie {cookie} is still releasable"
+            );
+        }
+        assert!(registry.release_request(&request).is_none());
+        assert_eq!(registry.holds(), 1, "only the other client's hold is left");
+        assert!(
+            registry.inhibited(),
+            "the other client is still watching something"
+        );
+        assert!(registry.release(theirs, Some(":1.9")).is_some());
+        assert!(!registry.inhibited());
+    }
+
+    /// Either interface alone is enough to keep the session up.
+    ///
+    /// `refresh_idle_inhibit` asks the registry one question and reads the
+    /// answer off that one table. A hold taken by a browser over
+    /// `org.freedesktop.ScreenSaver` and one taken through
+    /// `org.freedesktop.impl.portal.Inhibit` are the same kind of row to the
+    /// idle path, so each alone answers yes — and the ceiling counts them
+    /// together, because they are one table.
+    #[test]
+    fn either_interface_alone_holds_the_screen() {
+        let cookie_only = registry();
+        let cookie = cookie_only.hold(Some(":1.7".to_owned()), "firefox", "playing video");
+        assert_ne!(cookie, 0);
+        assert!(cookie_only.inhibited());
+        assert_eq!(cookie_only.holds(), 1);
+
+        let portal_only = registry();
+        assert!(portal_only.hold_request(
+            path("/1_9/t"),
+            Some(":1.9".to_owned()),
+            "org.gnome.Totem",
+            "video"
+        ));
+        assert!(portal_only.inhibited());
+        assert_eq!(portal_only.holds(), 1);
+    }
+
+    /// The per-owner ceiling is one ceiling, not one per interface: a session
+    /// peer cannot double its allowance by alternating between them.
+    #[test]
+    fn the_per_owner_ceiling_counts_both_interfaces() {
+        let registry = registry();
+        for _ in 0..MAX_HOLDS_PER_OWNER - 1 {
+            assert_ne!(registry.hold(Some(":1.7".to_owned()), "app", "reason"), 0);
+        }
+        let last = path("/1_7/last");
+        assert!(
+            registry.hold_request(last, Some(":1.7".to_owned()), "app", "reason"),
+            "the sixteenth hold fits"
+        );
+        assert!(
+            !registry.hold_request(
+                path("/1_7/blocked"),
+                Some(":1.7".to_owned()),
+                "app",
+                "reason"
+            ),
+            "the ceiling is shared between the interfaces"
+        );
+        assert_eq!(
+            registry.hold(Some(":1.7".to_owned()), "app", "reason"),
+            0,
+            "and so is the refusal"
+        );
+        assert_eq!(registry.holds(), MAX_HOLDS_PER_OWNER);
+        assert!(registry.inhibited(), "the holds already taken still stand");
     }
 }
