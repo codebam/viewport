@@ -664,7 +664,12 @@ impl smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabHandler for V
             matches.then(|| element.clone())
         })?;
         if !self.locked && current.is_some_and(|focus| focus.surface() == surface) {
-            crate::keyboard_focus::KeyboardFocus::for_window(&element)
+            // An override-redirect window is no view, so `for_window` refuses
+            // it; `for_popup` is the one path that answers for it, and only
+            // for one that expects keystrokes. The grant is still earned: the
+            // window must already hold the keys, which is how a focused menu
+            // takes its own keyboard grab.
+            crate::keyboard_focus::KeyboardFocus::for_popup(&element)
         } else {
             None
         }

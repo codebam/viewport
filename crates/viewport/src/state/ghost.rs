@@ -301,7 +301,11 @@ impl ViewportState {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        // Front first: `elements` runs bottom to top.
+        // Front first: `elements` runs bottom to top. Read through
+        // `for_window`, which refuses override-redirect X11 windows: they are
+        // in the space but are no view, and a menu must never be handed the
+        // keyboard here — that is how a closing popup ended up focusing the
+        // topmost menu instead of the window it came from.
         let live: Vec<_> = self
             .space
             .elements()

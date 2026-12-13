@@ -162,6 +162,24 @@ impl XwmHandler for ViewportState {
                 self.space.unmap_elem(&element);
                 self.needs_render = true;
                 let _ = self.refresh_pointer_focus();
+                // A menu that closes while it holds the keyboard leaves the
+                // seat naming a surface that is no longer drawn: every
+                // keystroke after it is dropped until a click moves the
+                // focus. The keys go back to the front of the desk, which is
+                // the window the menu was opened from. Only when the menu
+                // really held them, so a tooltip unmapping takes nothing,
+                // and behind a lock screen nothing is taken from the
+                // password box.
+                if let Some(surface) = window.wl_surface() {
+                    let held = self
+                        .seat
+                        .get_keyboard()
+                        .and_then(|keyboard| keyboard.current_focus())
+                        .is_some_and(|focus| focus.is_surface(&surface));
+                    if held {
+                        self.give_back_popup_keyboard(&surface);
+                    }
+                }
             }
             return;
         };

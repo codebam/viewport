@@ -1547,17 +1547,36 @@ impl ViewportState {
                         // A click on a tiled window must not bury the
                         // floating one that was over it.
                         self.restack();
-                        // By window rather than by toplevel: an X11
-                        // window has no toplevel, and reaching for one
-                        // focused nothing at all.
-                        if let Some(focus) =
-                            crate::keyboard_focus::KeyboardFocus::for_window(&window)
-                        {
-                            keyboard.set_focus(self, Some(focus), serial);
-                        }
-                        self.activate_view(id);
-                        if id != self.focused {
-                            self.notify_focus(id);
+                        if id == NO_VIEW {
+                            // An override-redirect X11 window: in the
+                            // Space but no view — a menu or a tooltip, which
+                            // placed itself. A press on it is not a focus
+                            // change: the shell keeps the window the menu
+                            // came from, and that window stays activated, or
+                            // its own menu greys it out while it is open and
+                            // the taskbar says nothing is focused. A menu
+                            // that asks for the keyboard still gets it,
+                            // because an X11 menu that is not focused is
+                            // inert; a tooltip asks for nothing and gets
+                            // nothing.
+                            if let Some(focus) =
+                                crate::keyboard_focus::KeyboardFocus::for_popup(&window)
+                            {
+                                keyboard.set_focus(self, Some(focus), serial);
+                            }
+                        } else {
+                            // By window rather than by toplevel: an X11
+                            // window has no toplevel, and reaching for one
+                            // focused nothing at all.
+                            if let Some(focus) =
+                                crate::keyboard_focus::KeyboardFocus::for_window(&window)
+                            {
+                                keyboard.set_focus(self, Some(focus), serial);
+                            }
+                            self.activate_view(id);
+                            if id != self.focused {
+                                self.notify_focus(id);
+                            }
                         }
                     }
                 }

@@ -26,6 +26,7 @@ use smithay::input::Seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Serial};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::xwayland::xwm::{WmInputModel, WmWindowType};
 use smithay::xwayland::X11Surface;
 
 use crate::state::ViewportState;
@@ -60,6 +61,74 @@ pub struct X11Focus {
     pub surface: WlSurface,
 }
 
+/// What an X11 window may hold the keyboard as.
+///
+/// Two facts decide it, and neither is something the window registry can
+/// answer: whether the window is override-redirect (the manager never placed
+/// it, so it is no view) and whether it expects keystrokes at all (ICCCM's
+/// input model, plus the one type that says the opposite outright).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11Keyboard {
+    /// A window the manager placed: a view, and a view may always hold the
+    /// keyboard.
+    View,
+    /// An override-redirect window that expects keyboard input — a menu.
+    ///
+    /// It may be handed the keyboard by the user's press on it, and nothing
+    /// else resolves focus to it: it is in the `Space` but is no view, so a
+    /// focus on it leaves the shell with no focused view and takes the keys
+    /// from the window it belongs to.
+    Popup,
+    /// An override-redirect window that does not expect keyboard input — a
+    /// tooltip, a splash, a dock. It never holds the keyboard.
+    Never,
+}
+
+impl X11Keyboard {
+    /// Classify an X11 window from the facts the answer depends on.
+    ///
+    /// [`WmInputModel::None`] is the client saying it never expects keyboard
+    /// input, which is exactly the tooltip case the menu path must not serve.
+    /// A window typed as a tooltip says the same thing even when its hints
+    /// leave the default in place; honouring the type there is what keeps a
+    /// tooltip from stealing the keyboard it never asked for.
+    pub fn classify(
+        override_redirect: bool,
+        window_type: Option<WmWindowType>,
+        input_model: WmInputModel,
+    ) -> Self {
+        if !override_redirect {
+            return X11Keyboard::View;
+        }
+        if window_type == Some(WmWindowType::Tooltip) || input_model == WmInputModel::None {
+            X11Keyboard::Never
+        } else {
+            X11Keyboard::Popup
+        }
+    }
+
+    /// Classify a live X11 window.
+    fn of(window: &X11Surface) -> Self {
+        Self::classify(
+            window.is_override_redirect(),
+            window.window_type(),
+            window.input_model(),
+        )
+    }
+
+    /// Whether the generic window path (`KeyboardFocus::for_window`) answers
+    /// for this window: a view, and only a view.
+    pub fn resolved_by_window(self) -> bool {
+        self == X11Keyboard::View
+    }
+
+    /// Whether a press on the window (`KeyboardFocus::for_popup`) answers for
+    /// it: a menu that asks, and nothing else.
+    pub fn resolved_by_press(self) -> bool {
+        self == X11Keyboard::Popup
+    }
+}
+
 impl KeyboardFocus {
     /// Focus for an X11 window, if it has a surface to focus yet.
     ///
@@ -79,13 +148,39 @@ impl KeyboardFocus {
     /// The distinction is not cosmetic: `Window::toplevel()` is `None` for an
     /// X11 window, so a call site that reaches for the toplevel's surface
     /// focuses nothing at all when the window came from Xwayland.
+    ///
+    /// An override-redirect X11 window is deliberately not answered for. It
+    /// sits in the `Space` but is no view: the shell never laid it out and no
+    /// view id names it, so answering for one handed a click on an X11 menu
+    /// the keyboard, deactivated the window the menu belonged to and told the
+    /// shell no view was focused. The one place such a window may be focused
+    /// is [`Self::for_popup`], on the user's press on it.
     pub fn for_window(window: &smithay::desktop::Window) -> Option<Self> {
         if let Some(x11) = window.x11_surface() {
+            if !X11Keyboard::of(x11).resolved_by_window() {
+                return None;
+            }
             return Self::x11(x11);
         }
         window
             .toplevel()
             .map(|toplevel| KeyboardFocus::Wayland(toplevel.wl_surface().clone()))
+    }
+
+    /// Focus for an override-redirect X11 window, if that window asks for it.
+    ///
+    /// An X11 menu takes the keyboard and closes when it loses it, so left
+    /// unfocused it sits there inert — the menu appears and nothing in it can
+    /// be used. Handing it the keyboard is therefore right, but only on the
+    /// user's press on it, and only for a window that expects keystrokes at
+    /// all: a tooltip must not steal the keyboard from the window under it.
+    /// Both conditions are [`X11Keyboard`]'s.
+    pub fn for_popup(window: &smithay::desktop::Window) -> Option<Self> {
+        let x11 = window.x11_surface()?;
+        if !X11Keyboard::of(x11).resolved_by_press() {
+            return None;
+        }
+        Self::x11(x11)
     }
 
     /// The Wayland surface behind this focus, whichever kind it is.
@@ -313,7 +408,77 @@ impl KeyboardTarget<ViewportState> for KeyboardFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{focus_successor, Successor};
+    use super::{focus_successor, Successor, X11Keyboard};
+    use smithay::xwayland::xwm::{WmInputModel, WmWindowType};
+
+    #[test]
+    fn keyboard_focus_managed_x11_window_is_a_view() {
+        // Placed by the manager: the ordinary case, and the only one the
+        // generic path answers for.
+        let role = X11Keyboard::classify(false, None, WmInputModel::Passive);
+        assert_eq!(role, X11Keyboard::View);
+        assert!(role.resolved_by_window());
+        assert!(!role.resolved_by_press());
+    }
+
+    #[test]
+    fn keyboard_focus_override_redirect_window_is_not_resolved_by_the_window_path() {
+        // The finding: an X11 menu is in the Space but is no view, so a click
+        // on it must not answer with a focus — that deactivated the window
+        // the menu belonged to and told the shell no view was focused.
+        let role =
+            X11Keyboard::classify(true, Some(WmWindowType::Menu), WmInputModel::LocallyActive);
+        assert_eq!(role, X11Keyboard::Popup);
+        assert!(
+            !role.resolved_by_window(),
+            "an override-redirect menu must never be the keyboard focus by way of for_window"
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_menu_that_asks_may_take_the_keyboard_on_a_press() {
+        // The other half: left unfocused an X11 menu is inert, so the press
+        // on it is the one path that hands it the keyboard.
+        for (window_type, input_model) in [
+            (Some(WmWindowType::Menu), WmInputModel::LocallyActive),
+            (
+                Some(WmWindowType::DropdownMenu),
+                WmInputModel::GloballyActive,
+            ),
+            (Some(WmWindowType::PopupMenu), WmInputModel::Passive),
+            (None, WmInputModel::Passive),
+        ] {
+            let role = X11Keyboard::classify(true, window_type, input_model);
+            assert_eq!(
+                role,
+                X11Keyboard::Popup,
+                "{window_type:?} with {input_model:?} should ask for the keyboard"
+            );
+            assert!(role.resolved_by_press());
+            assert!(!role.resolved_by_window());
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_tooltip_never_takes_the_keyboard() {
+        // A tooltip is override-redirect and its hints usually leave the
+        // default in place, so the type is what says it wants no keys.
+        let role = X11Keyboard::classify(true, Some(WmWindowType::Tooltip), WmInputModel::Passive);
+        assert_eq!(role, X11Keyboard::Never);
+        assert!(!role.resolved_by_press());
+        assert!(!role.resolved_by_window());
+    }
+
+    #[test]
+    fn keyboard_focus_popup_that_expects_no_keys_never_takes_them() {
+        // ICCCM's own "this client never expects keyboard input" — whatever
+        // the window is typed as.
+        for window_type in [Some(WmWindowType::Menu), Some(WmWindowType::Utility), None] {
+            let role = X11Keyboard::classify(true, window_type, WmInputModel::None);
+            assert_eq!(role, X11Keyboard::Never, "{window_type:?}");
+            assert!(!role.resolved_by_press());
+        }
+    }
 
     /// Window ids stand in for `KeyboardFocus` values. The policy only ever
     /// compares them, so a number answers the same questions a surface does,
