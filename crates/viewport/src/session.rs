@@ -156,22 +156,36 @@ fn temp_path_for(path: &Path, pid: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
-pub fn save(display: &OsStr, state: &str) {
+/// Save the layout for `display`, or say why it was not written.
+///
+/// The reason goes back to the caller as well as to the log: `session.save`
+/// answers a refusal with an `error` event, and silence is the one answer it
+/// cannot give — the CLI sends a no-reply message behind a barrier and reads
+/// the barrier's arrival as success, so a silent refusal is reported as a save
+/// that landed while the file still holds the previous layout.
+pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     if state.len() > MAX_SESSION_BYTES {
         tracing::warn!(
             "refusing to save a {} byte layout to session state (limit {MAX_SESSION_BYTES} bytes)",
             state.len()
         );
-        return;
+        return Err(format!(
+            "the state is {} bytes, past the {MAX_SESSION_BYTES} byte limit",
+            state.len()
+        ));
     }
     let Some(path) = path(display) else {
-        return;
+        return Err("there is no session-state directory to write to".to_owned());
     };
-    if let Err(e) = save_at(&path, state) {
-        tracing::error!(
-            "saving layout to {}: {e}; the previous layout is kept",
-            path.display()
-        );
+    match save_at(&path, state) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!(
+                "saving layout to {}: {e}; the previous layout is kept",
+                path.display()
+            );
+            Err(e.to_string())
+        }
     }
 }
 

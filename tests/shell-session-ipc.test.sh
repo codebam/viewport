@@ -6,8 +6,10 @@
 # Unit tests cover how each parses. This checks the compositor half: a
 # `session.save` followed by a `session.query` must return the exact bytes
 # that were saved (the state is opaque, and the shell's layout format lives
-# inside it), `shell.focus` must land as a `view.focused` of 0, and the lock
-# messages must behave as the built-in lock screen promises — a stale
+# inside it), a save of anything that is not a JSON object must be refused
+# with an `error` so a save the compositor did not write can never be reported
+# as one that landed, `shell.focus` must land as a `view.focused` of 0, and
+# the lock messages must behave as the built-in lock screen promises — a stale
 # generation is dropped (never checked with PAM), while the current one is
 # heard. A lock screen that answered to any generation would be a lock that
 # a queued keystroke from the previous lock could stop, which is the defect
@@ -151,7 +153,10 @@ check "view.query replays screencast.active false with no streams" yes \
 	"$(grep '"type":"screencast.active"' "$SUB_OUT" | tail -1 | grep -q '"active":false' && echo yes || echo no)"
 
 # --- session.save / session.query -----------------------------------------
-if msg -t session.save --state 'probe-layout-42' >/dev/null 2>&1; then
+# The state is opaque to the compositor, but it has to be a complete JSON
+# object: anything else is refused, and a refusal is an `error` event rather
+# than silence — silence is what the CLI would report as a save that landed.
+if msg -t session.save --state '{"probe":42}' >/dev/null 2>&1; then
 	echo "ok: session.save was accepted"
 else
 	echo "FAIL: session.save was refused" >&2
@@ -161,9 +166,9 @@ RESTORED=$(msg -t session.query 2>/dev/null | tail -1)
 check "session.query answers with a session.restore" yes \
 	"$(printf '%s' "$RESTORED" | grep -q '"type":"session.restore"' && echo yes || echo no)"
 check "and it carries the exact bytes that were saved" yes \
-	"$(printf '%s' "$RESTORED" | grep -q '"state":"probe-layout-42"' && echo yes || echo no)"
+	"$(printf '%s' "$RESTORED" | grep -qF '"state":"{\"probe\":42}"' && echo yes || echo no)"
 # A second save replaces the first whole (the state is one opaque blob).
-if msg -t session.save --state 'second-blob' >/dev/null 2>&1; then
+if msg -t session.save --state '{"probe":43}' >/dev/null 2>&1; then
 	echo "ok: a second session.save was accepted"
 else
 	echo "FAIL: a second session.save was refused" >&2
@@ -171,7 +176,18 @@ else
 fi
 RESTORED=$(msg -t session.query 2>/dev/null | tail -1)
 check "and the query returns the newest blob" yes \
-	"$(printf '%s' "$RESTORED" | grep -q '"state":"second-blob"' && echo yes || echo no)"
+	"$(printf '%s' "$RESTORED" | grep -qF '"state":"{\"probe\":43}"' && echo yes || echo no)"
+# A blob that is not a JSON object is refused, the caller is told, and the
+# layout that is already saved stays the one a restore gets.
+if msg -t session.save --state 'probe-layout-42' >/dev/null 2>&1; then
+	echo "FAIL: a non-JSON session.save was accepted" >&2
+	failures=$((failures + 1))
+else
+	echo "ok: a non-JSON session.save was refused"
+fi
+RESTORED=$(msg -t session.query 2>/dev/null | tail -1)
+check "and the refused save kept the layout that was already stored" yes \
+	"$(printf '%s' "$RESTORED" | grep -qF '"state":"{\"probe\":43}"' && echo yes || echo no)"
 
 # --- shell.focus -----------------------------------------------------------
 # The paint window must hold the focus first, or the fallback is vacuous.
