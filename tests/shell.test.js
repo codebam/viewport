@@ -17027,6 +17027,204 @@ emit({ type: 'view.removed', id: 4 });
     console.info = realInfo;
   }
 
+  /* ------------------------------------------------------------------------
+   * Bar: more to show than fits, and the workspace pill lifecycle
+   *
+   * One marked block, appended, because this file is shared with work in
+   * flight on other cards. Additions for t_e52aed13 live here and nowhere
+   * else.
+   *
+   * The chrome is a strip of kept buttons — see syncButtons in bar.js — and
+   * what it does with more items than room is a rule rather than an accident:
+   * the strip draws a window of its items and exactly one carrier stands for
+   * the rest, the item that has to stay visible is never the one clipped, and
+   * the pills leave no node behind when a workspace goes. All of that is
+   * checked here as DOM, because the DOM is the whole of what the bar
+   * promises the rest of the shell.
+   * --------------------------------------------------------------------- */
+  {
+    const sh = globalThis.__shell;
+    const out = sh.outputs.get('DP-1');
+    const relayout = (width = 1920, height = 1080) => emit({
+      type: 'output.layout',
+      outputs: [{
+        name: 'DP-1', x: 0, y: 0, width, height,
+        usable_x: 0, usable_y: 30, usable_width: width, usable_height: height - 30,
+        scale: 1, transform: 'normal', modes: [], enabled: true,
+      }],
+    });
+    const keysOf = (el) => el.children.map((b) => b.dataset.key);
+    const carriersOf = (el) => el.children.filter((b) => b.classList.contains('overflow'));
+    const buttonFor = (el, key) => el.children.find((b) => b.dataset.key === String(key));
+    /* The entries a taskbar should be showing, in the order the bar builds
+       them — the same two functions it builds them from, so this is the strip's
+       own idea of its contents rather than the test's. */
+    const taskbarKeys = (workspace) => sh.idsOfForTest(workspace)
+      .filter((id) => sh.views.has(id)).map(String);
+    /* Whether `drawn` is a contiguous run of `all`, starting somewhere: a
+       window of the list, never a reordering of it. */
+    const isWindowOf = (drawn, all) => {
+      if (drawn.length === 0) return true;
+      const at = all.indexOf(drawn[0]);
+      return at >= 0 && drawn.every((key, i) => all[at + i] === key);
+    };
+
+    relayout();
+
+    /* 1. More windows on a workspace than the taskbar has room for. */
+    const opening = out.workspace;
+    const crowd = [9401, 9402, 9403, 9404, 9405, 9406, 9407, 9408];
+    for (const id of crowd) {
+      emit({
+        type: 'view.added', id,
+        title: `a window whose title is long enough to crowd the bar ${id}`,
+        app_id: `crowd${id}`, tag: null, output: out.name, min_width: 0,
+        min_height: 0, floating: false, minimized: false, width: 640, height: 400,
+      });
+    }
+    const all = taskbarKeys(opening);
+    const drawn = keysOf(out.taskbarEl);
+    const carriers = carriersOf(out.taskbarEl);
+    check('a taskbar with more windows than room draws a window of them',
+      drawn.length > 1 && drawn.length < all.length);
+    check('and marks exactly one entry as the carrier for the rest',
+      carriers.length === 1 && carriers[0].dataset.key === 'overflow');
+    const carrier = carriers[0];
+    check('the carrier says how many entries it stands for',
+      /^\+\d+$/.test(carrier?.textContent ?? '')
+      && Number(carrier.textContent.slice(1)) === all.length - (drawn.length - 1));
+    check('every entry it does draw is one of the windows, in the bar\'s own order',
+      isWindowOf(drawn.filter((key) => key !== 'overflow'), all));
+    let wireBefore = sent.length;
+    carrier?.click();
+    check('the carrier is not a window: clicking it activates nothing',
+      sent.length === wireBefore
+      && !sent.slice(wireBefore).some((m) => m.type === 'view.focus'));
+
+    /* The keyboard is on a window the strip had no room for. That one is never
+       the one clipped — a taskbar that dropped it would stop saying where you
+       are — and the carrier moves to whichever edge the dropped entries went
+       off, so the count still sits where the missing titles are. */
+    const shownBefore = new Set(drawn);
+    const hiddenId = Number(all.find((key) => !shownBefore.has(key)));
+    emit({ type: 'view.focused', id: hiddenId });
+    const focusedDrawn = keysOf(out.taskbarEl);
+    check('a focused window the strip had no room for is drawn anyway',
+      Number.isFinite(hiddenId) && focusedDrawn.includes(String(hiddenId)));
+    check('by sliding the window along, still one carrier and a run of the list in order',
+      carriersOf(out.taskbarEl).length === 1
+      && isWindowOf(focusedDrawn.filter((key) => key !== 'overflow'), all));
+    const focusedShown = focusedDrawn.filter((key) => key !== 'overflow');
+    check('the carrier sits after a window that starts at the first entry, and'
+      + ' in front of one that lost entries off that edge too',
+      focusedShown[0] === all[0]
+        ? focusedDrawn[focusedDrawn.length - 1] === 'overflow'
+        : focusedDrawn[0] === 'overflow');
+    check('and exactly one entry is the focused entry, and it is that window',
+      out.taskbarEl.children.filter((b) => b.classList.contains('focused')).length === 1
+      && buttonFor(out.taskbarEl, hiddenId)?.classList.contains('focused'));
+
+    for (const id of crowd) emit({ type: 'view.removed', id });
+    check('with the crowd gone the carrier goes with it, and nothing stale',
+      carriersOf(out.taskbarEl).length === 0
+      && keysOf(out.taskbarEl).join(' ') === taskbarKeys(opening).join(' '));
+
+    /* 2. A workspace added, renamed and removed leaves no node behind. The
+       bar is given a wide output for this half: the point here is the pill's
+       lifecycle, and a strip that is already clipping would hide the very
+       nodes the check is about. Clipping is part 3's question. */
+    relayout(3840, 2160);
+    const pillKeys = () => keysOf(out.workspacesEl).filter((key) => key !== 'overflow');
+    /* The workspaces the strip speaks for: the pills it draws plus the ones a
+       carrier stands in for. Whether the strip has room is part 3's question;
+       a lifecycle check asks instead whether every workspace is accounted for
+       exactly once, so a bar carrying more modules — and therefore less strip,
+       on a wider output where those modules appear — does not read as a lost
+       node. */
+    const pillsAccountedFor = () => pillKeys().length
+      + carriersOf(out.workspacesEl).reduce(
+        (n, b) => n + Number((b.textContent ?? '').replace(/\D+/g, '') || 0), 0);
+    const activePill = buttonFor(out.workspacesEl, out.workspace);
+    const pillsBefore = pillKeys().length;
+    check('the pills all fit on a bar with room, one per workspace, and no carrier',
+      activePill !== undefined && activePill.classList.contains('active')
+      && pillsBefore === sh.workspaceCatalog.size
+      && carriersOf(out.workspacesEl).length === 0);
+
+    const made = [];
+    for (let i = 0; i < 3; i++) {
+      const had = new Set(sh.workspaceCatalog.keys());
+      emit({ type: 'workspace.request', action: 'create', output: out.name });
+      const added = [...sh.workspaceCatalog.keys()].filter((n) => !had.has(n));
+      if (added.length === 1) made.push(added[0]);
+    }
+    check('three workspaces created from outside put three pills on the bar',
+      made.length === 3 && pillKeys().length === pillsBefore + 3);
+    check('one pill per workspace, with no node left over from a used position',
+      new Set(pillKeys()).size === pillKeys().length
+      && made.every((n) => buttonFor(out.workspacesEl, n) !== undefined));
+    check('and the pill that was already there is still the same node',
+      buttonFor(out.workspacesEl, out.workspace) === activePill);
+
+    /* A rename is the same node with new text: rebuilding it would be an
+       allocation and a rebound listener for a string. */
+    const renamedPill = buttonFor(out.workspacesEl, made[0]);
+    sh.workspaceCatalog.set(made[0], 'renamed project');
+    relayout(3840, 2160);
+    check('renaming a workspace repaints its own pill rather than a new one',
+      buttonFor(out.workspacesEl, made[0]) === renamedPill
+      && renamedPill.textContent === 'renamed project'
+      && pillsAccountedFor() === sh.workspaceCatalog.size);
+
+    emit({ type: 'workspace.request', action: 'remove', id: String(made[2]) });
+    check('removing a workspace takes its pill out and leaves the rest alone',
+      buttonFor(out.workspacesEl, made[2]) === undefined
+      && pillKeys().length === pillsBefore + 2
+      && buttonFor(out.workspacesEl, made[0]) === renamedPill);
+    for (const n of [made[0], made[1]]) {
+      emit({ type: 'workspace.request', action: 'remove', id: String(n) });
+    }
+    check('and the strip comes back to the number of workspaces it started with',
+      made.every((n) => buttonFor(out.workspacesEl, n) === undefined)
+      && pillKeys().length === pillsBefore);
+
+    /* 3. The same strip where it cannot hold them all. Same rule as the
+       taskbar's: a window of pills and one carrier for the rest, and the pill
+       of the workspace on screen is never one of the ones left out. */
+    relayout();
+    const pillCarriers = carriersOf(out.workspacesEl);
+    const pillCarrier = pillCarriers[0];
+    check('a strip with more workspaces than room marks exactly one carrier',
+      pillCarriers.length === 1 && pillCarrier.dataset.key === 'overflow');
+    check('the carrier and the pills drawn account for every workspace',
+      /^\+\d+$/.test(pillCarrier?.textContent ?? '')
+      && pillKeys().length + Number(pillCarrier.textContent.slice(1))
+        === sh.workspaceCatalog.size);
+    check('and the workspace on screen is one of the pills still drawn',
+      pillKeys().includes(String(out.workspace)));
+
+    /* 4. Exactly one pill is the one on screen, through a switch and back.
+       Switched to from a clipped strip on purpose: the pill of the workspace
+       arriving on screen is the one item the strip may never drop. */
+    const activePills = () => out.workspacesEl.children
+      .filter((b) => b.classList.contains('active'));
+    const currentPills = () => out.workspacesEl.children
+      .filter((b) => b.getAttribute('aria-current') === 'true');
+    const target = [...sh.workspaceCatalog.keys()].pop();
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(target)] });
+    check('a workspace switch leaves exactly one pill marked as the one on screen',
+      out.workspace === target && activePills().length === 1
+      && activePills()[0].dataset.key === String(target));
+    check('and one pill carries the current state for a reader, the same one',
+      currentPills().length === 1
+      && currentPills()[0].dataset.key === String(target));
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(opening)] });
+    check('and again on the way back, rather than a second one left behind',
+      out.workspace === opening && activePills().length === 1
+      && activePills()[0].dataset.key === String(opening)
+      && currentPills().length === 1);
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without
