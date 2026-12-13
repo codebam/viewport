@@ -293,6 +293,14 @@ fn representatives() -> Vec<(&'static str, Request)> {
             },
         ),
         (
+            "TrayMenuKey",
+            Request::TrayMenuKey {
+                id: "tray-1".into(),
+                key: "down".into(),
+                item: Some(2),
+            },
+        ),
+        (
             "TrayScroll",
             Request::TrayScroll {
                 id: "tray-1".into(),
