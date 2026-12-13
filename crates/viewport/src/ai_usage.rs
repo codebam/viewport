@@ -753,8 +753,8 @@ fn parse(provider: crate::config::AiProvider, body: &str) -> Result<Usage, Strin
     let value: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
     match provider {
         crate::config::AiProvider::Claude => {
-            let primary = number(&value, &["five_hour", "utilization"]);
-            let secondary = number(&value, &["seven_day", "utilization"]);
+            let primary = number(&value, &["five_hour", "utilization"]).map(percent);
+            let secondary = number(&value, &["seven_day", "utilization"]).map(percent);
             if primary.is_none() && secondary.is_none() {
                 return Err("Claude usage response has no usage windows".to_owned());
             }
@@ -771,8 +771,8 @@ fn parse(provider: crate::config::AiProvider, body: &str) -> Result<Usage, Strin
         }
         crate::config::AiProvider::Openai => {
             let limits = value.get("rate_limit").unwrap_or(&value);
-            let primary = number(limits, &["primary_window", "used_percent"]);
-            let secondary = number(limits, &["secondary_window", "used_percent"]);
+            let primary = number(limits, &["primary_window", "used_percent"]).map(percent);
+            let secondary = number(limits, &["secondary_window", "used_percent"]).map(percent);
             if primary.is_none() && secondary.is_none() {
                 return Err("OpenAI usage response has no usage windows".to_owned());
             }
@@ -793,7 +793,11 @@ fn parse(provider: crate::config::AiProvider, body: &str) -> Result<Usage, Strin
             let used = number(data, &["total_usage"]);
             let remaining = total
                 .zip(used)
-                .map(|(total, used)| (total - used).max(0.0))
+                // `total - used` overflows to `inf` for two huge finite
+                // operands, and `inf` serializes as `null`, which the shell
+                // reads as "no value" and blanks the widget. Clamp to the
+                // credit total: it is the most the balance can be worth.
+                .map(|(total, used)| (total - used).clamp(0.0, total.max(0.0)))
                 .ok_or_else(|| "OpenRouter usage response has no credit totals".to_owned())?;
             Ok(Usage {
                 provider: provider.name().to_owned(),
@@ -817,8 +821,21 @@ fn number(value: &Value, path: &[&str]) -> Option<f64> {
     at(value, path)?.as_f64().filter(|value| value.is_finite())
 }
 
+/// Percentages the bar draws: clamp to the displayable range so a provider
+/// reporting an impossible value cannot make the widget render "250%".
+fn percent(value: f64) -> f64 {
+    value.clamp(0.0, 100.0)
+}
+
+/// `Number.MAX_SAFE_INTEGER`: the widest integer a JavaScript number holds
+/// exactly. Durations cross the socket as `u64` but the shell reads them as
+/// JSON numbers, so anything above this loses precision at the other end.
+const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
 fn integer(value: &Value, path: &[&str]) -> Option<u64> {
-    at(value, path)?.as_u64()
+    at(value, path)?
+        .as_u64()
+        .map(|value| value.min(JS_MAX_SAFE_INTEGER))
 }
 
 fn text(value: &Value, path: &[&str]) -> Option<String> {
@@ -915,5 +932,246 @@ mod tests {
         ] {
             assert!(parse(provider, r#"{"error":"schema changed"}"#).is_err());
         }
+    }
+
+    const TEST_SECRET: &str = "viewport-test-secret-sentinel";
+
+    fn test_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build()
+            .into()
+    }
+
+    fn sample_usage(provider: &str, primary: f64) -> Usage {
+        Usage {
+            provider: provider.to_owned(),
+            primary: Some(primary),
+            secondary: None,
+            remaining: None,
+            primary_seconds: None,
+            secondary_seconds: None,
+            primary_reset: None,
+            secondary_reset: None,
+        }
+    }
+
+    /// Set a credential variable for a test. SAFETY: the variable names below
+    /// are unique to this module, nothing else in the test binary reads them,
+    /// and every test clears the variables it sets.
+    fn set_test_env(name: &str, value: &str) {
+        unsafe { std::env::set_var(name, value) }
+    }
+
+    fn clear_test_env(name: &str) {
+        unsafe { std::env::remove_var(name) }
+    }
+
+    /// An account whose credential lookup fails before any network call:
+    /// naming an env var that is unset also skips the provider login file,
+    /// so `fetch` errors immediately and `refresh` must fall back.
+    fn failing_account(provider: AiProvider) -> Account {
+        const UNSET_ENV: &str = "VIEWPORT_TEST_UNSET_TOKEN_ENV_7CEB2C98";
+        clear_test_env(UNSET_ENV);
+        Account {
+            provider,
+            token_env: Some(UNSET_ENV.to_owned()),
+            account_id_env: None,
+        }
+    }
+
+    #[test]
+    fn credential_env_names_reach_the_environment_but_never_the_wire() {
+        const TOKEN_ENV: &str = "VIEWPORT_TEST_CLAUDE_TOKEN_ENV_7CEB2C98";
+        const ACCOUNT_ENV: &str = "VIEWPORT_TEST_CLAUDE_ACCOUNT_ENV_7CEB2C98";
+        let widget = crate::config::BarWidgetConfig::Ai {
+            provider: AiProvider::Claude,
+            token_env: Some(TOKEN_ENV.to_owned()),
+            account_id_env: Some(ACCOUNT_ENV.to_owned()),
+        };
+        // The compositor keeps the names so the provider lookup can reach
+        // the process environment on every poll.
+        let acct = account(&widget).expect("ai widget yields an account");
+        assert_eq!(acct.token_env.as_deref(), Some(TOKEN_ENV));
+        assert_eq!(acct.account_id_env.as_deref(), Some(ACCOUNT_ENV));
+        assert!(account(&crate::config::BarWidgetConfig::Volume).is_none());
+
+        set_test_env(TOKEN_ENV, TEST_SECRET);
+        let (token, _, _) = credentials(&test_agent(), &acct).unwrap();
+        clear_test_env(TOKEN_ENV);
+        assert_eq!(token, TEST_SECRET);
+
+        // Neither the env names nor the secret value cross into anything
+        // serialized for the shell: the usage snapshot, the `ai.usage`
+        // event carrying it, or the `ai` bar widget naming the provider.
+        let usage = parse(AiProvider::Claude, r#"{"five_hour":{"utilization":10}}"#).unwrap();
+        let usage_wire = serde_json::to_string(&usage).unwrap();
+        let event_wire =
+            serde_json::to_string(&viewport_ipc::Event::AiUsage { usage: vec![usage] }).unwrap();
+        let widget_wire = serde_json::to_string(&viewport_ipc::event::BarWidget::Ai {
+            provider: AiProvider::Claude.name().to_owned(),
+        })
+        .unwrap();
+        for wire in [&usage_wire, &event_wire, &widget_wire] {
+            assert!(!wire.contains(TOKEN_ENV), "env name leaked: {wire}");
+            assert!(!wire.contains(ACCOUNT_ENV), "env name leaked: {wire}");
+            assert!(!wire.contains(TEST_SECRET), "secret leaked: {wire}");
+        }
+        assert!(widget_wire.contains("\"provider\":\"claude\""));
+    }
+
+    #[test]
+    fn openai_account_id_env_name_reaches_the_environment_but_not_the_wire() {
+        const TOKEN_ENV: &str = "VIEWPORT_TEST_OPENAI_TOKEN_ENV_7CEB2C98";
+        const ACCOUNT_ENV: &str = "VIEWPORT_TEST_OPENAI_ACCOUNT_ENV_7CEB2C98";
+        const ACCOUNT_SENTINEL: &str = "viewport-test-account-sentinel";
+        let widget = crate::config::BarWidgetConfig::Ai {
+            provider: AiProvider::Openai,
+            token_env: Some(TOKEN_ENV.to_owned()),
+            account_id_env: Some(ACCOUNT_ENV.to_owned()),
+        };
+        let acct = account(&widget).expect("ai widget yields an account");
+
+        set_test_env(TOKEN_ENV, TEST_SECRET);
+        set_test_env(ACCOUNT_ENV, ACCOUNT_SENTINEL);
+        let (token, account_id, _) = credentials(&test_agent(), &acct).unwrap();
+        clear_test_env(TOKEN_ENV);
+        clear_test_env(ACCOUNT_ENV);
+        assert_eq!(token, TEST_SECRET);
+        assert_eq!(account_id.as_deref(), Some(ACCOUNT_SENTINEL));
+
+        let usage = parse(
+            AiProvider::Openai,
+            r#"{"rate_limit":{"primary_window":{"used_percent":12}}}"#,
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&usage).unwrap();
+        assert!(!wire.contains(TOKEN_ENV), "env name leaked: {wire}");
+        assert!(!wire.contains(ACCOUNT_ENV), "env name leaked: {wire}");
+        assert!(!wire.contains(TEST_SECRET), "secret leaked: {wire}");
+        assert!(
+            !wire.contains(ACCOUNT_SENTINEL),
+            "account id leaked: {wire}"
+        );
+    }
+
+    #[test]
+    fn provider_error_keeps_the_last_known_usage() {
+        let agent = test_agent();
+        let previous = vec![
+            sample_usage("claude", 42.0),
+            sample_usage("openrouter", 0.0),
+        ];
+        let accounts = vec![
+            failing_account(AiProvider::Claude),
+            failing_account(AiProvider::Openrouter),
+        ];
+        // A failed refresh leaves the last drawn values standing.
+        assert_eq!(refresh(&agent, &accounts, &previous, false), previous);
+        // With nothing known there is still nothing to draw.
+        assert!(refresh(&agent, &accounts, &[], false).is_empty());
+        // Another provider's last value is never misattributed.
+        assert!(refresh(&agent, &accounts, &[sample_usage("openai", 1.0)], false).is_empty());
+        // Removing the widget on a config reload removes its value too.
+        assert!(refresh(&agent, &[], &previous, false).is_empty());
+    }
+
+    #[test]
+    fn openai_login_keeps_the_last_known_usage() {
+        let previous = vec![sample_usage("openai", 12.0)];
+        let accounts = vec![failing_account(AiProvider::Openai)];
+        assert_eq!(refresh(&test_agent(), &accounts, &previous, true), previous);
+    }
+
+    #[test]
+    fn percents_clamp_to_the_displayable_range() {
+        let usage = parse(
+            AiProvider::Claude,
+            r#"{"five_hour":{"utilization":250},"seven_day":{"utilization":-25}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.primary, Some(100.0));
+        assert_eq!(usage.secondary, Some(0.0));
+
+        let usage = parse(
+            AiProvider::Openai,
+            r#"{"rate_limit":{"primary_window":{"used_percent":1e308},"secondary_window":{"used_percent":-1e308}}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.primary, Some(100.0));
+        assert_eq!(usage.secondary, Some(0.0));
+    }
+
+    #[test]
+    fn openrouter_remaining_clamps_hostile_credits() {
+        // Negative usage must not invent credits beyond the total.
+        let usage = parse(
+            AiProvider::Openrouter,
+            r#"{"data":{"total_credits":20,"total_usage":-5}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.remaining, Some(20.0));
+
+        // Overspending still floors at zero.
+        let usage = parse(
+            AiProvider::Openrouter,
+            r#"{"data":{"total_credits":20,"total_usage":50}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.remaining, Some(0.0));
+
+        // Two huge finite operands must not subtract to infinity, which
+        // serde would write to the shell as null.
+        let usage = parse(
+            AiProvider::Openrouter,
+            r#"{"data":{"total_credits":1e308,"total_usage":-1e308}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.remaining, Some(1e308));
+        assert!(usage.remaining.is_some_and(f64::is_finite));
+        let wire = serde_json::to_string(&usage).unwrap();
+        assert!(
+            !wire.contains("null"),
+            "non-finite remaining serialized as null: {wire}"
+        );
+    }
+
+    #[test]
+    fn unrepresentable_provider_numbers_reject_the_body() {
+        // `1e400` is valid JSON but not representable as f64, so serde_json
+        // refuses the body: no usage is invented, and `refresh` keeps the
+        // provider's last good value.
+        assert!(parse(
+            AiProvider::Claude,
+            r#"{"five_hour":{"utilization":1e400},"seven_day":{"utilization":10}}"#,
+        )
+        .is_err());
+        // A quoted number is not a number either.
+        assert_eq!(
+            number(&serde_json::json!({"utilization": "250"}), &["utilization"]),
+            None
+        );
+    }
+
+    #[test]
+    fn window_seconds_clamp_to_the_javascript_safe_integer() {
+        let usage = parse(
+            AiProvider::Openai,
+            r#"{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18446744073709551615},"secondary_window":{"used_percent":34,"limit_window_seconds":3600}}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.primary_seconds, Some(9_007_199_254_740_991));
+        assert_eq!(usage.secondary_seconds, Some(3600));
+    }
+
+    #[test]
+    fn poll_interval_clamps_hostile_values() {
+        assert_eq!(
+            poll_interval(&serde_json::json!({"interval": u64::MAX})),
+            30
+        );
+        assert_eq!(poll_interval(&serde_json::json!({"interval": "0"})), 1);
+        assert_eq!(poll_interval(&serde_json::json!({"interval": "-5"})), 5);
+        assert_eq!(poll_interval(&serde_json::json!({})), 5);
     }
 }
