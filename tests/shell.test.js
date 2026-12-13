@@ -16425,6 +16425,47 @@ emit({ type: 'view.removed', id: 4 });
         && sh.views.get(1995)?.minHeight === (1 << 20));
   }
 
+  /* 5. A notification id is a popup key this page holds, not a window
+   * identity. The compositor's D-Bus ids are positive and climb; the shell
+   * draws its own toasts with negative ids on purpose (bar.js counts the
+   * low-battery warnings down from -1) so a shell toast can never be mistaken
+   * for an application's notification or answered on its behalf. Checking
+   * those with the window-id rule turned every close of a shell toast into a
+   * refused message: the card stayed on screen and the threshold that drew it
+   * stayed spent. Still whole — a fraction names nothing anyone was handed —
+   * and the window-id rule still holds for every actual window identity. */
+  {
+    const map = sh.notificationsMap;
+    map.set(-4242, { group: null, timer: null });
+    const closed = quiet(() => emit({ type: 'notification.close', id: -4242 }));
+    check('a negative id closes a shell-local toast, not a malformed message',
+      !map.has(-4242) && closed.warnings.length === 0 && closed.errors.length === 0);
+
+    for (const [label, bad] of [
+      ['a fractional notification id', -4243.5],
+      ['a NaN notification id', NaN],
+      ['a string notification id', '-4243'],
+    ]) {
+      map.set(-4243, { group: null, timer: null });
+      const log = quiet(() => emit({ type: 'notification.close', id: bad }));
+      check(`but ${label} is still refused, and the toast left alone`,
+        map.has(-4243) && log.errors.length === 0
+          && log.warnings.some((line) => line.includes('notification.close')));
+      map.delete(-4243);
+    }
+
+    /* And the rule this one was split out of still applies to window ids: a
+       negative id is not a window, so removing one is still a no-op. */
+    quiet(() => emit({
+      type: 'view.added', id: 1994, title: 'kept', app_id: 'kept',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, width: 400, height: 300,
+    }));
+    quiet(() => emit({ type: 'view.removed', id: -1994 }));
+    check('a negative window id is still no identity at all', sh.views.has(1994));
+    quiet(() => emit({ type: 'view.removed', id: 1994 }));
+  }
+
   for (const id of [1995, 1996, 1997, 1998, 1999]) emit({ type: 'view.removed', id });
   if (Number.isInteger(focusBefore) && sh.views.has(focusBefore)) {
     emit({ type: 'view.focused', id: focusBefore });

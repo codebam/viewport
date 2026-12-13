@@ -571,10 +571,14 @@ function inboundId(value) {
     && value >= 0 && value <= 0xffffffff ? value : null;
 }
 
-/* A signed identity the shell's own maps can hold, or null. The magnitude is
-   bounded the same way a u32 is, so an absurd number is still refused; only
-   the sign is allowed to be negative, for the ids the shell allocates to its
-   own notifications. Never rounded, for the same reason. */
+/* A signed identity the shell's own maps can hold, or null: the same
+   whole-number rule, with the magnitude bounded the same way a u32 is, so an
+   absurd number is still refused. A notification id is a popup key the page
+   holds for itself, and the shell's own toasts are negative
+   (`lowBatteryToastId` counts down from -1) exactly so they can never collide
+   with a compositor id, which starts at 1 and climbs; only the sign is allowed
+   to be negative. Never rounded, for the same reason — a fraction names nothing
+   anyone was handed. */
 function inboundSignedId(value) {
   return typeof value === 'number' && Number.isInteger(value)
     && Math.abs(value) <= 0xffffffff ? value : null;
@@ -658,9 +662,11 @@ function sanitizeInbound(message) {
        compositor's D-Bus ids are u32 and climb from 1, but the shell draws
        its own toasts — the low battery warning, from bar.js — under a
        negative id so one can never be mistaken for an application's, and
-       they live in the same `notifications` map. A close naming one is that
-       toast being taken down; refusing the negative id would leave a popup
-       in the map that no message could ever remove. */
+       they live in the same `notifications` map. `dropNotification` looks it
+       up in the page's own map, so the `>= 0` rule (there to stop a rounded
+       id addressing a neighbouring window) has nothing to protect here. A
+       close naming one is that toast being taken down; refusing the negative
+       id would leave a popup in the map that no message could ever remove. */
     case 'notification.close': {
       const id = inboundSignedId(message.id);
       return id === null ? null : { ...message, id };
