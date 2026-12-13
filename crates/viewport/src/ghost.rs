@@ -460,6 +460,39 @@ mod tests {
         assert!(at(500).is_none());
     }
 
+    /// Probe (temporary): where does a ghost's fade clock start?
+    #[test]
+    fn probe_where_the_fade_clock_starts() {
+        let motion = GhostMotion {
+            duration: Duration::from_secs(2),
+            style: OutStyle::Fade,
+            curve: Curve::Linear,
+        };
+        // In production the window closed a second before the render pass that
+        // photographs it (`ClosingView::queued_at`), which is the instant the
+        // fade is owed from.
+        let closed = Instant::now() - Duration::from_secs(1);
+        let ghost = Ghost::new(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        );
+        let elapsed = ghost.started.elapsed();
+        let alpha = ghost.sample(elapsed).expect("a 2s fade is live").alpha;
+        eprintln!(
+            "PROBE: close was {:?} ago; ghost.started is {:?} old; alpha now {alpha:.3}",
+            closed.elapsed(),
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "the ghost's clock starts when it is photographed, not when the window closed"
+        );
+    }
+
     #[test]
     fn motion_off_is_spent_at_once() {
         let motion = GhostMotion {
