@@ -836,10 +836,13 @@ fn parse_actions(flat: &[String]) -> Vec<NotificationAction> {
         .collect()
 }
 
-/// Urgency, defaulting to normal.
+/// Urgency, defaulting to normal and clamped to critical.
 ///
 /// The hint is a byte in the specification, but senders have been seen using
-/// other integer types, so anything that converts is accepted.
+/// other integer types, so anything that converts is accepted. Values above
+/// critical mean nothing the shell can style — urgency-3 and up have no CSS
+/// rule — and the shell treats anything at or above critical as one that
+/// never expires, so an unclamped 255 was a permanent, unstyled popup.
 fn urgency(hints: &HashMap<String, zbus::OwnedVariant>) -> u8 {
     hints
         .get("urgency")
@@ -849,6 +852,7 @@ fn urgency(hints: &HashMap<String, zbus::OwnedVariant>) -> u8 {
                 .or_else(|| u32::try_from(value).ok().and_then(|v| u8::try_from(v).ok()))
         })
         .unwrap_or(1)
+        .min(2)
 }
 
 /// What this notification should sound like, if anything.
@@ -1683,6 +1687,19 @@ mod tests {
         // normal.
         let mut hints = HashMap::new();
         hints.insert("urgency".to_owned(), zbus::OwnedVariant::from(2u32));
+        assert_eq!(urgency(&hints), 2);
+    }
+
+    #[test]
+    fn an_urgency_above_critical_is_clamped_to_critical() {
+        // Only 0, 1 and 2 mean anything — the shell styles exactly those
+        // three — so 255 read back as 255 was an unstyled popup the shell
+        // treated as critical (never expiring) on top of that.
+        let mut hints = HashMap::new();
+        hints.insert("urgency".to_owned(), zbus::OwnedVariant::from(255u8));
+        assert_eq!(urgency(&hints), 2);
+        let mut hints = HashMap::new();
+        hints.insert("urgency".to_owned(), zbus::OwnedVariant::from(200u32));
         assert_eq!(urgency(&hints), 2);
     }
 

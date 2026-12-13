@@ -19242,5 +19242,129 @@ if (mode === 'tiling') {
       && btRows[1].children[2].textContent === '');
     emit({ type: 'shell.command', command: 'bluetooth', args: [] });
   }
+
+  /* 8. A notification is validated at ingestion. `urgency` past critical
+     *    styled nothing (the stylesheet has urgency-0/1/2 only) and was read
+     *    as critical-never-expires, and a non-array `actions` threw in the
+     *    popup's `(actions ?? []).filter(...)`, losing the popup whole — the
+     *    message was still delivered, the throw contained, and nothing was
+     *    drawn. Both are snapped here instead: urgency into 0..2 (anything
+     *    not that number reads as normal), a bad `actions` member as no
+     *    actions, and each action row rebuilt with a string key and label or
+     *    dropped. History entries carry the same shape and are cleaned the
+     *    same way, or the centre took the throw instead. */
+  {
+    const sanitize = sh.sanitizeInboundForTest;
+    const base = { type: 'notification.add', id: 77, app_name: 'test',
+      summary: 's', body: '', urgency: 1, timeout: -1, actions: [] };
+    check('notification.add urgency is clamped into 0..2',
+      sanitize({ ...base, urgency: 255 })?.urgency === 2
+      && sanitize({ ...base, urgency: 3 })?.urgency === 2
+      && sanitize({ ...base, urgency: -1 })?.urgency === 0
+      && sanitize({ ...base, urgency: 0 })?.urgency === 0
+      && sanitize({ ...base, urgency: 2 })?.urgency === 2);
+    check('notification.add urgency that is not a number reads as normal',
+      sanitize({ ...base, urgency: 'high' })?.urgency === 1
+      && sanitize({ ...base, urgency: NaN })?.urgency === 1
+      && sanitize({ ...base, urgency: undefined })?.urgency === 1
+      && sanitize({ ...base, urgency: null })?.urgency === 1);
+    check('notification.add with a non-array actions reads as no actions, not a refusal',
+      (() => {
+        const clean = sanitize({ ...base, actions: 'junk' });
+        return clean && Array.isArray(clean.actions)
+          && clean.actions.length === 0 && clean.id === 77;
+      })()
+      && sanitize({ ...base, actions: 42 })?.actions.length === 0
+      && sanitize({ ...base, actions: { key: 'x' } })?.actions.length === 0
+      && sanitize({ ...base, actions: null })?.actions.length === 0
+      && sanitize({ ...base, actions: undefined })?.actions.length === 0);
+    check('notification.add action rows are kept only with a string key, label typed',
+      (() => {
+        const clean = sanitize({ ...base, actions: [
+          { key: 'default', label: 'Open' }, { key: 'reply', label: 'Reply' },
+          null, 'str', 42, { label: 'no key' }, { key: 7, label: 'numeric' },
+          { key: 'nolabel' }, { key: 'badlabel', label: 42 },
+        ] });
+        return clean && clean.actions.length === 4
+          && clean.actions.map((a) => a.key).join(',') ===
+            'default,reply,nolabel,badlabel'
+          && clean.actions[2].label === '' && clean.actions[3].label === '';
+      })());
+    check('notification.history entries are cleaned the same way',
+      (() => {
+        const clean = sanitize({ type: 'notification.history', entries: [
+          { id: 1, app_name: 'a', summary: 's', body: '', urgency: 9,
+            timeout: -1, actions: 'junk', at: 1 },
+          null, 'str',
+          { id: 2, app_name: 'b', summary: 't', body: '', urgency: 0,
+            timeout: -1, actions: [{ key: 'open', label: 'Open' }, null], at: 2 },
+        ] });
+        return clean && clean.entries.length === 2
+          && clean.entries[0].urgency === 2 && clean.entries[0].actions.length === 0
+          && clean.entries[1].urgency === 0
+          && clean.entries[1].actions.length === 1
+          && clean.entries[1].actions[0].key === 'open';
+      })());
+    check('notification.history with a non-array entries is refused whole',
+      sanitize({ type: 'notification.history', entries: 42 }) === null
+      && sanitize({ type: 'notification.history', entries: 'junk' }) === null);
+
+    /* The live path: the popup that used to throw is drawn, styled with the
+       clamped urgency, and its one good action still works. */
+    const quiet = (fn) => {
+      const errors = []; const warnings = [];
+      const realError = console.error; const realWarn = console.warn;
+      console.error = (...a) => errors.push(a.join(' '));
+      console.warn = (...a) => warnings.push(a.join(' '));
+      try { fn(); } finally { console.error = realError; console.warn = realWarn; }
+      return { errors, warnings };
+    };
+    const strip = () => sh.outputs.get('DP-1').notificationsEl;
+    const bad = quiet(() => emit({ type: 'notification.add', id: 880,
+      app_name: 'test', summary: 'bad actions', body: 'still here',
+      urgency: 255, timeout: 0,
+      actions: [{ key: 'reply', label: 'Reply' }, null, 'junk'] }));
+    const card = strip().children[0];
+    check('a notification with a bad actions member still draws its popup',
+      strip().children.length === 1 && card?.parentElement === strip()
+      && bad.errors.length === 0
+      && !bad.warnings.some((l) => l.includes('notification.add')));
+    check('and it is styled as the critical it was clamped to, not urgency-255',
+      card?._classes.has('urgency-2') === true
+      && ![...card._classes].some((c) => c.startsWith('urgency-') && c !== 'urgency-2'));
+    const actionButton = card.querySelector('.notification-actions')?.children[0];
+    const beforeAct = sent.length;
+    actionButton?.dispatch('mousedown', {});
+    check('and its one good action still sends', actionButton
+      && sent.slice(beforeAct).some((m) => m.type === 'notification.action'
+        && m.id === 880 && m.action === 'reply'));
+    check('and the card leaves when the action is taken', strip().children.length === 0);
+
+    const worse = quiet(() => emit({ type: 'notification.add', id: 881,
+      app_name: 'test', summary: 'no actions at all', body: '',
+      urgency: 1, timeout: 0, actions: 'nonsense' }));
+    check('a notification whose actions is a string draws a plain popup',
+      strip().children.length === 1 && worse.errors.length === 0
+      && !worse.warnings.some((l) => l.includes('notification.add')));
+    emit({ type: 'notification.close', id: 881 });
+
+    /* The centre, fed the same bad history, draws rows instead of throwing
+       mid-list and stranding a half-built dialog. */
+    emit({ type: 'notification.history', entries: [] });
+    const badHist = quiet(() => emit({ type: 'notification.history', entries: [
+      { id: 882, app_name: 'test', summary: 'centre survivor', body: '',
+        urgency: 255, timeout: -1, actions: 'junk', at: 1 },
+    ] }));
+    emit({ type: 'shell.command', command: 'notifications', args: [] });
+    const centreRows = sh.notificationCentreEl.children[0]?.children[0]?.children ?? [];
+    const survivor = centreRows.find((el) => el._classes.has('notification-centre-row'));
+    check('a history entry with a bad actions member still draws its centre row',
+      badHist.errors.length === 0 && !!survivor
+      && survivor.children[1]?.textContent === 'centre survivor');
+    check('and the row carries the clamped urgency class',
+      survivor?._classes.has('urgency-2') === true);
+    emit({ type: 'shell.command', command: 'notifications', args: [] });
+    emit({ type: 'notification.history', entries: [] });
+  }
 }
 
