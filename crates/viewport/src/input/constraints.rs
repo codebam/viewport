@@ -294,9 +294,18 @@ impl ViewportState {
         // while locked, while dragging, while the overview is up, or while
         // hovering a shell overlay or Top/Overlay layer surface — those
         // are the same gates the click-to-focus path uses.
+        //
+        // "While dragging" is the one the click path never has to test for
+        // itself: a Mod4 move or resize is not a grab (this compositor starts
+        // that gesture, so there is no client grab for `is_grabbed` to see),
+        // and the press that began it is swallowed by the gesture before the
+        // click path runs. So this block is all that is left to take the
+        // keyboard, and letting it is a window deactivated on every crossing
+        // the drag makes, and the desk's focus left wherever the hand finished.
         if self.follow_mouse
             && !self.locked
             && !pointer.is_grabbed()
+            && self.pointer_drag.is_none()
             && !self.overview
             && !crate::pointer::over_overlay(&self.shell_overlays.hits, pos)
             && self.layer_hit_at(pos, true).is_none()

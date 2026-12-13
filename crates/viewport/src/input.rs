@@ -2422,6 +2422,15 @@ impl ViewportState {
         if self.pointer_drag.take().is_none() {
             return;
         }
+        // A drag moves the desk, not the mouse: the shell relaid the window out
+        // as the deltas arrived, and a pointer that did not move owes no motion
+        // to re-hit-test for it. So the desk that settles under the pointer on
+        // release is one the pointer's focus has never seen, and the next thing
+        // to look at it would be the next move of the hand. Ask now, through
+        // the one call every other stack change uses — it also runs the capture
+        // policy, so a window whose keyboard went elsewhere during the gesture
+        // cannot keep a lock nothing else would end.
+        let _ = self.refresh_pointer_focus();
         self.notify(&viewport_ipc::Event::ShellCommand {
             command: "layout.drag.end".to_owned(),
             args: Vec::new(),
@@ -3297,5 +3306,128 @@ mod tests {
         assert_eq!(scale_axis_amount(15.0, 1e308), 0.0);
         assert_eq!(scale_discrete_steps(Some(120.0), 15.0, 1e308, false), None);
         assert_eq!(scale_discrete_steps(None, 1e300, 1.0, true), Some(i32::MAX));
+    }
+
+    /// What a shell-owned gesture does to the keyboard and to the pointer's
+    /// idea of where it is, driven against a real client and a real desk.
+    ///
+    /// A Mod4 move or resize is the one gesture with no grab behind it: the
+    /// compositor started it, so `pointer.is_grabbed()` is false and the press
+    /// that began it was swallowed before the click path could see it. The
+    /// hover path therefore has a drag to name for itself, and a test that
+    /// names it has to be the whole desk — no unit of the gate is meaningful
+    /// on its own.
+    mod hover_focus_while_dragging {
+        use crate::handlers::test_client::Harness;
+        use crate::input::BTN_LEFT;
+        use crate::state::{DragKind, PointerDrag};
+
+        /// A 400x300 window at `x`, top-aligned.
+        fn place(h: &mut Harness, id: u32, x: i32) {
+            h.state.handle_request(viewport_ipc::Request::ViewLayout(
+                viewport_ipc::request::ViewLayout {
+                    id,
+                    box_: viewport_ipc::geometry::PartialBox {
+                        x: Some(x),
+                        y: Some(0),
+                        width: Some(400),
+                        height: Some(300),
+                    },
+                    scale: None,
+                    clip: None,
+                    frame: None,
+                    floating: false,
+                    square: false,
+                },
+            ));
+        }
+
+        /// The state a Mod4 move leaves behind, with the pointer at `at`.
+        fn dragging(id: u32, at: (f64, f64)) -> PointerDrag {
+            PointerDrag {
+                id,
+                button: BTN_LEFT,
+                kind: DragKind::Move,
+                edges: (false, false),
+                edge: None,
+                last: at.into(),
+                pending: (0.0, 0.0),
+                sent: None,
+                client_requested: false,
+            }
+        }
+
+        #[test]
+        fn hover_focus_does_not_follow_the_pointer_while_a_window_is_dragged() {
+            // TMPDIR short enough for the harness's control socket is the
+            // caller's business; the run passes TMPDIR=/tmp.
+            let mut h = Harness::new("hover-drag");
+            let (left, ..) = h.create_and_map(400, 300, "hover-left");
+            let (right, ..) = h.create_and_map(400, 300, "hover-right");
+            place(&mut h, left, 0);
+            place(&mut h, right, 400);
+            h.pump();
+            h.state.follow_mouse = true;
+            h.state.follow_mouse_threshold = 0.0;
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id: left });
+            h.pump();
+            h.state.inject_pointer(200.0, 150.0);
+            h.pump();
+            assert_eq!(h.state.focused, left);
+
+            // The hand is on the left window with Mod4 and the left button:
+            // that press was swallowed by the gesture, so from here on only
+            // the motion path can take the keyboard anywhere.
+            h.state.pointer_drag = Some(dragging(left, (200.0, 150.0)));
+            h.state.inject_pointer(600.0, 150.0);
+            h.pump();
+            assert_eq!(
+                h.state.focused, left,
+                "hover focus took the keyboard from the window being dragged"
+            );
+
+            // The gate is the gesture's, not the pointer's: released, hovering
+            // the same window focuses it the way it always did.
+            h.state.finish_pointer_drag();
+            h.state.inject_pointer(610.0, 150.0);
+            h.pump();
+            assert_eq!(h.state.focused, right);
+        }
+
+        #[test]
+        fn ending_a_drag_re_aims_the_pointer_at_what_is_under_it_now() {
+            let mut h = Harness::new("drag-refresh");
+            let (id, ..) = h.create_and_map(400, 300, "drag-refresh");
+            place(&mut h, id, 100);
+            h.pump();
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id });
+            h.pump();
+            h.state.inject_pointer(200.0, 150.0);
+            h.pump();
+            assert!(
+                h.client.pointer_pos.is_some(),
+                "the pointer never landed on the window"
+            );
+
+            h.state.pointer_drag = Some(dragging(id, (200.0, 150.0)));
+            // A drag moves the desk, not the mouse: the shell relaid the window
+            // out from under a pointer that did not move, and nothing
+            // re-hit-tests for that.
+            place(&mut h, id, 800);
+            h.pump();
+            assert!(
+                h.client.pointer_pos.is_some(),
+                "the client was told the pointer left before the gesture ended"
+            );
+
+            h.state.finish_pointer_drag();
+            h.pump();
+            assert_eq!(
+                h.client.pointer_pos, None,
+                "the pointer still names a window the drag moved away from it"
+            );
+        }
     }
 }
