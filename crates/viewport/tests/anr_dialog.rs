@@ -1,16 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// misc:enable_anr_dialog — a window that stops answering is asked about, and
-// can be force-quit.
+// misc:enable_anr_dialog — a window that stops answering is asked about, can be
+// waited on, can recover by itself, and can be force-quit.
 //
 // The compositor pings each mapped xdg window on a timer; a client that does
 // not pong within the deadline is flagged and the shell sent `view.anr`. This
-// is a real client that deliberately ignores the ping: the test waits for the
-// flag, answers `view.anr_resolve` with `quit`, and watches the compositor
-// disconnect the client (Smithay's `unresponsive`, the xdg_wm_base error).
+// is a real client that deliberately ignores the ping, driven through all
+// three answers the dialog has:
 //
-// The wait is the ANR deadline itself — several seconds — so this is a slow
-// test by nature, not by accident.
+//   * `wait` — the window is left running, and the dialog comes down with the
+//     flag. The ping it was already sent is still outstanding at Smithay, so
+//     answering it is what lets the round start over: a window that answers
+//     once and goes quiet again is asked about again, and is not resolved.
+//   * a pong after the deadline — the window answers the ping it was given
+//     after the fact, which is `view.anr_resolved`: the message the shell
+//     hides the dialog with when a window recovers on its own.
+//   * `quit` — Smithay's `unresponsive`, the xdg_wm_base error, and the
+//     client's connection gone.
+//
+// Beside it, a second client maps two windows and answers every ping for the
+// whole run. Smithay anchors a pending ping to the client, not the window, and
+// `anr_pong` only clears that client's views — so its pongs must never stand in
+// for the silent window's, and its second window must not be accused just
+// because the ping for it was refused as already pending on a client that is
+// already being pinged.
+//
+// The waits are the ANR deadline itself — several seconds each — so this is a
+// slow test by nature, not by accident.
 //
 // harness = false: one binary, re-exec'd as the shell through
 // VIEWPORT_SHELL_BIN (it maps a toplevel and pongs like a good client), or run
@@ -19,6 +35,7 @@
 mod common;
 
 use common::Compositor;
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -29,6 +46,16 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+/// The compositor's deadline for a pong (`crates/viewport/src/anr.rs`): five
+/// seconds, at a ping a second.
+const ANR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A flag lands on the ping round after the deadline passes, not on it, so a
+/// wait for one covers the deadline, the round that sees it, and room for a
+/// loaded machine to be late. The wait ends on the event, so the slack costs
+/// nothing when the flag is prompt.
+const FLAGGED_WITHIN: Duration = Duration::from_secs(ANR_TIMEOUT.as_secs() + 5);
 
 fn main() {
     if std::env::var_os("VIEWPORT_TEST_ANR_SHELL").is_some() {
@@ -51,9 +78,32 @@ struct Client {
     paints: Vec<Paint>,
     configured: bool,
     closed: bool,
-    /// The shell pongs; the test's stuck window does not. That difference is
-    /// the whole experiment.
+    /// Answer each ping the moment it arrives: a client that is working. That
+    /// difference is the whole experiment — the silent window leaves this off
+    /// and the ping is held instead, so the test can answer it *late*.
     pong: bool,
+    /// How many pings arrived at all: a window the compositor never pinged
+    /// proves nothing about pongs, so the answering client checks this.
+    pings: u32,
+    /// Pings held back for a late answer, oldest first.
+    held: Vec<u32>,
+}
+
+impl Client {
+    /// Answer every ping held back so far.
+    ///
+    /// Called once the compositor has already flagged the window — a flagged
+    /// window is not pinged again, so answering the ping it was given before
+    /// the deadline is the only way a window with a dialog up can take it
+    /// down.
+    fn answer_held_pings(&mut self) {
+        let Some(wm_base) = self.wm_base.clone() else {
+            return;
+        };
+        for serial in std::mem::take(&mut self.held) {
+            wm_base.pong(serial);
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
@@ -98,8 +148,11 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
+            state.pings += 1;
             if state.pong {
                 wm_base.pong(serial);
+            } else {
+                state.held.push(serial);
             }
         }
     }
@@ -222,6 +275,108 @@ fn pump(connection: &Connection, queue: &mut EventQueue<Client>, client: &mut Cl
     connection.flush().is_ok()
 }
 
+/// A fresh connection with the globals bound, and a client that either answers
+/// its pings or — as the window under test — does not.
+fn connect_client(
+    display: &str,
+    runtime: &OsStr,
+    pong: bool,
+) -> (Connection, EventQueue<Client>, Client) {
+    let connection = Connection::from_socket(
+        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+    )
+    .expect("Wayland connection");
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut client = Client {
+        pong,
+        ..Default::default()
+    };
+    queue.roundtrip(&mut client).expect("globals");
+    (connection, queue, client)
+}
+
+/// Pump the client and read the shell's IPC until an event of `kind` names
+/// `id`, or `within` passes.
+///
+/// A connection that dies answers `false` too: a caller waiting on a message
+/// that had to arrive first is in the same place either way.
+fn wait_for_event(
+    ipc: &mut common::Client,
+    connection: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    kind: &str,
+    id: u64,
+    within: Duration,
+) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if !pump(connection, queue, client) {
+            return false;
+        }
+        for message in ipc.drain(Duration::from_millis(100)) {
+            if message["type"] == kind && message["id"].as_u64() == Some(id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The next thing the compositor says about `id` — `view.anr` or
+/// `view.anr_resolved` — by type name, or `None` if it says nothing.
+///
+/// Which of the two arrives is the answer after `wait`: a flag that came down
+/// is followed either by silence (the dialog was left up for ever) or by a
+/// fresh `view.anr` from the next round, while a `view.anr_resolved` would mean
+/// the shell was told to hide a card that had already gone.
+fn next_anr_event(
+    ipc: &mut common::Client,
+    connection: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    id: u64,
+    within: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if !pump(connection, queue, client) {
+            return None;
+        }
+        for message in ipc.drain(Duration::from_millis(100)) {
+            let kind = message["type"].as_str().unwrap_or_default();
+            let ours = message["id"].as_u64() == Some(id);
+            if ours && matches!(kind, "view.anr" | "view.anr_resolved") {
+                return Some(kind.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Pump for `within` and say whether the connection lived through it.
+///
+/// The only thing that may take it down is the protocol error a force quit
+/// posts, which is what makes "still here after a second and a half" the
+/// assertion that `wait` left the window alone.
+fn survives(
+    connection: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    within: Duration,
+) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if !pump(connection, queue, client) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 fn shell_mode() {
     let connection = Connection::connect_to_env().expect("the shell's WAYLAND_SOCKET");
     let mut queue = connection.new_event_queue();
@@ -268,17 +423,49 @@ fn test_mode() {
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
-    let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
-    )
-    .expect("Wayland connection");
-    let mut queue = connection.new_event_queue();
-    let qh = queue.handle();
-    connection.display().get_registry(&qh, ());
-    // The stuck window: it never pongs.
-    let mut client = Client::default();
-    queue.roundtrip(&mut client).expect("globals");
+
     let mut ipc = compositor.connect();
+
+    // A second client that answers its pings, mapped twice, for as long as the
+    // run lasts. Two windows on one connection is the case Smithay's per-client
+    // pending ping makes interesting: only one of them can be waiting at a
+    // time, and the round must not turn the refusal into a dialog.
+    let (aconnection, mut aqueue, mut aclient) = connect_client(&display, &runtime, true);
+    make_window(&mut aclient, &mut aqueue, "answering-one", 400, 300);
+    let answering_one = view_id_for(&mut ipc, "answering-one");
+    make_window(&mut aclient, &mut aqueue, "answering-two", 400, 300);
+    let answering_two = view_id_for(&mut ipc, "answering-two");
+    for (at, view) in [answering_one, answering_two].into_iter().enumerate() {
+        ipc.send(&format!(
+            r#"{{"type":"view.layout","id":{view},"x":{},"y":100,"width":400,"height":300}}"#,
+            100 + 500 * at
+        ));
+    }
+    // Answering them is all this client is for, and it has to keep doing it
+    // while the deadlines below pass: a pong that stopped arriving would
+    // otherwise be indistinguishable from one that arrived for the wrong
+    // client.
+    let answering = std::thread::spawn(move || {
+        // Two deadlines: long enough that a window which was going to be
+        // flagged for being pinged has been, and for the round to come back to
+        // it twice.
+        let deadline = Instant::now() + Duration::from_secs(ANR_TIMEOUT.as_secs() * 2 + 2);
+        while Instant::now() < deadline {
+            assert!(
+                pump(&aconnection, &mut aqueue, &mut aclient),
+                "the answering client's connection died"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            aclient.pings > 0,
+            "the compositor never pinged the answering client, so its pongs proved nothing"
+        );
+    });
+
+    // The stuck window: it never pongs, and never answers a ping at all until
+    // the test says so.
+    let (connection, mut queue, mut client) = connect_client(&display, &runtime, false);
 
     make_window(&mut client, &mut queue, "stuck-window", 400, 300);
     let id = view_id_for(&mut ipc, "stuck-window");
@@ -288,42 +475,128 @@ fn test_mode() {
     ipc.send(&format!(r#"{{"type":"view.focus","id":{id}}}"#));
     assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(id));
 
-    // Wait for the compositor to flag the window. The first ping goes out on
-    // the next timer tick and the deadline is several seconds, so this waits
-    // generously past both. The window connection is pumped meanwhile so its
-    // configure/events are answered (but never the ping).
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut flagged = false;
-    while Instant::now() < deadline && !flagged {
-        pump(&connection, &mut queue, &mut client);
-        for message in ipc.drain(Duration::from_millis(100)) {
-            if message["type"] == "view.anr" && message["id"].as_u64() == Some(id) {
-                flagged = true;
-            }
-        }
-    }
+    // 1. The first deadline passes with no pong, and the shell is told.
     assert!(
-        flagged,
+        wait_for_event(
+            &mut ipc,
+            &connection,
+            &mut queue,
+            &mut client,
+            "view.anr",
+            id,
+            FLAGGED_WITHIN
+        ),
         "the silent window was never flagged as not responding:\n{}",
         compositor.log()
     );
     println!("ok: a window that does not pong is flagged view.anr");
 
-    // Force quit: the compositor posts the xdg_wm_base unresponsive error and
-    // the client's connection dies.
+    // 2. `wait`: the window is left running — the difference from `quit`, and
+    // the one thing a user choosing it is asking for.
+    ipc.send(&format!(
+        r#"{{"type":"view.anr_resolve","id":{id},"action":"wait"}}"#
+    ));
+    assert!(
+        survives(
+            &connection,
+            &mut queue,
+            &mut client,
+            Duration::from_millis(1500)
+        ),
+        "the wait action must leave the window running:\n{}",
+        compositor.log()
+    );
+    // The flag came down with the dialog, so the ping that was already
+    // outstanding must resolve nothing — there is no card left to hide. That
+    // pong does clear the ping at Smithay, which is what lets the round start
+    // over: the window answered once and went quiet again, so the next round
+    // flags it anew, and a `view.anr_resolved` here would be the bug.
+    client.answer_held_pings();
+    assert_eq!(
+        next_anr_event(
+            &mut ipc,
+            &connection,
+            &mut queue,
+            &mut client,
+            id,
+            FLAGGED_WITHIN
+        )
+        .as_deref(),
+        Some("view.anr"),
+        "after \"wait\" the window must be asked about again once it answers, and never resolved:\n{}",
+        compositor.log()
+    );
+    println!("ok: the wait action leaves the window running and the next round asks again");
+
+    // 3. A pong after the deadline. The window has a dialog up and answers the
+    // ping it was given before it: that is `view.anr_resolved`, the message the
+    // shell takes the dialog down with.
+    client.answer_held_pings();
+    assert_eq!(
+        next_anr_event(
+            &mut ipc,
+            &connection,
+            &mut queue,
+            &mut client,
+            id,
+            FLAGGED_WITHIN
+        )
+        .as_deref(),
+        Some("view.anr_resolved"),
+        "a pong that arrives after the deadline must take the dialog down:\n{}",
+        compositor.log()
+    );
+    println!("ok: a late pong resolves the dialog");
+
+    // 4. `quit` — the answer the first version of this test was the only one to
+    // exercise: Smithay posts the xdg_wm_base unresponsive error and the
+    // client's connection dies.
+    assert!(
+        wait_for_event(
+            &mut ipc,
+            &connection,
+            &mut queue,
+            &mut client,
+            "view.anr",
+            id,
+            FLAGGED_WITHIN
+        ),
+        "the window that answered and went quiet again was never flagged:\n{}",
+        compositor.log()
+    );
     ipc.send(&format!(
         r#"{{"type":"view.anr_resolve","id":{id},"action":"quit"}}"#
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut died = false;
-    while Instant::now() < deadline && !died {
-        died = !pump(&connection, &mut queue, &mut client);
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        died,
+        !survives(&connection, &mut queue, &mut client, Duration::from_secs(5)),
         "force quit did not disconnect the silent client:\n{}",
         compositor.log()
     );
     println!("ok: force quit disconnects the silent client");
+
+    // Nothing but the silent window was flagged, ever: the answering client's
+    // pongs are its own client's, and its second window is not accused because
+    // its ping had to be refused. The log line is what the flag is announced
+    // on, so this is the same statement as "the shell was never asked twice".
+    let log = compositor.log();
+    let flagged: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("is not responding to ping"))
+        .collect();
+    assert!(
+        !flagged.is_empty(),
+        "the silent window was never reported as not responding:\n{log}"
+    );
+    for line in flagged {
+        assert!(
+            line.contains(&format!("view {id} is not responding")),
+            "only the silent window {id} may be flagged; this line is not it: {line}"
+        );
+    }
+    // The thread's own assertions ride on its panic: re-raise it here rather
+    // than lose it to a join error.
+    if let Err(panic) = answering.join() {
+        std::panic::resume_unwind(panic);
+    }
+    println!("ok: a client that answers its pings is never flagged, one window or two");
 }
