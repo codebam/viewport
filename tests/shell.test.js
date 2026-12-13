@@ -10875,6 +10875,42 @@ if (mode === 'scrolling') {
     all(dialog(), 'settings-option')
       .filter((o) => o._classes.has('active'))
       .some((o) => o.textContent === 'tile'));
+
+  /* The picture is a typed path, so it commits the way the number boxes do:
+     on `change` and on `blur`, not on Enter alone. Clicking Save takes the
+     caret out of the box before the click lands, so a field that only
+     listened for Enter sent `config.save` for the wallpaper the compositor
+     already had — and the typed path went away behind "Saved to …" as the
+     panel redrew from the config that came back. */
+  before = sent.length;
+  const picture = controls('Picture')[0];
+  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
+  check('blurring a picture nobody touched sends nothing',
+    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
+
+  before = sent.length;
+  picture.value = '~/Pictures/holiday.png';
+  (picture.listeners.change ?? []).forEach((fn) => fn({}));
+  check('a typed wallpaper commits when the box loses the caret',
+    sent.slice(before).filter((m) => m.type === 'config.wallpaper')
+      .some((m) => m.path === '~/Pictures/holiday.png'));
+
+  /* `change` and `blur` are the same edit — the browser fires both — so the
+     pair has to be one message rather than two panel rebuilds. */
+  before = sent.length;
+  (picture.listeners.change ?? []).forEach((fn) => fn({}));
+  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
+  check('change and blur are one commit rather than two',
+    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
+
+  /* And the second edit in the same box still goes out: the compositor never
+     saw that value just because the first one was taken. */
+  before = sent.length;
+  picture.value = '#1a1b26';
+  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
+  check('a further edit to the same box commits too',
+    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
+      m.path === '#1a1b26'));
   check('dark mode is off, because the compositor said so',
     controls('Dark applications')[0]?.textContent === 'Off');
 
