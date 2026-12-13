@@ -23,6 +23,17 @@ to summarise rather than to duplicate.
   that was never read. Silence is now a non-zero exit with the type named, and
   `--timeout` is how long the confirmation is given. `quit` is unaffected: a
   compositor that exits closes the socket, and a close still reads as success.
+- The pre-load event queue is bounded by bytes, not only by a message count. A
+  shell that connects before its page has loaded holds the compositor's events
+  until a document can take them, and it shed the oldest past 512 of them — but
+  a `view.layout` is a few hundred bytes while `session.restore` and
+  `extensions.list` carry the shell's own state, and the reader accepts a line
+  of up to 64 MiB, so counting messages bounded a kilobyte in the ordinary case
+  and 32 GiB in the worst one. The queue now spends at most 4 MiB of event
+  JSON, the same budget the outbound queue spends, and still drops the oldest
+  when either bound is reached; a single event larger than the budget is kept
+  rather than refused, so one large payload still reaches the page that needs
+  it.
 - An animated cursor keeps turning on a desktop where nothing else is drawing.
   The compositor picks the frame from the theme's own per-frame delays, and
   every frame it presents asks for the one after it; before this the frame was
