@@ -99,7 +99,9 @@ function redockOpenOverlays() {
         && shortcutsPick) {
       hideShortcutsPicker();
     }
-    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined' && anrId !== 0) {
+    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined'
+        && (anrId !== 0
+          || (typeof anrQueue !== 'undefined' && anrQueue.length > 0))) {
       hideAnrDialog();
     }
     return;

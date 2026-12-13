@@ -48,6 +48,13 @@ to summarise rather than to duplicate.
   Smithay refuses because the earlier one is still unanswered now keeps the
   window watched too, which is what makes a quiet window asked about again on a
   later round rather than silently dropped from the watchdog.
+- A second not-responding window going quiet while a dialog was already up
+  replaced that dialog and its id outright, so the first window was never
+  shown at all: its answer was ignored as stale and it was auto-waited when
+  its grace ran out without ever being asked about. Simultaneous dialogs now
+  queue in the shell — the second waits its turn and comes up when the first
+  is answered, and one resolved (grace, pong, or the window going) while
+  queued is dropped without disturbing the dialog that is up.
 - `session.save` refuses a layout the shell could not restore. `check_layout`
   accepted any JSON object, so a client that sent `{}` — a page that never
   built a layout, or a script — replaced a good layout with a document the
