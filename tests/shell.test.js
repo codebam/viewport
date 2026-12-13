@@ -13778,6 +13778,31 @@ if (mode !== 'scrolling') {
       documentElement.className = savedClasses;
     }
 
+    /* The bar's fit budget, asked in CSS. bar.js estimates one button at
+       most — the 16rem in BAR_ITEM_MAX_PX, copied from .taskbar's max-width
+       — and fits the strips against it. The estimate is only honest while
+       every button it prices actually stops there: a workspace pill had no
+       cap at all, so a long name ran past the allowance and painted over
+       the taskbar the fit had supposedly protected. Both strips are held
+       to the same ceiling here, so the number cannot drift in one file
+       without the other disagreeing. */
+    {
+      const pillParent = new El('div');
+      pillParent.className = 'workspaces';
+      const pill = new El('button');
+      pillParent.append(pill);
+      const taskParent = new El('div');
+      taskParent.className = 'taskbar';
+      const task = new El('button');
+      taskParent.append(task);
+      check('a workspace pill is capped where the fit budget says it stops',
+        sheet.value(pill, 'max-width') === sheet.value(task, 'max-width')
+        && sheet.value(pill, 'max-width') === '16rem'
+        && sheet.value(pill, 'overflow') === 'hidden'
+        && sheet.value(pill, 'white-space') === 'nowrap'
+        && sheet.value(pill, 'text-overflow') === 'ellipsis');
+    }
+
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
        rather than by the arrow keys — the settings panel's switches, the
        calendar's arrows, the lock screen's buttons, the on-screen

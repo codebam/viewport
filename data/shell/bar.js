@@ -128,7 +128,8 @@ function showStatusOsd(status) {
 const BAR_GLYPH_PX = 7;
 const BAR_ITEM_PAD_PX = 22;
 const BAR_ITEM_GAP_PX = 4;
-/* `.taskbar button { max-width: 16rem }`, at the 16px root the bar is set in. */
+/* `.taskbar button { max-width: 16rem }` — and, since the pill cap, every
+ * `.workspaces button` too — at the 16px root the bar is set in. */
 const BAR_ITEM_MAX_PX = 16 * 16;
 /* How much of the output the left half of the bar — workspaces and taskbar —
  * may claim at all. The modules on the right have widths of their own and
