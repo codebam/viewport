@@ -49,6 +49,15 @@ to summarise rather than to duplicate.
   Names past 64 bytes are now shown as a char-boundary prefix plus `…`; the
   longest name either side dispatches is 28 bytes, so every real type is
   still named in full.
+- `input.scroll` and `tray.scroll` clamped their wheel counts to a physical
+  range at parse time. Both carried a bare `i32` of notches, so a scripted
+  `{"dy":2147483647}` reached the focused window as `3.2e10` units of axis
+  distance with a v120 that had already saturated to `i32::MAX`, and a tray
+  item was told `i32::MAX` steps of volume. Each count is now clamped to
+  ±255 notches — a hundred ordinary detents of headroom, far past any wheel
+  flick — in `viewport-ipc` (`MAX_WHEEL_NOTCHES`), so the socket, `viewport
+  msg` and the shell page are bounded in one place, and `Tray::scroll`
+  clamps again at the bus boundary for a direct caller.
 - A not-responding dialog could be answered only by a user, and only by a
   deliberate click or Escape: it had no lifetime, it is drawn over the windows,
   and it holds the keyboard while it is up — so a user who missed it left it
