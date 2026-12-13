@@ -2,14 +2,22 @@
 //
 // misc:enable_anr_dialog — a window that stops responding.
 //
-// The compositor pings each mapped xdg window on a timer. Smithay tracks the
-// pending ping per client and checks the pong's serial, and hands the pong
-// back as `XdgShellHandler::client_pong`; a window whose pong is overdue is
-// flagged and the shell asked to show a wait-or-force-quit dialog. The force
-// quit is Smithay's own `ShellClient::unresponsive`, which posts the
-// `xdg_wm_base` unresponsive error and disconnects the client — the protocol's
-// answer to a window that will not answer, rather than a signal sent behind
-// its back.
+// The compositor pings the client behind each mapped xdg window on a timer.
+// The ping is `xdg_wm_base`'s, and it belongs to the client rather than the
+// window: Smithay keeps one pending ping per `ShellClient` and refuses a
+// second with `PingAlreadyPending`. So a round asks each client once, through
+// one of its windows, and that window is the one a dialog names. Smithay
+// checks the pong's serial and hands it back as
+// `XdgShellHandler::client_pong`; a window whose pong is overdue is flagged
+// and the shell asked to show a wait-or-force-quit dialog. The force quit is
+// Smithay's own `ShellClient::unresponsive`, which posts the `xdg_wm_base`
+// unresponsive error and disconnects the client — the protocol's answer to a
+// window that will not answer, rather than a signal sent behind its back.
+//
+// No round runs while the session is locked. Nothing on a lock screen can
+// answer a dialog (and `anr_resolve` refuses the force quit there), so the
+// only thing a round could do behind a lock is wake every client once a
+// second.
 //
 // Only xdg windows are pinged: the ping/pong liveness contract is
 // `xdg_wm_base`'s. An X11 window has no such ping, so it is left alone.
@@ -54,6 +62,35 @@ const ANR_TIMEOUT: Duration = Duration::from_secs(5);
 /// the dialog — and the keyboard with it — over a desk somebody has gone back
 /// to using.
 const ANR_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether a round asks anything at all.
+///
+/// A disabled policy has nothing to ask, and a locked session has nobody to
+/// ask: see the module comment. Both leave the same state behind, so both are
+/// handled by [`anr_policy_off`].
+fn anr_round_runs(enabled: bool, locked: bool) -> bool {
+    enabled && !locked
+}
+
+/// Which of one client's windows decides its round.
+///
+/// The client has at most one ping outstanding, so a window already flagged or
+/// waiting on a pong decides for all of them: choosing a different window
+/// would send a ping the client cannot accept and would move the dialog from
+/// window to window. Otherwise the first of the client's windows that is up is
+/// named, so the dialog keeps naming the same one and names something on
+/// screen.
+fn anr_representative(
+    ids: &[u32],
+    pending: &HashMap<u32, Instant>,
+    flagged: &HashMap<u32, Instant>,
+) -> Option<u32> {
+    ids.iter()
+        .copied()
+        .find(|id| flagged.contains_key(id))
+        .or_else(|| ids.iter().copied().find(|id| pending.contains_key(id)))
+        .or_else(|| ids.first().copied())
+}
 
 /// What one ping round should do with one window.
 ///
@@ -172,31 +209,44 @@ impl ViewportState {
         }
     }
 
-    /// One ping round: ping the windows not already waiting on a pong, flag
-    /// the ones whose pong is overdue, and answer for a dialog that nobody
-    /// did.
+    /// One ping round: ask each client once whether it is still answering,
+    /// flag the windows whose pong is overdue, and answer for a dialog that
+    /// nobody did.
     pub fn anr_tick(&mut self) {
-        if !self.anr_enabled {
-            // Draining on disable: flagged windows get their dialog taken
-            // down, and pending pings do not survive to flag instantly on
-            // re-enable.
+        if !anr_round_runs(self.anr_enabled, self.locked) {
+            // Draining while no round runs: flagged windows get their dialog
+            // taken down, and pending pings do not survive to flag instantly
+            // when rounds resume — a window that was never asked while the
+            // policy was off or the session was locked has proved nothing
+            // about now.
             for id in anr_policy_off(&mut self.anr_pending, &mut self.anr_flagged) {
                 self.notify(&Event::ViewAnrResolved { id });
             }
             return;
         }
         let now = Instant::now();
-        // Collected first: pinging borrows the surface and flagging borrows
-        // the state mutably, so the two cannot overlap.
-        let candidates: Vec<u32> = self
-            .views
-            .iter()
-            .filter(|v| v.mapped && v.visible && !v.minimized)
-            .filter(|v| v.window.toplevel().is_some())
-            .map(|v| v.id)
-            .collect();
+        // Grouped by client first: the ping is the client's, so pinging each
+        // of its windows would have all but the first refused with
+        // `PingAlreadyPending`, and whichever window won that race would be
+        // the only one ever flagged.
+        let mut polls: Vec<(ShellClient, Vec<u32>)> = Vec::new();
+        for view in self.views.iter() {
+            if !(view.mapped && view.visible && !view.minimized) {
+                continue;
+            }
+            let Some(client) = view.window.toplevel().map(|toplevel| toplevel.client()) else {
+                continue;
+            };
+            match polls.iter_mut().find(|(polled, _)| *polled == client) {
+                Some((_, ids)) => ids.push(view.id),
+                None => polls.push((client, vec![view.id])),
+            }
+        }
 
-        for id in candidates {
+        for (_client, ids) in polls {
+            let Some(id) = anr_representative(&ids, &self.anr_pending, &self.anr_flagged) else {
+                continue;
+            };
             let step = anr_step(
                 self.anr_flagged.get(&id).copied(),
                 self.anr_pending.get(&id).copied(),
@@ -619,6 +669,59 @@ mod tests {
         );
     }
 
+    /// A round asks nothing while the policy is off, and nothing while the
+    /// session is locked: a locked desk has no dialog to answer and no reason
+    /// to wake every client once a second.
+    #[test]
+    fn a_round_runs_only_when_enabled_and_unlocked() {
+        assert!(anr_round_runs(true, false), "enabled and unlocked: ask");
+        assert!(
+            !anr_round_runs(true, true),
+            "a locked session has nobody to ask"
+        );
+        assert!(
+            !anr_round_runs(false, false),
+            "a disabled policy has nothing to ask"
+        );
+        assert!(!anr_round_runs(false, true));
+    }
+
+    /// A client has one ping outstanding, so one of its windows decides its
+    /// round: the flagged one, else the one waiting on a pong, else the first.
+    /// Naming a window that carries neither would ask a client that already
+    /// owes a pong and would move the dialog between windows.
+    #[test]
+    fn one_of_a_clients_windows_decides_its_round() {
+        let now = Instant::now();
+        let ids = [3, 4, 5];
+        let empty_pending = HashMap::new();
+        let empty_flagged = HashMap::new();
+
+        // Nothing outstanding: the first window is named, and the same one
+        // every round after it.
+        assert_eq!(
+            anr_representative(&ids, &empty_pending, &empty_flagged),
+            Some(3)
+        );
+
+        // A ping outstanding on the third window is still the client's
+        // outstanding ping: the round must not start over on the first.
+        let pending = HashMap::from([(5, now)]);
+        assert_eq!(anr_representative(&ids, &pending, &empty_flagged), Some(5));
+
+        // A dialog is up for the second: it is the one to answer, so it wins
+        // over both a wait and the default.
+        let flagged = HashMap::from([(4, now)]);
+        assert_eq!(anr_representative(&ids, &pending, &flagged), Some(4));
+
+        // A client with no windows left decides nothing.
+        assert_eq!(
+            anr_representative(&[], &pending, &flagged),
+            None,
+            "an empty group has no round"
+        );
+    }
+
     /// The dialog coming down on its own is only worth anything if the shell
     /// is told: it is the page that draws the card and holds the keyboard with
     /// it. Eased without a `view.anr_resolved`, the card would stay over a
@@ -691,7 +794,20 @@ mod tests {
         );
         assert!(
             body.contains("anr_policy_off("),
-            "the disabled round must clear through `anr_policy_off`"
+            "the round that asks nothing must clear through `anr_policy_off`"
+        );
+        assert!(
+            body.contains("anr_round_runs("),
+            "the locked and disabled cases belong to `anr_round_runs`"
+        );
+        assert!(
+            body.contains("anr_representative("),
+            "the round must decide per client through `anr_representative`"
+        );
+        assert_eq!(
+            ping_body.matches("send_ping(").count(),
+            1,
+            "one ping per client: a second send would be refused"
         );
         assert!(
             !body.contains("duration_since("),

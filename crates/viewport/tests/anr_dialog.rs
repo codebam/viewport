@@ -398,16 +398,130 @@ fn shell_mode() {
     }
 }
 
-fn view_id_for(ipc: &mut common::Client, app_id: &str) -> u64 {
+/// The ids of these views, collected in one pass: a drain that stopped at the
+/// first `view.added` would have already read and dropped the others.
+fn view_ids_for(ipc: &mut common::Client, app_ids: &[&str]) -> Vec<u64> {
+    let mut found: Vec<Option<u64>> = vec![None; app_ids.len()];
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    while found.iter().any(Option::is_none) {
+        assert!(Instant::now() < deadline, "no view.added for {app_ids:?}");
         for message in ipc.drain(Duration::from_millis(200)) {
-            if message["type"] == "view.added" && message["app_id"] == app_id {
-                return message["id"].as_u64().expect("view id");
+            if message["type"] != "view.added" {
+                continue;
+            }
+            for (slot, app_id) in app_ids.iter().enumerate() {
+                if message["app_id"] == *app_id {
+                    found[slot] = message["id"].as_u64();
+                }
             }
         }
     }
-    panic!("no view.added for {app_id}");
+    found.into_iter().map(|id| id.expect("view id")).collect()
+}
+
+fn view_id_for(ipc: &mut common::Client, app_id: &str) -> u64 {
+    view_ids_for(ipc, &[app_id])[0]
+}
+
+/// A connection of this test's own, with the globals bound.
+fn wayland_client(compositor: &common::Compositor) -> (Connection, EventQueue<Client>, Client) {
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a Wayland display");
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+    let connection = Connection::from_socket(
+        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+    )
+    .expect("Wayland connection");
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut client = Client::default();
+    queue.roundtrip(&mut client).expect("globals");
+    (connection, queue, client)
+}
+
+/// One client, two windows, neither of them answering.
+///
+/// The ping belongs to the client, not the window: Smithay keeps one pending
+/// ping per `ShellClient` and refuses a second with `PingAlreadyPending`. So
+/// this pair must be asked about once — through one of the two windows, the
+/// same one each round — and when the dialog is answered "wait", the client
+/// must be asked about again rather than never. On a per-window round the
+/// second window's ping is refused every round, the refusals are dropped on
+/// the floor, and after one "wait" nothing is ever asked again.
+fn a_client_with_two_windows_is_asked_about_once(
+    compositor: &common::Compositor,
+    ipc: &mut common::Client,
+) {
+    let (connection, mut queue, mut client) = wayland_client(compositor);
+    make_window(&mut client, &mut queue, "stuck-pair-a", 300, 200);
+    make_window(&mut client, &mut queue, "stuck-pair-b", 300, 200);
+    let ids = view_ids_for(ipc, &["stuck-pair-a", "stuck-pair-b"]);
+    for (slot, id) in ids.iter().enumerate() {
+        let x = 100 + 400 * slot as i64;
+        ipc.send(&format!(
+            r#"{{"type":"view.layout","id":{id},"x":{x},"y":100,"width":300,"height":200}}"#
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut first: Option<u64> = None;
+    let mut second_window_flagged = false;
+    while Instant::now() < deadline && first.is_none() {
+        pump(&connection, &mut queue, &mut client);
+        for message in ipc.drain(Duration::from_millis(100)) {
+            if message["type"] != "view.anr" {
+                continue;
+            }
+            let id = message["id"].as_u64().expect("view id");
+            if !ids.contains(&id) {
+                continue;
+            }
+            match first {
+                Some(flagged) if flagged != id => second_window_flagged = true,
+                Some(_) => {}
+                None => first = Some(id),
+            }
+        }
+    }
+    let first = first.unwrap_or_else(|| {
+        panic!(
+            "neither window of the two-window client was flagged:\n{}",
+            compositor.log()
+        )
+    });
+    assert!(
+        !second_window_flagged,
+        "one client owes one pong, so it gets one dialog:\n{}",
+        compositor.log()
+    );
+    println!("ok: one client with two windows is flagged once");
+
+    // "Wait" is not "stop asking": the pong is still outstanding, so the next
+    // round has to find the ping it already has instead of sending one that
+    // will be refused and remembered as nothing.
+    ipc.send(&format!(
+        r#"{{"type":"view.anr_resolve","id":{first},"action":"wait"}}"#
+    ));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut asked_again = false;
+    while Instant::now() < deadline && !asked_again {
+        pump(&connection, &mut queue, &mut client);
+        for message in ipc.drain(Duration::from_millis(100)) {
+            if message["type"] == "view.anr"
+                && message["id"].as_u64().is_some_and(|id| ids.contains(&id))
+            {
+                asked_again = true;
+            }
+        }
+    }
+    assert!(
+        asked_again,
+        "a client answered wait was never asked about again:\n{}",
+        compositor.log()
+    );
+    println!("ok: a client answered wait is asked about again");
 }
 
 fn test_mode() {
@@ -627,4 +741,9 @@ fn test_mode() {
         std::panic::resume_unwind(panic);
     }
     println!("ok: a client that answers its pings is never flagged, one window or two");
+
+    // And the same per-client rule from the other side: one client with two
+    // windows that *both* stop answering gets one dialog, and a "wait" leaves
+    // it asked about again rather than dropped from the watch.
+    a_client_with_two_windows_is_asked_about_once(&compositor, &mut ipc);
 }
