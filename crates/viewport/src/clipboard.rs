@@ -83,10 +83,12 @@ pub(crate) const MAX_ENTRIES: usize = 10_000;
 ///
 /// The entry limit alone does not bound memory: ten thousand entries of the
 /// 256 KiB that [`MAX_BYTES`] allows is two and a half gigabytes of compositor
-/// RSS, and the whole list is also what `clipboard.history` sends the shell on
-/// every copy. Two megabytes is far more than a picker a person scrolls
-/// through, and it holds eight full-size entries — the same ceiling, for the
-/// same reason, as the notification history keeps.
+/// RSS. That is retained text — what a paste out of the history can serve —
+/// and it is not what the shell is sent: [`preview_entries`] cuts each entry
+/// to [`PREVIEW_BYTES`] before it crosses, so the wire cost is bounded
+/// separately from what is kept. Two megabytes is far more than a picker a
+/// person scrolls through, and it holds eight full-size entries — the same
+/// ceiling, for the same reason, as the notification history keeps.
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 
 /// The mime types this will take, in the order they are preferred.
@@ -458,8 +460,9 @@ impl Clipboard {
         // Newest first, so truncating the end drops the oldest.
         self.entries.truncate(self.limit);
         // The count is not the whole bound: an entry may be `MAX_BYTES` long,
-        // so a large limit alone would still let the history hold gigabytes —
-        // and the whole list is what `clipboard.history` sends the shell.
+        // so a large limit alone would still let the history hold gigabytes.
+        // The byte cap is on that retained text; what `clipboard.history`
+        // sends is the previews `preview_entries` cuts, bounded separately.
         let mut bytes: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
         while bytes > MAX_HISTORY_BYTES && self.entries.len() > 1 {
             // The entry just copied is always kept: it is the one a paste is
@@ -778,10 +781,11 @@ mod tests {
     /// The history is bounded in bytes, not only in entries.
     ///
     /// An entry may be `MAX_BYTES` long, so ten thousand of them is gigabytes
-    /// of compositor RSS — and the whole list is sent to the shell as one
-    /// `clipboard.history` event on every copy, so it is the same number of
-    /// gigabytes on the wire. The oldest entries go first, and the one just
-    /// copied is always kept.
+    /// of compositor RSS. That bound is on the retained text a paste can
+    /// serve: what is sent to the shell on every copy is only the previews,
+    /// cut to `PREVIEW_BYTES` each (see
+    /// `the_history_sent_to_the_shell_is_bounded_but_the_paste_is_not`).
+    /// The oldest entries go first, and the one just copied is always kept.
     #[test]
     fn the_history_is_bounded_in_bytes_too() {
         let mut clipboard = clipboard();
