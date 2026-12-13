@@ -45,9 +45,16 @@ pub struct CdpSession {
     /// `ready` is tracked by the gate inside, so no bookkeeping message can
     /// open it: see `LoadGate` for the race this closes.
     doc: DocumentGuard,
-    /// One line per session when a message is refused, not one per message:
-    /// a subframe that keeps trying must not become the log.
-    warned_drop: bool,
+    /// One line per session when a compositor event is refused, not one per
+    /// event: a subframe that keeps trying must not become the log.
+    ///
+    /// Kept apart from `warned_page_drop`: the two warnings report opposite
+    /// directions of loss. Sharing one flag let a single refused iframe
+    /// binding call — a page's own chatter — silence the warning that the
+    /// desktop's events are being thrown away.
+    warned_event_drop: bool,
+    /// One line per session when a page-to-compositor message is refused.
+    warned_page_drop: bool,
     /// Attached CDP page session id, once `Target.attachToTarget` succeeds.
     session: Option<String>,
     /// Avoid attaching multiple times before the first attach reply returns.
@@ -74,7 +81,8 @@ impl CdpSession {
     pub fn new() -> Self {
         Self {
             doc: DocumentGuard::default(),
-            warned_drop: false,
+            warned_event_drop: false,
+            warned_page_drop: false,
             session: None,
             attaching: false,
             ready: false,
@@ -160,8 +168,8 @@ impl CdpSession {
             return self.trigger_reload(sink);
         }
         if !self.doc.guard.events_allowed() {
-            if !self.warned_drop {
-                self.warned_drop = true;
+            if !self.warned_event_drop {
+                self.warned_event_drop = true;
                 tracing::warn!(
                     "dropping a compositor event: the shell left the allowed \
                      origin; set {}=1 to allow a remote shell",
@@ -228,8 +236,8 @@ impl CdpSession {
         if let Some((payload, context_id)) = binding_called(&message) {
             if self.doc.guard.context_allows(Some(context_id)) && self.doc.guard.url_allows() {
                 out.send(payload);
-            } else if !self.warned_drop {
-                self.warned_drop = true;
+            } else if !self.warned_page_drop {
+                self.warned_page_drop = true;
                 tracing::warn!(
                     "dropping a page-to-compositor message: it did not come from \
                      the top frame's execution context, or the main frame's URL \
@@ -850,7 +858,11 @@ mod tests {
         session
             .handle_compositor_event(&mut cdp, r#"{"type":"secret.clipboard"}"#.into())
             .expect("dropped");
-        assert!(session.warned_drop);
+        assert!(session.warned_event_drop);
+        assert!(
+            !session.warned_page_drop,
+            "a dropped compositor event is not a refused page message"
+        );
         assert_eq!(session.queued.len(), 1);
 
         session
@@ -875,6 +887,14 @@ mod tests {
             )
             .expect("binding blocked");
         assert!(out.sent.borrow().is_empty());
+        assert!(
+            session.warned_page_drop,
+            "the refused page message is reported on its own flag"
+        );
+        assert!(
+            session.warned_event_drop,
+            "and it does not take the dropped-event flag with it"
+        );
     }
 
     /// Events queued while the page loads reach it in order, and only once.
@@ -1077,6 +1097,60 @@ mod tests {
                 viewport_ipc::js::dispatch(r#"{"type":"third"}"#),
             ],
             "the retry resumes where the failed drain stopped, in order"
+        );
+    }
+
+    /// A refused page-to-compositor message and a dropped compositor event are
+    /// two different losses, and each gets its own once-per-session warning:
+    /// the first says the page is not allowed to speak, the second says the
+    /// desktop's own events are being thrown away. Sharing one flag let a
+    /// single refused iframe binding call — the page's own chatter — silence
+    /// the warning that the shell is receiving nothing.
+    #[test]
+    fn a_refused_page_message_does_not_silence_the_dropped_event_warning() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        // A subframe calls the binding: refused, and reported on its own flag.
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "params": {
+                        "name": viewport_ipc::js::BINDING,
+                        "payload": r#"{"type":"view.close"}"#,
+                        "executionContextId": 99,
+                    },
+                }),
+            )
+            .expect("refused binding call");
+        assert!(session.warned_page_drop);
+        assert!(
+            !session.warned_event_drop,
+            "a page's own refusal says nothing about the compositor's events"
+        );
+
+        // The document then navigates away, and a desktop event arrives: it is
+        // dropped at the door and has to be reported in its own right.
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "method": "Page.frameNavigated",
+                    "params": {"frame": {"id": "main", "url": "https://example.com/"}},
+                }),
+            )
+            .expect("navigated away");
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"secret.clipboard"}"#.into())
+            .expect("dropped event");
+        assert!(
+            session.warned_event_drop,
+            "the dropped desktop event must still be reported after a refused page message"
         );
     }
 
