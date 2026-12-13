@@ -2791,6 +2791,24 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   key(input(), 'Enter');
   check('an empty passphrase sends nothing at all',
     !sent.slice(before).some((m) => m.type === 'network.connect'));
+  /* And it says why, rather than returning silently: a submit that does
+     nothing visible is indistinguishable from a frozen picker, which is
+     the one reading the settings fields never leave available — each of
+     theirs states its refusal under the row it belongs to. */
+  check('and the refusal is explained in the box instead',
+    box().querySelector('.radio-passphrase-error')?.textContent ===
+      'Enter a passphrase to join.' &&
+    input().getAttribute('aria-invalid') === 'true');
+  /* Typing again takes the refusal away, the way a settings field's
+     clears once the value is one that will be sent. The harness sets
+     `value` directly rather than firing an `input` event for it, so the
+     event is fired here the way a browser would after a keystroke. */
+  input().value = 'x';
+  (input().listeners.input ?? []).forEach((fn) => fn({}));
+  check('and typing takes the explanation away',
+    box().querySelector('.radio-passphrase-error') === null &&
+    input().getAttribute('aria-invalid') === null);
+  input().value = '';
 
   /* A snapshot arrives several times a second while the radio scans, and a
      redraw rebuilds the picker from nothing — which would throw away a
