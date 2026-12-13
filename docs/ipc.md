@@ -363,6 +363,16 @@ shell launch protocol, `viewport msg`, and every `--subscribe` script — the
 current same-executable trust is what keeps those working without a token.
 Until it lands, treat 0600 as "same user may connect", not "trusted".
 
+At most sixty-four connections are registered at once. One past that is closed
+as soon as it is accepted — before it is given a framer or a slot — because each
+connection costs a descriptor, up to a megabyte of buffered input and up to
+64 MiB of events it has not read, and a process that opens the socket in a loop
+would otherwise spend the very descriptors the Wayland socket needs. The shell
+the compositor spawned is exempt, so a squatter cannot keep the desktop from
+reconnecting after a restart. `viewport msg` is not: a script that leaves
+connections open past the cap is refused, silently from the socket's side, until
+it closes some.
+
 The socket is a stream, not a datagram, and the compositor answers on it — so a
 one-shot redirect will not do. `scripts/bench-vkcube.sh` opens it from Python
 for exactly this reason:
