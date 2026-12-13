@@ -1403,6 +1403,12 @@ fn run() -> Result<()> {
         }
     })?;
 
+    // The session is going away, so nothing may lay windows out from here: a
+    // deadline that expires on the way out reconfigures clients and asks the
+    // shell for a layout, and the shell is the next thing to be stopped. This
+    // is disarmed first for the same reason the socket is closed first — the
+    // order is what makes the exit clean. See `ViewportState::disarm_watchdog`.
+    state.disarm_watchdog();
     // The loop has stopped; the display and everything else is still up. That
     // is the one moment a shell can be stopped in the order it was written for
     // — socket first, engine next, display last. Dropping out of here instead

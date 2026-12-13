@@ -792,15 +792,11 @@ impl ViewportState {
         // Watch for the shell answering. A window that maps and is never given
         // a rectangle is invisible for ever, and a shell that has stopped
         // answering gives no other sign — the session looks like a black
-        // screen with a working keyboard.
-        let timer =
-            smithay::reexports::calloop::timer::Timer::from_duration(crate::watchdog::TIMEOUT);
-        if let Err(e) = self.loop_handle.insert_source(timer, move |_, _, state| {
-            state.watchdog_fire(id);
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            tracing::warn!("could not arm the layout watchdog for view {id}: {e}");
-        }
+        // screen with a working keyboard. One deadline for the session rather
+        // than one added here per window: the last one armed is the one that
+        // speaks, so a page that is slow for the tenth window does not get ten
+        // verdicts. See `ViewportState::arm_watchdog`.
+        self.arm_watchdog();
     }
 }
 

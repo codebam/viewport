@@ -18,6 +18,21 @@
 // The moment the shell does answer, the watchdog is disarmed and never fires
 // again for that window, so a shell that is merely slow to start costs
 // nothing.
+//
+// Which is why the arming matters as much as the layout. The deadline is a
+// guess about a page that has not answered yet, and every way that guess can
+// be wrong is an ordering question: a reload replaces the page the deadline
+// was armed for, a window that maps while the session is quitting arms a
+// deadline nothing will ever answer, and a second window mapping is not a
+// second clock. A deadline that runs out of date does not fail quietly — it
+// reconfigures every window it thinks the shell abandoned, which on a healthy
+// session is a desktop rearranged for no reason, and during a quit it is a
+// configure sent to a client whose shell is being stopped.
+//
+// So the deadline carries the arming it was queued under, and only the live
+// arming may fire. [`Watchdog`] is that bookkeeping, kept apart from the event
+// loop so the orderings can be pinned by tests rather than discovered on a
+// desktop.
 
 use std::time::Duration;
 
@@ -65,9 +80,103 @@ pub fn columns(ids: &[u32], area: (i32, i32, i32, i32)) -> Vec<Placement> {
         .collect()
 }
 
+/// Whether the shell still owes this window a rectangle.
+///
+/// The rescue is for windows the shell has abandoned, and the one thing that
+/// tells an abandoned window from a slow one is whether a `view.layout` ever
+/// arrived for it. So a placed window is never part of a rescue, even when the
+/// rescue was triggered by a window beside it: one window mapping into a page
+/// that is busy is not evidence that the layout it already gave the others is
+/// wrong, and the whole-desktop rebuild that ignored this rearranged a healthy
+/// session's windows whenever a single window was slow.
+pub fn owed(mapped: bool, visible: bool, placed: bool) -> bool {
+    mapped && visible && !placed
+}
+
+/// The session's placement deadline: which windows it is waiting on, and
+/// whether it is still allowed to act.
+///
+/// One for the session rather than one per window, because the question is
+/// about the page and not the window: a page that is booting fails to place
+/// all of them, and ten clocks for ten windows is ten chances to fire the same
+/// rescue. [`Self::arm`] is therefore a replace, not a push.
+///
+/// The [`Self::epoch`] is what a queued deadline carries back. A timer cannot
+/// be un-queued once handed to the event loop, so the arming is identified
+/// instead: anything queued under an older arming finds itself stale and does
+/// nothing. That covers both the deadline a reload left behind and the one a
+/// quit left behind, without either path having to reach into the loop.
+#[derive(Debug, Default)]
+pub struct Watchdog {
+    /// The live arming. Bumped by every arm and by shutdown, so a deadline
+    /// queued under an earlier one can tell it is no longer the one that
+    /// speaks for this session.
+    epoch: u64,
+    /// The windows the live arming is waiting on. Empty while nothing is owed.
+    waiting: Vec<u32>,
+    /// Set once the session has begun to go away. Nothing arms afterwards and
+    /// no deadline fires.
+    shutting_down: bool,
+}
+
+impl Watchdog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start the clock for `waiting`, replacing whatever was being watched.
+    ///
+    /// Returns the epoch the deadline must carry back to [`Self::fire`], or
+    /// `None` when there is nothing left to watch. Both `None` cases supersede
+    /// the arming that was running, which is the point: a reload that finds
+    /// every window placed has still made the previous page's deadline stale.
+    pub fn arm(&mut self, waiting: Vec<u32>) -> Option<u64> {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.waiting = waiting;
+        if self.shutting_down || self.waiting.is_empty() {
+            return None;
+        }
+        Some(self.epoch)
+    }
+
+    /// Stop for good: the session is going away.
+    ///
+    /// Called before the shell processes are stopped, because what a live
+    /// deadline does on expiry is reconfigure clients and tell a shell about
+    /// it. A shell on its way out must not be handed a layout request, and a
+    /// quit that takes a slow second — a stopping shell, a mode set back, a
+    /// display re-enabled — is exactly when the clock would otherwise run out.
+    pub fn shutdown(&mut self) {
+        self.shutting_down = true;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.waiting.clear();
+    }
+
+    /// The deadline armed as `epoch` came due.
+    ///
+    /// Returns the windows still owed a rectangle, or `None` when this deadline
+    /// is not the live one — superseded, already fired, or the session is going
+    /// away. One-shot: a returned set consumes the arming, so the same deadline
+    /// cannot lay the desktop out twice.
+    pub fn fire(&mut self, epoch: u64) -> Option<Vec<u32>> {
+        if self.shutting_down || epoch != self.epoch || self.waiting.is_empty() {
+            return None;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        Some(std::mem::take(&mut self.waiting))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The deadline an arm should have produced, or a clear failure.
+    fn armed(watchdog: &mut Watchdog, waiting: Vec<u32>) -> u64 {
+        watchdog
+            .arm(waiting)
+            .expect("windows the shell has not placed are worth watching")
+    }
 
     #[test]
     fn windows_get_equal_columns() {
@@ -121,5 +230,130 @@ mod tests {
         // Rather than giving every window a zero-width rectangle, which hides
         // all of them — the exact outcome this is here to prevent.
         assert!(columns(&(0..2000u32).collect::<Vec<_>>(), (0, 0, 100, 100)).is_empty());
+    }
+
+    #[test]
+    fn a_placed_window_is_never_part_of_a_rescue() {
+        // The window that triggered the deadline is owed a rectangle; the ones
+        // the shell has already laid out are not, however slow the page was
+        // about the newest one.
+        assert!(owed(true, true, false));
+        assert!(!owed(true, true, true));
+        // A window nobody can see, or one that never mapped, has no rectangle
+        // to be owed and must not be given one by a rescue.
+        assert!(!owed(true, false, false));
+        assert!(!owed(false, true, false));
+    }
+
+    #[test]
+    fn a_deadline_armed_before_a_clean_exit_never_fires() {
+        let mut watchdog = Watchdog::new();
+        let deadline = armed(&mut watchdog, vec![7]);
+
+        // The quit: the loop has stopped and the shell processes are about to
+        // be stopped. Anything the deadline would do now — reconfigure the
+        // client, notify the shell — lands on a session that is leaving.
+        watchdog.shutdown();
+
+        assert_eq!(
+            watchdog.fire(deadline),
+            None,
+            "a deadline armed before the quit must not lay windows out during it"
+        );
+    }
+
+    #[test]
+    fn a_slow_shutdown_does_not_trip_the_watchdog() {
+        let mut watchdog = Watchdog::new();
+        let deadline = armed(&mut watchdog, vec![7]);
+        watchdog.shutdown();
+
+        // A quit can outlast the timeout — a shell that ignores its socket
+        // closing, a display mode put back, a GPU released slowly. A window
+        // that maps while that is happening must not start a clock either:
+        // nothing is ever going to answer it.
+        assert_eq!(
+            watchdog.arm(vec![8]),
+            None,
+            "the quit is not a window that can be rescued"
+        );
+        assert_eq!(
+            watchdog.fire(deadline),
+            None,
+            "and the deadline that was already due stays silent"
+        );
+    }
+
+    #[test]
+    fn a_reload_rearms_for_the_new_page() {
+        let mut watchdog = Watchdog::new();
+        let before = armed(&mut watchdog, vec![7]);
+
+        // The page is replaced and the window is still owed a rectangle. The
+        // new page gets its own full timeout: the old deadline was a verdict
+        // on a page that no longer exists, and it would otherwise run out
+        // while the new one is still booting.
+        let after = armed(&mut watchdog, vec![7]);
+        assert_ne!(before, after, "a reload starts a fresh arming");
+
+        assert_eq!(
+            watchdog.fire(before),
+            None,
+            "the replaced page's deadline must not judge the new one"
+        );
+        assert_eq!(watchdog.fire(after), Some(vec![7]));
+    }
+
+    #[test]
+    fn a_reload_that_finds_every_window_placed_disarms() {
+        let mut watchdog = Watchdog::new();
+        let before = armed(&mut watchdog, vec![7]);
+
+        // The new page placed everything before the reload returned, so there
+        // is nothing to watch — and the deadline left over from the old page
+        // is still superseded rather than left to fire.
+        assert_eq!(watchdog.arm(Vec::new()), None);
+        assert_eq!(watchdog.fire(before), None);
+    }
+
+    #[test]
+    fn a_second_arm_replaces_rather_than_duplicates() {
+        let mut watchdog = Watchdog::new();
+        let first = armed(&mut watchdog, vec![1]);
+
+        // A second window maps while the first is still waiting. The session
+        // has one clock, and it speaks for both windows — not a second clock
+        // for the second window and the first one left to fire on its own.
+        let second = armed(&mut watchdog, vec![1, 2]);
+        assert_ne!(first, second);
+
+        assert_eq!(
+            watchdog.fire(first),
+            None,
+            "the replaced arming is not a second chance at the same rescue"
+        );
+        assert_eq!(
+            watchdog.fire(second),
+            Some(vec![1, 2]),
+            "the live arming carries every window still owed a rectangle"
+        );
+        assert_eq!(
+            watchdog.fire(second),
+            None,
+            "one-shot: the same deadline cannot lay the desktop out twice"
+        );
+    }
+
+    #[test]
+    fn an_arm_with_nothing_to_watch_never_fires() {
+        let mut watchdog = Watchdog::new();
+        let deadline = armed(&mut watchdog, vec![1]);
+        assert!(deadline > 0);
+
+        // Only the already-placed windows are left, so the next arming has
+        // nothing to watch and produces no deadline at all.
+        assert_eq!(watchdog.arm(Vec::new()), None);
+        assert_eq!(watchdog.fire(deadline), None);
+        assert_eq!(watchdog.fire(0), None);
     }
 }

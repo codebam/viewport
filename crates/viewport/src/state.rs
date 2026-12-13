@@ -490,6 +490,10 @@ pub struct ViewportState {
     /// first painted frame.
     pub fallback_url: Option<String>,
     pub load_timeout_ms: u64,
+    /// The placement watchdog's arming: the windows the shell still owes a
+    /// rectangle, and whether the deadline armed for them is the live one.
+    /// See `crate::watchdog`.
+    pub watchdog: crate::watchdog::Watchdog,
     /// Whether the logo key was down last time it was looked at, so the shell
     /// hears about a change rather than about every keystroke.
     pub logo_held: bool,
@@ -2040,6 +2044,7 @@ impl ViewportState {
             // C's default (`src/main.c:54`). The deadline is on the first
             // painted frame, not on the load event.
             load_timeout_ms: 5000,
+            watchdog: crate::watchdog::Watchdog::new(),
             logo_held: false,
             overview: false,
             active_output: None,
@@ -2816,36 +2821,92 @@ impl ViewportState {
         }
     }
 
-    /// Lay every window out ourselves, because the shell has not.
+    /// Watch for the shell failing to give the windows it was told about a
+    /// rectangle.
     ///
-    /// Only reached when a window has been waiting for a rectangle longer than
-    /// the shell should ever take. Everything it places is marked as placed,
-    /// so the watchdog does not fire again for the same windows — and the
-    /// moment a real `view.layout` arrives it overrides this.
-    pub fn watchdog_fire(&mut self, id: u32) {
+    /// Called when a window maps, and again after a page is reloaded: the two
+    /// moments the set of windows the shell owes a rectangle changes. There is
+    /// one clock for the session, so arming again replaces the pending deadline
+    /// rather than adding a second one — a queued timer cannot be taken back
+    /// out of the loop, so the replaced one finds itself stale and does
+    /// nothing. See `crate::watchdog::Watchdog`.
+    pub fn arm_watchdog(&mut self) {
+        let waiting: Vec<u32> = self
+            .views
+            .iter()
+            .filter(|view| crate::watchdog::owed(view.mapped, view.visible, view.placed))
+            .map(|view| view.id)
+            .collect();
+        let Some(deadline) = self.watchdog.arm(waiting) else {
+            // Nothing owed — the page has placed everything, or the session is
+            // going away — so there is nothing to rescue and nothing to time.
+            return;
+        };
+        let timer =
+            smithay::reexports::calloop::timer::Timer::from_duration(crate::watchdog::TIMEOUT);
+        if let Err(e) = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut Self| {
+                state.watchdog_fire(deadline);
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            })
+        {
+            tracing::warn!("could not arm the layout watchdog: {e}");
+        }
+    }
+
+    /// Stop the placement watchdog for good: the session is going away.
+    ///
+    /// Called from `main` before the shell processes are stopped. A deadline
+    /// that expired on the way out would reconfigure clients and ask a shell
+    /// for a layout while that shell is being torn down — and a quit is
+    /// allowed to take longer than the timeout without that counting against
+    /// a session that is merely slow to leave.
+    pub fn disarm_watchdog(&mut self) {
+        self.watchdog.shutdown();
+    }
+
+    /// Lay out the windows the shell never placed, because it has not answered.
+    ///
+    /// Only reached when the deadline armed by [`Self::arm_watchdog`] comes
+    /// due while its arming is still the live one. Only the windows it was
+    /// waiting on are laid out: a window the shell has placed keeps its
+    /// rectangle even when a window beside it is slow, and everything laid out
+    /// here is marked as placed, so the watchdog does not fire again for the
+    /// same windows — the moment a real `view.layout` arrives it overrides
+    /// this.
+    pub fn watchdog_fire(&mut self, deadline: u64) {
+        let Some(waiting) = self.watchdog.fire(deadline) else {
+            // Stale, already fired, or superseded by the quit. A deadline that
+            // is not the live arming has nothing to say about this desktop.
+            return;
+        };
+        // Behind a lock screen nothing but the lock surface is drawn, so a
+        // rescue layout is not a screen anybody can see; and a window the shell
+        // answered for after the deadline was armed is not a rescue either.
         if self.locked {
             return;
         }
+        let ids: Vec<u32> = self
+            .views
+            .iter()
+            .filter(|view| waiting.contains(&view.id))
+            .filter(|view| crate::watchdog::owed(view.mapped, view.visible, view.placed))
+            .map(|view| view.id)
+            .collect();
         // Answered after all: a shell that is merely slow costs nothing.
-        if self.views.get(id).map(|view| view.placed).unwrap_or(true) {
+        if ids.is_empty() {
             return;
         }
 
         tracing::error!(
-            "the shell did not place view {id} within {}ms; falling back to a \
+            "the shell did not place {ids:?} within {}ms; falling back to a \
              built-in layout. The shell is broken or unreachable.",
             crate::watchdog::TIMEOUT.as_millis()
         );
 
         let layout = self.layout_size();
         let origin = (layout.loc.x, layout.loc.y);
-
-        let ids: Vec<u32> = self
-            .views
-            .iter()
-            .filter(|view| view.mapped && view.visible)
-            .map(|view| view.id)
-            .collect();
 
         for placed in
             crate::watchdog::columns(&ids, (origin.0, origin.1, layout.size.w, layout.size.h))
@@ -2884,11 +2945,12 @@ impl ViewportState {
         // activation restores, and a minimized or hidden window must not be
         // brought back by the rescue any more than by the idle floor.
         if self.focused == crate::views::NO_VIEW || self.views.get(self.focused).is_none() {
-            let wants_focus = self
-                .views
-                .get(id)
-                .is_some_and(|view| view.visible && !view.minimized);
-            if wants_focus {
+            let wants_focus = ids.iter().copied().find(|id| {
+                self.views
+                    .get(*id)
+                    .is_some_and(|view| view.visible && !view.minimized)
+            });
+            if let Some(id) = wants_focus {
                 crate::apply::focus_view(self, id);
             }
         }
