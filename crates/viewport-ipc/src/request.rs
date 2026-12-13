@@ -1750,12 +1750,16 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ViewLayout {
     #[serde(deserialize_with = "view_id")]
     pub id: u32,
 
     /// Absent fields keep the view's current geometry (`src/ipc.c:833`).
+    ///
+    /// Serialising only: the flattening is cheap in that direction, but a
+    /// flattened field cannot be *read* without buffering the whole body, so
+    /// deserialisation goes through [`ViewLayoutWire`] instead.
     #[serde(flatten)]
     pub box_: PartialBox,
 
@@ -1816,6 +1820,71 @@ pub struct ViewLayout {
     pub square: bool,
 }
 
+/// The wire form of a [`ViewLayout`]: `PartialBox`'s four coordinates spliced
+/// in at the top level instead of nested behind one name.
+///
+/// `box_` reaches the wire flattened, and `#[serde(flatten)]` is only cheap in
+/// the serialising direction. Deserialising one collects the whole object into
+/// a `Content` tree before `box_` sees a field of it, which is two heap
+/// allocations for a message that carries no heap at all — and `view.layout` is
+/// the one message the shell sends for every window it lays out. Reading the
+/// flat shape straight into this struct allocates nothing.
+///
+/// A field added to [`ViewLayout`] has to be added here too, or the `From` below
+/// will not compile — the flattening is a wire detail, so there is nothing else
+/// that would notice.
+#[derive(Deserialize)]
+struct ViewLayoutWire {
+    #[serde(deserialize_with = "view_id")]
+    id: u32,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default)]
+    clip: Option<PartialBox>,
+    #[serde(default)]
+    frame: Option<Box>,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    square: bool,
+}
+
+impl From<ViewLayoutWire> for ViewLayout {
+    fn from(wire: ViewLayoutWire) -> Self {
+        Self {
+            id: wire.id,
+            box_: PartialBox {
+                x: wire.x,
+                y: wire.y,
+                width: wire.width,
+                height: wire.height,
+            },
+            scale: wire.scale,
+            clip: wire.clip,
+            frame: wire.frame,
+            floating: wire.floating,
+            square: wire.square,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewLayout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ViewLayoutWire::deserialize(deserializer).map(Into::into)
+    }
+}
+
 impl ViewLayout {
     /// Resolve the wire message against the view's current geometry.
     ///
@@ -1850,6 +1919,72 @@ pub struct Resolved {
     pub box_: Box,
     pub scale: f64,
     pub clip: Option<Box>,
+}
+
+/// The name of the message the shell sends for every window it lays out.
+const VIEW_LAYOUT: &str = "view.layout";
+
+/// The `type` member of one message, read without buffering anything.
+///
+/// serde's internally tagged enums cannot do this and then hand the object to a
+/// variant's deserializer: the tag may come after the fields it names, and a
+/// JSON `MapAccess` cannot rewind — so the derive collects the whole object
+/// into a `Content` tree first, which is heap taken before any field is read.
+/// Reading the tag on its own first is what makes the decode below possible
+/// without that.
+///
+/// `&str` borrows out of the input rather than allocating, so this reads the
+/// tag for nothing. A `type` that needs unescaping does not borrow, and a
+/// message whose root is not an object does not either; both come back as
+/// `None`, which leaves the caller on the path that already reports them.
+///
+/// `lib.rs`'s `type_header` reads the same member for a message that has
+/// already been refused, and hands the name back by value — the right trade
+/// there, where a name is about to be put in an error, and the wrong one here,
+/// where the point is to not allocate at all.
+fn wire_type(bytes: &[u8]) -> Option<&str> {
+    #[derive(Deserialize)]
+    struct Tag<'a> {
+        #[serde(rename = "type", borrow)]
+        type_: &'a str,
+    }
+
+    serde_json::from_slice::<Tag<'_>>(bytes)
+        .ok()
+        .map(|tag| tag.type_)
+}
+
+/// Decode a `view.layout` message — tag and all — without the tagged enum.
+///
+/// `data/shell/geometry.js` sends one of these per window per frame while a
+/// layout is moving, which makes it the hot request by an order of magnitude,
+/// and the message itself carries no heap: an `id`, four coordinates and three
+/// optional extras. Going through [`Request`] costs three allocations — two for
+/// the flatten's `Content` tree alone — to produce a value that fits in a few
+/// dozen bytes of stack.
+///
+/// Reading the tag first and then decoding the body straight into
+/// [`ViewLayout`] costs none: two passes over a hundred-odd bytes rather than
+/// the allocator's time. Anything this cannot vouch for — another message
+/// type, a body that does not fit, a tag the parser has to unescape — returns
+/// `None`, and [`crate::parse`] falls back to the enum, which is also where the
+/// error message for a malformed layout comes from.
+pub fn decode_view_layout(bytes: &[u8]) -> Option<ViewLayout> {
+    // The name has to appear in the bytes of any message this is for, and in
+    // no other message the shell sends. A substring search over a message this
+    // size is a handful of comparisons, where reading the tag with the JSON
+    // parser costs about two thirds of a whole `Request` decode — so this keeps
+    // the two passes below off the other 149 message types, which are not the
+    // ones being optimised here, and costs the layout message almost nothing.
+    let name = VIEW_LAYOUT.as_bytes();
+    if !bytes.windows(name.len()).any(|window| window == name) {
+        return None;
+    }
+
+    if wire_type(bytes)? != VIEW_LAYOUT {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
 }
 
 /// A rectangle of the shell that belongs above the windows.
