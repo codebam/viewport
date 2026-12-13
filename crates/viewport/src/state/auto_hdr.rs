@@ -25,7 +25,7 @@ struct AutoHdrView {
     minimized: bool,
     visible: bool,
     fullscreen: bool,
-    /// The output whose geometry covers this view's centre, if any.
+    /// The output whose whole geometry this view's rectangle covers, if any.
     output: Option<String>,
     /// Whether that output's display accepts HDR at all.
     capable: bool,
@@ -40,6 +40,12 @@ impl AutoHdrView {
     /// piece of the desktop beside it is not what somebody plays a game in, and
     /// a hidden or minimised one covers nothing at all. Shared with the scan in
     /// `sync_auto_hdr` so the gate it skips on is this one, not a second copy.
+    ///
+    /// The fullscreen bit this is given is the acknowledged one
+    /// (`crate::views::View::is_fullscreen`), not the state a client has asked
+    /// for, and it is paired with the output lookup in `sync_auto_hdr`: the
+    /// gate says the window is fullscreen, the lookup says it is drawn over a
+    /// whole screen, and a switch needs both.
     fn window_covers_output(
         mapped: bool,
         minimized: bool,
@@ -196,7 +202,13 @@ impl ViewportState {
         let mut views = Vec::new();
         if enabled {
             for view in self.views.iter() {
-                let fullscreen = view.wants_fullscreen();
+                // The state the client has acknowledged, not the one it asked
+                // for. A pending fullscreen bit is set the moment a client
+                // requests fullscreen — before the shell has laid anything
+                // out, while the window is still the one it was — so a screen
+                // named from it is the one the window is about to leave. See
+                // `View::is_fullscreen`.
+                let fullscreen = view.is_fullscreen();
                 // The gate the decision itself uses, so only windows that could
                 // claim a screen pay for the output lookup and the connector
                 // read below.
@@ -208,7 +220,24 @@ impl ViewportState {
                 ) {
                     continue;
                 }
-                let Some(output) = self.output_covering(view.box_) else {
+                // The screen this window's rectangle covers, not the one under
+                // its centre: every window has a centre somewhere, so the old
+                // lookup named a screen for a window with a piece of the
+                // desktop beside it, and the switch is only ever for a window
+                // that fills one.
+                let mut output = self.output_filled_by(view.box_);
+                if output.is_none() && view.scale != 1.0 {
+                    // A window the shell draws at a scale — an overview
+                    // thumbnail, a solar orbit — is not on the plane, and its
+                    // rectangle is the cell it was shrunk into rather than a
+                    // screen. What it covers is the screen this code already
+                    // switched for it: without that, opening the overview put a
+                    // running game's screen back into SDR and closing it
+                    // switched it on again, two atomic commits each way for a
+                    // window that never left its screen.
+                    output = self.auto_hdr_screen_of(view.id);
+                }
+                let Some(output) = output else {
                     continue;
                 };
                 let capable = *capable_by_output
@@ -285,17 +314,62 @@ impl ViewportState {
         }
     }
 
-    /// The output whose geometry covers the middle of this box.
-    fn output_covering(&self, box_: viewport_ipc::geometry::Box) -> Option<String> {
-        let centre: smithay::utils::Point<f64, smithay::utils::Logical> = (
-            f64::from(box_.x) + f64::from(box_.width) / 2.0,
-            f64::from(box_.y) + f64::from(box_.height) / 2.0,
+    /// The output this view's rectangle covers, if it covers one.
+    ///
+    /// The geometry of every output is fetched and compared against the whole
+    /// of the window's rectangle, not against its centre: a window that covers
+    /// part of a screen does not fill it, and switching that screen on for it
+    /// is the switch the documentation says is only made for a window that
+    /// fills one. See [`filled_output`], which is the same rule without a
+    /// compositor attached.
+    fn output_filled_by(&self, box_: viewport_ipc::geometry::Box) -> Option<String> {
+        let rect: Rectangle<i32, Logical> =
+            Rectangle::new((box_.x, box_.y).into(), (box_.width, box_.height).into());
+        filled_output(
+            rect,
+            self.space.outputs().filter_map(|output| {
+                self.space
+                    .output_geometry(output)
+                    .map(|geometry| (output.name(), geometry))
+            }),
         )
-            .into();
-        self.space.outputs().find_map(|output| {
-            let geometry = self.space.output_geometry(output)?.to_f64();
-            geometry.contains(centre).then(|| output.name())
-        })
+    }
+
+    /// The screen this code has switched for this view, if any.
+    ///
+    /// `auto_hdr` is keyed by output, because putting a screen back is a
+    /// question about the output. This asks it the other way round, for a
+    /// window whose own rectangle cannot answer — see the scaled case in
+    /// `sync_auto_hdr`.
+    fn auto_hdr_screen_of(&self, id: u32) -> Option<String> {
+        self.auto_hdr
+            .iter()
+            .find(|(_, owner)| **owner == id)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Notice a client acknowledging the fullscreen state.
+    ///
+    /// `crate::views::View::is_fullscreen` reads the state a client has
+    /// acknowledged, and an ack arrives with a commit rather than with a
+    /// request — so this is the only place that change is visible. The switch
+    /// itself is decided on the loop turn like every other auto-HDR input;
+    /// without the mark here, a client that acked after the shell had already
+    /// laid it out would be fullscreen on a screen that was never examined,
+    /// and stayed in SDR.
+    ///
+    /// On a change only: a fullscreen game commits every frame, and the turn
+    /// behind this mark asks each display what it can do.
+    pub(crate) fn notice_fullscreen_commit(&mut self, surface: &WlSurface) {
+        let Some(view) = self.views.find_by_surface_mut(surface) else {
+            return;
+        };
+        let fullscreen = view.is_fullscreen();
+        if view.acked_fullscreen == fullscreen {
+            return;
+        }
+        view.acked_fullscreen = fullscreen;
+        self.auto_hdr_pending = true;
     }
 
     /// Whether this window's content asks for HDR.
@@ -330,6 +404,41 @@ impl ViewportState {
             view.tag.as_deref(),
         ) == Some(true)
     }
+}
+
+/// The output a rectangle covers, among the layout's outputs.
+///
+/// A window covers a screen when it contains the whole of it. Containing the
+/// screen's *centre* — what this used to ask, one output at a time — is true of
+/// every window on the desk, so a windowed one could switch the screen it
+/// happened to sit on while the documentation promised the switch was for a
+/// window filling the screen. Nothing here needs a compositor, which is why the
+/// rule can be tested with rectangles.
+///
+/// A window drawn across two screens fills both. The one it is centred on is
+/// the one a person would call its screen, so that one is named; the first
+/// covered output is the answer otherwise, which for a window covering one
+/// screen is the only candidate there is.
+fn filled_output(
+    rect: Rectangle<i32, Logical>,
+    outputs: impl Iterator<Item = (String, Rectangle<i32, Logical>)>,
+) -> Option<String> {
+    let centre: Point<f64, Logical> = (
+        f64::from(rect.loc.x) + f64::from(rect.size.w) / 2.0,
+        f64::from(rect.loc.y) + f64::from(rect.size.h) / 2.0,
+    )
+        .into();
+    let mut covered: Option<String> = None;
+    for (name, geometry) in outputs {
+        if !rect.contains_rect(geometry) {
+            continue;
+        }
+        if geometry.to_f64().contains(centre) {
+            return Some(name);
+        }
+        covered.get_or_insert(name);
+    }
+    covered
 }
 
 /// Whether anything drawn for this window says its content is HDR.
@@ -387,6 +496,70 @@ mod tests {
             .iter()
             .map(|(name, id)| ((*name).to_owned(), *id))
             .collect()
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (width, height).into())
+    }
+
+    /// Two 1920x1080 screens side by side, which is the shape a switch aimed at
+    /// the wrong one is easiest to see in.
+    fn screens() -> Vec<(String, Rectangle<i32, Logical>)> {
+        vec![
+            ("DP-1".to_owned(), rect(0, 0, 1920, 1080)),
+            ("DP-2".to_owned(), rect(1920, 0, 1920, 1080)),
+        ]
+    }
+
+    /// The finding this test was written for: a window with a piece of the
+    /// desktop beside it claims no screen. Its centre is on DP-1, which is all
+    /// the old lookup asked, so a tiled window switched the screen it sat on.
+    #[test]
+    fn a_window_that_does_not_fill_a_screen_claims_none_of_it() {
+        assert_eq!(
+            filled_output(rect(560, 240, 800, 600), screens().into_iter()),
+            None,
+            "800x600 in the middle of DP-1 covers neither screen"
+        );
+        // One pixel short is not covering it either: the switch is for a window
+        // drawn over the whole screen, and a border or a bar is exactly the
+        // case where the screen is not the window's to switch.
+        assert_eq!(
+            filled_output(rect(0, 0, 1920, 1079), screens().into_iter()),
+            None
+        );
+        assert_eq!(
+            filled_output(rect(0, 0, 1919, 1080), screens().into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_window_filling_a_screen_claims_that_one() {
+        assert_eq!(
+            filled_output(rect(0, 0, 1920, 1080), screens().into_iter()).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(
+            filled_output(rect(1920, 0, 1920, 1080), screens().into_iter()).as_deref(),
+            Some("DP-2")
+        );
+    }
+
+    /// A fullscreen client that will not resize, or one whose decorations reach
+    /// past the screen, still covers it: the question is whether the screen is
+    /// filled, not whether the rectangle is exactly the screen's.
+    #[test]
+    fn a_window_larger_than_its_screen_still_claims_it() {
+        assert_eq!(
+            filled_output(rect(-8, -8, 1936, 1096), screens().into_iter()).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(
+            filled_output(rect(0, 0, 3840, 1080), screens().into_iter()).as_deref(),
+            Some("DP-2"),
+            "across both screens, the one it is centred on is the one named"
+        );
     }
 
     #[test]
@@ -552,7 +725,7 @@ mod tests {
             .expect("sync_auto_hdr in the source");
         let rest = &source[start..];
         let end = rest
-            .find("\n    /// The output whose geometry")
+            .find("\n    /// The output this view's rectangle covers")
             .unwrap_or(rest.len());
         let body = &rest[..end];
         assert!(
@@ -574,6 +747,20 @@ mod tests {
         assert!(
             !body.contains("plan.engage") && !body.contains("plan.release"),
             "the switch loops belong to the helper, so there is one copy of them"
+        );
+        assert!(
+            body.contains("view.is_fullscreen()"),
+            "the loop reads the state the client has acknowledged, not the one it asked for"
+        );
+        assert!(
+            !body.contains("wants_fullscreen"),
+            "the pending state is true from the moment a client asks: the output named \
+             from it is the one the window is about to leave"
+        );
+        assert!(
+            body.contains("output_filled_by(view.box_)"),
+            "the screen a view claims is the one its whole rectangle covers, and the loop \
+             has to resolve it with the rule the tests above pin"
         );
     }
 

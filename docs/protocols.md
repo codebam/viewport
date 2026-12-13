@@ -155,6 +155,17 @@ going away takes the record of the switch made for it — both arm the flag, so 
 fullscreen HDR game re-laid out after a hotplug follows its window onto the
 monitor that is left.
 
+Two of those inputs move without a request at all, and each has its own
+mark. The fullscreen half is read from the configure the client has
+**acknowledged** (`View::is_fullscreen`), not from the pending one it asked
+with: a pending bit is true before anything has been laid out, which named
+the screen the window was about to leave. An ack arrives on a commit, so
+`notice_fullscreen_commit` marks the turn. The other half is the window's
+rectangle, which is what says which screen it covers — a window carried to
+another monitor while fullscreen keeps its state and its switch's owner, so
+`view_layout` marks a turn when the rectangle moves. Neither is a request,
+so neither is on the lists above.
+
 To verify on an HDR-capable screen, watch the `hdr` flag while driving the
 transitions — each should flip it within a second:
 

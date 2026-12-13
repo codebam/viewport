@@ -165,6 +165,14 @@ pub struct View {
     /// `view.layout` resolve against this (`src/ipc.c:833`).
     pub box_: Box,
 
+    /// The fullscreen state last seen in a configure the client acknowledged.
+    ///
+    /// Remembered only so that a change can be noticed: an ack arrives with a
+    /// commit rather than with a request, and [`Self::is_fullscreen`] is read
+    /// by auto-HDR on the loop turn, which has to be told to look again. See
+    /// `ViewportState::notice_fullscreen_commit`.
+    pub acked_fullscreen: bool,
+
     pub visible: bool,
     /// Compositor-owned minimize state. The shell decides how omission looks,
     /// while protocol clients and Xwayland all observe this one value.
@@ -478,6 +486,38 @@ impl View {
         false
     }
 
+    /// Whether this window is fullscreen as the client has acknowledged it.
+    ///
+    /// [`Self::wants_fullscreen`] is the answer to "may this window be
+    /// fullscreen": it reads the pending state, which is right at the moment a
+    /// window is announced, when the client has acknowledged nothing yet and
+    /// waiting for it would open the window in a frame. It is the wrong answer
+    /// to "is this window fullscreen on the screen": the bit is set from the
+    /// moment a client asks — while the window is still the size it was, on
+    /// the output it was on — and it stays set until a configure taking it
+    /// away is acknowledged, when the window may already have left.
+    ///
+    /// Anything that acts on what is being drawn reads this one. The state
+    /// that is being drawn in is the one in the last configure the client
+    /// acknowledged: not a decision, and not a request.
+    pub fn is_fullscreen(&self) -> bool {
+        if let Some(toplevel) = self.window.toplevel() {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+            // `None` until the first ack: a client that has acknowledged no
+            // configure has never been fullscreen either.
+            return toplevel.with_committed_state(|acked| {
+                acked.is_some_and(|state| state.states.contains(State::Fullscreen))
+            });
+        }
+        if let Some(x11) = self.window.x11_surface() {
+            // An X11 window has no configure to acknowledge. The property is
+            // the state both sides work from, and it is what the window is
+            // drawing at — so it is already the real one.
+            return x11.is_fullscreen();
+        }
+        false
+    }
+
     pub fn wants_maximized(&self) -> bool {
         if let Some(toplevel) = self.window.toplevel() {
             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
@@ -654,6 +694,10 @@ impl View {
         self.clip_mismatch_warned = false;
         self.zero_opacity_at = None;
         self.box_ = Box::new(0, 0, 0, 0);
+        // The role's acked state goes with the role, which Smithay resets on
+        // the same commit: nothing is acknowledged any more, and the next
+        // commit re-records whatever the fresh configure says.
+        self.acked_fullscreen = false;
         self.visible = true;
         self.minimized = false;
         // Preserve an explicit capture policy across null-buffer unmap/remap so
@@ -785,6 +829,7 @@ impl Views {
             zero_opacity_at: None,
             clip_mismatch_warned: false,
             box_: Box::new(0, 0, 0, 0),
+            acked_fullscreen: false,
             visible: true,
             minimized: false,
             capture_allowed: true,
