@@ -305,8 +305,10 @@ pub struct Frame {
     /// rectangle rather than in a list of its own so the two cannot come apart.
     pub overlay: Vec<OverlayElement>,
     pub cursor: Cursor,
-    /// The delay the cursor theme asked for before the frame that replaces the
-    /// one drawn here, when that pointer image is animated.
+    /// The wait before the frame that replaces the one drawn here, when that
+    /// pointer image is animated: the delay the cursor theme asked for, already
+    /// clamped to this output's own refresh (see `cursor_for`, which is the
+    /// only place that knows which head is being drawn).
     ///
     /// Carried on the frame rather than applied while it is built: a frame is
     /// built for a screencopy or a portal capture as well as for a screen, and

@@ -1053,7 +1053,6 @@ impl ViewportState {
     ) -> (crate::render::Cursor, Option<std::time::Duration>) {
         use smithay::input::pointer::CursorImageStatus;
 
-        let _ = output;
         // Still for long enough that the deadline took it away. Before the
         // client's own image is looked at, because the setting is about the
         // pointer being on the screen at all — a text field's I-beam parked
@@ -1106,12 +1105,25 @@ impl ViewportState {
                     Some(step) => {
                         // The frame that replaces this one is asked for by
                         // whoever presents it, from the deadline handed back
-                        // here. A themed cursor is the only thing on the
-                        // desktop that changes with nothing behind it — a
-                        // spinner has no client committing and no damage to
-                        // draw it — so the compositor has to be the one
-                        // keeping time. Nothing is due for a still cursor, or
-                        // for one that is about to be hidden.
+                        // here — building a frame is not presenting it, and a
+                        // screencopy builds the same one. A themed cursor is
+                        // the only thing on the desktop that changes with
+                        // nothing behind it — a spinner has no client
+                        // committing and no damage to draw it — so the
+                        // compositor has to be the one keeping time. Nothing is
+                        // due for a still cursor, or for one that is about to
+                        // be hidden.
+                        //
+                        // The wait is clamped here rather than at the arming
+                        // call because this is the one place that knows which
+                        // head the image was resolved for: `frame_interval_of`
+                        // is that output's own period, and the desk-wide
+                        // `frame_interval` an arming backend would have to ask
+                        // is the *fastest* output's — a 240 Hz panel beside a
+                        // 60 Hz one had the 60 Hz screen's spinner built four
+                        // times for every frame it could show.
+                        let own = self.frame_interval_of(output);
+                        let deadline = step.next.map(|next| next.max(own));
                         let image = step.image;
                         let at: Point<i32, Physical> = local.to_i32_round();
                         let at = Point::from((
@@ -1120,8 +1132,9 @@ impl ViewportState {
                         ));
                         (
                             crate::render::Cursor::Image(image, at),
-                            // The deadline the presenting backend arms.
-                            step.next,
+                            // The deadline the presenting backend arms, in this
+                            // output's own periods.
+                            deadline,
                         )
                     }
                     None => {

@@ -3632,18 +3632,20 @@ impl ViewportState {
     /// builder itself: a screencopy builds the same frame and shows nothing, so
     /// arming there had a screenshot drive the desktop's animation.
     ///
-    /// Never sooner than one refresh: the delay is what the theme asked for,
-    /// but a frame cannot be shown sooner than the screen can present it, and a
-    /// theme with a 1ms delay would otherwise have the compositor build frames
-    /// it throws away.
+    /// The wait handed in is already this screen's: `cursor_for` clamps the
+    /// theme's delay with `frame_interval_of` for the output it resolved the
+    /// image for, because that is the one place that knows which head is being
+    /// drawn. Nothing is clamped here on purpose — the desk-wide
+    /// `frame_interval` is the *fastest* output's period, and taking it at arm
+    /// time built a 60 Hz screen's spinner at a 240 Hz panel's pace, throwing
+    /// away three frames in four before anyone saw them.
     pub(crate) fn arm_cursor_frame(&mut self, next: Option<std::time::Duration>) {
         let Some(next) = next else {
             // A still cursor: one frame, or a theme that shipped no timing
             // data. Nothing is due and nothing should be scheduled.
             return;
         };
-        let wait = next.max(self.frame_interval());
-        self.cursor_frame_timer.arm(&self.loop_handle, wait);
+        self.cursor_frame_timer.arm(&self.loop_handle, next);
     }
 
     /// One turn of the cursor animation: draw the frame that has come due.
@@ -3658,7 +3660,29 @@ impl ViewportState {
         if self.cursor_hide.hidden() {
             return;
         }
-        self.needs_render = true;
+        // Only the screen under the pointer shows a different picture:
+        // `cursor_for` resolves the image for the one output whose geometry
+        // contains the pointer and returns `Hidden` for every other, so this
+        // frame cannot change what any other head shows. `needs_render` here
+        // asked for a frame on *every* output instead, which recomposited the
+        // whole desk — a second monitor attempting and discarding a frame per
+        // animation step, at the spinner's rate, for a cursor that is only on
+        // the first. The same over-render `mark_pointer_outputs_dirty` avoids
+        // for motion, and `mark_output_dirty` is the same answer: it names one
+        // output, dirties the mirror sinks fed from it, and falls back to every
+        // output by itself when there is no CRTC to name — the nested and
+        // headless backends, which redraw continuously anyway.
+        let output = self
+            .seat
+            .get_pointer()
+            .map(|pointer| pointer.current_location())
+            .and_then(|at| self.space.output_under(at).next().cloned());
+        match output {
+            Some(output) => self.mark_output_dirty(&output),
+            // A pointer on no screen at all is not a cursor picture this can
+            // promise to repair, which is the safe answer.
+            None => self.needs_render = true,
+        }
         self.render_if_needed();
         let _ = self.display_handle.flush_clients();
     }
