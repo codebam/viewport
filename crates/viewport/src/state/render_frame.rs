@@ -391,31 +391,36 @@ impl ViewportState {
         // here before the window walk below — that walk borrows the state
         // immutably and so cannot advance a fade (which mutates it) inside
         // itself. The walk reads the result back by view id.
-        let dim_opacities: std::collections::HashMap<u32, f32> = {
+        //
+        // With motion off (or a zero-length fadeDim) and no fade in flight,
+        // the eased value *is* the target, so the map stays empty and the walk
+        // reads `effective_opacity` itself rather than filling a map of
+        // identities once per output per frame.
+        let focused = self.focused;
+        let opacity_policy = self.config.opacity.as_ref();
+        let mut dim_opacities: std::collections::HashMap<u32, f32> = Default::default();
+        if self.fades.dim_active(self.config.motion.as_ref()) {
             let motion = self.config.motion.as_ref();
-            let opacity_policy = self.config.opacity.as_ref();
-            let focused = self.focused;
             let fades = &mut self.fades;
             let needs_render = &mut self.needs_render;
-            self.views
-                .iter()
-                .map(|v| {
-                    let target = effective_opacity(
-                        v.opacity,
-                        v.rule_opacity,
-                        v.id == focused,
-                        v.wants_fullscreen(),
-                        opacity_policy,
-                    );
-                    let (opacity, anim_needs_render) =
-                        fades.animated_dim_opacity(v.id, target, motion);
-                    if anim_needs_render {
-                        *needs_render = true;
-                    }
-                    (v.id, opacity)
-                })
-                .collect()
-        };
+            self.views.iter().for_each(|v| {
+                let target = effective_opacity(
+                    v.opacity,
+                    v.rule_opacity,
+                    v.id == focused,
+                    v.wants_fullscreen(),
+                    opacity_policy,
+                );
+                let (opacity, anim_needs_render) = fades.animated_dim_opacity(v.id, target, motion);
+                if anim_needs_render {
+                    *needs_render = true;
+                }
+                dim_opacities.insert(v.id, opacity);
+            });
+            // Every live view is in the map just built, so anything else left
+            // in the tracker belongs to a window that is gone.
+            self.fades.prune_dim(|id| dim_opacities.contains_key(&id));
+        }
         let windows: Vec<_> = self
             .space
             .elements()
@@ -699,10 +704,20 @@ impl ViewportState {
                         .map(|view| view.scale)
                         .filter(|s| s.is_finite() && *s > 0.0)
                         .unwrap_or(1.0),
-                    // fadeDim eased it toward the target above; a window the
-                    // fade map does not know is drawn at full opacity.
+                    // fadeDim eased it toward the target above. A view the map
+                    // does not hold is drawn at its target — which is every
+                    // view on a frame where no fade can be in flight.
                     opacity: view
-                        .and_then(|view| dim_opacities.get(&view.id).copied())
+                        .map(|view| match dim_opacities.get(&view.id) {
+                            Some(eased) => *eased,
+                            None => effective_opacity(
+                                view.opacity,
+                                view.rule_opacity,
+                                view.id == focused,
+                                view.wants_fullscreen(),
+                                opacity_policy,
+                            ),
+                        })
                         .unwrap_or(1.0),
                     blur: view.map(|view| view.rule_blur).unwrap_or(false),
                     redaction,
@@ -886,10 +901,16 @@ impl ViewportState {
         let ghosts = self.ghosts_for(output_geometry, scale);
 
         // fadePopups: time each popup's fade-in, keyed by the surface id the
-        // renderer looks it up by, and forget the fades of windows and popups
-        // that are gone so the maps do not grow with every window ever opened.
+        // renderer looks it up by, and forget the fades of popups that are
+        // gone so the map does not grow with every popup ever opened.
+        //
+        // Both halves skip when no popup fade can be in flight — motion off, or
+        // a zero-length fadePopups with nothing left in the map. Then every
+        // popup is fully drawn (the renderer reads a missing key as 1.0), so
+        // the live-set walk over every view's popups and the per-popup scan
+        // would only reproduce the identity an empty map already holds.
         let mut popup_alphas = std::collections::HashMap::new();
-        {
+        if self.fades.popups_active(self.config.motion.as_ref()) {
             use smithay::desktop::PopupManager;
             use smithay::reexports::wayland_server::Resource as _;
             use smithay::wayland::seat::WaylandFocus as _;
@@ -920,9 +941,7 @@ impl ViewportState {
                     }
                 }
             }
-            let views = &self.views;
-            self.fades
-                .prune(|id| views.get(id).is_some(), |id| live_popups.contains(&id));
+            self.fades.prune_popups(|id| live_popups.contains(&id));
         }
 
         crate::render::Frame {

@@ -104,14 +104,34 @@ impl FadeTracker {
         (fade_progress(duration, curve, elapsed), true)
     }
 
-    /// Forget the fades of windows and popups that are gone, so the maps do
-    /// not grow with every window ever opened. Called from the frame builder.
-    pub(crate) fn prune(
-        &mut self,
-        mut is_live_view: impl FnMut(u32) -> bool,
-        mut is_live_popup: impl FnMut(u32) -> bool,
-    ) {
+    /// Whether `fadeDim` can put anything in the frame but the target: the
+    /// motion is on with a non-zero duration, or a fade that started before it
+    /// was turned off is still in flight. When this is false every window is
+    /// drawn at its target, so the frame builder can read `effective_opacity`
+    /// itself instead of building a per-view map of identities.
+    pub(crate) fn dim_active(&self, motion: Option<&Motion>) -> bool {
+        let (duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_dim.as_ref()));
+        !self.dim_anims.is_empty() || !duration.is_zero()
+    }
+
+    /// The same question for `fadePopups`. False means every popup is fully
+    /// drawn, so the popup walk, its live set and the prune that goes with it
+    /// have nothing to do.
+    pub(crate) fn popups_active(&self, motion: Option<&Motion>) -> bool {
+        let (duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
+        !self.popup_fades.is_empty() || !duration.is_zero()
+    }
+
+    /// Forget the fades of windows that are gone, so the map does not grow with
+    /// every window ever opened. Called from the frame builder, against the
+    /// views it just walked.
+    pub(crate) fn prune_dim(&mut self, mut is_live_view: impl FnMut(u32) -> bool) {
         self.dim_anims.retain(|id, _| is_live_view(*id));
+    }
+
+    /// Forget the fades of popups that are gone. Same contract as `prune_dim`,
+    /// against every view's popups rather than one output's.
+    pub(crate) fn prune_popups(&mut self, mut is_live_popup: impl FnMut(u32) -> bool) {
         self.popup_fades.retain(|id, _| is_live_popup(*id));
     }
 }
@@ -212,14 +232,79 @@ mod tests {
         tracker.popup_fade_alpha(11, Some(&motion));
 
         // Pruning keeps only live views and popups.
-        tracker.prune(|id| id == 1, |id| id == 10);
+        tracker.prune_dim(|id| id == 1);
+        tracker.prune_popups(|id| id == 10);
         assert!(tracker.dim_anims.contains_key(&1));
         assert!(tracker.popup_fades.contains_key(&10));
         assert!(!tracker.popup_fades.contains_key(&11));
 
-        tracker.prune(|_| false, |_| false);
+        tracker.prune_dim(|_| false);
+        tracker.prune_popups(|_| false);
         assert!(tracker.dim_anims.is_empty());
         assert!(tracker.popup_fades.is_empty());
+    }
+
+    /// The frame builder skips the fadeDim map and the whole fadePopups walk
+    /// when these say nothing can be in flight, so they must be false exactly
+    /// when the eased value is the target — and true the moment either a
+    /// duration or a leftover fade could make it differ.
+    #[test]
+    fn fades_report_themselves_idle_only_when_nothing_can_move() {
+        let mut tracker = FadeTracker::default();
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let zero = Motion {
+            enabled: Some(true),
+            fade_dim: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(0.0),
+                ..Default::default()
+            }),
+            fade_popups: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(0.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let on = Motion {
+            enabled: Some(true),
+            ..Default::default()
+        };
+
+        // Motion off: a zero duration, so both are the snap and there is
+        // nothing to walk. Absent motion is *not* off — it is the 200ms
+        // default — so the walks still happen.
+        assert!(!tracker.dim_active(Some(&off)));
+        assert!(!tracker.popups_active(Some(&off)));
+        assert!(!tracker.dim_active(Some(&zero)));
+        assert!(!tracker.popups_active(Some(&zero)));
+        assert!(tracker.dim_active(Some(&on)));
+        assert!(tracker.popups_active(Some(&on)));
+        assert!(tracker.dim_active(None) && tracker.popups_active(None));
+
+        // An entry left over from before motion was switched off still has to
+        // be advanced (and cleared) so the window does not stay stuck
+        // mid-fade.
+        tracker.dim_anims.insert(
+            1,
+            Fade {
+                from: 1.0,
+                to: 0.5,
+                start: Instant::now(),
+            },
+        );
+        tracker.popup_fades.insert(2, Instant::now());
+        assert!(tracker.dim_active(Some(&off)));
+        assert!(tracker.popups_active(Some(&off)));
+        // And the snap path drops them, leaving both idle again.
+        assert_eq!(
+            tracker.animated_dim_opacity(1, 0.5, Some(&off)),
+            (0.5, false)
+        );
+        assert_eq!(tracker.popup_fade_alpha(2, Some(&off)), (1.0, false));
+        assert!(!tracker.dim_active(Some(&off)));
+        assert!(!tracker.popups_active(Some(&off)));
     }
 
     #[test]
