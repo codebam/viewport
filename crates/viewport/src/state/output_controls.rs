@@ -115,12 +115,18 @@ impl ViewportState {
         // so a request for the state the output already holds is a no-op — and
         // does not pay for the two atomic commits below. A reload that leaves
         // the HDR setting alone used to program it again on every head.
-        if udev
+        //
+        // It is a no-op only when the connector still states that state, which
+        // is why the flag alone does not decide it. A modeset rebuilds
+        // connector state from what the compositor passes to it, and a driver
+        // may resolve a property to something else, so the record can outlive
+        // the state it describes — and a request to put the screen back then
+        // skips itself forever, leaving a panel in SDR that every client and
+        // the shell are told is in HDR. Reading the connector costs one ioctl
+        // per request, and only requests pay it.
+        let recorded = udev
             .surface(crtc)
-            .is_some_and(|surface| surface.hdr == enabled)
-        {
-            return Ok(());
-        }
+            .is_some_and(|surface| surface.hdr == enabled);
 
         // The card this screen is on. A connector handle means nothing on any
         // other, so asking the primary about a monitor plugged into the second
@@ -142,6 +148,9 @@ impl ViewportState {
             anyhow::bail!(reason);
         }
         let device = gpu.manager.device();
+        if recorded && crate::hdr::states(device, connector, enabled) {
+            return Ok(());
+        }
         if !crate::hdr::capable(device, connector) {
             anyhow::bail!("the display does not offer BT.2020 with PQ metadata");
         }
@@ -316,6 +325,46 @@ mod output_control_tests {
         assert!(
             body.contains("output_power_state.changed("),
             "set_outputs_enabled must tell output-power watchers about a blank"
+        );
+    }
+
+    /// The no-op path in `set_hdr` is the one that can leave a screen stuck: it
+    /// compares this compositor's record of what it did, and a modeset or a
+    /// driver can take the connector out of the state that record describes. If
+    /// the record alone decides the no-op, every later request to put the screen
+    /// back skips itself. The connector read is what the flag is checked
+    /// against, so the shape of the function is checked against the source.
+    #[test]
+    fn the_no_op_hdr_path_asks_the_connector() {
+        let source = include_str!("output_controls.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn set_hdr(")
+            .expect("set_hdr in the source");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        let recorded = body
+            .find("let recorded = udev")
+            .expect("set_hdr records what the output claims");
+        let states = body
+            .find("crate::hdr::states(device, connector, enabled)")
+            .expect("set_hdr must ask the connector, not only the record");
+        let no_op = body
+            .find("return Ok(())")
+            .expect("the already-in-that-state path");
+        assert!(
+            recorded < states,
+            "the record is gathered before the device is borrowed"
+        );
+        assert!(
+            states < no_op,
+            "the no-op return has to follow the read of the connector"
+        );
+        assert!(
+            body[..no_op].contains("if recorded && crate::hdr::states("),
+            "the no-op has to be gated on the connector stating that state"
         );
     }
 }
