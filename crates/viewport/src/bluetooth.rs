@@ -28,7 +28,7 @@ use crate::dbus::sync::ObjectServerExt as _;
 
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
@@ -163,11 +163,13 @@ impl Command {
     ///
     /// A property changing on the daemon is not a reason to read a tree
     /// nobody can see, so a [`Command::Refresh`] that arrives while no picker
-    /// is up is dropped. Nothing else in this enum gets here that way: a
-    /// power toggle and a device action are named requests — from a picker's
-    /// button, or from `viewport msg bluetooth.power|device`, which has no
-    /// picker to open — so they are acted on whether or not anything is
-    /// watching, and report themselves in the snapshot that follows them.
+    /// is up is dropped — unless a pairing agent is registered, whose copy of
+    /// BlueZ's bonds is kept current by that same read (see the worker's run
+    /// loop). Nothing else in this enum gets here that way: a power toggle and
+    /// a device action are named requests — from a picker's button, or from
+    /// `viewport msg bluetooth.power|device`, which has no picker to open — so
+    /// they are acted on whether or not anything is watching, and report
+    /// themselves in the snapshot that follows them.
     fn is_signal_read(&self) -> bool {
         matches!(self, Command::Refresh)
     }
@@ -293,6 +295,17 @@ struct SharedPairing {
     /// it when `Pair` returns: a cancelled pairing must not be trusted or
     /// connected as if it had succeeded.
     cancelled: Option<zbus::OwnedObjectPath>,
+    /// The devices BlueZ holds a bond for, by object path.
+    ///
+    /// A device that asks to use a profile — audio, input, a serial port —
+    /// is not always the one being paired: it is usually a device that was
+    /// paired earlier, and often in an earlier session. The consent behind
+    /// that request is the pairing that created the bond, and BlueZ's own
+    /// device database is the record of it, so the worker copies the list
+    /// here on every read. Remembering only the pairing in flight refused
+    /// every device that had been paired for longer than the `Pair` call,
+    /// which BlueZ reads as a denial and drops the profile for.
+    bonded: HashSet<zbus::OwnedObjectPath>,
 }
 
 impl SharedPairing {
@@ -303,6 +316,36 @@ impl SharedPairing {
     /// unseen.
     fn authorize(&self, device: &zbus::OwnedObjectPath) -> bool {
         self.pending.as_ref() == Some(device)
+    }
+
+    /// BlueZ asked whether this device may use a profile it is connecting —
+    /// the audio sink, the HID host, a serial port.
+    ///
+    /// Answered yes for the pairing in flight, whose consent is the picker,
+    /// and for anything BlueZ holds a bond for, whose consent is the
+    /// pairing that made the bond. Only a device in neither is refused: an
+    /// agent that authorizes any connection request authorizes a stranger
+    /// that never paired at all.
+    fn authorize_service(&self, device: &zbus::OwnedObjectPath) -> bool {
+        self.authorize(device) || self.bonded.contains(device)
+    }
+
+    /// Record a bond for `device`, so a service request that arrives before
+    /// the next read of BlueZ's devices is answered for it.
+    ///
+    /// A `Pair` that returns is a device that now has a link key, and the
+    /// `Trust`/`Connect` that follow in the same action can be what makes
+    /// BlueZ ask this agent — the wait for a fresh `GetManagedObjects` is a
+    /// window in which the answer would still be "never paired".
+    fn bond(&mut self, device: &zbus::OwnedObjectPath) {
+        self.bonded.insert(device.clone());
+    }
+
+    /// Replace what is known to be bonded with a fresh read of BlueZ's
+    /// devices, so a bond that was forgotten, unpaired or removed is no
+    /// longer authorized here either.
+    fn replace_bonded(&mut self, bonded: HashSet<zbus::OwnedObjectPath>) {
+        self.bonded = bonded;
     }
 
     /// BlueZ abandoned the pairing. Recorded by device so the worker can
@@ -366,19 +409,25 @@ impl PairingAgent {
     }
 
     /// A paired device asked to use a profile — audio, input, a serial port.
-    /// Accepted for the same reason as [`Self::request_authorization`]: the
-    /// pairing was started from the picker, which is the consent.
+    ///
+    /// The consent is the pairing, not this call: BlueZ asks only for a
+    /// device it does not treat as trusted (`adapter.c`'s auth queue
+    /// short-circuits a trusted one), and a device it asks about is one it
+    /// already holds a link key for — usually paired in an earlier session
+    /// than the one this agent is running in. Answering `Failed` here is
+    /// what BlueZ reads as a denial, which drops the profile, so a headset
+    /// that has been paired for months would never get its audio back.
+    /// Only a device that is neither being paired nor bonded is refused:
+    /// any other device asking for a profile is a stranger.
     fn authorize_service(
         &self,
         device: zbus::OwnedObjectPath,
         _uuid: String,
     ) -> Result<(), zbus::fdo::Error> {
-        if crate::dbus_util::lock_unpoisoned(&self.0).authorize(&device) {
+        if crate::dbus_util::lock_unpoisoned(&self.0).authorize_service(&device) {
             Ok(())
         } else {
-            Err(zbus::fdo::Error::Failed(
-                "pairing was not requested".to_owned(),
-            ))
+            Err(zbus::fdo::Error::Failed("device is not paired".to_owned()))
         }
     }
 
@@ -546,11 +595,20 @@ impl Worker {
                 // `watching`, which starts false, made the CLI silently inert
                 // unless a picker happened to be open.
                 //
+                // A registered agent is the one exception. Reading the tree is
+                // both the picker's snapshot and the agent's copy of what BlueZ
+                // holds a bond for, and the agent answers with no picker open: a
+                // headset that was paired yesterday reconnects when it is
+                // switched on, which is exactly when nobody has the picker in
+                // front of them. So the read goes on for as long as there is an
+                // agent, and the snapshot is only sent while somebody is
+                // looking at it — see `publish`.
+                //
                 // The coalescing bit comes back down in this arm as well as in
                 // the one below: a signal dropped here must not leave it set,
                 // or the first signal after the next open would be the last
                 // one ever queued.
-                command if !self.watching && command.is_signal_read() => {
+                command if !self.watching && self.pairing.is_none() && command.is_signal_read() => {
                     REFRESH_PENDING.store(false, Ordering::Release);
                 }
                 // Before the read itself and after the guard above, so the
@@ -591,6 +649,14 @@ impl Worker {
     /// `available` false and whatever the last failure was.
     fn publish(&mut self, objects: Option<&Objects>) {
         let snapshot = self.read(objects);
+        // The read above has already brought the agent's copy of BlueZ's bonds
+        // up to date, which is the half that matters with no picker open: there
+        // is nobody to send a snapshot to, and keeping `last` is pointless
+        // because opening a picker starts from the default one anyway (see
+        // `Command::Watch`).
+        if !self.watching {
+            return;
+        }
         if snapshot == self.last {
             return;
         }
@@ -617,6 +683,11 @@ impl Worker {
             error: self.error.clone(),
             ..BluetoothSnapshot::default()
         };
+
+        // The one tree reading answers two questions: what the picker draws,
+        // and which devices the agent must authorize a profile for. Done off
+        // the same `GetManagedObjects` so the two cannot disagree.
+        self.sync_bonded(&objects);
 
         // The first adapter, which on every machine that has one is the only
         // machine that has two — a dongle beside a built-in radio — and a
@@ -667,6 +738,23 @@ impl Worker {
                 .then(a.address.cmp(&b.address))
         });
         snapshot
+    }
+
+    /// Hand the agent what BlueZ holds a bond for, so it can answer a device
+    /// that asks to use a profile without the picker having opened for that
+    /// device in this session.
+    ///
+    /// A no-op until the agent exists: a session that never pairs publishes
+    /// nothing on the bus and has no requests to answer.
+    fn sync_bonded(&self, objects: &Objects) {
+        let Some(pairing) = self.pairing.as_ref() else {
+            return;
+        };
+        let bonded = bonded_devices(objects);
+        pairing
+            .lock()
+            .expect("pairing state")
+            .replace_bonded(bonded);
     }
 
     /// `GetManagedObjects`, which is the only way to enumerate BlueZ.
@@ -825,8 +913,11 @@ impl Worker {
                 // must not go on answering for a device whose pairing has
                 // concluded, and a cancellation recorded against it is
                 // charged here and cleared, so it cannot be charged to the
-                // next pairing instead.
-                let cancelled = self.end_pairing(path);
+                // next pairing instead. A pairing that succeeded is a bond,
+                // and the agent must know it before the `Trust` and
+                // `Connect` this action goes on to ask for: either can be
+                // what makes BlueZ ask about a profile.
+                let cancelled = self.end_pairing(path, result.is_ok());
                 if cancelled && result.is_ok() {
                     tracing::info!("bluetooth: pairing {path} was cancelled");
                 }
@@ -888,6 +979,15 @@ impl Worker {
         // worker thread is the one that knows which device it started
         // pairing, and the agent thread is the one BlueZ asks.
         let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        // Seeded from BlueZ's own record before the object exists on the bus,
+        // because the devices the agent answers for were mostly paired before
+        // this session started — their bonds are in BlueZ's store, not in
+        // anything this process has seen. A failed read leaves the set empty,
+        // which refuses rather than consents, and the refresh that follows the
+        // picker's open fills it in.
+        if let Some(objects) = self.objects() {
+            crate::dbus_util::lock_unpoisoned(&pairing).replace_bonded(bonded_devices(&objects));
+        }
         // Parsed once, and refused rather than panicked on. `AGENT_PATH` is a
         // constant this file can see is a path, so the error is unreachable in
         // practice — but a panic here would end the worker thread, and with it
@@ -931,10 +1031,12 @@ impl Worker {
         }
     }
 
-    /// The pairing of `path` has concluded. Clears the record so the agent
-    /// does not go on answering for it, and reports whether BlueZ cancelled
-    /// it while it was in flight.
-    fn end_pairing(&mut self, path: &zbus::OwnedObjectPath) -> bool {
+    /// The pairing of `path` has concluded; `paired` says whether BlueZ
+    /// answered `Pair` successfully. Clears the record so the agent does not
+    /// go on answering a pairing that is over, records a bond for a pairing
+    /// that succeeded, and reports whether BlueZ cancelled it while it was
+    /// in flight.
+    fn end_pairing(&mut self, path: &zbus::OwnedObjectPath, paired: bool) -> bool {
         let Some(pairing) = self.pairing.as_ref() else {
             return false;
         };
@@ -942,6 +1044,9 @@ impl Worker {
         let cancelled = state.was_cancelled(path);
         if state.pending.as_ref() == Some(path) {
             state.pending = None;
+        }
+        if paired && !cancelled {
+            state.bond(path);
         }
         if cancelled {
             state.cancelled = None;
@@ -980,6 +1085,34 @@ fn pair_result(result: Result<(), String>, cancelled: bool) -> Result<(), String
 /// and every property of each.
 type Objects = HashMap<zbus::OwnedObjectPath, Interfaces>;
 type Interfaces = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
+
+/// The devices BlueZ holds a bond for, from a `GetManagedObjects` tree.
+///
+/// `Paired` is the consent a profile request is asking about: a link key was
+/// exchanged, by this compositor's picker or by anything else on the bus, and
+/// the device may then use the profiles it has. `Trusted` is read as well
+/// because it is BlueZ's own word for "authorized" — `process_auth_queue`
+/// short-circuits on it and never asks an agent about a trusted device — so a
+/// device somebody trusted without pairing is authorized by the same rule that
+/// BlueZ already applies, rather than by a second opinion that disagrees with
+/// it.
+///
+/// Everything else in the tree is ignored, including a device that is merely
+/// connected: an unpaired device asking for a profile is a stranger, and
+/// answering it is what the refusals in [`SharedPairing`] exist to prevent.
+fn bonded_devices(objects: &Objects) -> HashSet<zbus::OwnedObjectPath> {
+    objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let device = interfaces.get("org.bluez.Device1")?;
+            if flag(device, "Paired") || flag(device, "Trusted") {
+                Some(path.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 
 /// The device with this address in a `GetManagedObjects` tree, and the
 /// adapter it was found on.
@@ -1192,6 +1325,18 @@ mod tests {
         zbus::OwnedObjectPath::try_from(value).unwrap()
     }
 
+    /// One device as `GetManagedObjects` would carry it, with the two flags
+    /// that decide whether its profiles are authorized.
+    fn bond(address: &str, paired: bool, trusted: bool) -> Interfaces {
+        let mut interfaces = device(address, None);
+        let mut properties = interfaces
+            .remove("org.bluez.Device1")
+            .expect("a device interface");
+        properties.insert("Paired".to_owned(), zbus::OwnedVariant::from(paired));
+        properties.insert("Trusted".to_owned(), zbus::OwnedVariant::from(trusted));
+        HashMap::from([("org.bluez.Device1".to_owned(), properties)])
+    }
+
     /// One device as `GetManagedObjects` would carry it: a `Device1` with
     /// the properties an action looks at. `address` empty means the
     /// property is absent, which is how an addressless device reads.
@@ -1391,11 +1536,12 @@ mod tests {
         );
     }
 
-    /// The agent answers yes only for the pairing this compositor started,
-    /// only for that device, and only until BlueZ cancels it. Anything
-    /// else is refused: an agent that consents to every pairing BlueZ
-    /// asks about is a security prompt that never shows, and one that
-    /// consents after a cancellation consents to a pairing nobody chose.
+    /// The agent answers yes to a pairing only for the pairing this
+    /// compositor started, only for that device, and only until BlueZ
+    /// cancels it. Anything else is refused: an agent that consents to every
+    /// pairing BlueZ asks about is a security prompt that never shows, and
+    /// one that consents after a cancellation consents to a pairing nobody
+    /// chose.
     ///
     /// The last block drives the real `PairingAgent` interface methods
     /// (not just `SharedPairing`): a refusal must be the `Failed` error
@@ -1448,6 +1594,100 @@ mod tests {
             agent.request_authorization(headset.clone()),
             Err(zbus::fdo::Error::Failed(_))
         ));
+    }
+
+    /// A device paired before this agent existed still gets to use its
+    /// profiles: the consent is the pairing BlueZ recorded, not the `Pair`
+    /// call this process happens to have made. That is the headset paired
+    /// last week reconnecting for audio, which is refused outright when only
+    /// the pairing in flight counts — and a refusal is what BlueZ reads as a
+    /// denial, so the profile is dropped and the headset comes back silent.
+    ///
+    /// Driven through the real agent methods for the same reason the test
+    /// above is: the answer on the bus is `Ok` or `Failed`, and anything
+    /// else is a method that never returns.
+    #[test]
+    fn a_bonded_device_may_use_the_profiles_it_was_paired_for() {
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let other = path("/org/bluez/hci0/dev_11_22_33_44_55_66");
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        let agent = PairingAgent(shared.clone());
+
+        // Neither in flight nor bonded: a stranger asking for a profile.
+        assert!(matches!(
+            agent.authorize_service(headset.clone(), "1101".to_owned()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+
+        // Bonded with no pairing in flight: the reconnect.
+        {
+            let mut state = shared.lock().expect("pairing state");
+            state.replace_bonded(HashSet::from([headset.clone()]));
+        }
+        assert!(agent
+            .authorize_service(headset.clone(), "1101".to_owned())
+            .is_ok());
+        assert!(matches!(
+            agent.authorize_service(other.clone(), "1101".to_owned()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+
+        // A bond that is gone takes the authorization with it: the set is
+        // rebuilt from BlueZ on every read, so forgetting a device there
+        // must stop authorizing it here.
+        {
+            let mut state = shared.lock().expect("pairing state");
+            state.replace_bonded(HashSet::new());
+        }
+        assert!(matches!(
+            agent.authorize_service(headset.clone(), "1101".to_owned()),
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+
+        // And the pairing in flight is still answerable without a bond:
+        // the first profile a device asks for arrives while it is pairing,
+        // before BlueZ has written the link key down as `Paired`.
+        {
+            let mut state = shared.lock().expect("pairing state");
+            state.pending = Some(headset.clone());
+        }
+        assert!(agent
+            .authorize_service(headset.clone(), "1101".to_owned())
+            .is_ok());
+    }
+
+    /// What counts as bonded is what BlueZ's own auth queue counts: a
+    /// `Paired` device has a link key, and a `Trusted` one is never asked
+    /// about at all (`process_auth_queue` short-circuits on it). A device
+    /// that is only connected never exchanged one, so it is not in the set
+    /// and its profile request is refused.
+    #[test]
+    fn only_paired_or_trusted_devices_are_bonded() {
+        let objects: Objects = HashMap::from([
+            (
+                path("/org/bluez/hci0"),
+                HashMap::from([("org.bluez.Adapter1".to_owned(), HashMap::new())]),
+            ),
+            (
+                path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                bond("AA:BB:CC:DD:EE:FF", true, false),
+            ),
+            (
+                path("/org/bluez/hci0/dev_11_22_33_44_55_66"),
+                bond("11:22:33:44:55:66", false, true),
+            ),
+            (
+                path("/org/bluez/hci0/dev_99_88_77_66_55_44"),
+                bond("99:88:77:66:55:44", false, false),
+            ),
+        ]);
+        assert_eq!(
+            bonded_devices(&objects),
+            HashSet::from([
+                path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),
+                path("/org/bluez/hci0/dev_11_22_33_44_55_66"),
+            ])
+        );
     }
 
     /// A cancellation is charged to the pairing it ended and then cleared,
@@ -1519,9 +1759,13 @@ mod tests {
     /// - lookup is case-insensitive but not prefix-insensitive, so a
     ///   truncated address cannot reach a device whose address it is a
     ///   prefix of (pinned below);
-    /// - the agent authorizes only the pending device's path, never a
-    ///   device on another adapter that merely shares the address spelling
-    ///   (pinned in `the_agent_only_authorizes_the_pairing_that_was_started`).
+    /// - the agent authorizes a pairing only for the pending device's path,
+    ///   never a device on another adapter that merely shares the address
+    ///   spelling (pinned in `the_agent_only_authorizes_the_pairing_that_was_started`);
+    /// - a service request is answered for a bonded device by the path BlueZ
+    ///   asked about, so a bond on one adapter does not authorize the same
+    ///   address on another (pinned in
+    ///   `a_bonded_device_may_use_the_profiles_it_was_paired_for`).
     #[test]
     fn a_truncated_address_cannot_reach_its_longer_namesake() {
         let objects: Objects = HashMap::from([(

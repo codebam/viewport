@@ -2556,6 +2556,14 @@ how a stranger pairs with your laptop. A device that insists on a displayed
 code cannot be paired from here; BlueZ says so and the picker shows what it
 said.
 
+It answers one question beyond pairing: whether a device that is already
+paired may use a profile it is connecting — a headset reaching for audio, a
+keyboard for its HID host. BlueZ asks its agent about that for every paired
+device it does not already treat as trusted, and a refusal drops the profile,
+so the answer is yes for anything BlueZ holds a bond for, including a device
+paired in an earlier session. The pairing is the consent; a device that never
+paired is still refused.
+
 ## The on-screen keyboard
 
 It is always available, the way the clipboard picker and the two radios above
