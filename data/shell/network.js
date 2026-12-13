@@ -280,12 +280,14 @@ function networkRow(point) {
       send({ type: 'network.disconnect' });
       return;
     }
-    /* A network with a saved connection, and an open one, are joined outright:
-       there is nothing to ask. Everything else needs a passphrase — except an
+    /* A network with a saved connection, an open one, and an Enhanced Open
+       one are joined outright: there is nothing to ask. Enhanced Open is
+       encrypted without a credential, so it has the lock of a secured row and
+       the click of an open one. Everything else needs a passphrase — except an
        enterprise network, which needs a certificate and an identity that a
        one-line box cannot express, so the picker says so rather than offering
        a field that cannot work. */
-    if (point.known || !point.security) {
+    if (point.known || !point.security || point.security === 'owe') {
       send({ type: 'network.connect', ssid: point.ssid });
       return;
     }

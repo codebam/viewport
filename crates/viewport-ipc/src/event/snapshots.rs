@@ -239,13 +239,15 @@ pub struct AccessPoint {
     pub strength: u8,
 
     /// `""` for an open network, otherwise `"wep"`, `"wpa"`, `"wpa2"`,
-    /// `"wpa3"` or `"enterprise"`.
+    /// `"wpa3"`, `"owe"` or `"enterprise"`.
     ///
     /// What the picker needs it for is whether to ask for a passphrase and
     /// what to draw beside the row. Enterprise is named separately because a
     /// passphrase is not what it wants — a certificate and an identity are —
     /// and a picker that asked for one would be offering a box that cannot
-    /// work.
+    /// work. Enhanced Open (`"owe"`) is the same distinction for the other
+    /// reason: it is encrypted, and keyed by nothing, so the row carries a
+    /// lock and the click carries no question.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub security: String,
 

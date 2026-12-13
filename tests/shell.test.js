@@ -2687,6 +2687,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
       { ssid: 'neighbour', strength: 61, security: 'wpa2', known: false, active: false },
       { ssid: 'cafe', strength: 40, security: '', known: false, active: false },
       { ssid: 'campus', strength: 30, security: 'enterprise', known: false, active: false },
+      { ssid: 'library', strength: 24, security: 'owe', known: false, active: false },
     ],
     ...extra,
   });
@@ -2714,7 +2715,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     sent.slice(before).some((m) => m.type === 'network.scan' &&
       m.enabled === undefined));
   check('every access point the compositor listed is a row',
-    rows().length === 5);
+    rows().length === 6);
   check('the one in use says so',
     rows()[0]._classes.has('active') &&
     rows()[0].children[2].textContent === 'connected');
@@ -2727,6 +2728,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
      offers a box. */
   check('and an enterprise one is named as what it is',
     rows()[4].children[2].textContent === 'enterprise');
+  /* Enhanced Open is encrypted, and has no credential: a lock on the row —
+     before the compositor classified it, this was drawn as open — and a click
+     that joins it with no passphrase box, because there is nothing to type
+     into one. */
+  check('an Enhanced Open network is drawn as secured rather than open',
+    rows()[5].children[2].textContent === '' &&
+    rows()[5].children.some((c) => c._classes.has('radio-lock')));
 
   before = sent.length;
   click(rows()[0]);
@@ -2750,6 +2758,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('an enterprise network is not offered a passphrase box it cannot use',
     !sent.slice(before).some((m) => m.type === 'network.connect') &&
     dialog().children[2]?._classes.has('radio-error') === true);
+
+  before = sent.length;
+  click(rows()[5]);
+  check('and Enhanced Open joins from the click, with no box to type in',
+    sent.slice(before).some((m) => m.type === 'network.connect' &&
+      m.ssid === 'library' && m.passphrase === undefined) &&
+    dialog().children[1].children.length === 6);
 
   /* The passphrase box, which is the one part of this shell that receives real
      typed text. The out-of-process shell is a Wayland client, so keys reach it
