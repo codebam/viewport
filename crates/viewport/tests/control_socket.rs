@@ -1707,3 +1707,56 @@ fn disabling_active_output_moves_active_output_to_enabled_head() {
     assert_eq!(headless_2["enabled"], true);
     assert_eq!(headless_2["active"], true);
 }
+
+/// An over-max gap or border in the config file must never reach the shell:
+/// the runtime refuses above `1 << 20`, so a file value past it would be
+/// applied and drawn, then refused the moment the panel commits it back —
+/// turning Save off panel-wide. The door check at file load must hold the
+/// same `0..=1 << 20` bound the runtime holds.
+#[test]
+fn an_over_max_file_gap_never_reaches_the_shell() {
+    let dir = std::env::temp_dir().join("viewport-config-overmax-gaps");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"gaps":{"inner":1048577,"outer":-2},"border":{"radius":2000000,"width":3},"workspaces":{"2":{"gaps":{"inner":2000000}}}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-overmax")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    client.send(r#"{"type":"view.query"}"#);
+    let config = client.wait_for("config");
+
+    assert!(
+        config["gaps"]["inner"].is_null(),
+        "gaps.inner above 1<<20 reached the shell: {config}",
+    );
+    assert!(
+        config["gaps"]["outer"].is_null(),
+        "negative gaps.outer reached the shell: {config}",
+    );
+    assert!(
+        config["border"]["radius"].is_null(),
+        "border.radius above 1<<20 reached the shell: {config}",
+    );
+    assert_eq!(
+        config["border"]["width"], 3,
+        "valid border.width must survive"
+    );
+    let rule = config["workspaces"]
+        .as_array()
+        .expect("workspaces array")
+        .iter()
+        .find(|rule| rule["workspace"] == 2)
+        .expect("workspace 2 rule");
+    assert!(
+        rule["gaps"].is_null(),
+        "workspace gaps.inner above 1<<20 reached the shell: {config}",
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
