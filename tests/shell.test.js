@@ -11329,6 +11329,34 @@ if (mode === 'scrolling') {
     picture.value === 'file:///pic/w.png' &&
       notice('Picture') === undefined && save().disabled === false);
 
+  /* The latch that keeps `change` from repeating what `Enter` already sent is
+     set by a commit that sent something. A commit over the value the
+     compositor already has sends nothing, so it must not latch either: a box
+     that did kept the next edit as well, and went on dropping edits in
+     silence until Escape or a redraw replaced it. */
+  const unchanged = field('Around the edge');
+  before = sent.length;
+  unchanged.value = '2';
+  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
+  check('committing the value the compositor already has sends nothing',
+    !sent.slice(before).some((m) => m.type === 'config.gaps'));
+  before = sent.length;
+  unchanged.value = '5';
+  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
+  check('and the edit after it still goes out',
+    sent.slice(before).some((m) => m.type === 'config.gaps' && m.outer === 5));
+
+  /* The latch still does its own job: one edit, one commit. `change` and
+     `blur` both fire on the way out of a box that already sent on Enter. */
+  before = sent.length;
+  const once = field('Between windows');
+  once.value = '11';
+  key(once, 'Enter');
+  (once.listeners.change ?? []).forEach((fn) => fn({}));
+  (once.listeners.blur ?? []).forEach((fn) => fn({}));
+  check('Enter followed by the change and blur it causes sends once',
+    sent.slice(before).filter((m) => m.type === 'config.gaps').length === 1);
+
   /* A redraw is built from what the compositor said, and every one of those
      values was accepted — so it cannot leave a dead Save behind, and it does
      not have to remember an argument about a box it has just replaced. */
