@@ -2325,6 +2325,8 @@ mod portal_screenshot_tests {
                 output: output.cloned(),
                 window_id: None,
                 reply,
+                // Servability fixture: nothing here waits on the deadline.
+                queued_at: std::time::Instant::now(),
             },
             answer,
         )
@@ -2465,6 +2467,9 @@ mod portal_screenshot_tests {
                 output: Some(output.clone()),
                 window_id: Some(7),
                 reply,
+                // Fresh: the window arm is what this test rules out, so the
+                // deadline must not be the reason the sweep drops it.
+                queued_at: std::time::Instant::now(),
             });
 
         state.reap_pending_screenshots();
