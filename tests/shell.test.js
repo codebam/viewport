@@ -2666,6 +2666,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     ...extra,
   });
 
+  /* Where every open actually starts. `networkState` is null until the
+     worker's first D-Bus read comes back, and the picker is on screen before
+     that — so this is the first frame somebody sees, and it has to say it is
+     looking rather than accuse a NetworkManager that has not been asked. */
+  emit({ type: 'shell.command', command: 'network', args: [] });
+  check('a picker opened before the first snapshot says it is looking',
+    dialog().children[1].children[0].textContent === 'Looking…');
+  emit({ type: 'shell.command', command: 'network', args: [] });
+
   emit(snapshot());
   check('a snapshot is kept but nothing is drawn until the picker is asked for',
     picker().children.length === 0);
@@ -2849,6 +2858,11 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
   const fire = (type) => (documentListeners[type] ?? [])
     .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+
+  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+  check('a Bluetooth picker opened before the first snapshot says it is looking',
+    dialog().children[1].children[0].textContent === 'Looking…');
+  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
 
   emit({ type: 'bluetooth.update', available: true, powered: true,
     discovering: true, adapter: 'thinkpad', devices: [

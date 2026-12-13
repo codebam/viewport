@@ -158,11 +158,19 @@ function renderNetworkPicker() {
   const list = document.createElement('div');
   list.className = 'radio-list';
 
-  /* Three reasons for a list with nothing in it, and they are not the same
-     thing: nobody to ask, no radio, and a radio that is switched off. Saying
-     which is the difference between a picker somebody can act on and one that
-     looks broken. */
-  if (!state?.available) {
+  /* Four reasons for a list with nothing in it, and they are not the same
+     thing: nothing read yet, nobody to ask, no radio, and a radio that is
+     switched off. Saying which is the difference between a picker somebody can
+     act on and one that looks broken. */
+  if (state === null) {
+    /* No snapshot yet, which is how every open begins: `networkState` is null
+       until the worker's first D-Bus read comes back, and this draws the
+       instant the key is pressed. Nothing has been asked of NetworkManager at
+       that point, so nothing can be said about it — reporting it as not
+       running is a failure message flashed over a daemon that may well be
+       fine. */
+    list.append(radioNote('Looking…'));
+  } else if (!state.available) {
     list.append(radioNote('NetworkManager is not running.'));
   } else if (!state.wireless) {
     list.append(radioNote(state.wired
@@ -464,7 +472,12 @@ function renderBluetoothPicker() {
   const list = document.createElement('div');
   list.className = 'radio-list';
 
-  if (!state?.available) {
+  /* Same four reasons as the network picker, and the same first one: a picker
+     drawn before the worker's first D-Bus read has no adapter to report on,
+     and saying there is none would flash over every adapter there is. */
+  if (state === null) {
+    list.append(radioNote('Looking…'));
+  } else if (!state.available) {
     list.append(radioNote('No Bluetooth adapter.'));
   } else if (!state.powered) {
     list.append(radioNote('Bluetooth is switched off.'));
