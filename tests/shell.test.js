@@ -14402,6 +14402,59 @@ if (mode !== 'scrolling') {
     check('a window going takes its dialog with it', anrEl.hidden === true);
   }
 
+  /* Two windows going quiet at once: the second view.anr used to replace
+   * the first dialog (and anrId) outright, so the first window was never
+   * shown at all — its resolve was ignored as stale and it was silently
+   * auto-waited when its grace ran out. The second must wait its turn:
+   * answering the first brings the queued one up, still naming its own
+   * window, and a resolve for a queued window (its grace, or its pong
+   * beating the dialog to it) drops it without disturbing the open one. */
+  {
+    const helpNames = (name) =>
+      anrEl.querySelector('.screencast-help')?.textContent.includes(name);
+    const waitRow = () => anrEl.querySelector('.screencast-list').children[0];
+
+    emit({ type: 'view.anr', id: 111, app_id: 'first', title: 'First Stuck' });
+    emit({ type: 'view.anr', id: 112, app_id: 'second', title: 'Second Stuck' });
+    check('a second ANR does not replace the open dialog',
+      anrEl.hidden === false && helpNames('First Stuck')
+      && !helpNames('Second Stuck'));
+
+    const answeredFirst = sent.length;
+    waitRow().click();
+    check('Wait answers the first window, not the second',
+      sent.slice(answeredFirst).some((m) => m.type === 'view.anr_resolve'
+        && m.id === 111 && m.action === 'wait'));
+    check('and the queued ANR comes up next, naming its own window',
+      anrEl.hidden === false && helpNames('Second Stuck'));
+
+    emit({ type: 'view.anr_resolved', id: 112 });
+    check('resolving the queued dialog then hides it', anrEl.hidden === true);
+
+    /* The compositor answering a queued window itself — grace expiry while
+       it waited its turn, or a pong that lands first — must drop it from
+       the queue, not advance past or hide the dialog that is up. */
+    emit({ type: 'view.anr', id: 113, app_id: 'first', title: 'First Again' });
+    emit({ type: 'view.anr', id: 114, app_id: 'second', title: 'Second Again' });
+    emit({ type: 'view.anr_resolved', id: 114 });
+    check('a queued ANR resolved underneath leaves the open one up',
+      anrEl.hidden === false && helpNames('First Again'));
+    waitRow().click();
+    check('and answering the open one does not resurrect the dropped one',
+      anrEl.hidden === true);
+
+    /* Likewise a queued window that goes away: dropped from the queue, so
+       answering the open dialog does not bring up a question about a
+       window that no longer exists. */
+    emit({ type: 'view.anr', id: 115, app_id: 'first', title: 'First Thrice' });
+    emit({ type: 'view.anr', id: 116, app_id: 'second', title: 'Second Thrice' });
+    emit({ type: 'view.removed', id: 116 });
+    check('a queued window going leaves the open dialog up',
+      anrEl.hidden === false && helpNames('First Thrice'));
+    waitRow().click();
+    check('and does not bring its dialog up afterwards', anrEl.hidden === true);
+  }
+
   /* A dialog can now come down with no user action at all: the compositor
    * answers an unanswered one as "wait" once its grace is up
    * (crates/viewport/src/anr.rs, ANR_GRACE). It holds the keyboard while it is

@@ -421,8 +421,24 @@ function reportScreencastRect(dialog) {
  * reuses the chooser's styling — it is the same kind of question, asked over
  * the windows rather than in the bar. */
 let anrId = 0;
+/* Simultaneous ANRs, first come first shown.
+ *
+ * Two clients can go quiet in the same ping round and the compositor sends
+ * both at once. Showing the second over the first would drop the first
+ * question entirely: its id is replaced, its late resolve is ignored as
+ * stale, and it is silently auto-waited when its grace runs out without ever
+ * having been asked about. So a dialog that arrives while one is up waits
+ * here, and is shown when the one ahead of it is answered. A queued window
+ * whose own grace expires underneath — or which pongs, or goes away — is
+ * dropped from the queue by the same hideAnrDialog the open one answers to,
+ * so nobody is asked about a window that is responding again or gone. */
+const anrQueue = [];
 
 function showAnrDialog(message) {
+  if (anrId !== 0) {
+    anrQueue.push(message);
+    return;
+  }
   anrId = message.id;
   dockToOutput(anrEl);
   anrEl.hidden = false;
@@ -484,11 +500,24 @@ function showAnrDialog(message) {
 
 function hideAnrDialog(id) {
   /* Only the one that is up: a late resolve for an earlier window must not
-     take down the dialog of the one that replaced it. */
-  if (id !== undefined && id !== anrId) return;
+     take down the dialog of the one that replaced it. One that is merely
+     queued is dropped from the queue instead — it was answered (or went
+     away) before it was ever shown, and the dialog that is up is not
+     answering for it. */
+  if (id !== undefined && id !== anrId) {
+    const queued = anrQueue.findIndex((message) => message.id === id);
+    if (queued !== -1) anrQueue.splice(queued, 1);
+    return;
+  }
+  const next = id === undefined ? null : anrQueue.shift() ?? null;
   anrId = 0;
   anrEl.hidden = true;
   anrEl.replaceChildren();
   setOverlay('anr', null);
   keyNavClose('anr');
+  /* The next question takes the dialog straight away: re-showing through
+     showAnrDialog reopens the keyboard with the restore window this one
+     took still recorded, so the keyboard comes back once, at the end of
+     the queue, rather than between questions nobody asked for. */
+  if (next) showAnrDialog(next);
 }
