@@ -445,10 +445,17 @@ function renderSettings() {
      behind forty rows of toggles. Otherwise the dialog itself takes the
      caret — it is not a stop on the Tab order (-1) but it is where a press
      has to land for the panel's own keys to arrive, and Tab is trapped
-     inside below so the walk wraps instead of leaving. */
+     inside below so the walk wraps instead of leaving.
+
+     The bar's buttons carry `settings-confirm-button` of their own for this
+     lookup rather than the shared `.settings-button`: `querySelector` answers
+     in document order, and the panel's `Use N×` recommendation button is
+     built into the body, which is appended above the bar — so asking for the
+     shared class would hand the caret to that button and Enter would apply
+     another provisional change instead of answering the question on screen. */
   dialog.tabIndex = -1;
   const keepButton = settingsConfirming
-    ? dialog.querySelector?.('.settings-button')
+    ? dialog.querySelector?.('.settings-confirm-button')
     : null;
   if (keepButton) keepButton.focus?.();
   else dialog.focus?.();
@@ -555,7 +562,11 @@ function settingsConfirmBar() {
   bar.append(text);
 
   const keep = document.createElement('button');
-  keep.className = 'settings-button';
+  /* Both classes: the shared one is what the CSS styles, and the confirm one
+     is what the panel looks the Keep/Revert pair up by, so no unrelated
+     `.settings-button` in the body can ever be answered in this one's place —
+     see the caret note in renderSettings(). */
+  keep.className = 'settings-button settings-confirm-button';
   keep.textContent = 'Keep';
   keep.addEventListener('click', (e) => {
     e.stopPropagation?.();
@@ -567,7 +578,7 @@ function settingsConfirmBar() {
   bar.append(keep);
 
   const revert = document.createElement('button');
-  revert.className = 'settings-button danger';
+  revert.className = 'settings-button danger settings-confirm-button';
   revert.textContent = 'Revert';
   revert.addEventListener('click', (e) => {
     e.stopPropagation?.();
