@@ -266,6 +266,18 @@ pub fn png_data_url(bytes: &[u8]) -> Option<String> {
 /// searched: it is where a package installs an icon that belongs to no theme,
 /// and skipping it is how an icon that plainly exists is reported missing.
 pub fn candidates(name: &str, theme_path: Option<&str>, theme: &str, size: u32) -> Vec<PathBuf> {
+    candidates_in(name, theme_path, theme, size, &bases())
+}
+
+/// [`candidates`] over an explicit set of icon directories, so the fallback
+/// order is testable without changing the process's environment.
+fn candidates_in(
+    name: &str,
+    theme_path: Option<&str>,
+    theme: &str,
+    size: u32,
+    bases: &[PathBuf],
+) -> Vec<PathBuf> {
     if name.is_empty() {
         return Vec::new();
     }
@@ -289,16 +301,27 @@ pub fn candidates(name: &str, theme_path: Option<&str>, theme: &str, size: u32) 
     if let Some(dir) = theme_path {
         walk(Path::new(dir), name, size, 0, &mut consider);
     }
-    for base in bases() {
-        for theme in [theme, "hicolor"] {
-            walk(&base.join(theme), name, size, 0, &mut consider);
-        }
+    for base in bases {
+        walk_in_base(base, theme, name, size, &mut consider);
         // /usr/share/pixmaps and the like: flat, themeless, and where a great
         // many older applications still put their only icon.
-        walk(&base, name, size, MAX_DEPTH, &mut consider);
+        walk(base, name, size, MAX_DEPTH, &mut consider);
     }
     // Stable, so equal scores stay in the order the themes were searched.
     found.sort_by_key(|(score, _)| *score);
+    // A theme searched through both the named arm and the flat base walk
+    // (and `hicolor` when it is the named theme) must not offer the same
+    // file twice: candidates are a fallback list for callers on a budget,
+    // and a duplicate spends that budget on a file already refused.
+    let mut seen: Vec<PathBuf> = Vec::new();
+    found.retain(|(_, path)| {
+        if seen.contains(path) {
+            false
+        } else {
+            seen.push(path.clone());
+            true
+        }
+    });
     found.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -314,6 +337,42 @@ fn bases() -> Vec<PathBuf> {
     let data_dirs =
         std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
     bases_from(home.as_deref(), data_home.as_deref(), &data_dirs)
+}
+
+/// Whether a theme name stays inside the icons directory it is joined to.
+///
+/// The theme name arrives off the configuration and the tray's publisher,
+/// and a value like `../../etc` joined into a search base escapes it: the
+/// walk would then happily serve `<base>/../../etc/apps/<name>.png` for a
+/// `name` any application chose. A theme is a single component — no
+/// separator, no `.` or `..` — which is all every installed theme is named.
+fn safe_theme(theme: &str) -> bool {
+    !theme.is_empty()
+        && theme != "."
+        && theme != ".."
+        && !theme.contains('/')
+        && !theme.contains('\\')
+        && !Path::new(theme).is_absolute()
+}
+
+fn walk_in_base(
+    base: &Path,
+    theme: &str,
+    name: &str,
+    size: u32,
+    consider: &mut impl FnMut(PathBuf, u32),
+) {
+    let mut searched: Vec<&str> = Vec::new();
+    for theme in [theme, "hicolor"] {
+        if searched.contains(&theme) {
+            continue;
+        }
+        searched.push(theme);
+        if !safe_theme(theme) {
+            continue;
+        }
+        walk(&base.join(theme), name, size, 0, consider);
+    }
 }
 
 /// One explicit set of XDG locations, so the search order is testable without
@@ -402,7 +461,12 @@ fn walk(dir: &Path, name: &str, want: u32, depth: usize, consider: &mut impl FnM
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    // `read_dir` order is the filesystem's, not the spec's. Sort by file
+    // name so equal-score candidates keep a deterministic order across
+    // runs and filesystems.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let path = entry.path();
         // Follows links: a package-manager theme is made of them. What the
         // hardening wanted is not refused here — the open and the content
@@ -422,6 +486,18 @@ fn walk(dir: &Path, name: &str, want: u32, depth: usize, consider: &mut impl FnM
                 };
                 if !theme_component(component) {
                     continue;
+                }
+                // A layout-shaped name is not a passport: a link named
+                // `apps` must not carry the walk out of the theme. A
+                // package-manager union links `48x48` to a store directory
+                // *also* named `48x48`, so the canonical target has to
+                // keep the basename the link carried; an `apps -> ~/.ssh`
+                // escape fails that and is refused. The content check in
+                // `data_url` still refuses anything that is not an image.
+                match std::fs::canonicalize(&path) {
+                    Ok(target)
+                        if target.file_name().and_then(|n| n.to_str()) == Some(component) => {}
+                    _ => continue,
                 }
             }
             walk(&path, name, want, depth + 1, consider);
@@ -452,12 +528,26 @@ fn walk(dir: &Path, name: &str, want: u32, depth: usize, consider: &mut impl FnM
 }
 
 /// The pixel size a theme path announces, from the `48x48` in it.
+///
+/// A scaled directory holds the nominal size times its scale: `48x48@2`
+/// is a 96-pixel icon, so asking for 96 must score it exact rather than
+/// as an unknown size (falling back to the generic 1024 penalty). The
+/// scale is the integer after `@`; a non-numeric or zero scale does not
+/// demote the directory to unknown either — it is simply ignored.
 fn size_in(path: &Path) -> Option<u32> {
     path.components().rev().find_map(|component| {
         let text = component.as_os_str().to_str()?;
-        let (width, height) = text.split_once('x')?;
+        let (width, rest) = text.split_once('x')?;
+        let (height, scale) = match rest.split_once('@') {
+            Some((height, scale)) => (height, scale.parse::<u32>().ok()),
+            None => (rest, None),
+        };
         let width: u32 = width.parse().ok()?;
-        (width == height.parse::<u32>().ok()?).then_some(width)
+        if width != height.parse::<u32>().ok()? {
+            return None;
+        }
+        let scale = scale.filter(|&s| s > 0).unwrap_or(1);
+        width.checked_mul(scale)
     })
 }
 
@@ -924,6 +1014,12 @@ mod tests {
             size_in(Path::new("/usr/share/icons/hicolor/scalable/apps/a.svg")),
             None
         );
+        // A scaled directory holds the nominal size times its scale: asking
+        // for 96 must score `48x48@2` as exact, not as an unknown size.
+        assert_eq!(
+            size_in(Path::new("/usr/share/icons/hicolor/48x48@2/apps/a.png")),
+            Some(96)
+        );
     }
 
     /// A menu row's icon is a PNG already; anything else is refused rather
@@ -1065,6 +1161,145 @@ mod tests {
         assert!(!theme_component("not-a-theme-component"));
         assert!(!theme_component("48x"));
         assert!(!theme_component("x48"));
+    }
+
+    /// The fallback chain over an explicit base: the named theme wins, then
+    /// `hicolor`, then nothing — and the placeholder is the caller's
+    /// letter, not a file this module invents. `hicolor` naming itself
+    /// must not be searched twice.
+    #[test]
+    fn icon_fallback_named_theme_then_hicolor_then_placeholder() {
+        let base = scratch_dir("fallback");
+        for theme in ["adwaita", "hicolor"] {
+            let apps = base.join(theme).join("48x48/apps");
+            std::fs::create_dir_all(&apps).expect("the layout");
+            std::fs::write(apps.join("viewport-test-fb.png"), png(1, 1, &[0, 0, 0, 0]))
+                .expect("the icon");
+        }
+        let bases = vec![base.clone()];
+
+        let found = candidates_in("viewport-test-fb", None, "adwaita", 48, &bases);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].ends_with("adwaita/48x48/apps/viewport-test-fb.png"));
+        assert!(found[1].ends_with("hicolor/48x48/apps/viewport-test-fb.png"));
+
+        let found = candidates_in("viewport-test-fb", None, "hicolor", 48, &bases);
+        assert_eq!(found.len(), 1, "hicolor searched twice: {found:?}");
+
+        // A theme with no directory (no index.theme either) is simply
+        // absent from the chain; hicolor still answers.
+        let found = candidates_in("viewport-test-fb", None, "missing-theme", 48, &bases);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("hicolor/48x48/apps/viewport-test-fb.png"));
+
+        // Nothing anywhere: the caller falls back to its placeholder.
+        assert!(candidates_in("viewport-test-absent", None, "adwaita", 48, &bases).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A theme string that escapes its base (`../`) must not be joined:
+    /// `<base>/../outside` holds the icon a hostile theme name would
+    /// otherwise be served.
+    #[test]
+    fn icon_theme_name_cannot_escape_its_base() {
+        let root = scratch_dir("escape");
+        let base = root.join("icons");
+        let outside = root.join("outside/48x48/apps");
+        std::fs::create_dir_all(&outside).expect("the layout");
+        std::fs::write(
+            outside.join("viewport-test-escape.png"),
+            png(1, 1, &[0, 0, 0, 0]),
+        )
+        .expect("the icon");
+        std::fs::create_dir_all(&base).expect("the base");
+
+        let found = candidates_in(
+            "viewport-test-escape",
+            None,
+            "../outside",
+            48,
+            std::slice::from_ref(&base),
+        );
+        assert!(found.is_empty(), "escaped the base: {found:?}");
+        assert!(!safe_theme("../outside"));
+        assert!(!safe_theme(""));
+        assert!(!safe_theme("/etc"));
+        assert!(safe_theme("hicolor"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A directory link named like the layout but pointing outside the
+    /// theme (`apps -> ~/.ssh`) must not be followed: the canonical target
+    /// does not keep the link's basename, so it is not the store directory
+    /// a package-manager union links to. A union link whose target keeps
+    /// the layout basename still resolves (see
+    /// `a_package_manager_union_theme_resolves`).
+    #[cfg(unix)]
+    #[test]
+    fn icon_directory_link_escaping_theme_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("dir-escape");
+        let outside = scratch_dir("dir-escape-outside");
+        // Not an `apps`: the target's basename is what gives the escape away.
+        let stash = outside.join("stash");
+        std::fs::create_dir_all(&stash).expect("the outside layout");
+        std::fs::write(
+            stash.join("viewport-test-out.png"),
+            png(1, 1, &[0, 0, 0, 0]),
+        )
+        .expect("the outside icon");
+
+        let theme = dir.join("hicolor/48x48");
+        std::fs::create_dir_all(&theme).expect("the theme root");
+        symlink(&stash, theme.join("apps")).expect("the escaping link");
+
+        let found = candidates_in(
+            "viewport-test-out",
+            Some(theme.to_str().unwrap()),
+            "hicolor",
+            48,
+            &[],
+        );
+        assert!(found.is_empty(), "followed the escape: {found:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Exact name, then size: a scaled directory must outrank an unscaled
+    /// one when the scaled size is what was asked for, and a scalable SVG
+    /// still wins outright.
+    #[test]
+    fn icon_scaled_size_beats_unscaled_when_it_matches() {
+        let dir = scratch_dir("scale-pick");
+        for (size_dir, file) in [
+            ("48x48", "viewport-test-scale.png"),
+            ("48x48@2", "viewport-test-scale.png"),
+            ("scalable", "viewport-test-scale.svg"),
+        ] {
+            let where_ = dir.join(size_dir).join("apps");
+            std::fs::create_dir_all(&where_).expect("the layout");
+            std::fs::write(where_.join(file), b"x").expect("the icon");
+        }
+
+        // Asking for 96: `@2` is exact (score 1 by the `.max(1)` floor),
+        // plain 48x48 is 48 away, scalable wins at 0 either way.
+        let found = candidates_in(
+            "viewport-test-scale",
+            Some(dir.to_str().unwrap()),
+            "hicolor",
+            96,
+            &[],
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[0].ends_with("scalable/apps/viewport-test-scale.svg"));
+        assert!(found[1].ends_with("48x48@2/apps/viewport-test-scale.png"));
+        assert!(found[2].ends_with("48x48/apps/viewport-test-scale.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A FIFO named `icon.png` used to block the compositor worker inside
