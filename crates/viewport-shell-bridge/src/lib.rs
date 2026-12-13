@@ -99,7 +99,7 @@ impl Options {
             url,
             socket,
             inspector: args.iter().any(|arg| arg == "--inspector")
-                || std::env::var("VIEWPORT_SHELL_INSPECTOR").is_ok(),
+                || matches!(std::env::var("VIEWPORT_SHELL_INSPECTOR"), Ok(value) if value == "1"),
         })
     }
 
@@ -466,6 +466,36 @@ mod tests {
         ]))
         .expect("trailing --inspector parses");
         assert!(options.inspector);
+    }
+
+    #[test]
+    fn inspector_env_requires_exactly_1() {
+        // The inspector opens DevTools (Chromium `--auto-open-devtools-for-tabs`,
+        // WebKitGTK inspector, Servo devtools), so presence alone — including
+        // "0" or empty — must not enable it. Exactly "1", like
+        // VIEWPORT_ALLOW_REMOTE_SHELL, is the opt-in. One test owns this var
+        // sequentially, under the same convention as startup.rs, since env
+        // mutation races under parallel test threads.
+        let var = "VIEWPORT_SHELL_INSPECTOR";
+        let parse = |value: Option<&str>| {
+            match value {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+            Options::parse(&args(&[
+                "shell",
+                "--url",
+                "http://localhost:3000",
+                "--socket",
+                "/tmp/s",
+            ]))
+            .expect("shell parses")
+            .inspector
+        };
+        assert!(parse(Some("1")), "exactly 1 enables the inspector");
+        assert!(!parse(Some("0")), "0 disables the inspector");
+        assert!(!parse(Some("")), "empty disables the inspector");
+        assert!(!parse(None), "unset disables the inspector");
     }
 
     #[test]
