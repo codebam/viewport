@@ -504,6 +504,12 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
                     // False: let WebKit show its own error page. The fallback
                     // already failed once; loading it again in a loop helps
                     // nothing, and a blank page says even less than its does.
+                    // Clear the flag: the error page has replaced the
+                    // fallback, so it is no longer showing, and leaving it
+                    // set would misclassify the next real failure as a
+                    // fallback failure (no fallback shown) until a
+                    // `shell.reload` happened to clear it.
+                    showing_fallback.set(false);
                     false
                 }
                 // Handled, and nothing to show: the page that displaced this
