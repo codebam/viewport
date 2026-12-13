@@ -1034,3 +1034,1038 @@ fn all_forty_three_event_variants_round_trip_and_name_their_wire_type() {
             .expect("unknown fields ignored");
     assert_eq!(future, Event::ViewAnrResolved { id: 9 });
 }
+
+// ---------------------------------------------------------------------------
+// Table-driven pin of every Event variant: wire name, exact serialised
+// shape (including which optional fields are omitted rather than sent as
+// null / ""), and round-trip back to the same value. The table is checked
+// against `schema::event_variants()` so a variant added to the enum without
+// a row here fails, and against the `type` names documented in docs/ipc.md
+// so a serde rename drifting from the docs fails.
+// ---------------------------------------------------------------------------
+
+fn table_notification() -> Notification {
+    Notification {
+        id: 5,
+        app_name: "mpv".into(),
+        icon: "mpv".into(),
+        summary: "Now playing".into(),
+        body: "Track".into(),
+        urgency: 1,
+        timeout: -1,
+        actions: vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }],
+        at: 1_700_000_000,
+    }
+}
+
+fn table_output_info() -> OutputInfo {
+    OutputInfo {
+        name: "DP-1".into(),
+        make: "".into(),
+        model: "".into(),
+        serial: "".into(),
+        physical_width_mm: None,
+        physical_height_mm: None,
+        enabled: true,
+        role: OutputRole::Desktop,
+        mirror_source: None,
+        vrr: VrrMode::Off,
+        vrr_effective: false,
+        active: false,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        usable_x: 0,
+        usable_y: 0,
+        usable_width: 1920,
+        usable_height: 1080,
+        hdr: false,
+        hdr_capable: false,
+        scale: 1.0,
+        transform: Transform::Normal,
+        modes: Vec::new(),
+    }
+}
+
+/// One row per `Event` variant. `expected` is the exact JSON the variant
+/// must serialise to; `omitted` lists keys that must be absent (the
+/// omit-rather-than-null / omit-rather-than-empty convention).
+struct EventCase {
+    event: Event,
+    expected: serde_json::Value,
+    omitted: &'static [&'static str],
+}
+
+fn event_table() -> Vec<EventCase> {
+    vec![
+        EventCase {
+            event: Event::ViewAdded(ViewAdded {
+                id: 1,
+                title: "term".into(),
+                app_id: "foot".into(),
+                tag: None,
+                output: "DP-1".into(),
+                min_width: 10,
+                min_height: 20,
+                replay: true,
+                xwayland: true,
+                content: "video".into(),
+                floating: true,
+                minimized: true,
+                parent: None,
+                ancestors: vec![9],
+                width: 800,
+                height: 600,
+            }),
+            expected: serde_json::json!({
+                "type": "view.added", "id": 1, "title": "term", "app_id": "foot",
+                "output": "DP-1", "min_width": 10, "min_height": 20, "replay": true,
+                "xwayland": true, "content": "video", "floating": true,
+                "minimized": true, "ancestors": [9], "width": 800, "height": 600,
+            }),
+            omitted: &["tag", "parent"],
+        },
+        EventCase {
+            event: Event::ViewRemoved { id: 42 },
+            expected: serde_json::json!({ "type": "view.removed", "id": 42 }),
+            omitted: &[],
+        },
+        // app_id/title are `#[serde(default)]` only: always serialised.
+        EventCase {
+            event: Event::ViewAnr {
+                id: 7,
+                app_id: String::new(),
+                title: String::new(),
+            },
+            expected: serde_json::json!({
+                "type": "view.anr", "id": 7, "app_id": "", "title": "",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ViewAnrResolved { id: 7 },
+            expected: serde_json::json!({ "type": "view.anr_resolved", "id": 7 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ViewProps {
+                id: 3,
+                title: "Editor".into(),
+                app_id: "code".into(),
+                tag: None,
+                icon: None,
+                content: "none".into(),
+            },
+            expected: serde_json::json!({
+                "type": "view.props", "id": 3, "title": "Editor", "app_id": "code",
+                "content": "none",
+            }),
+            omitted: &["tag", "icon"],
+        },
+        // Unparenting is the same message with `parent` absent.
+        EventCase {
+            event: Event::ViewParent {
+                id: 8,
+                parent: None,
+            },
+            expected: serde_json::json!({ "type": "view.parent", "id": 8 }),
+            omitted: &["parent"],
+        },
+        EventCase {
+            event: Event::ViewParent {
+                id: 8,
+                parent: Some(7),
+            },
+            expected: serde_json::json!({ "type": "view.parent", "id": 8, "parent": 7 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ViewConfigured {
+                id: 2,
+                width: 640,
+                height: 480,
+            },
+            expected: serde_json::json!({
+                "type": "view.configured", "id": 2, "width": 640, "height": 480,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ViewFocused { id: 0 },
+            expected: serde_json::json!({ "type": "view.focused", "id": 0 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::WorkspaceRequest {
+                action: "assign".into(),
+                id: Some("2".into()),
+                name: None,
+                output: None,
+            },
+            expected: serde_json::json!({
+                "type": "workspace.request", "action": "assign", "id": "2",
+            }),
+            omitted: &["name", "output"],
+        },
+        EventCase {
+            event: Event::WorkspaceRequest {
+                action: "create".into(),
+                id: None,
+                name: Some("two".into()),
+                output: Some("DP-1".into()),
+            },
+            expected: serde_json::json!({
+                "type": "workspace.request", "action": "create",
+                "name": "two", "output": "DP-1",
+            }),
+            omitted: &["id"],
+        },
+        EventCase {
+            event: Event::Config(Box::new(minimal_config())),
+            expected: serde_json::json!({
+                "type": "config", "layout": "tiling", "logo": true,
+                "tutorial": true, "focus_crosses_outputs": true,
+                "osk": "auto", "dark_mode": true, "game_mode": false,
+                "lock_transparent": false, "bar_blur": true,
+            }),
+            omitted: &[
+                "binds",
+                "workspaces",
+                "background_terminal",
+                "layout_extensions",
+                "widget_extensions",
+                "wallpaper_extensions",
+                "wallpaper_extension",
+                "wallpaper_options",
+                "output_wallpapers",
+                "wallpaper_oled_guard",
+                "notification_extensions",
+                "notification_extension",
+                "bar",
+                "rules",
+                "theme",
+                "gaps",
+                "border",
+                "cursor",
+                "opacity",
+                "motion",
+                "group",
+                "clock",
+                "bar_widgets",
+                "bar_items",
+                "tiling_mode",
+                "wallpaper",
+                "wallpaper_mode",
+                "decorations",
+                "layer_rules",
+                "tray",
+                "clipboard_history",
+                "icon_theme",
+                "idle",
+                "lid",
+                "keyboard",
+                "input",
+                "notifications",
+                "magnify",
+            ],
+        },
+        EventCase {
+            event: Event::ConfigSaved {
+                path: "/home/me/.config/viewport/settings.json".into(),
+            },
+            expected: serde_json::json!({
+                "type": "config.saved",
+                "path": "/home/me/.config/viewport/settings.json",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::Modifiers { logo: true },
+            expected: serde_json::json!({ "type": "modifiers", "logo": true }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SessionRestore {
+                state: "{\"tree\":{}}".into(),
+            },
+            expected: serde_json::json!({
+                "type": "session.restore", "state": "{\"tree\":{}}",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SessionLock {
+                generation: 9,
+                can_authenticate: false,
+            },
+            expected: serde_json::json!({
+                "type": "session.lock", "generation": 9, "can_authenticate": false,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SessionLockError {
+                generation: 9,
+                message: "Account expired".into(),
+            },
+            expected: serde_json::json!({
+                "type": "session.lock.error", "generation": 9,
+                "message": "Account expired",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SessionUnlock,
+            expected: serde_json::json!({ "type": "session.unlock" }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::NotificationAdd(table_notification()),
+            expected: serde_json::json!({
+                "type": "notification.add", "id": 5, "app_name": "mpv",
+                "icon": "mpv", "summary": "Now playing", "body": "Track",
+                "urgency": 1, "timeout": -1,
+                "actions": [{ "key": "open", "label": "Open" }],
+                "at": 1_700_000_000u64,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::NotificationClose { id: 5 },
+            expected: serde_json::json!({ "type": "notification.close", "id": 5 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::NotificationHistory {
+                entries: vec![table_notification()],
+            },
+            expected: serde_json::json!({
+                "type": "notification.history",
+                "entries": [{
+                    "id": 5, "app_name": "mpv", "icon": "mpv",
+                    "summary": "Now playing", "body": "Track", "urgency": 1,
+                    "timeout": -1,
+                    "actions": [{ "key": "open", "label": "Open" }],
+                    "at": 1_700_000_000u64,
+                }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::TrayUpdate {
+                items: vec![TrayItem {
+                    id: "org.kde.StatusNotifierItem-1/1".into(),
+                    title: "Player".into(),
+                    status: "active".into(),
+                    icon: String::new(),
+                    tooltip: String::new(),
+                    is_menu: false,
+                    has_menu: false,
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "tray.update",
+                "items": [{
+                    "id": "org.kde.StatusNotifierItem-1/1", "title": "Player",
+                    "status": "active", "is_menu": false,
+                }],
+            }),
+            omitted: &["icon", "tooltip", "has_menu"],
+        },
+        EventCase {
+            event: Event::TrayMenu {
+                id: "item-1".into(),
+                x: 10,
+                y: 20,
+                items: vec![TrayMenuItem {
+                    id: 3,
+                    label: "Play".into(),
+                    kind: "standard".into(),
+                    enabled: true,
+                    toggle: String::new(),
+                    checked: false,
+                    icon: String::new(),
+                    children: Vec::new(),
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "tray.menu", "id": "item-1", "x": 10, "y": 20,
+                "items": [{
+                    "id": 3, "label": "Play", "kind": "standard", "enabled": true,
+                }],
+            }),
+            omitted: &["toggle", "checked", "icon", "children"],
+        },
+        EventCase {
+            event: Event::ClipboardHistory {
+                entries: vec![ClipboardEntry {
+                    id: 2,
+                    text: "copied".into(),
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "clipboard.history",
+                "entries": [{ "id": 2, "text": "copied" }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::LauncherList {
+                generation: 4,
+                apps: vec![LauncherApp {
+                    id: 1,
+                    name: "Firefox".into(),
+                    icon: String::new(),
+                    detail: String::new(),
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "launcher.list", "generation": 4,
+                "apps": [{ "id": 1, "name": "Firefox" }],
+            }),
+            omitted: &[],
+        },
+        // Absent player takes the widget off the bar: the key is omitted,
+        // never sent as null.
+        EventCase {
+            event: Event::MprisUpdate { player: None },
+            expected: serde_json::json!({ "type": "mpris.update" }),
+            omitted: &["player"],
+        },
+        EventCase {
+            event: Event::MprisUpdate {
+                player: Some(MprisPlayer {
+                    id: "mpv".into(),
+                    title: "Song".into(),
+                    artist: "Singer".into(),
+                    album: String::new(),
+                    status: "playing".into(),
+                    art: String::new(),
+                    can_go_next: true,
+                    can_go_previous: false,
+                    can_pause: true,
+                    can_play: true,
+                }),
+            },
+            expected: serde_json::json!({
+                "type": "mpris.update",
+                "player": {
+                    "id": "mpv", "title": "Song", "artist": "Singer",
+                    "status": "playing", "can_go_next": true,
+                    "can_go_previous": false, "can_pause": true, "can_play": true,
+                },
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::PowerUpdate(PowerSnapshot {
+                batteries: vec![PowerBattery {
+                    percentage: 81.0,
+                    state: "discharging".into(),
+                    time_to_empty: None,
+                    time_to_full: None,
+                }],
+                on_battery: true,
+                lid_closed: false,
+                profile: None,
+                profiles: vec!["balanced".into()],
+            }),
+            expected: serde_json::json!({
+                "type": "power.update",
+                "batteries": [{
+                    "percentage": 81.0, "state": "discharging",
+                }],
+                "on_battery": true, "lid_closed": false,
+                "profiles": ["balanced"],
+            }),
+            omitted: &["profile"],
+        },
+        EventCase {
+            event: Event::PowerUpdate(PowerSnapshot::default()),
+            expected: serde_json::json!({
+                "type": "power.update", "on_battery": false, "lid_closed": false,
+            }),
+            omitted: &["batteries", "profile", "profiles"],
+        },
+        EventCase {
+            event: Event::OskWanted { wanted: true },
+            expected: serde_json::json!({ "type": "osk.wanted", "wanted": true }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::NetworkUpdate(NetworkSnapshot {
+                available: true,
+                wireless: true,
+                enabled: true,
+                scanning: false,
+                state: "connected".into(),
+                wired: false,
+                ssid: Some("Home".into()),
+                access_points: vec![AccessPoint {
+                    ssid: "Home".into(),
+                    strength: 90,
+                    security: "wpa2".into(),
+                    known: true,
+                    active: true,
+                }],
+                error: None,
+            }),
+            expected: serde_json::json!({
+                "type": "network.update", "available": true, "wireless": true,
+                "enabled": true, "scanning": false, "state": "connected",
+                "wired": false, "ssid": "Home",
+                "access_points": [{
+                    "ssid": "Home", "strength": 90, "security": "wpa2",
+                    "known": true, "active": true,
+                }],
+            }),
+            omitted: &["error"],
+        },
+        EventCase {
+            event: Event::BluetoothUpdate(BluetoothSnapshot {
+                available: true,
+                powered: true,
+                discovering: false,
+                adapter: "laptop".into(),
+                devices: vec![BluetoothDevice {
+                    address: "AA:BB:CC:DD:EE:FF".into(),
+                    name: "Headset".into(),
+                    icon: "audio-headphones".into(),
+                    paired: true,
+                    trusted: true,
+                    connected: true,
+                    rssi: Some(-55),
+                }],
+                error: None,
+            }),
+            expected: serde_json::json!({
+                "type": "bluetooth.update", "available": true, "powered": true,
+                "discovering": false, "adapter": "laptop",
+                "devices": [{
+                    "address": "AA:BB:CC:DD:EE:FF", "name": "Headset",
+                    "icon": "audio-headphones", "paired": true,
+                    "trusted": true, "connected": true, "rssi": -55,
+                }],
+            }),
+            omitted: &["error"],
+        },
+        // mounts/osd omitted on an ordinary periodic sample; the -1.0
+        // "unavailable" convention is always serialised, never absent.
+        EventCase {
+            event: Event::StatusUpdate {
+                cpu: -1.0,
+                memory: -1.0,
+                load: 0.5,
+                net_rx: 0.0,
+                net_tx: 0.0,
+                disk_free: 100.0,
+                disk_total: 200.0,
+                mounts: Vec::new(),
+                volume: -1.0,
+                muted: false,
+                mic_volume: -1.0,
+                mic_muted: false,
+                brightness: -1.0,
+                osd: None,
+            },
+            expected: serde_json::json!({
+                "type": "status.update", "cpu": -1.0, "memory": -1.0,
+                "load": 0.5, "net_rx": 0.0, "net_tx": 0.0,
+                "disk_free": 100.0, "disk_total": 200.0,
+                "volume": -1.0, "muted": false, "mic_volume": -1.0,
+                "mic_muted": false, "brightness": -1.0,
+            }),
+            omitted: &["mounts", "osd"],
+        },
+        EventCase {
+            event: Event::StatusUpdate {
+                cpu: 0.25,
+                memory: 0.5,
+                load: 1.0,
+                net_rx: 100.0,
+                net_tx: 50.0,
+                disk_free: 10.0,
+                disk_total: 20.0,
+                mounts: vec![MountUsage {
+                    path: "/".into(),
+                    free: 10.0,
+                    total: 20.0,
+                }],
+                volume: 0.8,
+                muted: false,
+                mic_volume: 0.5,
+                mic_muted: true,
+                brightness: 0.75,
+                osd: Some(StatusOsd::Microphone),
+            },
+            expected: serde_json::json!({
+                "type": "status.update", "cpu": 0.25, "memory": 0.5, "load": 1.0,
+                "net_rx": 100.0, "net_tx": 50.0, "disk_free": 10.0,
+                "disk_total": 20.0,
+                "mounts": [{ "path": "/", "free": 10.0, "total": 20.0 }],
+                "volume": 0.8, "muted": false, "mic_volume": 0.5,
+                "mic_muted": true, "brightness": 0.75, "osd": "microphone",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::AiUsage {
+                usage: vec![AiUsage {
+                    provider: "openai".into(),
+                    primary: None,
+                    secondary: None,
+                    remaining: None,
+                    primary_seconds: None,
+                    secondary_seconds: None,
+                    primary_reset: None,
+                    secondary_reset: None,
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "ai.usage", "usage": [{ "provider": "openai" }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::AiAuth {
+                provider: "openai".into(),
+                state: "complete".into(),
+                url: None,
+                code: None,
+                message: None,
+            },
+            expected: serde_json::json!({
+                "type": "ai.auth", "provider": "openai", "state": "complete",
+            }),
+            omitted: &["url", "code", "message"],
+        },
+        EventCase {
+            event: Event::OutputLayout {
+                outputs: vec![table_output_info()],
+            },
+            expected: serde_json::json!({
+                "type": "output.layout",
+                "outputs": [{
+                    "name": "DP-1", "make": "", "model": "", "serial": "",
+                    "enabled": true, "role": "desktop", "vrr": "off",
+                    "vrr_effective": false, "active": false,
+                    "x": 0, "y": 0, "width": 1920, "height": 1080,
+                    "usable_x": 0, "usable_y": 0, "usable_width": 1920,
+                    "usable_height": 1080, "hdr": false, "hdr_capable": false,
+                    "scale": 1.0, "transform": "normal", "modes": [],
+                }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ShellCommand {
+                command: "output.focus".into(),
+                args: vec!["right".into()],
+            },
+            expected: serde_json::json!({
+                "type": "shell.command", "command": "output.focus",
+                "args": ["right"],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::GestureBegin {
+                kind: GestureKind::Swipe,
+                fingers: 3,
+            },
+            expected: serde_json::json!({
+                "type": "gesture.begin", "kind": "swipe", "fingers": 3,
+            }),
+            omitted: &[],
+        },
+        // Pinch-only fields absent on a swipe update.
+        EventCase {
+            event: Event::GestureUpdate {
+                kind: GestureKind::Swipe,
+                dx: 1.5,
+                dy: -2.5,
+                scale: None,
+                rotation: None,
+            },
+            expected: serde_json::json!({
+                "type": "gesture.update", "kind": "swipe", "dx": 1.5, "dy": -2.5,
+            }),
+            omitted: &["scale", "rotation"],
+        },
+        EventCase {
+            event: Event::GestureUpdate {
+                kind: GestureKind::Pinch,
+                dx: 0.0,
+                dy: 0.0,
+                scale: Some(1.25),
+                rotation: Some(-0.5),
+            },
+            expected: serde_json::json!({
+                "type": "gesture.update", "kind": "pinch", "dx": 0.0, "dy": 0.0,
+                "scale": 1.25, "rotation": -0.5,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::GestureEnd {
+                kind: GestureKind::Pinch,
+                cancelled: false,
+            },
+            expected: serde_json::json!({
+                "type": "gesture.end", "kind": "pinch", "cancelled": false,
+            }),
+            omitted: &[],
+        },
+        // Empty devices/purpose are omitted so an older shell sees the
+        // message it has always seen.
+        EventCase {
+            event: Event::ScreencastPick {
+                id: 1,
+                sources: vec![CastSource {
+                    kind: "output".into(),
+                    label: "DP-1".into(),
+                    detail: String::new(),
+                }],
+                selected: 0,
+                devices: Vec::new(),
+                purpose: String::new(),
+            },
+            expected: serde_json::json!({
+                "type": "screencast.pick", "id": 1,
+                "sources": [{ "kind": "output", "label": "DP-1", "detail": "" }],
+                "selected": 0,
+            }),
+            omitted: &["devices", "purpose"],
+        },
+        EventCase {
+            event: Event::ScreencastPick {
+                id: 2,
+                sources: Vec::new(),
+                selected: 0,
+                devices: vec!["keyboard".into(), "mouse".into()],
+                purpose: "input-capture".into(),
+            },
+            expected: serde_json::json!({
+                "type": "screencast.pick", "id": 2, "sources": [],
+                "selected": 0, "devices": ["keyboard", "mouse"],
+                "purpose": "input-capture",
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ScreencastPickDone { id: 1 },
+            expected: serde_json::json!({ "type": "screencast.pick.done", "id": 1 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ScreencastActive { active: true },
+            expected: serde_json::json!({
+                "type": "screencast.active", "active": true,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ShortcutsPick {
+                id: 1,
+                app: String::new(),
+                shortcuts: vec![ShortcutRow {
+                    id: "ptt".into(),
+                    description: "Push to talk".into(),
+                    trigger: "Mod4+Shift+s".into(),
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "shortcuts.pick", "id": 1, "app": "",
+                "shortcuts": [{
+                    "id": "ptt", "description": "Push to talk",
+                    "trigger": "Mod4+Shift+s",
+                }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ShortcutsPickDone { id: 1 },
+            expected: serde_json::json!({ "type": "shortcuts.pick.done", "id": 1 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ShellReload,
+            expected: serde_json::json!({ "type": "shell.reload" }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ExtensionsList {
+                extensions: vec![ShellExtension {
+                    id: "ext1".into(),
+                    name: "Ext One".into(),
+                    slot: ExtensionSlot::BarLeft,
+                    script: "file:///ext/index.js?v=1".into(),
+                    style: None,
+                    revision: "1".into(),
+                    version: None,
+                    description: None,
+                    options: None,
+                }],
+            },
+            expected: serde_json::json!({
+                "type": "extensions.list",
+                "extensions": [{
+                    "id": "ext1", "name": "Ext One", "slot": "bar-left",
+                    "script": "file:///ext/index.js?v=1", "revision": "1",
+                }],
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::ExtensionsChanged {
+                extensions: Vec::new(),
+                changed: Vec::new(),
+                removed: Vec::new(),
+            },
+            expected: serde_json::json!({
+                "type": "extensions.changed", "extensions": [],
+            }),
+            omitted: &["changed", "removed"],
+        },
+        EventCase {
+            event: Event::Error {
+                context: "ipc".into(),
+                message: "unknown IPC message type 'x'".into(),
+            },
+            expected: serde_json::json!({
+                "type": "error", "context": "ipc",
+                "message": "unknown IPC message type 'x'",
+            }),
+            omitted: &[],
+        },
+    ]
+}
+
+#[test]
+fn every_event_variant_round_trips_with_its_documented_wire_shape() {
+    let table = event_table();
+
+    // Completeness: the table must carry a row for every variant the enum
+    // declares (via the same source introspection the docs test uses), so a
+    // new variant cannot slip in unpinned. Rows may repeat a variant to pin
+    // both the Some and None ends of an optional field.
+    let declared: Vec<&str> = crate::schema::event_variants()
+        .iter()
+        .map(|v| v.wire_name)
+        .collect();
+    assert!(
+        declared.len() >= 43,
+        "the enum was not read properly: {declared:?}"
+    );
+    let pinned: Vec<&str> = table
+        .iter()
+        .map(|c| c.expected["type"].as_str().expect("type member"))
+        .collect();
+    for name in &declared {
+        assert!(pinned.contains(name), "{name} has no row in the table");
+    }
+    for name in &pinned {
+        assert!(
+            declared.contains(name),
+            "table names undeclared type {name}"
+        );
+    }
+    // docs/ipc.md's compositor→shell table is the documented name set
+    // (excluding the screencast `kind` keys table that follows it).
+    let doc = include_str!("../../../../docs/ipc.md");
+    for name in &pinned {
+        assert!(
+            doc.contains(&format!("| `{name}` |")),
+            "{name} is not documented"
+        );
+    }
+
+    for case in &table {
+        let name = case.expected["type"].as_str().unwrap();
+        let value = json(&case.event);
+        assert_eq!(value, case.expected, "{name}: serialised shape drifted");
+        for key in case.omitted {
+            assert!(
+                value.get(key).is_none(),
+                "{name}: {key} must be omitted, not sent as null/empty"
+            );
+        }
+        let text = serde_json::to_string(&case.event).expect("serialize");
+        assert!(!text.contains(":null"), "{name}: sent a JSON null: {text}");
+        let decoded: Event = serde_json::from_str(&text).expect("round-trip");
+        assert_eq!(decoded, case.event, "{name}: round-trip mismatch");
+    }
+}
+
+/// Optional fields must accept both absence and an explicit JSON `null`
+/// (old/hand-written senders), and defaulted fields must accept absence —
+/// while a copy via the wire never invents `null` for them.
+#[test]
+fn omitted_and_null_optional_fields_deserialise_to_the_same_event() {
+    let cases: Vec<(&str, Event)> = vec![
+        (
+            r#"{"type":"view.props","id":3,"title":"T","app_id":"a","content":"none"}"#,
+            Event::ViewProps {
+                id: 3,
+                title: "T".into(),
+                app_id: "a".into(),
+                tag: None,
+                icon: None,
+                content: "none".into(),
+            },
+        ),
+        (
+            r#"{"type":"view.props","id":3,"title":"T","app_id":"a","tag":null,"icon":null,"content":"none"}"#,
+            Event::ViewProps {
+                id: 3,
+                title: "T".into(),
+                app_id: "a".into(),
+                tag: None,
+                icon: None,
+                content: "none".into(),
+            },
+        ),
+        // `content` absent reads as "none" (pre-content messages).
+        (
+            r#"{"type":"view.props","id":3,"title":"T","app_id":"a"}"#,
+            Event::ViewProps {
+                id: 3,
+                title: "T".into(),
+                app_id: "a".into(),
+                tag: None,
+                icon: None,
+                content: "none".into(),
+            },
+        ),
+        (
+            r#"{"type":"view.parent","id":8}"#,
+            Event::ViewParent {
+                id: 8,
+                parent: None,
+            },
+        ),
+        (
+            r#"{"type":"view.parent","id":8,"parent":null}"#,
+            Event::ViewParent {
+                id: 8,
+                parent: None,
+            },
+        ),
+        (
+            r#"{"type":"mpris.update"}"#,
+            Event::MprisUpdate { player: None },
+        ),
+        (
+            r#"{"type":"mpris.update","player":null}"#,
+            Event::MprisUpdate { player: None },
+        ),
+        (
+            r#"{"type":"gesture.update","kind":"swipe","dx":1.0,"dy":2.0,"scale":null,"rotation":null}"#,
+            Event::GestureUpdate {
+                kind: GestureKind::Swipe,
+                dx: 1.0,
+                dy: 2.0,
+                scale: None,
+                rotation: None,
+            },
+        ),
+        (
+            r#"{"type":"workspace.request","action":"activate","id":"2","name":null,"output":null}"#,
+            Event::WorkspaceRequest {
+                action: "activate".into(),
+                id: Some("2".into()),
+                name: None,
+                output: None,
+            },
+        ),
+        (
+            r#"{"type":"ai.auth","provider":"openai","state":"complete","url":null,"code":null,"message":null}"#,
+            Event::AiAuth {
+                provider: "openai".into(),
+                state: "complete".into(),
+                url: None,
+                code: None,
+                message: None,
+            },
+        ),
+        // view.anr's defaulted strings: absent reads as "".
+        (
+            r#"{"type":"view.anr","id":7}"#,
+            Event::ViewAnr {
+                id: 7,
+                app_id: String::new(),
+                title: String::new(),
+            },
+        ),
+        // StatusUpdate: absent mounts/osd and absent defaulted scalars.
+        (
+            r#"{"type":"status.update","cpu":-1.0,"memory":-1.0,"load":0.0,"net_rx":0.0,"net_tx":0.0,"disk_free":0.0,"disk_total":0.0}"#,
+            Event::StatusUpdate {
+                cpu: -1.0,
+                memory: -1.0,
+                load: 0.0,
+                net_rx: 0.0,
+                net_tx: 0.0,
+                disk_free: 0.0,
+                disk_total: 0.0,
+                mounts: Vec::new(),
+                volume: 0.0,
+                muted: false,
+                mic_volume: 0.0,
+                mic_muted: false,
+                brightness: 0.0,
+                osd: None,
+            },
+        ),
+        // ScreencastPick with no devices/purpose (the older shape).
+        (
+            r#"{"type":"screencast.pick","id":1,"sources":[],"selected":0}"#,
+            Event::ScreencastPick {
+                id: 1,
+                sources: Vec::new(),
+                selected: 0,
+                devices: Vec::new(),
+                purpose: String::new(),
+            },
+        ),
+        // ExtensionsChanged with no changed/removed.
+        (
+            r#"{"type":"extensions.changed","extensions":[]}"#,
+            Event::ExtensionsChanged {
+                extensions: Vec::new(),
+                changed: Vec::new(),
+                removed: Vec::new(),
+            },
+        ),
+        // ViewAdded without the fields added after it first shipped.
+        (
+            r#"{"type":"view.added","id":1,"title":"t","app_id":"a","output":"DP-1","min_width":0,"min_height":0,"replay":false,"floating":false,"width":10,"height":10}"#,
+            Event::ViewAdded(ViewAdded {
+                id: 1,
+                title: "t".into(),
+                app_id: "a".into(),
+                tag: None,
+                output: "DP-1".into(),
+                min_width: 0,
+                min_height: 0,
+                replay: false,
+                xwayland: false,
+                content: "none".into(),
+                floating: false,
+                minimized: false,
+                parent: None,
+                ancestors: Vec::new(),
+                width: 10,
+                height: 10,
+            }),
+        ),
+    ];
+    for (raw, expected) in &cases {
+        let decoded: Event = serde_json::from_str(raw).expect("should deserialise");
+        assert_eq!(&decoded, expected, "{raw}");
+    }
+}
