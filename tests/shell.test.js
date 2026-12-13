@@ -11451,6 +11451,171 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
   }
 
+  /* --- the wireless picker: Tab, the switch, and the box's own keys --- */
+  {
+    const dialog = () => globalThis.__shell.networkEl.children[0];
+    const rows = () => stops(dialog());
+    /* Tab is the same movement as an arrow here (see radioTabKeys): the two
+       pickers are modal, so a Tab that walked out of the dialog would leave a
+       highlight on a list nobody could steer and no way back in but Escape. */
+    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
+      .forEach((fn) => fn({ key: 'Tab', shiftKey,
+        preventDefault() {}, stopPropagation() {} }));
+    /* A key with the two handlers it may call recorded, so that "this key is
+       text and not a chord" is a thing the harness can see: the field stops a
+       press from travelling on, and must not swallow the character itself. */
+    const typed = (el, k) => {
+      const seen = { prevented: 0, stopped: 0 };
+      (el.listeners.keydown ?? []).forEach((fn) => fn({ key: k,
+        preventDefault() { seen.prevented++; },
+        stopPropagation() { seen.stopped++; } }));
+      return seen;
+    };
+
+    emit({ type: 'network.update', available: true, wireless: true,
+      enabled: true, access_points: [
+        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
+        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
+      ] });
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('the picker opens on the switch', here(rows()) === 0);
+
+    tab(dialog());
+    check('Tab moves the highlight down the list, the way Down does',
+      here(rows()) === 1);
+    tab(dialog(), true);
+    check('and Shift-Tab moves it back up', here(rows()) === 0);
+    tab(dialog(), true);
+    check('wrapping past the switch to the last row', here(rows()) === 2);
+    tab(dialog());
+    check('and round again to the radio switch', here(rows()) === 0);
+
+    let before = sent.length;
+    key(dialog(), ' ');
+    /* Absent `enabled` rather than the opposite of what was drawn: the switch
+       that the ring is on may already be a snapshot out of date. */
+    check('Space on the switch toggles the radio without saying which way',
+      sent.slice(before).some((m) => m.type === 'network.radio' &&
+        m.enabled === undefined));
+
+    tab(dialog());
+    tab(dialog());
+    check('the ring is on the second network', here(rows()) === 2);
+    before = sent.length;
+    key(dialog(), ' ');
+    check('and Space on a network row does what Enter does',
+      sent.slice(before).some((m) => m.type === 'network.connect' &&
+        m.ssid === 'office'));
+
+    /* The box, which is the one place in either picker where a key is text. */
+    emit({ type: 'network.update', available: true, wireless: true,
+      enabled: true, access_points: [
+        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
+        { ssid: 'neighbour', strength: 60, security: 'wpa2', known: false },
+      ] });
+    key(dialog(), 'Home');
+    key(dialog(), 'ArrowDown');
+    key(dialog(), 'ArrowDown');
+    key(dialog(), 'Enter');
+    const input = () => dialog().querySelector('.radio-input');
+    const join = () => dialog().querySelector('.radio-join');
+    check('the box takes the caret when it appears', input()?._focused === true);
+
+    const ringBefore = here(rows());
+    const typedIn = typed(input(), 'a');
+    check('a typed character is a character, not a chord',
+      typedIn.prevented === 0 && typedIn.stopped === 1);
+    key(input(), 'ArrowDown');
+    check('and neither moves the highlight out from under the box',
+      here(rows()) === ringBefore);
+
+    tab(input());
+    check('Tab from the field goes to Join rather than out of the picker',
+      join()?._focused === true);
+    tab(join());
+    check('and Tab there comes back to the field', input()?._focused === true);
+    check('with the highlight still on the row the box belongs to',
+      here(rows()) === ringBefore);
+
+    before = sent.length;
+    key(dialog(), 'Escape');
+    check('Escape with the box up still closes the whole picker',
+      globalThis.__shell.networkEl.hidden === true &&
+      !sent.slice(before).some((m) => m.type === 'network.connect'));
+  }
+
+  /* --- the Bluetooth picker --- */
+  {
+    const dialog = () => globalThis.__shell.bluetoothEl.children[0];
+    const rows = () => stops(dialog());
+    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
+      .forEach((fn) => fn({ key: 'Tab', shiftKey,
+        preventDefault() {}, stopPropagation() {} }));
+
+    emit({ type: 'bluetooth.update', available: true, powered: true,
+      discovering: true, adapter: 'thinkpad', devices: [
+        { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
+          paired: true, trusted: true, connected: true },
+        { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
+          paired: true, trusted: true, connected: false },
+        { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
+          paired: false, trusted: false, connected: false, rssi: -74 },
+      ] });
+    let before = sent.length;
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('opening the Bluetooth picker asks for the keyboard',
+      sent.slice(before).some((m) => m.type === 'shell.focus'));
+    check('its switch and every device are stops', rows().length === 4);
+    check('and it opens on the switch', here(rows()) === 0);
+
+    tab(dialog());
+    check('Tab reaches the first device', here(rows()) === 1);
+    tab(dialog(), true);
+    check('and Shift-Tab comes back to the switch', here(rows()) === 0);
+
+    before = sent.length;
+    key(dialog(), ' ');
+    check('Space on the switch toggles the adapter without saying which way',
+      sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
+        m.enabled === undefined));
+
+    key(dialog(), 'Home');
+    key(dialog(), 'ArrowDown');
+    key(dialog(), 'ArrowDown');
+    key(dialog(), 'ArrowDown');
+    check('the ring is on the device that is only heard', here(rows()) === 3);
+    before = sent.length;
+    key(dialog(), ' ');
+    check('Space on a device connects it', sent.slice(before).some((m) =>
+      m.type === 'bluetooth.device' && m.address === 'AA:BB:CC:DD:EE:03' &&
+      m.action === 'connect'));
+
+    /* The cross on a paired device is the only way out of a pairing that went
+       wrong, and it used to be a control only a pointer could reach. */
+    key(dialog(), 'Home');
+    key(dialog(), 'ArrowDown');
+    key(dialog(), 'ArrowDown');
+    before = sent.length;
+    key(dialog(), 'Delete');
+    check('Delete forgets the paired device the keyboard is on',
+      sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
+        m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget'));
+    check('and does not connect it in the same breath',
+      !sent.slice(before).some((m) => m.action === 'connect'));
+
+    before = sent.length;
+    key(dialog(), 'Home');
+    key(dialog(), 'Delete');
+    check('while Delete on the switch forgets nothing',
+      !sent.slice(before).some((m) => m.type === 'bluetooth.device'));
+
+    before = sent.length;
+    key(dialog(), 'Escape');
+    check('Escape closes the Bluetooth picker and gives the keyboard back',
+      globalThis.__shell.bluetoothEl.hidden === true &&
+      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
+  }
+
   /* --- the two surfaces whose keyboard is a text field --- */
   {
     /* The launcher is a list *and* a field, and the caret belongs in the

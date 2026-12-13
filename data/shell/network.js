@@ -186,6 +186,11 @@ function renderNetworkPicker() {
     field: () => networkAsking !== null,
   });
 
+  /* Tab is the other way of stepping the same ring — and the one a hand that
+     is not on the arrow keys reaches for. While the box is up it belongs to
+     the box instead; see radioTabKeys and passphraseBox. */
+  radioTabKeys('network', dialog, () => networkAsking !== null);
+
   /* The passphrase box is focused here rather than where it is built, because
      `focus()` on an element that is not in the document does nothing and the
      picker is assembled bottom-up: the box is inside a row that is inside a
@@ -296,6 +301,13 @@ function passphraseBox(ssid) {
   input.className = 'radio-input';
   input.placeholder = `Passphrase for ${ssid}`;
 
+  /* Built here rather than beside where it is appended, because the field's
+     own Tab below has to name it: the two controls of this box trade the
+     caret, and they are the whole of what it holds. */
+  const join = document.createElement('button');
+  join.className = 'radio-join';
+  join.textContent = 'Join';
+
   const submit = () => {
     const passphrase = String(input.value ?? '');
     if (passphrase.length === 0) return;
@@ -309,7 +321,7 @@ function passphraseBox(ssid) {
   };
 
   input.addEventListener('keydown', (e) => {
-    /* Every press, not only the two handled below: the picker's own arrow
+    /* Every press, not only the ones handled below: the picker's own arrow
        navigation is bound on the dialog this box is inside, and a Down
        pressed while typing a passphrase must move the caret rather than the
        highlight three rows away. */
@@ -324,6 +336,15 @@ function passphraseBox(ssid) {
       e.preventDefault?.();
       endPassphrase();
       renderNetworkPicker();
+    } else if (e.key === 'Tab') {
+      /* The box has two controls and the caret starts in this one, so Tab
+         goes to the other and Tab there comes back. Further out is the
+         picker's rows, which are pointed at rather than focused while a box
+         is up (see keys.js) — and past those, nothing on the dialog at all.
+         A pair that cannot be stepped out of is the point: the box is the
+         one place in this picker where a key is a character. */
+      e.preventDefault?.();
+      join.focus?.();
     }
   });
   /* A click inside the box must not reach the document listener that closes
@@ -331,9 +352,15 @@ function passphraseBox(ssid) {
   box.addEventListener('click', (e) => e.stopPropagation?.());
   box.append(input);
 
-  const join = document.createElement('button');
-  join.className = 'radio-join';
-  join.textContent = 'Join';
+  join.addEventListener('keydown', (e) => {
+    /* The other half of the pair the field's own Tab makes. Enter and Space
+       on this button are the engine's activation and click it, which is the
+       same path a pointer takes; Tab is the one key that would otherwise walk
+       out of the picker and leave the box behind. */
+    if (e.key !== 'Tab') return;
+    e.preventDefault?.();
+    input.focus?.();
+  });
   join.addEventListener('click', (e) => {
     e.stopPropagation?.();
     submit();
@@ -440,7 +467,23 @@ function renderBluetoothPicker() {
 
   bluetoothEl.append(dialog);
 
-  bindKeyNav('bluetooth', dialog, { dismiss: closeBluetoothPicker });
+  bindKeyNav('bluetooth', dialog, {
+    dismiss: closeBluetoothPicker,
+    /* The ✕ on a paired device is the only way back out of a pairing that
+       went wrong, and it was the one control in either picker that still
+       needed a pointer. Delete does what it does, on a row that has one and
+       on no other — a device with nothing to forget has no `radioForget`
+       marker, and Delete then does nothing rather than inventing a verb. */
+    remove: (row) => {
+      const address = row.dataset?.radioForget;
+      if (!address) return;
+      send({ type: 'bluetooth.device', address, action: 'forget' });
+    },
+  });
+
+  /* Same ring, reached the other way; see radioTabKeys. There is no passphrase
+     box here, so nothing to hand Tab back to. */
+  radioTabKeys('bluetooth', dialog);
 
   /* Named to the compositor for the same reason the network picker is: the
      shell is one buffer under the windows, and a list nobody can see is not a
@@ -486,6 +529,13 @@ function bluetoothRow(device) {
     forget.className = 'radio-forget';
     forget.textContent = '✕';
     row.append(forget);
+    /* Named on the row so Delete can do what the ✕ does. The address rather
+       than an index into `state.devices`: the list is rebuilt on every
+       snapshot, and a device that paired or dropped between the press and the
+       redraw would move an index out from under a keystroke. Only a paired
+       device carries the marker, which is what makes Delete do nothing on a
+       row that has no ✕ to press. */
+    row.dataset.radioForget = device.address;
   }
 
   keyNavRowEl(row, [device.name || device.address,
@@ -509,6 +559,32 @@ function bluetoothRow(device) {
 /* ------------------------------------------------------------------------
  * The pieces both pickers are built from
  * --------------------------------------------------------------------- */
+
+/* Tab, as a way of stepping the highlight rather than of leaving the dialog.
+ *
+ * Both pickers are modal: they take the keyboard when they open and hand it
+ * back when they close, so a Tab that walked out of the dialog would leave a
+ * highlight on a list nobody was steering any more, with no way back in short
+ * of Escape and a reopen. Stepping the same ring the arrows step keeps the two
+ * ways of steering a short list in step — and it is what puts the radio switch
+ * within reach of hands that are on Tab rather than on the arrows.
+ *
+ * Here rather than in keys.js because Tab is only a ring move where there is
+ * no text field to leave it for: the launcher's filter is bound through the
+ * same helper, and Tab in a field belongs to the engine's own order.
+ *
+ * `field` is bindKeyNav's, and for the same reason: while the passphrase box
+ * is up the caret is in it and Tab steps between the box's two controls
+ * instead — see passphraseBox. */
+function radioTabKeys(name, dialog, field) {
+  dialog.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const inField = typeof field === 'function' ? field() : !!field;
+    if (inField) return;
+    e.preventDefault?.();
+    keyNavStep(name, e.shiftKey ? -1 : 1);
+  });
+}
 
 /* A title, and the radio's own on/off switch beside it.
  *
