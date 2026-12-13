@@ -280,17 +280,34 @@ impl ViewportState {
         let at = self.start_time.elapsed();
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
 
-        // Only when no vblank is doing it. The rule lives in
-        // `vblank_is_driving`, where it can be tested.
-        let vblank_driven = vblank_is_driving(
-            self.udev.as_ref().and_then(|udev| udev.last_vblank),
-            std::time::Instant::now(),
-            self.frame_interval(),
-        );
-        if !vblank_driven {
-            for output in &outputs {
-                self.send_frame_callbacks(output, at);
+        // Only where no vblank is doing it, and asked of each screen with its
+        // own two numbers. The rule lives in `vblank_is_driving`, where it can
+        // be tested.
+        //
+        // It used to be asked once for the desk: the newest vblank on *any*
+        // output, against the *fastest* output's period. Both halves are wrong
+        // on a mixed desk. A 240 Hz monitor animating kept that one stamp
+        // fresh and so silenced the clock for a 60 Hz screen whose own flip
+        // chain had stopped — the case this clock exists for, left unfixed —
+        // and a vblank a whole 60 Hz frame old was read against a 4 ms period
+        // and called dead. What that leaves is a screen whose clients wait for
+        // a callback the vblank will not send and the clock refuses to.
+        // `release_barriers` had the same one-stamp bug on the fifo side and
+        // was fixed per screen; this is the same decision on the other side of
+        // the frame.
+        let now = std::time::Instant::now();
+        for output in &outputs {
+            // This screen's own last flip, against this screen's own period.
+            // A nested or headless session has no `udev` and so no stamp at
+            // all, which is every invitation those sessions get.
+            let own_vblank = self
+                .udev
+                .as_ref()
+                .and_then(|udev| udev.last_vblank_of(output));
+            if vblank_is_driving(own_vblank, now, self.frame_interval_of(output)) {
+                continue;
             }
+            self.send_frame_callbacks(output, at);
         }
         // Counted before the render, because this is the moment the clock is
         // about to do a vblank's job: every render driven from here is a
@@ -521,6 +538,70 @@ mod framing_tests {
         assert!(
             vblank_is_driving(Some(now + Duration::from_millis(1)), now, period),
             "a timestamp ahead of the clock must invite rather than panic"
+        );
+    }
+
+    /// The clock decides each screen on that screen's own numbers.
+    ///
+    /// `frame_tick` used to ask one question for the whole desk: is the newest
+    /// vblank on *any* output younger than the *fastest* output's period. Both
+    /// halves of that are wrong on a mixed desk, and both fail in the same
+    /// direction. A 240 Hz monitor animating kept the single stamp fresh, so a
+    /// 60 Hz screen whose own flip chain had stopped never got the clock's
+    /// invitations — the one failure this clock exists to cover, silenced by a
+    /// screen the invitations were not for. And a 60 Hz screen's own vblank, a
+    /// whole 16.6 ms old, was measured against a 4 ms period and called dead,
+    /// inviting its clients on top of a vblank that was about to do it.
+    ///
+    /// It is the same one-stamp bug `release_barriers` had on the fifo side
+    /// (`udev.last_vblank_of(output)` against `barrier_interval_of(output)`),
+    /// so it is asserted the same way — against the source, because a
+    /// `ViewportState` cannot be built in a unit test.
+    #[test]
+    fn framing_the_fallback_clock_asks_each_screen_about_its_own_vblank() {
+        let source = include_str!("frame_clock.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let tick = body_of(
+            source,
+            "pub(super) fn frame_tick(",
+            "/// Draw any output that has something new to show.",
+        );
+
+        assert!(
+            tick.contains("udev.last_vblank_of(output)"),
+            "the clock must ask about the screen it is about to invite"
+        );
+        assert!(
+            tick.contains("self.frame_interval_of(output)"),
+            "and judge that flip against that screen's own period"
+        );
+        assert!(
+            !tick.contains("udev.last_vblank,"),
+            "the newest vblank anywhere must not speak for a screen that has not flipped"
+        );
+        assert!(
+            !tick.contains("self.frame_interval()"),
+            "the fastest output's period must not stand in for this output's"
+        );
+        // In the walk, not before it: asked once outside the loop with a
+        // per-output stamp would decide the whole desk on the first screen's
+        // vblank, which is the same bug wearing a smaller hat.
+        let walk = tick
+            .find("for output in &outputs")
+            .expect("frame_tick must walk the outputs");
+        let asks = tick
+            .find("udev.last_vblank_of(output)")
+            .expect("the per-screen vblank question");
+        assert!(
+            asks > walk,
+            "the vblank question must be asked inside the per-output walk"
+        );
+        let invites = tick
+            .find("self.send_frame_callbacks(output, at)")
+            .expect("the invitation");
+        assert!(
+            invites > asks,
+            "each screen is only invited after it has failed the vblank test"
         );
     }
 

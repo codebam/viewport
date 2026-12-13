@@ -225,12 +225,15 @@ impl FrameLog {
     ///
     /// `now` is a parameter rather than `Instant::now()` inside so the window
     /// boundary — and what a roll carries over — can be tested without waiting
-    /// a second. Two of the four fields the roll preserves are load-bearing:
-    /// `last_vblank` is what decides whether the fallback frame clock stands
-    /// down, so a report that dropped it would let the clock invite on top of
-    /// live vblanks once a second; `blocked_at` and `cpu_at_turn` are
-    /// differenced against, so dropping them would print a spike of every
-    /// block and every CPU nanosecond since the process started.
+    /// a second. All four of them are reference points rather than totals:
+    /// `last_vblank` is differenced against to find the gap between two
+    /// flips, which is what `worst_gap` and `stalls` are read from — a roll
+    /// that dropped it would report the whole window's first gap as if it
+    /// began at the process start. (Whether the *clock* may invite is decided
+    /// from `Udev::last_vblank_of`, which is not telemetry and is not touched
+    /// by this roll.) `blocked_at` and `cpu_at_turn` are differenced against
+    /// too, so dropping them would print a spike of every block and every CPU
+    /// nanosecond since the process started.
     fn report_at(&mut self, now: std::time::Instant, refresh: std::time::Duration) -> bool {
         let since = *self.since.get_or_insert(now);
         let elapsed = now.duration_since(since);
@@ -391,14 +394,15 @@ mod framing_tests {
     /// A roll keeps the four fields that are reference points rather than
     /// totals.
     ///
-    /// `last_vblank` is the one that is not just telemetry: `frame_tick` asks
-    /// `vblank_is_driving` about it to decide whether the fallback clock may
-    /// invite, so a report that reset it would hand the invitations to the
-    /// clock for two frame periods once a second — two sources inviting one
-    /// surface, the double-paint this whole area exists to avoid. The other
-    /// three are differenced against (`blocked_at`, `cpu_at_turn`) or are the
-    /// window's own start (`since`), and dropping them would print a spike of
-    /// every block and every CPU nanosecond since the process started.
+    /// `last_vblank` is differenced against to time the gap between two
+    /// flips (`worst_gap`, `stalls`), so a report that reset it would report
+    /// one enormous gap per second. Whether the fallback clock may invite is
+    /// asked of `Udev::last_vblank_of` per screen, not of this field, which
+    /// is why the clock's decision cannot be reset by a telemetry roll. The
+    /// other three are differenced against (`blocked_at`, `cpu_at_turn`) or
+    /// are the window's own start (`since`), and dropping them would print a
+    /// spike of every block and every CPU nanosecond since the process
+    /// started.
     #[test]
     fn framing_a_roll_keeps_the_reference_points() {
         let mut log = FrameLog::default();
