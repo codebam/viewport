@@ -120,6 +120,14 @@ const MAX_ICON_CACHE_BYTES: usize = 8 << 20;
 /// not a desk whose bar can draw them.
 const MAX_ITEMS: usize = 256;
 
+/// How deep a menu's tree may nest, and how many rows one layout may yield.
+///
+/// Every node examined is charged, visible or not, so the row cap bounds the
+/// walk itself: a hostile or cyclic `com.canonical.dbusmenu` layout is
+/// otherwise unbounded work on the worker that builds the rows.
+const MAX_MENU_DEPTH: usize = 16;
+const MAX_MENU_ITEMS: usize = 512;
+
 /// How many pixmaps one `IconPixmap`/`AttentionIconPixmap` may list, and how
 /// many bytes of ARGB data they may carry between them.
 ///
@@ -1472,10 +1480,21 @@ impl Worker {
     /// it in one pass, and a round trip per submenu would be a menu that opens
     /// in stages while the compositor is trying to hold a frame.
     ///
-    /// Both calls run under one [`with_deadline`]: a click is the one thing a
-    /// hung item is most able to park, and a menu that takes longer than an
-    /// honest one falls back to letting the application draw its own window,
-    /// exactly as a menu that answered an error does.
+    /// Everything one click needs — both calls and the rows they describe — runs
+    /// under one [`with_deadline`]: a click is the one thing a hung item is most
+    /// able to park, and a menu that takes longer than an honest one falls back
+    /// to letting the application draw its own window, exactly as a menu that
+    /// answered an error does.
+    ///
+    /// The rows are built inside the deadline rather than after it because a
+    /// row's icon is found by walking the icon theme directories, and a layout
+    /// may carry [`MAX_MENU_ITEMS`] of them: resolving that after the stopwatch
+    /// returned would put up to 512 directory walks back on the worker, in
+    /// front of every other click and scroll queued behind the menu. The icon
+    /// caches are the one piece of worker state the build touches, so they
+    /// travel with it on the deadline thread; a build that outlives the
+    /// deadline leaves its copy behind, and the worker starts with an empty
+    /// cache instead of a map another thread is still writing.
     fn open_menu(&mut self, id: &str, x: i32, y: i32) {
         let Some(index) = self.index_of(id) else {
             return_missing(id);
@@ -1497,33 +1516,58 @@ impl Worker {
             return;
         };
 
-        // One deadline over both calls: AboutToShow is answered by the same
-        // process GetLayout is, so two stopwatches would only double the
-        // worst case.
+        // One deadline over both calls and the walk that turns them into
+        // rows: AboutToShow is answered by the same process GetLayout is, so
+        // two stopwatches would only double the worst case.
+        let theme = self.theme.clone();
+        let mut icons = std::mem::take(&mut self.icons);
+        let mut icon_bytes = std::mem::take(&mut self.icon_bytes);
         let (fetching, announcing) = (proxy.clone(), proxy);
-        let layout: Option<zbus::Result<(u32, MenuNode)>> = with_deadline(move || {
+        let built = with_deadline(move || {
             let _ = fetching.method::<_, bool>("AboutToShow", &(0i32));
 
             // Depth -1 is the whole tree, and the empty list of property
             // names means every property rather than none — both are the
             // specification's spelling, and both read backwards.
-            fetching.method("GetLayout", &(0i32, -1i32, Vec::<&str>::new()))
+            let layout: zbus::Result<(u32, MenuNode)> =
+                fetching.method("GetLayout", &(0i32, -1i32, Vec::<&str>::new()));
+            let rows = match &layout {
+                Ok((_revision, root)) => {
+                    let mut budget = MAX_MENU_ITEMS;
+                    Ok(menu_items_bounded(
+                        &root.2,
+                        &mut icons,
+                        &mut icon_bytes,
+                        &theme,
+                        0,
+                        MAX_MENU_DEPTH,
+                        &mut budget,
+                    ))
+                }
+                // Only the text is needed: it is what the log line says, and
+                // keeping the error would mean a type parameter the worker
+                // does not use.
+                Err(e) => Err(e.to_string()),
+            };
+            (rows, icons, icon_bytes)
         });
-        let items = match layout {
-            Some(Ok((_revision, root))) => self.menu_items(&root.2),
-            Some(Err(e)) => {
+        let Some((rows, icons, icon_bytes)) = built else {
+            tracing::warn!(
+                "{id} took longer than {}s to build a menu; leaving it to its own window",
+                ITEM_TIMEOUT.as_secs()
+            );
+            self.call(id, "ContextMenu", &(x, y));
+            return;
+        };
+        self.icons = icons;
+        self.icon_bytes = icon_bytes;
+        let items = match rows {
+            Ok(items) => items,
+            Err(e) => {
                 // Falling back rather than showing nothing: an item whose menu
                 // object does not answer may still draw its own window, which
                 // is what every tray does with an item like that.
                 tracing::debug!("{id}: no menu layout: {e}");
-                self.call(id, "ContextMenu", &(x, y));
-                return;
-            }
-            None => {
-                tracing::warn!(
-                    "{id} took longer than {}s to build a menu; leaving it to its own window",
-                    ITEM_TIMEOUT.as_secs()
-                );
                 self.call(id, "ContextMenu", &(x, y));
                 return;
             }
@@ -1627,27 +1671,6 @@ impl Worker {
         if let Err(e) = proxy.notify("Event", &(item, event, zbus::Variant::from(0i32), 0u32)) {
             tracing::debug!("{id}: menu {event} on {item} failed: {e}");
         }
-    }
-
-    /// One level of a menu, and everything under it, bounded in depth and
-    /// total row count so a hostile or cyclic D-Bus menu cannot overflow the
-    /// worker stack or balloon IPC memory.
-    fn menu_items(
-        &mut self,
-        children: &[zbus::OwnedVariant],
-    ) -> Vec<viewport_ipc::event::TrayMenuItem> {
-        const MAX_MENU_DEPTH: usize = 16;
-        const MAX_MENU_ITEMS: usize = 512;
-        let mut budget = MAX_MENU_ITEMS;
-        menu_items_bounded(
-            children,
-            &mut self.icons,
-            &mut self.icon_bytes,
-            &self.theme,
-            0,
-            MAX_MENU_DEPTH,
-            &mut budget,
-        )
     }
 
     /// A proxy onto one item's menu object.
@@ -1992,13 +2015,11 @@ fn menu_item_bounded(
     })
 }
 
-/// A menu built from `children` with the production caps — what
-/// `Worker::menu_items` does, minus the worker. Icon names in the test
-/// trees are empty, so no theme resolution happens.
+/// A menu built from `children` with the production caps, and with the same
+/// icon caches the worker keeps. Icon names in the test trees are empty, so
+/// no theme resolution happens.
 #[cfg(test)]
 fn menu_items_from(children: &[zbus::OwnedVariant]) -> Vec<viewport_ipc::event::TrayMenuItem> {
-    const MAX_MENU_DEPTH: usize = 16;
-    const MAX_MENU_ITEMS: usize = 512;
     let mut budget = MAX_MENU_ITEMS;
     let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
     let mut bytes = 0usize;
