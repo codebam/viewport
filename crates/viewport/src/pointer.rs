@@ -143,29 +143,52 @@ pub fn over_overlay(overlays: &[Rectangle<i32, Logical>], at: Point<f64, Logical
     overlays.iter().any(|rect| contains(*rect, at))
 }
 
-/// Pull a client warp (`wp-pointer-warp-v1`) back onto the desk.
+/// Pull a point named in layout coordinates back onto the desk.
 ///
-/// The client names a point *in its own surface*, and a surface is not
-/// obliged to be entirely on a screen: a window dragged half past the right
-/// edge keeps its overhang, and a multi-monitor layout can have a seam two
-/// monitors do not meet across. The arithmetic then lands the cursor where
-/// nothing is drawn, and it disappears until the mouse is moved again.
+/// A client names a point *in its own surface*, and a surface is not obliged
+/// to be entirely on a screen: a window dragged half past the right edge
+/// keeps its overhang, and a multi-monitor layout can have a seam two monitors
+/// do not meet across. The arithmetic then lands the cursor where nothing is
+/// drawn, and it disappears until the mouse is moved again.
 ///
-/// Clamping to the layout slides the warp along the edge of the output the
-/// pointer is on instead, so a warp always leaves the cursor somewhere the
-/// user can see and click. It deliberately reuses [`crate::cursor::clamp`],
-/// the same rule ordinary motion obeys: if the two disagreed about where the
-/// desk ends, an edge would produce one position under the mouse and another
-/// under a warp.
+/// Clamping to the layout slides the point along the edge of the output the
+/// pointer is on instead, so the cursor is always left somewhere the user can
+/// see and click. It deliberately reuses [`crate::cursor::clamp`], the same
+/// rule ordinary motion obeys: if the two disagreed about where the desk ends,
+/// an edge would produce one position under the mouse and another under a
+/// client-named point.
+///
+/// Every path that writes a client-supplied point into the seat goes through
+/// here — [`clamp_warp`] for `wp-pointer-warp-v1`, and the cursor-position hint
+/// handlers for `zwp-pointer-constraints-v1`. A hint that is bounds-checked
+/// against its surface is not thereby on the desk, and a cursor parked in an
+/// overhang also mis-anchors the next motion's clamp, which reads where the
+/// pointer started from.
+///
+/// Takes an iterator rather than a slice: the hint path runs once per mouse
+/// delta while an X11 game holds the pointer, and collecting the geometries
+/// would be a heap allocation per event.
 ///
 /// No outputs — a headless or nested run before the first output is mapped —
 /// leaves the target alone, because there is no desk to clamp to.
+pub fn clamp_desk<I>(
+    outputs: I,
+    from: Point<f64, Logical>,
+    to: Point<f64, Logical>,
+) -> Point<f64, Logical>
+where
+    I: Iterator<Item = Rectangle<i32, Logical>>,
+{
+    crate::cursor::clamp(outputs, from, to)
+}
+
+/// [`clamp_desk`] for a client warp (`wp-pointer-warp-v1`), over a slice.
 pub fn clamp_warp(
     outputs: &[Rectangle<i32, Logical>],
     from: Point<f64, Logical>,
     to: Point<f64, Logical>,
 ) -> Point<f64, Logical> {
-    crate::cursor::clamp(outputs.iter().copied(), from, to)
+    clamp_desk(outputs.iter().copied(), from, to)
 }
 
 fn contains(rect: Rectangle<i32, Logical>, at: Point<f64, Logical>) -> bool {

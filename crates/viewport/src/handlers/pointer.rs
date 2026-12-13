@@ -126,7 +126,7 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Viewpo
 }
 
 impl ViewportState {
-    /// Where a surface-local cursor hint lands in the layout.
+    /// Where a surface-local cursor hint lands in the layout, on the desk.
     ///
     /// The hint is anchored at the surface root — the placement minus the
     /// content offset, the same `render_location()` formula `Space`
@@ -136,10 +136,19 @@ impl ViewportState {
     /// that is within the surface, and anchoring there plants the cursor
     /// right and down of the warp target by exactly the margin. Every
     /// capture end then hands the game that error as camera motion.
+    ///
+    /// Bounds-checked against the surface is not the same as on the desk, so
+    /// the landing point is then clamped like every other client-named point
+    /// (see [`crate::pointer::clamp_desk`]): a hint in the overhang of a
+    /// window hung past an edge, or in a seam between monitors, would
+    /// otherwise park the cursor where nothing is drawn until the mouse moved
+    /// again — and the next motion clamps from that off-desk start, so it
+    /// slides onto the wrong edge too.
     fn hint_target(
         &self,
         surface: &WlSurface,
         hint: smithay::utils::Point<f64, smithay::utils::Logical>,
+        from: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) -> Option<smithay::utils::Point<f64, smithay::utils::Logical>> {
         use smithay::wayland::seat::WaylandFocus as _;
 
@@ -204,7 +213,21 @@ impl ViewportState {
             .filter(|scale| scale.is_finite() && *scale > 0.0)
             .unwrap_or(1.0);
         let layout_pos = render_location + popup_offset.to_f64() + sub_offset.to_f64() + hint;
-        Some(scale_hint_about(window_origin, layout_pos, scale))
+        let at = scale_hint_about(window_origin, layout_pos, scale);
+        // The hint is inside the surface, but the surface is not obliged to be
+        // entirely on a screen: half a window dragged past an edge keeps its
+        // overhang, and a multi-monitor desk can have seams its monitors do
+        // not meet across. Clamping to the layout slides the hint along the
+        // edge of the output the pointer is on rather than parking the cursor
+        // in a band where nothing is drawn — which would also mis-anchor the
+        // next motion's clamp, since that reads where the pointer started.
+        Some(crate::pointer::clamp_desk(
+            self.space
+                .outputs()
+                .filter_map(|output| self.space.output_geometry(output)),
+            from,
+            at,
+        ))
     }
 
     /// Re-pin the compositor's cursor to a surface's hint, silently.
@@ -228,7 +251,7 @@ impl ViewportState {
         }) else {
             return;
         };
-        let Some(at) = self.hint_target(surface, location) else {
+        let Some(at) = self.hint_target(surface, location, pointer.current_location()) else {
             return;
         };
         pointer.set_location(at);
@@ -263,7 +286,7 @@ impl ViewportState {
         // cursor — measured (+31.4, +11.2) per capture in a live CS2 log,
         // always right and down of the recenter target, credited by the
         // game's event-driven aim exactly once per shot.
-        let Some(at) = self.hint_target(surface, location) else {
+        let Some(at) = self.hint_target(surface, location, pointer.current_location()) else {
             return;
         };
         pointer.set_location(at);
@@ -532,6 +555,51 @@ mod warp_tests {
             crate::pointer::clamp_warp(&outputs, Point::from((1600.0, 300.0)), to),
             Point::from((1919.0, 300.0)),
             "the warp slides back onto the monitor it came from"
+        );
+    }
+
+    /// A cursor-position hint is bounds-checked against its own surface, not
+    /// against the desk: a window hung past an edge keeps its overhang, so a
+    /// hint inside the surface can name a point on no output. `hint_target`
+    /// lands the hint (`scale_hint_about`) and then clamps it with the rule
+    /// ordinary motion and client warps obey, so the cursor does not come to
+    /// rest where nothing is drawn — and the next motion, which clamps from
+    /// where the pointer started, is not mis-anchored off-desk either.
+    #[test]
+    fn a_hint_that_lands_off_the_desk_is_clamped_onto_it() {
+        // Two monitors 10px apart: x 1920..1930 is on no screen. A window at
+        // x=1500, 800 wide overhangs the first monitor, and the hint's
+        // surface-local (425, 300) is layout (1925, 300) — inside the
+        // surface, inside no output.
+        let outputs = [
+            Rectangle::new((0, 0).into(), (1920, 1080).into()),
+            Rectangle::new((1930, 0).into(), (1920, 1080).into()),
+        ];
+        let at = scale_hint_about(
+            Point::from((1500.0, 0.0)),
+            Point::from((1500.0, 0.0)) + Point::from((425.0, 300.0)),
+            1.0,
+        );
+        assert_eq!(at, Point::from((1925.0, 300.0)));
+        assert_eq!(
+            crate::pointer::clamp_desk(outputs.iter().copied(), Point::from((1600.0, 300.0)), at),
+            Point::from((1919.0, 300.0)),
+            "the hint slides back onto the monitor the pointer was on"
+        );
+        // A hint that already names a point on the desk is left exactly where
+        // it is: clamping is the fallback, not a shift of every hint.
+        let on_desk = scale_hint_about(
+            Point::from((1500.0, 0.0)),
+            Point::from((1500.0, 0.0)) + Point::from((100.0, 300.0)),
+            1.0,
+        );
+        assert_eq!(
+            crate::pointer::clamp_desk(
+                outputs.iter().copied(),
+                Point::from((1600.0, 300.0)),
+                on_desk
+            ),
+            on_desk
         );
     }
 }
