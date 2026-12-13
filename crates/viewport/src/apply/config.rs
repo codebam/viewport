@@ -1224,6 +1224,7 @@ pub(super) fn apply_config(
             sound_file,
             sound_name,
             history,
+            dnd,
         } => {
             // Nothing to validate beyond the type — sound that resolves to
             // nothing is silence, which is what absence already means —
@@ -1244,10 +1245,14 @@ pub(super) fn apply_config(
             set_opt(&mut current.sound_file, sound_file, &mut changed);
             set_opt(&mut current.sound_name, sound_name, &mut changed);
             set_opt(&mut current.history, history, &mut changed);
+            set_opt(&mut current.dnd, dnd, &mut changed);
             if changed {
                 // The sound player and the history are re-read off the
                 // merged copy, so lowering the history drops the oldest
-                // entries there and then, as a reload does.
+                // entries there and then, as a reload does. `dnd` is the
+                // shell's to draw — the re-sent `config` is what carries it
+                // there, and `settings_touched` is what makes `config.save`
+                // write it down.
                 let current = state.config.notifications.clone().unwrap_or_default();
                 state.apply_notifications_config(
                     current.sound_file.as_deref(),

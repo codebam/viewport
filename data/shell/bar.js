@@ -420,6 +420,9 @@ function renderBarModules(name) {
      opened at least once: nothing talks to NetworkManager before that, so
      until then there is nothing truthful to say. */
   setModuleTitle(m.net, networkTitle());
+  /* Not a status sample: nothing in `lastStatus` moves when the chord is
+     pressed, so the toggle is drawn from its own state. */
+  updateDndToggle(m.dnd);
   syncTray(output);
   renderBarWidgets(output);
 }
@@ -444,6 +447,69 @@ function networkTitle() {
   if (networkState.ssid) return `network — ${networkState.ssid}`;
   if (networkState.wired) return 'network — wired';
   return 'network — not connected';
+}
+
+/* ------------------------------------------------------------------------
+ * Do not disturb
+ * --------------------------------------------------------------------- */
+
+/* The bar's half of the toggle: the glyph, its state and its input. The state
+ * itself is notifications.js's (see setNotificationDnd there), because that is
+ * the file that knows what a suppressed popup means. This draws it and asks
+ * for the change; it never decides one.
+ *
+ * A button on the bar rather than only the chord, because the chord is the
+ * wrong shape for this: `Mod4+Shift+i` is how somebody already at the keyboard
+ * goes quiet, and a switch that is on needs to be visible while it is on —
+ * otherwise the desktop is silent and there is nothing on screen saying why. */
+const DND_OFF_GLYPH = '󰂚';
+const DND_ON_GLYPH = '󰂛';
+
+/* Bound once per element. The elements outlive the state — a status sample
+ * updates them in place — so a listener rebound per render would be a leak for
+ * no gain. */
+function wireDndToggle(el) {
+  if (!el || el._dndWired) return;
+  el._dndWired = true;
+  /* The same shape the tray's own buttons use: a click that is this toggle
+     stops at it, so the document's close-everything listener does not treat
+     the press as a click that missed a picker. */
+  el.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    toggleNotificationDnd();
+  });
+}
+
+/* Guarded like every other write in this file: this runs on every status
+ * sample, and assigning a glyph the element already has is a repaint of the
+ * whole desktop. `aria-pressed` and the label change with it, so the state is
+ * readable without seeing the colour or the glyph. */
+function updateDndToggle(el) {
+  if (!el) return;
+  const on = notificationDndManual;
+  const glyph = on ? DND_ON_GLYPH : DND_OFF_GLYPH;
+  if (el.textContent !== glyph) el.textContent = glyph;
+  if (el.classList.contains('active') !== on) el.classList.toggle('active', on);
+  /* A `bar_items` override builds a plain span where the shipped markup has a
+     button; the attributes make the two the same thing to a reader. */
+  if (el.getAttribute?.('role') !== 'button') el.setAttribute?.('role', 'button');
+  if (el.getAttribute?.('tabindex') !== '0') el.setAttribute?.('tabindex', '0');
+  const pressed = on ? 'true' : 'false';
+  if (el.getAttribute?.('aria-pressed') !== pressed) {
+    el.setAttribute?.('aria-pressed', pressed);
+  }
+  const label = on ? 'Do not disturb, on' : 'Do not disturb, off';
+  if (el.getAttribute?.('aria-label') !== label) {
+    el.setAttribute?.('aria-label', label);
+  }
+  if (el.title !== label) el.title = label;
+}
+
+/* Every bar that is showing one. Called when the state changes and from the
+ * module pass, so a bar revealed after a change (its modules are skipped while
+ * hidden) still draws the state it is in. */
+function renderDndToggles() {
+  for (const output of outputs.values()) updateDndToggle(output.modules?.dnd);
 }
 
 /* ------------------------------------------------------------------------
@@ -1126,6 +1192,7 @@ function widgetTitle(w, ctx) {
 function moduleTitle(name) {
   switch (name) {
     case 'tray': return '';
+    case 'dnd': return 'do not disturb';
     case 'clock': return 'calendar';
     case 'net': return 'network';
     case 'disk': return 'free on /';
@@ -1341,6 +1408,7 @@ function syncBarRight(output) {
       /* The default module refs come back from the markup; see outputs.js. */
       output.modules = {
         tray: container.querySelector('.tray'),
+        dnd: container.querySelector('.dnd'),
         clock: container.querySelector('.clock'),
         cpu: container.querySelector('.cpu'),
         memory: container.querySelector('.memory'),
@@ -1351,6 +1419,10 @@ function syncBarRight(output) {
       output.modeEl = container.querySelector('.mode');
     }
     syncBarWidgets(output);
+    /* The shipped toggle is a button in the markup, so its click is bound
+       here rather than by wireWidget — which only ever sees elements this file
+       created. Guarded per element inside. */
+    wireDndToggle(container.querySelector('.dnd'));
     return;
   }
 
@@ -1402,6 +1474,9 @@ function syncBarRight(output) {
       /* An element reused from a custom widget drops it before becoming a
          module. */
       clearCustomWidget(el);
+      /* The do-not-disturb override row is the same toggle as the shipped
+         one, in a plain span; wireDndToggle is what makes it press. */
+      if (item === 'dnd') wireDndToggle(el);
       const title = moduleTitle(item);
       if (el.title !== title) el.title = title;
     } else {

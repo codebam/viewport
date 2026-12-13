@@ -1070,6 +1070,9 @@ pub fn apply(into: &mut crate::config::File, overlay: &Overlay) {
         if let Some(value) = notifications.history {
             into.notifications.history = Some(value);
         }
+        if let Some(value) = notifications.dnd {
+            into.notifications.dnd = Some(value);
+        }
     }
     if let Some(magnify) = overlay.magnify.as_ref() {
         into.magnify.step = Some(magnify.step);
@@ -1311,6 +1314,7 @@ mod tests {
                 sound_file: Some("/sounds/notify.ogg".to_owned()),
                 sound_name: Some("message-new-instant".to_owned()),
                 history: Some(20),
+                dnd: Some(true),
             }),
             magnify: Some(viewport_ipc::event::Magnify {
                 step: 0.25,
@@ -1435,6 +1439,7 @@ mod tests {
             Some("message-new-instant")
         );
         assert_eq!(file.notifications.history, Some(20));
+        assert_eq!(file.notifications.dnd, Some(true));
         assert_eq!(file.magnify.step, Some(0.25));
         assert_eq!(file.magnify.max, Some(6.0));
 
