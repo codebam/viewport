@@ -22,6 +22,14 @@
 // atomic commit, tested before it is kept — a display that refuses must be
 // left showing what it was showing rather than going dark while someone works
 // out why.
+//
+// What this file will not do is guess. The frame it sends is built from the
+// struct layout and then read back through the same layout, and a frame that
+// does not read back as the one meant to be sent — an undefined curve code, a
+// metadata type the kernel does not define, a luminance range that runs
+// backwards — is refused rather than committed. A display handed a frame
+// nothing defines shows whatever it likes, which is black, and nothing in the
+// log says why; staying in SDR is the failure a person can see and switch off.
 
 use smithay::reexports::drm::control::{connector, property, Device as ControlDevice};
 
@@ -72,34 +80,284 @@ struct HdrOutputMetadata {
     hdmi_metadata_type1: HdrMetadataInfoframe,
 }
 
-/// SMPTE ST 2084, the PQ curve.
-const EOTF_ST2084: u8 = 2;
+/// The size of the metadata structure exactly as the kernel reads it.
+const FRAME_BYTES: usize = std::mem::size_of::<HdrOutputMetadata>();
 
-/// The metadata the display is handed when HDR is on, as the kernel reads it.
+/// The `min_display_mastering_luminance` field counts ten-thousandths of a
+/// cd/m²: 0xFFFF is 6.5535 cd/m², and nothing darker can be stated in it.
 ///
-/// Written out byte by byte rather than by pointing at the struct above. The
-/// struct has two bytes of trailing padding — 30 bytes of fields rounded up to
-/// 32 by the outer u32's alignment — and padding is uninitialised memory that
-/// Rust makes no promise about. Copying it into a blob hands the kernel two
-/// bytes of whatever was on the stack, and reading it back is undefined
-/// behaviour proper: the layout test did exactly that, and once the optimiser
-/// could see across it the test process died on an illegal instruction rather
-/// than failing.
+/// The other three luminance fields count whole cd/m² and need no scaling.
+const MIN_LUMINANCE_UNITS_PER_CDM2: f32 = 10_000.0;
+
+/// The transfer functions a static metadata descriptor may name, CTA-861-G
+/// table 30.
 ///
-/// Little-endian throughout, which is what `drm_mode.h` means by these types:
-/// the kernel copies the bytes into the infoframe unchanged.
-fn hdr_metadata_bytes() -> [u8; std::mem::size_of::<HdrOutputMetadata>()] {
-    let mut bytes = [0u8; std::mem::size_of::<HdrOutputMetadata>()];
-    // metadata_type is the leading u32 and stays zero: the only type the
-    // kernel defines. Then the infoframe, at the offset that u32 leaves it.
-    let infoframe = std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1);
-    bytes[infoframe] = EOTF_ST2084;
-    // The byte after it is the static metadata descriptor, type 1, which is
-    // zero. Everything past that is the mastering display's primaries, white
-    // point and luminances — left zero, meaning unset, so the display's own
-    // capabilities are used rather than numbers this compositor would be
-    // inventing.
-    bytes
+/// Four codes, and nothing above them. A display handed a reserved code has no
+/// defined picture for it, and no driver on the way refuses one: the byte is
+/// copied into the infoframe and lands on the panel. That is the black screen
+/// this list exists to keep off a monitor, and the reason a code is validated
+/// rather than trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eotf {
+    /// 0: traditional gamma, the SDR curve.
+    TraditionalSdr,
+    /// 1: traditional gamma, HDR.
+    TraditionalHdr,
+    /// 2: SMPTE ST 2084, the PQ curve.
+    Pq,
+    /// 3: hybrid log-gamma.
+    Hlg,
+}
+
+impl Eotf {
+    /// Every code the descriptor is defined to carry, in wire order.
+    const ALL: [Self; 4] = [
+        Self::TraditionalSdr,
+        Self::TraditionalHdr,
+        Self::Pq,
+        Self::Hlg,
+    ];
+
+    /// The byte this curve occupies in the descriptor.
+    const fn code(self) -> u8 {
+        match self {
+            Self::TraditionalSdr => 0,
+            Self::TraditionalHdr => 1,
+            Self::Pq => 2,
+            Self::Hlg => 3,
+        }
+    }
+
+    /// The curve a code names, or `None` for the reserved ones.
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|eotf| eotf.code() == code)
+    }
+}
+
+/// A luminance in cd/m² as the 16-bit field that carries it, at `scale` units
+/// per cd/m².
+///
+/// Clamped at both ends rather than rejected: zero means unset, and a negative
+/// luminance has no meaning in any of these fields, so both are sent as unset
+/// instead of wrapping round to a number near the top of the field. Rounding is
+/// to nearest, so a value under half a unit does not read as one. A NaN has no
+/// reading a display can act on at all, and is sent as unset.
+fn encode_luminance(value: f32, units_per_cdm2: f32) -> u16 {
+    if value.is_nan() {
+        return 0;
+    }
+    (value * units_per_cdm2)
+        .clamp(0.0, f32::from(u16::MAX))
+        .round() as u16
+}
+
+/// Whether a mastering display's luminance range can be sent as it stands, in
+/// cd/m².
+///
+/// Zero or less is unset, which is what this compositor sends: no range is
+/// claimed and the display's own numbers are used. A frame naming both ends must
+/// not claim its brightest point is darker than its darkest — a range with no
+/// picture in it — and swapping the two would answer it with a frame the display
+/// is free to read however it likes.
+fn luminance_range_is_sane(min_cdm2: f32, max_cdm2: f32) -> bool {
+    if min_cdm2 <= 0.0 || max_cdm2 <= 0.0 {
+        return true;
+    }
+    min_cdm2 <= max_cdm2
+}
+
+/// One little-endian 16-bit field of the infoframe.
+///
+/// `drm_mode.h` means these types to be read as host values on the wire the
+/// kernel copies them out on, and everything here is little-endian for the same
+/// reason the kernel's own constants are: the bytes are handed on unchanged.
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+/// The static metadata an HDR infoframe carries, in the units a person would
+/// state it in rather than the ones the kernel reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metadata {
+    /// The curve the stream is encoded with.
+    eotf: Eotf,
+    /// The darkest the mastering display goes, in cd/m². Zero: unset.
+    min_luminance: f32,
+    /// The brightest the mastering display goes, in cd/m². Zero: unset.
+    max_luminance: f32,
+    /// The brightest single pixel in the content, in cd/m². Zero: unset.
+    max_cll: f32,
+    /// The brightest frame average in the content, in cd/m². Zero: unset.
+    max_fall: f32,
+}
+
+impl Metadata {
+    /// The bytes the kernel reads for this frame, or `None` when the frame
+    /// describes a range that runs backwards and cannot be sent.
+    ///
+    /// Written field by field into a zeroed buffer rather than by pointing at
+    /// the struct above. The struct has two bytes of trailing padding — 30
+    /// bytes of fields rounded up to 32 by the outer u32's alignment — and
+    /// padding is uninitialised memory that Rust makes no promise about.
+    /// Copying it into a blob hands the kernel two bytes of whatever was on the
+    /// stack, and reading it back is undefined behaviour proper: the layout test
+    /// did exactly that, and once the optimiser could see across it the test
+    /// process died on an illegal instruction rather than failing.
+    ///
+    /// Everything not written is left zero: the descriptor type that follows
+    /// the curve, and the primaries, white point and luminances that a frame
+    /// naming no range leaves unset.
+    fn encode(&self) -> Option<[u8; FRAME_BYTES]> {
+        // Refused before the fields clamp anything. A floor past the top of its
+        // field clamps down to 6.5535 cd/m², which would hide a backwards range
+        // behind a frame nobody asked for.
+        if !luminance_range_is_sane(self.min_luminance, self.max_luminance) {
+            return None;
+        }
+
+        let max = encode_luminance(self.max_luminance, 1.0);
+        let min = encode_luminance(self.min_luminance, MIN_LUMINANCE_UNITS_PER_CDM2);
+        // And the same question again on what the two fields will carry:
+        // rounding goes to nearest in ten-thousandths for one end and in whole
+        // cd/m² for the other, so it is not order-preserving to the bit.
+        if !luminance_range_is_sane(
+            f32::from(min) / MIN_LUMINANCE_UNITS_PER_CDM2,
+            f32::from(max),
+        ) {
+            return None;
+        }
+
+        let base = std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1);
+        let field = |offset: usize| base + offset;
+
+        let mut bytes = [0u8; FRAME_BYTES];
+        bytes[field(std::mem::offset_of!(HdrMetadataInfoframe, eotf))] = self.eotf.code();
+        put_u16(
+            &mut bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                max_display_mastering_luminance
+            )),
+            max,
+        );
+        put_u16(
+            &mut bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                min_display_mastering_luminance
+            )),
+            min,
+        );
+        put_u16(
+            &mut bytes,
+            field(std::mem::offset_of!(HdrMetadataInfoframe, max_cll)),
+            encode_luminance(self.max_cll, 1.0),
+        );
+        put_u16(
+            &mut bytes,
+            field(std::mem::offset_of!(HdrMetadataInfoframe, max_fall)),
+            encode_luminance(self.max_fall, 1.0),
+        );
+        Some(bytes)
+    }
+
+    /// The frame these bytes state, or `None` when they do not state one.
+    ///
+    /// Five ways to fail, and each is a frame the display would have to read by
+    /// its own rules: the wrong size, a metadata type the kernel does not define
+    /// (either the outer one or the static descriptor after it), a transfer
+    /// function code nothing defines, and a luminance range that runs backwards.
+    /// `None` is what keeps such a frame off a panel; the alternative is a
+    /// monitor showing black with nothing anywhere to say why.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != FRAME_BYTES {
+            return None;
+        }
+        // The outer type is the leading u32, and zero is the only one the kernel
+        // defines.
+        if u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0 {
+            return None;
+        }
+
+        let base = std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1);
+        let field = |offset: usize| base + offset;
+
+        // Static metadata descriptor type 1, whose id is zero.
+        if bytes[field(std::mem::offset_of!(HdrMetadataInfoframe, metadata_type))] != 0 {
+            return None;
+        }
+        let eotf = Eotf::from_code(bytes[field(std::mem::offset_of!(HdrMetadataInfoframe, eotf))])?;
+
+        let max = read_u16(
+            bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                max_display_mastering_luminance
+            )),
+        );
+        let min = read_u16(
+            bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                min_display_mastering_luminance
+            )),
+        );
+        let max = f32::from(max);
+        let min = f32::from(min) / MIN_LUMINANCE_UNITS_PER_CDM2;
+        if !luminance_range_is_sane(min, max) {
+            return None;
+        }
+
+        Some(Self {
+            eotf,
+            max_luminance: max,
+            min_luminance: min,
+            max_cll: f32::from(read_u16(
+                bytes,
+                field(std::mem::offset_of!(HdrMetadataInfoframe, max_cll)),
+            )),
+            max_fall: f32::from(read_u16(
+                bytes,
+                field(std::mem::offset_of!(HdrMetadataInfoframe, max_fall)),
+            )),
+        })
+    }
+}
+
+/// The frame this compositor sends when it switches a display into HDR: the PQ
+/// curve, and nothing invented about the panel.
+///
+/// The primaries, white point and luminances stay unset — zero — so the display
+/// uses its own capabilities rather than numbers read from an EDID this
+/// compositor does not parse. That is also why a range that runs backwards
+/// cannot arise from here: there is no range.
+fn own_metadata() -> Metadata {
+    Metadata {
+        eotf: Eotf::Pq,
+        min_luminance: 0.0,
+        max_luminance: 0.0,
+        max_cll: 0.0,
+        max_fall: 0.0,
+    }
+}
+
+/// The metadata the display is handed when HDR is on, as the kernel reads it, or
+/// `None` when the frame this file means to send does not survive its own
+/// validation.
+///
+/// Read back before it is trusted. The writer and the reader are both written
+/// against the kernel's struct by hand, because the field offsets are the
+/// interface, and a writer that has drifted from the reader hands the display a
+/// frame nobody defined — a black screen with nothing in the log to say why.
+/// Thirty-two bytes per switch is not a price worth thinking about.
+fn hdr_metadata_bytes() -> Option<[u8; FRAME_BYTES]> {
+    let frame = own_metadata();
+    let bytes = frame.encode()?;
+    (Metadata::decode(&bytes)? == frame).then_some(bytes)
 }
 
 /// A connector property by name, with its current value.
@@ -166,30 +424,57 @@ pub fn capable(device: &impl ControlDevice, connector: connector::Handle) -> boo
     enum_value(device, handle, "BT2020_RGB").is_some()
 }
 
+/// The colorspace to name and the frame to send for a request to be in or out
+/// of HDR.
+///
+/// A request to enter HDR for which no frame can be stated falls back to the
+/// SDR pair — the `Default` colorspace and no metadata — rather than being
+/// committed as HDR with a curve nothing defines, which is a black screen with
+/// no error anywhere. Cut out of the commit so the fallback can be pinned
+/// without a display.
+fn request(
+    enabled: bool,
+    frame: Option<[u8; FRAME_BYTES]>,
+) -> (&'static str, Option<[u8; FRAME_BYTES]>) {
+    match frame {
+        Some(bytes) if enabled => ("BT2020_RGB", Some(bytes)),
+        _ => ("Default", None),
+    }
+}
+
+/// What `properties` hands back: the property handles, the values that go with
+/// them — the metadata slot still zero, for the caller's blob — and the frame to
+/// place in that blob, or `None` to leave it cleared.
+type Request = (
+    Vec<property::Handle>,
+    Vec<property::RawValue>,
+    Option<[u8; FRAME_BYTES]>,
+);
+
 /// What to commit for an HDR change, or `None` if this connector cannot.
 ///
 /// Returns the property handles and values rather than committing, so the
 /// caller can put them in the same atomic commit as everything else — and so
-/// this is testable without a display.
+/// this is testable without a display. The frame that belongs in the metadata
+/// slot comes back with them: the caller creates the blob for it, or leaves the
+/// slot cleared when there is no frame.
 pub fn properties(
     device: &impl ControlDevice,
     connector: connector::Handle,
     enabled: bool,
-) -> Option<(Vec<property::Handle>, Vec<property::RawValue>, bool)> {
+) -> Option<Request> {
     let (colorspace, _, _) = find_property(device, connector, "Colorspace")?;
     let (metadata, _, _) = find_property(device, connector, "HDR_OUTPUT_METADATA")?;
 
     // Leaving HDR names the default rather than sRGB: that hands the output
     // back to whatever its default is, which is not necessarily sRGB and is
-    // not this compositor's to decide (`src/hdr.c:124`).
-    let want = if enabled { "BT2020_RGB" } else { "Default" };
+    // not this compositor's to decide (`src/hdr.c:124`). It needs no frame
+    // either — the metadata slot is cleared — so none is built.
+    let frame = if enabled { hdr_metadata_bytes() } else { None };
+    let (want, frame) = request(enabled, frame);
     let colorspace_value = enum_value(device, colorspace, want)?;
 
-    Some((
-        vec![colorspace, metadata],
-        vec![colorspace_value, 0],
-        enabled,
-    ))
+    Some((vec![colorspace, metadata], vec![colorspace_value, 0], frame))
 }
 
 /// Switch a connector into or out of HDR.
@@ -205,20 +490,30 @@ pub fn set(
     use smithay::reexports::drm::control::atomic::AtomicModeReq;
     use smithay::reexports::drm::control::AtomicCommitFlags;
 
-    let Some((handles, values, wants_blob)) = properties(device, connector, enabled) else {
+    let Some((handles, values, frame)) = properties(device, connector, enabled) else {
         anyhow::bail!("this display has no Colorspace or HDR_OUTPUT_METADATA property");
     };
 
+    // A request to enter HDR that came back with no frame to send would commit
+    // the SDR pair and report success, and the caller records the output as HDR
+    // on the strength of that — a screen in SDR that every client is then told
+    // is HDR. Refuse instead: the display is left showing what it was showing,
+    // which is the only thing "falls back to SDR" can mean here.
+    if enabled && frame.is_none() {
+        anyhow::bail!(
+            "the HDR metadata frame this compositor sends does not read back as the frame it \
+             means to send, so the output stays in SDR"
+        );
+    }
+
     // Zero clears the metadata, which is what leaving HDR wants.
-    let blob = if wants_blob {
-        let metadata = hdr_metadata_bytes();
-        match device.create_property_blob(&metadata) {
+    let blob = match frame {
+        Some(bytes) => match device.create_property_blob(&bytes) {
             Ok(property::Value::Blob(id)) => Some(id),
             Ok(_) => anyhow::bail!("the kernel returned something that is not a blob"),
             Err(e) => anyhow::bail!("creating the HDR metadata blob: {e}"),
-        }
-    } else {
-        None
+        },
+        None => None,
     };
 
     let mut request = AtomicModeReq::new();
@@ -248,6 +543,41 @@ pub fn set(
 mod tests {
     use super::*;
 
+    /// Where the infoframe starts inside the blob, and where a field sits
+    /// inside the infoframe. Named once so the tests below read as offsets
+    /// rather than as bare numbers.
+    fn field(offset: usize) -> usize {
+        std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1) + offset
+    }
+
+    fn eotf_at(bytes: &[u8]) -> u8 {
+        bytes[field(std::mem::offset_of!(HdrMetadataInfoframe, eotf))]
+    }
+
+    fn descriptor_at(bytes: &[u8]) -> u8 {
+        bytes[field(std::mem::offset_of!(HdrMetadataInfoframe, metadata_type))]
+    }
+
+    fn max_luminance_at(bytes: &[u8]) -> u16 {
+        read_u16(
+            bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                max_display_mastering_luminance
+            )),
+        )
+    }
+
+    fn min_luminance_at(bytes: &[u8]) -> u16 {
+        read_u16(
+            bytes,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                min_display_mastering_luminance
+            )),
+        )
+    }
+
     #[test]
     fn the_metadata_blob_is_the_size_the_kernel_expects() {
         // The kernel reads these bytes directly. A struct that is the wrong
@@ -259,21 +589,216 @@ mod tests {
         // fields — 30, rounded to 32 by the u32's alignment.
         assert_eq!(std::mem::size_of::<HdrMetadataInfoframe>(), 26);
         assert_eq!(std::mem::size_of::<HdrOutputMetadata>(), 32);
+        assert_eq!(FRAME_BYTES, 32);
     }
 
     #[test]
     fn the_blob_asks_for_pq_and_leaves_the_rest_unset() {
-        let bytes = hdr_metadata_bytes();
-        assert_eq!(bytes.len(), 32);
+        let bytes = hdr_metadata_bytes().expect("the frame this file sends reads back");
+        assert_eq!(bytes.len(), FRAME_BYTES);
         // metadata_type is the first u32 and must be zero: it is the only type
         // the kernel defines.
         assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
-        // Then eotf, which is 2 for ST 2084.
-        assert_eq!(bytes[4], EOTF_ST2084);
-        // Static metadata type 1.
-        assert_eq!(bytes[5], 0);
+        // Then eotf, which is 2 for ST 2084, and the static metadata
+        // descriptor type, which is 0.
+        assert_eq!(eotf_at(&bytes), 2);
+        assert_eq!(eotf_at(&bytes), Eotf::Pq.code());
+        assert_eq!(descriptor_at(&bytes), 0);
         // Everything after is the mastering display's own numbers, left unset
         // so the display's capabilities are used rather than invented ones.
-        assert!(bytes[6..].iter().all(|b| *b == 0), "luminance was invented");
+        assert!(
+            bytes[field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                display_primaries
+            ))..]
+                .iter()
+                .all(|b| *b == 0),
+            "luminance was invented"
+        );
+    }
+
+    #[test]
+    fn every_advertised_transfer_function_round_trips() {
+        // The descriptor's `eotf` field is CTA-861-G table 30: four codes, and
+        // everything above them reserved. A code the writer names has to be a
+        // code the reader names back, or a frame this file sends is a frame it
+        // would refuse — and one it would not, which is worse, because the
+        // panel then reads a curve nothing defines.
+        assert_eq!(Eotf::ALL.map(Eotf::code), [0, 1, 2, 3]);
+        for eotf in Eotf::ALL {
+            assert_eq!(Eotf::from_code(eotf.code()), Some(eotf), "{eotf:?}");
+        }
+        // Reserved codes are not curves, and none of them may be believed.
+        for code in [4u8, 5, 0x7f, 0xfe, 0xff] {
+            assert_eq!(Eotf::from_code(code), None, "code {code} is not a curve");
+        }
+    }
+
+    #[test]
+    fn malformed_metadata_is_refused_rather_than_sent() {
+        // Every way the bytes can stop stating a frame, which is the whole of
+        // what keeps one off a panel: the display has no fallback of its own
+        // for a curve or a descriptor it does not know.
+        let good = hdr_metadata_bytes().expect("the frame this file sends reads back");
+        assert!(Metadata::decode(&good).is_some());
+
+        // A blob of the wrong size is refused by the kernel, so a frame of the
+        // wrong size is not one this file should be building at all.
+        assert_eq!(
+            Metadata::decode(&good[..FRAME_BYTES - 1]),
+            None,
+            "a byte short"
+        );
+        let mut longer = good.to_vec();
+        longer.push(0);
+        assert_eq!(Metadata::decode(&longer), None, "a byte long");
+
+        // An outer metadata type the kernel does not define is the kernel's
+        // own refusal, and the inner descriptor id is the display's.
+        let mut typed = good;
+        typed[0] = 1;
+        assert_eq!(Metadata::decode(&typed), None, "an unknown metadata type");
+
+        let mut described = good;
+        described[field(std::mem::offset_of!(HdrMetadataInfoframe, metadata_type))] = 1;
+        assert_eq!(
+            Metadata::decode(&described),
+            None,
+            "an unknown descriptor id"
+        );
+
+        // A reserved curve code.
+        let mut curved = good;
+        curved[field(std::mem::offset_of!(HdrMetadataInfoframe, eotf))] = 4;
+        assert_eq!(Metadata::decode(&curved), None, "a reserved curve code");
+
+        // A range that runs backwards, which is a picture with no range in it.
+        // The ceiling is coded in whole cd/m², so an inverted pair has to fit
+        // under the floor's own top of 6.5535 cd/m² — 4 cd/m² over a 5 cd/m²
+        // floor.
+        let mut inverted = good;
+        put_u16(
+            &mut inverted,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                max_display_mastering_luminance
+            )),
+            4,
+        );
+        put_u16(
+            &mut inverted,
+            field(std::mem::offset_of!(
+                HdrMetadataInfoframe,
+                min_display_mastering_luminance
+            )),
+            50_000,
+        );
+        assert_eq!(Metadata::decode(&inverted), None, "an inverted range");
+    }
+
+    #[test]
+    fn the_frame_this_file_sends_is_the_frame_it_means_to_send() {
+        let frame = Metadata::decode(&hdr_metadata_bytes().expect("it reads back"))
+            .expect("the frame decodes");
+        assert_eq!(frame, own_metadata());
+        assert_eq!(frame.eotf, Eotf::Pq);
+        assert_eq!(frame.min_luminance, 0.0);
+        assert_eq!(frame.max_luminance, 0.0);
+    }
+
+    #[test]
+    fn luminance_clamps_at_both_ends() {
+        // Nothing darker than zero can be stated, and a negative luminance is
+        // sent as unset rather than wrapped round to a number near the top.
+        assert_eq!(encode_luminance(-1.0, 1.0), 0);
+        assert_eq!(
+            encode_luminance(-0.5, MIN_LUMINANCE_UNITS_PER_CDM2),
+            0,
+            "a negative minimum"
+        );
+        assert_eq!(encode_luminance(0.0, 1.0), 0);
+        // The field's own top, and everything past it.
+        assert_eq!(encode_luminance(65_535.0, 1.0), u16::MAX);
+        assert_eq!(encode_luminance(70_000.0, 1.0), u16::MAX);
+        assert_eq!(encode_luminance(f32::INFINITY, 1.0), u16::MAX);
+        assert_eq!(encode_luminance(f32::NEG_INFINITY, 1.0), 0);
+        // A NaN has no reading a display can act on, so it is sent as unset.
+        assert_eq!(encode_luminance(f32::NAN, 1.0), 0);
+        // The minimum rides in ten-thousandths of a cd/m², so its top is
+        // 6.5535 cd/m² and anything brighter clamps onto the same value.
+        assert_eq!(encode_luminance(0.5, MIN_LUMINANCE_UNITS_PER_CDM2), 5_000);
+        assert_eq!(
+            encode_luminance(6.56, MIN_LUMINANCE_UNITS_PER_CDM2),
+            u16::MAX
+        );
+        assert_eq!(
+            encode_luminance(100.0, MIN_LUMINANCE_UNITS_PER_CDM2),
+            u16::MAX
+        );
+        // Rounding is to nearest, so a value under half a unit is not one.
+        assert_eq!(encode_luminance(0.00001, MIN_LUMINANCE_UNITS_PER_CDM2), 0);
+    }
+
+    #[test]
+    fn a_range_that_runs_backwards_is_refused_not_inverted() {
+        let backwards = Metadata {
+            max_luminance: 100.0,
+            min_luminance: 500.0,
+            ..own_metadata()
+        };
+        assert_eq!(backwards.encode(), None, "a maximum below the minimum");
+        // The other order is a frame like any other: what is refused is a
+        // request that runs backwards, not the numbers in it.
+        let swapped = Metadata {
+            max_luminance: 500.0,
+            min_luminance: 100.0,
+            ..own_metadata()
+        };
+        assert!(swapped.encode().is_some(), "the other order is sendable");
+
+        // The right way round, byte for byte.
+        let forwards = Metadata {
+            max_luminance: 1_000.0,
+            min_luminance: 0.5,
+            ..own_metadata()
+        };
+        let bytes = forwards.encode().expect("a sane range encodes");
+        assert_eq!(max_luminance_at(&bytes), 1_000);
+        assert_eq!(min_luminance_at(&bytes), 5_000);
+        assert_eq!(Metadata::decode(&bytes), Some(forwards));
+    }
+
+    #[test]
+    fn a_range_that_only_inverts_once_rounded_is_refused() {
+        // The two ends are rounded to nearest in different units — the floor in
+        // ten-thousandths of a cd/m², the ceiling in whole cd/m² — so a range
+        // that runs the right way round in cd/m² can still land inverted in the
+        // frame. The check runs on what the fields will carry as well as on the
+        // request, because it is the frame a display reads.
+        let rounded = Metadata {
+            max_luminance: 5.0001,
+            min_luminance: 5.00006,
+            ..own_metadata()
+        };
+        assert!(
+            luminance_range_is_sane(rounded.min_luminance, rounded.max_luminance),
+            "the request is the right way round"
+        );
+        assert_eq!(rounded.encode(), None);
+    }
+
+    #[test]
+    fn a_request_that_cannot_name_a_frame_stays_in_sdr() {
+        let frame = hdr_metadata_bytes().expect("the frame this file sends reads back");
+        // Entering HDR commits the BT.2020 colorspace and the PQ frame.
+        assert_eq!(request(true, Some(frame)), ("BT2020_RGB", Some(frame)));
+        // Leaving it names the default and clears the metadata slot, whatever
+        // frame could have been built.
+        assert_eq!(request(false, Some(frame)), ("Default", None));
+        assert_eq!(request(false, None), ("Default", None));
+        // And a request to enter HDR with no frame to send is the SDR pair: the
+        // output stays on the picture it already had instead of being handed a
+        // curve nothing defines.
+        assert_eq!(request(true, None), ("Default", None));
     }
 }
