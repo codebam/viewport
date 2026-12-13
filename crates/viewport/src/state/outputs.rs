@@ -414,10 +414,22 @@ impl ViewportState {
         use std::collections::HashSet;
 
         let current_heads = self.heads();
-        let mut still_on: HashSet<String> = current_heads
-            .iter()
-            .filter(|head| head.enabled)
-            .map(|head| head.output.name())
+        // Which screens are lit now, and which a configuration leaves lit.
+        //
+        // Not `heads()`, which is the list the protocol advertises: a mirror
+        // sink is lit without being a head of its own — it has no `wl_output`
+        // and no rectangle — and turning off the source of a mirroring pair
+        // promotes the sink rather than darkening the desk, which is exactly
+        // what `output.configure` accepts that disable for
+        // (`has_surviving_mirror`). A set built from the heads alone dropped
+        // the one screen that survives the configuration, so the protocol
+        // refused a disable the control socket allowed and `wlr-randr` and the
+        // display panel disagreed about the same desk.
+        let mut still_on: HashSet<String> = self
+            .physical_outputs()
+            .into_iter()
+            .filter(|output| self.output_is_enabled(output))
+            .map(|output| output.name())
             .collect();
 
         // The logical size an output has, or would have, under a change.
@@ -1447,6 +1459,51 @@ mod output_mode_tests {
             !body.contains("self.output_vrr.remove("),
             "disabling an output must keep the head's VRR policy: it is the same \
              panel when the output is turned back on, unlike an unplug"
+        );
+    }
+
+    /// A mirror sink is lit without being a head of its own: it has no
+    /// `wl_output` and no rectangle in the logical space, so `heads()` leaves
+    /// it out on purpose. Turning off the source of a mirroring pair promotes
+    /// the sink instead of darkening the desk — that is why `output.configure`
+    /// allows the disable — so a "would this leave every screen off" set built
+    /// from the advertised heads loses the one screen that survives. The
+    /// protocol then answered `failed` to a configuration the control socket
+    /// carried out, which is `wlr-randr` and the display panel disagreeing
+    /// about the same desk. The set has to be the screens that are scanning
+    /// out a picture, sinks included, and neither backend can be built in a
+    /// unit test — so the wiring is pinned on the source, comments stripped.
+    #[test]
+    fn the_last_on_guard_counts_the_screens_that_are_lit() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn apply_output_configuration(")
+            .expect("apply_output_configuration in outputs.rs");
+        let body = strip_line_comments(block_at(source, start));
+        let guard = body
+            .find("refusing a configuration that would turn every output off")
+            .expect("the last-on guard in apply_output_configuration");
+        let before = &body[..guard];
+        let lit = before
+            .rfind("let mut still_on")
+            .expect("the still-on set built before the guard");
+        let statement = &before[lit..];
+        let statement = &statement[..statement.find(';').expect("the still-on statement")];
+        assert!(
+            statement.contains(".physical_outputs()"),
+            "the guard has to count every physical head that is on: a mirror \
+             sink is lit and is not one of the advertised heads"
+        );
+        assert!(
+            statement.contains("self.output_is_enabled(output)"),
+            "a screen counts as on only while its output says it is enabled"
+        );
+        assert!(
+            !statement.contains("current_heads"),
+            "counting the advertised heads drops the mirror sink that survives \
+             the configuration, and the protocol refuses a disable the control \
+             socket allows"
         );
     }
 
