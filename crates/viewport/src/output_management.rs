@@ -59,6 +59,10 @@ pub const MAX_LAYOUT_COORD: i32 = 1 << 20;
 /// The protocol's `int` is the only other limit. A custom mode becomes a
 /// framebuffer size and a modeline downstream, where a value near `i32::MAX`
 /// either overflows before it gets there or is refused far too late.
+///
+/// It is also the largest edge the whole layout may span: the shell paints
+/// every output into one buffer, so a desk wider than this is no more
+/// allocatable than a mode of the same width ([`layout_extent_ok`]).
 pub const MAX_MODE_DIM: i32 = 16384;
 
 /// The largest pixel count a client may ask for in `set_custom_mode`.
@@ -1182,6 +1186,50 @@ pub(crate) fn projected_rect_ok(
         .is_some_and(|size| layout_rect_ok(x, y, size.w, size.h))
 }
 
+/// The bounding box a set of output rectangles spans, in logical pixels.
+///
+/// The layout's far edge is the only thing that decides how big the shell's
+/// buffer is, and it is not any one rectangle: a monitor to the left of the
+/// first one and one to the right span their distance, not their positions.
+///
+/// `None` when there is no rectangle to span — a head with no mode has no
+/// geometry yet, and a layout of nothing is not a frame to refuse. Every sum
+/// is widened to `i64` first: the inputs are bounded by [`layout_rect_ok`],
+/// but a caller that forgot the bound must produce an obviously huge extent,
+/// not a small one wrapped back into the accepted range.
+pub(crate) fn layout_extent(
+    rects: impl IntoIterator<Item = (i32, i32, i32, i32)>,
+) -> Option<(i64, i64)> {
+    let (mut min_x, mut min_y) = (i64::MAX, i64::MAX);
+    let (mut max_x, mut max_y) = (i64::MIN, i64::MIN);
+    let mut any = false;
+    for (x, y, width, height) in rects {
+        let (x, y) = (i64::from(x), i64::from(y));
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x.saturating_add(i64::from(width)));
+        max_y = max_y.max(y.saturating_add(i64::from(height)));
+        any = true;
+    }
+    any.then(|| (max_x - min_x, max_y - min_y))
+}
+
+/// Whether a layout spanning `extent` fits in one frame the compositor can
+/// carry.
+///
+/// The shell paints the whole layout into a single DMA-BUF, so the desk's
+/// width and height are a framebuffer size, not merely a coordinate range:
+/// they answer to the same ceiling a mode does ([`MAX_MODE_DIM`]).
+/// [`MAX_LAYOUT_COORD`] bounds each position so the pointer arithmetic stays
+/// in `i32`, and on its own it accepts a layout spanning
+/// `2 * MAX_LAYOUT_COORD` — a buffer no GPU can allocate, which is how a
+/// monitor placed at `x = 20000` turned the shell into a 21920-pixel-wide
+/// surface.
+pub(crate) fn layout_extent_ok(extent: (i64, i64)) -> bool {
+    let cap = i64::from(MAX_MODE_DIM);
+    extent.0 > 0 && extent.1 > 0 && extent.0 <= cap && extent.1 <= cap
+}
+
 /// Whether a custom mode's size is one the compositor is prepared to carry.
 ///
 /// Both dimensions and their product are bounded: a mode is not just two ints
@@ -1486,6 +1534,64 @@ mod tests {
         assert!(!custom_mode_ok(0, 1080, 60_000));
         assert!(!custom_mode_ok(-1920, 1080, 60_000));
         assert!(!custom_mode_ok(1920, -1080, 60_000));
+    }
+
+    #[test]
+    fn the_shell_buffer_is_bounded_by_the_layout_it_spans() {
+        // One monitor far from the origin is a small frame: the shell's
+        // buffer is the span of the rectangles, not the position of the
+        // first one.
+        let alone = layout_extent([(20_000, 0, 1920, 1080)]).expect("one rectangle spans");
+        assert_eq!(alone, (1920, 1080));
+        assert!(layout_extent_ok(alone));
+
+        // Beside a screen at zero it is a 21920-pixel-wide desk. Every
+        // coordinate passes `layout_coord_ok` and both rectangles pass
+        // `layout_rect_ok` — which is exactly what let this through.
+        assert!(layout_rect_ok(20_000, 0, 1920, 1080));
+        let pair = layout_extent([(0, 0, 1920, 1080), (20_000, 0, 1920, 1080)])
+            .expect("two rectangles span");
+        assert_eq!(pair, (21920, 1080));
+        assert!(!layout_extent_ok(pair));
+
+        // The ceiling is a mode's own largest edge, exactly, on both axes.
+        let at_cap = layout_extent([(0, 0, MAX_MODE_DIM, 1080)]).expect("one rectangle spans");
+        assert!(layout_extent_ok(at_cap));
+        let over = layout_extent([(0, 0, MAX_MODE_DIM, 1080), (MAX_MODE_DIM, 0, 1, 1)])
+            .expect("two rectangles span");
+        assert_eq!(over, (i64::from(MAX_MODE_DIM) + 1, 1080));
+        assert!(!layout_extent_ok(over));
+
+        // A monitor above the first one spans the same distance as one below
+        // it: the extent is measured between the far edges, not from zero.
+        let stacked = layout_extent([(0, -8192, 1920, 8192), (0, 0, 1920, 8192)])
+            .expect("two rectangles span");
+        assert_eq!(stacked, (1920, 16384));
+        assert!(layout_extent_ok(stacked));
+        let taller = layout_extent([(0, -8193, 1920, 8193), (0, 0, 1920, 8192)])
+            .expect("two rectangles span");
+        assert_eq!(taller, (1920, 16385));
+        assert!(!layout_extent_ok(taller));
+
+        // No geometry at all is not a frame to refuse: a head that is on
+        // without a mode has no rectangle yet and is validated when it gets
+        // one.
+        assert_eq!(layout_extent(Vec::new()), None);
+    }
+
+    #[test]
+    fn an_extent_from_extreme_coordinates_is_refused_rather_than_wrapped() {
+        // `layout_rect_ok` keeps these out of a real layout; the extent
+        // arithmetic must not turn two refused rectangles into a plausible
+        // small frame if a caller ever skips that check.
+        let extreme = layout_extent([
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MAX, i32::MAX, i32::MAX, i32::MAX),
+        ])
+        .expect("two rectangles span");
+        assert!(extreme.0 > i64::from(MAX_MODE_DIM));
+        assert!(extreme.1 > i64::from(MAX_MODE_DIM));
+        assert!(!layout_extent_ok(extreme));
     }
 
     #[test]
