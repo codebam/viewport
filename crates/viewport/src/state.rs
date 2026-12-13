@@ -5357,23 +5357,6 @@ impl ViewportState {
         self.see_through_pending = pending;
     }
 
-    /// Which screens each window is on, to every foreign-toplevel client.
-    ///
-    /// A taskbar drawn per monitor can only put a window in its own list if it
-    /// is told which list that is: `output_enter` and `output_leave` are how
-    /// the wlr protocol says a move. Announce-time outputs (see
-    /// `handlers/compositor.rs`) cover the window that mapped onto an
-    /// arrangement that already existed; this covers everything after — the
-    /// shell moving a window between screens, a monitor arriving or leaving,
-    /// a workspace switch unmapping the windows that lived on the one that
-    /// went.
-    ///
-    /// The full pass, for when the screens themselves moved: every window's
-    /// answer can have changed without the shell having laid it out, so every
-    /// view has to be asked. A run of `view.layout` messages takes the narrow
-    /// path instead — see `settle` and `sync_foreign_outputs_for`.
-    /// `set_outputs` diffs against what it last said, so an unchanged pass
-    /// sends nothing.
     /// The colour cube for an output, with the token that names it.
     ///
     /// `None` for an output whose profile describes no readable display
@@ -5385,6 +5368,23 @@ impl ViewportState {
             .map(|cube| (cube.token, cube.samples.as_slice()))
     }
 
+    /// Which screens each window is on, to every foreign-toplevel client.
+    ///
+    /// A taskbar drawn per monitor can only put a window in its own list if it
+    /// is told which list that is: `output_enter` and `output_leave` are how
+    /// the wlr protocol says a move. Announce-time outputs (see
+    /// `handlers/compositor.rs`) cover the window that mapped onto an
+    /// arrangement that already existed; this covers everything after — the
+    /// shell moving a window between screens, a monitor arriving or leaving
+    /// (the windows on the one that went are on no list at all now), and the
+    /// re-placement of views after an output came back.
+    ///
+    /// The full pass, for when the screens themselves moved: every window's
+    /// answer can have changed without the shell having laid it out, so every
+    /// view has to be asked. A run of `view.layout` messages takes the narrow
+    /// path instead — see `settle` and `sync_foreign_outputs_for`.
+    /// `set_outputs` diffs against what it last said, so an unchanged pass
+    /// sends nothing.
     pub fn sync_foreign_outputs(&mut self) {
         let ids: Vec<u32> = self.views.iter().map(|view| view.id).collect();
         self.sync_foreign_outputs_for(&ids);
