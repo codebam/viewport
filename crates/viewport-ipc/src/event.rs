@@ -25,7 +25,7 @@ pub enum GestureKind {
 }
 
 /// A message from the compositor to the shell.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
     /// A window appeared. Also re-sent for every mapped window in reply to
@@ -613,6 +613,57 @@ impl Event {
         )
     }
 }
+
+/// One event as the log may see it.
+///
+/// `Event` is printed whole at debug for everything posted to a shell
+/// (`state/frame_clock.rs`) and at error whenever `to_string` fails, and the
+/// derived `Debug` printed every field of it. Six of its variants are kept off
+/// the broadcast channel because a process running as this user is not
+/// entitled to their contents (see [`Event::is_private`]) — clipboard text,
+/// notification summaries and bodies, the saved session, and an AI login's
+/// verification URL and one-time device code. A `tracing::debug!` put all of
+/// that into the journal, which is a file every process on the machine can
+/// read.
+///
+/// This serialises the event and prints the wire message, so what a log line
+/// shows is what the shell was sent, with the values under
+/// [`PRIVATE_PAYLOADS`] replaced by `<secret>`. Walking the serialised
+/// message rather than the struct covers a payload nested inside a list —
+/// `clipboard.history`'s entries — and applies the same rule to a variant
+/// added later.
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match serde_json::to_value(self) {
+            Ok(mut value) => {
+                if self.is_private() {
+                    // `session.restore` is one blob of window titles and
+                    // layout, so the value itself goes; the others keep their
+                    // shape and lose only the payload fields.
+                    let secret: &[&str] = match self {
+                        Self::SessionRestore { .. } => &["state"],
+                        _ => PRIVATE_PAYLOADS,
+                    };
+                    crate::request::redact_secrets(&mut value, secret);
+                }
+                write!(f, "{value}")
+            }
+            // A float JSON cannot carry (a NaN in a status sample) is the one
+            // way this can fail. Nothing is printed either way.
+            Err(_) => f.write_str("<event>"),
+        }
+    }
+}
+
+/// The keys under which a private event carries something that is not for
+/// every process on the machine.
+///
+/// `text` is a clipboard entry, `summary` and `body` a notification, and `url`
+/// and `code` the address and one-time device code of an interactive AI login.
+/// The code is a bearer credential for the account until it is redeemed, so it
+/// is the field that must not reach a log at all. Named by key rather than by
+/// variant so a payload nested in a list is covered by the same list.
+const PRIVATE_PAYLOADS: &[&str] = &["text", "summary", "body", "url", "code"];
 
 /// Where a user shell extension mounts in the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
