@@ -552,13 +552,18 @@ struct Worker {
     /// on — see [`Worker::set_discovery`] — because a stop can leave it set
     /// with nothing behind it.
     discovering: bool,
-    /// Whether the pairing agent is registered. Attempted once, on the first
+    /// The BlueZ daemon that accepted the pairing agent, as the unique bus
+    /// name it held at the time. `None` means no registration stands — never
+    /// offered, refused by BlueZ, or taken down with the daemon that took it —
+    /// and the next pairing offers the agent again. Attempted on the first
     /// pairing rather than at startup, so a session that never opens the
     /// picker never publishes an object on the system bus.
-    agent: bool,
+    agent: Option<zbus::names::OwnedUniqueName>,
     /// The pairing the agent answers for, shared with the agent object
-    /// BlueZ calls. Created by [`Worker::register_agent`], the first time a
-    /// pairing is actually started.
+    /// BlueZ calls. Published by [`Worker::register_agent`] the first time a
+    /// pairing is actually started, and kept afterwards: the served object
+    /// holds this exact `Arc`, so a registration retry must reuse it rather
+    /// than publish a second, disconnected one that authorizes nothing.
     pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
     error: Option<String>,
 }
@@ -574,7 +579,7 @@ impl Worker {
             last: BluetoothSnapshot::default(),
             watching: false,
             discovering: false,
-            agent: false,
+            agent: None,
             pairing: None,
             error: None,
         }
@@ -995,34 +1000,37 @@ impl Worker {
         }
     }
 
-    /// Publish the pairing agent and tell BlueZ about it, once.
+    /// Publish the pairing agent and tell BlueZ about it, once per BlueZ.
     ///
     /// Failure is logged and not returned: the pairing that follows either
     /// works — some devices need no agent at all — or fails with BlueZ's own
     /// complaint, which is a better thing to put in front of somebody than a
     /// message about agent registration.
+    ///
+    /// A registration is offered again whenever it cannot be shown to still
+    /// stand. Two things end one: a `RegisterAgent` BlueZ refused, which
+    /// registered nothing, and a bluetoothd restart, which brings up a daemon
+    /// with an empty agent registry. Crediting the attempt instead — the shape
+    /// this had — made both permanent: every pairing afterwards went out
+    /// without an agent, which BlueZ refuses outright, for the rest of the
+    /// session. The daemon a registration was made against is therefore kept
+    /// by unique bus name, and `org.bluez` answering to any other name (or to
+    /// none) is what says this registration is gone.
     fn register_agent(&mut self) {
-        if self.agent {
+        let owner = self.bluez_owner();
+        let stands = registration_stands(
+            self.agent.as_ref().map(|name| name.as_str()),
+            owner.as_ref().map(|name| name.as_str()),
+        );
+        if stands {
             return;
         }
-        // Marked done either way. A registration that failed once fails the
-        // same way every time, and retrying it on each pairing would be a bus
-        // round trip spent to log the same line again.
-        self.agent = true;
-
-        // One pairing state, shared with the agent object BlueZ calls: the
-        // worker thread is the one that knows which device it started
-        // pairing, and the agent thread is the one BlueZ asks.
-        let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
-        // Seeded from BlueZ's own record before the object exists on the bus,
-        // because the devices the agent answers for were mostly paired before
-        // this session started — their bonds are in BlueZ's store, not in
-        // anything this process has seen. A failed read leaves the set empty,
-        // which refuses rather than consents, and the refresh that follows the
-        // picker's open fills it in.
-        if let Some(objects) = self.objects() {
-            crate::dbus_util::lock_unpoisoned(&pairing).replace_bonded(bonded_devices(&objects));
+        if self.agent.take().is_some() {
+            tracing::info!(
+                "bluetooth: the pairing agent registration no longer stands; offering it again"
+            );
         }
+
         // Parsed once, and refused rather than panicked on. `AGENT_PATH` is a
         // constant this file can see is a path, so the error is unreachable in
         // practice — but a panic here would end the worker thread, and with it
@@ -1035,23 +1043,70 @@ impl Worker {
                 return;
             }
         };
-        if let Err(e) = self
-            .connection
-            .object_server()
-            .at_blocking(path.clone().into(), PairingAgent(pairing.clone()))
-        {
-            tracing::warn!("bluetooth: the pairing agent could not be published: {e}");
-            return;
+
+        // The object is published once and kept: BlueZ calls it by path on
+        // this connection and the served interface holds the `Arc` it was
+        // given, so a retry after a refused `RegisterAgent` re-registers that
+        // same object. Publishing a fresh one would leave the agent BlueZ
+        // reaches answering a pairing state the worker never writes to, and
+        // every pairing would then be refused as unauthorized.
+        if self.pairing.is_none() {
+            // One pairing state, shared with the agent object BlueZ calls: the
+            // worker thread is the one that knows which device it started
+            // pairing, and the agent thread is the one BlueZ asks.
+            let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+            // Seeded from BlueZ's own record before the object exists on the
+            // bus, because the devices the agent answers for were mostly paired
+            // before this session started — their bonds are in BlueZ's store,
+            // not in anything this process has seen. A failed read leaves the
+            // set empty, which refuses rather than consents, and the refresh
+            // that follows the picker's open fills it in.
+            if let Some(objects) = self.objects() {
+                crate::dbus_util::lock_unpoisoned(&pairing)
+                    .replace_bonded(bonded_devices(&objects));
+            }
+            if let Err(e) = self
+                .connection
+                .object_server()
+                .at_blocking(path.clone().into(), PairingAgent(pairing.clone()))
+            {
+                tracing::warn!("bluetooth: the pairing agent could not be published: {e}");
+                return;
+            }
+            self.pairing = Some(pairing);
         }
-        self.pairing = Some(pairing);
         let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
             return;
         };
         // See the note on `PairingAgent` for why this capability, and why
         // `RequestDefaultAgent` is not called after it.
         if let Err(e) = manager.method::<_, ()>("RegisterAgent", &(path, "NoInputNoOutput")) {
+            // Not credited: BlueZ took nothing, so the next pairing offers the
+            // agent again rather than pairing without one forever.
             tracing::warn!("bluetooth: BlueZ refused the pairing agent: {e}");
+            return;
         }
+        // Credited only after BlueZ accepted it, and only to the daemon that
+        // answered: that name is what the next pairing compares against. A
+        // name that could not be read leaves it unrecorded, so the next
+        // pairing asks again rather than trusting a registration it cannot
+        // place.
+        self.agent = owner;
+    }
+
+    /// The unique bus name the BlueZ daemon holds right now.
+    ///
+    /// A well-known name is passed on to whichever daemon takes it, so the
+    /// unique name is what tells a restarted bluetoothd from the one a
+    /// registration was made against: the agent registry lives in the daemon,
+    /// and a new one starts with none.
+    fn bluez_owner(&self) -> Option<zbus::names::OwnedUniqueName> {
+        let bus = crate::dbus::sync::bus_proxy(&self.connection).ok()?;
+        crate::dbus::sync::DBusProxyExt::get_name_owner(
+            &bus,
+            BLUEZ.try_into().expect("a valid bus name"),
+        )
+        .ok()
     }
 
     /// Record that the pairing of `path` is in flight, so the agent answers
@@ -1186,6 +1241,17 @@ fn pair_result(result: Result<(), String>, cancelled: bool) -> Result<(), String
         (Ok(()), true) => Err("pairing was cancelled".to_owned()),
         (outcome, _) => outcome,
     }
+}
+
+/// Whether a pairing-agent registration still stands.
+///
+/// `registered` is the unique bus name of the daemon that accepted it, `owner`
+/// the daemon that owns `org.bluez` now. Only the same daemon under both means
+/// the registration is still in that daemon's agent registry: nothing recorded
+/// means BlueZ refused it, and a different name — or no name at all — means the
+/// daemon that took it is gone and the one running has never heard of it.
+fn registration_stands(registered: Option<&str>, owner: Option<&str>) -> bool {
+    matches!((registered, owner), (Some(registered), Some(owner)) if registered == owner)
 }
 
 /// What `GetManagedObjects` answers with: every object, every interface on it,
@@ -2029,6 +2095,220 @@ mod tests {
         state.pending = Some(headset.clone());
         assert!(state.authorize(&headset));
         assert!(!state.was_cancelled(&headset));
+    }
+
+    /// A `RegisterAgent` that BlueZ refused and a bluetoothd restart both
+    /// leave the daemon with no agent for this process, and both must make the
+    /// next pairing offer it again. Crediting the attempt instead — mark it
+    /// done before trying — made both permanent: every `Pair` afterwards went
+    /// out without an agent, which BlueZ refuses, until the compositor
+    /// restarted. The registration is therefore credited only to the daemon
+    /// that accepted it, and this comparison is the whole of that decision.
+    #[test]
+    fn an_agent_registration_stands_only_while_its_daemon_does() {
+        // Refused, or never offered: nothing to stand on.
+        assert!(!registration_stands(None, Some(":1.7")));
+        assert!(!registration_stands(None, None));
+        // Still the daemon that took the registration.
+        assert!(registration_stands(Some(":1.7"), Some(":1.7")));
+        // A restart: the well-known name is the same, the daemon behind it is
+        // not, and the new one's agent registry is empty.
+        assert!(!registration_stands(Some(":1.7"), Some(":1.12")));
+        // No daemon at all, so nothing is holding the registration.
+        assert!(!registration_stands(Some(":1.7"), None));
+    }
+
+    /// A `dbus-daemon` of this test's own, killed on drop.
+    ///
+    /// Started the way the integration harnesses start one; `None` where there
+    /// is none to start, so the test that needs it skips loudly rather than
+    /// failing on a machine without it.
+    struct TestBus {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TestBus {
+        fn start() -> Option<Self> {
+            use std::io::BufRead as _;
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let mut address = String::new();
+            if std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .is_err()
+                || address.trim().is_empty()
+            {
+                let _ = child.kill();
+                return None;
+            }
+            Some(Self {
+                child,
+                address: address.trim().to_owned(),
+            })
+        }
+
+        fn connect(&self) -> zbus::Connection {
+            zbus::block_on(async {
+                zbus::connection::Builder::address(self.address.as_str())
+                    .build()
+                    .await
+                    .expect("connecting to the private bus")
+            })
+        }
+    }
+
+    /// Wait until nobody owns `org.bluez` on the private bus.
+    ///
+    /// Dropping the fake daemon's connection is noticed by the bus a moment
+    /// later, and the replacement must take the well-known name rather than
+    /// queue behind one that is on its way out.
+    fn wait_for_bluez_to_be_free(bus: &TestBus) {
+        let connection = bus.connect();
+        let name = zbus::names::BusName::try_from(BLUEZ).expect("a valid bus name");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let owner = crate::dbus::sync::bus_proxy(&connection)
+                .ok()
+                .and_then(|bus| {
+                    crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, name.clone()).ok()
+                });
+            if owner.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("org.bluez was never released on the private bus");
+    }
+
+    /// The one `org.bluez.AgentManager1` method these tests need: what BlueZ
+    /// does with an agent. Counts what it was offered and what it accepted, and
+    /// can refuse the first offer so the failure path is exercised without a
+    /// real BlueZ.
+    struct AgentManager {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        refuse_first: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.bluez.AgentManager1")]
+    impl AgentManager {
+        fn register_agent(
+            &self,
+            _agent: zbus::OwnedObjectPath,
+            _capability: String,
+        ) -> zbus::fdo::Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_first.swap(false, Ordering::SeqCst) {
+                return Err(zbus::fdo::Error::Failed("no agent for you".to_owned()));
+            }
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A stand-in for the BlueZ daemon: it owns `org.bluez` and answers
+    /// `AgentManager1` at the path the worker registers against.
+    struct FakeBlueZ {
+        _connection: zbus::Connection,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeBlueZ {
+        fn start(bus: &TestBus, refuse_first: bool) -> Self {
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let manager = AgentManager {
+                attempts: attempts.clone(),
+                accepted: accepted.clone(),
+                refuse_first: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(refuse_first)),
+            };
+            let connection = zbus::block_on(async {
+                zbus::connection::Builder::address(bus.address.as_str())
+                    .name(BLUEZ)
+                    .serve_at(AGENT_MANAGER_PATH, manager)
+                    .build()
+                    .await
+            })
+            .expect("a fake BlueZ on the private bus");
+            Self {
+                _connection: connection,
+                attempts,
+                accepted,
+            }
+        }
+    }
+
+    /// A pairing agent BlueZ refused, and one a restarted bluetoothd has
+    /// forgotten, must both be offered again on the next pairing.
+    ///
+    /// Neither used to be: the attempt was marked done before it was made, so
+    /// one refusal — or one `systemctl restart bluetooth`, whose agent registry
+    /// starts empty — left every later `Pair` going out without an agent, which
+    /// BlueZ refuses, for the rest of the session. This drives the real
+    /// `Worker::register_agent` against a fake `org.bluez` on a private bus,
+    /// with the refusal and the restart as the two failures.
+    #[test]
+    fn a_refused_or_forgotten_agent_registration_is_offered_again() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let count = |n: &std::sync::Arc<std::sync::atomic::AtomicUsize>| n.load(Ordering::SeqCst);
+
+        let daemon = FakeBlueZ::start(&bus, true);
+        let (events, _channel) = smithay::reexports::calloop::channel::channel();
+        let mut worker = Worker::new(bus.connect(), events);
+
+        // BlueZ refuses the first registration. The attempt must not be
+        // remembered as if something had been registered.
+        worker.register_agent();
+        assert_eq!(count(&daemon.attempts), 1, "the agent was offered once");
+        assert_eq!(count(&daemon.accepted), 0, "and refused");
+
+        // The next pairing offers it again, and this time BlueZ takes it.
+        worker.register_agent();
+        assert_eq!(
+            count(&daemon.attempts),
+            2,
+            "a refused registration is offered again"
+        );
+        assert_eq!(count(&daemon.accepted), 1);
+
+        // A registration that stands is left alone: picking a second device
+        // must not spend a bus round trip re-registering.
+        worker.register_agent();
+        assert_eq!(
+            count(&daemon.attempts),
+            2,
+            "a standing registration is not offered again"
+        );
+
+        // A restarted bluetoothd: the same well-known name, a new daemon, and
+        // an agent registry that has never heard of this compositor.
+        drop(daemon);
+        wait_for_bluez_to_be_free(&bus);
+        let restarted = FakeBlueZ::start(&bus, false);
+        worker.register_agent();
+        assert_eq!(
+            count(&restarted.attempts),
+            1,
+            "a restarted daemon is told about the agent again"
+        );
+        assert_eq!(count(&restarted.accepted), 1);
     }
 
     /// A cancellation that arrives while `Pair` is in flight must stop the
