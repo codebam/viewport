@@ -872,6 +872,11 @@ struct Entry {
 /// The raw answers, before the desktop resolves icons and picks defaults.
 /// Kept as a value rather than applied in place so that the fetching of it can
 /// happen somewhere with a deadline: nothing here touches worker state.
+///
+/// No pixmap is among the answers, although the `GetAll` that fills this in
+/// delivers both of them. A pixmap is only ever the fallback for a name that
+/// resolves to nothing, and it is read again on demand when that happens — see
+/// [`fetched_from`] and [`Worker::pixmap_icon`].
 struct Fetched {
     status: String,
     title: String,
@@ -950,10 +955,14 @@ struct Unanswered;
 /// there is attention, the plain one otherwise, and the plain one kept
 /// alongside it as the fallback only in the attention case.
 ///
-/// Neither pixmap is taken out of the answer. A pixmap is what answers for a
+/// Neither pixmap is taken out of the answer. `GetAll` has no way to ask for a
+/// subset of an item's properties, so both `IconPixmap` and
+/// `AttentionIconPixmap` arrive and are deserialised with the rest of the
+/// answer — that is the price of the one round trip, and it is paid here. What
+/// this refuses to do is carry them any further: a pixmap is what answers for a
 /// name that resolves to nothing, and a name usually does resolve, so
-/// [`Worker::pixmap_icon`] reads one on demand instead of this turning every
-/// refresh's answer into megabytes of ARGB that go unlooked at.
+/// [`Worker::pixmap_icon`] reads one on demand instead, and the copies the
+/// answer brought are dropped with it.
 fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
     let text = |name: &str| -> String {
         values
@@ -1562,7 +1571,13 @@ impl Worker {
     /// item on a loaded session could spend the entire aggregate deadline in
     /// the sum of the parts and be frozen for the session as if it had wedged.
     /// One call asks the same question of the item's own `Properties`
-    /// implementation, which answers with every property it has.
+    /// implementation, which answers with every property it has — both pixmaps
+    /// included, because the call names an interface rather than a list of
+    /// properties. That is the trade the one round trip makes: an item that
+    /// publishes a pixmap pays for it on every refresh even when its name is
+    /// what the bar draws, and [`fetched_from`] drops it rather than carrying
+    /// it into the answer. [`Worker::pixmap_icon`] is the only thing that asks
+    /// for one knowingly, and only once every name has failed.
     ///
     /// Every property is optional out of that answer, including the ones the
     /// specification requires: an item that publishes none of them answers
@@ -1836,10 +1851,12 @@ impl Worker {
     ///
     /// An item asking for attention says so with a second icon, and the whole
     /// point of the status is that this one is drawn instead — so the attention
-    /// name comes first, then its pixmap, then the plain pair. Each pixmap is
-    /// read only once everything before it failed: a refresh normally costs a
-    /// name, and up to [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB arrives with a pixmap
-    /// only to be discarded whenever the name answers.
+    /// name comes first, then its pixmap, then the plain pair. A pixmap is
+    /// *used* only once everything before it failed. The refresh's one `GetAll`
+    /// has already asked the item for both of them — [`fetched_from`] drops
+    /// what came back — so a read here is the fallback
+    /// [`Worker::pixmap_icon`] makes, and it happens only when every name
+    /// before it failed to resolve.
     ///
     /// An item in attention that publishes no attention icon of its own keeps
     /// the icon it had, rather than losing it at the moment it most wants to be
@@ -1866,14 +1883,17 @@ impl Worker {
     /// `IconPixmap` otherwise — which is also what the plain fallback of an
     /// item in attention asks for.
     ///
-    /// Nothing is read up front. An `IconPixmap` is up to
-    /// [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB that the bus deserialises before
-    /// anything can look at it, and it is only ever the *fallback* for a name
-    /// that resolves to nothing: an item publishing both would otherwise pay
-    /// for the pixmap on every refresh and never use it. The read lives inside
-    /// a [`with_deadline`] on its own thread for the same reason every other
-    /// item read does, and `Err` is that deadline expiring — which
-    /// [`Worker::refresh_at`] treats as what it is, a wedged application.
+    /// This is the only read that asks the item for a pixmap by name. The
+    /// refresh's `GetAll` has already delivered both of them and
+    /// [`fetched_from`] discards them, because a pixmap is only ever the
+    /// *fallback* for a name that resolves to nothing and a name usually does
+    /// resolve. An item whose names all fail therefore pays for its pixmap
+    /// twice, which is what it costs not to hold up to
+    /// [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB that every other refresh would never
+    /// look at. The read lives inside a [`with_deadline`] on its own thread for
+    /// the same reason every other item read does, and `Err` is that deadline
+    /// expiring — which [`Worker::refresh_at`] treats as what it is, a wedged
+    /// application.
     fn pixmap_icon(&self, index: usize, attention: bool) -> Result<Option<String>, Unanswered> {
         let (service, path) = {
             let entry = &self.entries[index];
@@ -2670,8 +2690,9 @@ mod tests {
         assert_eq!(fetched.icon_name, "folder-attention");
         assert_eq!(fetched.plain_icon_name, "folder");
         assert_eq!(fetched.theme_path, "/tmp/icons");
-        // The pixmaps in this answer are not carried: `pixmap_icon` reads one
-        // on demand, when neither name resolves.
+        // The pixmaps come in with the answer — `GetAll` cannot ask for a
+        // subset — and `fetched_from` leaves them behind: `pixmap_icon` reads
+        // one on demand, when neither name resolves.
         assert_eq!(
             tooltip(fetched.tooltip.as_ref().expect("a tooltip")),
             "Syncing\n3 files left"
@@ -3445,9 +3466,15 @@ mod tests {
         }
     }
 
-    /// A name that resolves is the whole icon, so the pixmap behind it — the
-    /// fallback nothing here consults — is never asked for. Before this, both
-    /// were read on every refresh.
+    /// A name that resolves is the whole icon: what the row carries is the
+    /// file's data URL, never the pixmap the item published alongside it.
+    ///
+    /// The refresh's one `Properties.GetAll` asks the item for every property
+    /// it has, `IconPixmap` included — there is no way to name a subset in one
+    /// call — so one read is the price of a refresh however the icon is
+    /// answered. What this pins is that no *second* read follows the one a
+    /// resolved name already settled, and that the pixmap the answer brought is
+    /// not what the row draws with.
     #[test]
     fn a_resolved_icon_name_is_not_paid_for_with_its_pixmap() {
         let Some(bus) = Bus::start() else {
@@ -3456,10 +3483,13 @@ mod tests {
         };
         let icons = IconDir::new("resolved");
         let reads = Arc::new(Reads::default());
+        let name = icons.write("item.png");
+        let file_url =
+            crate::icon::data_url(std::path::Path::new(&name)).expect("the icon file's data URL");
         let mut item = item_on(
             &bus,
             TestItem {
-                icon_name: icons.write("item.png"),
+                icon_name: name,
                 icon_pixmap: vec![(2, 2, vec![0xff; 16])],
                 reads: reads.clone(),
                 ..TestItem::default()
@@ -3469,20 +3499,32 @@ mod tests {
         item.worker.refresh_at(0, true);
 
         let icon = &item.worker.entries[0].item.icon;
-        assert!(
-            icon.starts_with("data:image/png;base64,"),
-            "the name resolved to its file: {icon}"
+        assert_eq!(
+            icon.as_str(),
+            file_url.as_str(),
+            "the name resolved to its file, not to the pixmap: {icon}"
+        );
+        let pixmap = pixmap_url(pixmap_variant(vec![(2, 2, vec![0xff; 16])]))
+            .expect("the published pixmap's data URL");
+        assert_ne!(
+            icon.as_str(),
+            pixmap.as_str(),
+            "the pixmap is what the name already answered over: {icon}"
         );
         assert_eq!(
             reads.icon.load(Ordering::SeqCst),
-            0,
-            "a pixmap was read for an icon the name already answered"
+            1,
+            "one read is the GetAll's; a resolved name must not cost a second"
         );
     }
 
     /// And the order is still the specification's: a name that resolves to
     /// nothing leaves the pixmap as the only icon there is, so it is read, and
     /// what it encodes is what the item shows.
+    ///
+    /// Both reads are wanted. The `GetAll` asks for every property, and the
+    /// fallback asks again for the one the answer threw away — there is no
+    /// pixmap left over from the refresh for it to draw with.
     #[test]
     fn a_name_that_resolves_to_nothing_still_uses_the_pixmap() {
         let Some(bus) = Bus::start() else {
@@ -3503,20 +3545,24 @@ mod tests {
         item.worker.refresh_at(0, true);
 
         let icon = &item.worker.entries[0].item.icon;
-        assert!(
-            icon.starts_with("data:image/png;base64,"),
+        let pixmap = pixmap_url(pixmap_variant(vec![(2, 2, vec![0xff; 16])]))
+            .expect("the published pixmap's data URL");
+        assert_eq!(
+            icon.as_str(),
+            pixmap.as_str(),
             "the pixmap answered for the missing name: {icon}"
         );
         assert_eq!(
             reads.icon.load(Ordering::SeqCst),
-            1,
-            "the pixmap is read exactly once when it is what answers"
+            2,
+            "the GetAll's read, then the fallback's: the answer carried no pixmap to reuse"
         );
     }
 
     /// An item in attention publishes up to two icons and two pixmaps. When its
-    /// attention name resolves, neither pixmap is worth the transfer — before
-    /// this, both were read and both discarded.
+    /// attention name resolves, neither pixmap is what the row draws with, and
+    /// neither is read a second time: the one `GetAll` that a refresh is asks
+    /// for both of them, and both are dropped with the answer.
     #[test]
     fn an_attention_name_that_resolves_is_not_paid_for_with_either_pixmap() {
         let Some(bus) = Bus::start() else {
@@ -3525,11 +3571,14 @@ mod tests {
         };
         let icons = IconDir::new("attention");
         let reads = Arc::new(Reads::default());
+        let name = icons.write("item.png");
+        let file_url =
+            crate::icon::data_url(std::path::Path::new(&name)).expect("the icon file's data URL");
         let mut item = item_on(
             &bus,
             TestItem {
                 status: "NeedsAttention".to_owned(),
-                attention_icon_name: icons.write("item.png"),
+                attention_icon_name: name,
                 attention_icon_pixmap: vec![(2, 2, vec![0xff; 16])],
                 icon_pixmap: vec![(2, 2, vec![0xff; 16])],
                 reads: reads.clone(),
@@ -3540,19 +3589,27 @@ mod tests {
         item.worker.refresh_at(0, true);
 
         let icon = &item.worker.entries[0].item.icon;
-        assert!(
-            icon.starts_with("data:image/png;base64,"),
+        assert_eq!(
+            icon.as_str(),
+            file_url.as_str(),
             "the attention name resolved to its file: {icon}"
+        );
+        let pixmap = pixmap_url(pixmap_variant(vec![(2, 2, vec![0xff; 16])]))
+            .expect("the published pixmap's data URL");
+        assert_ne!(
+            icon.as_str(),
+            pixmap.as_str(),
+            "the pixmaps are what the attention name already answered over: {icon}"
         );
         assert_eq!(
             reads.attention.load(Ordering::SeqCst),
-            0,
-            "attention pixmap"
+            1,
+            "attention pixmap: the GetAll's read, and no fallback after it"
         );
         assert_eq!(
             reads.icon.load(Ordering::SeqCst),
-            0,
-            "plain fallback pixmap"
+            1,
+            "plain fallback pixmap: the GetAll's read, and no fallback after it"
         );
     }
     /// A bus for the tests that must not skip.
