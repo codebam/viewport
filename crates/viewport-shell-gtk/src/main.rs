@@ -125,6 +125,10 @@ enum LoadFailureAction {
     /// The fallback itself failed to load. Leave WebKit's error page alone
     /// rather than reloading the fallback in a tight loop.
     ShowWebKitError,
+    /// Nothing failed: the load was superseded before it could finish, so the
+    /// page that replaced it is already on its way. Report it handled and
+    /// leave the view alone.
+    Ignore,
 }
 
 /// Decide the response to one failed load.
@@ -136,12 +140,23 @@ enum LoadFailureAction {
 /// immediately and forever is a load loop, not a recovery. Recovery is a
 /// fresh load of the real shell, driven by the compositor's `shell.reload`
 /// (see `bridge`), which clears the fallback state before trying again.
+///
+/// `superseded` is a load that was interrupted rather than broken. WebKit
+/// reports one as a failure all the same: it emits `LOAD_FAILED` with
+/// `NetworkError::Cancelled` ("Load request cancelled") for the navigation a
+/// new one displaces. A `shell.reload` that lands while a load is still in
+/// flight does exactly that whenever it is honoured as a fresh `load_uri` —
+/// the recovery path out of the fallback page — and showing the fallback then
+/// would cover a shell that was about to load.
 fn load_failure_action(
     failing_uri: &str,
     fallback_uri: &str,
     showing_fallback: bool,
+    superseded: bool,
 ) -> LoadFailureAction {
-    if showing_fallback || failing_uri == fallback_uri {
+    if superseded {
+        LoadFailureAction::Ignore
+    } else if showing_fallback || failing_uri == fallback_uri {
         LoadFailureAction::ShowWebKitError
     } else {
         LoadFailureAction::ShowFallback
@@ -389,20 +404,38 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     {
         let showing_fallback = showing_fallback.clone();
         view.connect_load_failed(move |view, _, uri, error| {
-            tracing::error!("the shell page failed to load from {uri}: {error}");
-            if load_failure_action(uri, FALLBACK_URI, showing_fallback.get())
-                == LoadFailureAction::ShowFallback
-            {
-                showing_fallback.set(true);
-                view.load_html(FALLBACK_HTML, Some(FALLBACK_URI));
-                // True: handled. The fallback page is on its way, and
-                // WebKit's own error page would only cover it.
-                true
+            // A load interrupted by another one is reported here as a failure
+            // too: `LOAD_FAILED` with `NetworkError::Cancelled`, "Load request
+            // cancelled", for the navigation the new one displaced. A
+            // `shell.reload` landing while a load is still in flight does that
+            // whenever it is honoured as a fresh `load_uri` — the recovery out
+            // of the fallback page — and nothing failed there: the load it
+            // replaced is the one being retried. Logged at debug because there
+            // is no fault to report, and the reload's own line says what
+            // happened.
+            let superseded = error.matches(webkit6::NetworkError::Cancelled);
+            if superseded {
+                tracing::debug!("a load of {uri} was superseded before it finished: {error}");
             } else {
-                // False: let WebKit show its own error page. The fallback
-                // already failed once; loading it again in a loop helps
-                // nothing, and a blank page says even less than its does.
-                false
+                tracing::error!("the shell page failed to load from {uri}: {error}");
+            }
+            match load_failure_action(uri, FALLBACK_URI, showing_fallback.get(), superseded) {
+                LoadFailureAction::ShowFallback => {
+                    showing_fallback.set(true);
+                    view.load_html(FALLBACK_HTML, Some(FALLBACK_URI));
+                    // True: handled. The fallback page is on its way, and
+                    // WebKit's own error page would only cover it.
+                    true
+                }
+                LoadFailureAction::ShowWebKitError => {
+                    // False: let WebKit show its own error page. The fallback
+                    // already failed once; loading it again in a loop helps
+                    // nothing, and a blank page says even less than its does.
+                    false
+                }
+                // Handled, and nothing to show: the page that displaced this
+                // load is already loading, and an error page would cover it.
+                LoadFailureAction::Ignore => true,
             }
         });
     }
@@ -890,13 +923,37 @@ mod tests {
             load_failure_action(
                 "file:///usr/share/viewport/shell/index.html",
                 FALLBACK_URI,
+                false,
                 false
             ),
             LoadFailureAction::ShowFallback
         );
         assert_eq!(
-            load_failure_action("http://127.0.0.1:8080/", FALLBACK_URI, false),
+            load_failure_action("http://127.0.0.1:8080/", FALLBACK_URI, false, false),
             LoadFailureAction::ShowFallback
+        );
+    }
+
+    #[test]
+    fn a_superseded_load_is_not_a_failure() {
+        // A `shell.reload` that interrupts a pending load is reported by
+        // WebKit as a cancelled load, not as a broken one. The page it
+        // displaced is the one being retried, so the fallback must not be
+        // loaded over a shell that is already coming up.
+        assert_eq!(
+            load_failure_action(
+                "file:///usr/share/viewport/shell/index.html",
+                FALLBACK_URI,
+                false,
+                true
+            ),
+            LoadFailureAction::Ignore
+        );
+        // Even from the fallback page, where the load interrupted is the
+        // fallback the reload is trying to leave: nothing to show either way.
+        assert_eq!(
+            load_failure_action(FALLBACK_URI, FALLBACK_URI, true, true),
+            LoadFailureAction::Ignore
         );
     }
 
@@ -905,13 +962,13 @@ mod tests {
         // The fallback itself failed, reported under its own URI: leave
         // WebKit's error page alone rather than reloading it forever.
         assert_eq!(
-            load_failure_action(FALLBACK_URI, FALLBACK_URI, false),
+            load_failure_action(FALLBACK_URI, FALLBACK_URI, false, false),
             LoadFailureAction::ShowWebKitError
         );
         // …and likewise any failure while the fallback is already showing,
         // whatever URI it is reported under.
         assert_eq!(
-            load_failure_action("file:///shell/index.html", FALLBACK_URI, true),
+            load_failure_action("file:///shell/index.html", FALLBACK_URI, true, false),
             LoadFailureAction::ShowWebKitError
         );
     }
