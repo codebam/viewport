@@ -128,6 +128,18 @@ const MAX_ITEMS: usize = 256;
 const MAX_MENU_DEPTH: usize = 16;
 const MAX_MENU_ITEMS: usize = 512;
 
+/// How many of those [`MAX_ITEMS`] one connection may hold.
+///
+/// The ceiling above bounds the tray; it does not bound a peer. A connection
+/// that registers distinct paths in a loop takes every slot, and the tray is
+/// then closed to the rest of the session until that connection goes away —
+/// a buggy program or a hostile one, indistinguishable from here, and the
+/// remedy is a share rather than a global cap. An honest item is one per
+/// connection; the widest exception, a process hosting several panels' items,
+/// is in the single digits, so this refuses nothing an application does on
+/// purpose while leaving the tray available to everyone else.
+const MAX_ITEMS_PER_OWNER: usize = 16;
+
 /// How many pixmaps one `IconPixmap`/`AttentionIconPixmap` may list, and how
 /// many bytes of ARGB data they may carry between them.
 ///
@@ -307,6 +319,8 @@ enum Admission {
     Known,
     /// Recorded for the first time.
     Added,
+    /// This connection already holds its share; nothing was recorded.
+    OwnerFull,
     /// The ceiling is reached; nothing was recorded.
     Full,
 }
@@ -332,7 +346,12 @@ impl RegisteredItem {
     }
 }
 
-/// Add a key to the watcher's registry, within [`MAX_ITEMS`].
+/// Add a key to the watcher's registry, within [`MAX_ITEMS`] and within the
+/// registering connection's share of it ([`MAX_ITEMS_PER_OWNER`]).
+///
+/// A repeat of a key it already holds is admitted even at either bound: the
+/// row is the connection's own, and refusing the repeat would leave a peer
+/// that filled its share unable to refresh what it holds.
 fn admit(items: &mut Vec<RegisteredItem>, key: &str, owner: &str, path: &str) -> Admission {
     if let Some(existing) = items.iter_mut().find(|item| item.key == key) {
         existing.owner.clear();
@@ -340,6 +359,8 @@ fn admit(items: &mut Vec<RegisteredItem>, key: &str, owner: &str, path: &str) ->
         existing.path.clear();
         existing.path.push_str(path);
         Admission::Known
+    } else if items.iter().filter(|item| item.owner == owner).count() >= MAX_ITEMS_PER_OWNER {
+        Admission::OwnerFull
     } else if items.len() >= MAX_ITEMS {
         Admission::Full
     } else {
@@ -742,6 +763,16 @@ impl Watcher {
                 // unresponsive, so this forces a fetch — but as one coalesced
                 // command, because a peer is free to repeat it in a loop.
                 queue_item_change(&self.pending, &self.commands, key.clone(), true);
+            }
+            Admission::OwnerFull => {
+                // Not an error on the peer's part that anything here can fix,
+                // and not a reason to close the tray to anyone else either:
+                // the connection keeps what it holds and the next one is
+                // still admitted.
+                tracing::warn!(
+                    "tray: refusing {key}: {sender} already holds {MAX_ITEMS_PER_OWNER} items"
+                );
+                return;
             }
             Admission::Full => {
                 tracing::warn!("tray: refusing {key}: {MAX_ITEMS} items is the ceiling");
@@ -2463,20 +2494,36 @@ mod tests {
         assert_eq!(items.len(), MAX_ITEMS);
     }
 
-    /// Repro: one connection registering distinct paths in a loop takes the
-    /// whole tray and closes it to the session.
+    /// Repro: one connection registering distinct paths in a loop used to take
+    /// the whole tray — all `MAX_ITEMS` slots — and close it to the session for
+    /// as long as it stayed connected.
     #[test]
-    fn repro_one_owner_takes_the_whole_tray() {
+    fn one_connection_cannot_hold_the_whole_tray() {
         let mut items = Vec::new();
         for n in 0..MAX_ITEMS {
             let path = format!("/item{n}");
             admit(&mut items, &key(":1.7", &path), ":1.7", &path);
         }
-        assert!(
-            items.len() < MAX_ITEMS,
+        assert_eq!(
+            items.len(),
+            MAX_ITEMS_PER_OWNER,
             "one connection holds {} of {MAX_ITEMS} slots",
             items.len()
         );
+        // The rows it did get are its own to repeat: re-registering one is how
+        // an item that fell out of reach says it is back, so a peer at its
+        // share must still be able to refresh what it holds.
+        assert_eq!(
+            admit(&mut items, &key(":1.7", "/item0"), ":1.7", "/item0"),
+            Admission::Known
+        );
+        // And the share one connection holds is not the tray: the next peer is
+        // still admitted.
+        assert_eq!(
+            admit(&mut items, &key(":1.8", "/item"), ":1.8", "/item"),
+            Admission::Added
+        );
+        assert_eq!(items.len(), MAX_ITEMS_PER_OWNER + 1);
     }
 
     #[test]
