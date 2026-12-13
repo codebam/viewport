@@ -362,7 +362,11 @@ where
         })
         .context("starting the socket writer")?;
 
-    std::thread::Builder::new()
+    // The reader shares the outbound queue with the writer below it, so that
+    // it can close the queue when the read side ends — see the end of its
+    // loop.
+    let reader_outbound = outbound.clone();
+    match std::thread::Builder::new()
         .name("ipc-read".into())
         .spawn(move || {
             let mut reader = BufReader::new(reader);
@@ -397,9 +401,27 @@ where
             if result.is_err() {
                 tracing::error!("the compositor line handler panicked");
             }
+            // The read side ending is the session ending, whether it ended
+            // in EOF, in an error, or in a panic above. Close the outbound
+            // queue before telling the shell, so the writer is freed even if
+            // the `Closed` delivery itself panics: a writer parked on an
+            // empty queue has nothing else to wake it, and producers would
+            // go on queueing into a socket that is gone until the 4 MiB
+            // overflow path notices. Whatever is still queued is dropped —
+            // the peer is gone, so a write of it could only fail.
+            reader_outbound.close();
             on_line(Line::Closed);
-        })
-        .context("starting the socket reader")?;
+        }) {
+        Ok(_) => {}
+        Err(e) => {
+            // The writer is already running and parked on the queue. Without
+            // this close nothing would ever wake it: `connect` is failing,
+            // so no `Sender` escapes for a caller to `close` through, and
+            // the writer's own clone keeps `Outbound` alive for good.
+            outbound.close();
+            return Err(anyhow::Error::new(e).context("starting the socket reader"));
+        }
+    }
 
     Ok(Sender(outbound))
 }
@@ -626,6 +648,42 @@ mod tests {
             .expect("the queue")
             .messages
             .is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The read side ending is the session ending, so it has to close the
+    /// outbound queue too. When the peer goes away with nothing queued the
+    /// writer is parked on an empty queue: left open, it parks forever, and
+    /// producers go on queueing into a socket that is gone until the 4 MiB
+    /// overflow path notices and blames a compositor that is not draining.
+    #[test]
+    fn the_end_of_the_read_side_closes_the_outbound_queue() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("vbc{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("a control socket");
+
+        let sender = connect(&path, |_| {}).expect("both halves of the connection");
+        // The compositor goes away without a word, and nothing was ever
+        // queued for the writer to wake on.
+        let (peer, _) = listener.accept().expect("the shell to connect");
+        drop(peer);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sender.0.queue.lock().expect("the queue").closed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the end of the read side left the outbound queue open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        sender.send(r#"{"type":"view.layout","id":1}"#.to_owned());
+        let queue = sender.0.queue.lock().expect("the queue");
+        assert!(queue.messages.is_empty(), "a closed queue kept a batch");
+        assert_eq!(queue.bytes, 0);
+        drop(queue);
         let _ = std::fs::remove_file(&path);
     }
 
