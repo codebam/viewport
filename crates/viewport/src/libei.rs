@@ -546,9 +546,12 @@ impl ViewportState {
     /// those regions are shifted by one origin — see [`regions_for`] — so the
     /// shift comes back off here before the position is used. Scaling those
     /// against an output would put a remote pointer somewhere the operator
-    /// did not click. So the position is taken as it stands (unshifted) and
-    /// handed to the same code the other arm ends in — see
-    /// [`ViewportState::pointer_absolute_to`].
+    /// did not click. Both kinds then go through the magnifier's reading of a
+    /// place on the glass, because a remote operator is looking at the picture
+    /// and clicks what it shows — see [`ViewportState::eis_point_to_content`]
+    /// — and on to the same code the other arm ends in: see
+    /// [`ViewportState::pointer_absolute_to`] and
+    /// [`ViewportState::touch_down_at`].
     fn eis_input(&mut self, session: &OwnedObjectPath, event: InputEvent<EiInput>) {
         if self.locked {
             return;
@@ -580,18 +583,21 @@ impl ViewportState {
                 self.process_input_event::<EiInput>(InputEvent::PointerButton { event });
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
+                let at = self
+                    .eis_point_to_content((event.x(), event.y()).into(), self.eis_origin(session));
                 self.pointer_absolute_to(at, event.time());
             }
             InputEvent::TouchDown { event } => {
-                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
+                let at = self
+                    .eis_point_to_content((event.x(), event.y()).into(), self.eis_origin(session));
                 if let Some(held) = self.held_by(session) {
                     held.touches += 1;
                 }
                 self.touch_down_at(event.slot(), at, event.time());
             }
             InputEvent::TouchMotion { event } => {
-                let at = self.eis_layout_point(session, (event.x(), event.y()).into());
+                let at = self
+                    .eis_point_to_content((event.x(), event.y()).into(), self.eis_origin(session));
                 self.touch_motion_at(event.slot(), at, event.time());
             }
             InputEvent::TouchUp { event } => {
@@ -763,15 +769,37 @@ impl ViewportState {
             .map(|(origin, _)| *origin)
     }
 
-    /// A position a client sent, in the layout's coordinates — the origin it
-    /// was advertised with taken back off.
-    fn eis_layout_point(
+    /// A position a client sent, as the place in the content it meant.
+    ///
+    /// Two transforms, in the order a client's numbers travel. `origin` is the
+    /// frame the client was last advertised — see [`ViewportState::eis_origin`]
+    /// — and the shift that put it there comes back off first, because the
+    /// client answers in the frame `ei_device.region` gave it, not in the
+    /// layout's own. Everything after that point is in the layout's
+    /// coordinates, which is where the second transform starts: the glass is
+    /// read as glass, so under the magnifier the spot the operator clicked is
+    /// mapped back to the content that spot is showing
+    /// ([`ViewportState::glass_to_content`]).
+    ///
+    /// That second step is not optional for either device here. A touchscreen,
+    /// a tablet in absolute mode and a remote pointer or finger are all the
+    /// same kind of input — a place on the panel, rather than a movement of
+    /// the cursor — and a remote operator clicks what is in the picture they
+    /// are watching. Read as content directly, a click on magnified content
+    /// lands on the un-magnified interpretation of that spot, which is the
+    /// window that used to be there before the zoom.
+    ///
+    /// A relative mouse is the one input that must not be put through this,
+    /// and it never is: it reports a movement, and how far the cursor moves is
+    /// unaffected by what the screen is doing with the picture. See the header
+    /// of [`crate::magnify`].
+    fn eis_point_to_content(
         &self,
-        session: &OwnedObjectPath,
         point: Point<f64, Logical>,
+        origin: Option<Point<i64, Logical>>,
     ) -> Point<f64, Logical> {
-        self.eis_origin(session)
-            .map_or(point, |origin| eis_point_to_layout(point, origin))
+        let at = origin.map_or(point, |origin| eis_point_to_layout(point, origin));
+        self.glass_to_content(at)
     }
 
     /// Tell every connected client what the seat's modifiers are now.
@@ -951,6 +979,140 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new(Point::new(x, y), smithay::utils::Size::from((w, h)))
+    }
+
+    /// A compositor with one 1920x1080 monitor per entry of `monitors`, at the
+    /// positions given, and the outputs returned so the caller keeps them
+    /// alive: dropping the last handle takes the screen off the space.
+    fn screen(monitors: &[(i32, i32)]) -> (ViewportState, Vec<smithay::output::Output>) {
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::utils::Transform;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        let outputs = monitors
+            .iter()
+            .enumerate()
+            .map(|(index, (x, y))| {
+                let output = Output::new(
+                    format!("TEST-{}", index + 1),
+                    PhysicalProperties {
+                        size: (0, 0).into(),
+                        subpixel: Subpixel::Unknown,
+                        make: "Viewport".to_owned(),
+                        model: "Test".to_owned(),
+                        serial_number: String::new(),
+                    },
+                );
+                let mode = Mode {
+                    size: (1920, 1080).into(),
+                    refresh: 60_000,
+                };
+                output.change_current_state(
+                    Some(mode),
+                    Some(Transform::Normal),
+                    None,
+                    Some((0, 0).into()),
+                );
+                output.set_preferred(mode);
+                state.map_output_at(&output, (*x, *y));
+                output
+            })
+            .collect();
+        (state, outputs)
+    }
+
+    /// Point the compositor's cursor at a place in the layout.
+    fn put_pointer(state: &ViewportState, at: Point<f64, Logical>) {
+        state
+            .seat
+            .get_pointer()
+            .expect("a pointer")
+            .set_location(at);
+    }
+
+    /// Turn the magnifier on at twice the size.
+    fn magnify(state: &mut ViewportState) {
+        use crate::magnify::Step;
+        state.magnifier.apply(Step::In);
+        state.magnifier.apply(Step::In);
+        assert_eq!(
+            state.magnifier.zoom(),
+            2.0,
+            "two presses of the default step"
+        );
+    }
+
+    /// A remote pointer and a remote finger name a place on the glass, so
+    /// under the magnifier they land on the content that spot is showing —
+    /// the same reading a touchscreen and a tablet get in `touch_position`.
+    ///
+    /// Read as content outright, which is what this path did, an operator
+    /// clicking the middle of the magnified picture lands on whatever the
+    /// layout has at the spot they clicked rather than on what the picture
+    /// put there: at 2x that is a window 130 logical pixels to the left and
+    /// 70 above the one they were looking at.
+    #[test]
+    fn a_remote_point_is_read_as_a_place_on_the_glass() {
+        let (mut state, _outputs) = screen(&[(0, 0)]);
+        put_pointer(&state, Point::new(960.0, 540.0));
+
+        // The output starts at the origin, so its region advertises at the
+        // origin and nothing is shifted off. With the magnifier off the point
+        // stands exactly as the client sent it.
+        let frame = Some(Point::new(0, 0));
+        let clicked = Point::new(700.0, 400.0);
+        assert_eq!(state.eis_point_to_content(clicked, frame), clicked);
+
+        // At 2x, the glass of this output is showing a 960x540 region from
+        // (480, 270): the click at (700, 400) is 220 across and 130 down that
+        // picture, which is content (830, 470).
+        magnify(&mut state);
+        assert_eq!(
+            state.eis_point_to_content(clicked, frame),
+            Point::new(830.0, 470.0)
+        );
+
+        // The place the pointer itself is at is the one thing the magnifier
+        // does not move. The cursor is drawn through the transform, not put
+        // through it, so the view is centred on it and its own spot reads as
+        // itself.
+        assert_eq!(
+            state.eis_point_to_content(Point::new(960.0, 540.0), frame),
+            Point::new(960.0, 540.0)
+        );
+    }
+
+    /// The frame comes off before the glass is read, in that order: a click in
+    /// the left-hand picture of a two-monitor desk is a layout point on the
+    /// left monitor, and the magnified region it is read against is that
+    /// monitor's own — the one the pointer is on.
+    #[test]
+    fn a_remote_point_unshifts_before_the_glass_is_read() {
+        let (mut state, _outputs) = screen(&[(-1920, 0), (0, 0)]);
+        put_pointer(&state, Point::new(-960.0, 540.0));
+        magnify(&mut state);
+
+        // The layout starts at -1920, so that is the origin both regions were
+        // shifted by: the left monitor advertises at (0, 0) and the right one
+        // at (1920, 0). A client click at (400, 400) in the left picture is
+        // layout (-1520, 400) — 400 across the left monitor's glass, which at
+        // 2x from a region origin of (-1440, 270) is content (-1240, 470).
+        assert_eq!(
+            state.eis_point_to_content(Point::new(400.0, 400.0), Some(Point::new(-1920, 0))),
+            Point::new(-1240.0, 470.0)
+        );
+
+        // And the right-hand monitor is not magnified at all, because the
+        // pointer is not on it: its picture is the layout, so a click in it
+        // is the layout point its own region names.
+        assert_eq!(
+            state.eis_point_to_content(Point::new(2020.0, 400.0), Some(Point::new(-1920, 0))),
+            Point::new(100.0, 400.0)
+        );
     }
 
     fn output(

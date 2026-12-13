@@ -236,10 +236,12 @@ impl ViewportState {
     /// third monitor instead of folding every stroke onto the first. The
     /// scaling itself is [`tablet_to_layout`]; this wraps it with the
     /// geometry to scale against and the magnifier, because a pen is aimed at
-    /// what is on the screen. This is the one input path that needs the
-    /// transform at all: a mouse reports a movement, and the compositor's
-    /// cursor is at a real place whatever the screen is doing with the
-    /// picture. See `ViewportState::glass_to_content`.
+    /// what is on the screen. A libei client's pointer and touch are the same
+    /// kind of input — a place on the glass, not a movement — and take the
+    /// same transform in `crate::libei`; the one thing that must not is a
+    /// mouse, which reports how far it moved and whose cursor is at a real
+    /// place whatever the screen is doing with the picture. See
+    /// `ViewportState::glass_to_content`.
     pub(super) fn touch_position<
         E: smithay::backend::input::AbsolutePositionEvent<I>,
         I: InputBackend,

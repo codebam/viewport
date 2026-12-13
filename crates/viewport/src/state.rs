@@ -4071,15 +4071,20 @@ impl ViewportState {
     /// What is under a place on the glass.
     ///
     /// For input that names a *position on the panel* rather than a movement:
-    /// a touchscreen, and a tablet in absolute mode. Under magnification the
-    /// panel is showing a blown-up piece of the layout, so the layout point a
-    /// finger is on is not the one the fraction it reported scales to.
+    /// a touchscreen and a tablet in absolute mode (`input::tablet_touch`),
+    /// and a libei client's absolute pointer and touch (`libei`) — the remote
+    /// ones for the same reason, because the operator is looking at the
+    /// picture being captured and clicks where the content appears. Under
+    /// magnification the panel is showing a blown-up piece of the layout, so
+    /// the layout point a finger is on is not the one the fraction it reported
+    /// scales to.
     ///
-    /// Nothing else calls this, and nothing else should. A mouse reports how
-    /// far it moved, and how far the cursor moves is not affected by what the
-    /// screen is doing with the picture — putting a mouse through this would
-    /// divide its every movement by the zoom, which is a pointer that crawls.
-    /// See the header of [`crate::magnify`].
+    /// These are the only callers there are, and a relative mouse must never
+    /// become one. A mouse reports how far it moved, and how far the cursor
+    /// moves is not affected by what the screen is doing with the picture —
+    /// putting a mouse through this would divide its every movement by the
+    /// zoom, which is a pointer that crawls. See the header of
+    /// [`crate::magnify`].
     ///
     /// The output selection is [`crate::magnify::glass_to_content`]; this only
     /// supplies the live geometries and the pointer.

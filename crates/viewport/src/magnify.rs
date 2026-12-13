@@ -25,12 +25,14 @@
 // landing a few hundred pixels from where it was aimed.
 //
 // The exception is input that arrives as a *place on the glass* rather than as
-// a movement: a touchscreen, and a tablet in absolute mode. Those name a
-// physical spot on the panel, and what is at that spot is magnified content —
-// so those, and only those, are mapped back through [`View::to_content`]
-// before anything else sees them. That asymmetry is the whole of the input
-// half, and it is why `to_content` and `to_screen` are inverses that are
-// tested as such rather than two separate pieces of arithmetic.
+// a movement: a touchscreen, a tablet in absolute mode, and a remote pointer or
+// finger, which is pointed at the picture the operator is watching just as
+// surely as a pen is aimed at the panel. Those name a physical spot on the
+// glass, and what is at that spot is magnified content — so those, and only
+// those, are mapped back through [`View::to_content`] before anything else sees
+// them. That asymmetry is the whole of the input half, and it is why
+// `to_content` and `to_screen` are inverses that are tested as such rather than
+// two separate pieces of arithmetic.
 //
 // A capture — a screenshot, a screen share, a recording — comes out magnified,
 // because every one of them composites the same element list this transform is
@@ -285,9 +287,10 @@ impl View {
     /// What is under a physical spot on the glass.
     ///
     /// The inverse, and the only transform the input path performs. It is for
-    /// a touchscreen and for a tablet in absolute mode, which name a place on
-    /// the panel; a mouse names a movement, and a movement of the cursor is
-    /// unaffected by what the screen is doing with the picture.
+    /// a touchscreen, a tablet in absolute mode and a remote pointer or
+    /// finger, which all name a place on the panel; a mouse names a movement,
+    /// and a movement of the cursor is unaffected by what the screen is doing
+    /// with the picture.
     pub fn to_content(self, at: Point<f64, Logical>) -> Point<f64, Logical> {
         let x = self.origin.x + (at.x - f64::from(self.output.loc.x)) / self.zoom;
         let y = self.origin.y + (at.y - f64::from(self.output.loc.y)) / self.zoom;
@@ -379,8 +382,9 @@ pub fn view_for(
 /// unplugged) has no picture to undo. The pointer is `None` when the seat has
 /// none, which magnifies nothing for the same reason `view_for` says.
 ///
-/// Only a touchscreen and a tablet in absolute mode may come through here; see
-/// [`View::to_content`] and the header above for why a mouse must not.
+/// Only a touchscreen, a tablet in absolute mode and a libei client's
+/// absolute pointer or touch may come through here; see [`View::to_content`]
+/// and the header above for why a mouse must not.
 pub fn glass_to_content(
     magnifier: &Magnifier,
     outputs: impl IntoIterator<Item = Rectangle<i32, Logical>>,
