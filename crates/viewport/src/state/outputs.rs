@@ -424,223 +424,43 @@ impl ViewportState {
     /// Everything is validated before anything is changed. A configuration is
     /// one operation to the client that sent it, and half of it applied is a
     /// layout nobody asked for: the monitor moved and the resolution refused.
+    ///
+    /// Which configurations are acceptable is
+    /// `crate::output_management::validate_output_configuration`'s question,
+    /// asked of the heads' facts rather than of the compositor, so what it
+    /// decides can be tested without one. What is left here is reading the
+    /// state into those facts and applying what the rule approved.
     pub fn apply_output_configuration(
         &mut self,
         changes: &[crate::output_management::HeadChange],
         test_only: bool,
     ) -> bool {
-        use crate::output_management::{
-            custom_mode_size_ok, layout_coord_ok, layout_extent, layout_extent_ok, layout_rect_ok,
-            logical_size, output_scale_ok,
-        };
-        use std::collections::HashSet;
+        use crate::output_management::{validate_output_configuration, HeadFacts};
 
-        let current_heads = self.heads();
-        // Which screens are lit now, and which a configuration leaves lit.
-        //
-        // Not `heads()`, which is the list the protocol advertises: a mirror
-        // sink is lit without being a head of its own — it has no `wl_output`
-        // and no rectangle — and turning off the source of a mirroring pair
-        // promotes the sink rather than darkening the desk, which is exactly
-        // what `output.configure` accepts that disable for
-        // (`has_surviving_mirror`). A set built from the heads alone dropped
-        // the one screen that survives the configuration, so the protocol
-        // refused a disable the control socket allowed and `wlr-randr` and the
-        // display panel disagreed about the same desk.
-        let mut still_on: HashSet<String> = self
+        // Every output the compositor knows, not only the ones it advertises
+        // or has in the layout: a configuration may name a head that is
+        // switched off, and the rule has to see it before it can approve
+        // turning it back on. A mirror sink is lit without being a head of its
+        // own — it has no `wl_output` and no rectangle — so `enabled` and
+        // `mirrored` are read as separate facts rather than one list of heads.
+        let heads: Vec<HeadFacts> = self
             .physical_outputs()
             .into_iter()
-            .filter(|output| self.output_is_enabled(output))
-            .map(|output| output.name())
+            .map(|output| {
+                HeadFacts::read(
+                    &output,
+                    self.output_is_enabled(&output),
+                    self.output_mirrors.contains_key(&output.name()),
+                    self.space
+                        .output_geometry(&output)
+                        .map(|geometry| geometry.loc)
+                        .unwrap_or_default(),
+                )
+            })
             .collect();
 
-        // The logical size an output has, or would have, under a change.
-        // Mirrors `Space::output_geometry`: the transformed mode size divided
-        // by the scale, rounded up. The pointer clamp sums exactly this
-        // rectangle later, so these are the numbers that have to be safe.
-        let projected_size = |output: &Output,
-                              change: Option<&crate::output_management::HeadChange>|
-         -> Option<(i32, i32)> {
-            let mode = change
-                .and_then(|change| change.mode)
-                .or_else(|| output.current_mode())?;
-            let transform = change
-                .and_then(|change| change.transform)
-                .unwrap_or_else(|| output.current_transform());
-            let scale = change
-                .and_then(|change| change.scale)
-                .unwrap_or_else(|| output.current_scale().fractional_scale());
-            if !output_scale_ok(scale) {
-                return None;
-            }
-            // `logical_size` is `Space::output_geometry`'s arithmetic named
-            // once, so the rectangle validated here is the one the layout
-            // will use — ceiling at a fractional scale, not rounding.
-            let size = logical_size(mode.size, transform, scale)?;
-            Some((size.w, size.h))
-        };
-
-        // Every enabled rectangle as the configuration would leave it. The
-        // combined extent is what matters: one output inside the bound can
-        // still be pushed past it by a change to another, and the pointer
-        // clamp is only safe when every rectangle is.
-        let mut projected: Vec<(String, i32, i32, i32, i32)> = Vec::new();
-        for head in &current_heads {
-            if !head.enabled {
-                continue;
-            }
-            // No mode, no `Space::output_geometry` and so nothing the pointer
-            // clamp can be given; there is no extent to validate yet.
-            let Some((width, height)) = projected_size(&head.output, None) else {
-                continue;
-            };
-            if !layout_rect_ok(head.position.x, head.position.y, width, height) {
-                tracing::warn!(
-                    "{}: the current layout is outside the accepted bound",
-                    head.output.name()
-                );
-                return false;
-            }
-            projected.push((
-                head.output.name(),
-                head.position.x,
-                head.position.y,
-                width,
-                height,
-            ));
-        }
-
-        for change in changes {
-            let Some(output) = self.any_output_by_name(&change.name) else {
-                tracing::warn!("output configuration names {}, which is gone", change.name);
-                return false;
-            };
-            if change.enabled {
-                still_on.insert(change.name.clone());
-            } else {
-                still_on.remove(&change.name);
-                projected.retain(|entry| entry.0 != change.name);
-            }
-
-            if let Some(position) = change.position {
-                if !layout_coord_ok(position.x) || !layout_coord_ok(position.y) {
-                    tracing::warn!(
-                        "{}: position ({}, {}) is outside the accepted layout",
-                        change.name,
-                        position.x,
-                        position.y
-                    );
-                    return false;
-                }
-            }
-
-            if let Some(mode) = change.mode {
-                if mode.size.w <= 0 || mode.size.h <= 0 {
-                    return false;
-                }
-                if change.custom_mode && !custom_mode_size_ok(mode.size.w, mode.size.h) {
-                    tracing::warn!(
-                        "{}: refusing custom mode {}x{}",
-                        change.name,
-                        mode.size.w,
-                        mode.size.h
-                    );
-                    return false;
-                }
-                // A mode the display never offered cannot be programmed on
-                // real hardware: the kernel takes a modeline from the
-                // connector's own list. Nested has no such constraint, so a
-                // custom mode is only refused where it would actually fail.
-                let known = output.modes().contains(&mode);
-                if !known && self.udev.is_some() {
-                    tracing::warn!(
-                        "{}: {}x{}@{} is not a mode this display offers",
-                        change.name,
-                        mode.size.w,
-                        mode.size.h,
-                        mode.refresh
-                    );
-                    return false;
-                }
-            }
-            if change.scale.is_some_and(|scale| !output_scale_ok(scale)) {
-                return false;
-            }
-
-            if !change.enabled {
-                continue;
-            }
-
-            // A head that is on without a mode has no geometry for the
-            // layout to validate; setting one later validates it then.
-            let Some((width, height)) = projected_size(&output, Some(change)) else {
-                continue;
-            };
-            let (x, y) = if let Some(position) = change.position {
-                (position.x, position.y)
-            } else if let Some(existing) = projected.iter().find(|entry| entry.0 == change.name) {
-                (existing.1, existing.2)
-            } else if let Some(remembered) = self.output_memory.get(&change.name) {
-                // `set_output_enabled` puts a returning output back where it
-                // was remembered first; validate the position it will store.
-                (remembered.x, remembered.y)
-            } else {
-                // Otherwise it goes to the right of everything, as
-                // `set_output_enabled` does. This is i64 so a layout already
-                // at the bound is rejected rather than wrapped.
-                let x = projected
-                    .iter()
-                    .map(|(_, x, _, width, _)| i64::from(*x).saturating_add(i64::from(*width)))
-                    .max()
-                    .unwrap_or(0);
-                (i32::try_from(x).unwrap_or(i32::MAX), 0)
-            };
-            if !layout_rect_ok(x, y, width, height) {
-                tracing::warn!(
-                    "{}: refusing {}x{} at ({x}, {y}), outside the accepted layout",
-                    change.name,
-                    width,
-                    height
-                );
-                return false;
-            }
-            if let Some(existing) = projected.iter_mut().find(|entry| entry.0 == change.name) {
-                *existing = (change.name.clone(), x, y, width, height);
-            } else {
-                projected.push((change.name.clone(), x, y, width, height));
-            }
-        }
-
-        // The rectangles are each inside the pointer bound; the desk they make
-        // together is the shell's buffer, and that is one allocation. A layout
-        // spanning more than a mode's own largest edge is not a desk any GPU
-        // can paint, so it is refused here rather than left for the shell to
-        // fail to allocate — `x = 20000` beside a screen at zero asked for a
-        // 21920-pixel-wide surface while every coordinate was legal.
-        //
-        // No extent at all is not a refusal: a head that is on without a mode
-        // has no rectangle yet, and it is validated when it gets one.
-        if let Some(extent) = layout_extent(
-            projected
-                .iter()
-                .map(|(_, x, y, width, height)| (*x, *y, *width, *height)),
-        ) {
-            if !layout_extent_ok(extent) {
-                tracing::warn!(
-                    "refusing a layout spanning {}x{}: larger than the largest frame the \
-                     compositor can carry",
-                    extent.0,
-                    extent.1
-                );
-                return false;
-            }
-        }
-
-        // A session with every screen off cannot be turned back on from
-        // inside it. Refusing is the only thing that leaves the user a way
-        // back.
-        if still_on.is_empty() {
-            tracing::warn!("refusing a configuration that would turn every output off");
+        if !validate_output_configuration(&heads, changes, &self.output_memory, self.udev.is_some())
+        {
             return false;
         }
 
@@ -1553,48 +1373,47 @@ mod output_mode_tests {
         );
     }
 
-    /// A mirror sink is lit without being a head of its own: it has no
-    /// `wl_output` and no rectangle in the logical space, so `heads()` leaves
-    /// it out on purpose. Turning off the source of a mirroring pair promotes
-    /// the sink instead of darkening the desk — that is why `output.configure`
-    /// allows the disable — so a "would this leave every screen off" set built
-    /// from the advertised heads loses the one screen that survives. The
-    /// protocol then answered `failed` to a configuration the control socket
-    /// carried out, which is `wlr-randr` and the display panel disagreeing
-    /// about the same desk. The set has to be the screens that are scanning
-    /// out a picture, sinks included, and neither backend can be built in a
-    /// unit test — so the wiring is pinned on the source, comments stripped.
+    /// How the live state reaches `validate_output_configuration`: every output
+    /// the compositor knows, whether it is on, whether it is a mirror sink, and
+    /// where the layout has it.
+    ///
+    /// The rule itself — bounds, mirror sourcing, the last-on guard — is a pure
+    /// function and is tested directly in `output_management.rs`. What cannot be
+    /// built in a unit test is a `ViewportState` (it needs a display, a seat and
+    /// a renderer), so the reading of it into those facts is pinned on the
+    /// source: a head that is switched off has to be visible to the rule (a
+    /// configuration names it to turn it back on), and a mirror sink is lit
+    /// without owning a rectangle, so `enabled` and `mirrored` are both read.
     #[test]
-    fn the_last_on_guard_counts_the_screens_that_are_lit() {
+    fn apply_output_configuration_asks_the_rule_about_the_physical_heads() {
         let source = include_str!("outputs.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
         let start = source
             .find("pub fn apply_output_configuration(")
             .expect("apply_output_configuration in outputs.rs");
         let body = strip_line_comments(block_at(source, start));
-        let guard = body
-            .find("refusing a configuration that would turn every output off")
-            .expect("the last-on guard in apply_output_configuration");
-        let before = &body[..guard];
-        let lit = before
-            .rfind("let mut still_on")
-            .expect("the still-on set built before the guard");
-        let statement = &before[lit..];
-        let statement = &statement[..statement.find(';').expect("the still-on statement")];
         assert!(
-            statement.contains(".physical_outputs()"),
-            "the guard has to count every physical head that is on: a mirror \
-             sink is lit and is not one of the advertised heads"
+            body.contains(".physical_outputs()"),
+            "the rule has to see heads that are switched off as well: a \
+             configuration names them to turn them back on"
         );
         assert!(
-            statement.contains("self.output_is_enabled(output)"),
+            body.contains("self.output_is_enabled(&output)"),
             "a screen counts as on only while its output says it is enabled"
         );
         assert!(
-            !statement.contains("current_heads"),
-            "counting the advertised heads drops the mirror sink that survives \
-             the configuration, and the protocol refuses a disable the control \
-             socket allows"
+            body.contains("self.output_mirrors.contains_key(&output.name())"),
+            "a mirror sink is lit without owning a rectangle, so the rule needs \
+             both facts"
+        );
+        assert!(
+            body.contains("validate_output_configuration("),
+            "the rule is the pure function, not a second copy of it inline"
+        );
+        assert!(
+            !body.contains("layout_rect_ok("),
+            "bound checks belong to validate_output_configuration, where a test \
+             can drive them"
         );
     }
 
