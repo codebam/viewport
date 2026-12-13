@@ -90,6 +90,19 @@ pub(crate) fn x11_may_retract(holder: Holder) -> bool {
     holder == Holder::Xwayland
 }
 
+/// Whether an X paste is answered from the history the compositor holds.
+///
+/// Only the compositor's own offer can be: its bytes are in memory, while
+/// every other holder's are a client's to send, which the seat does by
+/// itself. The question is asked here because an X paste reaches the seat
+/// through `request_data_device_client_selection` — which serves client
+/// offers only and refuses the compositor's own with `ServerSideSelection`,
+/// dropping the fd — so the handler has to know before it asks whether the
+/// answer is its own to give.
+pub(crate) fn x11_paste_from_history(holder: Holder) -> bool {
+    holder == Holder::History
+}
+
 /// The text a paste out of the compositor's own selection is served.
 ///
 /// `current` is the entry a picker handed over. A selection the compositor
@@ -468,6 +481,22 @@ mod tests {
             x11_reassert(Claim::Keep, &[]),
             None,
             "nothing to put back is not a selection to assert"
+        );
+    }
+
+    /// An X paste of the compositor's own offer is the one the handler has to
+    /// answer itself. Every other holder is a client's to send, and asking the
+    /// seat for those is what already worked.
+    #[test]
+    fn only_the_compositors_own_offer_is_served_from_memory() {
+        assert!(x11_paste_from_history(Holder::History));
+        assert!(
+            !x11_paste_from_history(Holder::Client),
+            "a Wayland client's selection is sent by that client, not from the history"
+        );
+        assert!(
+            !x11_paste_from_history(Holder::Xwayland),
+            "Xwayland answers its own offer, and this is not the history's to serve"
         );
     }
 
