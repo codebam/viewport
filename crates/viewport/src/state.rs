@@ -1516,6 +1516,10 @@ pub struct ViewportState {
     /// The X11 window manager, once Xwayland has started. Absent until then,
     /// and absent for good if it could not be spawned.
     pub xwm: Option<smithay::xwayland::X11Wm>,
+    /// What each selection offers, by target. Kept beyond the announcement
+    /// itself because Xwayland may not have been running yet: see
+    /// [`Self::announce_selection_to_xwayland`].
+    pub(crate) selection_offers: crate::handlers::selection::Offers,
     /// The X display number, for DISPLAY.
     pub xdisplay: Option<u32>,
     /// How Xwayland says which wl_surface belongs to which X window.
@@ -2288,6 +2292,7 @@ impl ViewportState {
             _xwayland_keyboard_grab_state: xwayland_keyboard_grab_state,
             dmabuf_state,
             xwm: None,
+            selection_offers: Default::default(),
             xdisplay: None,
             xwayland_shell_state,
             xdg_decoration_state,
@@ -4360,6 +4365,11 @@ impl ViewportState {
                         }
                         state.xwm = Some(wm);
                         state.xdisplay = Some(display_number);
+                        // The selection nobody could hear about yet: anything
+                        // copied before this moment reached the `xwm`-is-absent
+                        // path and was never sent to the X server. Said again
+                        // now, before any X client can connect and paste.
+                        state.announce_selection_to_xwayland();
                         // Not written into the process environment. This runs
                         // on the event loop with every worker thread — tray,
                         // status, notifications, the bus — already live, and
@@ -4378,6 +4388,57 @@ impl ViewportState {
         });
         if let Err(e) = inserted {
             tracing::error!("inserting the Xwayland source: {e}");
+        }
+    }
+
+    /// Tell a window manager that has just started what the session already
+    /// offers.
+    ///
+    /// Xwayland arrives after the session does — it is spawned at startup and
+    /// reports Ready once it has connected — so a selection made in that first
+    /// moment has nobody to be handed to: `SelectionHandler::new_selection`
+    /// and `offer_clipboard` both find `xwm` still `None`, and the X11
+    /// selection is left owned by nobody. Nothing sends it afterwards, so
+    /// every X11 application pastes nothing at all until something else is
+    /// copied. Replaying the offers recorded in [`Self::selection_offers`] is
+    /// that second announcement: the new window manager becomes the X11
+    /// selection owner with the same mime types, and an X client's paste is
+    /// forwarded to the Wayland source exactly as it is for a copy made a
+    /// moment later.
+    ///
+    /// Nothing is replayed for a target nothing is offering, or for a
+    /// selection an X client owns — see `handlers::selection::announceable`
+    /// for why the second is not the compositor's to say again.
+    pub fn announce_selection_to_xwayland(&mut self) {
+        use smithay::wayland::selection::data_device::current_data_device_selection_userdata;
+        use smithay::wayland::selection::primary_selection::current_primary_selection_userdata;
+        use smithay::wayland::selection::SelectionTarget;
+
+        if self.xwm.is_none() {
+            return;
+        }
+        for ty in [SelectionTarget::Clipboard, SelectionTarget::Primary] {
+            let holder = match ty {
+                SelectionTarget::Clipboard => {
+                    let owner = current_data_device_selection_userdata(&self.seat);
+                    crate::clipboard::Holder::of(owner.as_deref())
+                }
+                SelectionTarget::Primary => {
+                    let owner = current_primary_selection_userdata(&self.seat);
+                    crate::clipboard::Holder::of(owner.as_deref())
+                }
+            };
+            if !crate::handlers::selection::announceable(holder) {
+                continue;
+            }
+            let Some(mimes) = self.selection_offers.of(ty) else {
+                continue;
+            };
+            let mimes = mimes.to_vec();
+            let Some(xwm) = self.xwm.as_mut() else { return };
+            if let Err(e) = xwm.new_selection(ty, Some(mimes)) {
+                tracing::warn!("could not hand the selection to Xwayland: {e}");
+            }
         }
     }
 

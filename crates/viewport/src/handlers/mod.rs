@@ -10,7 +10,7 @@ pub(crate) mod compositor;
 pub(crate) mod dmabuf;
 mod drm_lease;
 mod pointer;
-mod selection;
+pub(crate) mod selection;
 mod xdg_shell;
 
 pub mod layer_shell;
