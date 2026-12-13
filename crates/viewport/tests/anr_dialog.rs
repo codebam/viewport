@@ -25,6 +25,11 @@
 // because the ping for it was refused as already pending on a client that is
 // already being pinged.
 //
+// Being flagged does not take the window out of the shell's view either: the
+// dialog it raised belongs to the compositor's state, so the test asks
+// `view.query` — what a reloaded shell does — and expects the dialog replayed,
+// because the page that asked did not exist when it was first raised.
+//
 // The waits are the ANR deadline itself — several seconds each — so this is a
 // slow test by nature, not by accident.
 //
@@ -490,6 +495,29 @@ fn test_mode() {
         compositor.log()
     );
     println!("ok: a window that does not pong is flagged view.anr");
+
+    // The dialog has to survive the page that raised it, too. `view.query` is
+    // what a reloaded shell sends, and the reply has to carry the flag: the
+    // window is still not answering, and the new page never saw the first
+    // `view.anr`.
+    let _ = ipc.drain(Duration::from_millis(200));
+    ipc.send(r#"{"type":"view.query"}"#);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut replayed = false;
+    while Instant::now() < deadline && !replayed {
+        pump(&connection, &mut queue, &mut client);
+        for message in ipc.drain(Duration::from_millis(100)) {
+            if message["type"] == "view.anr" && message["id"].as_u64() == Some(id) {
+                replayed = true;
+            }
+        }
+    }
+    assert!(
+        replayed,
+        "view.query did not replay the still-flagged window, so a reloaded shell loses the dialog:\n{}",
+        compositor.log()
+    );
+    println!("ok: view.query replays the dialog of a still-flagged window");
 
     // 2. `wait`: the window is left running — the difference from `quit`, and
     // the one thing a user choosing it is asking for.

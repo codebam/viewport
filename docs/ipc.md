@@ -170,7 +170,7 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `view.confine_pointer` | `id`, `confine` (required boolean) — the current first-matching rule confines the pointer to this window while it is focused (Hyprland's `confine_pointer` effect): motion is clamped to the window's box without the client asking for a constraint, and a client's own pointer lock still wins. Required for the same reason |
 | `view.anr_resolve` | `id`, `action` (`"wait"` or `"quit"`) — the shell's answer to a not-responding dialog (`view.anr`): `quit` forces the window's client closed with the protocol's unresponsive error, `wait` leaves it be. Either clears the flag |
 | `view.decorations` | `id`, optional `decorate` (boolean or null) — the current first-matching rule asks for server decorations on this window, or, with null or absent, hands the decision back to the global policy (Hyprland's `decorate` effect) |
-| `view.query` | — replays `config` and a `view.added` for every mapped window |
+| `view.query` | — replays `config`, a `view.added` for every mapped window, and a `view.anr` for every window still flagged as not responding (so a reloaded or restarted shell gets a dialog it did not live through) |
 | `shell.focus` | — |
 | `background.focus` | — (toggles the keyboard onto the wallpaper terminal and back) |
 | `shell.overview` | `active` |
