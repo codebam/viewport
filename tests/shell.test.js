@@ -4487,6 +4487,175 @@ if (mode === 'tiling') {
       && !view.el.classList.contains('tile') && view.el.hidden === false);
     emit({ type: 'config', layout: 'matrix' });
   }
+
+  {
+    /* The halving, at the three depths that matter.
+     *
+     * Two windows (nothing to divide — the column is one slot and it takes the
+     * whole height), four (the column's whole depth on this screen) and eight
+     * (past it, so the series stops and the overflow stacks in the last slot
+     * rather than shrinking under the minimum). Whichever it is, the column is
+     * the same geometric series: each slot takes half of what the one above it
+     * left, the last rectangle placed takes the remainder instead of a half,
+     * and the column therefore ends flush with the bottom edge with no dead
+     * space under it. */
+    for (const n of [2, 4, 8]) {
+      const laid = lay(n);
+      const slots = laid.filter((g) => g.tier === 'slot');
+      const stacked = laid.filter((g) => g.tier === 'stacked');
+      const drawn = laid.filter((g) => g.tier !== 'primary' && !g.hidden);
+
+      check(`${n} windows all come back with a rectangle`,
+        laid.length === n && new Set(laid.map((g) => g.id)).size === n);
+      check(`and exactly one of them is the primary`,
+        laid.filter((g) => g.tier === 'primary').length === 1);
+      /* Every slot that is not the last rectangle placed has to be half of the
+         one above it, to the pixel — a rounding rule of its own would drift the
+         column away from the bottom edge by a pixel per window. Anchored twice:
+         the first slot against the column's own height, so a split that halves
+         the wrong quantity is caught at the top, and every later one against
+         its predecessor, so a per-slot error is caught where it is introduced. */
+      check(`the ${n}-window column halves slot by slot`,
+        (slots.length < 2
+          || Math.abs(slots[0].height - (SCREEN.height - gap) / 2) <= 1)
+        && slots.every((s, i) => i === 0
+          || (i === slots.length - 1 && stacked.length === 0)
+          || Math.abs(s.height - (slots[i - 1].height - gap) / 2) <= 1));
+      check(`and no slot is ever given less than the minimum`,
+        slots.every((s) => s.height >= minSlotHeight));
+      check(`the ${n}-window column has no gap and no overlap`,
+        drawn.every((g, i) => i === 0
+          || g.y === drawn[i - 1].y + drawn[i - 1].height + gap));
+      check(`and it reaches the bottom edge exactly`,
+        drawn.at(-1).y + drawn.at(-1).height === SCREEN.height);
+    }
+  }
+
+  {
+    /* Captured while the first workspace is still showing, with its first
+       window in focus: arriving back on it later focuses exactly that window,
+       so the round trip moves nothing and the comparison is of the arrangement
+       alone. */
+    const treeFirst1 = globalThis.__shell.idsOfForTest(1)[0];
+    emit({ type: 'view.focused', id: treeFirst1 });
+    const ws1Order = matrix.order(1);
+    const ws1Layout = matrix.recalculate(1, SCREEN);
+
+    /* The order the halves follow is the focus history, not the tree.
+     *
+     * Eight windows on a workspace of their own, opened in tree order and then
+     * focused out of order, so the two disagree: the primary is the window
+     * focused last rather than the first the tree hands back, and the column
+     * under it is the rest of the history in the order it was focused. That is
+     * the whole claim this layout makes, and it is the one thing a tree of rows
+     * and columns cannot express. */
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [2] });
+    check('a workspace of its own to fill', globalThis.__shell.outputs.get('DP-1').workspace === 2);
+
+    const many = [601, 602, 603, 604, 605, 606, 607, 608];
+    for (const id of many) {
+      emit({ type: 'view.added', id, title: `m${id}`, app_id: 'matrix-many',
+        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+        width: 800, height: 600 });
+    }
+    emit({ type: 'view.focused', id: 604 });
+
+    const eight = matrix.recalculate(2, SCREEN);
+    check('the primary is the window focused last, not the first in the tree',
+      eight[0].id === 604 && eight[0].tier === 'primary');
+    check('the column is the rest of the history, most recent first',
+      eight.slice(1, 4).map((g) => g.id).join() === '608,607,606');
+    check('and the overflow is stacked in the last slot, still in history order',
+      eight.filter((g) => g.tier === 'stacked').map((g) => g.id).join()
+        === '605,603,602,601');
+    check('so the history, not the tree, decides where the halving falls',
+      Math.abs(eight[1].height - (SCREEN.height - gap) / 2) <= 1
+        && Math.abs(eight[2].height - (eight[1].height - gap) / 2) <= 1);
+
+    /* Closing a window that is not the focused one, and is not even adjacent
+       to it. The slot it held has to close up — the windows below move up, the
+       series continues — rather than being left as a hole in the column. */
+    const primaryBefore = eight[0];
+    const topBefore = eight[1];
+    emit({ type: 'view.removed', id: 607 });
+
+    const seven = matrix.recalculate(2, SCREEN);
+    check('the closed window leaves the history and the order',
+      !matrix.stack.includes(607) && !matrix.order(2).includes(607));
+    check('the focused window closes over it with the rectangle it had',
+      seven[0].id === 604 && seven[0].x === primaryBefore.x
+        && seven[0].y === primaryBefore.y && seven[0].width === primaryBefore.width
+        && seven[0].height === primaryBefore.height);
+    check('the slot above the gap keeps the rectangle it had',
+      seven[1].id === 608 && seven[1].y === topBefore.y
+        && seven[1].height === topBefore.height);
+    check('and the windows below move up into the slot it left',
+      seven[2].id === 606
+        && seven[2].y === seven[1].y + seven[1].height + gap);
+    check('the column is still flush with the bottom, nothing left over',
+      seven.filter((g) => g.tier !== 'primary' && !g.hidden).at(-1).y
+        + seven.filter((g) => g.tier !== 'primary' && !g.hidden).at(-1).height
+        === SCREEN.height);
+    check('and every remaining window still has one rectangle',
+      seven.length === 7 && new Set(seven.map((g) => g.id)).size === 7);
+
+    /* Focus is a splice, not an append. A window already in the history at any
+       depth moves to the front and the list keeps its length; a duplicate entry
+       would hand one window two slots and leave the column a window short. */
+    const depth = matrix.stack.length;
+    emit({ type: 'view.focused', id: 604 });
+    check('focusing the window already in focus changes nothing',
+      matrix.stack[0] === 604 && matrix.stack.length === depth
+        && matrix.stack.filter((id) => id === 604).length === 1);
+    emit({ type: 'view.focused', id: 605 });
+    check('and focusing one from the middle moves it rather than copying it',
+      matrix.stack[0] === 605 && matrix.stack.length === depth
+        && matrix.stack.filter((id) => id === 605).length === 1);
+    check('the history never names the same window twice',
+      new Set(matrix.stack).size === matrix.stack.length);
+    const ord = matrix.order(2);
+    check('nor does the order the layout is built from',
+      ord[0] === 605 && ord.length === 7 && new Set(ord).size === 7);
+
+    /* A switch is not a reset. The history is one list for the whole session,
+       so leaving a workspace and coming back has to put its windows back in the
+       same rectangles: nothing on the workspace carries the arrangement, the
+       order it is laid out in is what remembered it. Each workspace's first
+       window is focused above, so arriving focuses one that is already at the
+       head — the round trip moves nothing and what is compared is the
+       arrangement alone. A switch that rebuilt the column from tree order
+       instead of from the history fails every one of these. */
+    emit({ type: 'view.focused', id: globalThis.__shell.idsOfForTest(2)[0] });
+    const ws2Order = matrix.order(2);
+    const ws2Layout = matrix.recalculate(2, SCREEN);
+
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [1] });
+    check('switching shows the workspace that was asked for',
+      globalThis.__shell.outputs.get('DP-1').workspace === 1);
+    check('and arriving focuses the workspace\'s first window in tree order',
+      globalThis.__shell.focusedIdForTest === treeFirst1);
+    check('the first workspace comes back with its history as it was',
+      matrix.order(1).join() === ws1Order.join());
+    check('so its arrangement is the one it had before the switch, exactly',
+      JSON.stringify(matrix.recalculate(1, SCREEN)) === JSON.stringify(ws1Layout));
+
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [2] });
+    check('and the workspace left behind keeps its own arrangement',
+      globalThis.__shell.outputs.get('DP-1').workspace === 2
+        && matrix.order(2).join() === ws2Order.join());
+    check('restored to the same rectangles it had before the switch',
+      JSON.stringify(matrix.recalculate(2, SCREEN)) === JSON.stringify(ws2Layout));
+
+    /* Leave the session as it was found: the eight windows gone, the first
+       workspace showing, and a history with no ids of removed windows in it. */
+    for (const id of many) emit({ type: 'view.removed', id });
+    emit({ type: 'shell.command', command: 'workspace.switch', args: [1] });
+    check('and the emptied workspace leaves nothing of itself behind',
+      matrix.order(2).length === 0
+        && matrix.stack.every((id) => globalThis.__shell.views.has(id))
+        && globalThis.__shell.outputs.get('DP-1').workspace === 1);
+  }
+
   const laidOut = new Set(sent.filter((m) => m.type === 'view.layout')
     .map((m) => m.id).filter((id) => id <= 4));
   check('every window still reachable', laidOut.size === 4);
