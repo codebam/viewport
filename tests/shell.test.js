@@ -653,6 +653,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' notificationAgeForTest: notificationAge,'
   + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' get powerEl() { return powerEl; },'
+  /* The power picker's two pure helpers: the duration the battery line is
+     drawn from and the sentence each profile gets. The mapping and the
+     rounding are answers a test can state exactly, which a rendered row is
+     not — the row is checked by what it carries, these by what they say. */
+  + ' powerForTest: { duration: formatBatteryDuration,'
+  + '   describe: powerProfileDescription, text: batteryTimeText },'
   + ' get networkEl() { return networkEl; },'
   + ' get bluetoothEl() { return bluetoothEl; },'
   + ' get settingsEl() { return settingsEl; },'
@@ -6851,7 +6857,7 @@ if (mode === 'scrolling') {
        explains for the reason — is where the rows actually live. */
     const rows = globalThis.__shell.powerEl.children[0]?.children[0]?.children ?? [];
     check('every profile the compositor listed is a row',
-      rows.length === 3 && rows[1].textContent === 'balanced');
+      rows.length === 3 && rows[1].children[0].textContent === 'balanced');
 
     before = sent.length;
     (rows[0].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
@@ -6892,6 +6898,111 @@ if (mode === 'scrolling') {
     check('and no battery takes the widget off the bar',
       el.textContent === '');
     emit({ type: 'config', layout: mode });
+  }
+
+  /* Time remaining and profile descriptions. The battery line is a fact
+     about the battery, drawn once above the verbs; the descriptions are
+     facts about the choice, drawn on the row. Both are absent when there is
+     nothing truthful to say — an unknown duration, a battery UPower declined
+     to estimate, a profile name this page has no sentence for. */
+  {
+    const power = globalThis.__shell.powerForTest;
+    /* The em dash the battery line is built around, named as a code point
+       rather than copied from power.js: a literal here cannot drift from the
+       source only by accident, and one written out as hex digits states what
+       the character is without relying on this file and that one sharing an
+       encoding. */
+    const dash = String.fromCodePoint(0x2014);
+
+    /* The duration formatter, stated exactly: seconds never reach the page,
+       a sub-minute remainder rounds up rather than down to nothing, and an
+       unknown estimate is empty rather than a guess. */
+    check('a duration under an hour is minutes',
+      power.duration(45 * 60) === '45m');
+    check('and an hour and a quarter is hours and minutes',
+      power.duration(2 * 3600 + 15 * 60) === '2h 15m');
+    check('and whole hours drop the minutes',
+      power.duration(2 * 3600) === '2h');
+    check('and a remainder under a minute rounds up, not down to nothing',
+      power.duration(30) === '1m');
+    check('and no estimate formats as nothing',
+      power.duration(undefined) === '' && power.duration(0) === '' &&
+        power.duration(-60) === '' && power.duration(NaN) === '');
+
+    check('a discharging battery quotes its time to empty',
+      power.text({ percentage: 87, state: 'discharging', time_to_empty: 8100 }) ===
+        `87% ${dash} about 2h 15m left`);
+    check('a charging battery quotes its time to full',
+      power.text({ percentage: 40, state: 'charging', time_to_full: 2700 }) ===
+        `40% ${dash} about 45m to full`);
+    /* A discharging battery with no estimate draws no line at all — the
+       percentage is already on the bar, and a bare `87%` in the picker would
+       say nothing but take a row to say it. A charging one still says so: the
+       bar shows a bolt or its own glyph for that, but the words are the
+       picker's whole job here. */
+    check('a battery with no estimate to quote draws no line',
+      power.text({ percentage: 87, state: 'discharging' }) === '' &&
+        power.text({ percentage: 40, state: 'charging' }) ===
+          `40% ${dash} charging`);
+    check('a battery with no time to empty does not quote its time to full',
+      power.text({ percentage: 87, state: 'discharging', time_to_full: 2700 }) ===
+        '');
+    check('and no battery, or no percentage, draws no line at all',
+      power.text(null) === '' && power.text({ state: 'discharging' }) === '');
+
+    /* The descriptions, stated exactly. A name the daemon defines today gets
+       its sentence; a name it does not — a vendor profile, a typo — gets
+       nothing rather than a wrong explanation. */
+    check('each known profile is explained in one line',
+      power.describe('power-saver') === 'Saves battery, at some speed' &&
+        power.describe('balanced') === 'A balance of speed and battery' &&
+        power.describe('performance') === 'Full speed, uses more battery');
+    check('and an unknown profile gets no explanation',
+      power.describe('vendor-boost') === '');
+
+    /* The same facts, as drawn. The profile rows carry name and description
+       as separate children (the way network.js splits a row), so the name is
+       still the row's first child and the description its second; a name
+       with no sentence draws no second child at all. The battery line is one
+       `.power-time` over the separator, present only when there is an
+       estimate to quote. */
+    emit({ type: 'power.update',
+      batteries: [{ percentage: 87, state: 'discharging', time_to_empty: 8100 }],
+      on_battery: true, lid_closed: false, profile: 'balanced',
+      profiles: ['power-saver', 'balanced', 'performance', 'vendor-boost'] });
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const dialog = globalThis.__shell.powerEl.children[0];
+    const list = dialog.children.find((c) => c._classes.has('power-list'));
+    const rows = list.children;
+    check('a profile row carries its one-line description',
+      rows[0].children.length === 2 &&
+        rows[0].children[0].textContent === 'power-saver' &&
+        rows[0].children[1].textContent === 'Saves battery, at some speed');
+    check('and the keyboard reader hears the name and its meaning',
+      rows[1].attrs['aria-label'] ===
+        'balanced, A balance of speed and battery' &&
+        rows[1].attrs['aria-checked'] === 'true');
+    check('an unknown profile draws no description',
+      rows[3].children.length === 1 &&
+        rows[3].children[0].textContent === 'vendor-boost' &&
+        rows[3].attrs['aria-label'] === 'vendor-boost');
+    const time = dialog.children.find((c) => c._classes.has('power-time'));
+    check('and the picker carries the time remaining over the verbs',
+      !!time && time.textContent ===
+        `87% ${dash} about 2h 15m left`);
+
+    /* And the other half of "hide it when unknown": a battery with no
+       estimate draws no line at all, rather than an empty row. */
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    emit({ type: 'power.update',
+      batteries: [{ percentage: 87, state: 'discharging' }],
+      on_battery: true, lid_closed: false, profile: 'balanced',
+      profiles: ['balanced'] });
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const bare = globalThis.__shell.powerEl.children[0];
+    check('a battery with no estimate draws no time line',
+      !bare.children.some((c) => c._classes.has('power-time')));
+    emit({ type: 'shell.command', command: 'power', args: [] });
   }
 
   /* The power rows. The four that sit below any profiles — suspend, power
