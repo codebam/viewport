@@ -15,6 +15,10 @@
 //    the arrival entry, so the next frame recorded a fresh one and faded in
 //    again. The menu blinked in and out on every fade period. Settling must keep
 //    the entry (prune_fades forgets it when the popup is destroyed).
+// 3. The per-output window filter asked whether the toplevel's own geometry
+//    overlapped the output, so a menu that hangs past its window and over the
+//    seam onto the next monitor was dropped by that output and cut off at the
+//    screen edge. The filter asks about the popup-inclusive footprint instead.
 //
 // This maps a real window and a real solid-colour xdg_popup on the first
 // output, then reads the screen back through wlr-screencopy while keeping a
@@ -369,6 +373,8 @@ fn place_window(
     ipc: &mut common::Client,
     client: &mut Client,
     queue: &mut EventQueue<Client>,
+    x: i32,
+    y: i32,
 ) -> u64 {
     let qh = queue.handle();
     let surface = client
@@ -408,7 +414,7 @@ fn place_window(
 
     let id = view_id_for(ipc, "popup-window");
     ipc.send(&format!(
-        r#"{{"type":"view.layout","id":{id},"x":100,"y":100,"width":400,"height":300}}"#
+        r#"{{"type":"view.layout","id":{id},"x":{x},"y":{y},"width":400,"height":300}}"#
     ));
     ipc.send(&format!(r#"{{"type":"view.focus","id":{id}}}"#));
     assert_eq!(ipc.expect("view.focused")["id"].as_u64(), Some(id));
@@ -421,12 +427,12 @@ fn place_window(
 }
 
 /// A solid-colour popup anchored inside the window, the way a menu is.
-fn open_popup(client: &mut Client, queue: &mut EventQueue<Client>) {
+fn open_popup(client: &mut Client, queue: &mut EventQueue<Client>, anchor_x: i32, anchor_y: i32) {
     let qh = queue.handle();
     let wm_base = client.wm_base.as_ref().expect("xdg_wm_base");
     let positioner = wm_base.create_positioner(&qh, ());
     positioner.set_size(POPUP_W, POPUP_H);
-    positioner.set_anchor_rect(50, 50, 1, 1);
+    positioner.set_anchor_rect(anchor_x, anchor_y, 1, 1);
     positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
     positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
     let surface = client
@@ -519,10 +525,15 @@ fn wait_captures(
 
 /// How many pixels of the first output's capture are the popup's colour.
 fn green_count(client: &Client) -> usize {
+    green_count_on(client, 0)
+}
+
+/// How many pixels of one output's capture are the popup's colour.
+fn green_count_on(client: &Client, output_index: usize) -> usize {
     let want = POPUP_COLOR & 0x00ff_ffff;
     let mut count = 0usize;
     for cap in client.captures.values() {
-        if cap.output_index != 0 || !cap.ready {
+        if cap.output_index != output_index || !cap.ready {
             continue;
         }
         let Some(fd) = cap.fd.as_ref() else { continue };
@@ -567,9 +578,22 @@ fn test_mode() {
     // reset the first's popup fade every frame, so it never showed.
     run_case("one", false);
     run_case("two", true);
+    // And a menu that hangs over the seam is drawn on both outputs, not cut
+    // off at the edge of the one its window sits on.
+    run_seam_case();
 }
 
-fn run_case(tag: &str, second_output: bool) {
+/// A compositor, a client connected to it, and the control socket: what every
+/// case needs before it can map anything.
+struct Desk {
+    compositor: Compositor,
+    connection: Connection,
+    queue: EventQueue<Client>,
+    client: Client,
+    ipc: common::Client,
+}
+
+fn open_desk(tag: &str, second_output: bool) -> Desk {
     let exe = std::env::current_exe().expect("current exe");
     let dir = std::env::temp_dir().join(format!("viewport-popup-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("test dir");
@@ -624,8 +648,26 @@ fn run_case(tag: &str, second_output: bool) {
         );
     }
 
-    place_window(&mut ipc, &mut client, &mut queue);
-    open_popup(&mut client, &mut queue);
+    Desk {
+        compositor,
+        connection,
+        queue,
+        client,
+        ipc,
+    }
+}
+
+fn run_case(tag: &str, second_output: bool) {
+    let Desk {
+        compositor,
+        connection,
+        mut queue,
+        mut client,
+        mut ipc,
+    } = open_desk(tag, second_output);
+
+    place_window(&mut ipc, &mut client, &mut queue, 100, 100);
+    open_popup(&mut client, &mut queue, 50, 50);
 
     // Watch the screen across several fade periods, keeping a capture pending
     // on every output the whole time. Two things must hold: the popup's colour
@@ -679,4 +721,69 @@ fn run_case(tag: &str, second_output: bool) {
         compositor.log()
     );
     println!("ok: the popup fades in and stays visible on the {tag}-output desk");
+}
+
+/// A menu that hangs past its window and over the seam onto the monitor beside
+/// it has to be drawn by *both* outputs. The per-output window filter used to
+/// ask whether the toplevel's own geometry overlapped the output, so the
+/// second output dropped the window entirely and the share of the menu past
+/// the seam was never drawn there — the menu was cut off at the screen edge.
+fn run_seam_case() {
+    let tag = "seam";
+    let Desk {
+        compositor,
+        connection,
+        mut queue,
+        mut client,
+        mut ipc,
+    } = open_desk(tag, true);
+
+    // Outputs are 1920x1080 and laid out in a row, so the seam is at x = 1920.
+    // The window stops 20 px short of it; its menu opens at the window's right
+    // edge and runs 200 px, so 130 px of it are on the second output.
+    place_window(&mut ipc, &mut client, &mut queue, 1500, 100);
+    open_popup(&mut client, &mut queue, 350, 50);
+
+    // Same shape as the fade cases: keep a capture pending on every output and
+    // sample, so both frame builders run on the same headless tick. Counted
+    // exactly, so the popup's colour only registers once its fade is spent.
+    let start = Instant::now();
+    let grace = Duration::from_millis(400);
+    let window = Duration::from_millis(1500);
+    let (mut here, mut across) = (0usize, 0usize);
+    let mut frames = 0usize;
+    while start.elapsed() < window {
+        request_captures(&mut client, &mut queue);
+        if !wait_captures(&connection, &mut queue, &mut client) {
+            panic!("a capture never settled ({tag}):\n{}", compositor.log());
+        }
+        let failed = client.captures.values().any(|cap| cap.failed);
+        assert!(!failed, "a capture failed ({tag}):\n{}", compositor.log());
+        let on_window_output = green_count_on(&client, 0);
+        let on_next_output = green_count_on(&client, 1);
+        clear_captures(&mut client);
+        if start.elapsed() >= grace {
+            frames += 1;
+            here = here.max(on_window_output);
+            across = across.max(on_next_output);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(frames > 0, "no frames were sampled after the fade-in grace");
+    assert!(
+        here > 5000,
+        "the menu was not drawn on its own output either: {here} px at most:\n{}",
+        compositor.log()
+    );
+    assert!(
+        across > 5000,
+        "the overhang past the seam was dropped by the second output: at most \
+         {across} px of the menu there:\n{}",
+        compositor.log()
+    );
+    println!(
+        "ok: a menu over the seam is drawn on both outputs ({here} px here, \
+         {across} px across)"
+    );
 }
