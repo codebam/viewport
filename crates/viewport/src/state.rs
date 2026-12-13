@@ -4054,15 +4054,18 @@ impl ViewportState {
     /// draw and the touch path asks it what a spot on the glass is over, and
     /// if those two ever answered differently a finger would land somewhere
     /// other than where it was put.
+    ///
+    /// The rule itself is [`crate::magnify::view_for`], so it can be tested
+    /// without a compositor; this only supplies the live pointer.
     pub fn magnified_view(&self, output: Rectangle<i32, Logical>) -> Option<crate::magnify::View> {
-        if !self.magnifier.is_on() {
-            return None;
-        }
-        let at = self.seat.get_pointer()?.current_location();
-        if !output.to_f64().contains(at) {
-            return None;
-        }
-        Some(crate::magnify::View::new(output, self.magnifier.zoom(), at))
+        crate::magnify::view_for(&self.magnifier, output, self.pointer_location())
+    }
+
+    /// Where the seat's pointer is, if there is one.
+    fn pointer_location(&self) -> Option<Point<f64, Logical>> {
+        self.seat
+            .get_pointer()
+            .map(|pointer| pointer.current_location())
     }
 
     /// What is under a place on the glass.
@@ -4077,22 +4080,15 @@ impl ViewportState {
     /// screen is doing with the picture — putting a mouse through this would
     /// divide its every movement by the zoom, which is a pointer that crawls.
     /// See the header of [`crate::magnify`].
+    ///
+    /// The output selection is [`crate::magnify::glass_to_content`]; this only
+    /// supplies the live geometries and the pointer.
     pub fn glass_to_content(&self, at: Point<f64, Logical>) -> Point<f64, Logical> {
-        if !self.magnifier.is_on() {
-            return at;
-        }
-        let Some(output) = self.space.outputs().find_map(|output| {
-            let geometry = self.space.output_geometry(output)?;
-            geometry.to_f64().contains(at).then_some(geometry)
-        }) else {
-            return at;
-        };
-        match self.magnified_view(output) {
-            Some(view) => view.to_content(at),
-            // The touch landed on a screen that is not the magnified one, so
-            // what is on it is what it looks like.
-            None => at,
-        }
+        let outputs = self
+            .space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output));
+        crate::magnify::glass_to_content(&self.magnifier, outputs, self.pointer_location(), at)
     }
 }
 
