@@ -1403,6 +1403,15 @@ fn event_table() -> Vec<EventCase> {
             omitted: &["toggle", "checked", "icon", "children"],
         },
         EventCase {
+            event: Event::TrayMenuClosed {
+                id: "item-1".into(),
+            },
+            expected: serde_json::json!({
+                "type": "tray.menu.closed", "id": "item-1",
+            }),
+            omitted: &[],
+        },
+        EventCase {
             event: Event::ClipboardHistory {
                 entries: vec![ClipboardEntry {
                     id: 2,
