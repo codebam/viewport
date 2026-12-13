@@ -368,6 +368,10 @@ impl XwmHandler for ViewportState {
     }
 
     /// An X client is pasting: hand it the Wayland selection.
+    ///
+    /// The clipboard arm asks the seat who holds the selection first, because
+    /// only one holder can be served from the seat's own helper — see
+    /// `answer_x11_paste`.
     fn send_selection(
         &mut self,
         _xwm: XwmId,
@@ -375,14 +379,13 @@ impl XwmHandler for ViewportState {
         mime_type: String,
         fd: std::os::unix::io::OwnedFd,
     ) {
-        use smithay::wayland::selection::data_device::request_data_device_client_selection;
         use smithay::wayland::selection::primary_selection::request_primary_client_selection;
 
         // The two return different error types, so each is reported where it
         // happens rather than unified into something less specific.
         match selection {
             SelectionTarget::Clipboard => {
-                if let Err(e) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+                if let Err(e) = self.answer_x11_paste(mime_type, fd) {
                     tracing::warn!("could not hand the clipboard to Xwayland: {e}");
                 }
             }
@@ -513,6 +516,43 @@ impl XwmHandler for ViewportState {
 }
 
 impl ViewportState {
+    /// Answer an X client's paste of the clipboard.
+    ///
+    /// Who holds the selection decides what can be served here, and the seat
+    /// is asked the same question `SelectionHandler::send_selection` asks for
+    /// a Wayland paste. `request_data_device_client_selection` serves a
+    /// *client-owned* offer; for a compositor-owned one it answers
+    /// `SelectionRequestError::ServerSideSelection` and drops the fd, so the
+    /// transfer Xwayland is waiting on reads EOF and the X paste fails with
+    /// nothing in it — which is what a picked history entry used to do, while
+    /// the same entry pasted into a Wayland client worked. The history's
+    /// bytes are already in memory, so they are served from there; every other
+    /// holder is a client's to send, and the seat does that.
+    fn answer_x11_paste(
+        &mut self,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+    ) -> Result<(), smithay::wayland::selection::data_device::SelectionRequestError> {
+        use smithay::wayland::selection::data_device::{
+            current_data_device_selection_userdata, request_data_device_client_selection,
+        };
+
+        let holder = crate::clipboard::Holder::of(
+            current_data_device_selection_userdata(&self.seat).as_deref(),
+        );
+        if super::selection::x11_paste_from_history(holder) {
+            // A cleared history with the offer still standing is the one case
+            // with nothing to send: the paste is answered with an empty
+            // transfer, as a Wayland paste out of a cleared history is.
+            // Falling through instead would only re-derive the refusal below.
+            if let Some(text) = super::selection::paste_text(&self.clipboard) {
+                crate::clipboard::serve(text, fd);
+            }
+            return Ok(());
+        }
+        request_data_device_client_selection(&self.seat, mime_type, fd)
+    }
+
     /// Start a pointer operation requested through `_NET_WM_MOVERESIZE`.
     ///
     /// X11 supplies no Wayland serial here. The active implicit grab is the
@@ -681,6 +721,105 @@ fn x11_resize_edges(edge: ResizeEdge) -> (&'static str, (bool, bool)) {
         ResizeEdge::BottomRight => ("bottom-right", (false, false)),
         ResizeEdge::Left => ("left", (true, false)),
         ResizeEdge::Right => ("right", (false, false)),
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use std::io::Read as _;
+    use std::os::unix::io::OwnedFd;
+    use std::time::Duration;
+
+    use smithay::wayland::selection::data_device::{
+        set_data_device_selection, SelectionRequestError,
+    };
+
+    use super::*;
+
+    fn test_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    /// The compositor's own offer, installed the way a pick installs it.
+    fn offer_history(state: &mut ViewportState) {
+        let dh = state.display_handle.clone();
+        set_data_device_selection(
+            &dh,
+            &state.seat,
+            crate::clipboard::offered_mimes(),
+            crate::clipboard::Owner::History,
+        );
+    }
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        smithay::reexports::rustix::pipe::pipe().expect("pipe")
+    }
+
+    /// What the paster reads off its end of the pipe.
+    ///
+    /// Read to EOF on a thread because the writer end lives on the clipboard's
+    /// own thread: EOF is the writer closing it, and nothing arrives before
+    /// that. `None` is a read that failed rather than an empty paste.
+    fn read_paste(read: OwnedFd) -> Option<String> {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = done.send(
+                std::fs::File::from(read)
+                    .read_to_string(&mut text)
+                    .map(|_| text),
+            );
+        });
+        wait.recv_timeout(Duration::from_secs(10))
+            .expect("the transfer never finished")
+            .ok()
+    }
+
+    /// A picked entry is in memory, and an X paste of it gets the text.
+    #[test]
+    fn a_paste_out_of_the_history_is_served_the_picked_text() {
+        let mut state = test_state();
+        state.clipboard.record("the older copy".to_owned());
+        state.clipboard.record("the newer copy".to_owned());
+        let picked = state.clipboard.entries()[1].id;
+        state
+            .clipboard
+            .take(picked)
+            .expect("the entry the picker answered with");
+        offer_history(&mut state);
+
+        let (read, write) = pipe();
+        let result = state.answer_x11_paste("UTF8_STRING".to_owned(), write);
+        assert!(result.is_ok(), "the history is served here: {result:?}");
+        assert_eq!(
+            read_paste(read).as_deref(),
+            Some("the older copy"),
+            "the X client is handed the entry the user picked"
+        );
+    }
+
+    /// A client's own selection is not the compositor's to serve: the paste
+    /// still goes to the seat, which is what already worked.
+    #[test]
+    fn a_paste_of_a_clients_own_selection_is_left_to_the_seat() {
+        let mut state = test_state();
+        state.clipboard.record("the history".to_owned());
+
+        let (read, write) = pipe();
+        let result = state.answer_x11_paste("UTF8_STRING".to_owned(), write);
+        assert!(
+            matches!(result, Err(SelectionRequestError::NoSelection)),
+            "this test's client offers nothing, so the seat says so: {result:?}"
+        );
+        assert_eq!(
+            read_paste(read).as_deref(),
+            Some(""),
+            "and the history is not handed over in its place"
+        );
     }
 }
 
