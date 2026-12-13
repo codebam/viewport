@@ -34,6 +34,17 @@ to summarise rather than to duplicate.
   depth can never exceed nodes − 1), which refuses nothing the budget
   would have allowed, and the walk is iterative so a nest the budget
   allows deep cannot overflow the call stack on the way back up.
+- The matrix layout's gap is clamped against the area before anything is
+  placed. `columnX` was built from the raw configured gap, so a gap wider
+  than the screen (200px on 100px, or the `1 << 20` the compositor accepts
+  over a file or the settings panel) put the column clean off the output
+  and every secondary window drawn nowhere; and an edge gap wider than the
+  output made `matrixAreaOf` answer null, which blanked the workspace.
+  The effective gap and the edge inset are now both clamped to the area
+  they have to fit in, so both degrade to a narrow gap rather than to no
+  windows. The config-file path also takes the runtime `config.gaps`
+  ceiling (`1 << 20`), global and per-workspace, instead of refusing only
+  a negative gap.
 - `VIEWPORT_SHELL_INSPECTOR` now requires exactly `1` to enable the inspector.
   The check was presence-only, so `0`, empty, or any other value opened
   Chromium with `--auto-open-devtools-for-tabs` (and the equivalent inspector

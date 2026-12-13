@@ -336,11 +336,15 @@ impl ViewportState {
             // Negative is not a size, and neither is a gap wider than the
             // layout bound outputs and frames are held to — `1 << 20`, the
             // same ceiling the runtime message carries (`config.gaps` in
-            // apply.rs) enforces as `0..=1 << 20`. A file value past the
-            // ceiling would otherwise go live, be drawn, and then be refused
-            // the moment the settings panel commits it back, turning Save
-            // off panel-wide — so the same refusal happens at the door,
-            // naming the key, with that field keeping whatever it had.
+            // apply.rs) enforces as `0..=1 << 20`. A reload that slipped one
+            // past here would forward it unchecked to the shell, and a file
+            // value past the ceiling would otherwise go live, be drawn, and
+            // then be refused the moment the settings panel commits it back,
+            // turning Save off panel-wide — so the same refusal happens at
+            // the door, naming the key, with that field keeping whatever it
+            // had. Stored unbounded, a gap from the file reached every sum
+            // built on the usable area in the shell exactly as the runtime
+            // one would have, with no refusal at all.
             let prior = self.config.gaps.clone().unwrap_or_default();
             let mut gaps = viewport_ipc::event::Gaps {
                 inner: file.gaps.inner,
@@ -1312,10 +1316,15 @@ impl ViewportState {
                 outer: rule.gaps.outer,
                 smart: rule.gaps.smart,
             };
-            // Outside `0..=1 << 20` is not a size the runtime carries
-            // either — `convert_workspace_rules` is shared with
-            // `config.workspaces`, which is validated the same way the file
-            // is — so one bad gap degrades to the global inheritance.
+            // A workspace gap is held to the same bounds as the global one:
+            // outside `0..=1 << 20` is not a size the runtime carries either
+            // — negative is no size, and above `1 << 20` is past the layout
+            // bound the runtime `config.gaps` refuses on. Either way the
+            // field is dropped and the workspace inherits the global gap,
+            // rather than carrying a value the shell would clamp per output.
+            // `convert_workspace_rules` is shared with `config.workspaces`,
+            // which is validated the same way the file is, so one bad gap
+            // degrades to the global inheritance.
             if gaps
                 .inner
                 .is_some_and(|value| !(0..=1 << 20).contains(&value))
