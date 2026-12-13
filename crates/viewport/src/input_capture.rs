@@ -1092,6 +1092,13 @@ impl crate::state::ViewportState {
             self.deactivate_input_capture();
         }
         self.input_capture_connections.live.remove(session);
+        // Whatever press the dead session was holding will never get its
+        // release from the device that made it, and a suppression left behind
+        // is not scoped to that device: it is keyed by keycode, so the *next*
+        // press of that key from the real keyboard would have its release
+        // swallowed and stay stuck down in the focused client.
+        self.input_capture_connections.suppressed_keys.clear();
+        self.input_capture_connections.suppressed_buttons.clear();
         if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
             .sessions
             .get_mut(session)
@@ -1235,6 +1242,14 @@ impl crate::state::ViewportState {
             return;
         };
         self.input_capture_connections.modifiers = None;
+        // The chord flags latch the last modifier transition seen while a
+        // capture was active, and nothing else ever clears them. A session
+        // that ends under Ctrl+Alt+Escape — the chord the capture consumes
+        // itself — leaves both set, and the next lone Escape then re-fires the
+        // chord: it is swallowed instead of reaching the focused client, and
+        // every enabled session is suspended with no modifier held at all.
+        self.input_capture_connections.ctrl = false;
+        self.input_capture_connections.alt = false;
         // The keys the capture was still holding: let go of them in the seat
         // before their physical releases are swallowed. Every press went into
         // the seat with the event intercepted, so a key left there keeps its
@@ -1444,10 +1459,24 @@ impl crate::state::ViewportState {
             // opened. Leaving it behind means the next press after the screen
             // is unlocked finds the suppression, and its release is swallowed
             // by a lock screen that never saw it.
+            //
+            // The chord flags are kept honest here for the same reason: they
+            // are otherwise updated only on the path below, so a Ctrl and Alt
+            // held and let go under the lock screen stayed latched, and the
+            // first Escape after unlocking re-fired the chord with no modifier
+            // down at all — suspending every enabled session on a lone Escape.
             match event {
-                InputEvent::Keyboard { event } if event.state() != KeyState::Pressed => {
+                InputEvent::Keyboard { event } => {
                     let code = event.key_code().raw().saturating_sub(8);
-                    self.input_capture_connections.suppressed_keys.remove(&code);
+                    let pressed = event.state() == KeyState::Pressed;
+                    match code {
+                        29 | 97 => self.input_capture_connections.ctrl = pressed,
+                        56 | 100 => self.input_capture_connections.alt = pressed,
+                        _ => {}
+                    }
+                    if !pressed {
+                        self.input_capture_connections.suppressed_keys.remove(&code);
+                    }
                 }
                 InputEvent::PointerButton { event } if event.state() != ButtonState::Pressed => {
                     self.input_capture_connections
@@ -1980,6 +2009,7 @@ fn between(value: f64, a: i32, b: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ViewportState;
 
     const ZONE: Zone = Zone {
         width: 100,
@@ -2156,6 +2186,430 @@ mod tests {
         active.note_allowed_button(0x110);
         assert!(active.take_allowed_button(0x110));
         assert!(!active.take_allowed_button(0x110));
+    }
+
+    /// The keycodes evdev gives the modifiers, minus the eight the X11
+    /// numbering adds — the form the capture bookkeeping keeps.
+    const LEFT_CTRL: u32 = 29;
+    const RIGHT_CTRL: u32 = 97;
+    const LEFT_ALT: u32 = 56;
+    const RIGHT_ALT: u32 = 100;
+    const ESCAPE: u32 = 1;
+
+    /// A key event from a backend the tests invent: the real ones wrap FFI
+    /// handles nobody can fabricate, and everything under test reads only the
+    /// keycode and the state.
+    struct FakeKey {
+        keycode: u32,
+        state: KeyState,
+    }
+
+    impl Event<FakeBackend> for FakeKey {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl KeyboardKeyEvent<FakeBackend> for FakeKey {
+        fn key_code(&self) -> smithay::input::keyboard::Keycode {
+            smithay::input::keyboard::Keycode::new(self.keycode)
+        }
+
+        fn state(&self) -> KeyState {
+            self.state
+        }
+
+        fn count(&self) -> u32 {
+            1
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct FakeDevice;
+
+    impl smithay::backend::input::Device for FakeDevice {
+        fn id(&self) -> String {
+            "fake".into()
+        }
+
+        fn name(&self) -> String {
+            "fake".into()
+        }
+
+        fn has_capability(&self, _capability: smithay::backend::input::DeviceCapability) -> bool {
+            true
+        }
+
+        fn usb_id(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        fn syspath(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    struct FakeBackend;
+
+    impl InputBackend for FakeBackend {
+        type Device = FakeDevice;
+        type KeyboardKeyEvent = FakeKey;
+        type PointerAxisEvent = smithay::backend::input::UnusedEvent;
+        type PointerButtonEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionAbsoluteEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeEndEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchBeginEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchEndEvent = smithay::backend::input::UnusedEvent;
+        type GestureHoldBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureHoldEndEvent = smithay::backend::input::UnusedEvent;
+        type TouchDownEvent = smithay::backend::input::UnusedEvent;
+        type TouchUpEvent = smithay::backend::input::UnusedEvent;
+        type TouchMotionEvent = smithay::backend::input::UnusedEvent;
+        type TouchCancelEvent = smithay::backend::input::UnusedEvent;
+        type TouchFrameEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolAxisEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolProximityEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolTipEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolButtonEvent = smithay::backend::input::UnusedEvent;
+        type SwitchToggleEvent = smithay::backend::input::UnusedEvent;
+        type SpecialEvent = smithay::backend::input::UnusedEvent;
+    }
+
+    fn test_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    fn test_session() -> OwnedObjectPath {
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1").expect("path")
+    }
+
+    fn capture(session: &OwnedObjectPath) -> Active {
+        Active {
+            session: session.clone(),
+            generation: 1,
+            id: 1,
+            ignored_keys: HashSet::new(),
+            ignored_buttons: HashSet::new(),
+            allowed_keys: HashSet::new(),
+            allowed_buttons: HashSet::new(),
+            captured_keys: HashSet::new(),
+            captured_buttons: HashSet::new(),
+            last_absolute: None,
+            modifiers: ModifiersState::default(),
+        }
+    }
+
+    fn key_event(code: u32, state: KeyState) -> InputEvent<FakeBackend> {
+        InputEvent::Keyboard {
+            event: FakeKey {
+                keycode: code + 8,
+                state,
+            },
+        }
+    }
+
+    /// Feeds a key into the seat the way a consumed capture event does: with
+    /// the capture's modifier snapshot in front of the seat's local state.
+    fn capture_key(state: &mut ViewportState, code: u32, key_state: KeyState) {
+        let _ = state.update_input_capture_key::<FakeBackend>(&FakeKey {
+            keycode: code + 8,
+            state: key_state,
+        });
+    }
+
+    /// Both hands' Ctrl and Alt arm the escape chord. A right-hand Ctrl that
+    /// did not latch would restrict the chord to half the keyboard.
+    #[test]
+    fn either_hand_arms_the_escape_chord() {
+        let mut state = test_state();
+        state.input_capture_connections.active = Some(capture(&test_session()));
+
+        for code in [LEFT_CTRL, RIGHT_CTRL] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Pressed));
+            assert!(state.input_capture_connections.ctrl, "Ctrl armed by {code}");
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Released));
+            assert!(
+                !state.input_capture_connections.ctrl,
+                "Ctrl released by {code}"
+            );
+        }
+        for code in [LEFT_ALT, RIGHT_ALT] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Pressed));
+            assert!(state.input_capture_connections.alt, "Alt armed by {code}");
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Released));
+            assert!(
+                !state.input_capture_connections.alt,
+                "Alt released by {code}"
+            );
+        }
+    }
+
+    /// A modifier the capture is still holding when the session stops: the
+    /// seat has to let go of it and the physical release that follows must be
+    /// the capture's to swallow, exactly once.
+    #[test]
+    fn a_held_modifier_is_released_when_the_session_stops() {
+        let mut state = test_state();
+        state.input_capture_connections.active = Some(capture(&test_session()));
+        state.input_capture_connections.ctrl = true;
+        capture_key(&mut state, LEFT_CTRL, KeyState::Pressed);
+        state
+            .input_capture_connections
+            .active
+            .as_mut()
+            .expect("active")
+            .captured_keys
+            .insert(LEFT_CTRL);
+        assert!(
+            state
+                .input_capture_connections
+                .active
+                .as_ref()
+                .expect("active")
+                .modifiers
+                .ctrl,
+            "the capture is holding Ctrl"
+        );
+
+        state.deactivate_input_capture();
+
+        assert!(state.input_capture_connections.active.is_none());
+        assert!(state.input_capture_connections.modifiers.is_none());
+        assert!(
+            !state.input_capture_connections.ctrl,
+            "the chord flag does not outlive the capture it was set in"
+        );
+        assert!(
+            state
+                .input_capture_connections
+                .suppressed_keys
+                .contains(&LEFT_CTRL),
+            "the physical release that follows belongs to the capture"
+        );
+
+        // One release closes the record and leaves the seat with nothing held.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
+            CaptureRoute::Intercepted
+        );
+        assert!(!state
+            .input_capture_connections
+            .suppressed_keys
+            .contains(&LEFT_CTRL));
+        assert!(
+            !state
+                .seat
+                .get_keyboard()
+                .expect("keyboard")
+                .modifier_state()
+                .ctrl,
+            "no modifier is left down in the seat"
+        );
+        // A duplicate release has nothing left to swallow and must not touch
+        // the seat a second time.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
+            CaptureRoute::Local
+        );
+    }
+
+    /// A modifier that was already down when capture began lives in the seat,
+    /// not in the capture's snapshot: its press went to a local client before
+    /// the session started. The release during capture must reach that client
+    /// — and must not be consumed into the seat as an intercepted transition,
+    /// which is what left the seat's own modifier state stuck down.
+    #[test]
+    fn a_key_held_across_activation_comes_back_up_locally() {
+        let mut state = test_state();
+        let keyboard = state.seat.get_keyboard().expect("keyboard");
+
+        keyboard.input::<(), _>(
+            &mut state,
+            smithay::input::keyboard::Keycode::new(LEFT_CTRL + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            smithay::backend::input::InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
+        assert!(
+            keyboard.modifier_state().ctrl,
+            "Ctrl is down before capture"
+        );
+
+        // Activation copies the physically-down keys into `ignored_keys` and
+        // primes the snapshot from the seat.
+        state.input_capture_connections.down_keys.insert(LEFT_CTRL);
+        state.input_capture_connections.ctrl = true;
+        state.input_capture_connections.active = Some(Active {
+            ignored_keys: HashSet::from([LEFT_CTRL]),
+            modifiers: keyboard.modifier_state(),
+            ..capture(&test_session())
+        });
+
+        state.process_local_input_event(key_event(LEFT_CTRL, KeyState::Released));
+
+        assert!(
+            !keyboard.modifier_state().ctrl,
+            "the seat follows the release the local client was given"
+        );
+        assert!(
+            !state.input_capture_connections.ctrl,
+            "the chord flag follows it up as well"
+        );
+        assert!(
+            !state
+                .input_capture_connections
+                .suppressed_keys
+                .contains(&LEFT_CTRL),
+            "a pre-capture release is not the capture's to swallow"
+        );
+    }
+
+    /// Ctrl+Alt+Escape suspends the capture it is typed into. Neither flag may
+    /// survive it: with both latched, the next lone Escape is read as the
+    /// chord, swallowed, and every session suspended with no modifier held.
+    #[test]
+    fn the_escape_chord_clears_both_modifier_flags() {
+        let mut state = test_state();
+        state.input_capture_connections.active = Some(capture(&test_session()));
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Pressed));
+        }
+        assert!(state.input_capture_connections.ctrl && state.input_capture_connections.alt);
+
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Intercepted
+        );
+        assert!(
+            state.input_capture_connections.active.is_none(),
+            "the chord suspended the session"
+        );
+        assert!(
+            !state.input_capture_connections.ctrl && !state.input_capture_connections.alt,
+            "no modifier stays latched for the chord to fire on its own"
+        );
+
+        // The physical releases of the two modifiers arrive after the stop and
+        // must close the records `deactivate` opened, without the flags
+        // coming back.
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Released));
+        }
+        assert!(!state.input_capture_connections.ctrl && !state.input_capture_connections.alt);
+
+        // And a lone Escape is the focused client's again, not a chord.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Local
+        );
+    }
+
+    /// A lock screen ends the capture without going through the unlocked
+    /// path, so the chord flags have to be kept there too: Ctrl and Alt held
+    /// and let go under the lock stayed latched, and the first Escape after
+    /// unlocking re-fired the chord with no modifier down.
+    #[test]
+    fn locking_does_not_latch_the_chord_flags() {
+        let mut state = test_state();
+        state.input_capture_connections.active = Some(capture(&test_session()));
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Pressed));
+        }
+        assert!(state.input_capture_connections.ctrl && state.input_capture_connections.alt);
+
+        state.locked = true;
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            assert_eq!(
+                state.intercept_input_capture(&key_event(code, KeyState::Released)),
+                CaptureRoute::Local,
+                "a locked screen takes the release itself"
+            );
+        }
+        assert!(
+            !state.input_capture_connections.ctrl && !state.input_capture_connections.alt,
+            "the releases reach the flags through the locked path"
+        );
+
+        state.locked = false;
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Local,
+            "a lone Escape after unlocking is the client's again"
+        );
+    }
+
+    /// What a disconnect must leave behind, whatever route tore the session
+    /// down: no active capture, no connection, no suppression that would
+    /// swallow the next press of the same key, and nothing latched.
+    #[test]
+    fn a_disconnect_leaves_no_suppression_or_modifier_behind() {
+        let mut state = test_state();
+        let session = test_session();
+        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
+            .sessions
+            .insert(
+                session.clone(),
+                Session {
+                    generation: 1,
+                    app_id: "org.example.App".into(),
+                    started: true,
+                    capabilities: SUPPORTED_CAPABILITIES,
+                    enabled: true,
+                    eis: true,
+                    barriers: Vec::new(),
+                },
+            );
+        state.input_capture_connections.active = Some(capture(&session));
+        state.input_capture_connections.ctrl = true;
+        capture_key(&mut state, LEFT_CTRL, KeyState::Pressed);
+        state
+            .input_capture_connections
+            .active
+            .as_mut()
+            .expect("active")
+            .captured_keys
+            .insert(LEFT_CTRL);
+
+        state.input_capture_disconnected(&session);
+
+        assert!(state.input_capture_connections.active.is_none());
+        assert!(state.input_capture_connections.live.is_empty());
+        assert!(state.input_capture_connections.modifiers.is_none());
+        assert!(!state.input_capture_connections.ctrl && !state.input_capture_connections.alt);
+        assert!(state.input_capture_connections.suppressed_keys.is_empty());
+        assert!(state
+            .input_capture_connections
+            .suppressed_buttons
+            .is_empty());
+        assert!(
+            !state
+                .seat
+                .get_keyboard()
+                .expect("keyboard")
+                .modifier_state()
+                .ctrl,
+            "the seat let go of the Ctrl the dead session held"
+        );
+
+        // Nothing is left to swallow the physical release, so it reaches the
+        // local path instead of being eaten by a session that is gone.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
+            CaptureRoute::Local
+        );
     }
 
     #[test]
