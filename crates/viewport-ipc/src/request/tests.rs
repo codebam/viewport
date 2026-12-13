@@ -1200,6 +1200,25 @@ fn remaining_view_session_service_and_config_requests_parse_with_defaults() {
             id: ":1.2/item".into()
         }
     );
+    // A key names the row it happened to, and one that moved the keyboard
+    // without landing on a row — Escape — leaves the field out rather than
+    // inventing one.
+    assert_eq!(
+        parse(r#"{"type":"tray.menu.key","id":":1.2/item","key":"down","item":5}"#),
+        Request::TrayMenuKey {
+            id: ":1.2/item".into(),
+            key: "down".into(),
+            item: Some(5)
+        }
+    );
+    assert_eq!(
+        parse(r#"{"type":"tray.menu.key","id":":1.2/item","key":"escape"}"#),
+        Request::TrayMenuKey {
+            id: ":1.2/item".into(),
+            key: "escape".into(),
+            item: None
+        }
+    );
     assert_eq!(
         parse(r#"{"type":"clipboard.query"}"#),
         Request::ClipboardQuery

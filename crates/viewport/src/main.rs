@@ -876,6 +876,14 @@ fn run() -> Result<()> {
                         state.notify(&viewport_ipc::Event::TrayMenu { id, x, y, items });
                         return;
                     }
+                    crate::tray::Message::MenuClosed { id } => {
+                        // The compositor took the menu down itself — a row was
+                        // chosen with the keyboard, or Escape was pressed at
+                        // the root — so the shell puts it away without
+                        // answering.
+                        state.notify(&viewport_ipc::Event::TrayMenuClosed { id });
+                        return;
+                    }
                 };
                 // One line per change, not per sample: this fires when an
                 // application registers, exits or says its icon changed. What

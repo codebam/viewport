@@ -90,6 +90,7 @@ fn acts_while_locked(request: &Request) -> bool {
             | Request::OutputConfigure(_)
             | Request::TrayActivate { .. }
             | Request::TrayMenuClick { .. }
+            | Request::TrayMenuKey { .. }
             | Request::NotificationAction { .. }
             | Request::ExtensionsReload { .. }
             | Request::ConfigExtensions { .. }
@@ -966,6 +967,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // without one. The application is told either way, because a menu it
         // is never told about closing is one it believes is still on screen.
         Request::TrayMenuClick { id, item } => state.tray.menu_click(id, item),
+        Request::TrayMenuKey { id, key, item } => state.tray.menu_key(id, key, item),
         Request::TrayMenuClosed { id } => state.tray.menu_closed(id),
         Request::TrayScroll {
             id,
@@ -1360,6 +1362,11 @@ mod tests {
         assert!(acts_while_locked(&Request::TrayMenuClick {
             id: "app".to_owned(),
             item: 0,
+        }));
+        assert!(acts_while_locked(&Request::TrayMenuKey {
+            id: "app".to_owned(),
+            key: "down".to_owned(),
+            item: None,
         }));
         assert!(acts_while_locked(&Request::NotificationAction {
             id: 1,

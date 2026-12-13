@@ -780,6 +780,7 @@ fn every_notify_function_has_a_variant() {
             y: 0,
             items: Vec::new(),
         }),
+        json(&Event::TrayMenuClosed { id: String::new() }),
         json(&Event::OutputLayout {
             outputs: Vec::new(),
         }),
@@ -851,6 +852,7 @@ fn every_notify_function_has_a_variant() {
             "bluetooth.update",
             "tray.update",
             "tray.menu",
+            "tray.menu.closed",
             "output.layout",
             "screencast.pick",
             "screencast.pick.done",

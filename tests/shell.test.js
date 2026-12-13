@@ -11808,10 +11808,21 @@ if (mode === 'scrolling') {
       rows().length === 2);
 
     key(menu(), 'ArrowDown');
+    check('the row the keyboard lands on is reported to the application',
+      sent.slice(before).some((m) => m.type === 'tray.menu.key' &&
+        m.key === 'down' && m.item === 4 &&
+        m.id === ':1.9/StatusNotifierItem'));
     before = sent.length;
     key(menu(), 'Enter');
     check('Enter on a row with children opens it rather than choosing it',
       !sent.slice(before).some((m) => m.type === 'tray.menu.click'));
+    /* The application is told its submenu opened, by the id it gave the row:
+       that is the dbusmenu event the compositor forwards, and the one the
+       pointer's own toggle sends too. */
+    check('and the application is told a submenu opened on it',
+      sent.slice(before).some((m) => m.type === 'tray.menu.key' &&
+        m.key === 'right' && m.item === 4 &&
+        m.id === ':1.9/StatusNotifierItem'));
     check('and its rows join the ones the arrows stop at',
       rows().length === 3);
     /* The highlight stays on the row that was opened rather than following
@@ -11835,6 +11846,35 @@ if (mode === 'scrolling') {
     check('Escape takes the menu down and tells the application it went',
       menu().hidden === true &&
       sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
+
+    /* The arrows open and close a submenu on the row the keyboard is on, and
+       each is reported as the application's own id — the same two events the
+       pointer's click on that row sends. */
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 4, label: 'Recent', kind: 'standard', enabled: true,
+        children: [{ id: 5, label: 'notes.md', kind: 'standard',
+          enabled: true }] }] });
+    before = sent.length;
+    key(menu(), 'ArrowRight');
+    check('Right opens the submenu and says so',
+      rows().length === 2 &&
+      sent.slice(before).some((m) => m.type === 'tray.menu.key' &&
+        m.key === 'right' && m.item === 4));
+    before = sent.length;
+    key(menu(), 'ArrowLeft');
+    check('Left closes it again and says that too',
+      rows().length === 1 &&
+      sent.slice(before).some((m) => m.type === 'tray.menu.key' &&
+        m.key === 'left' && m.item === 4));
+
+    /* A menu the compositor took down itself — Enter or Escape arrived over
+       the control socket rather than from this page — is put away without
+       anything going back: the application has already been told. */
+    before = sent.length;
+    emit({ type: 'tray.menu.closed', id: ':1.9/StatusNotifierItem' });
+    check('a menu the compositor closed goes without being told twice',
+      menu().hidden === true &&
+      !sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
   }
 
   /* --- a tray menu's submenus, and where the keyboard goes back to -------

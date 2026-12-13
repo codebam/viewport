@@ -441,6 +441,12 @@ pub(super) const TYPES: &[Type] = &[
         hint: "--id KEY",
     },
     Type {
+        name: "tray.menu.key",
+        fields: &["id", "key", "item"],
+        strings: &["id", "key"],
+        hint: "--id KEY --key up|down|left|right|enter|escape [--item N]",
+    },
+    Type {
         name: "tray.scroll",
         fields: &["id", "delta", "orientation"],
         strings: &["id"],

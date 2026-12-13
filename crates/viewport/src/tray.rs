@@ -56,6 +56,13 @@ pub enum Message {
         y: i32,
         items: Vec<viewport_ipc::event::TrayMenuItem>,
     },
+    /// An open menu that the compositor itself took down: Enter or Escape
+    /// arrived over the control socket rather than from the shell, which
+    /// would have closed it itself. The application has already been told,
+    /// so the shell takes the menu away without sending anything back.
+    MenuClosed {
+        id: String,
+    },
 }
 
 /// The interface every tray item implements, whichever toolkit wrote it.
@@ -248,6 +255,22 @@ impl Tray {
         self.send(Command::MenuClick { id, item });
     }
 
+    /// A key pressed while an item's menu is open.
+    ///
+    /// The menu is drawn by the shell but navigated here: the rows, what is
+    /// under each of them and what the application calls them are all things
+    /// the compositor fetched, and Enter has to know which row it means. `key`
+    /// is one of `up`, `down`, `left`, `right`, `enter` or `escape`; anything
+    /// else does nothing rather than guessing.
+    ///
+    /// `item` names the row a pointer action applies to — a click on a row
+    /// that has children opens or closes its submenu, and the application is
+    /// told the same thing the keyboard would have told it. `None` is the
+    /// keyboard moving from wherever it already is.
+    pub fn menu_key(&self, id: String, key: String, item: Option<i32>) {
+        self.send(Command::MenuKey { id, key, item });
+    }
+
     /// An open menu was dismissed without a choice.
     pub fn menu_closed(&self, id: String) {
         self.send(Command::MenuClosed { id });
@@ -425,6 +448,12 @@ enum Command {
     MenuClick {
         id: String,
         item: i32,
+    },
+    /// A key pressed while a menu is open. See [`Tray::menu_key`].
+    MenuKey {
+        id: String,
+        key: String,
+        item: Option<i32>,
     },
     MenuClosed {
         id: String,
@@ -813,6 +842,128 @@ fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> 
     crate::dbus_util::with_deadline(ITEM_TIMEOUT, "tray-item", io)
 }
 
+/// One menu the shell has open: where it came from, the row the keyboard is
+/// on, and the submenus that have been opened inside it.
+///
+/// The shell draws and steers the menu — it holds the rows and it has the
+/// arrow keys — but `com.canonical.dbusmenu` asks the *host* to tell the
+/// application what happened to it, and this is the host. What the shell
+/// reports is therefore bookkeeping here: which row the highlight is on and
+/// which submenus are open, so that every event names a row the application
+/// knows and a menu that goes away closes every level it left open.
+struct OpenMenu {
+    /// The tray item the menu belongs to, as `tray.update` names it.
+    id: String,
+    /// The item's bus name and the `com.canonical.dbusmenu` object path, so
+    /// that every event goes straight back to the application that published
+    /// the menu.
+    service: String,
+    path: String,
+    /// The row the keyboard last said it was on, where it said one.
+    ///
+    /// Only a move that changes it is passed on: a `hovered` event for every
+    /// keypress that did not move would be noise for an application that
+    /// shows help for the row under the pointer.
+    highlight: Option<i32>,
+    /// The rows whose submenus are open, outermost first.
+    ///
+    /// Tracked because a menu that is taken down owes the application a
+    /// `closed` for every submenu it left open, and the shell's Escape closes
+    /// the whole menu rather than one level of it.
+    levels: Vec<i32>,
+}
+
+/// Where a menu's `Event` calls go.
+///
+/// The real one is a `com.canonical.dbusmenu` proxy; the tests' one records
+/// what it was told. Split out so the bookkeeping can be exercised without a
+/// bus, which is the only way to test what a key press tells an application.
+trait MenuSink {
+    fn event(&self, id: i32, name: &str);
+}
+
+impl OpenMenu {
+    fn new(id: &str, service: String, path: String) -> Self {
+        Self {
+            id: id.to_owned(),
+            service,
+            path,
+            highlight: None,
+            levels: Vec::new(),
+        }
+    }
+
+    /// What one key press means to the application, sent to `sink`.
+    ///
+    /// `key` is the shell's own name for what the keyboard did, and `item` is
+    /// the row it happened to — the shell knows which one, because the menu it
+    /// drew is the menu it steered. Returns true when the menu is over.
+    fn key(&mut self, key: &str, item: Option<i32>, sink: &dyn MenuSink) -> bool {
+        match key {
+            // A move. Only the row the keyboard landed on matters, and the
+            // application may want to say something about it.
+            "up" | "down" | "hover" => {
+                let Some(row) = item else { return false };
+                if self.highlight != Some(row) {
+                    self.highlight = Some(row);
+                    sink.event(row, "hovered");
+                }
+                false
+            }
+            // A submenu opened on this row. Remembered so that the closes the
+            // menu owes come back out in the order they went in.
+            "right" | "open" => {
+                let Some(row) = item else { return false };
+                if !self.levels.contains(&row) {
+                    self.levels.push(row);
+                }
+                sink.event(row, "opened");
+                false
+            }
+            // A submenu closed. The shell can close one this never saw open —
+            // a menu it rebuilt — so the event is sent regardless, and the
+            // record is reconciled.
+            "left" | "close" => {
+                let Some(row) = item else { return false };
+                self.levels.retain(|level| *level != row);
+                sink.event(row, "closed");
+                false
+            }
+            // A row was chosen. `tray.menu.click` is the shell's usual path
+            // here; this is the same thing sent by a client driving the menu
+            // over the control socket.
+            "enter" | "clicked" => {
+                if let Some(row) = item {
+                    self.highlight = Some(row);
+                    sink.event(row, "clicked");
+                }
+                true
+            }
+            // Escape: out of the menu, which is what the shell's own key
+            // does, and every open level is told on the way out.
+            "escape" => {
+                self.close_levels(sink);
+                true
+            }
+            // An unknown key is not a fault: a newer shell may send one, and
+            // the pointer still works.
+            _ => false,
+        }
+    }
+
+    /// Tell the application that every submenu this menu left open is closed.
+    ///
+    /// Innermost first, the way they were opened, and before the root's own
+    /// `closed`: an application that tracks its menus by hand is walked back
+    /// out rather than told the whole thing vanished at once.
+    fn close_levels(&mut self, sink: &dyn MenuSink) {
+        while let Some(row) = self.levels.pop() {
+            sink.event(row, "closed");
+        }
+        self.highlight = None;
+    }
+}
+
 /// The thread that owns the item list and does every call an item answers.
 struct Worker {
     connection: crate::dbus::sync::Connection,
@@ -839,7 +990,8 @@ struct Worker {
     /// Whether this compositor is the session's own, and so may hold the
     /// wide names at all. See `crate::dbus::may_claim`.
     session_compositor: bool,
-    /// The items whose menus the shell has open, by item key.
+    /// The menus the shell has open, each with the rows it was handed and the
+    /// row the keyboard is on.
     ///
     /// The dbusmenu specification asks for an `Event` with `"closed"` when a
     /// menu goes away, and the shell normally sends one — but a shell that
@@ -847,8 +999,9 @@ struct Worker {
     /// serves the stale menu all session. What is open is tracked so that
     /// every way a menu can end without the shell saying so — the tray being
     /// disabled, the application dying, a fresh menu replacing the old one —
-    /// still tells it.
-    open_menus: Vec<String>,
+    /// still tells it. It is also where the keyboard lives: the rows are the
+    /// application's, and Enter has to name one of them.
+    open_menus: Vec<OpenMenu>,
 }
 
 impl Worker {
@@ -948,13 +1101,22 @@ impl Worker {
                     // none to give, which is what a click routed through the
                     // shell has.
                     self.menu_event(&id, item, "clicked");
+                    // The pointer chose a row, so this menu is over. The shell
+                    // took it down itself — which is why it sent no
+                    // `tray.menu.closed` — and the submenus the keyboard left
+                    // open go with it. No root `closed` follows a `clicked`:
+                    // the application knows why the menu ended.
+                    if let Some(index) = self.open_menus.iter().position(|menu| menu.id == id) {
+                        self.close_open_menu(index);
+                    }
                 }
+                Command::MenuKey { id, key, item } => self.menu_key(&id, &key, item),
                 Command::MenuClosed { id } => {
                     // Closing is reported against the root, because that is
-                    // what was opened. Applications rebuild their menu on
-                    // this: one that is never told keeps serving a stale one.
-                    self.menu_event(&id, 0, "closed");
-                    self.open_menus.retain(|open| open != &id);
+                    // what was opened, and every submenu still open is closed
+                    // before it. Applications rebuild their menu on this: one
+                    // that is never told keeps serving a stale one.
+                    self.forget_menu(&id);
                 }
                 Command::Scroll {
                     id,
@@ -1028,8 +1190,17 @@ impl Worker {
         // still here, because the entries are where the menu object's
         // location lives.
         let open = std::mem::take(&mut self.open_menus);
-        for id in &open {
-            self.menu_event(id, 0, "closed");
+        for mut menu in open {
+            // Every level it left open is closed before the root, and while
+            // the entries can still name the menu object.
+            if let Some(proxy) = self.menu_proxy(&menu.service, &menu.path) {
+                let sink = MenuObject {
+                    proxy,
+                    id: menu.id.clone(),
+                };
+                menu.close_levels(&sink);
+            }
+            self.menu_event(&menu.id, 0, "closed");
         }
         self.entries.clear();
         self.clear_icons();
@@ -1109,13 +1280,14 @@ impl Worker {
         let gone: Vec<String> = self
             .entries
             .iter()
-            .filter(|entry| entry.service == name && self.open_menus.contains(&entry.item.id))
+            .filter(|entry| {
+                entry.service == name && self.open_menus.iter().any(|menu| menu.id == entry.item.id)
+            })
             .map(|entry| entry.item.id.clone())
             .collect();
         for id in &gone {
-            self.menu_event(id, 0, "closed");
+            self.forget_menu(id);
         }
-        self.open_menus.retain(|open| !gone.contains(open));
 
         let before = self.entries.len();
         self.entries.retain(|entry| entry.service != name);
@@ -1353,12 +1525,10 @@ impl Worker {
         // this item is told closed first: a shell that died mid-menu never
         // said so itself, and an application handed a second "opened" without
         // the "closed" between them keeps serving a menu nobody is looking at.
-        if self.open_menus.iter().any(|open| open == id) {
-            self.menu_event(id, 0, "closed");
-            self.open_menus.retain(|open| open != id);
+        if self.open_menus.iter().any(|open| open.id == id) {
+            self.forget_menu(id);
         }
         let _ = announcing.notify("Event", &(0i32, "opened", zbus::Variant::from(0i32), 0u32));
-        self.open_menus.push(id.to_owned());
 
         let _ = self.events.send(Message::Menu {
             id: id.to_owned(),
@@ -1366,6 +1536,66 @@ impl Worker {
             y,
             items,
         });
+        self.open_menus.push(OpenMenu::new(id, service, menu));
+    }
+
+    /// A key pressed while a menu is open.
+    ///
+    /// The shell steers the menu and names the row each key happened to; this
+    /// passes that on as the `com.canonical.dbusmenu` events the application
+    /// expects, and keeps the little state the events need — the row the
+    /// highlight is on and the submenus left open. Enter and Escape end the
+    /// menu (which the shell's own `tray.menu.click` and `tray.menu.closed`
+    /// usually do first), and then the shell is told without sending
+    /// anything back.
+    fn menu_key(&mut self, id: &str, key: &str, item: Option<i32>) {
+        let Some(index) = self.open_menus.iter().position(|open| open.id == id) else {
+            // A menu the shell thinks is open and this never opened: the tray
+            // was reloaded under it, and there is nothing to send a key to.
+            return_missing(id);
+            return;
+        };
+        let (service, path) = {
+            let menu = &self.open_menus[index];
+            (menu.service.clone(), menu.path.clone())
+        };
+        let Some(proxy) = self.menu_proxy(&service, &path) else {
+            return;
+        };
+        let sink = MenuObject {
+            proxy,
+            id: id.to_owned(),
+        };
+        let ended = self.open_menus[index].key(key, item, &sink);
+        if ended {
+            self.open_menus.remove(index);
+            self.menu_event(id, 0, "closed");
+            let _ = self.events.send(Message::MenuClosed { id: id.to_owned() });
+        }
+    }
+
+    /// Take one menu out of the record, closing the submenus it left open.
+    ///
+    /// The root's own `closed` is left to the caller, because what is told
+    /// depends on why the menu went: a chosen row says `clicked` instead.
+    fn close_open_menu(&mut self, index: usize) {
+        let mut menu = self.open_menus.remove(index);
+        let Some(proxy) = self.menu_proxy(&menu.service, &menu.path) else {
+            return;
+        };
+        let sink = MenuObject {
+            proxy,
+            id: menu.id.clone(),
+        };
+        menu.close_levels(&sink);
+    }
+
+    /// Forget a menu and tell the application it closed, submenus first.
+    fn forget_menu(&mut self, id: &str) {
+        if let Some(index) = self.open_menus.iter().position(|menu| menu.id == id) {
+            self.close_open_menu(index);
+        }
+        self.menu_event(id, 0, "closed");
     }
 
     /// Tell an application what happened to its menu.
@@ -1709,6 +1939,27 @@ fn menu_items_from(children: &[zbus::OwnedVariant]) -> Vec<viewport_ipc::event::
     )
 }
 
+/// The real [`MenuSink`]: one `com.canonical.dbusmenu` object.
+struct MenuObject {
+    proxy: crate::dbus::sync::Proxy<'static>,
+    /// The tray item, for the log line when an event does not land.
+    id: String,
+}
+
+impl MenuSink for MenuObject {
+    fn event(&self, item: i32, name: &str) {
+        // Zero for the timestamp, the same as `menu_event`: the specification
+        // wants the moment the user acted, and what this has is a message from
+        // a page that has no clock the application shares.
+        if let Err(e) = self
+            .proxy
+            .notify("Event", &(item, name, zbus::Variant::from(0i32), 0u32))
+        {
+            tracing::debug!("{}: menu {name} on {item} failed: {e}", self.id);
+        }
+    }
+}
+
 /// The cache key for an icon that resolved to `path`.
 ///
 /// The `IconName`/`IconThemePath` pair an item publishes is app-controlled
@@ -1837,6 +2088,175 @@ fn pixmap_url(value: &zbus::OwnedVariant) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An open menu with the bookkeeping the events need.
+    fn menu() -> OpenMenu {
+        OpenMenu::new(
+            ":1.7/StatusNotifierItem",
+            ":1.7".to_owned(),
+            "/MenuBar".to_owned(),
+        )
+    }
+
+    /// A `com.canonical.dbusmenu` object that only remembers what it was told.
+    ///
+    /// The real one is a zbus proxy and needs a session bus; everything a key
+    /// press decides is decided before the event is sent, so what matters —
+    /// and all these tests need — is the `Event` calls that reach the
+    /// application.
+    #[derive(Default)]
+    struct MockMenu {
+        events: std::cell::RefCell<Vec<(i32, String)>>,
+    }
+
+    impl MenuSink for MockMenu {
+        fn event(&self, id: i32, name: &str) {
+            self.events.borrow_mut().push((id, name.to_owned()));
+        }
+    }
+
+    impl MockMenu {
+        fn take(&self) -> Vec<(i32, String)> {
+            std::mem::take(&mut *self.events.borrow_mut())
+        }
+    }
+
+    /// A move tells the application which row the keyboard landed on, and the
+    /// row is remembered so a return to it is not said twice.
+    #[test]
+    fn a_move_hovers_the_row_it_landed_on() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("down", Some(4), &sink));
+        assert_eq!(sink.take(), vec![(4, "hovered".to_owned())]);
+        assert_eq!(menu.highlight, Some(4));
+
+        // Nothing moved, so nothing is said: an application showing help for
+        // the row under the keyboard would otherwise flicker it on every
+        // keypress.
+        assert!(!menu.key("down", Some(4), &sink));
+        assert!(sink.take().is_empty());
+
+        assert!(!menu.key("up", Some(1), &sink));
+        assert_eq!(sink.take(), vec![(1, "hovered".to_owned())]);
+    }
+
+    /// A move that names no row has nothing to tell the application.
+    #[test]
+    fn a_move_with_no_row_says_nothing() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("down", None, &sink));
+        assert!(sink.take().is_empty());
+        assert_eq!(menu.highlight, None);
+    }
+
+    /// Right opens a submenu on the row it was pressed on; Left closes it.
+    /// The record is what lets a menu that goes away close the levels it left
+    /// open.
+    #[test]
+    fn right_and_left_open_and_close_a_level() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("right", Some(5), &sink));
+        assert_eq!(sink.take(), vec![(5, "opened".to_owned())]);
+        assert_eq!(menu.levels, vec![5]);
+
+        assert!(!menu.key("right", Some(6), &sink));
+        assert_eq!(menu.levels, vec![5, 6]);
+        sink.take();
+
+        assert!(!menu.key("left", Some(6), &sink));
+        assert_eq!(sink.take(), vec![(6, "closed".to_owned())]);
+        assert_eq!(menu.levels, vec![5]);
+    }
+
+    /// The shell can close a submenu this never saw open — a menu it rebuilt
+    /// — and the application is told either way.
+    #[test]
+    fn a_close_for_an_unrecorded_level_is_still_told() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("left", Some(9), &sink));
+        assert_eq!(sink.take(), vec![(9, "closed".to_owned())]);
+        assert!(menu.levels.is_empty());
+    }
+
+    /// A submenu opened twice is one level, so it is closed once.
+    #[test]
+    fn a_level_is_remembered_once() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        menu.key("right", Some(5), &sink);
+        menu.key("right", Some(5), &sink);
+        assert_eq!(menu.levels, vec![5]);
+        sink.take();
+
+        menu.close_levels(&sink);
+        assert_eq!(sink.take(), vec![(5, "closed".to_owned())]);
+    }
+
+    /// A menu that goes away closes every level it left open, innermost
+    /// first, and forgets where the keyboard was.
+    #[test]
+    fn closing_a_menu_walks_its_levels_back_out() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+        menu.key("down", Some(4), &sink);
+        menu.key("right", Some(5), &sink);
+        menu.key("right", Some(6), &sink);
+        sink.take();
+
+        menu.close_levels(&sink);
+        assert_eq!(
+            sink.take(),
+            vec![(6, "closed".to_owned()), (5, "closed".to_owned())]
+        );
+        assert!(menu.levels.is_empty());
+        assert_eq!(menu.highlight, None);
+    }
+
+    /// Enter names the row that was chosen and says the menu is over.
+    #[test]
+    fn enter_chooses_the_row_and_ends_the_menu() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+        menu.key("down", Some(4), &sink);
+        sink.take();
+
+        assert!(menu.key("enter", Some(4), &sink));
+        assert_eq!(sink.take(), vec![(4, "clicked".to_owned())]);
+        assert_eq!(menu.highlight, Some(4));
+    }
+
+    /// Escape ends the menu, and the levels it opened are closed first.
+    #[test]
+    fn escape_closes_the_levels_before_ending() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+        menu.key("right", Some(5), &sink);
+        sink.take();
+
+        assert!(menu.key("escape", None, &sink));
+        assert_eq!(sink.take(), vec![(5, "closed".to_owned())]);
+    }
+
+    /// An unknown key is not a fault: a newer shell may send one, and the
+    /// pointer still works.
+    #[test]
+    fn an_unknown_key_does_nothing() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("page-down", Some(4), &sink));
+        assert!(sink.take().is_empty());
+        assert!(menu.levels.is_empty());
+    }
 
     /// The key is both halves, because neither is unique on its own: one
     /// application may publish several items, and two may publish one each at

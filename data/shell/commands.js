@@ -1557,6 +1557,13 @@ function dispatchViewport(message) {
       showTrayMenu(message);
       break;
 
+    case 'tray.menu.closed':
+      /* Enter or Escape reached the compositor over the control socket rather
+         than through this page, and it has already told the application.
+         Nothing goes back. */
+      closeTrayMenu(false);
+      break;
+
     case 'tray.update':
       /* The whole tray, every time any part of it changes; see the event's own
          note. Nothing else in a tray message can move a window, so this does
