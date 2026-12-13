@@ -563,12 +563,51 @@ function registerWidget(name, descriptor) {
  * is fine (the extension just has no panel controls). A malformed schema is
  * refused at registration so a bad script cannot break the panel later. The
  * shape is shared by every extension family that carries options — wallpaper
- * and widget — so the panel reads them the same way. */
+ * and widget — so the panel reads them the same way.
+ *
+ * The numeric bounds are checked here as well as the key and type: a `NaN`
+ * or string `min` made every `<`/`>` comparison false, silently disabling
+ * the panel's refusal of out-of-range values, and a `step` of zero or less
+ * cannot be stepped by at all. A `default` the entry itself would refuse is
+ * a schema contradicting itself, so it is refused here too. `choice`
+ * needs its list, and a type the panel does not draw is refused rather
+ * than silently never appearing. */
 function validOptionsSchema(options) {
   if (options === undefined) return true;
   if (!Array.isArray(options)) return false;
-  return options.every((o) => o && typeof o.key === 'string'
-    && typeof o.type === 'string');
+  return options.every((o) => o && typeof o.key === 'string' && o.key !== ''
+    && typeof o.type === 'string' && validOptionEntry(o));
+}
+
+function validOptionEntry(o) {
+  const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+  switch (o.type) {
+    case 'number':
+      if (o.min !== undefined && !finite(o.min)) return false;
+      if (o.max !== undefined && !finite(o.max)) return false;
+      if (o.min !== undefined && o.max !== undefined && o.min > o.max) {
+        return false;
+      }
+      if (o.step !== undefined && !(finite(o.step) && o.step > 0)) return false;
+      if (o.default !== undefined && !finite(o.default)) return false;
+      if (o.default !== undefined) {
+        if (o.min !== undefined && o.default < o.min) return false;
+        if (o.max !== undefined && o.default > o.max) return false;
+      }
+      return true;
+    case 'choice':
+      if (!Array.isArray(o.choices) || o.choices.length === 0) return false;
+      if (o.default !== undefined && !o.choices.includes(o.default)) {
+        return false;
+      }
+      return true;
+    case 'toggle':
+      return o.default === undefined || typeof o.default === 'boolean';
+    case 'text':
+      return o.default === undefined || typeof o.default === 'string';
+    default:
+      return false;
+  }
 }
 
 function validWallpaperDescriptor(name, descriptor) {

@@ -10506,7 +10506,12 @@ if (mode === 'scrolling') {
   if (hasApi) {
     try {
       reg('optprobe', {
-        options: [{ key: 'duration', type: 'number', default: 24, min: 1, max: 240 }],
+        options: [
+          { key: 'duration', type: 'number', default: 24, min: 1, max: 240, step: 1 },
+          { key: 'palette', type: 'choice', choices: ['dragon', 'ice', 'ember'] },
+          { key: 'dither', type: 'toggle' },
+          { key: 'zone', type: 'text' },
+        ],
         apply() {}, clear() {},
       });
       registered = registry.has('optprobe');
@@ -10517,6 +10522,39 @@ if (mode === 'scrolling') {
     hasApi && throws(() => reg('badopts', { options: 'nope', apply() {} })));
   check('an option entry without a key is rejected',
     hasApi && throws(() => reg('badopts2', { options: [{ type: 'number' }], apply() {} })));
+  check('a number option with a NaN bound is rejected',
+    hasApi && throws(() => reg('badmin', { apply() {},
+      options: [{ key: 'x', type: 'number', min: NaN }] })));
+  check('a number option with a string bound is rejected',
+    hasApi && throws(() => reg('badmax', { apply() {},
+      options: [{ key: 'x', type: 'number', max: '99' }] })));
+  check('a number option with min past max is rejected',
+    hasApi && throws(() => reg('badrange', { apply() {},
+      options: [{ key: 'x', type: 'number', min: 10, max: 5 }] })));
+  check('a number option with a non-finite step is rejected',
+    hasApi && throws(() => reg('badstep', { apply() {},
+      options: [{ key: 'x', type: 'number', step: Infinity }] })));
+  check('a number option with a non-positive step is rejected',
+    hasApi && throws(() => reg('badstep0', { apply() {},
+      options: [{ key: 'x', type: 'number', step: 0 }] })));
+  check('a choice option without choices is rejected',
+    hasApi && throws(() => reg('badchoices', { apply() {},
+      options: [{ key: 'x', type: 'choice' }] })));
+  check('a choice option with a non-array choices is rejected',
+    hasApi && throws(() => reg('badchoices2', { apply() {},
+      options: [{ key: 'x', type: 'choice', choices: 'ice' }] })));
+  check('an option whose default lies outside its bounds is rejected',
+    hasApi && throws(() => reg('baddefault', { apply() {},
+      options: [{ key: 'x', type: 'number', default: 999, min: 1, max: 10 }] })));
+  check('an option with a non-numeric default for a number is rejected',
+    hasApi && throws(() => reg('baddefault2', { apply() {},
+      options: [{ key: 'x', type: 'number', default: 'soon' }] })));
+  check('a choice option whose default is not a choice is rejected',
+    hasApi && throws(() => reg('baddefault3', { apply() {},
+      options: [{ key: 'x', type: 'choice', choices: ['a'], default: 'b' }] })));
+  check('an option of a type the panel does not draw is rejected',
+    hasApi && throws(() => reg('badtype', { apply() {},
+      options: [{ key: 'x', type: 'slider' }] })));
 
   /* The panel draws the option from the config value, not the default. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
@@ -10535,6 +10573,39 @@ if (mode === 'scrolling') {
   check('changing the option writes config.wallpaper_options',
     hasApi && sent.slice(before).some((m) => m.type === 'config.wallpaper_options'
       && m.options?.duration === 45));
+
+  /* Above the declared max the panel refuses rather than silently
+     clamping: the value stays in the box with the reason beside it and
+     nothing is sent — the same refuse-don't-clamp the panel's own whole-
+     number fields use (settingsWholeNumberIssue). */
+  const refusalLine = () => {
+    const row = all(dialog(), 'settings-row')
+      .find((candidate) => candidate.children[0]?.textContent === 'duration');
+    const line = row?.nextSibling;
+    return line?._classes.has('settings-invalid') ? line : undefined;
+  };
+  const saveButton = () => dialog().querySelector('.settings-save');
+  let outBefore = sent.length;
+  input.value = '241';
+  (input.listeners.change ?? []).forEach((fn) => fn({}));
+  /* Refused while typing, like settingsNumber: the reason is shown and
+     Save held off, before anything is committed at all. */
+  input.dispatch('input');
+  check('an out-of-range option value is refused as it is typed',
+    hasApi && refusalLine()?.textContent === 'Cannot be more than 240.');
+  check('and Save is held off while the option is refused',
+    hasApi && saveButton()?.disabled === true);
+  check('and nothing is sent while it is refused',
+    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
+  /* The commit itself refuses too: no clamped 240, nothing at all. */
+  (input.listeners.change ?? []).forEach((fn) => fn({}));
+  check('committing an out-of-range option sends nothing, not the clamped bound',
+    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
+  (input.listeners.keydown ?? []).forEach((fn) =>
+    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
+  check('Escape puts the applied option value back and clears the refusal',
+    hasApi && input.value === '30' && refusalLine() === undefined
+      && saveButton()?.disabled === false);
 
   /* No extension selected means no extension section. */
   emit({ type: 'shell.command', command: 'settings', args: [] });
