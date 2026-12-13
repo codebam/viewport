@@ -1375,6 +1375,397 @@ mod tests {
         assert!(peer_executable(i32::MAX).is_none());
     }
 
+    /// The cap framing refuses past. The tests' own name for it, so the
+    /// boundary is stated once.
+    const CAP: usize = crate::framing::MAX_PENDING;
+
+    /// A compositor with a control socket and nothing else: no outputs, no
+    /// windows, no backend.
+    ///
+    /// The socket's sources are on this event loop, so `pump` runs the real
+    /// accept, read, frame and dispatch path — `ipc_accept`, `ipc_read`,
+    /// `Framer::push`, `ipc_dispatch_at` — rather than a re-implementation of
+    /// it. That is the point: these tests are about what a hostile client can
+    /// do to the server that exists, not to a model of it.
+    struct Server {
+        event_loop: smithay::reexports::calloop::EventLoop<'static, ViewportState>,
+        state: ViewportState,
+        socket: PathBuf,
+    }
+
+    impl Server {
+        fn new(tag: &str) -> Self {
+            let mut event_loop = smithay::reexports::calloop::EventLoop::<ViewportState>::try_new()
+                .expect("an event loop");
+            let display = smithay::reexports::wayland_server::Display::<ViewportState>::new()
+                .expect("a wayland display");
+            let dir = scratch();
+            let socket = dir.join(format!("viewport-{tag}.sock"));
+            let state = ViewportState::new(&mut event_loop, display, Some(socket.clone()), false)
+                .expect("a compositor state");
+            Self {
+                event_loop,
+                state,
+                socket,
+            }
+        }
+
+        /// One turn of the loop, as the compositor would take it.
+        fn pump(&mut self) {
+            self.event_loop
+                .dispatch(Some(std::time::Duration::from_millis(20)), &mut self.state)
+                .expect("the event loop dispatches");
+        }
+
+        /// Pump until `done` holds, or fail loudly: a callback that never runs
+        /// would otherwise leave the test waiting on a socket that will never
+        /// answer it, and a hang says much less than a panic naming the step.
+        fn pump_until(&mut self, what: &str, done: impl Fn(&ViewportState) -> bool) {
+            for _ in 0..100 {
+                if done(&self.state) {
+                    return;
+                }
+                self.pump();
+            }
+            panic!("{what} did not happen");
+        }
+
+        /// Pump until the server has sent `stream` something, and return what.
+        ///
+        /// A message is dispatched from inside a loop callback, so the reply is
+        /// only on the socket after a turn of the loop, never before.
+        fn reply(&mut self, stream: &UnixStream) -> Option<serde_json::Value> {
+            for _ in 0..20 {
+                let replies = replies_of(stream);
+                if !replies.is_empty() {
+                    assert_eq!(replies.len(), 1, "one message is one reply: {replies:?}");
+                    return Some(replies[0].clone());
+                }
+                self.pump();
+            }
+            None
+        }
+
+        /// The id the next accepted connection will be given.
+        fn next_id(&self) -> u64 {
+            self.state.ipc.next_client
+        }
+
+        /// Open a client connection to the control socket, as a script would.
+        fn connect(&self) -> UnixStream {
+            let stream =
+                UnixStream::connect(&self.socket).expect("the control socket is listening");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .expect("a read timeout");
+            stream
+        }
+
+        /// Connect and wait for the accept to register it.
+        fn accepted(&mut self) -> (u64, UnixStream) {
+            let id = self.next_id();
+            let stream = self.connect();
+            self.pump_until("the connection is accepted", |state| {
+                state.ipc.clients.contains_key(&id)
+            });
+            (id, stream)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let wayland = PathBuf::from(runtime).join(&self.state.socket_name);
+                let _ = std::fs::remove_file(&wayland);
+                let _ = std::fs::remove_file(wayland.with_extension("lock"));
+            }
+            let _ = std::fs::remove_dir_all(scratch());
+        }
+    }
+
+    /// Everything the server has sent this client, as JSON. A socket the
+    /// server has said nothing on is the empty list.
+    fn replies_of(stream: &UnixStream) -> Vec<serde_json::Value> {
+        let mut text = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match (&*stream).read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => text.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // A read timeout is a quiet socket too: the timeout is this
+                // test's clock, not the server's.
+                Err(e) if e.kind() == ErrorKind::TimedOut => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("reading from the control socket: {e}"),
+            }
+        }
+        let text = String::from_utf8(text).expect("the control socket speaks UTF-8");
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}")))
+            .collect()
+    }
+
+    /// The `(context, message)` of an error event, asserting it is one.
+    fn error_event(value: &serde_json::Value) -> (String, String) {
+        assert_eq!(value["type"], "error", "not an error event: {value}");
+        (
+            value["context"].as_str().expect("a context").to_owned(),
+            value["message"].as_str().expect("a message").to_owned(),
+        )
+    }
+
+    /// A frame past the cap is refused before its payload is accumulated.
+    ///
+    /// The accumulator is the only thing a client can grow the compositor's
+    /// heap with, so the refusal has to be decided by the announced length
+    /// before the bytes are copied — a check that runs after `extend_from_slice`
+    /// would still have paid for the allocation it refuses.
+    #[test]
+    fn an_oversized_frame_is_refused_before_its_payload_is_taken() {
+        // Exactly the cap is still a frame: the refusal starts past it, so a
+        // message of the full size is not cut off by one.
+        let mut framer = Framer::new();
+        assert!(
+            matches!(framer.push(&vec![b'x'; CAP]), Framed::Messages(ref m) if m.is_empty()),
+            "the cap itself must be accepted"
+        );
+        assert_eq!(framer.pending(), CAP);
+
+        // The byte past it is not taken, so nothing was allocated for a
+        // payload that can never become a message.
+        assert_eq!(framer.push(b"x"), Framed::Overrun);
+        assert_eq!(framer.pending(), CAP, "the byte past the cap was taken");
+
+        // And a client announcing the whole thing in one chunk never has any
+        // of it held either.
+        let mut framer = Framer::new();
+        assert_eq!(framer.push(&vec![b'x'; CAP + 1]), Framed::Overrun);
+        assert_eq!(framer.pending(), 0, "the oversized payload was buffered");
+    }
+
+    /// The same boundary through the socket: a client that never ends its
+    /// frame is disconnected once it passes the cap, and the listener the
+    /// desktop keeps is not the thing that goes away.
+    #[test]
+    fn a_client_that_never_ends_its_frame_is_disconnected_at_the_cap() {
+        let mut server = Server::new("oversize");
+        let (id, client) = server.accepted();
+        client
+            .set_nonblocking(true)
+            .expect("the test's own end is nonblocking");
+
+        // Fed in the sizes the server reads and pumped between, because the
+        // kernel's buffer is smaller than the cap: writing it all at once
+        // would block on a compositor that has not been given a turn yet.
+        let chunk = vec![b'x'; 4096];
+        let mut written = 0usize;
+        let mut refused = false;
+        while written <= 2 * CAP {
+            if let Ok(n) = (&client).write(&chunk) {
+                written += n;
+            }
+            server.pump();
+            if !server.state.ipc.clients.contains_key(&id) {
+                refused = true;
+                break;
+            }
+        }
+
+        assert!(
+            refused,
+            "the compositor kept taking a frame past the cap ({written} bytes)"
+        );
+        assert!(
+            written > CAP,
+            "the client was cut off before it reached the cap ({written} bytes)"
+        );
+        assert!(
+            server.state.ipc.clients.is_empty(),
+            "the overrunning client is still registered"
+        );
+
+        // Closed, not merely forgotten: the socket is gone from under it.
+        server.pump();
+        assert!(
+            (&client).write(b"x").is_err(),
+            "the disconnected client still writes to a live connection"
+        );
+
+        // And the socket is still listening: the next client is accepted and
+        // can speak.
+        let (_, replacement) = server.accepted();
+        (&replacement)
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("the replacement writes");
+        let reply = server
+            .reply(&replacement)
+            .expect("the listener still answers");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+    }
+
+    /// Malformed JSON costs the sender an error reply and nothing else: not
+    /// its connection, and certainly not the listener every other client
+    /// depends on.
+    #[test]
+    fn malformed_json_is_answered_on_its_own_connection_and_the_listener_survives() {
+        let mut server = Server::new("malformed");
+        let (id, client) = server.accepted();
+
+        (&client).write_all(b"{ nope\n").expect("the client writes");
+        let reply = server.reply(&client).expect("a rejection");
+        let (context, message) = error_event(&reply);
+        assert_eq!(context, "ipc");
+        assert!(
+            message.starts_with("malformed IPC message:"),
+            "unexpected message: {message}"
+        );
+
+        // Rejected, not dropped.
+        assert!(
+            server.state.ipc.clients.contains_key(&id),
+            "a malformed message cost the client its connection"
+        );
+        assert!(!server.state.ipc.clients[&id].dead);
+
+        // And the connection still works: the next message on it is parsed and
+        // answered normally, so the bad one left no state behind.
+        (&client)
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("the same client speaks again");
+        let reply = server.reply(&client).expect("a second reply");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+
+        // The listener never stopped either: a client that arrives after the
+        // garbage is accepted and gets its own answers.
+        let (_, second) = server.accepted();
+        (&second)
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("the second client writes");
+        let reply = server.reply(&second).expect("the second client's reply");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+        assert_eq!(server.state.ipc.clients.len(), 2);
+    }
+
+    /// Every hostile shape ends in an error event: an unknown variant, a
+    /// non-object root, a non-string type, a known type with a bad body, and
+    /// nesting deep enough that a recursive parser would run out of stack.
+    #[test]
+    fn hostile_messages_are_error_replies_rather_than_panics() {
+        let mut server = Server::new("hostile");
+        let (id, client) = server.accepted();
+
+        let deep = format!(
+            "{{\"type\":\"view.focus\",\"x\":{}{}}}",
+            "[".repeat(2000),
+            "]".repeat(2000)
+        );
+        let shapes: [(&[u8], &str, &str); 5] = [
+            // A variant no build dispatches: an error reply, not a panic and
+            // not a silent drop.
+            (
+                br#"{"type":"view.teleport"}"#,
+                "view.teleport",
+                "unknown IPC message type 'view.teleport'",
+            ),
+            (b"[]", "ipc", "JSON root is not an object"),
+            (br#"{"type":5}"#, "ipc", "missing or non-string 'type'"),
+            (
+                br#"{"type":"view.focus","id":"seven"}"#,
+                "view.focus",
+                "invalid type",
+            ),
+            (deep.as_bytes(), "ipc", "malformed IPC message"),
+        ];
+
+        for (raw, context, message) in shapes {
+            (&client)
+                .write_all(raw)
+                .and_then(|()| (&client).write_all(b"\n"))
+                .unwrap_or_else(|e| panic!("writing {}: {e}", String::from_utf8_lossy(raw)));
+            let reply = server
+                .reply(&client)
+                .unwrap_or_else(|| panic!("no reply to {}", String::from_utf8_lossy(raw)));
+            let (got_context, got_message) = error_event(&reply);
+            assert_eq!(
+                got_context,
+                context,
+                "wrong context for {}: {got_message}",
+                String::from_utf8_lossy(raw)
+            );
+            assert!(
+                got_message.contains(message),
+                "for {}: {got_message}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // None of it ended the connection or the server.
+        assert!(server.state.ipc.clients.contains_key(&id));
+        assert!(!server.state.ipc.clients[&id].dead);
+    }
+
+    /// A frame that arrives in pieces is held, per connection, until the rest
+    /// of it does — and another client's traffic in between neither completes
+    /// it nor flushes it.
+    #[test]
+    fn a_partial_frame_is_held_until_the_rest_of_it_arrives() {
+        let mut server = Server::new("partial");
+        let (first_id, first) = server.accepted();
+        let (second_id, second) = server.accepted();
+
+        let head: &[u8] = br#"{"type":"view.teleport""#;
+        (&first).write_all(head).expect("the head of a frame");
+        server.pump();
+        server.pump();
+
+        assert!(
+            replies_of(&first).is_empty(),
+            "a frame was answered before its newline arrived"
+        );
+        assert_eq!(
+            server.state.ipc.clients[&first_id].framer.pending(),
+            head.len(),
+            "the bytes of the partial frame were not held"
+        );
+
+        // A whole message on the other connection is dispatched while the
+        // first one is still half-received: the buffer is the connection's,
+        // not the server's.
+        (&second)
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("a whole message on the other connection");
+        let reply = server.reply(&second).expect("the other client's reply");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+
+        assert!(
+            replies_of(&first).is_empty(),
+            "the other connection's message completed this one's frame"
+        );
+        assert_eq!(
+            server.state.ipc.clients[&first_id].framer.pending(),
+            head.len(),
+            "the partial frame was disturbed by the other connection"
+        );
+
+        // The rest of it, and the two halves are one message: the reply names
+        // the type that only exists once both have arrived.
+        (&first).write_all(b"}\n").expect("the tail of the frame");
+        let reply = server.reply(&first).expect("the assembled frame's reply");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+        assert_eq!(
+            server.state.ipc.clients[&first_id].framer.pending(),
+            0,
+            "the assembled frame was not consumed"
+        );
+
+        // Both connections lived through it.
+        assert_eq!(server.state.ipc.clients.len(), 2);
+        assert!(server.state.ipc.clients.contains_key(&second_id));
+        assert!(!server.state.ipc.clients[&first_id].dead);
+    }
+
     /// The debug-only integration escape hatch: a path named by
     /// `VIEWPORT_IPC_TRUST_EXE` at startup is trusted exactly as the
     /// compositor's own executable is, and is visible to both the accept-time
