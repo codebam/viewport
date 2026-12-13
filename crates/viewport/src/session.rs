@@ -196,8 +196,9 @@ fn check_layout(state: &str) -> Result<(), String> {
 /// The nesting limit serde_json imposes goes with the tree: it exists to keep a
 /// recursively dropped `Value` from overflowing a stack, and `IgnoredAny`
 /// walks a value iteratively, so a document too deep for a reader is simply
-/// read. Nothing on this side recurses over it; the shell bounds depth where
-/// it rebuilds the tree (`MAX_SESSION_DEPTH`).
+/// read. Nothing on this side recurses over it; the shell bounds the walk
+/// where it rebuilds the tree (`MAX_SESSION_NODES`, with the depth bound
+/// derived from it).
 struct LayoutObject;
 
 impl<'de> serde::Deserialize<'de> for LayoutObject {
@@ -1952,8 +1953,9 @@ mod tests {
         // enough to overflow a reader is read or refused, never fatal.
         //
         // It stays the shell's to bound, where the limit belongs: `reviveNode`
-        // stops at `MAX_SESSION_DEPTH` and the parse itself is in a
-        // `try`/`catch`, which is what an over-deep document reaches.
+        // walks iteratively under the node budget (the depth bound is derived
+        // from it) and the parse itself is in a `try`/`catch`, which is what an
+        // over-deep document reaches.
         //
         // The depth is inside `workspaces`, which has to be an object for the
         // restore path's sake; everything under it is the shell's tree.

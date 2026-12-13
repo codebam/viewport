@@ -676,7 +676,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   /* The session file as it would be written. The save itself is debounced by
      a real timer, so nothing synchronous can observe the message — and what
      is worth checking is what goes *into* the file rather than when. */
-  + ' sessionForTest: { serialise: serialiseSession, restore: restoreSession },'
+  + ' sessionForTest: { serialise: serialiseSession, restore: restoreSession,'
+  + '   revive: reviveNode, limits: { depth: MAX_SESSION_DEPTH, nodes: MAX_SESSION_NODES } },'
   + ' resizeForTest: { safeWeight: safeSessionWeight, shift: shiftWeightBetween, min: MIN_WEIGHT },'
   + ' workspacePolicyForTest: { layout: layoutModeOf, tiling: tilingModeOf,'
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
@@ -1295,6 +1296,53 @@ if (sessionTest) {
       && globalThis.__shell.floatingForTest(1232)?.workspace === 467
       && globalThis.__shell.floatingForTest(1232)?.x === 222
       && globalThis.__shell.floatingForTest(1233) === null);
+  }
+
+  {
+    /* Spiral and bsp build a right-leaning nest (`nest` in dynamic.js): one
+     * window, then a split holding the next window and the nest for the rest.
+     * Depth is N-1 for N windows, so a fixed restore depth cap truncated
+     * every such workspace past the cap on restart — the tail of the nest
+     * simply never came back, with nothing in the log. The bound is derived
+     * from the node budget instead: depth can never exceed nodes - 1, so
+     * `MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1` refuses nothing the
+     * budget would have allowed, and a 100-window nest (199 nodes, depth
+     * 99 at the root's own split) restores whole. */
+    const limits = globalThis.__shell.sessionForTest.limits;
+    check('the restore depth bound is derived from the node budget',
+      limits.depth === limits.nodes - 1);
+
+    const nest = (n) => {
+      let node = { type: 'leaf', app: 'term', weight: 1 };
+      for (let i = 1; i < n; i++) {
+        node = { type: 'split', dir: 'horizontal', layout: 'split', weight: 1,
+          active: 0, children: [{ type: 'leaf', app: 'term', weight: 1 }, node] };
+      }
+      return node;
+    };
+    const countLeaves = (node) => {
+      if (!node) return 0;
+      if (node.type === 'leaf') return 1;
+      return node.children.reduce((sum, child) => sum + countLeaves(child), 0);
+    };
+
+    const revived = globalThis.__shell.sessionForTest.revive(nest(100));
+    check('a 100-window spiral nest restores whole, past the old depth cap',
+      countLeaves(revived) === 100);
+    check('and keeps the deepest window, not just the first 64',
+      revived !== null && countLeaves(revived.children[1]) === 99);
+
+    /* The other half of the derivation: the budget still bounds the walk.
+     * A chain that spends the whole budget on splits alone comes back as
+     * nothing — every level pruned as an empty split — rather than as a
+     * tree with a truncated tail, and it returns instead of recursing on. */
+    let chain = { type: 'leaf', app: 'term', weight: 1 };
+    for (let i = 0; i < limits.nodes; i++) {
+      chain = { type: 'split', dir: 'horizontal', layout: 'split', weight: 1,
+        active: 0, children: [chain] };
+    }
+    check('a chain deeper than the node budget is refused, not recursed into',
+      globalThis.__shell.sessionForTest.revive(chain) === null);
   }
 
   check('teardown clean', process.exitCode !== 1);
