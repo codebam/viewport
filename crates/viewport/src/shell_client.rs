@@ -337,6 +337,26 @@ impl ClientShell {
     }
 }
 
+/// Whether a commit on the shell's surface brings a picture the compositor
+/// does not already hold.
+///
+/// `RendererSurfaceState::buffer` is the surface's *current* buffer, and a
+/// commit that attaches nothing leaves it in place: a re-commit of state alone
+/// — a scale, a viewport, a subsurface sync — arrives at
+/// `shell_client_commit` reporting the same buffer the compositor is already
+/// drawing. That commit painted nothing, so it is not a frame, and counting
+/// it would both inflate the pacing metric and let one satisfy
+/// `lock_screen_is_drawing`'s `shell_desktop_frames` guard with a picture that
+/// was on screen before the lock.
+///
+/// Identity is the test. `Dmabuf` compares by import, so a clone of it is the
+/// same `wl_buffer`; a client that cycles a pool — GSK keeps several — commits
+/// a different one for every frame it paints and keeps counting. The size
+/// needs no test of its own: a buffer's dimensions cannot change.
+fn carries_new_picture(owned: Option<&Dmabuf>, dmabuf: &Dmabuf) -> bool {
+    !owned.is_some_and(|owned| owned == dmabuf)
+}
+
 impl ViewportState {
     /// Start the shell process and give it a connection.
     ///
@@ -946,6 +966,22 @@ impl ViewportState {
 
         let size: smithay::utils::Size<i32, smithay::utils::Physical> =
             (dmabuf.width() as i32, dmabuf.height() as i32).into();
+
+        // A commit that carries no picture of its own is not a frame. See
+        // `carries_new_picture`: a state-only re-commit reports the buffer we
+        // are already drawing, and counting it would inflate the rate and gap
+        // metrics and hand `lock_screen_is_drawing` a frame nobody painted.
+        // Nothing below applies to it — not the counters, not the damage, not
+        // the redraw — so it leaves the way the other refused commits do.
+        if !carries_new_picture(
+            self.shell_clients[at]
+                .owned
+                .as_ref()
+                .map(|(owned, _)| owned),
+            &dmabuf,
+        ) {
+            return true;
+        }
 
         // The arrival instant, for the gap metric: a frame that has got this
         // far is one the desktop will show. Here rather than beside the count
@@ -1982,6 +2018,92 @@ mod tests {
         assert!(
             stray_body.contains("libc::kill(pid, libc::SIGTERM)"),
             "and is brought back, rather than left up and unusable"
+        );
+    }
+
+    /// A `Dmabuf` for the identity the commit path tests.
+    ///
+    /// `Dmabuf::builder` refuses only a buffer with no plane, so a socket end
+    /// stands in for a real dma-buf here: nothing in `carries_new_picture`
+    /// looks at the descriptor, and the compare is on the import itself.
+    fn test_dmabuf() -> Dmabuf {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+        use smithay::backend::allocator::{Fourcc, Modifier};
+
+        let (end, _keep) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let fd: std::os::fd::OwnedFd = end.into();
+        let mut builder = Dmabuf::builder(
+            (1920, 1080),
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        assert!(builder.add_plane(fd, 0, 1920 * 4), "one plane fits");
+        builder.build().expect("a buffer with a plane")
+    }
+
+    /// A state-only commit is not a frame.
+    ///
+    /// `shell_client_commit` reads the surface's *current* buffer, and smithay
+    /// leaves that in place for a commit that attaches nothing — so a scale or
+    /// viewport re-commit arrives reporting the import already on screen. It
+    /// painted nothing: counting it inflated the rate and gap metrics and let
+    /// one stand in for `lock_screen_is_drawing`'s frame guard on a picture
+    /// drawn before the lock.
+    #[test]
+    fn a_recommit_of_the_picture_on_screen_is_not_a_frame() {
+        let painted = test_dmabuf();
+        assert!(
+            carries_new_picture(None, &painted),
+            "the first commit is a frame"
+        );
+        assert!(
+            !carries_new_picture(Some(&painted), &painted.clone()),
+            "the same import arriving again painted nothing"
+        );
+
+        // A pool, as GSK keeps one: the next frame is a different buffer, and
+        // the one after it is this one again — both are frames.
+        let next = test_dmabuf();
+        assert!(
+            carries_new_picture(Some(&painted), &next),
+            "the next buffer in the pool is a frame"
+        );
+        assert!(
+            carries_new_picture(Some(&next), &painted),
+            "and the pool coming round is a frame again"
+        );
+    }
+
+    /// And the guard has to be where the counting happens.
+    ///
+    /// The identity test above is only worth anything if `shell_client_commit`
+    /// leaves a state-only commit before `note_shell_frame` and
+    /// `shell_frames`: both sit further down the same function.
+    #[test]
+    fn the_frame_count_is_behind_the_new_picture_test() {
+        let source = include_str!("shell_client.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let commit = source
+            .find("pub fn shell_client_commit(")
+            .expect("shell_client_commit");
+        let body = &source[commit..];
+        let body = &body[..body
+            .find("\n    /// Stop every shell process")
+            .expect("the end of shell_client_commit")];
+
+        let guard = body.find("carries_new_picture(").expect("the guard");
+        let arrival = body
+            .find("self.note_shell_frame();")
+            .expect("the arrival instant");
+        let count = body.find("self.shell_frames += 1;").expect("the count");
+        assert!(
+            guard < arrival && guard < count,
+            "the guard must come before both"
+        );
+        assert!(
+            body[guard..arrival].contains("return true;"),
+            "and a commit it refuses must leave before anything is counted"
         );
     }
 
