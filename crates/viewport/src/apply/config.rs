@@ -765,7 +765,7 @@ pub(super) fn apply_config(
                 // lowering it drops the oldest entries there and then, and
                 // zero empties the history rather than leaving them behind
                 // a setting that says it keeps nothing.
-                state.clipboard.set_limit(limit);
+                state.set_clipboard_limit(limit);
                 state.config.clipboard_history = Some(limit);
                 state.settings_touched.insert(SettingKey::ClipboardHistory);
                 state.notify_config();

@@ -69,15 +69,10 @@ pub(crate) fn x11_may_retract(holder: Holder) -> bool {
 
 /// The text a paste out of the compositor's own selection is served.
 ///
-/// `current` is the entry a picker handed over. A selection the compositor
-/// took because a remote session copied fills the history but not that field,
-/// so the newest entry is the fallback — otherwise a local paste after a
-/// remote copy had nothing to serve. A cleared history has neither, and that
-/// is a client that gets its pipe closed rather than a stall.
+/// The rule itself is `Clipboard::paste_text`, because turning the history off
+/// asks the same question — see `ViewportState::retract_clipboard`.
 pub(crate) fn paste_text(clipboard: &Clipboard) -> Option<String> {
-    clipboard
-        .current()
-        .or_else(|| clipboard.entries().first().map(|entry| entry.text.clone()))
+    clipboard.paste_text()
 }
 
 /// Selections: what is copied, and who owns what the compositor is offering.

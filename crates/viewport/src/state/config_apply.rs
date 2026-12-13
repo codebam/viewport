@@ -737,9 +737,9 @@ impl ViewportState {
         self.tray.set_enabled(self.tray_enabled);
         // How much the clipboard remembers, or nothing at all. Applied on
         // every load, so a reload that turns it off empties it there and then
-        // rather than at the next restart.
-        self.clipboard
-            .set_limit(file.clipboard_history.unwrap_or(25));
+        // rather than at the next restart — and takes the offer back with the
+        // text, so nothing pastes against an offer that has nothing behind it.
+        self.set_clipboard_limit(file.clipboard_history.unwrap_or(25));
 
         self.tray.set_icon_theme(
             file.icon_theme

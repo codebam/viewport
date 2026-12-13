@@ -885,16 +885,13 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             state.notify_clipboard();
         }
         Request::ClipboardForget { id } => {
-            match id {
-                Some(id) => {
-                    state.clipboard.remove(id);
-                }
-                // Everything, which is what somebody asks for after copying a
-                // password. The selection itself is left alone: taking the
-                // clipboard away from the application that owns it is not
-                // this compositor's to do.
-                None => state.clipboard.clear(),
-            }
+            // Everything, which is what somebody asks for after copying a
+            // password. A selection a client owns is left alone: taking the
+            // clipboard away from the application that owns it is not this
+            // compositor's to do. One the compositor owns is taken back with
+            // the text, because an offer with nothing behind it answers every
+            // paste with silence.
+            state.forget_clipboard(id);
             state.notify_clipboard();
         }
 

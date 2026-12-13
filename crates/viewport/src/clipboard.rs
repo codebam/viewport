@@ -120,6 +120,19 @@ impl Holder {
     }
 }
 
+/// Whether the offer the seat is making has to be withdrawn, because the
+/// history behind it has nothing left to serve.
+///
+/// Only the compositor's own offer is this end's to take away: a selection an
+/// X client or a Wayland client owns is theirs, and a history entry a person
+/// picked keeps its offer as long as the history still holds a text. What is
+/// left is the case this exists for — six text mimes advertised, Xwayland
+/// routing X11 pastes at this end, and no bytes behind either of them, so
+/// every paste succeeds against an offer that answers nothing.
+pub fn retract_needed(holder: Holder, clipboard: &Clipboard) -> bool {
+    holder == Holder::History && clipboard.paste_text().is_none()
+}
+
 /// The history, and the current entry.
 pub struct Clipboard {
     /// Newest first, which is the order a picker shows them in.
@@ -291,6 +304,19 @@ impl Clipboard {
     /// What a client pasting from the compositor's own selection is handed.
     pub fn current(&self) -> Option<String> {
         self.ours.clone()
+    }
+
+    /// The text a paste out of the compositor's own selection is served.
+    ///
+    /// `ours` is the entry a picker handed over. A selection the compositor
+    /// took because a remote session copied fills the history but not that
+    /// field, so the newest entry is the fallback — otherwise a local paste
+    /// after a remote copy had nothing to serve. A cleared history has
+    /// neither, and that is a client that gets its pipe closed rather than a
+    /// stall.
+    pub fn paste_text(&self) -> Option<String> {
+        self.current()
+            .or_else(|| self.entries.first().map(|entry| entry.text.clone()))
     }
 
     /// Forget everything. What somebody asks for after copying a password.
@@ -907,5 +933,51 @@ mod tests {
             "stalled reads must not starve a paste"
         );
         drop(readers);
+    }
+
+    /// The offer has to be withdrawn exactly when the history behind it has
+    /// nothing left to serve: after a paste out of the picker, forgetting that
+    /// entry or turning the history off leaves six text mimes advertised and
+    /// no text behind them, and only the compositor's own offer is this end's
+    /// to take back.
+    #[test]
+    fn an_offer_is_withdrawn_only_when_the_history_behind_it_is_empty() {
+        let mut clipboard = clipboard();
+        clipboard.record("one".to_owned());
+        let id = clipboard.entries()[0].id;
+        assert_eq!(clipboard.take(id).as_deref(), Some("one"));
+        assert_eq!(clipboard.paste_text().as_deref(), Some("one"));
+        assert!(
+            !retract_needed(Holder::History, &clipboard),
+            "there is a text behind the offer"
+        );
+
+        assert!(clipboard.remove(id));
+        assert_eq!(clipboard.paste_text(), None);
+        assert!(
+            retract_needed(Holder::History, &clipboard),
+            "the seat is still offering mimes with nothing behind them"
+        );
+        assert!(
+            !retract_needed(Holder::Xwayland, &clipboard),
+            "an X client's own selection is not this end's to withdraw"
+        );
+        assert!(
+            !retract_needed(Holder::Client, &clipboard),
+            "nor is a Wayland client's"
+        );
+
+        // The same through the limit: zero keeps nothing, so it serves nothing.
+        clipboard.record("two".to_owned());
+        assert!(!retract_needed(Holder::History, &clipboard));
+        clipboard.set_limit(0);
+        assert_eq!(clipboard.paste_text(), None);
+        assert!(retract_needed(Holder::History, &clipboard));
+
+        // And through a clear, which is what a password being copied asks for.
+        let mut fresh = Clipboard::default();
+        fresh.record("secret".to_owned());
+        fresh.clear();
+        assert!(retract_needed(Holder::History, &fresh));
     }
 }
