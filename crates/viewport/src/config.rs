@@ -1108,6 +1108,19 @@ pub struct File {
     pub input: Option<std::collections::HashMap<String, InputConfig>>,
     /// Discrete touchpad gestures mapped to ordinary binding actions.
     pub gestures: Option<std::collections::HashMap<String, String>>,
+
+    /// Milliseconds three fingers must rest on the touchpad before the motion
+    /// that follows drags the focused window instead of running a swipe
+    /// binding — the hold-and-drag gesture.
+    ///
+    /// Absent is 180, which is libinput's own hold timeout for three or more
+    /// fingers: long enough that a flick is over before it counts, short
+    /// enough that a hand has not noticeably stopped. `0` turns the gesture
+    /// off, leaving every three-finger swipe to the `gestures` bindings and the
+    /// shell. See `crate::input::HOLD_DRAG_DEFAULT_MS` for why the two are
+    /// told apart by time at all: libinput reports a swipe as a hold that was
+    /// cancelled by the first movement.
+    pub hold_drag_ms: Option<u32>,
     pub keyboard: KeyboardConfig,
     pub cursor: CursorConfig,
     pub magnify: MagnifyConfig,
@@ -3024,6 +3037,22 @@ mod tests {
         assert_eq!(file.drag_threshold, Some(12.0));
         let absent: File = serde_json::from_str("{}").expect("should parse");
         assert_eq!(absent.drag_threshold, None);
+    }
+
+    #[test]
+    fn the_hold_drag_threshold_is_a_top_level_number_of_milliseconds() {
+        let file: File = serde_json::from_str(r#"{"hold_drag_ms":240}"#).expect("should parse");
+        assert_eq!(file.hold_drag_ms, Some(240));
+        // Zero is a real answer — it turns the gesture off — and must not be
+        // read as "absent, so use the default".
+        let off: File = serde_json::from_str(r#"{"hold_drag_ms":0}"#).expect("should parse");
+        assert_eq!(off.hold_drag_ms, Some(0));
+        let absent: File = serde_json::from_str("{}").expect("should parse");
+        assert_eq!(absent.hold_drag_ms, None);
+        // Negative or fractional milliseconds are not a duration anything can
+        // wait out, so the file is refused rather than rounded.
+        assert!(serde_json::from_str::<File>(r#"{"hold_drag_ms":-1}"#).is_err());
+        assert!(serde_json::from_str::<File>(r#"{"hold_drag_ms":1.5}"#).is_err());
     }
 
     #[test]

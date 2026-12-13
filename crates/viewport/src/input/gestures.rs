@@ -16,6 +16,88 @@ const SWIPE_THRESHOLD: f64 = 120.0;
 const PINCH_OUT_THRESHOLD: f64 = 1.2;
 const PINCH_IN_THRESHOLD: f64 = 0.8;
 
+/// The finger count a hold-and-drag is for.
+///
+/// Three, because that is the count a swipe binding is already written for:
+/// the shell sends `swipe:3:left` to the next workspace, so the same hand on
+/// the same touchpad has to be able to mean either "next workspace" or "move
+/// this window". Only how long it rested before it moved tells them apart.
+pub const HOLD_DRAG_FINGERS: u32 = 3;
+
+/// Milliseconds three fingers must rest before the motion that follows drags
+/// the focused window rather than running a swipe binding.
+///
+/// The config's `hold_drag_ms`; this is what absence means. 180 ms is
+/// libinput's own default hold timeout for three or more fingers — the delay
+/// after which it calls a still hand a *hold* rather than the start of a
+/// motion — so the default reads as "the hand had already stopped moving".
+///
+/// It is a real trade-off and not a detail: every three-finger swipe starts
+/// with a hold, because libinput cannot know what the fingers are about to do.
+/// Rest longer than this and the motion that follows drags; flick and it stays
+/// a workspace gesture. The knob exists because touchpads differ in how long
+/// their own disambiguation takes.
+pub const HOLD_DRAG_DEFAULT_MS: u32 = 180;
+
+/// Three fingers resting on a touchpad: the first half of a hold-and-drag.
+///
+/// Kept outside [`GestureState`] because the hold itself is not a captured
+/// sequence — it carries no motion, so nothing can be dragged yet, and the
+/// client may still be the one that ends up with the gesture when the hand
+/// turns out to have been flicking rather than resting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldArm {
+    /// Fingers that went down. Only [`HOLD_DRAG_FINGERS`] is ever armed, and
+    /// the swipe that follows must match: a hold that began with three
+    /// fingers and a swipe of four is not the same interaction.
+    pub fingers: u32,
+    /// Event time of the hold begin, in milliseconds.
+    pub since: u32,
+}
+
+impl HoldArm {
+    /// How long the fingers had been down when the given event arrived.
+    ///
+    /// Wrapping, because the timestamp is a millisecond counter that the
+    /// kernel wraps; the difference is what matters and it is small.
+    pub fn rested_ms(&self, now: u32) -> u32 {
+        now.wrapping_sub(self.since)
+    }
+
+    /// Whether motion arriving at `now` is the drag this arm was waiting for.
+    pub fn becomes_drag(&self, fingers: u32, now: u32, hold_ms: u32) -> bool {
+        hold_ms > 0 && self.fingers == fingers && self.rested_ms(now) >= hold_ms
+    }
+}
+
+/// What a hold end leaves behind: an arm that outlives its hold when the
+/// fingers kept moving, nothing when they were lifted.
+///
+/// A cancelled hold is libinput saying "these fingers are doing something
+/// else" — for three of them, the swipe that begins next. That swipe is the
+/// drag, so the arm has to survive the end that cancels it. Lifting the fingers
+/// ends the story: no motion followed, so there is nothing to drag.
+fn hold_after_end(arm: Option<HoldArm>, cancelled: bool) -> Option<HoldArm> {
+    if cancelled {
+        arm
+    } else {
+        None
+    }
+}
+
+/// One step of a gesture drag: whole pixels to send now, and the fraction to
+/// keep for the next update.
+///
+/// Kept rather than truncated every time for the reason the pointer drag keeps
+/// its own: a hand moving slowly reports fractions, and rounding each one to
+/// zero is a window that does not move until the fingers are thrown across the
+/// touchpad.
+fn drag_step(pending: (f64, f64)) -> ((i32, i32), (f64, f64)) {
+    let dx = pending.0.trunc();
+    let dy = pending.1.trunc();
+    ((dx as i32, dy as i32), (pending.0 - dx, pending.1 - dy))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureKind {
     Swipe,
@@ -62,6 +144,15 @@ pub enum GestureState {
         dy: f64,
         scale: f64,
         rotation: f64,
+    },
+    /// Three fingers rested and are now moving: the focused window follows.
+    ///
+    /// The deltas are the swipe's own — on a touchpad the pointer does not
+    /// move, so the gesture's reported travel is the only motion there is.
+    /// `pending` is the sub-pixel part not yet sent.
+    HoldDrag {
+        id: u32,
+        pending: (f64, f64),
     },
     /// A captured sequence cancelled mid-flight (lock taken, device
     /// removed): its trailing update/end must not reach a client, so the
@@ -188,6 +279,7 @@ fn finish_gesture(
         }
         GestureState::LiveSwipe { .. }
         | GestureState::LivePinch { .. }
+        | GestureState::HoldDrag { .. }
         | GestureState::Tombstoned { .. } => return None,
     };
     bindings
@@ -204,6 +296,7 @@ fn cancelled_live_gesture(state: GestureState) -> Option<viewport_ipc::Event> {
         GestureState::LivePinch { .. } => viewport_ipc::GestureKind::Pinch,
         GestureState::Swipe { .. }
         | GestureState::Pinch { .. }
+        | GestureState::HoldDrag { .. }
         | GestureState::Tombstoned { .. } => return None,
     };
     Some(viewport_ipc::Event::GestureEnd {
@@ -221,7 +314,31 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        // The hold that preceded this swipe, if it was claimed. Taken before
+        // `cancel_gesture`, which drops an interrupted sequence's arm along
+        // with the sequence itself.
+        let arm = self.hold_arm.take();
         self.cancel_gesture();
+        // Three fingers that rested and then moved are dragging the focused
+        // window, not asking for another workspace. Decided here, at the
+        // moment the motion is unambiguous, because that is the first time
+        // both halves are known: how long the hand rested, and that it moved
+        // at all.
+        if let Some(id) = arm
+            .filter(|arm| {
+                arm.becomes_drag(event.fingers(), event.time().millis(), self.hold_drag_ms)
+            })
+            .and_then(|_| self.hold_drag_target())
+        {
+            self.gesture = Some(GestureState::HoldDrag {
+                id,
+                pending: (0.0, 0.0),
+            });
+            // Captured: the drag is the compositor's from here. The shell's
+            // workspace gesture never sees it, and neither does a client —
+            // the window moves under the hand instead.
+            return;
+        }
         match gesture_capture(
             &self.gestures,
             &self.live_gestures,
@@ -282,6 +399,17 @@ impl ViewportState {
         ) {
             return;
         }
+        if let Some(GestureState::HoldDrag { id, pending }) = self.gesture.as_mut() {
+            pending.0 += event.delta().x;
+            pending.1 += event.delta().y;
+            let ((dx, dy), rest) = drag_step(*pending);
+            *pending = rest;
+            let id = *id;
+            if dx != 0 || dy != 0 {
+                self.drag_move(id, dx, dy);
+            }
+            return;
+        }
         if let Some(GestureState::Swipe { dx, dy, .. }) = self.gesture.as_mut() {
             *dx += event.delta().x;
             *dy += event.delta().y;
@@ -333,6 +461,14 @@ impl ViewportState {
             if self.gesture.is_none() {
                 return;
             }
+        }
+        if let Some(GestureState::HoldDrag { .. }) = self.gesture.take() {
+            // The fingers came up: the window stays where the hand left it,
+            // and the layout settles it there. A cancelled end is the same
+            // code path — a drag the touchpad gave up on is still a drag
+            // that is over.
+            self.drag_end();
+            return;
         }
         if let Some(state @ GestureState::Swipe { .. }) = self.gesture.take() {
             if !self.locked {
@@ -526,6 +662,29 @@ impl ViewportState {
         if self.locked || self.gesture.is_some() {
             return;
         }
+        // Three fingers resting on a touchpad may be the front half of a
+        // window drag, and there is no way to know until the hand either
+        // moves or lifts. Claimed here, while it is still a hold, because the
+        // halves cannot be told apart afterwards: libinput reports every
+        // three-finger swipe as a hold that was cancelled when the fingers
+        // moved, so a compositor that only listens for swipes has already
+        // lost the chance to say which it was.
+        //
+        // Claimed only when there is a window to drag. With none, a hold is
+        // nothing this compositor does, and the client keeps it.
+        if event.fingers() == HOLD_DRAG_FINGERS
+            && self.hold_drag_ms > 0
+            && self.hold_drag_target().is_some()
+        {
+            self.hold_arm = Some(HoldArm {
+                fingers: event.fingers(),
+                since: event.time().millis(),
+            });
+            return;
+        }
+        // Anything else keeps the old meaning of a hold beginning, and the
+        // arm from an earlier interaction is not that interaction's any more.
+        self.hold_arm = None;
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_hold_begin(
                 self,
@@ -553,6 +712,16 @@ impl ViewportState {
         if self.locked || self.gesture.is_some() {
             return;
         }
+        // A claimed hold ends here one of two ways. Cancelled: the fingers
+        // kept moving, and the swipe that begins next is the drag this arm
+        // was waiting for — so the arm outlives its hold. Lifted: nothing
+        // followed, there is nothing to drag, and the arm goes.
+        if let Some(arm) = self.hold_arm.take() {
+            self.hold_arm = hold_after_end(Some(arm), event.cancelled());
+            // The begin was claimed, so the client was never told about this
+            // gesture and gets no end for it either.
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_hold_end(
                 self,
@@ -573,6 +742,11 @@ impl ViewportState {
     /// not reach a client (or fire a binding) as if the capture had never
     /// happened. The tombstone is cleared by the matching end.
     pub(crate) fn cancel_gesture(&mut self) {
+        // An interrupted hold is not half a drag any more. Dropped here so a
+        // later swipe cannot pair itself with a hold from an earlier
+        // interaction — the time between the two is what tells them apart,
+        // and a stale arm would measure the wrong interval.
+        self.hold_arm = None;
         match self.gesture.take() {
             Some(state @ (GestureState::Swipe { .. } | GestureState::Pinch { .. })) => {
                 let kind = match state {
@@ -586,8 +760,56 @@ impl ViewportState {
                     self.notify(&event);
                 }
             }
+            // A drag in progress is already the compositor's, so there is no
+            // capture to tombstone — but the shell is holding a window under
+            // the hand and has to be told the hand is gone, or the window
+            // stays glued to a drag that will never send another delta.
+            Some(GestureState::HoldDrag { .. }) => self.drag_end(),
             _ => {}
         }
+    }
+
+    /// The window a hold-and-drag would move: the focused one, and only while
+    /// it is on screen to be moved.
+    ///
+    /// The focused window rather than the one under the pointer, because on a
+    /// touchpad the pointer is wherever the last mouse left it: three fingers
+    /// on the pad have not aimed at anything. That is also why the gesture is
+    /// refused outright when nothing is focused — there would be no window to
+    /// give the motion to.
+    ///
+    /// The overview draws windows as thumbnails at a scale, so a drag there is
+    /// not a move of the window but of its picture; refused for the same
+    /// reason `Mod4` drags are refused while it is up.
+    fn hold_drag_target(&self) -> Option<u32> {
+        if self.overview || self.locked {
+            return None;
+        }
+        let id = self.focused;
+        if id == crate::views::NO_VIEW {
+            return None;
+        }
+        self.views
+            .iter()
+            .find(|view| view.id == id && view.mapped && view.visible)
+            .map(|view| view.id)
+    }
+
+    /// Hand the shell one whole-pixel step of a gesture drag.
+    fn drag_move(&mut self, id: u32, dx: i32, dy: i32) {
+        self.notify(&viewport_ipc::Event::ShellCommand {
+            command: "layout.move.delta".to_owned(),
+            args: vec![id.to_string(), dx.to_string(), dy.to_string()],
+        });
+    }
+
+    /// Tell the shell a gesture drag is over, so the layout settles the window
+    /// where the hand left it.
+    fn drag_end(&mut self) {
+        self.notify(&viewport_ipc::Event::ShellCommand {
+            command: "layout.drag.end".to_owned(),
+            args: Vec::new(),
+        });
     }
 }
 
@@ -756,6 +978,149 @@ mod tests {
                 false,
             ),
             None
+        );
+    }
+
+    /// The whole point of the arm: three fingers that rested and then moved
+    /// are a drag, three that were still moving when the swipe began are not.
+    #[test]
+    fn three_finger_hold_arms_a_drag_only_after_the_threshold() {
+        let armed = HoldArm {
+            fingers: 3,
+            since: 1_000,
+        };
+        assert_eq!(armed.rested_ms(1_000), 0);
+        assert!(
+            !armed.becomes_drag(3, 1_100, HOLD_DRAG_DEFAULT_MS),
+            "a flick"
+        );
+        assert!(
+            !armed.becomes_drag(3, 1_179, HOLD_DRAG_DEFAULT_MS),
+            "one millisecond short of a hold is still a flick"
+        );
+        assert!(
+            armed.becomes_drag(3, 1_180, HOLD_DRAG_DEFAULT_MS),
+            "the threshold itself is a hold"
+        );
+        assert!(armed.becomes_drag(3, 1_900, HOLD_DRAG_DEFAULT_MS), "a rest");
+        assert!(
+            armed.becomes_drag(3, 0, HOLD_DRAG_DEFAULT_MS),
+            "the millisecond counter wraps, and a wrapped interval is still an \
+             interval"
+        );
+    }
+
+    #[test]
+    fn hold_drag_needs_the_same_fingers_and_a_threshold_above_zero() {
+        let three = HoldArm {
+            fingers: 3,
+            since: 500,
+        };
+        assert!(
+            !three.becomes_drag(4, 2_000, HOLD_DRAG_DEFAULT_MS),
+            "a hold that began with three fingers and a swipe of four is not \
+             the same interaction"
+        );
+        assert!(
+            !three.becomes_drag(2, 2_000, HOLD_DRAG_DEFAULT_MS),
+            "and neither is a pinch"
+        );
+        let two = HoldArm {
+            fingers: 2,
+            since: 500,
+        };
+        assert!(
+            !two.becomes_drag(3, 2_000, HOLD_DRAG_DEFAULT_MS),
+            "a two-finger hold cannot become a three-finger drag"
+        );
+        // Zero is the off switch in the config: the gesture is not armed at
+        // all, and this is the check that makes a zero reach it safely if one
+        // ever does.
+        assert!(!three.becomes_drag(3, 9_999, 0));
+    }
+
+    #[test]
+    fn a_cancelled_hold_leaves_its_arm_for_the_swipe_that_follows() {
+        let arm = Some(HoldArm {
+            fingers: 3,
+            since: 400,
+        });
+        assert_eq!(
+            hold_after_end(arm, true),
+            arm,
+            "cancelled means the fingers moved: the swipe that begins next is \
+             the drag this arm was waiting for"
+        );
+        assert_eq!(
+            hold_after_end(arm, false),
+            None,
+            "the fingers came up, so nothing followed and there is nothing to \
+             drag"
+        );
+        assert_eq!(hold_after_end(None, true), None);
+    }
+
+    #[test]
+    fn hold_drag_keeps_subpixel_travel() {
+        // A slow hand reports fractions; each one rounds to nothing, and the
+        // remainder has to survive or the window never moves.
+        let ((dx, dy), rest) = drag_step((0.4, -0.6));
+        assert_eq!((dx, dy), (0, 0));
+        assert_eq!(rest, (0.4, -0.6));
+
+        let ((dx, dy), rest) = drag_step((rest.0 + 0.7, rest.1 - 0.6));
+        assert_eq!((dx, dy), (1, -1), "the whole pixels are sent now");
+        assert!(
+            (rest.0 - 0.1).abs() < 1e-9 && (rest.1 + 0.2).abs() < 1e-9,
+            "and only the fraction waits: {rest:?}"
+        );
+
+        // A delta too large for an i32 saturates rather than wrapping the
+        // window to the other side of the desk.
+        let ((dx, _), _) = drag_step((1.0e30, 0.0));
+        assert_eq!(dx, i32::MAX);
+    }
+
+    /// A quick three-finger swipe is still the workspace gesture it was, and a
+    /// hold-and-drag is never one of the discrete bindings — it moves the
+    /// window instead, so it must not also run an action on release.
+    #[test]
+    fn a_quick_swipe_still_runs_its_binding_and_a_drag_runs_none() {
+        let bindings = [parse_gesture("swipe:3:left", "close").unwrap()];
+        let armed = HoldArm {
+            fingers: 3,
+            since: 10_000,
+        };
+        let quick_at = 10_050;
+        assert!(
+            !armed.becomes_drag(3, quick_at, HOLD_DRAG_DEFAULT_MS),
+            "a flick past the touchpad is not a hold"
+        );
+        assert_eq!(
+            finish_gesture(
+                GestureState::Swipe {
+                    fingers: 3,
+                    dx: -180.0,
+                    dy: 0.0,
+                },
+                &bindings,
+                false,
+            ),
+            Some(crate::binding::Action::Close),
+            "the quick swipe still fires its binding"
+        );
+        assert_eq!(
+            finish_gesture(
+                GestureState::HoldDrag {
+                    id: 7,
+                    pending: (0.0, 0.0),
+                },
+                &bindings,
+                false,
+            ),
+            None,
+            "a drag has already acted on its motion; releasing it must not \
+             also close the window"
         );
     }
 }
