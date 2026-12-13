@@ -1446,6 +1446,12 @@ fn run() -> Result<()> {
     // device can still be referenced when the process exits, and then nothing
     // restores the console (measured on the Deck — see the method's comment).
     state.restore_drm_state();
+    // And the last arrangement the shell sent is written before this returns.
+    // A save is handed to a thread and returns, which is what keeps the parse
+    // and the two `sync_all`s off the frame loop, so leaving has to wait for
+    // it — every way out passes here, and the shell flushes its own pending
+    // save on the way down. `_exit` is next: nothing else would flush it.
+    crate::session::flush();
     Ok(())
 }
 

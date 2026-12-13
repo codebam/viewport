@@ -570,6 +570,12 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         }
 
         Request::SessionQuery => {
+            // The layout is written on the writer thread, so a save that
+            // arrived a moment ago is finished first: the page asking is
+            // usually the one replacing a page that saved on its way out, and
+            // handing back the arrangement from before that save is a desktop
+            // that comes up one edit old.
+            session::flush();
             let event = Event::SessionRestore {
                 state: session::load(&state.socket_name),
             };
