@@ -35,6 +35,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 use smithay::utils::{Logical, Physical, Point, Size, Transform};
+use viewport_ipc::event::VrrMode;
 
 /// The protocol version implemented.
 ///
@@ -104,7 +105,14 @@ pub struct Head {
     pub output: Output,
     pub enabled: bool,
     pub position: Point<i32, Logical>,
-    pub adaptive_sync: bool,
+    /// The head's own VRR policy, kept as a policy rather than a yes/no.
+    ///
+    /// The protocol's `adaptive_sync` is one bit and cannot say `fullscreen`,
+    /// so the wire answer is derived from this. What made the bit insufficient
+    /// is the revert: it snapshots these heads, and a snapshot that flattened
+    /// `fullscreen` to `true` came back as `always`, replacing the user's
+    /// policy permanently on a change that had nothing to do with VRR.
+    pub vrr: VrrMode,
 }
 
 /// One head's worth of a configuration a client has built.
@@ -123,7 +131,60 @@ pub struct HeadChange {
     pub position: Option<Point<i32, Logical>>,
     pub transform: Option<Transform>,
     pub scale: Option<f64>,
+    /// The exact VRR policy asked for, for a change that knows one: the revert
+    /// snapshots a head's own [`VrrMode`], which `adaptive_sync` cannot carry.
+    /// A client configuration leaves this `None` and speaks the boolean below.
+    pub vrr: Option<VrrMode>,
     pub adaptive_sync: Option<bool>,
+}
+
+impl HeadChange {
+    /// The VRR policy this change asks for, whatever form it was written in.
+    ///
+    /// `vrr` is the policy itself and wins; `adaptive_sync` is the protocol's
+    /// one bit, which is the best a client can say and only ever means
+    /// `always`/`off`. Resolving the two here rather than at the apply site is
+    /// what keeps a revert from rewriting `fullscreen` as `always`: the
+    /// boolean is the fallback for a change that has no policy to state, not a
+    /// translation of one.
+    pub fn vrr_policy(&self) -> Option<VrrMode> {
+        self.vrr.or(self.adaptive_sync.map(|enabled| {
+            if enabled {
+                VrrMode::Always
+            } else {
+                VrrMode::Off
+            }
+        }))
+    }
+}
+
+impl Head {
+    /// The configuration that puts this head back exactly as it is now.
+    ///
+    /// The undo snapshot: mode, position, transform, scale and — in `vrr`
+    /// rather than in the protocol's boolean — the head's own VRR policy, so
+    /// restoring it does not turn `fullscreen` into `always`.
+    pub fn as_change(&self) -> HeadChange {
+        let mode = self.output.current_mode();
+        HeadChange {
+            name: self.output.name(),
+            enabled: self.enabled,
+            mode,
+            // Whether going back would mean programming a modeline the
+            // connector never offered. It cannot, for a mode the connector is
+            // driving right now — but the field is what
+            // `apply_output_configuration` uses to tell a mode that may not
+            // work from one that is known to, and answering it from the list
+            // rather than assuming keeps the restore honest on a nested
+            // backend, where custom modes are real.
+            custom_mode: mode.is_some_and(|mode| !self.output.modes().contains(&mode)),
+            position: Some(self.position),
+            transform: Some(self.output.current_transform()),
+            scale: Some(self.output.current_scale().fractional_scale()),
+            vrr: Some(self.vrr),
+            adaptive_sync: None,
+        }
+    }
 }
 
 /// What the compositor has to be able to do for a configuration to apply.
@@ -431,7 +492,11 @@ where
         head.transform(output.current_transform().into());
         head.scale(output.current_scale().fractional_scale());
         if manager.version() >= 4 {
-            head.adaptive_sync(if entry.adaptive_sync {
+            // The wire has one bit, so this is the only place the policy is
+            // legitimately reduced: `fullscreen` and `game_or_video` both mean
+            // "adaptive sync may be on". Nothing reads the answer back — the
+            // head itself keeps the mode it came from.
+            head.adaptive_sync(if entry.vrr != VrrMode::Off {
                 AdaptiveSyncState::Enabled
             } else {
                 AdaptiveSyncState::Disabled
@@ -1160,6 +1225,145 @@ pub(crate) fn custom_mode_ok(width: i32, height: i32, refresh: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A revert snapshots each head and replays it through
+    /// `apply_output_configuration`. The snapshot used to carry the protocol's
+    /// boolean, and the apply path turned that back into `always` — so any
+    /// unrelated output change (a mode, a scale, a position) that went
+    /// unconfirmed silently replaced a `fullscreen` policy with `always`, and
+    /// the countdown made the loss permanent.
+    #[test]
+    fn a_revert_snapshot_keeps_the_per_head_vrr_policy() {
+        use smithay::output::{PhysicalProperties, Subpixel};
+
+        let output = Output::new(
+            "DP-1".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".into(),
+                model: "Test".into(),
+                serial_number: "Unknown".into(),
+            },
+        );
+        for policy in [
+            VrrMode::Off,
+            VrrMode::Always,
+            VrrMode::Fullscreen,
+            VrrMode::GameOrVideo,
+        ] {
+            let head = Head {
+                output: output.clone(),
+                enabled: true,
+                position: (1920, 0).into(),
+                vrr: policy,
+            };
+            let change = head.as_change();
+            assert_eq!(
+                change.vrr_policy(),
+                Some(policy),
+                "the revert must restore {policy:?} itself, not a boolean standing in for it"
+            );
+            assert_eq!(
+                change.adaptive_sync, None,
+                "a snapshot states the policy; the protocol's one bit cannot carry it"
+            );
+        }
+
+        // The protocol's own path is unchanged: one bit is all a client can
+        // send, and it still means `always`/`off`.
+        assert_eq!(
+            HeadChange {
+                adaptive_sync: Some(true),
+                ..Default::default()
+            }
+            .vrr_policy(),
+            Some(VrrMode::Always)
+        );
+        assert_eq!(
+            HeadChange {
+                adaptive_sync: Some(false),
+                ..Default::default()
+            }
+            .vrr_policy(),
+            Some(VrrMode::Off)
+        );
+        assert_eq!(HeadChange::default().vrr_policy(), None);
+
+        // And the apply path asks the change, rather than reading the boolean
+        // itself — a second flattening site would restore `always` again.
+        let source = include_str!("state/outputs.rs");
+        let start = source
+            .find("pub fn apply_output_configuration(")
+            .expect("apply_output_configuration in state/outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        assert!(
+            rest[..end].contains("change.vrr_policy()"),
+            "apply_output_configuration must take the policy from `vrr_policy`"
+        );
+        assert!(
+            !rest[..end].contains("change.adaptive_sync"),
+            "reading the boolean at the apply site is what flattened the policy"
+        );
+    }
+
+    /// The same defect end to end, through the real countdown: a head whose
+    /// policy is `fullscreen` is left alone by a revert of a change that had
+    /// nothing to do with VRR.
+    ///
+    /// `arm_output_revert` snapshots the heads before a mode, scale, rotation
+    /// or power change and `apply_output_configuration` replays the snapshot
+    /// when the change is not confirmed. The snapshot used to carry the
+    /// protocol's one bit, so `fullscreen` came back as `always`.
+    #[test]
+    fn a_revert_of_an_unrelated_change_keeps_the_fullscreen_policy() {
+        use crate::state::ViewportState;
+        use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let mut event_loop = EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+
+        let output = Output::new(
+            "DP-1".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".into(),
+                model: "Test".into(),
+                serial_number: "Unknown".into(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 60_000,
+            }),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            None,
+        );
+        state.map_output_at(&output, (0, 0));
+        state.output_vrr.insert(output.name(), VrrMode::Fullscreen);
+
+        // A scale change nobody confirms: the twelve seconds run out and the
+        // revert replays the snapshot it took before the change.
+        state.arm_output_revert();
+        let snapshot = state.output_revert.clone().expect("a revert was armed");
+        assert!(
+            state.apply_output_configuration(&snapshot, false),
+            "the snapshot is the configuration the desk was already in"
+        );
+
+        assert_eq!(
+            state.configured_vrr(&output.name()),
+            VrrMode::Fullscreen,
+            "the revert restores the policy it snapshotted, not `always` from the bit"
+        );
+    }
 
     #[test]
     fn every_transform_survives_the_round_trip() {

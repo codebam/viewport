@@ -378,8 +378,7 @@ impl ViewportState {
                     .output_geometry(&output)
                     .map(|geometry| geometry.loc)
                     .unwrap_or_default(),
-                adaptive_sync: self.configured_vrr(&output.name())
-                    != viewport_ipc::event::VrrMode::Off,
+                vrr: self.configured_vrr(&output.name()),
             })
             .collect();
 
@@ -400,7 +399,10 @@ impl ViewportState {
                 output,
                 enabled: false,
                 position: Point::default(),
-                adaptive_sync: false,
+                // A head that is off is not scanning anything out, whatever
+                // policy it carries; the map still holds it for when it comes
+                // back, and the protocol is told the truth about now.
+                vrr: viewport_ipc::event::VrrMode::Off,
             });
         }
         heads
@@ -651,15 +653,8 @@ impl ViewportState {
             if let Some(position) = change.position {
                 self.map_output_at(&output, (position.x, position.y));
             }
-            if let Some(vrr) = change.adaptive_sync {
-                self.output_vrr.insert(
-                    output.name(),
-                    if vrr {
-                        viewport_ipc::event::VrrMode::Always
-                    } else {
-                        viewport_ipc::event::VrrMode::Off
-                    },
-                );
+            if let Some(vrr) = change.vrr_policy() {
+                self.output_vrr.insert(output.name(), vrr);
                 self.output_vrr_wanted.remove(&output.name());
             }
             // `wlr-randr` and the display panel of a settings app arrange
