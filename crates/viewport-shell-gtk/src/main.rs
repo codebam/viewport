@@ -148,6 +148,95 @@ fn load_failure_action(
     }
 }
 
+/// What the shell does about one dead web process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminationAction {
+    /// Reload at once: an ordinary mishap.
+    ReloadNow,
+    /// Reload after this wait, because trying again *immediately* is what a
+    /// repeated failure does not need.
+    ReloadAfter(std::time::Duration),
+    /// Stop this process with this exit status, handing the decision to the
+    /// compositor that supervises it.
+    Exit(i32),
+    /// Do nothing at all: the termination was asked for.
+    Ignore,
+}
+
+/// How many times, and in which way, this run's web process has died.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TerminationCounts {
+    /// Deaths that count against [`WEB_PROCESS_CRASH_LIMIT`].
+    crashes: u32,
+    /// Every death that was not asked for, which is the number the log quotes.
+    died: u32,
+    /// The spread-out reloads spent so far, by a degraded shell or by a page
+    /// that keeps eating the memory limit.
+    slow_reloads: u32,
+}
+
+fn termination_action(
+    reason: webkit6::WebProcessTerminationReason,
+    counts: &mut TerminationCounts,
+    degraded: bool,
+) -> TerminationAction {
+    use webkit6::WebProcessTerminationReason::{ExceededMemoryLimit, TerminatedByApi};
+
+    // Terminated by an API call, which for this shell means the engine asked
+    // for the web process to go: WebKit terminates it exactly this way while a
+    // view is being destroyed. Nothing in this process calls
+    // `terminate_web_process`, so the engine's own teardown is the only way
+    // this arrives. It is not a fault, so it is neither counted nor reloaded —
+    // and it must not exit 87, which asks the compositor to start this shell
+    // again just as the session is being torn down.
+    if reason == TerminatedByApi {
+        return TerminationAction::Ignore;
+    }
+    counts.died += 1;
+
+    // A page that ran out of memory is a failure, but not the renderer failure
+    // exit 87 exists for: turning WebKit's DMA-BUF renderer off does nothing
+    // for it. Reloading at once is worse than useless — the fresh web process
+    // loads the same page and eats the same limit — so the death is spent on
+    // the counted, spread-out ladder, which stops instead of spawning forever.
+    if reason == ExceededMemoryLimit {
+        return slow_reload(counts);
+    }
+
+    // Everything else is a renderer crash: `Crashed`, and any variant a later
+    // WebKit adds that this build cannot name, because refusing to act on the
+    // unknown would leave the desktop showing a photograph of itself (the same
+    // rule `viewport_web::webkit::Termination::from_raw` follows). This is the
+    // budget the exit-87 remedy is spent against.
+    counts.crashes += 1;
+    if counts.crashes < WEB_PROCESS_CRASH_LIMIT {
+        return TerminationAction::ReloadNow;
+    }
+    if !degraded {
+        return TerminationAction::Exit(RETRY_WITHOUT_DMABUF);
+    }
+    slow_reload(counts)
+}
+
+/// One of the counted, spread-out reloads, for a shell that has run past the
+/// point where trying again immediately could plausibly help.
+///
+/// Each wait doubles, so [`DEGRADED_RELOAD_LIMIT`] tries stretch over about a
+/// minute instead of one busy loop; past the limit the process gives up rather
+/// than reload forever.
+fn slow_reload(counts: &mut TerminationCounts) -> TerminationAction {
+    let attempt = counts.slow_reloads + 1;
+    counts.slow_reloads = attempt;
+    if attempt > DEGRADED_RELOAD_LIMIT {
+        return TerminationAction::Exit(DEGRADED_EXHAUSTED);
+    }
+    let delay = DEGRADED_RELOAD_BACKOFF
+        .checked_mul(1u32 << (attempt - 1))
+        .unwrap_or(DEGRADED_RELOAD_CAP)
+        .min(DEGRADED_RELOAD_CAP);
+    TerminationAction::ReloadAfter(delay)
+}
+
 /// Read one of the boolean switches this process is configured by.
 ///
 /// Unset is off, and `0` is off; any other value is on. That is not a
@@ -325,55 +414,78 @@ fn activate(app: &gtk::Application, options: &Options) -> Result<()> {
     // spawned back to back for as long as the session lived. There the tries
     // are counted and spread out, and when they run out the process says so
     // loudly and exits — see `DEGRADED_RELOAD_LIMIT` and `DEGRADED_EXHAUSTED`.
+    //
+    // Which of those answers a given death gets is `termination_action`'s to
+    // decide, from WebKit's own `WebProcessTerminationReason` — the signal's
+    // second argument, which used to be logged and then ignored, so every
+    // termination in a row was counted as a crash. Two of the reasons are not
+    // that: `TerminatedByApi` is the engine tearing the web process down (and
+    // exiting 87 for it asks the compositor to restart a shell that is already
+    // going away), and `ExceededMemoryLimit` is a failure that respawning at
+    // once cannot fix.
     {
-        let crashes = std::cell::Cell::new(0u32);
-        let degraded_reloads = std::cell::Cell::new(0u32);
+        let counts = std::cell::Cell::new(TerminationCounts::default());
         let degraded = env_flag("WEBKIT_DISABLE_DMABUF_RENDERER");
         view.connect_web_process_terminated(move |view, reason| {
-            let count = crashes.get() + 1;
-            crashes.set(count);
-            tracing::error!("the web process died ({reason:?}), {count} time(s)");
-            if count < WEB_PROCESS_CRASH_LIMIT {
-                view.reload();
-                return;
-            }
-            if !degraded {
-                tracing::error!(
-                    "it has died {count} times; asking to be started again with WebKit's \
-                     DMA-BUF renderer off"
-                );
-                std::process::exit(RETRY_WITHOUT_DMABUF);
-            }
+            let mut state = counts.get();
+            let action = termination_action(reason, &mut state, degraded);
+            counts.set(state);
 
-            // The last resort, spent slowly. Each wait doubles, so five tries
-            // stretch over about a minute instead of one busy loop.
-            let attempt = degraded_reloads.get() + 1;
-            degraded_reloads.set(attempt);
-            if attempt > DEGRADED_RELOAD_LIMIT {
-                tracing::error!(
-                    "it has died {count} times with WebKit's DMA-BUF renderer already off, \
-                     and {DEGRADED_RELOAD_LIMIT} slow reloads since have each died too; \
-                     there is nothing further to try from here"
-                );
-                std::process::exit(DEGRADED_EXHAUSTED);
+            match action {
+                // Asked for rather than suffered. Nothing is recovered, nothing
+                // is counted, and nothing exits: this is the engine on its way
+                // out, not a desktop that needs rescuing.
+                TerminationAction::Ignore => {
+                    tracing::info!(
+                        "the web process was terminated by an API call ({reason:?}); that is \
+                         the engine shutting down, not a crash"
+                    );
+                }
+                TerminationAction::ReloadNow => {
+                    tracing::error!(
+                        "the web process died ({reason:?}), {} time(s); reloading",
+                        state.died
+                    );
+                    view.reload();
+                }
+                TerminationAction::ReloadAfter(delay) => {
+                    tracing::error!(
+                        "the web process died ({reason:?}), {} time(s); reloading in {}s \
+                         (reload {}/{DEGRADED_RELOAD_LIMIT})",
+                        state.died,
+                        delay.as_secs(),
+                        state.slow_reloads
+                    );
+                    // Waited out on the main loop rather than slept through:
+                    // this handler runs on the GTK thread, and a process that
+                    // cannot render still owns the window everyone can see.
+                    let view = view.clone();
+                    gtk::glib::timeout_add_seconds_local(
+                        delay.as_secs().max(1) as u32,
+                        move || {
+                            view.reload();
+                            gtk::glib::ControlFlow::Break
+                        },
+                    );
+                }
+                TerminationAction::Exit(code) => {
+                    if code == RETRY_WITHOUT_DMABUF {
+                        tracing::error!(
+                            "it has died {} time(s); asking to be started again with WebKit's \
+                             DMA-BUF renderer off",
+                            state.died
+                        );
+                    } else {
+                        tracing::error!(
+                            "it has died {} time(s), and {DEGRADED_RELOAD_LIMIT} spread-out \
+                             reloads since have each died too; there is nothing further to try \
+                             from here",
+                            state.died
+                        );
+                    }
+                    std::process::exit(code);
+                }
             }
-            let delay = DEGRADED_RELOAD_BACKOFF
-                .checked_mul(1u32 << (attempt - 1))
-                .unwrap_or(DEGRADED_RELOAD_CAP)
-                .min(DEGRADED_RELOAD_CAP);
-            tracing::error!(
-                "it has died {count} times with WebKit's DMA-BUF renderer already off; \
-                 reloading in {}s (degraded reload {attempt}/{DEGRADED_RELOAD_LIMIT})",
-                delay.as_secs()
-            );
-            // Waited out on the main loop rather than slept through: this
-            // handler runs on the GTK thread, and a process that cannot render
-            // still owns the window everyone can see.
-            let view = view.clone();
-            gtk::glib::timeout_add_seconds_local(delay.as_secs().max(1) as u32, move || {
-                view.reload();
-                gtk::glib::ControlFlow::Break
-            });
         });
     }
 
@@ -713,5 +825,139 @@ mod tests {
         });
         assert!(forward_line(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// The decision for one death of a shell that is *not* degraded, with the
+    /// run's counters, so the assertions below read as the reason they are
+    /// about rather than as a signature.
+    fn died(
+        reason: webkit6::WebProcessTerminationReason,
+        counts: &mut TerminationCounts,
+    ) -> TerminationAction {
+        termination_action(reason, counts, false)
+    }
+
+    #[test]
+    fn a_termination_by_api_is_neither_a_crash_nor_a_reload() {
+        use webkit6::WebProcessTerminationReason::TerminatedByApi;
+
+        // Something asked for the web process to go — WebKit does exactly this
+        // when the view is being destroyed. Counting it as a crash spends a
+        // budget that is meant for faults, and *acting* on it is worse: a
+        // reload spawns a web process into a shell that is on its way out, and
+        // exiting 87 asks the compositor to start the shell again just as the
+        // session is being torn down.
+        let mut counts = TerminationCounts::default();
+        for _ in 0..8 {
+            assert_eq!(
+                died(TerminatedByApi, &mut counts),
+                TerminationAction::Ignore,
+                "an API termination was treated as something to recover from"
+            );
+        }
+        // And it costs nothing: no crash, no slow reload, nothing to report.
+        assert_eq!(counts, TerminationCounts::default());
+    }
+
+    #[test]
+    fn an_exceeded_memory_limit_is_backed_off_instead_of_respawned_at_once() {
+        use webkit6::WebProcessTerminationReason::ExceededMemoryLimit;
+
+        // A page that ate the limit loads the same page in the web process
+        // spawned for it, so reloading at once is how one memory hog becomes a
+        // spawn storm. It is not a renderer fault either: exiting 87 asks for
+        // WebKit's DMA-BUF renderer to be turned off, which does nothing for a
+        // page that ran out of memory.
+        let mut counts = TerminationCounts::default();
+        assert_eq!(
+            died(ExceededMemoryLimit, &mut counts),
+            TerminationAction::ReloadAfter(DEGRADED_RELOAD_BACKOFF),
+            "the first memory-limit death was respawned immediately"
+        );
+        assert_eq!(
+            died(ExceededMemoryLimit, &mut counts),
+            TerminationAction::ReloadAfter(DEGRADED_RELOAD_BACKOFF * 2),
+            "the second memory-limit death was not spaced out either"
+        );
+        // The ladder is finite: it stretches out and then stops, rather than
+        // spawning a process per death for as long as the session lives.
+        for attempt in 3..=DEGRADED_RELOAD_LIMIT {
+            let action = died(ExceededMemoryLimit, &mut counts);
+            assert!(
+                matches!(action, TerminationAction::ReloadAfter(_)),
+                "reload {attempt} of {DEGRADED_RELOAD_LIMIT} turned into {action:?}"
+            );
+        }
+        assert_eq!(
+            died(ExceededMemoryLimit, &mut counts),
+            TerminationAction::Exit(DEGRADED_EXHAUSTED),
+            "the reload ladder never ran out"
+        );
+        // None of it touched the renderer-crash budget, so a real crash after
+        // a run of memory deaths still gets the exit-87 remedy.
+        assert_eq!(counts.crashes, 0);
+
+        // And the same is true of a degraded shell: a memory death is never the
+        // renderer fault, so exit 87 is not in this reason's future at all.
+        let mut degraded_counts = TerminationCounts::default();
+        for _ in 0..DEGRADED_RELOAD_LIMIT {
+            assert!(matches!(
+                termination_action(ExceededMemoryLimit, &mut degraded_counts, true),
+                TerminationAction::ReloadAfter(_)
+            ));
+        }
+        assert_eq!(
+            termination_action(ExceededMemoryLimit, &mut degraded_counts, true),
+            TerminationAction::Exit(DEGRADED_EXHAUSTED)
+        );
+    }
+
+    #[test]
+    fn three_renderer_crashes_ask_for_the_renderer_to_be_turned_off() {
+        use webkit6::WebProcessTerminationReason::Crashed;
+
+        // The behaviour the exit code exists for, unchanged: two crashes are a
+        // mishap, the third is a renderer fault the compositor is told about.
+        let mut counts = TerminationCounts::default();
+        assert_eq!(died(Crashed, &mut counts), TerminationAction::ReloadNow);
+        assert_eq!(died(Crashed, &mut counts), TerminationAction::ReloadNow);
+        assert_eq!(
+            died(Crashed, &mut counts),
+            TerminationAction::Exit(RETRY_WITHOUT_DMABUF)
+        );
+        assert_eq!(counts.crashes, WEB_PROCESS_CRASH_LIMIT);
+    }
+
+    #[test]
+    fn a_degraded_shell_spreads_its_last_tries_out_and_then_stops() {
+        use webkit6::WebProcessTerminationReason::Crashed;
+
+        let mut counts = TerminationCounts::default();
+        let degraded_died =
+            |counts: &mut TerminationCounts| termination_action(Crashed, counts, true);
+        assert_eq!(degraded_died(&mut counts), TerminationAction::ReloadNow);
+        assert_eq!(degraded_died(&mut counts), TerminationAction::ReloadNow);
+
+        let waits: Vec<std::time::Duration> = (0..DEGRADED_RELOAD_LIMIT)
+            .map(|_| match degraded_died(&mut counts) {
+                TerminationAction::ReloadAfter(delay) => delay,
+                other => panic!("a degraded reload became {other:?} before the limit"),
+            })
+            .collect();
+        assert_eq!(
+            waits,
+            vec![
+                DEGRADED_RELOAD_BACKOFF,
+                DEGRADED_RELOAD_BACKOFF * 2,
+                DEGRADED_RELOAD_BACKOFF * 4,
+                DEGRADED_RELOAD_BACKOFF * 8,
+                DEGRADED_RELOAD_BACKOFF * 16,
+            ],
+            "the degraded waits no longer double"
+        );
+        assert_eq!(
+            degraded_died(&mut counts),
+            TerminationAction::Exit(DEGRADED_EXHAUSTED)
+        );
     }
 }
