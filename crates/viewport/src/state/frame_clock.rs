@@ -117,7 +117,14 @@ impl ViewportState {
     /// which is the cost this half-period scheme exists to keep off the
     /// ordinary case. An output with no mode keeps the desk's interval, which
     /// is what a headless output has.
-    fn frame_interval_of(&self, output: &Output) -> std::time::Duration {
+    ///
+    /// Visible to the whole state module, because this is one output's period
+    /// and every per-output question wants the same answer: `frame_barriers`
+    /// compares a commit-timing release against it, and a themed cursor's next
+    /// frame (`arm_cursor_frame`) may not be scheduled sooner than the screen
+    /// under it can present. It is a function rather than a bare `Duration`
+    /// because the answer changes with the output.
+    pub(crate) fn frame_interval_of(&self, output: &Output) -> std::time::Duration {
         output
             .current_mode()
             .map(|mode| {

@@ -140,7 +140,7 @@ impl ViewportState {
         let refresh = if overdue_only {
             std::time::Duration::ZERO
         } else {
-            self.barrier_interval_of(output)
+            self.frame_interval_of(output)
         };
         let target: Time<smithay::utils::Monotonic> =
             (std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + refresh).into();
@@ -482,7 +482,7 @@ impl ViewportState {
             // "Recently" is measured in this screen's own periods: on a
             // mixed desk the fastest interval would call a 60 Hz head quiet
             // twice a period early and take over its vblank's release.
-            let own_interval = self.barrier_interval_of(output);
+            let own_interval = self.frame_interval_of(output);
             let own_vblank = self.udev.as_ref().is_some_and(|udev| {
                 udev.last_vblank_of(output)
                     .is_some_and(|at| at.elapsed() < own_interval * 2)
@@ -526,7 +526,7 @@ impl ViewportState {
             let starved = self.udev.as_ref().is_some_and(|udev| {
                 self.space.outputs().any(|output| {
                     udev.last_vblank_of(output)
-                        .is_none_or(|at| at.elapsed() >= self.barrier_interval_of(output) * 2)
+                        .is_none_or(|at| at.elapsed() >= self.frame_interval_of(output) * 2)
                 })
             });
             if let Some(log) = self.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
@@ -700,23 +700,6 @@ impl ViewportState {
                 }
             }
         }
-    }
-
-    /// This output's own frame period, or the desk's when it has no mode.
-    ///
-    /// The same answer `frame_interval_of` in `frame_clock.rs` gives that
-    /// module; repeated here because a private inherent method is visible
-    /// only in the module that defines it, and the barrier release runs
-    /// from this one. The tick stays armed at the fastest period
-    /// (`frame_interval`) — this is what each head's release is compared
-    /// against.
-    fn barrier_interval_of(&self, output: &Output) -> std::time::Duration {
-        output
-            .current_mode()
-            .map(|mode| {
-                std::time::Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1) as u64)
-            })
-            .unwrap_or_else(|| self.frame_interval())
     }
 
     /// How long one frame lasts on the fastest output, near enough.

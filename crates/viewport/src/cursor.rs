@@ -1230,6 +1230,11 @@ mod tests {
             "drawing an animated cursor must carry the delay for the frame that replaces it"
         );
         assert!(
+            render.contains("self.frame_interval_of(output)"),
+            "the deadline must be paced by the screen the cursor was resolved for, \
+             not by the fastest output in the layout"
+        );
+        assert!(
             include_str!("render.rs").contains("pub cursor_deadline: Option<std::time::Duration>"),
             "the deadline must ride on the frame, not be applied while it is built"
         );
@@ -1266,6 +1271,69 @@ mod tests {
         assert!(
             body[..end].contains("self.cursor_hide.hidden()"),
             "a hidden pointer must stop the animation rather than redraw nothing"
+        );
+    }
+
+    /// The cursor animation is paced by, and dirties, the screen it is on.
+    ///
+    /// `frame_interval()` is defined as the *fastest* output's, so standing it
+    /// in for the next frame's delay ran a 60 Hz screen's spinner at a 240 Hz
+    /// panel's pace — three builds in four were thrown away before anyone saw
+    /// them. And `needs_render` is every CRTC, so the tick recomposited the
+    /// whole desk for a picture only one head shows (`cursor_for` returns
+    /// `Hidden` for any output whose geometry does not contain the pointer).
+    /// Both halves are one call site each, and both are the difference between
+    /// an animation on one screen and a desk-wide redraw at its rate.
+    ///
+    /// The clamp sits where the output is known: `cursor_for` resolved the
+    /// image for the head under the pointer, so it is the one place that can
+    /// ask that head's own interval. A backend arming the deadline — which is
+    /// where arming belongs, since presenting is what makes the next frame due
+    /// — only ever sees the wait the frame carries, never a period.
+    #[test]
+    fn a_cursor_animation_is_paced_and_dirtied_by_its_own_screen() {
+        let render = include_str!("state/render_frame.rs");
+        let start = render.find("fn cursor_for(").expect("cursor_for");
+        let rest = &render[start..];
+        let end = rest.find("\n    }\n").expect("the end of cursor_for");
+        let cursor_for = &rest[..end];
+        assert!(
+            cursor_for.contains("self.frame_interval_of(output)"),
+            "the next cursor frame must wait on the refresh of the output it is drawn on"
+        );
+        assert!(
+            !cursor_for.contains("self.frame_interval()"),
+            "the fastest output's period must not pace a cursor on a slower screen"
+        );
+
+        let state = include_str!("state.rs");
+
+        let start = state
+            .find("fn arm_cursor_frame(")
+            .expect("arm_cursor_frame");
+        let rest = &state[start..];
+        let end = rest.find("\n    }\n").expect("the end of arm_cursor_frame");
+        let arm = &rest[..end];
+        assert!(
+            !arm.contains("self.frame_interval()"),
+            "arming must not re-pace the deadline it was handed with the desk-wide period"
+        );
+
+        let start = state
+            .find("fn cursor_frame_tick(")
+            .expect("cursor_frame_tick");
+        let rest = &state[start..];
+        let end = rest
+            .find("\n    }\n")
+            .expect("the end of cursor_frame_tick");
+        let tick = &rest[..end];
+        assert!(
+            tick.contains("self.mark_output_dirty(&output)"),
+            "a cursor frame must be asked for on the output under the pointer"
+        );
+        assert!(
+            !tick.contains("self.needs_render = true;"),
+            "an animated cursor must not recomposite every output"
         );
     }
 }
