@@ -399,7 +399,8 @@ impl ViewportState {
         test_only: bool,
     ) -> bool {
         use crate::output_management::{
-            custom_mode_size_ok, layout_coord_ok, layout_rect_ok, logical_size, output_scale_ok,
+            custom_mode_size_ok, layout_coord_ok, layout_extent, layout_extent_ok, layout_rect_ok,
+            logical_size, output_scale_ok,
         };
         use std::collections::HashSet;
 
@@ -564,6 +565,31 @@ impl ViewportState {
                 *existing = (change.name.clone(), x, y, width, height);
             } else {
                 projected.push((change.name.clone(), x, y, width, height));
+            }
+        }
+
+        // The rectangles are each inside the pointer bound; the desk they make
+        // together is the shell's buffer, and that is one allocation. A layout
+        // spanning more than a mode's own largest edge is not a desk any GPU
+        // can paint, so it is refused here rather than left for the shell to
+        // fail to allocate — `x = 20000` beside a screen at zero asked for a
+        // 21920-pixel-wide surface while every coordinate was legal.
+        //
+        // No extent at all is not a refusal: a head that is on without a mode
+        // has no rectangle yet, and it is validated when it gets one.
+        if let Some(extent) = layout_extent(
+            projected
+                .iter()
+                .map(|(_, x, y, width, height)| (*x, *y, *width, *height)),
+        ) {
+            if !layout_extent_ok(extent) {
+                tracing::warn!(
+                    "refusing a layout spanning {}x{}: larger than the largest frame the \
+                     compositor can carry",
+                    extent.0,
+                    extent.1
+                );
+                return false;
             }
         }
 
@@ -1413,6 +1439,62 @@ mod output_mode_tests {
         assert!(
             !body.contains("output_gone"),
             "disabling an output must not tear down output-power or gamma client controls"
+        );
+    }
+
+    /// The desk is one buffer, not one per monitor: the shell paints the whole
+    /// layout into a single dmabuf, so what has to fit a frame is the *span*
+    /// of the rectangles. Every coordinate and every rectangle is already
+    /// bounded on its own, which is exactly why a second monitor at x=20000
+    /// passed: the desk is then 21920 pixels wide — past `MAX_MODE_DIM`, past
+    /// the largest texture a GPU will take — while each coordinate sits well
+    /// inside `MAX_LAYOUT_COORD`. A dry run is the protocol's own question
+    /// ("would this apply?"), so it must not answer `succeeded` to a desk no
+    /// allocation can satisfy.
+    #[test]
+    fn a_layout_spanning_more_than_a_frame_is_refused() {
+        use crate::handlers::test_client::Harness;
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::utils::Transform;
+
+        let mut h = Harness::new("layout-extent");
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        let second = Output::new(
+            "UNIT-2".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        second.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((20_000, 0).into()),
+        );
+        second.set_preferred(mode);
+        h.state.map_output_at(&second, (20_000, 0));
+
+        // A change list that leaves the layout as it stands is exactly what
+        // the pre-fix validation waved through; it only looked at each
+        // rectangle against the coordinate bound.
+        assert!(
+            !h.state.apply_output_configuration(&[], true),
+            "a 21920-pixel-wide layout (UNIT-1 at 0, UNIT-2 at 20000) was accepted, \
+             but no GPU can allocate the shell's buffer for it"
+        );
+
+        // Side by side the same two screens are an ordinary desk.
+        h.state.map_output_at(&second, (1920, 0));
+        assert!(
+            h.state.apply_output_configuration(&[], true),
+            "a 3840x1080 desk is not a layout worth refusing"
         );
     }
 

@@ -211,7 +211,9 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         || config.scale.is_some()
         || config.transform.is_some()
     {
-        use crate::output_management::projected_rect_ok;
+        use crate::output_management::{
+            layout_extent, layout_extent_ok, logical_size, projected_rect_ok,
+        };
         let current = output.current_mode();
         let mode_size = config
             .mode
@@ -251,6 +253,38 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
                 "position is outside the accepted layout",
             );
             return;
+        }
+        // The rectangle is safe on its own; the desk it makes with the other
+        // screens is what the shell allocates, and the shell is one buffer.
+        // `x = 20000` is a legal coordinate and still puts a 21920-pixel-wide
+        // surface beside a screen at zero — past `MAX_MODE_DIM`, past the
+        // largest texture a GPU will take. Bounded here the same way
+        // `apply_output_configuration` bounds it.
+        if let Some(size) =
+            mode_size.and_then(|mode_size| logical_size(mode_size, transform, scale))
+        {
+            let rects = state
+                .space
+                .outputs()
+                .filter(|other| *other != &output)
+                .filter_map(|other| state.space.output_geometry(other))
+                .map(|geometry| {
+                    (
+                        geometry.loc.x,
+                        geometry.loc.y,
+                        geometry.size.w,
+                        geometry.size.h,
+                    )
+                })
+                .chain(std::iter::once((x, y, size.w, size.h)));
+            if layout_extent(rects).is_some_and(|extent| !layout_extent_ok(extent)) {
+                reject(
+                    state,
+                    "output.configure",
+                    "the layout this position makes is larger than one frame",
+                );
+                return;
+            }
         }
     }
 
@@ -549,6 +583,76 @@ fn to_smithay_transform(transform: Transform) -> SmithayTransform {
 
 #[cfg(test)]
 mod tests {
+    /// The shell's buffer is the whole layout, so a position has to be judged
+    /// by what it does to the desk's extent and not only by where it puts one
+    /// screen. UNIT-2 shot from x=1000 to x=20000 is inside every coordinate
+    /// bound in the tree — `|20000| + 1920` is 21920, far below
+    /// `MAX_LAYOUT_COORD` — and still asks for a 21920-pixel-wide dmabuf
+    /// beside UNIT-1, which no GPU will allocate.
+    #[test]
+    fn output_configure_refuses_a_position_the_frame_cannot_span() {
+        use super::*;
+        use crate::handlers::test_client::Harness;
+        use smithay::output::{Mode, PhysicalProperties, Subpixel};
+
+        let mut h = Harness::new("output-configure-extent");
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        let second = Output::new(
+            "UNIT-2".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        second.change_current_state(
+            Some(mode),
+            Some(SmithayTransform::Normal),
+            None,
+            Some((1000, 0).into()),
+        );
+        second.set_preferred(mode);
+        h.state.map_output_at(&second, (1000, 0));
+
+        let request = |x: i32| OutputConfigure {
+            name: "UNIT-2".to_owned(),
+            enabled: None,
+            mode: None,
+            scale: None,
+            transform: None,
+            adaptive_sync: None,
+            vrr: None,
+            mirror: None,
+            x: Some(x),
+            y: None,
+        };
+        output_configure(&mut h.state, request(20_000));
+        assert_eq!(
+            h.state
+                .space
+                .output_geometry(&second)
+                .map(|geometry| geometry.loc.x),
+            Some(1000),
+            "the position was refused, so UNIT-2 must not have moved: the desk \
+             would be 21920 pixels wide"
+        );
+
+        output_configure(&mut h.state, request(1920));
+        assert_eq!(
+            h.state
+                .space
+                .output_geometry(&second)
+                .map(|geometry| geometry.loc.x),
+            Some(1920),
+            "a 3840x1080 desk is not a layout worth refusing"
+        );
+    }
+
     /// A configure that names no position must leave the remembered one alone.
     ///
     /// The mode, scale and rotation requests are the ones that arrive while a
