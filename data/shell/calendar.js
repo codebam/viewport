@@ -490,6 +490,8 @@ function closeCalendar() {
   calendarEl.replaceChildren();
   calendarEl.hidden = true;
   setOverlay('calendar', null);
+  /* Handed back the way every other surface's is — see keyNavClose. */
+  keyNavClose('calendar');
   /* Midnight is the calendar's only claim on the tick; re-evaluate without
      it. */
   armClockTick();
@@ -595,6 +597,48 @@ function renderCalendar() {
   panel.append(calendarHeader(view), calendarGrid(view, now),
     calendarFooter(now));
   calendarEl.append(panel);
+  panel.tabIndex = -1;
+  /* Opened by pointer or by chord, the calendar still has to take the
+     keyboard to be finished by it: the arrows page the month and Escape puts
+     it down. This is not a `bindKeyNav` surface — its controls are a pair of
+     month arrows and the way back to today, not a list of rows to steer
+     between — so the trap is the small one here rather than the roving
+     highlight, and the first control is where the keyboard lands, because a
+     dropdown a Tab cannot enter is one only a pointer can use twice. */
+  keyNavOpen('calendar');
+  panel.querySelector?.('.calendar-step')?.focus?.();
+  panel.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault?.();
+      closeCalendar();
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      e.preventDefault?.();
+      stepCalendar(1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      e.preventDefault?.();
+      stepCalendar(-1);
+    } else if (e.key === 'Tab') {
+      e.preventDefault?.();
+      const stops = [];
+      const walk = (el) => {
+        for (const child of el.children ?? []) {
+          if (child.hidden) continue;
+          if (String(child.tagName ?? '').toLowerCase() === 'button'
+            && !child.disabled) stops.push(child);
+          walk(child);
+        }
+      };
+      walk(panel);
+      if (stops.length === 0) return;
+      const active = typeof document !== 'undefined'
+        ? document.activeElement : null;
+      let i = stops.findIndex(
+        (el) => el === active || el._focused || el === panel.firstChild);
+      if (i === -1) i = e.shiftKey ? 0 : -1;
+      stops[(i + (e.shiftKey ? -1 : 1) + stops.length) % stops.length]
+        .focus?.();
+    }
+  });
 
   positionCalendar();
 

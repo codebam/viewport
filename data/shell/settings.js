@@ -439,6 +439,44 @@ function renderSettings() {
 
   settingsEl.append(dialog);
 
+  /* While a display change is unanswered its Keep/Revert bar is the first
+     question on the panel, and the keyboard lands on Keep: reaching the
+     panel's first switch first would leave the one control with a deadline
+     behind forty rows of toggles. Otherwise the dialog itself takes the
+     caret — it is not a stop on the Tab order (-1) but it is where a press
+     has to land for the panel's own keys to arrive, and Tab is trapped
+     inside below so the walk wraps instead of leaving. */
+  dialog.tabIndex = -1;
+  const keepButton = settingsConfirming
+    ? dialog.querySelector?.('.settings-button')
+    : null;
+  if (keepButton) keepButton.focus?.();
+  else dialog.focus?.();
+  dialog.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    e.preventDefault?.();
+    const stops = [];
+    const walk = (el) => {
+      for (const child of el.children ?? []) {
+        if (child.hidden) continue;
+        const tag = String(child.tagName ?? '').toLowerCase();
+        if ((tag === 'button' || tag === 'input' || tag === 'select'
+          || tag === 'textarea') && !child.disabled
+          && child.tabIndex !== -1) stops.push(child);
+        walk(child);
+      }
+    };
+    walk(dialog);
+    if (stops.length === 0) return;
+    const active = typeof document !== 'undefined'
+      ? document.activeElement : null;
+    let i = stops.findIndex(
+      (el) => el === active || el._focused);
+    if (i === -1) i = e.shiftKey ? 0 : -1;
+    stops[(i + (e.shiftKey ? -1 : 1) + stops.length) % stops.length]
+      .focus?.();
+  });
+
   /* Tell the compositor where the dialog is, so it draws that piece of the
      shell above the windows — see setOverlay's own comment in state.js. The
      dialog alone, not the docking box that spans the whole output. */

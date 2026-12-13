@@ -187,9 +187,10 @@ function renderNetworkPicker() {
   });
 
   /* Tab is the other way of stepping the same ring — and the one a hand that
-     is not on the arrow keys reaches for. While the box is up it belongs to
-     the box instead; see radioTabKeys and passphraseBox. */
-  radioTabKeys('network', dialog, () => networkAsking !== null);
+     is not on the arrow keys reaches for. It is trapped in keys.js, for every
+     bound surface, so this picker needs no handler of its own: the generic one
+     steps the ring when there is no field, and hands Tab to the box while it
+     is up (see passphraseBox). */
 
   /* The passphrase box is focused here rather than where it is built, because
      `focus()` on an element that is not in the document does nothing and the
@@ -481,9 +482,9 @@ function renderBluetoothPicker() {
     },
   });
 
-  /* Same ring, reached the other way; see radioTabKeys. There is no passphrase
-     box here, so nothing to hand Tab back to. */
-  radioTabKeys('bluetooth', dialog);
+  /* Same ring, reached the other way; keys.js traps Tab for every bound
+     surface, so there is no handler of its own here. There is no passphrase
+     box either, so no field for Tab to be handed to. */
 
   /* Named to the compositor for the same reason the network picker is: the
      shell is one buffer under the windows, and a list nobody can see is not a
@@ -562,29 +563,14 @@ function bluetoothRow(device) {
 
 /* Tab, as a way of stepping the highlight rather than of leaving the dialog.
  *
- * Both pickers are modal: they take the keyboard when they open and hand it
- * back when they close, so a Tab that walked out of the dialog would leave a
- * highlight on a list nobody was steering any more, with no way back in short
- * of Escape and a reopen. Stepping the same ring the arrows step keeps the two
- * ways of steering a short list in step — and it is what puts the radio switch
- * within reach of hands that are on Tab rather than on the arrows.
- *
- * Here rather than in keys.js because Tab is only a ring move where there is
- * no text field to leave it for: the launcher's filter is bound through the
- * same helper, and Tab in a field belongs to the engine's own order.
- *
- * `field` is bindKeyNav's, and for the same reason: while the passphrase box
- * is up the caret is in it and Tab steps between the box's two controls
- * instead — see passphraseBox. */
-function radioTabKeys(name, dialog, field) {
-  dialog.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab') return;
-    const inField = typeof field === 'function' ? field() : !!field;
-    if (inField) return;
-    e.preventDefault?.();
-    keyNavStep(name, e.shiftKey ? -1 : 1);
-  });
-}
+ * The trap itself lives in keys.js (`keyNavKey`), which every bound surface
+ * goes through: a dialog that took the keyboard and then let a Tab walk out of
+ * it would leave a highlight on a list nobody was steering any more, with no
+ * way back in short of Escape and a reopen. What this file adds to that is
+ * only where Tab must *not* step the ring — the passphrase box, whose own
+ * keydown steps its two controls and stops the event before the dialog's
+ * handler sees it (see passphraseBox).
+ */
 
 /* A title, and the radio's own on/off switch beside it.
  *

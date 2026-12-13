@@ -420,6 +420,42 @@ function keyNavStep(name, delta) {
   keyNavRefresh(name);
 }
 
+/* Tab on a surface whose keyboard lives in a text field.
+ *
+ * The rows are not stops there — `keyNavRefresh` set them all to -1 so the
+ * caret stays in the field — so stepping the highlight the way the arrow keys
+ * do would leave Tab with nowhere to go, and an untrapped Tab would walk the
+ * caret out of the dialog into whatever is behind it. What can still be
+ * reached is the field itself and any real control beside it (the network
+ * picker's Join button is the one): cycle those, in the order they are drawn,
+ * wrapping at both ends. On the launcher the field is the only one, so Tab
+ * simply stays where it is — a trap with one stop in it. */
+function keyNavTabField(state, backwards) {
+  const root = state.root;
+  if (!root) return;
+  const tabbables = [];
+  const walk = (el) => {
+    for (const child of el.children ?? []) {
+      if (child.hidden) continue;
+      const tag = String(child.tagName ?? '').toLowerCase();
+      const focusable = (tag === 'button' || tag === 'input'
+        || tag === 'select' || tag === 'textarea')
+        && !child.disabled && child.tabIndex !== -1;
+      if (focusable) tabbables.push(child);
+      walk(child);
+    }
+  };
+  walk(root);
+  if (tabbables.length === 0) return;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  let i = tabbables.findIndex((el) => el === active || el._focused
+    || el === state.on?.focus);
+  if (i === -1) i = backwards ? 0 : -1;
+  const next = tabbables[
+    (i + (backwards ? -1 : 1) + tabbables.length) % tabbables.length];
+  next.focus?.();
+}
+
 /* The row the keyboard is on, or null for an empty list. */
 function keyNavRow(name) {
   const state = keyNavState.get(name);
@@ -459,6 +495,21 @@ function keyNavKey(name, e) {
   const index = state.index;
 
   switch (e.key) {
+    /* Tab is trapped on every surface this file steers, the way the arrows
+       are: a dialog that took the keyboard and then let a Tab walk out of it
+       would hand the next keystroke to a window nobody chose, and on a
+       non-field surface "out" is the document body — there is no stop after
+       the last row, so the browser's own order leaves the dialog entirely.
+       Stepping the highlight keeps one stop per row and lets the roving
+       tabIndex `keyNavRefresh` maintains do the rest. */
+    case 'Tab': {
+      e.preventDefault?.();
+      const field = typeof state.on?.field === 'function'
+        ? state.on.field() : state.on?.field;
+      if (field) keyNavTabField(state, !!e.shiftKey);
+      else keyNavStep(name, e.shiftKey ? -1 : 1);
+      return;
+    }
     case 'ArrowDown':
       e.preventDefault?.();
       keyNavStep(name, 1);

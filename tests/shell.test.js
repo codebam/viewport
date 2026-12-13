@@ -674,6 +674,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
   /* The tray menu's element, and the document's own listeners, so a test can
      see what was drawn and fire the click that missed it. */
+  + ' get anrEl() { return anrEl; },'
   + ' get trayMenuEl() { return trayMenuEl; },'
   + ' get clipboardEl() { return clipboardEl; },'
   + ' get launcherEl() { return launcherEl; },'
@@ -2276,6 +2277,8 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   let before = sent.length;
   clickEl(clockEl);
   check('clicking the clock opens the calendar', calendar().hidden === false);
+  check('and the keyboard lands on its first control, the previous-month arrow',
+    arrow(0)._focused === true);
   check('under the clock that was clicked, not over the middle of the desk',
     calendar().style.top === '32px' && calendar().style.left === '1641px');
   check('and the compositor is told where it is, or it is behind the windows',
@@ -9138,6 +9141,8 @@ if (mode === 'scrolling') {
       m.generation === 7));
   check('with a clock and a password box on the screen being looked at',
     !!pane()?.querySelector('lock-time') && !!field());
+  check('and the keyboard lands in the password box',
+    field()._focused === true);
   check('and a keyboard to type into it with, for a desk that has none',
     !!pane()?.querySelector('lock-keyboard'));
 
@@ -10846,6 +10851,8 @@ if (mode === 'scrolling') {
   emit({ type: 'shell.command', command: 'settings', args: [] });
   check('a "settings" shell command opens the panel',
     globalThis.__shell.settingsEl.hidden === false);
+  check('and the keyboard lands in the panel, ready to Tab through it',
+    dialog()._focused === true);
   check('and takes the keyboard, because its fields are real text boxes',
     sent.slice(before).some((m) => m.type === 'shell.focus'));
   check('and asks what the monitors are now rather than trusting an old layout',
@@ -11649,8 +11656,9 @@ if (mode === 'scrolling') {
  * down hands the keyboard back to the window that had it. See keys.js.
  * --------------------------------------------------------------------- */
 {
-  const key = (el, k) => (el.listeners.keydown ?? [])
-    .forEach((fn) => fn({ key: k, preventDefault() {}, stopPropagation() {} }));
+  const key = (el, k, extra = {}) => (el.listeners.keydown ?? [])
+    .forEach((fn) => fn({ key: k, preventDefault() {}, stopPropagation() {},
+      ...extra }));
   const fire = (type) => (documentListeners[type] ?? [])
     .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
   const here = (list) => list.findIndex((el) => el._classes.has('kbd-here'));
@@ -11703,6 +11711,21 @@ if (mode === 'scrolling') {
     check('the arrows move the highlight', here(rows()) === 2);
     key(dialog(), 'ArrowUp');
     check('and back', here(rows()) === 1);
+
+    /* Tab is trapped the same way: an untrapped Tab would walk out of the
+       dialog into the window underneath, which is the one place the keyboard
+       was taken from. This picker grew a filter field (below), and a field is
+       where the caret belongs — so the trap here has one stop in it, the field
+       itself: the rows are pointed at rather than focused, and a Tab that
+       stepped the highlight would make the ring disagree with the text that
+       chose it. On the same terms as the launcher's own field. */
+    const field = () => dialog().querySelector?.('.clipboard-input');
+    key(dialog(), 'Tab');
+    check('Tab keeps the caret in the filter and does not step the rows',
+      here(rows()) === 1 && field()?._focused === true);
+    key(dialog(), 'Tab', { shiftKey: true });
+    check('and Shift+Tab leaves it there too',
+      here(rows()) === 1 && field()?._focused === true);
 
     before = sent.length;
     key(dialog(), 'Delete');
@@ -12095,9 +12118,10 @@ if (mode === 'scrolling') {
   {
     const dialog = () => globalThis.__shell.networkEl.children[0];
     const rows = () => stops(dialog());
-    /* Tab is the same movement as an arrow here (see radioTabKeys): the two
-       pickers are modal, so a Tab that walked out of the dialog would leave a
-       highlight on a list nobody could steer and no way back in but Escape. */
+    /* Tab is the same movement as an arrow here (see keys.js's keyNavKey): the
+       two pickers are modal, so a Tab that walked out of the dialog would
+       leave a highlight on a list nobody could steer and no way back in but
+       Escape. */
     const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
       .forEach((fn) => fn({ key: 'Tab', shiftKey,
         preventDefault() {}, stopPropagation() {} }));
@@ -12319,6 +12343,36 @@ if (mode === 'scrolling') {
     check('the screen-share chooser neither takes the keyboard nor returns it',
       !sent.slice(before).some((m) => m.type === 'shell.focus' ||
         m.type === 'view.focus'));
+  }
+
+  /* The not-responding dialog is the one screencast-styled surface the shell
+     steers itself: its rows were click-only divs, so a keyboard user could
+     neither reach them nor answer. It takes the keyboard on the safe row
+     (Wait), arrows to Force Quit, and Escape answers Wait — the answer doing
+     nothing gives. */
+  {
+    emit({ type: 'view.added', id: 91, title: 'Other', app_id: 'other',
+      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+      width: 800, height: 600 });
+    emit({ type: 'view.focused', id: 91 });
+    let before = sent.length;
+    emit({ type: 'view.anr', id: 92, app_id: 'stuck', title: 'Stuck' });
+    check('the ANR dialog takes the keyboard',
+      sent.slice(before).some((m) => m.type === 'shell.focus'));
+    const dialog = globalThis.__shell.anrEl.children[0];
+    const rows = stops(dialog);
+    check('and opens on Wait, the safe answer', here(rows) === 0
+      && rows[0].getAttribute('aria-label') === 'Wait');
+    key(dialog, 'ArrowDown');
+    check('and the arrows reach Force Quit', here(rows) === 1);
+    before = sent.length;
+    key(dialog, 'Escape');
+    check('Escape answers Wait and gives the keyboard back',
+      globalThis.__shell.anrEl.hidden === true
+      && sent.slice(before).some((m) => m.type === 'view.anr_resolve'
+        && m.action === 'wait')
+      && sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 91));
+    emit({ type: 'view.removed', id: 91 });
   }
 
   fire('click');
@@ -12864,6 +12918,52 @@ if (mode !== 'scrolling') {
       check('and the pulse is off under the motion-off class too',
         sheet.value(tray, 'animation') === 'none');
       documentElement.className = savedClasses;
+    }
+
+    /* `:focus-visible` is the browser's own ring for anything reached by Tab
+       rather than by the arrow keys — the settings panel's switches, the
+       calendar's arrows, the lock screen's buttons, the on-screen
+       keyboard's keys and the ANR dialog's rows. It is asserted with the
+       element in focus, which is the only state it applies in: without the
+       focus the rule matches nothing and the ring could be deleted without
+       any check noticing. */
+    for (const [what, build] of [
+      ['a settings switch', () => {
+        const dlg = new El('div'); dlg.className = 'settings-dialog';
+        const b = new El('button'); b.className = 'settings-toggle';
+        dlg.append(b); documentElement.append(dlg); return b;
+      }],
+      ['a calendar arrow', () => {
+        const cal = new El('div'); cal.id = 'calendar';
+        const b = new El('button'); b.className = 'calendar-step';
+        cal.append(b); documentElement.append(cal); return b;
+      }],
+      ['an on-screen keyboard key', () => {
+        const box = new El('div'); box.id = 'osk';
+        const b = new El('button'); b.className = 'osk-key';
+        box.append(b); documentElement.append(box); return b;
+      }],
+      ['the lock screen Unlock button', () => {
+        const lock = new El('div'); lock.id = 'lock';
+        const b = new El('button'); b.className = 'lock-unlock';
+        lock.append(b); documentElement.append(lock); return b;
+      }],
+      ['an ANR row', () => {
+        const box = new El('div'); box.id = 'anr';
+        const dlg = new El('div'); dlg.className = 'screencast-dialog';
+        const r = new El('div'); r.className = 'screencast-source';
+        dlg.append(r); box.append(dlg); documentElement.append(box);
+        return r;
+      }],
+    ]) {
+      const el = build();
+      check(`${what} reached by keyboard draws a ring`,
+        sheet.value(el, 'outline-style', { focus: true }) === 'solid'
+        && sheet.value(el, 'outline-color', { focus: true }) === '#7aa2f7');
+      check(`and ${what} unfocused draws none`,
+        sheet.value(el, 'outline-style') !== 'solid');
+      el.remove();
+      el.parentElement?.remove();
     }
 
     const grids = text.split('\n')

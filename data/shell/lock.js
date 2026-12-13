@@ -487,6 +487,35 @@ function lockForm() {
      pane is in the tree. */
   form.append(lockAnnounceElement());
 
+  /* Tab cycles the form's own controls and nowhere else: this screen has
+     nothing behind it to tab to, and an untrapped Tab would walk the caret
+     out of the password box onto whatever the page still holds underneath —
+     the desktop is only hidden by the compositor drawing this buffer, not by
+     anything the DOM knows about. Escape bubbles to nothing here either:
+     there is no dialog to dismiss while locked. */
+  form.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    e.preventDefault?.();
+    const stops = [];
+    const walk = (el) => {
+      for (const child of el.children ?? []) {
+        if (child.hidden) continue;
+        const tag = String(child.tagName ?? '').toLowerCase();
+        if ((tag === 'button' || tag === 'input' || tag === 'select'
+          || tag === 'textarea') && !child.disabled) stops.push(child);
+        walk(child);
+      }
+    };
+    walk(form);
+    if (stops.length === 0) return;
+    const active = typeof document !== 'undefined'
+      ? document.activeElement : null;
+    let i = stops.findIndex((el) => el === active || el._focused);
+    if (i === -1) i = e.shiftKey ? 0 : -1;
+    stops[(i + (e.shiftKey ? -1 : 1) + stops.length) % stops.length]
+      .focus?.();
+  });
+
   /* Focused on every render, because the keyboard is on this surface and the
      page decides where in it the keys land. Without it a lock screen that was
      redrawn — a wrong password, a monitor plugged in — silently stops
