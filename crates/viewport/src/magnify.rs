@@ -342,6 +342,67 @@ impl View {
     }
 }
 
+/// The region an output is showing, if it is the magnified one.
+///
+/// The one gate both halves consult: the renderer asks it what to draw, and
+/// the touch path asks it what a spot on the glass is over — if those two ever
+/// answered differently a finger would land somewhere other than where it was
+/// put. Nothing is magnified while the magnifier is off, and only the output
+/// the pointer is on is magnified at all: the region follows the pointer, and
+/// the pointer is on one screen at a time. See the header above.
+///
+/// Split out of the state so the rule can be exercised without a compositor;
+/// the state's own wrapper only supplies the pointer and the live geometries.
+pub fn view_for(
+    magnifier: &Magnifier,
+    output: Rectangle<i32, Logical>,
+    pointer: Option<Point<f64, Logical>>,
+) -> Option<View> {
+    if !magnifier.is_on() {
+        return None;
+    }
+    let at = pointer?;
+    if !output.to_f64().contains(at) {
+        return None;
+    }
+    Some(View::new(output, magnifier.zoom(), at))
+}
+
+/// What is under a place on the glass, given the outputs that exist.
+///
+/// The whole of the input-path transform's dependence on the state: which
+/// screen the place is on, whether that screen is the magnified one, and
+/// whether there is a screen under it at all. Every one of those that is not
+/// "on the magnified output" answers with the place unchanged, because a
+/// screen that is not magnified shows what it looks like, and a place on no
+/// screen (past the edge of the layout, or on a monitor that has just been
+/// unplugged) has no picture to undo. The pointer is `None` when the seat has
+/// none, which magnifies nothing for the same reason `view_for` says.
+///
+/// Only a touchscreen and a tablet in absolute mode may come through here; see
+/// [`View::to_content`] and the header above for why a mouse must not.
+pub fn glass_to_content(
+    magnifier: &Magnifier,
+    outputs: impl IntoIterator<Item = Rectangle<i32, Logical>>,
+    pointer: Option<Point<f64, Logical>>,
+    at: Point<f64, Logical>,
+) -> Point<f64, Logical> {
+    let Some(output) = outputs
+        .into_iter()
+        .find(|output| output.to_f64().contains(at))
+    else {
+        // Past the edge of the layout, or on a monitor that is no longer in
+        // it. There is no picture to undo.
+        return at;
+    };
+    match view_for(magnifier, output, pointer) {
+        Some(view) => view.to_content(at),
+        // The place is on a screen that is not the magnified one, so what is
+        // on it is what it looks like.
+        None => at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +971,173 @@ mod tests {
         let mut m = Magnifier::default();
         m.configure(Some(MIN_STEP), Some(1.0));
         assert_eq!((m.step(), m.max()), (MIN_STEP, 1.0));
+    }
+
+    /// A magnifier actually on at `zoom`, for the selection tests below.
+    fn zoomed_to(zoom: f64) -> Magnifier {
+        let mut m = Magnifier::default();
+        // The maximum is what bounds the zoom, and pressing in is what walks
+        // it up: there is no setter, by design.
+        m.configure(Some(0.5), Some(zoom));
+        while m.zoom() < zoom {
+            assert!(m.apply(Step::In), "zoom stuck below {zoom}");
+        }
+        m
+    }
+
+    /// The one transform on the input path, and the output it picks.
+    ///
+    /// A place on the magnified output is over blown-up content, so it is
+    /// mapped back to that content; a place on any other output is on a screen
+    /// showing what it looks like, so it is left exactly where it is. The
+    /// whole of `glass_to_content`'s dependence on the state is in this
+    /// choice, and nothing exercised it before.
+    #[test]
+    fn a_touch_is_mapped_back_only_when_it_lands_on_the_magnified_output() {
+        let left = rect(0, 0, 1920, 1080);
+        let right = rect(1920, 0, 1920, 1080);
+        let m = zoomed_to(2.0);
+        // The pointer is on the left-hand monitor, so that one is magnified.
+        let pointer = Point::<f64, Logical>::from((960.0, 540.0));
+        let view = View::new(left, m.zoom(), pointer);
+
+        // On the magnified output, at the corner, in the middle and on the
+        // last pixel: every one is mapped through the view.
+        for at in [
+            Point::<f64, Logical>::from((0.0, 0.0)),
+            (1200.0, 300.0).into(),
+            (1919.0, 1079.0).into(),
+        ] {
+            let got = glass_to_content(&m, [left, right], Some(pointer), at);
+            assert_eq!(got, view.to_content(at), "touch at {at:?}");
+            assert_ne!(got, at, "a magnified place came back unchanged: {at:?}");
+        }
+
+        // A touch aimed at the drawn cursor comes back as the pointer: the
+        // picture moved, the place under the finger did not.
+        let drawn = view.to_screen((1200.0, 300.0).into());
+        assert_eq!(
+            glass_to_content(&m, [left, right], Some(pointer), drawn),
+            (1200.0, 300.0).into()
+        );
+
+        // Off the magnified output. The neighbour is not magnified, so it
+        // shows what it looks like and the place is its own answer.
+        for at in [
+            Point::<f64, Logical>::from((2400.0, 540.0)), // on the neighbour
+            (1920.0, 540.0).into(),                       // the shared edge
+            (5000.0, 540.0).into(),                       // past the layout
+            (960.0, -10.0).into(),                        // above it
+            (960.0, 1090.0).into(),                       // below it
+        ] {
+            assert_eq!(
+                glass_to_content(&m, [left, right], Some(pointer), at),
+                at,
+                "a place off the magnified output was transformed: {at:?}"
+            );
+        }
+    }
+
+    /// `view_for` is the gate both halves share: the output the pointer is on
+    /// answers with a view and every other output answers with nothing. The
+    /// shared edge belongs to the right-hand monitor, exactly as the hit test
+    /// and `magnified_view` have always said, so a touch there is not mapped
+    /// through the left-hand view even though the pointer is on it.
+    #[test]
+    fn only_the_output_under_the_pointer_is_magnified() {
+        let left = rect(0, 0, 1920, 1080);
+        let right = rect(1920, 0, 1920, 1080);
+        let m = zoomed_to(2.0);
+        let pointer = Point::<f64, Logical>::from((2500.0, 540.0));
+
+        let view = view_for(&m, right, Some(pointer)).expect("the pointer is on the right");
+        assert_eq!(view, View::new(right, m.zoom(), pointer));
+        assert!(view_for(&m, left, Some(pointer)).is_none());
+
+        let edge = Point::<f64, Logical>::from((1920.0, 540.0));
+        assert_eq!(
+            glass_to_content(&m, [left, right], Some(pointer), edge),
+            view.to_content(edge)
+        );
+
+        // The same place with the pointer on the left-hand monitor: it is on
+        // the neighbour, which is not magnified, so it stays put. The
+        // magnifier never reaches across a boundary.
+        let pointer = Point::<f64, Logical>::from((960.0, 540.0));
+        assert_eq!(
+            glass_to_content(&m, [left, right], Some(pointer), edge),
+            edge
+        );
+    }
+
+    /// The magnified output is unplugged under the pointer: the surviving
+    /// geometry no longer contains the pointer, so nothing is magnified and a
+    /// touch is left alone — including a touch where the dead monitor was,
+    /// which is on no output at all. A stale `View` would map a finger through
+    /// a picture nobody is looking at any more.
+    #[test]
+    fn a_touch_after_the_magnified_output_is_removed_is_not_mapped() {
+        let survivor = rect(0, 0, 1920, 1080);
+        let m = zoomed_to(4.0);
+        // The pointer was on the right-hand monitor, which has just gone.
+        let pointer = Point::<f64, Logical>::from((2500.0, 540.0));
+        for at in [
+            Point::<f64, Logical>::from((2500.0, 540.0)), // where it used to be
+            (960.0, 540.0).into(),                        // on the survivor
+            (0.0, 0.0).into(),
+        ] {
+            assert_eq!(
+                glass_to_content(&m, [survivor], Some(pointer), at),
+                at,
+                "a touch was mapped with no output magnified: {at:?}"
+            );
+        }
+        assert!(view_for(&m, survivor, Some(pointer)).is_none());
+    }
+
+    /// No output under the place: past the edge of the layout, or a desk with
+    /// no outputs at all (the headless start, or the moment after the last
+    /// monitor is unplugged). There is no picture to undo, so the place is
+    /// itself.
+    #[test]
+    fn a_touch_where_there_is_no_output_is_left_alone() {
+        let m = zoomed_to(2.0);
+        let pointer = Some(Point::<f64, Logical>::from((960.0, 540.0)));
+        let at = Point::<f64, Logical>::from((1200.0, 300.0));
+
+        assert_eq!(glass_to_content(&m, [], pointer, at), at);
+        assert_eq!(glass_to_content(&m, [], None, at), at);
+        // The far edge of a rectangle is exclusive, so a place on it is on no
+        // output — the same rule the hit test uses.
+        assert_eq!(
+            glass_to_content(
+                &m,
+                [rect(0, 0, 1920, 1080)],
+                pointer,
+                (1920.0, 1080.0).into()
+            ),
+            (1920.0, 1080.0).into()
+        );
+    }
+
+    /// With the magnifier off there is nothing to undo, whatever the geometry
+    /// says; and a magnifier that is on with no pointer follows nothing, so it
+    /// magnifies nothing either. Both must answer with the place unchanged
+    /// rather than inventing a region.
+    #[test]
+    fn nothing_is_magnified_so_nothing_is_mapped() {
+        let out = output();
+        let pointer = Some(Point::<f64, Logical>::from((960.0, 540.0)));
+        let at = Point::<f64, Logical>::from((1200.0, 300.0));
+
+        let off = Magnifier::default();
+        assert!(!off.is_on());
+        assert_eq!(glass_to_content(&off, [out], pointer, at), at);
+        assert!(view_for(&off, out, pointer).is_none());
+
+        let m = zoomed_to(2.0);
+        assert!(m.is_on());
+        assert_eq!(glass_to_content(&m, [out], None, at), at);
+        assert!(view_for(&m, out, None).is_none());
     }
 }
