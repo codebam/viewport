@@ -822,12 +822,10 @@ struct Fetched {
     title: String,
     theme_path: String,
     icon_name: String,
-    pixmap: Option<zbus::OwnedVariant>,
-    /// The plain icon of an item in attention, which is what it falls back to
-    /// when it publishes no attention icon of its own. Empty when it is not
-    /// in attention at all.
+    /// The plain icon *name* of an item in attention, which is what it falls
+    /// back to when it publishes no attention icon of its own. Empty when it
+    /// is not in attention at all.
     plain_icon_name: String,
-    plain_pixmap: Option<zbus::OwnedVariant>,
     tooltip: Option<zbus::OwnedVariant>,
     is_menu: bool,
     menu: Option<String>,
@@ -841,6 +839,27 @@ struct Fetched {
 fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     crate::dbus_util::with_deadline(ITEM_TIMEOUT, "tray-item", io)
 }
+
+/// Say, once, that an item stopped answering.
+///
+/// There are two ways an item runs past its deadline — a whole [`Worker::fetch`]
+/// that never answered, and the [`Worker::pixmap_icon`] read that replaced the
+/// one at the end of it — and they must read the same in the log, because they
+/// mean the same thing and lead to the same place: the item keeps what it
+/// published last and is not asked again until it registers anew.
+fn note_unresponsive(key: &str) {
+    tracing::warn!("tray item {key} stopped answering; leaving it be until it registers again");
+}
+
+/// The one failure a property read has: the item did not answer inside
+/// [`ITEM_TIMEOUT`].
+///
+/// A named type rather than `()`, because the two places that can produce it —
+/// a whole [`Worker::fetch`] and a [`Worker::pixmap_icon`] read that replaced
+/// the one at the end of it — have to be told apart from "the item answered and
+/// has no icon", which is not a failure at all.
+#[derive(Debug)]
+struct Unanswered;
 
 /// One menu the shell has open: where it came from, the row the keyboard is
 /// on, and the submenus that have been opened inside it.
@@ -1328,30 +1347,20 @@ impl Worker {
             // program with no way to be reached has not earned being hidden
             // — but it is not asked again until it registers anew.
             self.entries[index].unresponsive = true;
-            tracing::warn!(
-                "tray item {key} stopped answering; leaving it be until it registers again"
-            );
+            note_unresponsive(&key);
             return;
         };
 
-        // An item asking for attention says so with a second icon, and the
-        // whole point of the status is that this one is drawn instead.
-        let attention = fetched.status == "needs-attention";
-        let icon = self
-            .icon_by_name(&fetched.icon_name, &fetched.theme_path)
-            .or_else(|| fetched.pixmap.as_ref().and_then(pixmap_url))
-            // An item in attention that publishes no attention icon keeps the
-            // one it had, rather than losing its icon at the moment it most
-            // wants to be seen.
-            .or_else(|| {
-                attention
-                    .then(|| {
-                        self.icon_by_name(&fetched.plain_icon_name, &fetched.theme_path)
-                            .or_else(|| fetched.plain_pixmap.as_ref().and_then(pixmap_url))
-                    })
-                    .flatten()
-            })
-            .unwrap_or_default();
+        let Ok(icon) = self.icon_for(index, &fetched) else {
+            // A read that ran past its deadline says what a whole fetch that
+            // ran past its deadline says: the application behind the item is
+            // wedged. What it published last stands, and it is not asked again
+            // until it registers anew.
+            self.entries[index].unresponsive = true;
+            note_unresponsive(&key);
+            return;
+        };
+        let icon = icon.unwrap_or_default();
         let tooltip = fetched
             .tooltip
             .map(|value| tooltip(&value))
@@ -1373,10 +1382,10 @@ impl Worker {
     /// Read one item's properties, off the worker's critical path.
     ///
     /// The asking happens on a throwaway thread under [`with_deadline`]; this
-    /// thread only decides what to do with the answer. Thirteen sequential
-    /// round trips with the daemon's default patience each would otherwise let
-    /// one hung application park every click and scroll on the tray for
-    /// minutes at a stretch.
+    /// thread only decides what to do with the answer. Ten sequential round
+    /// trips with the daemon's default patience each would otherwise let one
+    /// hung application park every click and scroll on the tray for minutes at
+    /// a stretch.
     fn fetch(&self, index: usize) -> Option<Fetched> {
         let (service, path) = {
             let entry = &self.entries[index];
@@ -1410,18 +1419,20 @@ impl Worker {
             };
 
             // Which icon is wanted depends on the status: the attention one
-            // when there is attention, the plain one otherwise. The plain one
-            // is fetched *as well* only for an item in attention, where it is
-            // the fallback.
-            let (icon_name, pixmap, plain_icon_name, plain_pixmap) = if attention {
-                (
-                    text("AttentionIconName"),
-                    get("AttentionIconPixmap"),
-                    text("IconName"),
-                    get("IconPixmap"),
-                )
+            // when there is attention, the plain one otherwise. The plain name
+            // is read *as well* only for an item in attention, where it is the
+            // fallback.
+            //
+            // Neither pixmap is read here. A pixmap is what answers for a name
+            // that resolves to nothing, and a name usually does resolve — so
+            // reading one up front buys megabytes of ARGB, deserialised on
+            // this thread and thrown away unlooked at whenever the name
+            // answers. `Worker::pixmap_icon` reads them instead, in the order
+            // below, once the names have been tried.
+            let (icon_name, plain_icon_name) = if attention {
+                (text("AttentionIconName"), text("IconName"))
             } else {
-                (text("IconName"), get("IconPixmap"), String::new(), None)
+                (text("IconName"), String::new())
             };
 
             // Where the item keeps its menu, if it keeps one here at all. The
@@ -1439,9 +1450,7 @@ impl Worker {
                 title,
                 theme_path: text("IconThemePath"),
                 icon_name,
-                pixmap,
                 plain_icon_name,
-                plain_pixmap,
                 tooltip: get("ToolTip"),
                 is_menu: proxy.property::<bool>("ItemIsMenu").unwrap_or(false),
                 menu,
@@ -1668,6 +1677,71 @@ impl Worker {
             name,
             theme_path,
         )
+    }
+
+    /// The icon one item's answers amount to, or `Err` when the item stopped
+    /// answering part-way through.
+    ///
+    /// An item asking for attention says so with a second icon, and the whole
+    /// point of the status is that this one is drawn instead — so the attention
+    /// name comes first, then its pixmap, then the plain pair. Each pixmap is
+    /// read only once everything before it failed: a refresh normally costs a
+    /// name, and up to [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB arrives with a pixmap
+    /// only to be discarded whenever the name answers.
+    ///
+    /// An item in attention that publishes no attention icon of its own keeps
+    /// the icon it had, rather than losing it at the moment it most wants to be
+    /// seen, which is what the plain pair is for.
+    fn icon_for(&mut self, index: usize, fetched: &Fetched) -> Result<Option<String>, Unanswered> {
+        let attention = fetched.status == "needs-attention";
+        let mut icon = self.icon_by_name(&fetched.icon_name, &fetched.theme_path);
+        if icon.is_none() {
+            icon = self.pixmap_icon(index, attention)?;
+        }
+        if icon.is_none() && attention {
+            icon = self.icon_by_name(&fetched.plain_icon_name, &fetched.theme_path);
+            if icon.is_none() {
+                icon = self.pixmap_icon(index, false)?;
+            }
+        }
+        Ok(icon)
+    }
+
+    /// One item's pixel icon, read only when its theme name did not answer.
+    ///
+    /// `attention` picks the property the way [`Worker::fetch`] picks the
+    /// name: `AttentionIconPixmap` for an item asking for attention, and
+    /// `IconPixmap` otherwise — which is also what the plain fallback of an
+    /// item in attention asks for.
+    ///
+    /// Nothing is read up front. An `IconPixmap` is up to
+    /// [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB that the bus deserialises before
+    /// anything can look at it, and it is only ever the *fallback* for a name
+    /// that resolves to nothing: an item publishing both would otherwise pay
+    /// for the pixmap on every refresh and never use it. The read lives inside
+    /// a [`with_deadline`] on its own thread for the same reason every other
+    /// item read does, and `Err` is that deadline expiring — which
+    /// [`Worker::refresh_at`] treats as what it is, a wedged application.
+    fn pixmap_icon(&self, index: usize, attention: bool) -> Result<Option<String>, Unanswered> {
+        let (service, path) = {
+            let entry = &self.entries[index];
+            (entry.service.clone(), entry.path.clone())
+        };
+        let property = if attention {
+            "AttentionIconPixmap"
+        } else {
+            "IconPixmap"
+        };
+        let Some(proxy) = self.proxy(&service, &path) else {
+            return Ok(None);
+        };
+        match with_deadline(move || proxy.property::<zbus::OwnedVariant>(property).ok()) {
+            Some(answer) => Ok(answer.as_ref().and_then(pixmap_url)),
+            // No answer inside the deadline: the one piece of evidence this
+            // worker has ever needed that the application behind an item is
+            // wedged.
+            None => Err(Unanswered),
+        }
     }
 
     /// Call a method on an item, ignoring what it answers.
@@ -2702,6 +2776,296 @@ mod tests {
             ids_of(&unchanged),
             ids_of(&rebuilt),
             "an unchanged layout rebuilds with stable ids"
+        );
+    }
+
+    // ---- What the property path is allowed to cost -------------------------
+    //
+    // `refresh_at` reads an item's icon in two steps: the theme name first, and
+    // the pixel icon only if the name resolves to nothing. The names are what a
+    // refresh normally needs, and an `IconPixmap` can be megabytes of ARGB the
+    // bus deserialises before anything can look at it — so which properties a
+    // refresh asks for is worth a test, and only a bus can answer it: every
+    // read below is a real `Properties.Get` against a `StatusNotifierItem`
+    // served from here, on a bus of this test's own. Skipped, loudly, where
+    // there is no `dbus-daemon` to start.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A message bus of this test's own, killed on drop.
+    struct Bus {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Bus {
+        fn start() -> Option<Self> {
+            use std::io::{BufRead, BufReader};
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let mut address = String::new();
+            if BufReader::new(stdout).read_line(&mut address).is_err() || address.trim().is_empty()
+            {
+                let _ = child.kill();
+                return None;
+            }
+            Some(Self {
+                child,
+                address: address.trim().to_owned(),
+            })
+        }
+    }
+
+    /// How often the bus was asked for each pixmap. The counters are the whole
+    /// point of these tests: the property read reaches this side of the bus or
+    /// it does not.
+    #[derive(Default)]
+    struct Reads {
+        icon: AtomicUsize,
+        attention: AtomicUsize,
+    }
+
+    /// A `StatusNotifierItem` that answers the icon properties and counts the
+    /// pixmaps. Everything else answers `UnknownProperty`, which is what an
+    /// item that leaves half the specification out does, and which `fetch`
+    /// already has to survive.
+    #[derive(Default)]
+    struct TestItem {
+        status: String,
+        icon_name: String,
+        icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
+        attention_icon_name: String,
+        attention_icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
+        reads: Arc<Reads>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl TestItem {
+        #[zbus(property, name = "Status")]
+        fn status(&self) -> String {
+            self.status.clone()
+        }
+
+        #[zbus(property, name = "IconName")]
+        fn icon_name(&self) -> String {
+            self.icon_name.clone()
+        }
+
+        #[zbus(property, name = "IconPixmap")]
+        fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+            self.reads.icon.fetch_add(1, Ordering::SeqCst);
+            self.icon_pixmap.clone()
+        }
+
+        #[zbus(property, name = "AttentionIconName")]
+        fn attention_icon_name(&self) -> String {
+            self.attention_icon_name.clone()
+        }
+
+        #[zbus(property, name = "AttentionIconPixmap")]
+        fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+            self.reads.attention.fetch_add(1, Ordering::SeqCst);
+            self.attention_icon_pixmap.clone()
+        }
+    }
+
+    /// A directory holding one icon file, removed when the test ends.
+    struct IconDir(std::path::PathBuf);
+
+    impl IconDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("viewport-tray-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a directory for the icon");
+            Self(dir)
+        }
+
+        /// A file of the named kind, and the absolute path to it — which is a
+        /// name `icon::lookup` accepts, so a name that resolves does not depend
+        /// on which icon themes the machine running the tests has installed.
+        /// The bytes are a signature and nothing else: `icon::data_url` tells
+        /// the format from the signature and nothing here draws the file.
+        fn write(&self, name: &str) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n").expect("the icon file");
+            path.display().to_string()
+        }
+    }
+
+    impl Drop for IconDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One item served on the test bus, and the worker that reads it.
+    ///
+    /// Two connections on purpose: the item is served over one and read over
+    /// the other, the way an application and the compositor are two processes,
+    /// so nothing here depends on a connection answering its own call.
+    struct Item {
+        worker: Worker,
+        /// Held so the channel a refresh publishes on stays open.
+        _channel: smithay::reexports::calloop::channel::Channel<Message>,
+        /// Held so the served item outlives every read of it.
+        _serving: crate::dbus::sync::Connection,
+    }
+
+    fn item_on(bus: &Bus, item: TestItem) -> Item {
+        let serving = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .serve_at(DEFAULT_PATH, item)
+            .build_blocking()
+            .expect("an item on the test bus");
+        let service = serving.unique_name().expect("a unique name").to_string();
+        let connection = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .expect("a reader on the test bus");
+        let (events, channel) = smithay::reexports::calloop::channel::channel();
+        let mut worker = Worker::new(connection, events, Arc::default(), Arc::default(), false);
+        worker.entries.push(Entry {
+            service,
+            path: DEFAULT_PATH.to_owned(),
+            menu: None,
+            unresponsive: false,
+            item: TrayItem {
+                id: "test-item".to_owned(),
+                title: String::new(),
+                status: "active".to_owned(),
+                icon: String::new(),
+                tooltip: String::new(),
+                is_menu: false,
+                has_menu: false,
+            },
+        });
+        Item {
+            worker,
+            _channel: channel,
+            _serving: serving,
+        }
+    }
+
+    /// A name that resolves is the whole icon, so the pixmap behind it — the
+    /// fallback nothing here consults — is never asked for. Before this, both
+    /// were read on every refresh.
+    #[test]
+    fn a_resolved_icon_name_is_not_paid_for_with_its_pixmap() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("no dbus-daemon on PATH; skipping the tray property-path test");
+            return;
+        };
+        let icons = IconDir::new("resolved");
+        let reads = Arc::new(Reads::default());
+        let mut item = item_on(
+            &bus,
+            TestItem {
+                icon_name: icons.write("item.png"),
+                icon_pixmap: vec![(2, 2, vec![0xff; 16])],
+                reads: reads.clone(),
+                ..TestItem::default()
+            },
+        );
+
+        item.worker.refresh_at(0, true);
+
+        let icon = &item.worker.entries[0].item.icon;
+        assert!(
+            icon.starts_with("data:image/png;base64,"),
+            "the name resolved to its file: {icon}"
+        );
+        assert_eq!(
+            reads.icon.load(Ordering::SeqCst),
+            0,
+            "a pixmap was read for an icon the name already answered"
+        );
+    }
+
+    /// And the order is still the specification's: a name that resolves to
+    /// nothing leaves the pixmap as the only icon there is, so it is read, and
+    /// what it encodes is what the item shows.
+    #[test]
+    fn a_name_that_resolves_to_nothing_still_uses_the_pixmap() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("no dbus-daemon on PATH; skipping the tray property-path test");
+            return;
+        };
+        let reads = Arc::new(Reads::default());
+        let mut item = item_on(
+            &bus,
+            TestItem {
+                icon_name: "viewport-tray-test-icon-that-does-not-exist".to_owned(),
+                icon_pixmap: vec![(2, 2, vec![0xff; 16])],
+                reads: reads.clone(),
+                ..TestItem::default()
+            },
+        );
+
+        item.worker.refresh_at(0, true);
+
+        let icon = &item.worker.entries[0].item.icon;
+        assert!(
+            icon.starts_with("data:image/png;base64,"),
+            "the pixmap answered for the missing name: {icon}"
+        );
+        assert_eq!(
+            reads.icon.load(Ordering::SeqCst),
+            1,
+            "the pixmap is read exactly once when it is what answers"
+        );
+    }
+
+    /// An item in attention publishes up to two icons and two pixmaps. When its
+    /// attention name resolves, neither pixmap is worth the transfer — before
+    /// this, both were read and both discarded.
+    #[test]
+    fn an_attention_name_that_resolves_is_not_paid_for_with_either_pixmap() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("no dbus-daemon on PATH; skipping the tray property-path test");
+            return;
+        };
+        let icons = IconDir::new("attention");
+        let reads = Arc::new(Reads::default());
+        let mut item = item_on(
+            &bus,
+            TestItem {
+                status: "NeedsAttention".to_owned(),
+                attention_icon_name: icons.write("item.png"),
+                attention_icon_pixmap: vec![(2, 2, vec![0xff; 16])],
+                icon_pixmap: vec![(2, 2, vec![0xff; 16])],
+                reads: reads.clone(),
+                ..TestItem::default()
+            },
+        );
+
+        item.worker.refresh_at(0, true);
+
+        let icon = &item.worker.entries[0].item.icon;
+        assert!(
+            icon.starts_with("data:image/png;base64,"),
+            "the attention name resolved to its file: {icon}"
+        );
+        assert_eq!(
+            reads.attention.load(Ordering::SeqCst),
+            0,
+            "attention pixmap"
+        );
+        assert_eq!(
+            reads.icon.load(Ordering::SeqCst),
+            0,
+            "plain fallback pixmap"
         );
     }
 }
