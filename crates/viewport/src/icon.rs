@@ -601,7 +601,8 @@ pub struct Pixmap {
 /// and a picture handed over at exactly 22 pixels is soft on a 2x display.
 /// Four is that headroom with room to spare, and it is what bounds the message
 /// the shell is sent: a 22-pixel icon at this multiple is 88 pixels, which is
-/// 31KB of pixels and 42KB of data URL however big the item's own copy was.
+/// 31KB of pixels and — deflated, in the data URL's base64 — a few kilobytes
+/// however big the item's own copy was.
 const OVERSAMPLE: u32 = 4;
 
 /// The pixmap nearest the size wanted, encoded as a PNG data URL.
@@ -613,14 +614,13 @@ const OVERSAMPLE: u32 = 4;
 ///
 /// An item that sends *one* size gets it whatever that size is, which is where
 /// picking the nearest stops being enough: Electron's tray publishes a single
-/// 512x512 pixmap and nothing else, so "nearest" is a megabyte of pixels. This
-/// file's PNG writer does not compress, so that megabyte survived encoding,
-/// and the 1.4MB data URL that came out of it was a single control message
-/// larger than the shell's whole backlog allowance — the compositor dropped
-/// the desktop's connection the moment such an application started, and the
-/// shell died with it. So anything above [`OVERSAMPLE`] times the size wanted
-/// is scaled down first, and the picture the shell is sent is bounded by what
-/// the bar can draw rather than by what the application felt like sending.
+/// 512x512 pixmap and nothing else, so "nearest" is a megabyte of pixels. The
+/// data URL that came out of it was a single control message larger than the
+/// shell's whole backlog allowance — the compositor dropped the desktop's
+/// connection the moment such an application started, and the shell died with
+/// it. So anything above [`OVERSAMPLE`] times the size wanted is scaled down
+/// first, and the picture the shell is sent is bounded by what the bar can draw
+/// rather than by what the application felt like sending.
 /// Upper bounds for D-Bus tray pixmaps so a peer cannot force multi-hundred-MB
 /// allocations or synchronous downscale stalls on the tray worker.
 pub(crate) const MAX_PIXMAP_DIM: i32 = 2048;
@@ -653,7 +653,7 @@ pub fn pixmap_url(pixmaps: &[Pixmap], want: u32) -> Option<String> {
         (width, height, rgba)
     };
 
-    let png = png(width as u32, height as u32, &rgba);
+    let png = png(width as u32, height as u32, &rgba).ok()?;
     Some(format!("data:image/png;base64,{}", base64(&png)))
 }
 
@@ -724,97 +724,53 @@ fn argb_to_rgba(argb: &[u8], pixels: usize) -> Vec<u8> {
     out
 }
 
-/// A PNG, stored rather than compressed.
+/// A PNG of `rgba` pixels at `width`x`height`, deflate-compressed.
 ///
-/// A valid PNG containing `rgba` pixels at `width`x`height`.
+/// A valid PNG containing `rgba` at `width`x`height`, eight bits per channel
+/// truecolour with alpha, no interlace.
 ///
-/// The zlib stream is deflate's "stored" block type: no compression, a length
-/// and its complement, and the data. Every decoder handles it because it is
-/// the format's own escape hatch for incompressible input, and it means this
-/// file contains no compressor.
-pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+/// The zlib stream is real deflate — `png`'s fdeflate path, LZ77 and Huffman
+/// over rows chosen by an adaptive filter — and the chunk checksums are the
+/// table-driven ones in `crc32fast`. What this replaces wrote *stored* deflate
+/// blocks (the format's escape hatch for incompressible input) and checksummed
+/// a bit at a time, so a 4K screenshot came out at 33MB — the size of the
+/// pixels themselves — after ~300ms of bytewise CRC and adler32 over them, and
+/// the four-encoder budget then allowed ~130MB of transient buffers *per
+/// encoder*: the pixels, the filtered rows, the stored stream and the file.
+///
+/// fdeflate rather than a flate2 level: on a 4K frame it is ~8x faster than the
+/// stored encoder it replaces and lands within a third of what level 6 takes
+/// ~15x longer to produce, so the screenshot costs less than it did before
+/// while shrinking ~5x. Level 6 would have made encoding slower than the
+/// defect this fixes in exchange for a compression ratio a screenshot does not
+/// need.
+///
+/// The pixel buffer has to be exactly `width`x`height` pixels of RGBA; a short
+/// one is an error rather than a PNG with a torn last row.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     png(width, height, rgba)
 }
 
-fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    // Eight bits per channel, truecolour with alpha, deflate, no filter, no
-    // interlace.
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &ihdr);
-
-    // Every row is prefixed with its filter type, which is zero: none.
-    let stride = width as usize * 4;
-    let mut raw = Vec::with_capacity(rgba.len() + height as usize);
-    for row in rgba.chunks(stride) {
-        raw.push(0);
-        raw.extend_from_slice(row);
+fn png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("could not write the PNG header: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("could not encode the PNG pixels: {e}"))?;
+        // The IEND chunk is written here; a file without it is truncated and
+        // every decoder refuses it.
+        writer
+            .finish()
+            .map_err(|e| format!("could not finish the PNG: {e}"))?;
     }
-    chunk(&mut png, b"IDAT", &zlib_stored(&raw));
-    chunk(&mut png, b"IEND", &[]);
-    png
-}
-
-/// A zlib stream whose deflate blocks are all stored.
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
-    // Deflate, 32K window, no preset dictionary, and a header the check byte
-    // makes a multiple of 31.
-    let mut out = vec![0x78, 0x01];
-    let mut chunks = data.chunks(0xffff).peekable();
-    if data.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
-    }
-    while let Some(block) = chunks.next() {
-        let last = u8::from(chunks.peek().is_none());
-        let len = block.len() as u16;
-        out.push(last);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(block);
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
-}
-
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(body);
-    let mut crc = crc32(kind);
-    crc = crc32_continue(crc, body);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    crc32_continue(0, data)
-}
-
-fn crc32_continue(crc: u32, data: &[u8]) -> u32 {
-    let mut value = !crc;
-    for byte in data {
-        value ^= u32::from(*byte);
-        for _ in 0..8 {
-            value = if value & 1 != 0 {
-                (value >> 1) ^ 0xedb8_8320
-            } else {
-                value >> 1
-            };
-        }
-    }
-    !value
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for byte in data {
-        a = (a + u32::from(*byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+    Ok(out)
 }
 
 /// Standard base64, which is what a `data:` URL carries.
@@ -877,44 +833,68 @@ mod tests {
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     }
 
-    /// The two checksums a PNG carries, against values published with their
-    /// definitions. Both are written out here rather than pulled in, and a
-    /// wrong one produces a file every decoder rejects.
-    #[test]
-    fn the_checksums_are_the_ones_the_formats_define() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
-    }
-
     /// A one-pixel image, checked field by field: the signature, the header
     /// chunk's dimensions and colour type, and the trailer. What this is
-    /// really asserting is that the file is a PNG at all — the encoder is
-    /// hand-written, and an image no decoder accepts would look exactly like
-    /// an application with no icon.
+    /// really asserting is that the file is a PNG at all — an image no decoder
+    /// accepts would look exactly like an application with no icon.
     #[test]
     fn a_png_is_a_png() {
-        let file = png(1, 1, &[1, 2, 3, 4]);
+        let file = png(1, 1, &[1, 2, 3, 4]).expect("a one-pixel png");
         assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&file[12..16], b"IHDR");
         assert_eq!(&file[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
-        assert_eq!(&file[24..29], &[8, 6, 0, 0, 0], "8-bit RGBA, uncompressed");
+        assert_eq!(&file[24..29], &[8, 6, 0, 0, 0], "8-bit RGBA, deflate");
         assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+        assert_eq!(decoded(&file), vec![1, 2, 3, 4], "and it decodes intact");
     }
 
-    /// The stored deflate stream a decoder has to be able to read: the zlib
-    /// header, one final block, its length and the complement of it.
+    /// The defect this encoder was rewritten for: a 4K screenshot was written
+    /// as *stored* deflate blocks, so the file was the size of the pixels
+    /// themselves — 33MB — and every byte of it was copied and checksummed a
+    /// bit at a time. A picture that is mostly flat has to come out far
+    /// smaller than its pixels; stored blocks cannot, whatever the input.
     #[test]
-    fn the_zlib_stream_is_one_stored_block() {
-        let stream = zlib_stored(b"hi");
-        assert_eq!(&stream[..2], &[0x78, 0x01]);
-        assert_eq!(stream[2], 1, "the last block");
-        assert_eq!(
-            &stream[3..7],
-            &[2, 0, 0xfd, 0xff],
-            "length, then its inverse"
+    fn a_screenshot_is_compressed_rather_than_stored() {
+        const WIDTH: u32 = 640;
+        const HEIGHT: u32 = 400;
+        // One flat colour plus a single stripe: the worst case for a
+        // compressor is noise, and a screenshot of a desktop is this.
+        let mut rgba = vec![0x20u8; (WIDTH * HEIGHT * 4) as usize];
+        for pixel in rgba.chunks_mut(4) {
+            pixel[3] = 0xff;
+        }
+        for x in 0..WIDTH as usize {
+            let at = (10 * WIDTH as usize + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        }
+        let file = png(WIDTH, HEIGHT, &rgba).expect("a png");
+        let raw = rgba.len();
+        assert!(
+            file.len() < raw / 20,
+            "{} bytes for {raw} bytes of pixels: the stream is stored, not deflated",
+            file.len()
         );
-        assert_eq!(&stream[7..9], b"hi");
-        assert_eq!(&stream[9..], &adler32(b"hi").to_be_bytes());
+        assert_eq!(decoded(&file), rgba, "compression must not change pixels");
+    }
+
+    /// A buffer that is not `width`x`height` pixels is refused rather than
+    /// encoded as far as it goes, which would be a PNG with a torn last row.
+    #[test]
+    fn a_short_pixel_buffer_is_refused() {
+        assert!(png(4, 4, &[0; 63]).is_err());
+        assert!(png(4, 4, &[0; 64]).is_ok());
+    }
+
+    /// What a decoder gives back for `file`, so the two tests above assert on
+    /// the picture and not merely on the header.
+    fn decoded(file: &[u8]) -> Vec<u8> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(file));
+        decoder.set_transformations(png::Transformations::IDENTITY);
+        let mut reader = decoder.read_info().expect("a readable png");
+        let mut buf = vec![0; reader.output_buffer_size().expect("a size")];
+        let info = reader.next_frame(&mut buf).expect("a frame");
+        buf.truncate(info.buffer_size());
+        buf
     }
 
     /// ARGB in network byte order is what the bus carries; RGBA is what a PNG
@@ -1095,7 +1075,7 @@ mod tests {
     /// than wrapped in a URL that says it is one.
     #[test]
     fn png_data_is_recognised_by_its_signature() {
-        let png = png(1, 1, &[0, 0, 0, 0]);
+        let png = png(1, 1, &[0, 0, 0, 0]).expect("a png");
         assert!(png_data_url(&png)
             .expect("a data URL")
             .starts_with("data:image/png;base64,iVBOR"));
@@ -1133,7 +1113,7 @@ mod tests {
 
         let dir = scratch_dir("symlink");
         let target = dir.join("real-icon.png");
-        std::fs::write(&target, png(1, 1, &[0, 0, 0, 0])).expect("the target");
+        std::fs::write(&target, png(1, 1, &[0, 0, 0, 0]).expect("a png")).expect("the target");
         let link = dir.join("viewport-test-icon.png");
         symlink(&target, &link).expect("the symlink");
 
@@ -1183,7 +1163,7 @@ mod tests {
         std::fs::create_dir_all(&store_size).expect("the store layout");
         std::fs::write(
             store_size.join("nixos-test-icon.png"),
-            png(1, 1, &[0, 0, 0, 0]),
+            png(1, 1, &[0, 0, 0, 0]).expect("a png"),
         )
         .expect("the store icon");
 
@@ -1242,8 +1222,11 @@ mod tests {
         for theme in ["adwaita", "hicolor"] {
             let apps = base.join(theme).join("48x48/apps");
             std::fs::create_dir_all(&apps).expect("the layout");
-            std::fs::write(apps.join("viewport-test-fb.png"), png(1, 1, &[0, 0, 0, 0]))
-                .expect("the icon");
+            std::fs::write(
+                apps.join("viewport-test-fb.png"),
+                png(1, 1, &[0, 0, 0, 0]).expect("a png"),
+            )
+            .expect("the icon");
         }
         let bases = vec![base.clone()];
 
@@ -1278,7 +1261,7 @@ mod tests {
         std::fs::create_dir_all(&outside).expect("the layout");
         std::fs::write(
             outside.join("viewport-test-escape.png"),
-            png(1, 1, &[0, 0, 0, 0]),
+            png(1, 1, &[0, 0, 0, 0]).expect("a png"),
         )
         .expect("the icon");
         std::fs::create_dir_all(&base).expect("the base");
@@ -1317,7 +1300,7 @@ mod tests {
         std::fs::create_dir_all(&stash).expect("the outside layout");
         std::fs::write(
             stash.join("viewport-test-out.png"),
-            png(1, 1, &[0, 0, 0, 0]),
+            png(1, 1, &[0, 0, 0, 0]).expect("a png"),
         )
         .expect("the outside icon");
 

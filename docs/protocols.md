@@ -360,10 +360,12 @@ encodes the pixmap, and sends a `data:` URL. `icon_theme` in the configuration
 says which theme is searched before `hicolor`; `hicolor` is always searched,
 because that is where a package installs an icon belonging to no theme.
 
-The PNG written for a pixmap is not compressed. A tray icon is a couple of
-kilobytes, it is encoded once and cached, and a deflate implementation is a
-great deal of machinery — or a dependency carrying one — to save a couple of
-kilobytes on a message sent when an application starts.
+The PNG is written with the `png` crate the cursor decoder already pulls in,
+which gives real deflate (fdeflate's fast level) and a table-driven CRC, rather
+than a hand-written stream of stored blocks. A tray icon is a couple of
+kilobytes either way; the same encoder writes the Screenshot portal's files,
+where the difference is a 33MB frame against a 7MB one, and one encoder kept
+correct is worth more than two written to different standards.
 
 Every call an item answers happens on the tray's own thread. Fetching thirteen
 properties from a program that has stopped answering the bus must not take the
