@@ -194,6 +194,7 @@ fn entry_at(text: &str, desktop: &[&str], path: Option<&Path>) -> Option<App> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        let key = key.trim();
         // A locale variant is the same key in another language. There is no
         // locale negotiation here; skip it rather than letting a later
         // localized line overwrite the base key the launcher actually shows.
@@ -202,10 +203,10 @@ fn entry_at(text: &str, desktop: &[&str], path: Option<&Path>) -> Option<App> {
         }
         let value = value.trim();
         match key {
-            "Type" => e.r#type = value.to_owned(),
-            "Name" => e.name = value.to_owned(),
-            "Exec" => e.exec = value.to_owned(),
-            "Icon" => e.icon = value.to_owned(),
+            "Type" => e.r#type = unescape(value),
+            "Name" => e.name = unescape(value),
+            "Exec" => e.exec = unescape_exec(value),
+            "Icon" => e.icon = unescape(value),
             "Categories" => e.categories = split_list(value),
             "Keywords" => e.keywords = split_list(value),
             "Terminal" => e.terminal = value.eq_ignore_ascii_case("true"),
@@ -213,9 +214,9 @@ fn entry_at(text: &str, desktop: &[&str], path: Option<&Path>) -> Option<App> {
             "NoDisplay" => e.no_display = value.eq_ignore_ascii_case("true"),
             "NotShowIn" => e.not_show_in = split_list(value),
             "OnlyShowIn" => e.only_show_in = split_list(value),
-            "TryExec" => e.try_exec = value.to_owned(),
-            "StartupWMClass" => e.startup_wm_class = value.to_owned(),
-            "URL" => e.url = Some(value.to_owned()),
+            "TryExec" => e.try_exec = unescape(value),
+            "StartupWMClass" => e.startup_wm_class = unescape(value),
+            "URL" => e.url = Some(unescape(value)),
             _ => {}
         }
     }
@@ -345,20 +346,130 @@ struct Entry {
 }
 
 /// A `;`-separated list, trimmed and with the empties out.
+///
+/// `\\;` in the file is a literal semicolon inside one item, so the split
+/// must not see it as a separator (the string escape rules say so); each
+/// item is then [`unescape`]d, which turns that `\\;` into `;`.
 fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // Keep both characters: `unescape` below resolves them, and
+                // `\;` must not split while `\s` in a Category is a space.
+                current.push('\\');
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ';' => {
+                let item = current.trim().to_owned();
+                if !item.is_empty() {
+                    items.push(unescape(&item));
+                }
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    let item = current.trim().to_owned();
+    if !item.is_empty() {
+        items.push(unescape(&item));
+    }
+    items
+}
+
+/// The string escapes the specification defines for string and list values:
+/// `\s` a space, `\n` a newline, `\t` a tab, `\r` a carriage return,
+/// `\\` a backslash. A backslash before anything else keeps both
+/// characters -- in particular `\;` in a list is *not* split on (see
+/// [`split_list`]), and a `\"`, `\$` or `` \` `` in an `Exec` value is left
+/// for the quoting rules in [`exec_tokens`] to read. The one exception is
+/// `\s` in an `Exec` value, which must be a space *character* and yet must
+/// not separate arguments: [`exec_tokens`] sees the placeholder
+/// [`ESCAPED_SPACE`] the caller substituted, never a bare space to split on.
+fn unescape(value: &str) -> String {
+    if !value.contains('\\') {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            // `\;` is how a list value carries a semicolon inside an item;
+            // it is data, not the separator [`split_list`] splits on.
+            Some(';') => out.push(';'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Stands in for a space an `Exec` value spelled `\s` while [`exec_tokens`]
+/// decides where the arguments end: a real space would separate arguments,
+/// and `\s` is data inside one. NUL cannot occur in a `.desktop` file read
+/// as text and is not a character a command line can carry, so nothing a
+/// file says collides with it.
+const ESCAPED_SPACE: char = '\0';
+
+/// [`unescape`] for the one value that is then tokenised: `\s` becomes
+/// [`ESCAPED_SPACE`] instead of a space, and [`exec_tokens`] turns it back
+/// into a space once the arguments are known.
+fn unescape_exec(value: &str) -> String {
+    if !value.contains('\\') {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // A space the file spelled `\s` is data inside one argument,
+            // never the separator between arguments.
+            Some('s') => out.push(ESCAPED_SPACE),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// The tokens of an `Exec` value, quoted the way the specification quotes
 /// them.
 ///
-/// The only escapes inside a quote are `\"` and `\\`; a backslash anywhere
-/// else, and a quote outside the quotes, are what they say.
+/// Inside a quote the escapes are `\"`, `\\`, `` \` `` and `\$`; any other
+/// backslash there keeps both characters. Outside a quote a backslash
+/// escapes the next character literally -- `\ ` is a space inside one
+/// argument, `\\` one backslash -- except that a trailing backslash is no
+/// token at all: the line simply ends there. A quote where an argument is
+/// already under way (`a"b c"d`) joins that argument instead of starting
+/// one. [`ESCAPED_SPACE`] is a space the string rules already resolved and
+/// goes back to a space character here, inside its argument.
 fn exec_tokens(exec: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -380,6 +491,18 @@ fn exec_tokens(exec: &str) -> Option<Vec<String>> {
                     current.push('\\');
                     has_token = true;
                 }
+                Some('`') => {
+                    current.push('`');
+                    has_token = true;
+                }
+                Some('$') => {
+                    current.push('$');
+                    has_token = true;
+                }
+                Some(ESCAPED_SPACE) => {
+                    current.push(' ');
+                    has_token = true;
+                }
                 Some(other) => {
                     current.push('\\');
                     current.push(other);
@@ -387,6 +510,22 @@ fn exec_tokens(exec: &str) -> Option<Vec<String>> {
                 }
                 None => {}
             },
+            '\\' => match chars.next() {
+                Some(ESCAPED_SPACE) => {
+                    current.push(' ');
+                    has_token = true;
+                }
+                Some(other) => {
+                    current.push(other);
+                    has_token = true;
+                }
+                // A trailing backslash escapes nothing; the line ends.
+                None => {}
+            },
+            ESCAPED_SPACE => {
+                current.push(' ');
+                has_token = true;
+            }
             c if c.is_whitespace() && !quoted => {
                 if has_token {
                     tokens.push(std::mem::take(&mut current));
@@ -1104,6 +1243,236 @@ mod tests {
             .exec
             .contains(user.join("kde/thing.desktop").to_string_lossy().as_ref()));
         assert!(apps.iter().any(|app| app.name == "Top-level Thing"));
+    }
+
+    // --- Hardening tests: quoted/escaped args, field codes, trimming ---
+
+    #[test]
+    fn a_quoted_executable_with_spaces_parses() {
+        // Spec: quoting applies to the executable name/path too.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=\"/usr/My Apps/run\" --flag\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "'/usr/My Apps/run' --flag");
+        assert_eq!(app.app_id, "run");
+    }
+
+    #[test]
+    fn a_backslash_escaped_space_outside_quotes_joins_one_argument() {
+        // Outside quotes a backslash escapes the next character (the
+        // string-value `\\s` rule turns this into a space before exec
+        // tokenising; both spellings join one argument).
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run /usr/My\\ Apps/run\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run '/usr/My Apps/run'");
+        let app =
+            entry("[Desktop Entry]\nName=Thing\nExec=run a\\sb\n", desktop()).expect("parses");
+        assert_eq!(app.exec, "run 'a b'");
+    }
+
+    #[test]
+    fn all_file_and_url_field_codes_drop_without_files() {
+        for code in ["%f", "%F", "%u", "%U"] {
+            let app = entry(
+                &format!("[Desktop Entry]\nName=Thing\nExec=run {code} --flag\n"),
+                desktop(),
+            )
+            .unwrap_or_else(|| panic!("{code} parses"));
+            assert_eq!(app.exec, "run --flag", "{code}");
+        }
+        // Embedded in a larger argument they contribute nothing.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run --opt=%f --other=[%U]\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run --opt= '--other=[]'");
+    }
+
+    #[test]
+    fn the_icon_code_expands_to_no_arguments_without_an_icon() {
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run %i --flag\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run --flag");
+        // `%i` embedded in another argument is invalid and contributes
+        // nothing (it is only valid as its own argument).
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nIcon=thing\nExec=run x%iy\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run xy");
+    }
+
+    #[test]
+    fn the_desktop_file_code_is_dropped_without_a_path() {
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run %k --flag\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run --flag");
+        // Embedded: contributes nothing, the rest of the token survives.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run --file=%k\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run --file=");
+    }
+
+    #[test]
+    fn the_name_code_expands_as_one_argument_even_with_spaces() {
+        let app = entry("[Desktop Entry]\nName=My App\nExec=run %c\n", desktop()).expect("parses");
+        assert_eq!(app.exec, "run 'My App'");
+    }
+
+    #[test]
+    fn a_lone_percent_and_unknown_codes_drop_cleanly() {
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run 100% %x %d %v\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run 100");
+    }
+
+    #[test]
+    fn missing_or_whitespace_name_and_exec_are_nothing() {
+        // Whitespace-only values are as absent as absent ones.
+        assert!(entry("[Desktop Entry]\nName=  \nExec=x\n", desktop()).is_none());
+        assert!(entry("[Desktop Entry]\nName=X\nExec=  \n", desktop()).is_none());
+        assert!(entry("[Desktop Entry]\nName=X\nExec=\n", desktop()).is_none());
+        // A command that is only a dropped field code expands away: no entry.
+        assert!(entry("[Desktop Entry]\nName=X\nExec=%U\n", desktop()).is_none());
+        // A whitespace-only quoted command word is still a word: the
+        // launcher does not judge what a program's name may be, and the
+        // shell will report it missing when it is run.
+        let app = entry("[Desktop Entry]\nName=X\nExec=\" \"\n", desktop()).expect("parses");
+        assert_eq!(app.exec, "' '");
+    }
+
+    #[test]
+    fn try_exec_absent_shows_and_present_missing_binary_hides() {
+        // Absent TryExec: shown.
+        assert!(entry("[Desktop Entry]\nName=X\nExec=x\n", desktop()).is_some());
+        // Present and resolvable (bare name on PATH, absolute path):
+        assert!(entry("[Desktop Entry]\nName=X\nExec=x\nTryExec=sh\n", desktop()).is_some());
+        assert!(entry(
+            "[Desktop Entry]\nName=X\nExec=x\nTryExec=/bin/sh\n",
+            desktop()
+        )
+        .is_some());
+        // Present but unresolvable: hidden, bare or absolute.
+        assert!(entry(
+            "[Desktop Entry]\nName=X\nExec=x\nTryExec=no-such-binary-viewport-test\n",
+            desktop()
+        )
+        .is_none());
+        assert!(entry(
+            "[Desktop Entry]\nName=X\nExec=x\nTryExec=/no/such/binary-viewport-test\n",
+            desktop()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_localized_name_before_the_base_does_not_hide_the_entry() {
+        // Some generators emit Name[xx] first; the base Name still counts.
+        let app = entry(
+            "[Desktop Entry]\nName[de]=Feuerfuchs\nName=Firefox\nExec=firefox\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.name, "Firefox");
+        // And an entry with ONLY a localized name has no display name here:
+        // there is no locale negotiation, so the base key is required.
+        assert!(entry(
+            "[Desktop Entry]\nName[de]=Feuerfuchs\nExec=firefox\n",
+            desktop()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn whitespace_and_comments_are_trimmed() {
+        // Comments (`#` and, tolerated, `;`), blank lines, whitespace
+        // around keys, `=`, values and section headers.
+        let app = entry(
+            "# leading comment\n; another comment\n\n  [Desktop Entry]  \n\n  # inside\n  Name  =  Spaced Name  \n\tExec\t=\trun --flag\t\nIcon = thing \n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.name, "Spaced Name");
+        assert_eq!(app.exec, "run --flag");
+        assert_eq!(app.icon, "thing");
+        // A comment line after the fields does not resurrect anything.
+        let app =
+            entry("[Desktop Entry]\nName=X\nExec=x\n#Exec=evil\n", desktop()).expect("parses");
+        assert_eq!(app.exec, "x");
+    }
+
+    #[test]
+    fn string_escapes_in_values_are_unescaped() {
+        // `\s` is a space, `\t` a tab, `\\` one backslash (string-value
+        // escape rules, applied before Exec quoting).
+        let app = entry(
+            "[Desktop Entry]\nName=Back\\\\slash\\sAnd\\tTab\nExec=x\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.name, "Back\\slash And\tTab");
+        // In a quoted Exec argument: the file's four backslashes are one
+        // literal backslash after the string rule, then quoting's pair is
+        // one backslash.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run \"C:\\\\path\"\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run 'C:\\path'");
+        // `\\$` is a literal dollar (string rule leaves `\$`, quoting
+        // turns it into `$`); a bare `$` inside quotes stays literal too.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run \"\\$HOME\"\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run '$HOME'");
+        // `\;` inside a list value does not split it.
+        let app = entry(
+            "[Desktop Entry]\nName=X\nExec=x\nCategories=Foo\\;Bar;Baz\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.detail, "Foo;Bar");
+    }
+
+    #[test]
+    fn quotes_inside_an_argument_join_it() {
+        // `a"b c"d` is one argument, `ab cd` — quoting may appear anywhere.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run a\"b c\"d e\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, "run 'ab cd' e");
+        // A single quote is an ordinary character in Exec values (only a
+        // double quote quotes); it is re-quoted for the shell.
+        let app = entry(
+            "[Desktop Entry]\nName=Thing\nExec=run --title 'two words'\n",
+            desktop(),
+        )
+        .expect("parses");
+        assert_eq!(app.exec, r"run --title ''\''two' 'words'\'''");
     }
 
     #[test]
