@@ -163,6 +163,46 @@ pub fn data_url(path: &Path) -> Option<String> {
     Some(format!("data:{mime};base64,{}", base64(&bytes)))
 }
 
+/// The most one icon may contribute as a `data:` URL.
+///
+/// A bar is a row of 22-pixel pictures and a launcher list is a hundred of
+/// them, and every one travels in a single message the shell parses on the
+/// main thread: a megabyte of base64 per icon is a frame dropped per icon, and
+/// a snapshot of them is a message the shell may not finish reading. What is
+/// refused here is the icon, not the item — the caller falls through to the
+/// next candidate, and a row with no icon is a state the shell already draws.
+pub const MAX_ICON_URL: usize = 32 * 1024;
+
+/// The first candidate for `name` whose `data:` URL fits `budget`, with the
+/// path it came from.
+///
+/// The best-scored candidate is not always one a message can carry: for a
+/// theme holding a scalable icon it is always the SVG — the right picture at
+/// every size, and tens of kilobytes (up to [`MAX_FILE`], three times that once
+/// base64'd) in the message that carries it. A caller on a budget walks the
+/// same order [`candidates`] sorts and stops at the first that fits, which is
+/// usually the size-matched PNG a couple of candidates down.
+pub fn lookup_url(
+    name: &str,
+    theme_path: Option<&str>,
+    theme: &str,
+    size: u32,
+    budget: usize,
+) -> Option<(PathBuf, String)> {
+    first_within(candidates(name, theme_path, theme, size), budget)
+}
+
+/// [`lookup_url`]'s walk, over an explicit candidate list.
+fn first_within(
+    paths: impl IntoIterator<Item = PathBuf>,
+    budget: usize,
+) -> Option<(PathBuf, String)> {
+    paths.into_iter().find_map(|path| {
+        let url = data_url(&path)?;
+        (url.len() <= budget).then_some((path, url))
+    })
+}
+
 /// The largest cover-art file that will be turned into a data URL.
 ///
 /// Eight megabytes, against an icon's [`MAX_FILE`], because the two are not
@@ -248,13 +288,14 @@ pub fn png_data_url(bytes: &[u8]) -> Option<String> {
 
 /// Every theme path that answers for `name`, best candidate first.
 ///
-/// [`lookup`] is the one-answer form and is what most callers want. This is
-/// for a caller that has a budget: the closest icon is not always the one it
-/// can use. A scalable SVG scores best at every size and is the right answer
-/// for a tray, but one large document is tens of kilobytes of base64 in a
-/// single message, and a 48-pixel PNG a couple of candidates down may be the
-/// icon that actually fits. The order is the score order, and ties keep the
-/// order the themes were searched in.
+/// [`lookup_url`] is the one-answer form and is what a caller with a message
+/// budget wants. This is the list behind it, for a caller with a budget of its
+/// own: the closest icon is not always the one it can use. A scalable SVG
+/// scores best at every size and is the right answer for a tray, but one large
+/// document is tens of kilobytes of base64 in a single message, and a 48-pixel
+/// PNG a couple of candidates down may be the icon that actually fits. The
+/// order is the score order, and ties keep the order the themes were searched
+/// in.
 ///
 /// `theme_path` is the item's own `IconThemePath` — the property an
 /// application that ships its own icons sets, and the reason a tray icon can
@@ -323,11 +364,6 @@ fn candidates_in(
         }
     });
     found.into_iter().map(|(_, path)| path).collect()
-}
-
-/// Where an icon name resolves to, searching the installed themes.
-pub fn lookup(name: &str, theme_path: Option<&str>, theme: &str, size: u32) -> Option<PathBuf> {
-    candidates(name, theme_path, theme, size).into_iter().next()
 }
 
 /// The directories icon themes are installed into, most specific first.
@@ -805,6 +841,13 @@ fn base64(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// Where a name resolves, without a message budget in the way: the best
+    /// candidate. The tests below ask that question; production code resolves
+    /// through [`lookup_url`], which also has to fit.
+    fn lookup(name: &str, theme_path: Option<&str>, theme: &str, size: u32) -> Option<PathBuf> {
+        candidates(name, theme_path, theme, size).into_iter().next()
+    }
+
     #[test]
     fn a_custom_data_home_replaces_the_default_icon_directory() {
         let dirs = bases_from(
@@ -999,6 +1042,32 @@ mod tests {
         assert!(found[0].ends_with("scalable/apps/viewport-test-cand.svg"));
         assert!(found[1].ends_with("48x48/apps/viewport-test-cand.png"));
         assert!(found[2].ends_with("22x22/apps/viewport-test-cand.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The walk behind `lookup_url`: a candidate whose data URL is over the
+    /// message budget is skipped in favour of the one behind it, and nothing
+    /// is sent when no candidate fits.
+    #[test]
+    fn a_candidate_over_the_budget_falls_through_to_the_next() {
+        let dir = scratch_dir("budget");
+        let big = dir.join("big.png");
+        let small = dir.join("small.png");
+        // A PNG that passes the content check and is far over the budget once
+        // base64'd, next to one that is nowhere near it.
+        let mut oversized = png(1, 1, &[0, 0, 0, 0]);
+        oversized.resize(48 * 1024, 0);
+        std::fs::write(&big, &oversized).expect("the oversized icon");
+        std::fs::write(&small, png(1, 1, &[0, 0, 0, 0])).expect("the small icon");
+
+        let budget = 8 * 1024;
+        let found = first_within(vec![big.clone(), small.clone()], budget).expect("the small icon");
+        assert_eq!(found.0, small, "the candidate that fits");
+        assert!(found.1.len() <= budget, "{} bytes", found.1.len());
+
+        // Nothing behind it to fall to means no icon, not an oversized one.
+        assert!(first_within(vec![big], budget).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

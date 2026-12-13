@@ -48,13 +48,6 @@ pub struct App {
 /// than a 22 pixel one scaled up.
 const ICON_SIZE: u32 = 48;
 
-/// The largest icon a list message will carry.
-///
-/// A list is a hundred rows, and a megabyte of base64 per row is a frame
-/// dropped per application. The row falls back to a letter for an icon that
-/// large, which is what the tray does for an item with no icon at all.
-const MAX_ICON_URL: usize = 32 * 1024;
-
 /// Defensive limits for application trees. Package-managed trees are shallow
 /// and contain hundreds of entries; these keep a malformed or user-controlled
 /// tree from making one launcher refresh walk forever.
@@ -679,12 +672,8 @@ pub fn icon_url(name: &str, theme: &str) -> Option<String> {
     // where the 48-pixel PNG behind it is a few kilobytes and the icon the
     // row should have. Before this, a gap-sized app like GParted fell back to
     // a letter despite a perfectly good PNG in the theme.
-    crate::icon::candidates(name, None, theme, ICON_SIZE)
-        .into_iter()
-        .find_map(|path| {
-            let url = crate::icon::data_url(&path)?;
-            (url.len() <= MAX_ICON_URL).then_some(url)
-        })
+    crate::icon::lookup_url(name, None, theme, ICON_SIZE, crate::icon::MAX_ICON_URL)
+        .map(|(_, url)| url)
 }
 
 /// One row of an answer: the application, and its icon as the page draws it.
