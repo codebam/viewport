@@ -10,6 +10,7 @@
 // The parsing is separated from the reading so it can be tested against real
 // /proc text rather than against whatever this machine happens to report.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// One sample, as the shell is told it.
@@ -375,6 +376,9 @@ pub struct Status {
     at: Option<Instant>,
     /// Extra mounts to report, from the bar's disk widgets.
     mounts: Vec<String>,
+    /// Mounts whose `statvfs` has already failed to answer, so that it is not
+    /// asked again. See [`disk_usage`].
+    wedged: HashSet<String>,
     /// Whether a volume widget asked for the default sink's volume.
     want_volume: bool,
     /// Whether a mic widget asked for the default source's volume.
@@ -428,6 +432,7 @@ impl Default for Status {
             tx: 0,
             at: None,
             mounts: Vec::new(),
+            wedged: HashSet::new(),
             want_volume: false,
             want_mic: false,
             jobs: None,
@@ -550,12 +555,16 @@ impl Status {
         // So the first tick has a disk figure rather than a zero. Nothing is
         // configured yet at startup, so this is one `statvfs` on the root
         // filesystem and no subprocess at all.
-        self.slow = measure(&Job::default());
+        self.slow = measure(&Job::default(), &mut self.wedged);
 
         let (sender, jobs) = std::sync::mpsc::channel::<Job>();
+        // Which mounts have stopped answering is the worker's own memory: the
+        // knowledge belongs to the thread that loses the `statvfs` call, not to
+        // the sampler reading the answer. See [`disk_usage`].
+        let mut wedged = HashSet::new();
         std::thread::Builder::new()
             .name("viewport-status".to_owned())
-            .spawn(move || run_worker(jobs, sink, measure))?;
+            .spawn(move || run_worker(jobs, sink, move |job: &Job| measure(job, &mut wedged)))?;
         self.jobs = Some(sender);
         Ok(())
     }
@@ -736,7 +745,8 @@ impl Status {
 
         // No worker: do it here as it was always done, and let the caller
         // report the result.
-        self.absorb(measure(&job));
+        let measured = measure(&job, &mut self.wedged);
+        self.absorb(measured);
         true
     }
 
@@ -759,7 +769,8 @@ impl Status {
         if self.jobs.is_some() && self.send(job.clone()) {
             return false;
         }
-        self.absorb(measure(&job));
+        let measured = measure(&job, &mut self.wedged);
+        self.absorb(measured);
         true
     }
 
@@ -824,7 +835,8 @@ impl Status {
                 // unthreaded fallback samples unrelated fields. Production has
                 // a worker; tests and very early startup do not.
                 let previous = self.slow.clone();
-                self.slow = measure(&job);
+                let measured = measure(&job, &mut self.wedged);
+                self.slow = measured;
                 if !job.want_volume {
                     self.slow.volume = previous.volume;
                     self.slow.muted = previous.muted;
@@ -891,7 +903,12 @@ fn run_worker<F>(
 
 /// Everything that has to be waited for, in one pass. On the worker thread,
 /// except where there is no worker.
-fn measure(job: &Job) -> Slow {
+///
+/// Nothing in here may wait forever: `wedged` carries the mounts whose
+/// `statvfs` has already refused to answer, and every command is given a
+/// deadline and killed. What this returns is an answer, which is what frees
+/// the slot the next tick asks in.
+fn measure(job: &Job, wedged: &mut HashSet<String>) -> Slow {
     // Before anything is read: a job that changes the sink is measured as the
     // change left it, which is the reason it waits for `wpctl` at all.
     for args in &job.set {
@@ -900,7 +917,7 @@ fn measure(job: &Job) -> Slow {
     }
     let brightness = job.brightness.and_then(change_brightness);
 
-    let (disk_free, disk_total) = disk_usage("/");
+    let (disk_free, disk_total) = disk_usage("/", wedged);
     let mut slow = Slow {
         disk_free,
         disk_total,
@@ -912,7 +929,7 @@ fn measure(job: &Job) -> Slow {
     };
 
     for path in &job.mounts {
-        let (free, total) = disk_usage(path);
+        let (free, total) = disk_usage(path, wedged);
         slow.mounts.push(MountUsage {
             path: path.clone(),
             free,
@@ -935,12 +952,88 @@ fn measure(job: &Job) -> Slow {
     slow
 }
 
+/// How long one figure the sampler waits for may take before it is given up
+/// on.
+///
+/// Every one of them answers in milliseconds — a `statvfs` on a live mount, one
+/// `wpctl get-volume`, one `brightnessctl set`. The deadline exists for the
+/// ones that answer never: a mount whose server has gone away, a `wpctl`
+/// waiting on a session bus that has, a `brightnessctl` blocked on a controller
+/// that has stopped responding. Those used to be waited for forever, which
+/// wedged `in_flight`; because `in_flight` is what says the sampler is busy,
+/// the tick then stopped asking, the bar froze at its last sample, and every
+/// volume and brightness key coalesced into a change waiting for an answer that
+/// could not come.
+const MEASURE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Wait for `child` to exit, killing it once `deadline` has passed.
+///
+/// `Ok(true)` is a child that finished on its own, `Ok(false)` one that had to
+/// be killed — which is the only thing to do with a `wpctl` stuck on a session
+/// bus that is not answering, since leaving it behind would leak one process
+/// per tick.
+fn wait_until_exit(child: &mut std::process::Child, deadline: Duration) -> std::io::Result<bool> {
+    let started = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        // Five milliseconds is less than a tick of the sampler and more than
+        // `wpctl` takes to answer; this is the wait between two checks, not a
+        // deadline of its own.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `Command::output`, but a child that overruns `deadline` is killed and
+/// reported as no answer at all.
+fn output_within(
+    command: &mut std::process::Command,
+    deadline: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if !wait_until_exit(&mut child, deadline)? {
+        return Ok(None);
+    }
+    child.wait_with_output().map(Some)
+}
+
+/// `Command::status`, but a child that overruns `deadline` is killed and
+/// reported as no answer at all.
+fn status_within(
+    command: &mut std::process::Command,
+    deadline: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut child = command.spawn()?;
+    if !wait_until_exit(&mut child, deadline)? {
+        return Ok(None);
+    }
+    child.wait().map(Some)
+}
+
 fn change_brightness(delta: i32) -> Option<f64> {
     let step = relative_percent(delta);
-    let output = std::process::Command::new("brightnessctl")
-        .args(["-m", "set", &step])
-        .output()
-        .ok()?;
+    let mut command = std::process::Command::new("brightnessctl");
+    command.args(["-m", "set", &step]);
+    let output = match output_within(&mut command, MEASURE_DEADLINE) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            tracing::warn!("brightnessctl set {step}: no answer in {MEASURE_DEADLINE:?}");
+            return None;
+        }
+        // No `brightnessctl` at all is an ordinary machine: a panel with no
+        // backlight, or a tool that is not installed.
+        Err(_) => return None,
+    };
     if !output.status.success() {
         tracing::warn!("brightnessctl set {step}: {}", output.status);
         return None;
@@ -969,7 +1062,62 @@ fn load_average() -> [f64; 3] {
 }
 
 /// Free and total bytes on the filesystem holding `path`.
-fn disk_usage(path: &str) -> (f64, f64) {
+///
+/// The `statvfs` itself happens on a thread of its own, given
+/// [`MEASURE_DEADLINE`] to answer in, because a filesystem whose server has
+/// gone away answers never: `statvfs` on a dead NFS mount blocks in the kernel
+/// and cannot be interrupted, so the thread that entered it is lost. Losing
+/// one is survivable; losing one every tick is not, which is what asking again
+/// would do, so `wedged` remembers a path that did not answer and reports
+/// nothing for it from then on — the same figures a mount that cannot be
+/// stat'd already reports, and a widget with no figures is already how such a
+/// mount draws. The trade is that a mount which recovers stays hidden until
+/// the compositor starts again; a leaked thread every two seconds for the rest
+/// of a session is the other side of it.
+fn disk_usage(path: &str, wedged: &mut HashSet<String>) -> (f64, f64) {
+    disk_usage_within(path, wedged, MEASURE_DEADLINE, disk_usage_now)
+}
+
+/// [`disk_usage`] with the deadline and the call passed in, so a mount that
+/// hangs can be tested without a filesystem that hangs.
+fn disk_usage_within<F>(
+    path: &str,
+    wedged: &mut HashSet<String>,
+    deadline: Duration,
+    stat: F,
+) -> (f64, f64)
+where
+    F: Fn(&str) -> (f64, f64) + Send + Sync + 'static,
+{
+    if wedged.contains(path) {
+        return (0.0, 0.0);
+    }
+    let stat = std::sync::Arc::new(stat);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = path.to_owned();
+    let asked = std::sync::Arc::clone(&stat);
+    let spawned = std::thread::Builder::new()
+        .name("viewport-statvfs".to_owned())
+        .spawn(move || {
+            let _ = tx.send(asked(&owned));
+        });
+    if spawned.is_err() {
+        // No thread to be had: ask where we stand, as before.
+        return stat(path);
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(usage) => usage,
+        Err(_) => {
+            tracing::warn!("statvfs {path}: no answer in {deadline:?}; not asking for it again");
+            wedged.insert(path.to_owned());
+            (0.0, 0.0)
+        }
+    }
+}
+
+/// The `statvfs` itself, with nobody waiting on it but the thread
+/// [`disk_usage`] gave it.
+fn disk_usage_now(path: &str) -> (f64, f64) {
     use smithay::reexports::rustix::fs::statvfs;
 
     let Ok(stat) = statvfs(path) else {
@@ -1037,12 +1185,23 @@ pub const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 /// Returns whether it ran and said it succeeded. A machine with no `wpctl`,
 /// no session bus or no sink says so by failing here, and nothing about that
 /// should take the bar or the compositor down: the measurement that follows
-/// reports whatever is true.
+/// reports whatever is true. A `wpctl` that hangs instead of failing is killed
+/// at [`MEASURE_DEADLINE`], because the correction that follows it — and the
+/// answer that frees the sampler — must not depend on it ever finishing.
 fn wpctl(args: &[&str]) -> bool {
-    match std::process::Command::new("wpctl").args(args).status() {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
+    let mut command = std::process::Command::new("wpctl");
+    command.args(args);
+    match status_within(&mut command, MEASURE_DEADLINE) {
+        Ok(Some(status)) if status.success() => true,
+        Ok(Some(status)) => {
             tracing::warn!("wpctl {}: {status}", args.join(" "));
+            false
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "wpctl {}: no answer in {MEASURE_DEADLINE:?}",
+                args.join(" ")
+            );
             false
         }
         Err(e) => {
@@ -1065,14 +1224,29 @@ fn wpctl(args: &[&str]) -> bool {
 ///
 /// Every failure resolves to `None` rather than an error: no `wpctl`, no
 /// session bus, no sink or source — all ordinary on a machine the widget is
-/// not wanted on — and none of them should take the bar down.
+/// not wanted on — and none of them should take the bar down. A `wpctl` that
+/// does not answer is killed at [`MEASURE_DEADLINE`] and reports `None` the
+/// same way, so one wedged session bus cannot hold the answer that frees the
+/// sampler.
 fn audio_state(node: &str) -> (Option<f64>, Option<bool>) {
-    let Ok(output) = std::process::Command::new("wpctl")
-        .arg("get-volume")
-        .arg(node)
-        .output()
-    else {
-        return (None, None);
+    audio_state_within(node, MEASURE_DEADLINE)
+}
+
+/// [`audio_state`] with the deadline passed in, so a `wpctl` that never
+/// answers can be tested without waiting the production deadline out.
+fn audio_state_within(node: &str, deadline: Duration) -> (Option<f64>, Option<bool>) {
+    let mut command = std::process::Command::new("wpctl");
+    command.arg("get-volume").arg(node);
+    let output = match output_within(&mut command, deadline) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            // Killed at the deadline. The difference from "not installed" is
+            // worth a line, since a `wpctl` that never answers is a wedged
+            // session bus rather than an absent one.
+            tracing::debug!("wpctl get-volume {node}: no answer in {deadline:?}");
+            return (None, None);
+        }
+        Err(_) => return (None, None),
     };
     if !output.status.success() {
         return (None, None);
@@ -2049,5 +2223,104 @@ Inter-|   Receive                                                |  Transmit
         );
         assert_eq!(taken[0].epoch, 0);
         assert!(taken[1].sampled, "the next job is measured normally");
+    }
+
+    #[test]
+    fn a_mount_that_never_answers_is_asked_once() {
+        // `statvfs` on a mount whose server has gone away never returns and
+        // cannot be interrupted, so the thread that entered it is lost. What
+        // must not happen is a thread lost per tick: the path is remembered and
+        // reports nothing, which is how a mount that cannot be stat'd already
+        // draws.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let stat = {
+            let calls = Arc::clone(&calls);
+            let release = Arc::clone(&release);
+            move |_path: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let (lock, cvar) = &*release;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*released {
+                    released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+                (1.0, 2.0)
+            }
+        };
+
+        let mut wedged = HashSet::new();
+        // A deadline no live mount needs, against a call that never answers.
+        let deadline = Duration::from_millis(50);
+        assert_eq!(
+            disk_usage_within("/dead", &mut wedged, deadline, stat.clone()),
+            (0.0, 0.0),
+            "a mount that did not answer reports nothing"
+        );
+        assert!(wedged.contains("/dead"), "and is not asked again");
+        // The abandoned measurement has been spawned; give the scheduler its
+        // turn so the count below is about the second call, not about timing.
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            disk_usage_within("/dead", &mut wedged, deadline, stat),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one lost thread for the mount, not one per tick"
+        );
+
+        // Let the abandoned measurement go rather than leave it asleep in the
+        // test process.
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    #[test]
+    fn a_mount_that_answers_is_reported_through_the_deadline() {
+        let mut wedged = HashSet::new();
+        let usage = disk_usage_within("/live", &mut wedged, MEASURE_DEADLINE, |_path| (10.0, 20.0));
+        assert_eq!(usage, (10.0, 20.0));
+        assert!(wedged.is_empty(), "an answer is not a wedge");
+    }
+
+    #[test]
+    fn a_child_that_never_answers_is_killed_at_the_deadline() {
+        // A `wpctl` blocked on a session bus that is not answering must not
+        // hold the job that frees the sampler. `/bin/sh` and a shell builtin
+        // only, so nothing here depends on PATH — and killing the shell kills
+        // the loop.
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "while :; do :; done"]);
+        let started = Instant::now();
+        let answer = status_within(&mut command, Duration::from_millis(100)).expect("spawned");
+        assert!(
+            answer.is_none(),
+            "a child killed at the deadline has no answer"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wait is bounded by the deadline, not by the child"
+        );
+    }
+
+    #[test]
+    fn a_child_that_answers_is_read_as_before() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf 42"]);
+        let output = output_within(&mut command, MEASURE_DEADLINE)
+            .expect("spawned")
+            .expect("answered");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "42");
     }
 }
