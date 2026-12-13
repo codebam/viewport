@@ -827,6 +827,13 @@ impl ViewportState {
         // the whole desktop behind one child stuck in uninterruptible sleep.
         // See `REAPING`.
         for mut shell in running {
+            if shell.desktop {
+                // A desktop page the new plan has no place for takes any
+                // picker it had open with it, and the page that replaces it
+                // knows nothing about one. Only what is on screen sends the
+                // stop, and this one is being killed. See `Bluetooth::forget_picker`.
+                self.bluetooth.forget_picker();
+            }
             let _ = shell.child.kill();
             queue_for_reaping(shell.child);
         }
@@ -1279,6 +1286,11 @@ impl ViewportState {
             // The desktop page is gone, and the count the lock screen guard
             // compares starts over with whatever replaces it.
             self.shell_desktop_frames = 0;
+            // And any picker it had open goes with it. The shell stops
+            // discovery when a picker closes and a process that has exited
+            // never says so, so this is the only stop the radio gets — the
+            // replacement starts with no picker open. See `Bluetooth::forget_picker`.
+            self.bluetooth.forget_picker();
         }
         self.needs_render = true;
 
@@ -1625,6 +1637,11 @@ impl ViewportState {
             // between, this compositor draws pieces of a page that is not
             // there over the windows, and nothing on screen can dismiss them.
             self.set_shell_overlays(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            // And the picker it had open, for the same reason: nothing of that
+            // page is on screen any more, so nothing can close it and send the
+            // `bluetooth.scan enabled=false` that ends discovery. See
+            // `Bluetooth::forget_picker`.
+            self.bluetooth.forget_picker();
         }
         true
     }
@@ -2105,6 +2122,55 @@ mod tests {
             body[guard..arrival].contains("return true;"),
             "and a commit it refuses must leave before anything is counted"
         );
+    }
+
+    /// A page that goes away takes a picker it opened with it.
+    ///
+    /// `bluetooth.scan enabled=false` is the page's message to send, so a page
+    /// that exits, reloads or is replaced never sends it: the worker keeps
+    /// `watching` set and discovery — the radio transmitting — runs on with
+    /// nothing on screen to account for it, which is the cost the Bluetooth
+    /// worker's header exists to prevent. Every other way a page stops being
+    /// the desktop has to send the stop itself. See `Bluetooth::forget_picker`.
+    ///
+    /// The desktop page and no other: a `--url` page on another monitor
+    /// crashing says nothing about the picker the desktop is drawing, and
+    /// stopping that scan would freeze a list somebody is looking at.
+    #[test]
+    fn every_way_a_page_goes_away_stops_its_picker() {
+        let source = include_str!("shell_client.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = |start: &str, end: &str| {
+            let at = source.find(start).unwrap_or_else(|| panic!("{start}"));
+            let rest = &source[at..];
+            &rest[..rest
+                .find(end)
+                .unwrap_or_else(|| panic!("the end of {start}"))]
+        };
+
+        for (name, start, end) in [
+            (
+                "a process that exited",
+                "pub fn check_client_shell(",
+                "pub fn start_due_shells(",
+            ),
+            (
+                "a toplevel that went away",
+                "pub fn shell_toplevel_destroyed(",
+                "\n}\n",
+            ),
+            (
+                "a page the new plan has no place for",
+                "pub fn sync_shell_processes(",
+                "pub fn shell_client_commit(",
+            ),
+        ] {
+            let page = body(start, end);
+            assert!(
+                page.contains("self.bluetooth.forget_picker();"),
+                "{name} must stop the discovery its picker started"
+            );
+        }
     }
 
     #[test]

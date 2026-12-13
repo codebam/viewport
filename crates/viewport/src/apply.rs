@@ -965,6 +965,8 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // `network.scan` and `bluetooth.scan` are also how the shell says a
         // picker is open: absent `enabled` means yes, which is what a picker
         // sends when it opens, and `false` is what it sends when it goes away.
+        // A page that goes away without sending it — a crash, a reload — is
+        // answered by the compositor instead; see `Bluetooth::forget_picker`.
         Request::NetworkScan { enabled } => state.network.watch(enabled.unwrap_or(true)),
         Request::NetworkConnect { ssid, passphrase } => state.network.connect(ssid, passphrase),
         Request::NetworkDisconnect => state.network.disconnect(),

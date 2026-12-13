@@ -92,6 +92,25 @@ impl Bluetooth {
         self.send(Command::Watch(on));
     }
 
+    /// Stop what a picker asked for, because the page that opened it is gone.
+    ///
+    /// The shell says `bluetooth.scan enabled=false` when its picker closes,
+    /// and that is the only thing that ends a scan. A page that crashes,
+    /// reloads or is restarted never gets to say anything, so without this the
+    /// worker keeps `watching` set: discovery — the radio transmitting — runs
+    /// on for a picker that is not on screen, which is the battery cost the
+    /// header of this file exists to prevent, and every property BlueZ emits
+    /// is answered with a fresh reading of the tree for nobody. The page that
+    /// comes back starts with no picker open, so nothing else would ever send
+    /// the stop.
+    ///
+    /// Safe when no picker was open: a worker nobody started is not started
+    /// for this, and one already stopped asks BlueZ for the state it is
+    /// already in — `set_discovery` returns before the bus is touched.
+    pub fn forget_picker(&mut self) {
+        self.watch(false);
+    }
+
     /// Switch the adapter on or off; `None` toggles.
     pub fn power(&mut self, enabled: Option<bool>) {
         self.send(Command::Power(enabled));
@@ -2452,6 +2471,35 @@ mod tests {
             fake.state.starts.load(Ordering::Relaxed),
             3,
             "the reopen after the adapter came back must scan"
+        );
+    }
+
+    /// A page that dies never sends the stop, so the compositor has to send it
+    /// for them.
+    ///
+    /// `forget_picker` is the compositor's half of what `bluetooth.scan
+    /// enabled=false` is: the worker hears exactly the command the picker's
+    /// own close would have delivered. And a session that never opened a
+    /// picker must not stand a bus connection up to have nothing stopped.
+    #[test]
+    fn forgetting_a_picker_sends_the_stop_without_starting_a_worker() {
+        let (commands, inbox) = mpsc::channel();
+        let mut running = Bluetooth {
+            worker: Some(commands),
+            events: None,
+            watching: true,
+        };
+        running.forget_picker();
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Watch(false))),
+            "the worker must be told to stop the scan it is running"
+        );
+
+        let mut never_started = Bluetooth::default();
+        never_started.forget_picker();
+        assert!(
+            never_started.worker.is_none(),
+            "a scan nobody started must not be what stands a worker up"
         );
     }
 }

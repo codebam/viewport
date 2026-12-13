@@ -655,6 +655,13 @@ impl ViewportState {
         // answers it gave have to go with it: nothing else re-resolves a window
         // whose identity changes while it is down. See `forget_capture_answers`.
         self.forget_capture_answers();
+        // And so does any picker it had open: the shell stops discovery when a
+        // picker closes, and a page being restarted never gets to say so — the
+        // reloaded page starts with no picker and nothing would ever send the
+        // stop. See `Bluetooth::forget_picker`.
+        if self.shells[page].desktop {
+            self.bluetooth.forget_picker();
+        }
         if !reason.is_recoverable() {
             tracing::warn!("not restarting shell {page}: {reason}");
             return;
