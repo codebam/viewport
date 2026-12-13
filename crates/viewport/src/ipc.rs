@@ -71,6 +71,27 @@ const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
 /// with it before its five seconds were up.
 const HARD_BACKLOG: usize = 64 << 20;
 
+/// The most control-socket connections that may be registered at once.
+///
+/// Nothing bounded this before: `ipc_accept` took every connection the kernel
+/// had queued, and each one costs a descriptor out of the same `RLIMIT_NOFILE`
+/// budget the Wayland clients draw from, a 1 MiB framer the moment it speaks
+/// (see [`crate::framing::MAX_PENDING`]) and up to [`HARD_BACKLOG`] of events it
+/// has not read. A same-UID process opening the socket in a loop therefore
+/// spent the compositor's descriptors — and the descriptor it ran out of was
+/// the one `accept(2)` needs for the Wayland socket, so the session stopped
+/// taking clients of any kind.
+///
+/// Sixty-four is far past what a session holds at once: the shell is one
+/// connection for the life of the process, a subscribing script is one, and
+/// `viewport msg` is one that exits with its reply. At the cap that is 64
+/// descriptors and 64 MiB of framers — plus, per client, whatever a
+/// connection that was flooded and is reading none of it holds, which
+/// [`HARD_BACKLOG`] and [`STUCK`] already bound on their own. Sixty-four is a
+/// number the rest of the compositor can work around; the unlimited case was
+/// not.
+const MAX_CLIENTS: usize = 64;
+
 /// How many messages one read callback dispatches before giving the loop
 /// back.
 ///
@@ -519,6 +540,19 @@ impl Ipc {
         }
     }
 
+    /// Whether a connection arriving now has to be closed instead of taken.
+    ///
+    /// [`MAX_CLIENTS`] bounds everyone but the shells this compositor spawned
+    /// itself: those are the desktop, there are only ever as many as it
+    /// started, and a session whose shell cannot get back onto the socket
+    /// after a restart is a blank screen. Everyone else — a script, `viewport
+    /// msg`, a process that opened the socket in a loop — is refused once the
+    /// cap is full rather than allowed to push somebody else out; the clients
+    /// already on the socket are the ones that have been doing work.
+    fn refuses(&self, supervised: bool) -> bool {
+        !supervised && self.clients.len() >= MAX_CLIENTS
+    }
+
     /// Whether an executable read from `/proc` is one this compositor trusts
     /// by path.
     ///
@@ -839,6 +873,53 @@ impl ViewportState {
         if stream.set_nonblocking(true).is_err() {
             return;
         }
+        // A slot is a connection that is still there, not the corpse of one
+        // the write path killed and that, being silent, no read callback has
+        // noticed yet. Reaping first keeps the cap a count of live clients.
+        self.ipc.reap_clients();
+
+        // What the kernel will say about the peer, asked before anything has
+        // been decided about the connection: whether it is a shell this
+        // compositor spawned is what [`Ipc::refuses`] exempts from the cap.
+        //
+        // It is also the one client allowed to see private events by pid; a
+        // page cannot claim this because the pid comes from `SO_PEERCRED` and
+        // the match is against our own children.
+        //
+        // Through rustix rather than `UnixStream::peer_cred`, which is still
+        // unstable — and this is the same `SO_PEERCRED` either way.
+        let pid = smithay::reexports::rustix::net::sockopt::socket_peercred(&stream)
+            .ok()
+            .map(|cred| cred.pid.as_raw_nonzero().get());
+        let supervised = pid.is_some_and(|pid| {
+            self.shell_clients
+                .iter()
+                .any(|shell| shell.pid() == Some(pid))
+        });
+
+        // Past the cap the connection is closed here, before a framer, a
+        // source or a map entry exists to be held: those are exactly what the
+        // cap bounds, so admitting it first would pay the cost it exists to
+        // refuse.
+        if self.ipc.refuses(supervised) {
+            // A shell turned away is the desktop failing to come back after a
+            // restart, which is worth a line. A stranger reaching a full
+            // socket is the cap doing its job, and one line per attempt on a
+            // socket anybody may open is itself a way to fill the log.
+            if supervised {
+                tracing::warn!(
+                    "control socket is full ({} clients); refusing the shell",
+                    self.ipc.clients.len()
+                );
+            } else {
+                tracing::debug!(
+                    "control socket is full ({} clients); refusing a connection",
+                    self.ipc.clients.len()
+                );
+            }
+            return;
+        }
+
         let stream = Rc::new(stream);
         let id = self.ipc.next_client;
         self.ipc.next_client += 1;
@@ -876,30 +957,11 @@ impl ViewportState {
             }
         };
 
-        // Before the stream is handed to the source, and best-effort: a
-        // connection the kernel will not describe is an ordinary client, which
-        // is what every connection was until there were two shells to tell
-        // apart.
-        //
-        // Through rustix rather than `UnixStream::peer_cred`, which is still
-        // unstable — and this is the same `SO_PEERCRED` either way.
-        let pid = smithay::reexports::rustix::net::sockopt::socket_peercred(&*stream)
-            .ok()
-            .map(|cred| cred.pid.as_raw_nonzero().get());
-
         // The exe is read here and now, while the pid still means something:
         // a race with the peer exiting, a pid the kernel has already recycled,
         // or a `/proc` that cannot be read all leave it `None`, and `None` is
         // an ordinary untrusted client.
         let exe = pid.and_then(peer_executable);
-        // The shell this compositor spawned is the one client allowed to see
-        // private events by pid; a page cannot claim this because the pid
-        // comes from `SO_PEERCRED` and the match is against our own children.
-        let supervised = pid.is_some_and(|pid| {
-            self.shell_clients
-                .iter()
-                .any(|shell| shell.pid() == Some(pid))
-        });
         // The same-binary case is what keeps the documented `viewport msg`
         // tooling working without a token: the compositor's own CLI is a
         // second process of the same executable. It is a path check, so any
@@ -1603,6 +1665,112 @@ mod tests {
             .reply(&replacement)
             .expect("the listener still answers");
         assert_eq!(error_event(&reply).0, "view.teleport");
+    }
+
+    /// Fill the socket to [`MAX_CLIENTS`], returning the client ends.
+    ///
+    /// The connections are kept alive by the returned streams: dropping one is
+    /// how the tests below free a slot.
+    fn fill_to_the_cap(server: &mut Server) -> Vec<UnixStream> {
+        let mut held = Vec::with_capacity(MAX_CLIENTS);
+        for _ in 0..MAX_CLIENTS {
+            let (id, stream) = server.accepted();
+            assert!(
+                server.state.ipc.clients.contains_key(&id),
+                "the socket refused a connection below the cap"
+            );
+            held.push(stream);
+        }
+        assert_eq!(server.state.ipc.clients.len(), MAX_CLIENTS);
+        held
+    }
+
+    /// The socket takes `MAX_CLIENTS` connections and no more.
+    ///
+    /// Before this, `ipc_accept` took every connection the kernel had queued:
+    /// each cost a descriptor out of the budget the Wayland clients need and a
+    /// framer that grows to 1 MiB, so a same-UID process opening the socket in
+    /// a loop exhausted the compositor's descriptors and the session stopped
+    /// accepting anything at all. The connection past the cap is closed
+    /// instead, before it has been given either.
+    #[test]
+    fn the_control_socket_stops_taking_clients_at_the_cap() {
+        let mut server = Server::new("cap");
+        let mut held = fill_to_the_cap(&mut server);
+
+        // One past the cap: closed at once, not registered, and no id spent on
+        // it — the refusal happens before anything is built for the client.
+        let next_id = server.next_id();
+        let extra = server.connect();
+        // The refusal happens inside the accept callback, so the loop has to
+        // turn before the close is visible on the peer.
+        for _ in 0..4 {
+            server.pump();
+        }
+        let mut buf = [0u8; 1];
+        match (&extra).read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("the refused connection was sent {n} bytes"),
+            Err(e) => assert!(
+                !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                "the connection past the cap is still open: {e}"
+            ),
+        }
+        assert_eq!(
+            server.state.ipc.clients.len(),
+            MAX_CLIENTS,
+            "the connection past the cap is registered"
+        );
+        assert_eq!(server.next_id(), next_id, "the refused client spent an id");
+
+        // The clients already there are untouched: the cap costs the newcomer
+        // its connection and nobody else anything.
+        (&held[0])
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("an admitted client still writes");
+        let reply = server
+            .reply(&held[0])
+            .expect("an admitted client still gets an answer");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+
+        // And a slot is the connection, not the attempt: when one goes the
+        // next client is taken in its place. A cap that never released would
+        // end the session's socket for good the first time it filled.
+        drop(held.pop());
+        server.pump_until("the closed client is reaped", |state| {
+            state.ipc.clients.len() == MAX_CLIENTS - 1
+        });
+        let (_, replacement) = server.accepted();
+        (&replacement)
+            .write_all(b"{\"type\":\"view.teleport\"}\n")
+            .expect("the replacement writes");
+        let reply = server
+            .reply(&replacement)
+            .expect("the replacement is answered");
+        assert_eq!(error_event(&reply).0, "view.teleport");
+        assert_eq!(server.state.ipc.clients.len(), MAX_CLIENTS);
+    }
+
+    /// The cap is for strangers; the shell this compositor spawned is the
+    /// desktop and is always admitted.
+    ///
+    /// Without the exemption a process that filled the socket turns every
+    /// shell restart into a blank screen that never comes back — and the
+    /// exemption cannot be claimed by a stranger, because the pid it rests on
+    /// is the kernel's answer, matched against the compositor's own children.
+    #[test]
+    fn the_cap_refuses_strangers_but_not_a_shell_this_compositor_spawned() {
+        let mut server = Server::new("cap-shell");
+        let _held = fill_to_the_cap(&mut server);
+
+        assert!(
+            server.state.ipc.refuses(false),
+            "a stranger was admitted past the cap"
+        );
+        assert!(
+            !server.state.ipc.refuses(true),
+            "the shell this compositor spawned was turned away"
+        );
     }
 
     /// Malformed JSON costs the sender an error reply and nothing else: not
