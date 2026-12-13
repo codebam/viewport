@@ -1239,11 +1239,13 @@ pub struct ViewportState {
     pub pending_screenshots: Vec<crate::screenshot::PendingScreenshot>,
     /// Screenshot files written for the portal and not yet taken back.
     ///
-    /// The path is paired with when it was written, because the client on the
-    /// other end of the portal reply is the only thing that knows when it has
-    /// finished reading, and it does not say: a grace period is what stands in
-    /// for that. Reaped on the housekeeping tick; see `reap_screenshot_temps`.
-    pub screenshot_temps: Vec<(std::path::PathBuf, std::time::Instant)>,
+    /// Each entry carries when its writer finished publishing it, because the
+    /// client on the other end of the portal reply is the only thing that knows
+    /// when it has finished reading, and it does not say: a grace period is
+    /// what stands in for that, and it starts at the publish rather than at the
+    /// reservation. Reaped on the housekeeping tick; see
+    /// `capture::reap_screenshot_temps`.
+    pub(crate) screenshot_temps: capture::ScreenshotTemps,
     /// Buffers a client has destroyed whose images a renderer may still be
     /// holding.
     ///
@@ -2200,7 +2202,7 @@ impl ViewportState {
             output_management_state,
             pending_copies: Vec::new(),
             pending_screenshots: Vec::new(),
-            screenshot_temps: Vec::new(),
+            screenshot_temps: capture::ScreenshotTemps::new(),
             dead_buffers: Vec::new(),
             capture_scratch: Vec::new(),
             primary_selection_state,
