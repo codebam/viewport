@@ -19,6 +19,27 @@ use crate::views::NO_VIEW;
 /// dreams up.
 const CONFINE_RECTS_INLINE: usize = 4;
 
+/// How many add/subtract operations a confinement region may name before it is
+/// not treated as a region at all.
+///
+/// `wl_region.add` is uncapped, and this region is resolved afresh on every
+/// pointer motion while a constraint is active — so its size is work the
+/// client chooses for the compositor, once per mouse event: a hundred thousand
+/// `add` calls turn a gaming mouse's event stream into a loop that copies and
+/// scans them all, thousands of times a second. A confinement region names one
+/// rectangle per area it draws (one for the windowed game, two for a map widget
+/// beside its legend), so a region past this many is not a shape being
+/// described. Such a region falls back to the whole surface below — which is
+/// what a client that names no region at all already gets, so it grants
+/// nothing new — for the price of one rectangle per motion.
+///
+/// The check is on the region's length, which is O(1): an oversized region
+/// costs a comparison, not a walk. `CONFINE_RECTS_INLINE` is far below this
+/// bound on purpose — the bound is about how much a client can make the
+/// pointer path do, and the inline buffer is about how much a real region
+/// needs.
+const MAX_CONFINE_REGION_OPERATIONS: usize = 64;
+
 /// A confinement's rectangles, kept off the heap in the shapes regions
 /// actually have.
 ///
@@ -31,6 +52,10 @@ const CONFINE_RECTS_INLINE: usize = 4;
 /// A cache keyed by surface was the other option and needs invalidating on
 /// every region commit and constraint change from handlers this file does not
 /// own; this cannot go stale.
+///
+/// The heap side is bounded by [`MAX_CONFINE_REGION_OPERATIONS`]: no region
+/// that reaches this type is larger than that, so what a client can put here
+/// to be copied and scanned per motion has a ceiling.
 #[derive(Debug, PartialEq)]
 pub(super) struct ConfineRects {
     inline: [Rectangle<i32, Logical>; CONFINE_RECTS_INLINE],
@@ -629,7 +654,17 @@ fn resolve_constraint_activation(is_active: bool, may_capture: bool) -> (bool, b
 /// asked for a hole in its confinement got no confinement and the pointer
 /// left the surface entirely, the opposite of both the request and the safe
 /// direction above.
+///
+/// A region with more than [`MAX_CONFINE_REGION_OPERATIONS`] rectangles is
+/// the second case of that same fallback, and for the same reason: the whole
+/// surface is a superset of every region on it, so resolving to it can only
+/// confine to more than was asked — never trap the cursor outside the client's
+/// own surface, and never spend per-motion work scaling with the client's
+/// `wl_region.add` loop. See that constant.
 fn confinement_rects(rects: &[(RectangleKind, Rectangle<i32, Logical>)]) -> Option<ConfineRects> {
+    if rects.len() > MAX_CONFINE_REGION_OPERATIONS {
+        return None;
+    }
     let mut additive = ConfineRects::new();
     for (kind, rect) in rects {
         if matches!(kind, RectangleKind::Add) {
@@ -681,6 +716,40 @@ mod tests {
         // the safe direction, and the only one with an edge to snap a cursor
         // to.
         assert_eq!(rects.as_slice(), &[rect(0, 0, 100, 100)]);
+    }
+
+    /// A region sized by the client is per-motion work: this resolves the whole
+    /// of it on every event, and `wl_region.add` is uncapped. Past the bound
+    /// the region is not a shape, so it resolves to the whole surface — the
+    /// regionless answer — instead of to a hundred thousand rectangles copied
+    /// and scanned for every mouse event.
+    #[test]
+    fn an_oversized_region_falls_back_to_the_whole_surface() {
+        let rects: Vec<(RectangleKind, Rectangle<i32, Logical>)> = (0..100_000)
+            .map(|i| (RectangleKind::Add, rect(i % 1000, i / 1000, 1, 1)))
+            .collect();
+        assert_eq!(
+            confinement_rects(&rects),
+            None,
+            "an oversized region is the surface, not a per-motion memcpy"
+        );
+    }
+
+    /// The bound counts the client's whole region, not just its additions, and
+    /// it is reached exactly: everything up to it still confines to its own
+    /// rectangles, so no real region loses its shape to the cap.
+    #[test]
+    fn a_region_at_the_bound_keeps_its_shape() {
+        let mut rects: Vec<(RectangleKind, Rectangle<i32, Logical>)> = (0
+            ..MAX_CONFINE_REGION_OPERATIONS - 1)
+            .map(|i| (RectangleKind::Subtract, rect(i as i32, 0, 1, 1)))
+            .collect();
+        rects.push((RectangleKind::Add, rect(0, 0, 100, 100)));
+        let resolved = confinement_rects(&rects).expect("at the bound, still a region");
+        assert_eq!(resolved.as_slice(), &[rect(0, 0, 100, 100)]);
+        // One operation more than the bound is one too many.
+        rects.push((RectangleKind::Subtract, rect(0, 0, 1, 1)));
+        assert_eq!(confinement_rects(&rects), None);
     }
 
     #[test]
