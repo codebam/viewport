@@ -605,7 +605,9 @@
           buildInputs = with pkgs; [ gtk4 webkitgtk_6_0 ];
           # `main.rs` embeds the fallback page at compile time
           # (`include_str!("../../../data/fallback.html")`), so it must be in
-          # this crate's source tree or the build cannot find it.
+          # this crate's source tree — the crate-only source overlay would
+          # otherwise not contain it and the packaged build fails where a
+          # checkout build passes, so the build cannot find it.
           extraSrcFiles = [ ./data/fallback.html ];
         };
 

@@ -196,23 +196,30 @@ jobs:
             scripts/integration.sh target/debug/viewport
           '
 
-      # The packaged compositor, which none of the above builds: `cargo` here
+      # The packaged compositors, which none of the above builds: `cargo` here
       # produces a debug binary out of the workspace, and says nothing about
-      # whether the derivation that ships it still works — the wrapper, the
-      # data files, the portal declaration, and the second binary the
-      # out-of-process shell needs beside it.
+      # whether the derivations that ship them still work — the wrappers, the
+      # data files, the portal declaration, and the shell binaries the
+      # out-of-process shells need beside each compositor.
       #
-      # `.#chromium` because it is the default package — what `nix run` on
-      # this flake gives, and the one a system that names no backend
-      # installs. The other engines are names to ask for and are not built
-      # here; the `wpe` build is a WebKit compile and belongs on a machine
-      # that has one.
+      # All three out-of-process backends, not just `.#chromium` (the default
+      # package — what `nix run` on this flake gives, and the one a system
+      # that names no backend installs): each names a different shell binary
+      # and wrapper flags, so a derivation broken only for one backend (the
+      # gtk shell's embedded fallback page missing its source overlay file
+      # is how this was found) stayed green for as long as only the default
+      # was built. All three are prebuilt-engine closures, so building them
+      # costs downloads, not a WebKit compile; the `wpe` build and the
+      # embedded `.#cef` compositor are the exceptions — the former is a
+      # WebKit compile and belongs on a machine that has one, and the
+      # latter's engine shell (`viewport-shell-cef`) is already built by the
+      # `excluded-crates` job.
       #
-      # Its own tests stay off — buildRustPackage would run them inside the nix
-      # sandbox, which has neither a GPU nor a socket, and the steps above have
-      # already run the suite outside it.
-      - name: Build the packaged compositor
-        run: nix build --print-build-logs .#chromium
+      # Their own tests stay off — buildRustPackage would run them inside the
+      # nix sandbox, which has neither a GPU nor a socket, and the steps above
+      # have already run the suite outside it.
+      - name: Build the packaged compositors
+        run: nix build --print-build-logs .#chromium .#webkitgtk .#servoshell
 
   # The two crates the root manifest excludes, `viewport-shell-cef` and
   # `viewport-shell-servo`, are outside the `cargo deny check` in `rust`
