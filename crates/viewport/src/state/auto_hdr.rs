@@ -122,6 +122,57 @@ fn auto_hdr_plan(
     AutoHdrPlan { release, engage }
 }
 
+/// What one turn did, so the caller can log it and a test can read it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AutoHdrApplied {
+    /// `(output, why)` for a screen this turn failed to give back.
+    release_failed: Vec<(String, String)>,
+    /// `(output, view)` switched into HDR for the first time this turn.
+    engaged: Vec<(String, u32)>,
+    /// `(output, view, why)` for a screen the switch refused.
+    engage_failed: Vec<(String, u32, String)>,
+}
+
+/// Carry out a decided turn.
+///
+/// The switch is handed in rather than called here so the loop that acts on a
+/// plan runs in the tests against a recorder: the decision table says what a
+/// turn decides, and this says that a decided release or engage reaches the
+/// switch, in that order, and that only a switch that succeeded changes the
+/// record of what this code switched.
+fn apply_auto_hdr_plan(
+    plan: AutoHdrPlan,
+    tracked: &mut std::collections::HashMap<String, u32>,
+    mut switch: impl FnMut(&str, bool) -> anyhow::Result<()>,
+) -> AutoHdrApplied {
+    let mut applied = AutoHdrApplied::default();
+    // Put back the screens this code switched, now that nothing asks for them
+    // any more.
+    for name in plan.release {
+        match switch(&name, false) {
+            Ok(()) => {
+                tracked.remove(&name);
+            }
+            // The entry stays, so the next turn retries restoring SDR instead
+            // of leaving the panel stuck in HDR with nothing tracking it.
+            Err(e) => applied.release_failed.push((name, format!("{e:#}"))),
+        }
+    }
+    // And switch on the ones that do ask.
+    for (name, id) in plan.engage {
+        match switch(&name, true) {
+            Ok(()) => {
+                tracked.insert(name.clone(), id);
+                applied.engaged.push((name, id));
+            }
+            // Nothing is recorded for a screen this code did not switch, so the
+            // next turn asks again.
+            Err(e) => applied.engage_failed.push((name, id, format!("{e:#}"))),
+        }
+    }
+    applied
+}
+
 impl ViewportState {
     /// Recompute which outputs should be in HDR for a fullscreen window.
     ///
@@ -201,41 +252,36 @@ impl ViewportState {
             self.hdr_enabled(name)
         });
 
-        // Put back the screens this code switched, now that nothing asks for
-        // them any more.
-        for name in plan.release {
-            match self.set_hdr(&name, false) {
-                Ok(()) => {
-                    self.auto_hdr.remove(&name);
-                }
-                Err(e) => {
-                    // Keep the tracking entry on failure so the next sync
-                    // retries restoring SDR instead of leaving the panel stuck
-                    // in HDR indefinitely.
-                    tracing::warn!("{name}: could not leave HDR: {e:#}");
-                }
+        // The turn itself — both switches and what the record keeps — is
+        // `apply_auto_hdr_plan`, which the tests drive against a recorder; this
+        // loop gathers the facts and says out loud what happened.
+        let mut tracked = self.auto_hdr.clone();
+        let applied = apply_auto_hdr_plan(plan, &mut tracked, |name, enabled| {
+            self.set_hdr(name, enabled)
+        });
+        self.auto_hdr = tracked;
+
+        for (name, why) in applied.release_failed {
+            tracing::warn!("{name}: could not leave HDR: {why}");
+        }
+
+        // A screen already in HDR was put there by somebody else, so it is left
+        // alone and stays in HDR after the window goes — which is what "only
+        // undo what we did" means.
+        for (name, id) in applied.engaged {
+            tracing::info!(
+                "{name}: HDR for fullscreen view {id} (render.cm_auto_hdr {})",
+                self.cm_auto_hdr
+            );
+            if self.cm_auto_hdr == 2 {
+                tracing::info!(
+                    "render.cm_auto_hdr 2 asks for the display's EDID primaries; HDR here is BT.2020"
+                );
             }
         }
 
-        // And switch on the ones that do ask. A screen already in HDR was put
-        // there by somebody else, so it is left alone and stays in HDR after
-        // the window goes — which is what "only undo what we did" means.
-        for (name, id) in plan.engage {
-            match self.set_hdr(&name, true) {
-                Ok(()) => {
-                    tracing::info!(
-                        "{name}: HDR for fullscreen view {id} (render.cm_auto_hdr {})",
-                        self.cm_auto_hdr
-                    );
-                    if self.cm_auto_hdr == 2 {
-                        tracing::info!(
-                            "render.cm_auto_hdr 2 asks for the display's EDID primaries; HDR here is BT.2020"
-                        );
-                    }
-                    self.auto_hdr.insert(name, id);
-                }
-                Err(e) => tracing::warn!("{name}: could not switch to HDR for view {id}: {e:#}"),
-            }
+        for (name, id, why) in applied.engage_failed {
+            tracing::warn!("{name}: could not switch to HDR for view {id}: {why}");
         }
     }
 
@@ -490,10 +536,13 @@ mod tests {
         assert!(plan.release.is_empty());
     }
 
-    /// The truth table above is only worth its lines if the loop runs it. The
-    /// switch itself cannot be made here — it needs a card and a panel — so the
-    /// shape of the one function that makes it is checked against the source,
-    /// as the frame-barrier and output-power guards do.
+    /// The truth table above is only worth its lines if the loop runs it. What
+    /// a turn does with a plan is pinned behaviourally below; `sync_auto_hdr`
+    /// itself cannot be driven here — every switch needs a card and a panel,
+    /// and the gather needs the drm backend's `udev` — so the loop is checked
+    /// for the one thing no test can see: that it takes its decision from the
+    /// helper and hands the plan to the function the tests pin, instead of
+    /// holding a second copy of the loops.
     #[test]
     fn the_decision_tested_here_is_the_one_sync_auto_hdr_makes() {
         let source = include_str!("auto_hdr.rs");
@@ -518,6 +567,101 @@ mod tests {
             !body.contains("wants_fullscreen() &&"),
             "the fullscreen test belongs to the helper, not to a second copy in the loop"
         );
+        assert!(
+            body.contains("apply_auto_hdr_plan(plan"),
+            "the plan has to be carried out by the function the tests drive"
+        );
+        assert!(
+            !body.contains("plan.engage") && !body.contains("plan.release"),
+            "the switch loops belong to the helper, so there is one copy of them"
+        );
+    }
+
+    #[test]
+    fn a_decided_turn_switches_the_screens_it_decided_on() {
+        // The plan the table above produces for a window that moved screens.
+        let plan = auto_hdr_plan(
+            true,
+            [claiming(7, "DP-2")],
+            &tracked(&[("DP-1", 7)]),
+            |name| name == "DP-1",
+        );
+        let mut calls = Vec::new();
+        let mut recorded = tracked(&[("DP-1", 7)]);
+        let applied = apply_auto_hdr_plan(plan, &mut recorded, |name: &str, enabled: bool| {
+            calls.push((name.to_owned(), enabled));
+            Ok(())
+        });
+
+        assert_eq!(
+            calls,
+            vec![("DP-1".to_owned(), false), ("DP-2".to_owned(), true)],
+            "the screen given back goes first, and both decisions reach the switch"
+        );
+        assert_eq!(
+            recorded,
+            tracked(&[("DP-2", 7)]),
+            "the record follows what this code switched"
+        );
+        assert_eq!(applied.engaged, vec![("DP-2".to_owned(), 7)]);
+        assert!(applied.release_failed.is_empty() && applied.engage_failed.is_empty());
+    }
+
+    #[test]
+    fn a_switch_that_fails_keeps_the_record_and_is_reported() {
+        // Giving a screen back failed: the entry has to stay, or the next turn
+        // never retries and the panel stays in HDR.
+        let plan = auto_hdr_plan(false, [], &tracked(&[("DP-1", 7)]), |_| false);
+        let mut recorded = tracked(&[("DP-1", 7)]);
+        let applied = apply_auto_hdr_plan(plan, &mut recorded, |_: &str, _: bool| {
+            anyhow::bail!("the connector refused")
+        });
+        assert_eq!(
+            recorded,
+            tracked(&[("DP-1", 7)]),
+            "a screen still to be given back stays ours"
+        );
+        assert_eq!(applied.release_failed.len(), 1);
+        assert_eq!(applied.release_failed[0].0, "DP-1");
+        assert!(
+            applied.release_failed[0]
+                .1
+                .contains("the connector refused"),
+            "the reason is carried for the log: {:?}",
+            applied.release_failed[0].1
+        );
+
+        // And switching one on failed: nothing is recorded, so the next turn
+        // tries again instead of believing the screen is already in HDR.
+        let plan = auto_hdr_plan(true, [claiming(7, "DP-1")], &tracked(&[]), |_| false);
+        let mut recorded = tracked(&[]);
+        let applied = apply_auto_hdr_plan(plan, &mut recorded, |_: &str, _: bool| {
+            anyhow::bail!("the connector refused")
+        });
+        assert!(
+            recorded.is_empty(),
+            "a screen this code did not switch is not ours to give back"
+        );
+        assert!(applied.engaged.is_empty());
+        assert_eq!(applied.engage_failed.len(), 1);
+        assert_eq!(applied.engage_failed[0].0, "DP-1");
+        assert_eq!(applied.engage_failed[0].1, 7);
+    }
+
+    #[test]
+    fn a_turn_with_nothing_to_do_switches_nothing() {
+        let plan = auto_hdr_plan(true, [], &tracked(&[]), |_| false);
+        let mut recorded = tracked(&[]);
+        let mut calls = 0;
+        let applied = apply_auto_hdr_plan(plan, &mut recorded, |_: &str, _: bool| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(
+            calls, 0,
+            "a plan that decided nothing must touch no connector"
+        );
+        assert_eq!(applied, AutoHdrApplied::default());
     }
 
     /// The switch belongs to the turn *before* the frame it changes.
