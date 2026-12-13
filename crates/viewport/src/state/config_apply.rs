@@ -322,31 +322,38 @@ impl ViewportState {
             // request (no spacing at all), so values are forwarded as-is
             // rather than skipped for being small.
             //
-            // Negative is not a size. The runtime message that carries the
-            // same setting refuses one (`config.gaps` in apply.rs), and a
-            // reload that slipped one past here would forward it unchecked to
-            // the shell — so the same refusal happens at the door, naming the
-            // key, with that field keeping whatever it had.
+            // Negative is not a size, and neither is a gap wider than the
+            // layout bound outputs and frames are held to — `1 << 20`, the
+            // same ceiling the runtime message carries (`config.gaps` in
+            // apply.rs) enforces as `0..=1 << 20`. A file value past the
+            // ceiling would otherwise go live, be drawn, and then be refused
+            // the moment the settings panel commits it back, turning Save
+            // off panel-wide — so the same refusal happens at the door,
+            // naming the key, with that field keeping whatever it had.
             let prior = self.config.gaps.clone().unwrap_or_default();
             let mut gaps = viewport_ipc::event::Gaps {
                 inner: file.gaps.inner,
                 outer: file.gaps.outer,
                 smart: file.gaps.smart,
             };
-            if let Some(v) = gaps.inner.filter(|&v| v < 0) {
-                tracing::warn!("config.gaps.inner {v} is negative; keeping the current value");
+            if let Some(v) = gaps.inner.filter(|&v| !(0..=1 << 20).contains(&v)) {
+                tracing::warn!(
+                    "config.gaps.inner {v} is outside 0..=1048576; keeping the current value"
+                );
                 gaps.inner = prior.inner;
             }
-            if let Some(v) = gaps.outer.filter(|&v| v < 0) {
-                tracing::warn!("config.gaps.outer {v} is negative; keeping the current value");
+            if let Some(v) = gaps.outer.filter(|&v| !(0..=1 << 20).contains(&v)) {
+                tracing::warn!(
+                    "config.gaps.outer {v} is outside 0..=1048576; keeping the current value"
+                );
                 gaps.outer = prior.outer;
             }
             self.config.gaps = Some(gaps);
         }
         if file.border != crate::config::BorderConfig::default() {
-            // Checked for the same reason the gaps are: a negative radius or
-            // width is refused by the runtime message, so it is refused here
-            // too, and the field it named keeps what it had.
+            // Checked for the same reason the gaps are: a radius or width
+            // outside `0..=1 << 20` is refused by the runtime message, so it
+            // is refused here too, and the field it named keeps what it had.
             let prior = self.config.border.clone().unwrap_or_default();
             let mut border = viewport_ipc::event::Border {
                 radius: file.border.radius,
@@ -354,12 +361,16 @@ impl ViewportState {
                 smart: file.border.smart,
                 animated: file.border.animated,
             };
-            if let Some(v) = border.radius.filter(|&v| v < 0) {
-                tracing::warn!("config.border.radius {v} is negative; keeping the current value");
+            if let Some(v) = border.radius.filter(|&v| !(0..=1 << 20).contains(&v)) {
+                tracing::warn!(
+                    "config.border.radius {v} is outside 0..=1048576; keeping the current value"
+                );
                 border.radius = prior.radius;
             }
-            if let Some(v) = border.width.filter(|&v| v < 0) {
-                tracing::warn!("config.border.width {v} is negative; keeping the current value");
+            if let Some(v) = border.width.filter(|&v| !(0..=1 << 20).contains(&v)) {
+                tracing::warn!(
+                    "config.border.width {v} is outside 0..=1048576; keeping the current value"
+                );
                 border.width = prior.width;
             }
             self.config.border = Some(border);
@@ -1290,12 +1301,26 @@ impl ViewportState {
                 outer: rule.gaps.outer,
                 smart: rule.gaps.smart,
             };
-            if gaps.inner.is_some_and(|value| value < 0) {
-                tracing::warn!("workspace {workspace}: gaps.inner is negative; ignoring it");
+            // Outside `0..=1 << 20` is not a size the runtime carries
+            // either — `convert_workspace_rules` is shared with
+            // `config.workspaces`, which is validated the same way the file
+            // is — so one bad gap degrades to the global inheritance.
+            if gaps
+                .inner
+                .is_some_and(|value| !(0..=1 << 20).contains(&value))
+            {
+                tracing::warn!(
+                    "workspace {workspace}: gaps.inner is outside 0..=1048576; ignoring it"
+                );
                 gaps.inner = None;
             }
-            if gaps.outer.is_some_and(|value| value < 0) {
-                tracing::warn!("workspace {workspace}: gaps.outer is negative; ignoring it");
+            if gaps
+                .outer
+                .is_some_and(|value| !(0..=1 << 20).contains(&value))
+            {
+                tracing::warn!(
+                    "workspace {workspace}: gaps.outer is outside 0..=1048576; ignoring it"
+                );
                 gaps.outer = None;
             }
             let gaps = (gaps != viewport_ipc::event::Gaps::default()).then_some(gaps);
