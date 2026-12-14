@@ -1416,6 +1416,20 @@ mod tests {
             !arm.contains("self.frame_interval()"),
             "arming must not re-pace the deadline it was handed with the desk-wide period"
         );
+        // The deadline the frame carries is the theme's, not this call's to
+        // invent — but whether it was accepted is this timer's answer to
+        // surface, not discard. `arm` false means neither the timerfd nor
+        // its calloop fallback took the deadline, and a spinner frozen on
+        // that should say so in the log rather than stop silently, the way
+        // the frame-clock and barrier arms keep the answer in their flags.
+        assert!(
+            arm.contains("if !self.cursor_frame_timer.arm(&self.loop_handle, next)"),
+            "a refused cursor-frame deadline must be surfaced, not discarded"
+        );
+        assert!(
+            arm.contains("tracing::warn!"),
+            "a refused cursor-frame deadline must be logged, not silently dropped"
+        );
 
         let start = state
             .find("fn cursor_frame_tick(")
