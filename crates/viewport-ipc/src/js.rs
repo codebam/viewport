@@ -59,6 +59,16 @@ fn is_local_shell_url(url: &str) -> bool {
     if url.is_empty() {
         return false;
     }
+    if url.contains('\\') {
+        // Browsers treat `\` as `/` for the special schemes (`file:`,
+        // `http:`, `https:`), so a classifier that only splits on `/` can
+        // disagree with the engine about where the authority ends —
+        // `file:///\\host/share` reads as an empty authority here and as a
+        // UNC-style host once normalised. A legitimate shell URL never
+        // carries a raw backslash (`file_url` percent-encodes one), so
+        // refuse the character outright rather than chase every spelling.
+        return false;
+    }
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };
@@ -67,16 +77,23 @@ fn is_local_shell_url(url: &str) -> bool {
             // `file:///path` and `file:/path` are local. A `file://host/path`
             // with a real host is a UNC-style remote path on some platforms,
             // so only an empty or loopback authority is allowed.
-            let rest = rest.strip_prefix("//").unwrap_or(rest);
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() {
-                // `file:///path` leaves one leading slash; `file:////host/share`
-                // leaves two, which is a UNC path on the platforms that have
-                // them. An empty authority must not be used to smuggle that
-                // form past the host check.
-                return !rest.starts_with("//");
+            if let Some(after_slashes) = rest.strip_prefix("//") {
+                let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() {
+                    // `file:///path` leaves one leading slash; `file:////host/share`
+                    // leaves two, which is a UNC path on the platforms that have
+                    // them. An empty authority must not be used to smuggle that
+                    // form past the host check.
+                    return !after_slashes.starts_with("//");
+                }
+                authority_is_loopback(authority)
+            } else {
+                // Without `//` there is no authority: what follows the colon
+                // is a path, so `file:localhost` names a path, not a loopback
+                // host, and must not pass as one. Only the absolute
+                // single-slash form (`file:/path`) is a local shell URL.
+                rest.starts_with('/')
             }
-            authority_is_loopback(authority)
         }
         "http" | "https" => {
             // `http:/foo` is not a URL a browser will load; refusing it here
@@ -118,7 +135,21 @@ fn loopback_host(host: &str) -> bool {
 }
 
 fn valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    // Digits only, and in range: a port above 65535 is not a port any
+    // browser will load, so `http://localhost:99999/` is not a loopback
+    // origin either. Accumulate with an early exit so an arbitrarily long
+    // digit string cannot overflow the accumulator.
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let mut value: u32 = 0;
+    for byte in port.bytes() {
+        value = value * 10 + u32::from(byte - b'0');
+        if value > 65535 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Quote a string as a JavaScript literal.
@@ -203,7 +234,18 @@ pub const BRIDGE_SHIM: &str = r#"
      * authors can call postMessage({...}) without stringifying by hand
      * (src/web.c:63). Preserve that. */
     postMessage(message) {
-      send(typeof message === 'string' ? message : JSON.stringify(message));
+      var serialized = typeof message === 'string'
+        ? message
+        : JSON.stringify(message);
+      /* `JSON.stringify` of `undefined` (or a function or symbol) is
+       * `undefined`, not a string. Forwarding that would hand a non-string
+       * to a sender that treats its argument as one — the bridge script's
+       * batching calls `indexOf` on it and throws. Native WebKit drops a
+       * value with no JSON form the same way, so drop it here. */
+      if (typeof serialized !== 'string') {
+        return;
+      }
+      send(serialized);
     },
   };
   window.webkit = window.webkit || {};
@@ -358,6 +400,12 @@ pub fn bridge_script(token: &str, vars: &str, post: &str, tail: &str) -> String 
   }}
 
   window.__viewport_send = function (message) {{
+    /* The sender's contract is a string: `BRIDGE_SHIM` only ever passes one,
+       but a direct call with `undefined`, `null` or a number must be a drop,
+       not a `TypeError` from the `indexOf` below. */
+    if (typeof message !== 'string') {{
+      return;
+    }}
     /* Nothing the shell sends carries a newline — every message is
        `JSON.stringify` output, which escapes them — but one that did would
        corrupt the message after it rather than itself, which is the hardest
@@ -451,6 +499,13 @@ mod tests {
     }
 
     #[test]
+    fn the_shim_drops_a_message_with_no_string_form() {
+        // `JSON.stringify(undefined)` is `undefined`, not a string: forwarding
+        // it would hand `undefined` to a sender that calls `indexOf` on it.
+        assert!(BRIDGE_SHIM.contains("typeof serialized !== 'string'"));
+    }
+
+    #[test]
     fn the_shim_returns_before_installing_anything_in_a_subframe() {
         // The whole security property of the shim: an iframe gets no bridge.
         assert!(BRIDGE_SHIM.contains("window.top !== window"));
@@ -467,13 +522,43 @@ mod tests {
     fn file_and_loopback_origins_are_local() {
         for url in [
             "file:///usr/share/viewport/shell/index.html",
+            "file:/usr/share/viewport/shell/index.html",
+            "file://localhost/usr/share/viewport/shell/index.html",
             "http://localhost:3000/",
             "https://localhost/",
             "http://127.0.0.1:8080/shell",
             "http://[::1]:3000",
             "https://[::1]",
+            "http://localhost:65535/",
+            "https://[::1]:65535",
         ] {
             assert!(is_local_shell_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn backslash_unc_schemeless_file_and_out_of_range_port_origins_are_not_local() {
+        // Browsers treat `\` as `/` for special schemes, so a classifier that
+        // only splits on `/` sees a different authority than the engine will
+        // load. `file:localhost` likewise has no `//`, so what follows the
+        // colon is a path, not an authority to pattern-match as loopback.
+        for url in [
+            r"file:///\\evil.example/share",
+            r"file://\evil.example/share",
+            r"file:/\evil.example/share",
+            r"file:\\evil.example\share",
+            r"http://localhost\@evil.example/",
+            "file:localhost",
+            "file:localhost/usr/share/viewport/shell/index.html",
+            "file:127.0.0.1/usr/share/viewport/shell/index.html",
+            "http://localhost:65536/",
+            "http://localhost:99999/",
+            "http://127.0.0.1:70000/shell",
+            "https://[::1]:65536/",
+            "file://localhost:65536/usr/share/viewport/shell/index.html",
+            "http://localhost:99999999999999999999/",
+        ] {
+            assert!(!is_local_shell_url(url), "{url}");
         }
     }
 
@@ -584,6 +669,18 @@ mod tests {
             script.contains("window.addEventListener('beforeunload', flush)"),
             "{script}"
         );
+    }
+
+    #[test]
+    fn the_bridge_script_sender_rejects_non_strings_before_indexing() {
+        // A direct `__viewport_send(undefined)` must be a drop, not the
+        // `TypeError` from calling `indexOf` on a non-string.
+        let script = bridge_script("t", "", "", "");
+        let guard = script
+            .find("typeof message !== 'string'")
+            .expect("the sender type guard");
+        let index_of = script.find("message.indexOf(").expect("the newline check");
+        assert!(guard < index_of, "{script}");
     }
 
     #[test]
