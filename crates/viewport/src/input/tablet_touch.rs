@@ -242,7 +242,12 @@ impl ViewportState {
     /// mouse, which reports how far it moved and whose cursor is at a real
     /// place whatever the screen is doing with the picture. See
     /// `ViewportState::glass_to_content`.
-    pub(super) fn touch_position<
+    ///
+    /// `pub(crate)`, not `pub(super)`: input capture reads an absolute pointer
+    /// on this same glass (`intercept_input_capture`), so the one mapping has
+    /// to be reachable from `crate::input_capture` too rather than copied
+    /// there.
+    pub(crate) fn touch_position<
         E: smithay::backend::input::AbsolutePositionEvent<I>,
         I: InputBackend,
     >(
