@@ -1499,7 +1499,11 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
     // machine that has two — a dongle beside a built-in radio — and a
     // picker offering both would be asking a question about hardware
     // rather than about the headset somebody wants to use.
-    let Some((_, interfaces)) = first_adapter(objects.iter()) else {
+    // The adapter the header above describes, by its object path — the
+    // one the devices below belong to. A device found on a second radio
+    // is not drawn under a header that says that radio is off and not
+    // looking: it was never found by the scan this snapshot describes.
+    let Some((adapter_path, interfaces)) = first_adapter(objects.iter()) else {
         return snapshot;
     };
     let Some(adapter) = interfaces.get("org.bluez.Adapter1") else {
@@ -1514,6 +1518,14 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
         let Some(device) = interfaces.get("org.bluez.Device1") else {
             continue;
         };
+        // This adapter's devices only. A device that does not name its
+        // adapter is kept: it is left to the first adapter, which is
+        // where the picker is looking anyway — the same rule `find_device`
+        // applies when an action looks one up.
+        let parent = device.get("Adapter").and_then(object_path);
+        if parent.as_ref().is_some_and(|parent| parent != adapter_path) {
+            continue;
+        }
         let address = text(device, "Address");
         if address.is_empty() {
             continue;
@@ -1816,6 +1828,30 @@ mod tests {
         )
     }
 
+    /// One `Device1` row that names the adapter it was found on, as BlueZ
+    /// carries it on every device: the property that scopes a snapshot —
+    /// and the property `forget` routes by.
+    fn listed_on(
+        address: &str,
+        alias: &str,
+        paired: bool,
+        connected: bool,
+        adapter: &str,
+    ) -> Interfaces {
+        let mut interfaces = listed(address, alias, paired, connected);
+        let device = interfaces
+            .get_mut("org.bluez.Device1")
+            .expect("a device interface");
+        device.insert(
+            "Adapter".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(
+                zbus::ObjectPath::from_str_unchecked(adapter),
+            ))
+            .expect("an object-path variant"),
+        );
+        interfaces
+    }
+
     /// One `Adapter1` as the tree carries it: its name, its power, and whether
     /// a scan is running.
     fn adapter_row(alias: &str, powered: bool, discovering: bool) -> Interfaces {
@@ -1912,6 +1948,53 @@ mod tests {
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
             }]
         );
+    }
+
+    /// The snapshot describes one adapter, so it lists that adapter's
+    /// devices: the header above the rows is the described adapter's
+    /// powered/discovering state, and a device found on a second radio —
+    /// a dongle beside the built-in — drawn under it reads as found by a
+    /// scan that never saw it, paired and connected on a radio the
+    /// header says is off and not looking. A device that does not name
+    /// its adapter is kept, which is the same leave-it-to-the-first rule
+    /// `find_device` applies when an action looks one up.
+    #[test]
+    fn only_the_described_adapters_devices_are_listed() {
+        let objects: Objects = HashMap::from([
+            (path("/org/bluez/hci0"), adapter_row("hci0", true, true)),
+            (path("/org/bluez/hci1"), adapter_row("dongle", false, false)),
+            (
+                path("/org/bluez/hci0/dev_on_first"),
+                listed_on(
+                    "11:11:11:11:11:11",
+                    "first",
+                    true,
+                    false,
+                    "/org/bluez/hci0",
+                ),
+            ),
+            (
+                path("/org/bluez/hci1/dev_on_second"),
+                listed_on(
+                    "22:22:22:22:22:22",
+                    "second",
+                    true,
+                    true,
+                    "/org/bluez/hci1",
+                ),
+            ),
+            (
+                path("/org/bluez/hci0/dev_unparented"),
+                listed("33:33:33:33:33:33", "unparented", false, false),
+            ),
+        ]);
+        let snapshot = assemble(Some(&objects), None);
+        // The header is still the first adapter's, in both its words.
+        assert_eq!(snapshot.adapter, "hci0");
+        assert!(snapshot.powered);
+        assert!(snapshot.discovering);
+        let names: Vec<&str> = snapshot.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["first", "unparented"]);
     }
 
     /// A bus that did not answer is still a snapshot a picker can draw: no
