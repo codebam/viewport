@@ -49,18 +49,11 @@ pub mod sync {
     /// is `zbus::Connection` underneath, which is what makes an async call
     /// possible when one is wanted. It is a type alias rather than a newtype so
     /// that `object_server`, `fdo` helpers and a served interface's
-    /// `emitter.connection()` all take it without conversion; the constructors
-    /// the blocking API had on it are the free functions below, because an
-    /// inherent async `session` cannot be shadowed from outside the crate.
+    /// `emitter.connection()` all take it without conversion; connections
+    /// are built with [`connection::Builder`], which is also where a
+    /// `method_timeout` is set — a bare connection whose calls can run
+    /// forever is not offered here, because every worker needs the bound.
     pub type Connection = zbus::Connection;
-
-    /// The system bus, synchronously — `zbus::blocking::Connection::system`.
-    ///
-    /// The session bus needs a builder here (every user serves something or
-    /// sets a timeout on it), so it has no free function of its own.
-    pub fn system() -> zbus::Result<zbus::Connection> {
-        block_on(zbus::Connection::system())
-    }
 
     /// Run a future to completion on this thread, for a connection that lives
     /// on it.

@@ -26,6 +26,7 @@ use crate::dbus::sync::ObjectServerExt as _;
 // `viewport msg` with no picker open at all — is still acted on, and reports
 // itself in the snapshot that follows it.
 
+use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use viewport_ipc::event::{BluetoothDevice, BluetoothSnapshot};
+
+/// How long the worker waits for one short bus exchange before giving up.
+///
+/// The blocking zbus calls take no deadline of their own, so a wedged
+/// bluetoothd parked this sole worker thread for the session: the
+/// picker-close stop queued behind whatever call had hung, power and device
+/// commands queued behind that, and discovery kept transmitting unseen —
+/// the failure network.rs already prevented for NetworkManager. Four
+/// seconds is the same order as that worker's and long enough for an honest
+/// bus. `Pair` and `Connect` are not under this bound: they exchange keys
+/// and open profiles, and legitimately take longer than a read, so they
+/// get [`LONG_CALL_TIMEOUT`] instead — bounded, never unbounded.
+const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long any single call on the connection may run, as zbus enforces it.
+///
+/// What collects a thread [`crate::dbus_util::with_deadline`] walked away
+/// from: the worker gives up at [`BUS_TIMEOUT`], but the thread handed the
+/// proxy keeps trying until zbus gives up. Without this bound a daemon that
+/// wedges accumulates one abandoned thread per read. It is also the whole
+/// bound on `Pair` and `Connect`, which hold no worker deadline — so
+/// fifteen seconds is generous next to an honest pairing and still a real
+/// deadline against a wedged one.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long the worker waits for a pairing or a connect before giving up.
+///
+/// Longer than [`BUS_TIMEOUT`] because `Pair` and `Connect` are not reads:
+/// they wait on the device answering, on key exchange, on BlueZ opening
+/// profiles. Still far short of unbounded — a daemon that never answers
+/// must not park the worker, with the picker-close stop queuing behind it,
+/// forever. The connection's [`CALL_TIMEOUT`] is the backstop that ends the
+/// abandoned thread afterwards.
+const LONG_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The bus name, and the two well-known objects under it.
 const BLUEZ: &str = "org.bluez";
@@ -675,14 +710,33 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
     let spawned = std::thread::Builder::new()
         .name("bluetooth".to_owned())
         .spawn(move || {
-            let connection = match crate::dbus::sync::system() {
-                Ok(connection) => connection,
-                Err(e) => {
-                    tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
-                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                    return;
-                }
-            };
+            // Under a deadline like everything else here. A daemon that
+            // accepts the socket and never answers `Hello` would otherwise
+            // leave this thread stuck before it reached its first command,
+            // with nothing in the log to say so. `method_timeout` is the
+            // other half: it bounds every call made afterwards, so a thread
+            // abandoned by the deadline below ends by itself instead of
+            // leaking one per wedged read.
+            let connection =
+                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-connect", || {
+                    crate::dbus::sync::connection::Builder::system()
+                        .method_timeout(CALL_TIMEOUT)
+                        .build_blocking()
+                }) {
+                    Some(Ok(connection)) => connection,
+                    Some(Err(e)) => {
+                        tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
+                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                        return;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "bluetooth: the system bus did not answer within {BUS_TIMEOUT:?}"
+                        );
+                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                        return;
+                    }
+                };
 
             // Two rules rather than one. A property that changed — a device
             // that connected, an adapter that was powered on — arrives as
@@ -1057,9 +1111,64 @@ impl Worker {
     }
 
     /// `GetManagedObjects`, which is the only way to enumerate BlueZ.
+    ///
+    /// Under [`BUS_TIMEOUT`]: a wedged bluetoothd parked the sole worker on
+    /// this one call, with the picker-close stop — and discovery left
+    /// transmitting unseen — queued behind it. The read runs on a throwaway
+    /// thread and gives up, answering `None` exactly as a refused read does:
+    /// there is no tree to hand the agent and [`assemble`] makes the
+    /// snapshot that says why. The abandoned thread is collected by the
+    /// connection's [`CALL_TIMEOUT`].
     fn objects(&self) -> Option<Objects> {
-        let proxy = self.proxy(ROOT, "org.freedesktop.DBus.ObjectManager")?;
-        proxy.method::<(), Objects>("GetManagedObjects", &()).ok()
+        let connection = self.connection.clone();
+        let answered = crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-read", move || {
+            let proxy = crate::dbus::sync::proxy::Builder::new(&connection)
+                .destination(BLUEZ.to_owned())
+                .path(ROOT.to_owned())
+                .interface("org.freedesktop.DBus.ObjectManager".to_owned())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build_blocking()
+                .ok()?;
+            proxy.method::<(), Objects>("GetManagedObjects", &()).ok()
+        });
+        match answered {
+            Some(Some(objects)) => Some(objects),
+            Some(None) => None,
+            None => {
+                tracing::warn!(
+                    "bluetooth: GetManagedObjects did not answer within {BUS_TIMEOUT:?}"
+                );
+                None
+            }
+        }
+    }
+
+    /// One short bus exchange under [`BUS_TIMEOUT`], giving up rather than
+    /// parking the worker.
+    ///
+    /// For the calls a picker waits on by the second — a property read or
+    /// write, a discovery start or stop, a registration — where an honest
+    /// answer is milliseconds and a wedged daemon is no answer at all. The
+    /// exchange runs on a throwaway thread; a timeout is reported as the
+    /// failure it is, with a word for which call timed out, so the picker
+    /// shows that instead of keeping whatever it last drew. The abandoned
+    /// thread is collected by the connection's [`CALL_TIMEOUT`], which is
+    /// also what bounds the pairing calls this helper is not used for —
+    /// see [`LONG_CALL_TIMEOUT`].
+    fn bounded<T: Send + 'static>(
+        &self,
+        what: &str,
+        io: impl FnOnce(crate::dbus::sync::Connection) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let connection = self.connection.clone();
+        let what = what.to_owned();
+        match crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-call", move || io(connection))
+        {
+            Some(result) => result,
+            None => Err(format!(
+                "bluetooth: {what} did not answer within {BUS_TIMEOUT:?}"
+            )),
+        }
     }
 
     /// The first adapter's object path, which every adapter call needs.
@@ -1144,15 +1253,27 @@ impl Worker {
                 Ok(())
             };
         };
-        let proxy = self
-            .proxy(adapter.as_str(), "org.bluez.Adapter1")
-            .ok_or_else(|| "BlueZ is not answering".to_owned())?;
+        // Start/stop discovery under the deadline: it is a short call, and
+        // the stop is the one a picker close is waiting on — a wedged
+        // daemon must not be able to leave the radio transmitting unseen
+        // behind it. The adapter path moves into the closure; the cache
+        // below is only updated on an answer.
         let method = if wanted {
             "StartDiscovery"
         } else {
             "StopDiscovery"
         };
-        proxy.method::<(), ()>(method, &()).map_err(complaint)?;
+        let adapter_path = adapter.as_str().to_owned();
+        self.bounded(method, move |connection| {
+            let proxy = crate::dbus::sync::proxy::Builder::new(&connection)
+                .destination(BLUEZ.to_owned())
+                .path(adapter_path)
+                .interface("org.bluez.Adapter1".to_owned())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build_blocking()
+                .map_err(complaint)?;
+            proxy.method::<(), ()>(method, &()).map_err(complaint)
+        })?;
         self.discovering = wanted;
         Ok(())
     }
@@ -1184,14 +1305,25 @@ impl Worker {
         let adapter = self
             .adapter()
             .ok_or_else(|| "there is no Bluetooth adapter".to_owned())?;
-        let proxy = self
-            .proxy(adapter.as_str(), "org.bluez.Adapter1")
-            .ok_or_else(|| "BlueZ is not answering".to_owned())?;
         // Read rather than remembered: `rfkill` and another applet both change
-        // this without anything here hearing about it first.
-        let enabled = enabled.unwrap_or(!proxy.property::<bool>("Powered").unwrap_or(false));
-        proxy.put_property("Powered", enabled).map_err(complaint)?;
-        self.discovering = discovering_after_power(self.discovering, enabled);
+        // this without anything here hearing about it first. The read-toggle
+        // and the write are one bounded exchange: splitting them across two
+        // deadlines would let the toggle answer from a tree the write never
+        // saw, and a wedged daemon parks the worker between them anyway.
+        let adapter_path = adapter.as_str().to_owned();
+        let powered = self.bounded("set Powered", move |connection| {
+            let proxy = crate::dbus::sync::proxy::Builder::new(&connection)
+                .destination(BLUEZ.to_owned())
+                .path(adapter_path)
+                .interface("org.bluez.Adapter1".to_owned())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build_blocking()
+                .map_err(complaint)?;
+            let enabled = enabled.unwrap_or(!proxy.property::<bool>("Powered").unwrap_or(false));
+            proxy.put_property("Powered", enabled).map_err(complaint)?;
+            Ok(enabled)
+        })?;
+        self.discovering = discovering_after_power(self.discovering, powered);
         Ok(())
     }
 
@@ -1210,10 +1342,6 @@ impl Worker {
         let (path, parent) = self
             .device_path(address)
             .ok_or_else(|| "that device is not there any more".to_owned())?;
-        let device = self
-            .proxy(path.as_str(), "org.bluez.Device1")
-            .ok_or_else(|| "BlueZ is not answering".to_owned())?;
-
         // Everything but a pairing needs to know whether the device is
         // already paired before it can say what to ask; a pairing asks
         // `Paired` off the device itself so that a stale list cannot
@@ -1221,15 +1349,27 @@ impl Worker {
         // fails is refused rather than read as unpaired: `false` here
         // would expand `connect` into Pair+Trust+Connect — or re-pair an
         // already-paired device — and that compound can fail where a
-        // plain `Connect` would have worked.
+        // plain `Connect` would have worked. One bounded exchange: the
+        // proxy is built on the throwaway thread rather than on this one,
+        // so a wedged daemon cannot park the worker building it either.
+        let device_path = path.as_str().to_owned();
         let paired = if matches!(action, DeviceAction::Pair | DeviceAction::Connect) {
-            device.property::<bool>("Paired").map_err(complaint)?
+            self.bounded("read Paired", move |connection| {
+                let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                    .destination(BLUEZ.to_owned())
+                    .path(device_path)
+                    .interface("org.bluez.Device1".to_owned())
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build_blocking()
+                    .map_err(complaint)?;
+                device.property::<bool>("Paired").map_err(complaint)
+            })?
         } else {
             false
         };
 
         for call in action.calls(paired) {
-            self.call(&device, &path, parent.as_ref(), call)?;
+            self.call(&path, parent.as_ref(), call)?;
         }
         Ok(())
     }
@@ -1246,7 +1386,6 @@ impl Worker {
     /// that just paired.
     fn call(
         &mut self,
-        device: &crate::dbus::sync::Proxy<'static>,
         path: &zbus::OwnedObjectPath,
         parent: Option<&zbus::OwnedObjectPath>,
         call: DeviceCall,
@@ -1255,7 +1394,36 @@ impl Worker {
             DeviceCall::Pair => {
                 self.register_agent();
                 self.begin_pairing(path);
-                let result = device.method::<(), ()>("Pair", &()).map_err(complaint);
+                // Pairing waits on the device and the key exchange, so it
+                // gets the long deadline rather than the read deadline —
+                // but a deadline it gets: an unanswered `Pair` must not
+                // park the worker with the picker-close stop queued behind
+                // it. On timeout the pairing concludes as a failure below,
+                // which clears the pending record so the agent stops
+                // answering for a device BlueZ may still be pairing — the
+                // same conclusion a refused `Pair` reaches.
+                let device_path = path.as_str().to_owned();
+                let connection = self.connection.clone();
+                let answered = crate::dbus_util::with_deadline(
+                    LONG_CALL_TIMEOUT,
+                    "bluetooth-pair",
+                    move || {
+                        let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                            .destination(BLUEZ.to_owned())
+                            .path(device_path)
+                            .interface("org.bluez.Device1".to_owned())
+                            .cache_properties(zbus::proxy::CacheProperties::No)
+                            .build_blocking()
+                            .map_err(complaint)?;
+                        device.method::<(), ()>("Pair", &()).map_err(complaint)
+                    },
+                );
+                let result = match answered {
+                    Some(result) => result,
+                    None => Err(format!(
+                        "bluetooth: Pair did not answer within {LONG_CALL_TIMEOUT:?}"
+                    )),
+                };
                 // Whatever BlueZ decided, this pairing is over: the agent
                 // must not go on answering for a device whose pairing has
                 // concluded, and a cancellation recorded against it is
@@ -1275,17 +1443,71 @@ impl Worker {
                 pair_result(result, cancelled)
             }
             DeviceCall::Trust => {
-                if let Err(e) = device.put_property("Trusted", true) {
+                let device_path = path.as_str().to_owned();
+                if let Err(e) = self.bounded("set Trusted", move |connection| {
+                    let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                        .destination(BLUEZ.to_owned())
+                        .path(device_path)
+                        .interface("org.bluez.Device1".to_owned())
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build_blocking()
+                        .map_err(complaint)?;
+                    device.put_property("Trusted", true).map_err(complaint)
+                }) {
                     tracing::debug!("bluetooth: trusting {path} failed: {e}");
                 }
                 Ok(())
             }
-            DeviceCall::Connect => device.method::<(), ()>("Connect", &()).map_err(complaint),
-            DeviceCall::Disconnect => device
-                .method::<(), ()>("Disconnect", &())
-                .map_err(complaint),
+            DeviceCall::Connect => {
+                let device_path = path.as_str().to_owned();
+                let connection = self.connection.clone();
+                match crate::dbus_util::with_deadline(
+                    LONG_CALL_TIMEOUT,
+                    "bluetooth-connect-device",
+                    move || {
+                        let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                            .destination(BLUEZ.to_owned())
+                            .path(device_path)
+                            .interface("org.bluez.Device1".to_owned())
+                            .cache_properties(zbus::proxy::CacheProperties::No)
+                            .build_blocking()
+                            .map_err(complaint)?;
+                        device.method::<(), ()>("Connect", &()).map_err(complaint)
+                    },
+                ) {
+                    Some(result) => result,
+                    None => Err(format!(
+                        "bluetooth: Connect did not answer within {LONG_CALL_TIMEOUT:?}"
+                    )),
+                }
+            }
+            DeviceCall::Disconnect => {
+                let device_path = path.as_str().to_owned();
+                self.bounded("Disconnect", move |connection| {
+                    let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                        .destination(BLUEZ.to_owned())
+                        .path(device_path)
+                        .interface("org.bluez.Device1".to_owned())
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build_blocking()
+                        .map_err(complaint)?;
+                    device
+                        .method::<(), ()>("Disconnect", &())
+                        .map_err(complaint)
+                })
+            }
             DeviceCall::SetTrusted(trusted) => {
-                device.put_property("Trusted", trusted).map_err(complaint)
+                let device_path = path.as_str().to_owned();
+                self.bounded("set Trusted", move |connection| {
+                    let device = crate::dbus::sync::proxy::Builder::new(&connection)
+                        .destination(BLUEZ.to_owned())
+                        .path(device_path)
+                        .interface("org.bluez.Device1".to_owned())
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build_blocking()
+                        .map_err(complaint)?;
+                    device.put_property("Trusted", trusted).map_err(complaint)
+                })
             }
             DeviceCall::Remove => {
                 // The adapter the device was found on, not whichever one
@@ -1297,12 +1519,20 @@ impl Worker {
                     None => self.adapter(),
                 }
                 .ok_or_else(|| "there is no Bluetooth adapter".to_owned())?;
-                let proxy = self
-                    .proxy(adapter.as_str(), "org.bluez.Adapter1")
-                    .ok_or_else(|| "BlueZ is not answering".to_owned())?;
-                proxy
-                    .method::<_, ()>("RemoveDevice", &(path.as_ref(),))
-                    .map_err(complaint)
+                let adapter_path = adapter.as_str().to_owned();
+                let device_path = path.as_str().to_owned();
+                self.bounded("RemoveDevice", move |connection| {
+                    let proxy = crate::dbus::sync::proxy::Builder::new(&connection)
+                        .destination(BLUEZ.to_owned())
+                        .path(adapter_path)
+                        .interface("org.bluez.Adapter1".to_owned())
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build_blocking()
+                        .map_err(complaint)?;
+                    proxy
+                        .method::<_, ()>("RemoveDevice", &(device_path.as_str(),))
+                        .map_err(complaint)
+                })
             }
         }
     }
@@ -1394,12 +1624,23 @@ impl Worker {
             self.pairing = Some(pairing);
             self.published = true;
         }
-        let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
-            return;
-        };
-        // See the note on `PairingAgent` for why this capability, and why
-        // `RequestDefaultAgent` is not called after it.
-        if let Err(e) = manager.method::<_, ()>("RegisterAgent", &(path, "NoInputNoOutput")) {
+        let manager_path = AGENT_MANAGER_PATH.to_owned();
+        let agent_path: zbus::ObjectPath<'_> = path.clone();
+        let registered = self.bounded("RegisterAgent", move |connection| {
+            let manager = crate::dbus::sync::proxy::Builder::new(&connection)
+                .destination(BLUEZ.to_owned())
+                .path(manager_path)
+                .interface("org.bluez.AgentManager1".to_owned())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build_blocking()
+                .map_err(complaint)?;
+            // See the note on `PairingAgent` for why this capability, and
+            // why `RequestDefaultAgent` is not called after it.
+            manager
+                .method::<_, ()>("RegisterAgent", &(agent_path, "NoInputNoOutput"))
+                .map_err(complaint)
+        });
+        if let Err(e) = registered {
             // Not credited: BlueZ took nothing, so the next pairing offers the
             // agent again rather than pairing without one forever.
             tracing::warn!("bluetooth: BlueZ refused the pairing agent: {e}");
@@ -1420,12 +1661,24 @@ impl Worker {
     /// registration was made against: the agent registry lives in the daemon,
     /// and a new one starts with none.
     fn bluez_owner(&self) -> Option<zbus::names::OwnedUniqueName> {
-        let bus = crate::dbus::sync::bus_proxy(&self.connection).ok()?;
-        crate::dbus::sync::DBusProxyExt::get_name_owner(
-            &bus,
-            BLUEZ.try_into().expect("a valid bus name"),
-        )
-        .ok()
+        let connection = self.connection.clone();
+        let answered = crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-owner", move || {
+            let bus = crate::dbus::sync::bus_proxy(&connection).ok()?;
+            crate::dbus::sync::DBusProxyExt::get_name_owner(
+                &bus,
+                BLUEZ.try_into().expect("a valid bus name"),
+            )
+            .ok()
+        });
+        match answered {
+            Some(owner) => owner,
+            None => {
+                tracing::warn!(
+                    "bluetooth: naming org.bluez's owner did not answer within {BUS_TIMEOUT:?}"
+                );
+                None
+            }
+        }
     }
 
     /// Record that the pairing of `path` is in flight, so the agent answers
@@ -1461,16 +1714,6 @@ impl Worker {
             state.cancelled = None;
         }
         cancelled
-    }
-
-    fn proxy(&self, path: &str, interface: &str) -> Option<crate::dbus::sync::Proxy<'static>> {
-        crate::dbus::sync::proxy::Builder::new(&self.connection)
-            .destination(BLUEZ.to_owned())
-            .path(path.to_owned())
-            .interface(interface.to_owned())
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build_blocking()
-            .ok()
     }
 }
 
@@ -3200,7 +3443,12 @@ mod tests {
             .at_blocking(path("/org/bluez/hci0"), FakeAdapter(state.clone()))
             .ok()?;
 
+        // The client is built the way the worker builds its own: under a
+        // method timeout, so the abandoned thread this test leaves inside
+        // the hanging call is collected by it rather than living for the
+        // rest of the suite.
         let client = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .method_timeout(CALL_TIMEOUT)
             .build_blocking()
             .ok()?;
         // Nothing here is sent a snapshot, and a sender with no receiver is
@@ -3266,6 +3514,128 @@ mod tests {
             fake.state.starts.load(Ordering::Relaxed),
             3,
             "the reopen after the adapter came back must scan"
+        );
+    }
+
+    /// A BlueZ that accepts the call and never answers must not park the
+    /// sole worker: the picker-close stop queued behind the hung call, and
+    /// discovery kept transmitting unseen for as long as it lasted.
+    ///
+    /// The fake adapter's `StartDiscovery` blocks until released, so the
+    /// worker's call is in flight when the deadline fires. Driven through
+    /// `set_discovery` itself, since that is where a picker open and close
+    /// both reach the bus: without the deadline this test does not fail,
+    /// it hangs, which is the bug. The release is told to the fake only
+    /// after the join below, so its handler is still waiting when the
+    /// deadline fires and finishes afterwards, landing its late answer
+    /// nowhere harmful.
+    #[test]
+    fn a_bluez_that_never_answers_times_out_instead_of_parking_the_worker() {
+        use crate::dbus::sync::connection::BuildBlocking as _;
+        use crate::dbus::sync::ObjectServerExt as _;
+
+        // A hanging stand-in for the adapter: entered, then waiting.
+        struct HangState {
+            entered: AtomicBool,
+            release: AtomicBool,
+        }
+
+        struct HangAdapter(Arc<HangState>);
+
+        #[zbus::interface(name = "org.bluez.Adapter1")]
+        impl HangAdapter {
+            fn start_discovery(&self) {
+                self.0.entered.store(true, Ordering::Relaxed);
+                while !self.0.release.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+
+            #[zbus(property)]
+            fn discovering(&self) -> bool {
+                true
+            }
+        }
+
+        struct HangTree;
+
+        #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+        impl HangTree {
+            fn get_managed_objects(&self) -> Objects {
+                let properties =
+                    HashMap::from([("Discovering".to_owned(), zbus::OwnedVariant::from(true))]);
+                HashMap::from([(
+                    path("/org/bluez/hci0"),
+                    HashMap::from([("org.bluez.Adapter1".to_owned(), properties)]),
+                )])
+            }
+        }
+
+        let Some(bus) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+        let hang = Arc::new(HangState {
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let serve = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .expect("the fake's connection");
+        zbus::block_on(serve.request_name("org.bluez")).expect("the fake owns org.bluez");
+        serve
+            .object_server()
+            .at_blocking(path("/"), HangTree)
+            .expect("the tree is served");
+        serve
+            .object_server()
+            .at_blocking(path("/org/bluez/hci0"), HangAdapter(hang.clone()))
+            .expect("the adapter is served");
+
+        let client = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .method_timeout(CALL_TIMEOUT)
+            .build_blocking()
+            .expect("the worker's connection");
+        let (events, _) = smithay::reexports::calloop::channel::channel::<Message>();
+        let mut worker = Worker::new(client, events);
+
+        // The hanging call is driven from a side thread: the assertion is
+        // that it is still bounded, not that it returns on this thread.
+        let started = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            let worker_ref = &mut worker;
+            let handle = scope.spawn(move || worker_ref.set_discovery(None, Some(true)));
+            // Wait until the fake is inside the call, so the timeout runs
+            // against a call that is genuinely in flight.
+            let entered_by = started + std::time::Duration::from_secs(5);
+            while !hang.entered.load(Ordering::Relaxed) {
+                assert!(
+                    std::time::Instant::now() < entered_by,
+                    "the hanging call was never entered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Join first, release second: the fake is still waiting when
+            // the deadline fires, so the bounded call genuinely times out
+            // rather than finding a willing answer the moment it arrives.
+            let joined = handle.join();
+            hang.release.store(true, Ordering::Relaxed);
+            joined.expect("the bounded call returns")
+        });
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.is_err(),
+            "an unanswered StartDiscovery is a failure, not a success: {result:?}"
+        );
+        assert!(
+            elapsed < BUS_TIMEOUT + std::time::Duration::from_secs(5),
+            "the worker gave up promptly rather than parking: {elapsed:?}"
+        );
+        assert!(
+            !worker.discovering,
+            "a timed-out start must not be cached as discovering"
         );
     }
 
