@@ -32,6 +32,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use crate::dbus_util::Deadline;
+use crate::text::truncate;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -94,6 +95,27 @@ const AGENT_MANAGER_PATH: &str = "/org/bluez";
 /// this process publishes on the system bus and BlueZ keeps it by path: two
 /// programs that chose the same one could not both be registered.
 const AGENT_PATH: &str = "/org/viewport/bluetooth/agent";
+
+/// Ceilings on one Bluetooth snapshot: how many device rows it carries, and
+/// how much of each string.
+///
+/// `assemble` copies `Device1` objects out of `GetManagedObjects` into a
+/// `bluetooth.update` event that crosses the control socket for the shell to
+/// parse and turn into rows, and both the number of objects and the strings on
+/// them are things a radio peer can grow: an advertisement flood can fill the
+/// tree with thousands of devices, each with an `Alias` or `Icon` as long as
+/// BlueZ is willing to pass on. Uncapped, one snapshot is an IPC event that
+/// grows without limit. The figures are generous next to real hardware — a
+/// Bluetooth name is at most 248 bytes, an address seventeen characters, an
+/// icon a short freedesktop name — so an honest device is never cut, and a
+/// flooding one cannot outgrow the snapshot.
+const MAX_DEVICES: usize = 256;
+/// A device's (or the adapter's) `Alias`, in bytes.
+const MAX_NAME: usize = 256;
+/// A device's `Icon`, in bytes.
+const MAX_ICON: usize = 64;
+/// A device's `Address`, in bytes.
+const MAX_ADDRESS: usize = 32;
 
 /// What the thread sends the compositor.
 #[derive(Debug)]
@@ -297,23 +319,29 @@ impl Bluetooth {
     /// standing — rather than two, because they are told at the same moment
     /// for the same reason and splitting them would only double the channel
     /// traffic on the path that already failed once. The `command` that
-    /// triggered the restart is the second half of the comparison: a
-    /// `Watch(true)` is already the picker half, so asking for it again
-    /// would restart discovery the replacement is about to start.
+    /// triggered the restart is the second half of the comparison: a `Watch`
+    /// is itself the picker half — it sets `watching` and runs the open's
+    /// read-and-discover or the close's stop — so replaying it here as well
+    /// would run that sequence twice, once from the restore and once from
+    /// the command queued right behind it.
     fn restore(&self, command: &Command) -> Option<Command> {
         let pairing = self.pairing.clone();
+        let watching_command = matches!(command, Command::Watch(_));
         if pairing.is_some() {
             // The `Arc` itself travels: it is the state the served agent
             // object holds, and the replacement publishing a second,
             // disconnected one would leave BlueZ's calls answering a state
             // nobody writes — the same failure a registration retry inside
-            // one worker already has to avoid.
+            // one worker already has to avoid. The watching half is left to
+            // the command when that command is the watch: telling the
+            // replacement to open too would run the same read, snapshot and
+            // `StartDiscovery` a second time.
             return Some(Command::Restore {
-                watching: self.watching,
+                watching: self.watching && !watching_command,
                 pairing,
             });
         }
-        if self.watching && !matches!(command, Command::Watch(true)) {
+        if self.watching && !watching_command {
             return Some(Command::Watch(true));
         }
         None
@@ -330,6 +358,9 @@ enum Command {
     /// for it. `pairing` is the `Arc` itself rather than a copy of its
     /// contents, for the reason [`Bluetooth::pairing`] gives.
     Restore {
+        /// Whether the replacement still has to run the picker half itself:
+        /// false when the command that triggered the restart is a `Watch`,
+        /// which sets `watching` and does the open or the stop itself.
         watching: bool,
         pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
     },
@@ -854,6 +885,42 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
     commands
 }
 
+/// What a [`Worker::set_discovery`] caller knows about BlueZ's object tree.
+///
+/// One read of `GetManagedObjects` answers both questions a scan start or stop
+/// asks — whether the cached `Discovering` is stale, and which adapter to send
+/// `StartDiscovery`/`StopDiscovery` to — so the callers that already read it
+/// for a snapshot (the picker's open and the replacement's restore) hand over
+/// what the read returned. A read that failed or timed out is
+/// [`Tree::Unanswered`] and not the same thing as [`Tree::Unread`]: the former
+/// already spent [`BUS_TIMEOUT`] on a daemon that gave no tree, and reading it
+/// again through `Worker::adapter` was a second deadline for the same silence;
+/// the latter is the picker's close, which has read nothing and lets
+/// `set_discovery` read once if it needs the adapter.
+enum Tree<'a> {
+    /// The tree the caller just read.
+    Known(&'a Objects),
+    /// The caller's read did not answer — refused, timed out, or no BlueZ.
+    /// There is no tree, and no point in reading one again for this action.
+    Unanswered,
+    /// The caller has not read anything; `set_discovery` may read for the
+    /// adapter.
+    Unread,
+}
+
+impl<'a> Tree<'a> {
+    /// What a caller that has just read the tree hands over: the tree when
+    /// the read answered, [`Tree::Unanswered`] when it did not — the two must
+    /// not collapse into one `None`, because one is a tree without an adapter
+    /// and the other is a bus that already did not answer.
+    fn of(objects: Option<&'a Objects>) -> Self {
+        match objects {
+            Some(objects) => Tree::Known(objects),
+            None => Tree::Unanswered,
+        }
+    }
+}
+
 struct Worker {
     connection: crate::dbus::sync::Connection,
     events: smithay::reexports::calloop::channel::Sender<Message>,
@@ -1007,7 +1074,9 @@ impl Worker {
                         let objects = self.objects();
                         let snapshot = self.snapshot(objects.as_ref());
                         self.publish(snapshot);
-                        self.error = self.set_discovery(objects.as_ref(), Some(true)).err();
+                        self.error = self
+                            .set_discovery(Tree::of(objects.as_ref()), Some(true))
+                            .err();
                         // This second read has to happen: the radio is running
                         // now, and `Discovering` — the property the picker
                         // draws as "searching" — changed with it.
@@ -1017,7 +1086,7 @@ impl Worker {
                         // closed must not leave a scan running.
                         // Ignored deliberately: the picker has gone and there
                         // is nowhere left to report a stop that failed.
-                        let _ = self.set_discovery(None, Some(false));
+                        let _ = self.set_discovery(Tree::Unread, Some(false));
                         self.last = BluetoothSnapshot::default();
                         self.error = None;
                     }
@@ -1092,7 +1161,9 @@ impl Worker {
             let objects = self.objects();
             let snapshot = self.snapshot(objects.as_ref());
             self.publish(snapshot);
-            self.error = self.set_discovery(objects.as_ref(), Some(true)).err();
+            self.error = self
+                .set_discovery(Tree::of(objects.as_ref()), Some(true))
+                .err();
             self.refresh();
         }
     }
@@ -1303,26 +1374,37 @@ impl Worker {
 
     /// Start or stop looking for devices; `None` toggles what is running now.
     ///
-    /// `objects` is the tree the caller has already read, when it has one:
-    /// the picker's open reads it to draw the list, and the adapter this goes
-    /// to is in that same tree. A caller without one — the close, which has
-    /// nothing to draw — passes `None` and this reads for the path and the
-    /// `Discovering` the cached flag is checked against.
-    fn set_discovery(
-        &mut self,
-        objects: Option<&Objects>,
-        enabled: Option<bool>,
-    ) -> Result<(), String> {
-        // The tree once, for both halves below: the `Discovering` the cached
-        // flag is checked against and the adapter a start or a stop goes to.
+    /// `tree` is what the caller knows about the object tree: the picker's
+    /// open reads `GetManagedObjects` to draw the list, and the adapter this
+    /// goes to is in that same tree, so it hands over what it got with
+    /// [`Tree::of`]; the replacement's restore does the same. A caller without
+    /// a tree — the close, which has nothing to draw — passes [`Tree::Unread`]
+    /// and this reads for the path and the `Discovering` the cached flag is
+    /// checked against. Neither a tree handed in nor a read that failed is
+    /// read again: the tree already says whether there is an adapter, and the
+    /// failed read already spent [`BUS_TIMEOUT`] on a bus that did not answer.
+    fn set_discovery(&mut self, tree: Tree<'_>, enabled: Option<bool>) -> Result<(), String> {
         // Only a cache that says it is discovering can be stale, so only that
-        // needs the read early: the close with nothing cached behind it pays
-        // for neither, and a caller that passed a tree pays for nothing.
-        let read = match objects {
-            None if self.discovering => self.objects(),
+        // needs the read early when the caller has not made one: the close
+        // with nothing cached behind it pays for nothing, a caller that
+        // passed a tree pays for nothing, and a caller whose read already
+        // failed (`Tree::Unanswered`) does not pay for a second deadline.
+        let read = match tree {
+            Tree::Unread if self.discovering => self.objects(),
             _ => None,
         };
-        let objects = objects.or(read.as_ref());
+        // The tree in hand, and whether the adapter lookup below is still
+        // allowed to go and read one: only a caller that has not read
+        // anything (`Tree::Unread`) and had no read made here for the cache
+        // reconciliation (`self.discovering` false) may pay for one. A tree
+        // handed in with no adapter, and a read that timed out, are both
+        // answers from the bus — asking `self.adapter()` there was a second
+        // `GetManagedObjects` for the answer already given.
+        let (objects, may_read): (Option<&Objects>, bool) = match tree {
+            Tree::Known(objects) => (Some(objects), false),
+            Tree::Unanswered => (None, false),
+            Tree::Unread => (read.as_ref(), !self.discovering),
+        };
         // The cache is reconciled with the adapter before it is believed.
         // Every way it goes stale leaves it saying "discovering" with
         // nothing behind it: a stop that found no adapter to send it to
@@ -1344,10 +1426,11 @@ impl Worker {
         // stop reaching this has had its cache cleared by the reconciliation
         // above, so leaving the radio alone cannot leave the picker believing
         // in a scan that is not there.
-        let adapter = objects
-            .and_then(|objects| first_adapter(objects.iter()))
-            .map(|(path, _)| path.clone())
-            .or_else(|| self.adapter());
+        let adapter = match objects {
+            Some(objects) => first_adapter(objects.iter()).map(|(path, _)| path.clone()),
+            None if may_read => self.adapter(),
+            None => None,
+        };
         let Some(adapter) = adapter else {
             return if wanted {
                 Err("there is no Bluetooth adapter".to_owned())
@@ -1412,6 +1495,11 @@ impl Worker {
         // and the write are one bounded exchange: splitting them across two
         // deadlines would let the toggle answer from a tree the write never
         // saw, and a wedged daemon parks the worker between them anyway.
+        //
+        // A read that fails is returned, not taken for `false`: reading
+        // silence as an unpowered radio made the toggle an unconditional
+        // `Powered = true` write, aimed at a daemon that had just failed to
+        // answer, and reported as success.
         let adapter_path = adapter.as_str().to_owned();
         let powered = self.bounded("set Powered", move |connection| {
             let proxy = crate::dbus::sync::proxy::Builder::new(&connection)
@@ -1421,7 +1509,10 @@ impl Worker {
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build_blocking()
                 .map_err(complaint)?;
-            let enabled = enabled.unwrap_or(!proxy.property::<bool>("Powered").unwrap_or(false));
+            let enabled = match enabled {
+                Some(enabled) => enabled,
+                None => !proxy.property::<bool>("Powered").map_err(complaint)?,
+            };
             proxy.put_property("Powered", enabled).map_err(complaint)?;
             Ok(enabled)
         })?;
@@ -1890,7 +1981,7 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
     snapshot.available = true;
     snapshot.powered = flag(adapter, "Powered");
     snapshot.discovering = flag(adapter, "Discovering");
-    snapshot.adapter = text(adapter, "Alias");
+    snapshot.adapter = bounded_text(adapter, "Alias", MAX_NAME, "bluetooth adapter name");
 
     for interfaces in objects.values() {
         let Some(device) = interfaces.get("org.bluez.Device1") else {
@@ -1904,13 +1995,13 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
         if parent.as_ref().is_some_and(|parent| parent != adapter_path) {
             continue;
         }
-        let address = text(device, "Address");
+        let address = bounded_text(device, "Address", MAX_ADDRESS, "bluetooth address");
         if address.is_empty() {
             continue;
         }
         snapshot.devices.push(BluetoothDevice {
-            name: text(device, "Alias"),
-            icon: text(device, "Icon"),
+            name: bounded_text(device, "Alias", MAX_NAME, "bluetooth device name"),
+            icon: bounded_text(device, "Icon", MAX_ICON, "bluetooth device icon"),
             paired: flag(device, "Paired"),
             trusted: flag(device, "Trusted"),
             connected: flag(device, "Connected"),
@@ -1933,6 +2024,19 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
             .then(a.name.cmp(&b.name))
             .then(a.address.cmp(&b.address))
     });
+    // Capped after the sort, so the rows kept are the ones the sort puts
+    // first — in use, then known, then by name — rather than whichever
+    // `GetManagedObjects` happened to iterate first. The cap sits on the
+    // snapshot: the tree is already in hand, and a snapshot is what crosses
+    // the socket to the shell. An advertisement flood can put thousands of
+    // `Device1` objects in that tree; the picker can draw a bounded list.
+    if snapshot.devices.len() > MAX_DEVICES {
+        tracing::debug!(
+            "bluetooth: {} devices in the tree; the snapshot keeps the first {MAX_DEVICES}",
+            snapshot.devices.len()
+        );
+        snapshot.devices.truncate(MAX_DEVICES);
+    }
     snapshot
 }
 
@@ -2023,7 +2127,7 @@ fn find_device(
         .iter()
         .filter_map(|(path, interfaces)| {
             let device = interfaces.get("org.bluez.Device1")?;
-            let found = text(device, "Address");
+            let found = bounded_text(device, "Address", MAX_ADDRESS, "bluetooth address");
             (!found.is_empty() && found.eq_ignore_ascii_case(address) && !address.is_empty()).then(
                 || {
                     let parent = device.get("Adapter").and_then(object_path);
@@ -2092,6 +2196,22 @@ fn text(properties: &HashMap<String, zbus::OwnedVariant>, name: &str) -> String 
         .and_then(|value| <&str>::try_from(value).ok())
         .unwrap_or_default()
         .to_owned()
+}
+
+/// A string property, empty when it is absent, capped at `max` bytes on a
+/// character boundary.
+///
+/// The ceiling is in bytes because the snapshot crosses the control socket as
+/// JSON and that is what [`truncate`] bounds; the cut backs off to the nearest
+/// character boundary so what comes out is still text. `what` names the field
+/// in the debug line [`truncate`] logs when it cuts.
+fn bounded_text(
+    properties: &HashMap<String, zbus::OwnedVariant>,
+    name: &str,
+    max: usize,
+    what: &str,
+) -> String {
+    truncate(&text(properties, name), max, what)
 }
 
 /// `RSSI`, which is signed 16-bit and only present while a device is in range.
@@ -2325,6 +2445,105 @@ mod tests {
                 rssi: Some(-42),
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
             }]
+        );
+    }
+
+    /// A flood of devices is capped after the sort, so the rows kept are the
+    /// ones in use and known plus the alphabetically first advertisements —
+    /// not whichever `GetManagedObjects` happened to iterate first.
+    #[test]
+    fn a_flood_of_devices_is_capped_after_the_ones_in_use_and_known() {
+        let mut objects: Objects =
+            HashMap::from([(path("/org/bluez/hci0"), adapter_row("hci0", true, true))]);
+        // Names that sort after every advertisement, to prove the priority
+        // groups survive being alphabetically last.
+        objects.insert(
+            path("/org/bluez/hci0/dev_connected"),
+            listed("CC:CC:CC:CC:CC:CC", "zzz-connected", false, true),
+        );
+        objects.insert(
+            path("/org/bluez/hci0/dev_paired"),
+            listed("BB:BB:BB:BB:BB:BB", "zzz-paired", true, false),
+        );
+        for n in 0..MAX_DEVICES + 16 {
+            objects.insert(
+                path(&format!("/org/bluez/hci0/dev_flood_{n:04}")),
+                listed(
+                    &format!("00:00:00:00:{:02X}:{:02X}", n / 256, n % 256),
+                    &format!("flood-{n:04}"),
+                    false,
+                    false,
+                ),
+            );
+        }
+
+        let snapshot = assemble(Some(&objects), None);
+        assert_eq!(
+            snapshot.devices.len(),
+            MAX_DEVICES,
+            "the snapshot keeps no more device rows than the cap"
+        );
+        let names: Vec<&str> = snapshot.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names[0], "zzz-connected", "in use comes first");
+        assert_eq!(names[1], "zzz-paired", "then known");
+        let last_kept = format!("flood-{:04}", MAX_DEVICES - 3);
+        let first_dropped = format!("flood-{:04}", MAX_DEVICES - 2);
+        assert_eq!(
+            *names.last().expect("a capped list"),
+            last_kept,
+            "alphabetically first advertisements fill what is left"
+        );
+        assert!(
+            !names.contains(&first_dropped.as_str()),
+            "the rest of the flood is what the cap drops"
+        );
+    }
+
+    /// The strings copied out of a `Device1` object are capped too, on a
+    /// character boundary: an alias, icon or address a peer advertised cannot
+    /// grow the snapshot without limit.
+    #[test]
+    fn oversized_device_strings_are_cut_on_character_boundaries() {
+        let huge_alias = "é".repeat(MAX_NAME * 2);
+        let huge_icon = "i".repeat(MAX_ICON * 2);
+        let huge_address = "A".repeat(MAX_ADDRESS * 2);
+        let objects: Objects = HashMap::from([
+            (
+                path("/org/bluez/hci0"),
+                adapter_row(&huge_alias, true, true),
+            ),
+            (
+                path("/org/bluez/hci0/dev_huge"),
+                interface(
+                    "org.bluez.Device1",
+                    &[
+                        ("Address", v_text(&huge_address)),
+                        ("Alias", v_text(&huge_alias)),
+                        ("Icon", v_text(&huge_icon)),
+                    ],
+                ),
+            ),
+        ]);
+
+        let snapshot = assemble(Some(&objects), None);
+        let cut_alias = "é".repeat(MAX_NAME / 2);
+        assert_eq!(
+            snapshot.adapter, cut_alias,
+            "the adapter name is cut to the byte cap without splitting a character"
+        );
+        let device = &snapshot.devices[0];
+        assert_eq!(device.name, cut_alias);
+        assert_eq!(device.icon, "i".repeat(MAX_ICON));
+        assert_eq!(device.address, "A".repeat(MAX_ADDRESS));
+        assert!(snapshot.adapter.len() <= MAX_NAME);
+        assert!(device.name.len() <= MAX_NAME);
+        assert!(device.icon.len() <= MAX_ICON);
+        assert!(device.address.len() <= MAX_ADDRESS);
+        // What the snapshot names the device by is what an action can find:
+        // lookup caps the tree's address the same way.
+        assert_eq!(
+            find_device(&objects, &device.address).map(|(path, _)| path),
+            Some(path("/org/bluez/hci0/dev_huge"))
         );
     }
 
@@ -3424,6 +3643,34 @@ mod tests {
             watching_only.restore(&Command::Watch(true)).is_none(),
             "the watch that found the corpse is the restore itself"
         );
+        assert!(
+            watching_only.restore(&Command::Watch(false)).is_none(),
+            "and a close is the stop itself, not a reason to replay a watch"
+        );
+
+        // A standing agent found by a `Watch(true)` still gets its agent back,
+        // but not the watching half: the `Watch(true)` queued right behind the
+        // restore is that half, and doing both opened the picker twice — two
+        // `GetManagedObjects`, two snapshots and a second `StartDiscovery`.
+        match standing.restore(&Command::Watch(true)) {
+            Some(Command::Restore {
+                watching,
+                pairing: sent,
+            }) => {
+                assert!(
+                    !watching,
+                    "the watch itself is the open; the restore must not run it too"
+                );
+                assert!(sent.is_some(), "the standing agent is still restored");
+            }
+            other => panic!(
+                "expected a restore, got {}",
+                match other {
+                    Some(command) => command.kind().to_owned(),
+                    None => "none".to_owned(),
+                }
+            ),
+        }
 
         // Nothing to restore: no picker, no agent.
         let quiet = Bluetooth::default();
@@ -3659,6 +3906,19 @@ mod tests {
         discovering: AtomicBool,
         starts: AtomicUsize,
         stops: AtomicUsize,
+        /// How many `GetManagedObjects` calls reached the fake. The tree is
+        /// one bus round trip, so a count pins the paths that must not spend
+        /// a second one (a duplicate fetch behind a tree already in hand or a
+        /// read that failed).
+        fetches: AtomicUsize,
+        /// What `Adapter1.Powered` reads and writes; false until a test says
+        /// otherwise, which is the same as the property being absent from a
+        /// snapshot.
+        powered: AtomicBool,
+        /// Refuse the `Powered` property read the way a daemon that vanished
+        /// or wedged does: a toggle must report that rather than read it as
+        /// an unpowered radio.
+        refuse_powered_read: AtomicBool,
         /// Refuse `StopDiscovery` without clearing the scan, the way BlueZ
         /// refuses one for a discovery that has already ended.
         refuse_stop: AtomicBool,
@@ -3726,6 +3986,22 @@ mod tests {
         fn discovering(&self) -> bool {
             self.0.discovering.load(Ordering::Relaxed)
         }
+
+        #[zbus(property)]
+        fn powered(&self) -> zbus::fdo::Result<bool> {
+            if self.0.refuse_powered_read.load(Ordering::Relaxed) {
+                return Err(zbus::fdo::Error::Failed(
+                    "Powered could not be read".to_owned(),
+                ));
+            }
+            Ok(self.0.powered.load(Ordering::Relaxed))
+        }
+
+        #[zbus(property)]
+        fn set_powered(&self, powered: bool) -> zbus::fdo::Result<()> {
+            self.0.powered.store(powered, Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     struct FakeTree(Arc<AdapterState>);
@@ -3735,6 +4011,7 @@ mod tests {
         /// The whole tree the worker reads: one adapter, and the fake
         /// device when this BlueZ has one.
         fn get_managed_objects(&self) -> Objects {
+            self.0.fetches.fetch_add(1, Ordering::Relaxed);
             let mut objects = Objects::new();
             if !self.0.plugged.load(Ordering::Relaxed) {
                 return objects;
@@ -3743,6 +4020,10 @@ mod tests {
             properties.insert(
                 "Discovering".to_owned(),
                 zbus::OwnedVariant::from(self.0.discovering.load(Ordering::Relaxed)),
+            );
+            properties.insert(
+                "Powered".to_owned(),
+                zbus::OwnedVariant::from(self.0.powered.load(Ordering::Relaxed)),
             );
             objects.insert(
                 path("/org/bluez/hci0"),
@@ -4064,7 +4345,7 @@ mod tests {
         };
 
         // Open: the first scan is this compositor's.
-        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(fake.worker.set_discovery(Tree::Unread, Some(true)), Ok(()));
         assert_eq!(fake.state.starts.load(Ordering::Relaxed), 1);
         assert!(fake.state.discovering.load(Ordering::Relaxed));
 
@@ -4072,7 +4353,10 @@ mod tests {
         // was running and the call that would have ended it — returns Err and
         // clears nothing. The scan is gone all the same.
         fake.state.refuse_stop.store(true, Ordering::Relaxed);
-        assert!(fake.worker.set_discovery(None, Some(false)).is_err());
+        assert!(fake
+            .worker
+            .set_discovery(Tree::Unread, Some(false))
+            .is_err());
         assert_eq!(fake.state.stops.load(Ordering::Relaxed), 1);
         fake.state.discovering.store(false, Ordering::Relaxed);
         fake.state.refuse_stop.store(false, Ordering::Relaxed);
@@ -4080,7 +4364,7 @@ mod tests {
         // So the reopen has to start a scan of its own instead of believing
         // the cache: that belief is the bug, and the empty list it draws has
         // nothing on it to say why.
-        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(fake.worker.set_discovery(Tree::Unread, Some(true)), Ok(()));
         assert_eq!(
             fake.state.starts.load(Ordering::Relaxed),
             2,
@@ -4092,13 +4376,83 @@ mod tests {
         // stop to at all.
         fake.state.plugged.store(false, Ordering::Relaxed);
         fake.state.discovering.store(false, Ordering::Relaxed);
-        assert_eq!(fake.worker.set_discovery(None, Some(false)), Ok(()));
+        assert_eq!(fake.worker.set_discovery(Tree::Unread, Some(false)), Ok(()));
         fake.state.plugged.store(true, Ordering::Relaxed);
-        assert_eq!(fake.worker.set_discovery(None, Some(true)), Ok(()));
+        assert_eq!(fake.worker.set_discovery(Tree::Unread, Some(true)), Ok(()));
         assert_eq!(
             fake.state.starts.load(Ordering::Relaxed),
             3,
             "the reopen after the adapter came back must scan"
+        );
+    }
+
+    /// The tree is read once per action: a tree already in hand with no
+    /// adapter, and a read that did not answer, are both answers from the bus
+    /// — neither is worth a second `GetManagedObjects` through `self.adapter()`.
+    #[test]
+    fn set_discovery_does_not_refetch_a_tree_it_has_or_a_read_that_failed() {
+        let Some(mut fake) = fake_bluez() else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+        let fetches = |state: &AdapterState| state.fetches.load(Ordering::Relaxed);
+
+        // A tree the caller passed that has no adapter in it: the call already
+        // has its answer.
+        let no_adapter: Objects = HashMap::new();
+        assert_eq!(
+            fake.worker
+                .set_discovery(Tree::Known(&no_adapter), Some(true)),
+            Err("there is no Bluetooth adapter".to_owned())
+        );
+        assert_eq!(fetches(&fake.state), 0, "the tree in hand is believed");
+
+        // The caller's read failed or timed out: the bus has already been
+        // asked and gave no tree.
+        assert_eq!(
+            fake.worker.set_discovery(Tree::Unanswered, Some(true)),
+            Err("there is no Bluetooth adapter".to_owned())
+        );
+        assert_eq!(
+            fetches(&fake.state),
+            0,
+            "a read that did not answer is not asked again"
+        );
+
+        // With nothing read yet, the adapter lookup may still read once.
+        assert_eq!(fake.worker.set_discovery(Tree::Unread, Some(true)), Ok(()));
+        assert_eq!(fetches(&fake.state), 1, "one read, when there is no tree");
+    }
+
+    /// A `Powered` read that fails is a failure, not `false`: taking silence
+    /// for an unpowered radio turned `set_power(None)` into an unconditional
+    /// `Powered = true` write, reported as success.
+    #[test]
+    fn a_failed_powered_read_is_not_taken_for_off() {
+        let Some(mut fake) = fake_bluez() else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+
+        // An honest toggle reads what the adapter says and writes the reverse.
+        fake.state.powered.store(false, Ordering::Relaxed);
+        assert_eq!(fake.worker.set_power(None), Ok(()));
+        assert!(fake.state.powered.load(Ordering::Relaxed), "off toggles on");
+
+        // A read that fails says nothing about the radio. Before the fix it
+        // read as `false`, so the toggle wrote `Powered = true` and returned
+        // `Ok` for a request no daemon had answered.
+        fake.state.powered.store(false, Ordering::Relaxed);
+        fake.state
+            .refuse_powered_read
+            .store(true, Ordering::Relaxed);
+        assert!(
+            fake.worker.set_power(None).is_err(),
+            "the failed read is the toggle's failure"
+        );
+        assert!(
+            !fake.state.powered.load(Ordering::Relaxed),
+            "and no Powered = true write is made on its back"
         );
     }
 
@@ -4213,7 +4567,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = std::thread::scope(|scope| {
             let worker_ref = &mut worker;
-            let handle = scope.spawn(move || worker_ref.set_discovery(None, Some(true)));
+            let handle = scope.spawn(move || worker_ref.set_discovery(Tree::Unread, Some(true)));
             // Wait until the fake is inside the call, so the timeout runs
             // against a call that is genuinely in flight.
             let entered_by = started + std::time::Duration::from_secs(5);
@@ -4392,6 +4746,66 @@ mod tests {
             state.starts.load(Ordering::Relaxed),
             1,
             "the open reached the adapter"
+        );
+    }
+
+    /// A dead worker replaced by the picker opening runs the open once, even
+    /// with a pairing agent standing: the restore stands the agent up and the
+    /// `Watch(true)` that found the corpse does the read, snapshot and
+    /// `StartDiscovery` — not the restore's watching half as well as the watch.
+    #[test]
+    fn a_replacement_opened_by_the_watch_runs_the_open_once() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let state = Arc::new(AdapterState {
+            plugged: AtomicBool::new(true),
+            ..AdapterState::default()
+        });
+        let _daemon = FakeBlueZ::start_with_adapter(&bus, false, Some(state.clone()));
+        let (events, messages) = smithay::reexports::calloop::channel::channel::<Message>();
+        let (commands, inbox) = mpsc::channel();
+        let pairing = Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+
+        // What `Bluetooth::send` queues for a dead worker found by a
+        // `Watch(true)` with an agent standing: the restore first, then the
+        // command itself.
+        let restore = Bluetooth {
+            watching: true,
+            pairing: Some(pairing.clone()),
+            ..Default::default()
+        }
+        .restore(&Command::Watch(true))
+        .expect("a standing agent gets a restore");
+
+        std::thread::scope(|scope| {
+            let worker = Worker::new(bus.connect(), events);
+            scope.spawn(move || worker.run(&inbox));
+            let _ = commands.send(restore);
+            let _ = commands.send(Command::Watch(true));
+            drop(commands);
+        });
+
+        // The open's first snapshot, then the one the scan changed.
+        let Message::Snapshot(opened) = next_snapshot(&messages);
+        assert!(opened.available, "the fake radio is there to draw");
+        assert!(!opened.discovering, "the open before StartDiscovery");
+        let Message::Snapshot(scanning) = next_snapshot(&messages);
+        assert!(scanning.discovering, "and the scan the open started");
+        assert_eq!(
+            state.starts.load(Ordering::Relaxed),
+            1,
+            "the open starts discovery once"
+        );
+        // One read seeds the agent's bonds and two are the open's (the list,
+        // and the state after StartDiscovery). A restore that also ran the
+        // watching half would add two more reads and two snapshots before the
+        // watch's own.
+        assert_eq!(
+            state.fetches.load(Ordering::Relaxed),
+            3,
+            "the replacement's open reads the tree once, not twice"
         );
     }
 
