@@ -1855,3 +1855,478 @@ fn a_cursor_position_hint_applies_only_while_its_lock_is_active() {
         "the hint landed the cursor at {loc:?}, expected (310, 270)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wire tests for the popup grab / reposition, xdg drag and session-lock
+// handlers, driven over the socketpair client. These pin the refusals the
+// handlers owe a misbehaving or racing client: a serial that was never a
+// user action, a grab that would install halfway, a drag asked for twice,
+// and a lock that must take the pointer as well as the keyboard.
+
+fn focus_view(h: &mut Harness, id: u32) {
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id });
+    h.pump();
+    assert_eq!(h.state.focused, id, "focusing view {id} did not take");
+}
+
+fn keyboard_focus(
+    h: &Harness,
+) -> Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> {
+    h.state
+        .seat
+        .get_keyboard()
+        .and_then(|keyboard| keyboard.current_focus())
+        .map(|focus| focus.surface().clone())
+}
+
+fn make_mapped_popup(
+    h: &mut Harness,
+    root_xdg: &wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
+    tag: &str,
+    grab_serial: Option<u32>,
+) -> (
+    wayland_client::protocol::wl_surface::WlSurface,
+    wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
+    wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup,
+) {
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(80, 40);
+    pos.set_anchor_rect(10, 10, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomLeft);
+    pos.set_gravity(xdg_positioner::Gravity::BottomLeft);
+    let popup_surface = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let popup = popup_xdg.get_popup(Some(root_xdg), &pos, &qh, ());
+    // A grab has to be asked for before the popup's first buffer lands:
+    // Smithay takes the request at the initial commit and posts
+    // `invalid_grab` for one asked after the popup is mapped, which is
+    // also the order real clients use.
+    if let Some(serial) = grab_serial {
+        let seat = h.client.seat.as_ref().expect("seat").clone();
+        popup.grab(&seat, serial);
+    }
+    popup_surface.commit();
+    h.pump();
+    if h.client.popup_done {
+        // The grab was refused and the popup dismissed: a real client stops
+        // here, and mapping on would earn an `invalid_surface_state` error
+        // from the compositor for drawing a dismissed popup.
+        return (popup_surface, popup_xdg, popup);
+    }
+    let serial = h.client.configure_serials.pop().expect("popup configure");
+    popup_xdg.ack_configure(serial);
+    let popup_buf = make_shm_buffer(&shm, &qh, 80, 40, tag);
+    popup_surface.attach(Some(&popup_buf), 0, 0);
+    popup_surface.commit();
+    h.pump();
+    (popup_surface, popup_xdg, popup)
+}
+
+fn fresh_user_serial(h: &mut Harness) -> smithay::utils::Serial {
+    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+    h.state.note_user_action_serial(serial);
+    serial
+}
+
+/// `xdg_popup.reposition` must be answered with the `repositioned` event
+/// *and* a configure carrying the new geometry — a client that acked only
+/// the token would keep painting at the old rectangle forever.
+#[test]
+fn a_repositioned_popup_gets_its_configure() {
+    let mut h = Harness::new("reposition-configure");
+    let (id, _surface, root_xdg, _top, _buf) = h.create_and_map(200, 150, "reposition");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    let (_ps, popup_xdg, popup) = make_mapped_popup(&mut h, &root_xdg, "reposition-popup", None);
+    let _ = popup_xdg;
+    h.client.popup_configures.clear();
+    h.client.popup_repositioned.clear();
+    h.client.configure_serials.clear();
+
+    let qh = h.queue.handle();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(80, 40);
+    pos.set_anchor_rect(50, 10, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomLeft);
+    pos.set_gravity(xdg_positioner::Gravity::BottomLeft);
+    popup.reposition(&pos, 7);
+    h.pump();
+
+    assert_eq!(h.client.popup_repositioned, vec![7]);
+    assert_eq!(
+        h.client.popup_configures.len(),
+        1,
+        "the reposition must carry one popup configure, got {:?}",
+        h.client.popup_configures
+    );
+    assert_eq!(
+        (
+            h.client.popup_configures[0].2,
+            h.client.popup_configures[0].3
+        ),
+        (80, 40)
+    );
+    assert_eq!(
+        h.client.configure_serials.len(),
+        1,
+        "and the xdg_surface configure the client acks"
+    );
+}
+
+/// A popup grab naming a serial this compositor never issued for a user
+/// action is refused and dismissed, and neither seat is grabbed: the
+/// background-client steal the protocol's serial requirement exists to
+/// stop.
+#[test]
+fn a_popup_grab_with_a_guessed_serial_is_refused() {
+    let mut h = Harness::new("grab-guessed-serial");
+    let (id_a, _sa, root_a, _ta, _ba) = h.create_and_map(200, 150, "grab-a");
+    let (id_b, _sb, _root_b, _tb, _bb) = h.create_and_map(200, 150, "grab-b");
+    h.layout(id_a, 200, 150, false);
+    h.layout(id_b, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id_b);
+    let root_b_surface = h.state.views.get(id_b).unwrap().surface().unwrap();
+
+    let (_popup_surface, _px, _popup) =
+        make_mapped_popup(&mut h, &root_a, "grab-guessed-popup", Some(0xDEAD_BEEF));
+    h.pump();
+
+    assert!(h.client.popup_done, "a refused grab dismisses the popup");
+    let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+    assert!(!keyboard.is_grabbed(), "no keyboard grab was installed");
+    assert_eq!(
+        keyboard_focus(&h),
+        Some(root_b_surface),
+        "the keyboard stayed where it was"
+    );
+    let pointer = h.state.seat.get_pointer().expect("pointer");
+    assert!(!pointer.is_grabbed(), "no pointer grab was installed");
+}
+
+/// The legitimate shape: the window the user is on answers a real button
+/// press (here, its serial noted as every press is) and grabs its popup.
+/// Both seats are grabbed and the keyboard follows the popup.
+#[test]
+fn a_focused_popup_grabs_with_a_real_user_serial() {
+    let mut h = Harness::new("grab-real-serial");
+    let (id, _surface, root_xdg, _top, _buf) = h.create_and_map(200, 150, "grab-real");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id);
+    let root_surface = h.state.views.get(id).unwrap().surface().unwrap();
+    let serial = fresh_user_serial(&mut h);
+
+    let (_popup_surface, _px, _popup) = make_mapped_popup(
+        &mut h,
+        &root_xdg,
+        "grab-real-popup",
+        Some(u32::from(serial)),
+    );
+    h.pump();
+
+    assert!(!h.client.popup_done, "the grab was granted, not dismissed");
+    let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+    assert!(keyboard.is_grabbed(), "the keyboard grab was installed");
+    assert_ne!(
+        keyboard_focus(&h),
+        Some(root_surface),
+        "the keyboard moved to the popup"
+    );
+    assert!(
+        h.state.seat.get_pointer().expect("pointer").is_grabbed(),
+        "the pointer grab was installed"
+    );
+}
+
+/// Atomicity: when the pointer half of a grab must be refused (the pointer
+/// is held by a click grab under a different serial), the keyboard half
+/// must not be installed either. The old order installed the keyboard grab
+/// and focus first, then refused — leaving both in place.
+#[test]
+fn a_refused_pointer_grab_leaves_no_keyboard_grab_behind() {
+    let mut h = Harness::new("grab-atomic");
+    let (id, _surface, root_xdg, _top, _buf) = h.create_and_map(200, 150, "grab-atomic");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id);
+    let root_surface = h.state.views.get(id).unwrap().surface().unwrap();
+
+    // A press puts the pointer under a click grab with its own serial.
+    h.state.inject_pointer(50.0, 50.0);
+    h.state.inject_button(0x110, true);
+    h.pump();
+    assert!(
+        h.state.seat.get_pointer().expect("pointer").is_grabbed(),
+        "the click grab holds the pointer"
+    );
+
+    // A fresh, real serial — but not the click grab's.
+    let serial = fresh_user_serial(&mut h);
+    let (_popup_surface, _px, _popup) = make_mapped_popup(
+        &mut h,
+        &root_xdg,
+        "grab-atomic-popup",
+        Some(u32::from(serial)),
+    );
+    h.pump();
+
+    assert!(h.client.popup_done, "the grab was refused and dismissed");
+    let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+    assert!(
+        !keyboard.is_grabbed(),
+        "the refused grab left no keyboard grab installed"
+    );
+    assert_eq!(
+        keyboard_focus(&h),
+        Some(root_surface),
+        "the keyboard focus was never stolen"
+    );
+}
+
+/// A second `move` request carrying the active grab's serial must not
+/// clear the drag the first one started: installing the replacement grab
+/// runs the old grab's `unset`, which finishes whatever drag is current.
+#[test]
+fn a_duplicate_xdg_drag_request_keeps_the_drag() {
+    let mut h = Harness::new("drag-duplicate");
+    let (id, _surface, _root_xdg, toplevel, _buf) = h.create_and_map(200, 150, "drag-dup");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id);
+
+    h.state.inject_pointer(50.0, 50.0);
+    h.state.inject_button(0x110, true);
+    h.pump();
+    let serial = u32::from(
+        h.state
+            .user_action_serials
+            .last()
+            .expect("the press was recorded")
+            .0,
+    );
+    let seat = h.client.seat.as_ref().expect("seat").clone();
+
+    // `resize` rather than `move`: the generated client names the latter
+    // for a Rust keyword and offers no usable spelling.
+    toplevel.resize(&seat, serial, xdg_toplevel::ResizeEdge::BottomRight);
+    h.pump();
+    assert!(
+        h.state.pointer_drag.is_some(),
+        "the first move request started the drag"
+    );
+
+    // `resize` rather than `move`: the generated client names the latter
+    // for a Rust keyword and offers no usable spelling.
+    toplevel.resize(&seat, serial, xdg_toplevel::ResizeEdge::BottomRight);
+    h.pump();
+    let drag = h.state.pointer_drag.as_ref().expect("the drag survives");
+    assert!(drag.client_requested, "still the client's drag");
+    assert_eq!(drag.id, id);
+    assert!(
+        h.client
+            .last_toplevel_states
+            .contains(&xdg_toplevel::State::Resizing),
+        "the Resizing state the first request set was not unset by the second"
+    );
+}
+
+/// Advertising the harness output the way the backends do, and returning
+/// the proxy the client bound for it. Keeps the global alive in the
+/// caller's binding for as long as it needs the proxy.
+fn advertise_output(h: &mut Harness) -> wayland_client::protocol::wl_output::WlOutput {
+    if h.client.output.is_none() {
+        let _global = h
+            ._output
+            .create_global::<crate::state::ViewportState>(&h.state.display_handle);
+        std::mem::forget(_global);
+        h.pump();
+    }
+    h.client.output.clone().expect("the harness output global")
+}
+
+fn lock_via_client(
+    h: &mut Harness,
+) -> wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1 {
+    let qh = h.queue.handle();
+    let manager = h
+        .client
+        .session_lock_manager
+        .as_ref()
+        .expect("session lock manager")
+        .clone();
+    let lock = manager.lock(&qh, ());
+    h.pump();
+    assert!(h.client.session_locked, "the locker was confirmed");
+    assert!(h.state.locked, "the compositor is locked");
+    lock
+}
+
+fn commit_buffer(
+    h: &mut Harness,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+    width: i32,
+    height: i32,
+    tag: &str,
+) {
+    let qh = h.queue.handle();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let buffer = make_shm_buffer(&shm, &qh, width, height, tag);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    h.pump();
+}
+
+/// Locking takes the pointer as well as the keyboard, and unlocking puts
+/// the pointer back on the window under it. Before the pointer refreshes
+/// were added, the window kept its pointer focus (and any capture) behind
+/// the lock screen, and kept the pre-lock focus after it.
+#[test]
+fn lock_takes_the_pointer_and_unlock_gives_it_back() {
+    let mut h = Harness::new("lock-pointer");
+    let (id, _surface, _xdg, _top, _buf) = h.create_and_map(200, 150, "lock-pointer");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id);
+    let root_surface = h.state.views.get(id).unwrap().surface().unwrap();
+
+    h.state.inject_pointer(50.0, 50.0);
+    h.pump();
+    assert_eq!(
+        h.state.seat.get_pointer().expect("pointer").current_focus(),
+        Some(root_surface.clone()),
+        "the pointer is over the window before the lock"
+    );
+
+    let output = advertise_output(&mut h);
+    let lock = lock_via_client(&mut h);
+    assert_eq!(
+        keyboard_focus(&h),
+        None,
+        "the keyboard goes nowhere until a lock surface commits"
+    );
+    assert_eq!(
+        h.state.seat.get_pointer().expect("pointer").current_focus(),
+        None,
+        "the lock took the pointer off the window"
+    );
+
+    // The lock surface commits and takes the keyboard.
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let lock_surface_wl = compositor.create_surface(&qh, ());
+    let _lock_surface = lock.get_lock_surface(&lock_surface_wl, &output, &qh, ());
+    h.pump();
+    assert_eq!(
+        h.client.lock_surface_configures,
+        vec![(h.client.lock_surface_configures[0].0, 1920, 1080)],
+        "the lock surface was sized to the whole output"
+    );
+    commit_buffer(&mut h, &lock_surface_wl, 1920, 1080, "lock-pointer-buffer");
+    let server_lock_surface = h
+        .state
+        .lock_surfaces
+        .get("UNIT-1")
+        .expect("our lock surface")
+        .wl_surface()
+        .clone();
+    assert_eq!(
+        keyboard_focus(&h),
+        Some(server_lock_surface),
+        "the lock surface holds the keyboard while drawing"
+    );
+
+    lock.unlock_and_destroy();
+    h.pump();
+    assert!(!h.state.locked, "the session unlocked");
+    assert_eq!(
+        h.state.seat.get_pointer().expect("pointer").current_focus(),
+        Some(root_surface),
+        "unlock put the pointer back on the window under it"
+    );
+}
+
+/// Two monitors, two lock surfaces committing in alternation: the second
+/// surface's commit must not steal the keyboard from the first. Focus
+/// moves between lock surfaces only when a key asks (`refocus_lock`).
+#[test]
+fn a_sibling_lock_surface_commit_does_not_steal_keyboard_focus() {
+    let mut h = Harness::new("lock-two-monitors");
+    let (id, _surface, _xdg, _top, _buf) = h.create_and_map(200, 150, "lock-two");
+    h.layout(id, 200, 150, false);
+    h.pump();
+
+    let _first = advertise_output(&mut h);
+    assert_eq!(h.client.outputs.len(), 1, "the harness output is bound");
+
+    // A second head, advertised after the client connected, like a hotplug.
+    let second = smithay::output::Output::new(
+        "UNIT-2".to_owned(),
+        smithay::output::PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: smithay::output::Subpixel::Unknown,
+            make: "Viewport".to_owned(),
+            model: "Unit two".to_owned(),
+            serial_number: String::new(),
+        },
+    );
+    let mode = smithay::output::Mode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    second.change_current_state(
+        Some(mode),
+        Some(smithay::utils::Transform::Normal),
+        None,
+        Some((1920, 0).into()),
+    );
+    second.set_preferred(mode);
+    h.state.map_output_at(&second, (1920, 0));
+    let _second_global =
+        second.create_global::<crate::state::ViewportState>(&h.state.display_handle);
+    h.pump();
+    assert_eq!(h.client.outputs.len(), 2, "the second output was bound");
+    let (output_a, output_b) = (h.client.outputs[0].clone(), h.client.outputs[1].clone());
+
+    let lock = lock_via_client(&mut h);
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let surface_a = compositor.create_surface(&qh, ());
+    let _lock_a = lock.get_lock_surface(&surface_a, &output_a, &qh, ());
+    let surface_b = compositor.create_surface(&qh, ());
+    let _lock_b = lock.get_lock_surface(&surface_b, &output_b, &qh, ());
+    h.pump();
+
+    let server_a = h
+        .state
+        .lock_surfaces
+        .get("UNIT-1")
+        .expect("lock A")
+        .wl_surface()
+        .clone();
+    let server_b = h
+        .state
+        .lock_surfaces
+        .get("UNIT-2")
+        .expect("lock B")
+        .wl_surface()
+        .clone();
+
+    // B commits first and takes the keyboard; A committing afterwards (its
+    // own frame cadence) must leave it there.
+    commit_buffer(&mut h, &surface_b, 1920, 1080, "lock-two-b");
+    assert_eq!(keyboard_focus(&h), Some(server_b.clone()));
+    commit_buffer(&mut h, &surface_a, 1920, 1080, "lock-two-a");
+    assert_eq!(
+        keyboard_focus(&h),
+        Some(server_b),
+        "a sibling lock surface's commit did not steal the keyboard"
+    );
+    let _ = server_a;
+}

@@ -297,6 +297,12 @@ impl ViewportState {
         // `release_input_grabs`.
         self.release_input_grabs();
         self.cancel_screencast_pick();
+        // As in the protocol handler's `lock`: a captured pointer is not
+        // re-aimed by `refresh_pointer_focus`, so end any capture first,
+        // then recompute — while locked that answers with nothing, which
+        // sends the window under the pointer its leave.
+        self.release_any_capture();
+        let _ = self.refresh_pointer_focus();
         self.locked_at = Some(std::time::Instant::now());
         self.lock_warned = false;
         self.lock_surfaces.clear();
@@ -523,6 +529,11 @@ impl ViewportState {
         self.lock_surfaces.clear();
         tracing::info!("session unlocked");
         self.notify(&viewport_ipc::Event::SessionUnlock);
+        // As in the protocol handler's `unlock`: settle the inhibitor answer
+        // for the state change, and put the pointer back on whatever is
+        // under it now that the desk is visible again.
+        self.refresh_idle_inhibit();
+        let _ = self.refresh_pointer_focus();
         // Back to whatever the desktop decides, which for an empty desk is the
         // shell and for a desk with windows is the window that had the
         // keyboard before the lock. `focus_shell_if_idle` is the floor under

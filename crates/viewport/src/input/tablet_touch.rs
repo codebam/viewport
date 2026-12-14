@@ -176,6 +176,8 @@ impl ViewportState {
         let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = event.time();
         // A button on the pen is a click, and it goes to the tool's last
         // reported focus like the tip does — a window a lock screen now
@@ -187,7 +189,7 @@ impl ViewportState {
             tool.button(
                 self,
                 &smithay::input::tablet::tool::ButtonEvent {
-                    serial: SERIAL_COUNTER.next_serial(),
+                    serial,
                     button: event.button(),
                     state: event.button_state(),
                     time,
