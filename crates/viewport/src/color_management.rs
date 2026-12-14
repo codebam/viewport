@@ -122,7 +122,7 @@ struct Feedback {
     /// The identity last announced, so an unchanged answer is not re-sent.
     /// A client is entitled to fetch a new description on every event, and
     /// this runs on every layout.
-    last: Option<u32>,
+    last: Option<u64>,
     /// The version this object was made at, which picks between the
     /// single-number `preferred_changed` and version 2's `preferred_changed2`.
     /// Stored rather than read off the object at send time because the answer
@@ -452,23 +452,26 @@ pub struct ImageDescription {
 /// two descriptions are the same without comparing their contents.
 ///
 /// Monotonic and never reused, because the protocol requires a given identity
-/// to always mean the same description. Identity 0 is reserved by the protocol,
-/// so the counter saturates at `u32::MAX` rather than wrapping onto it — a wrap
-/// would hand 0 out as if it meant something, and reuse any other value's
-/// meaning a second time.
-pub fn next_identity() -> u32 {
-    use std::sync::atomic::AtomicU32;
-    static NEXT: AtomicU32 = AtomicU32::new(1);
+/// to always mean the same description. 64-bit, because that is the width the
+/// protocol gives it: `ready2` and `preferred_changed2` carry it as a high/low
+/// pair, and identities only start over when the whole 64-bit space is spent.
+/// A 32-bit counter has to saturate at `u32::MAX`, and every description
+/// minted from then on shares the last identity — which is the same failure a
+/// wrap has, one value at a time. Identity 0 is reserved by the protocol, so
+/// the counter starts above it.
+pub fn next_identity() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     next_identity_from(&NEXT)
 }
 
 /// The same, from an explicit counter, so the saturation is testable.
-fn next_identity_from(counter: &std::sync::atomic::AtomicU32) -> u32 {
+fn next_identity_from(counter: &std::sync::atomic::AtomicU64) -> u64 {
     use std::sync::atomic::Ordering;
     loop {
         let current = counter.load(Ordering::Relaxed);
         let Some(next) = current.checked_add(1) else {
-            // At `u32::MAX` there is no unused value left; staying there
+            // At `u64::MAX` there is no unused value left; staying there
             // reuses one identity, where wrapping would reuse every one of
             // them and land on the reserved 0 first.
             return current;
@@ -477,9 +480,30 @@ fn next_identity_from(counter: &std::sync::atomic::AtomicU32) -> u32 {
             .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
+            // A version 1 client is sent the low half as the whole identity,
+            // and 0 is invalid there. Spending a value whose low half is zero
+            // costs one identity per four billion and keeps the deprecated
+            // events from ever carrying the reserved number.
+            if current as u32 == 0 {
+                continue;
+            }
             return current;
         }
     }
+}
+
+/// The two halves of an identity, in the order the 64-bit events take them.
+fn identity_halves(identity: u64) -> (u32, u32) {
+    ((identity >> 32) as u32, identity as u32)
+}
+
+/// The 32-bit form a version 1 client is sent.
+///
+/// Version 1's `ready` and `preferred_changed` carry the low half alone, and
+/// only promise it is valid while the object is alive — which the allocator's
+/// low-half rule above keeps true, since it never hands out a zero.
+fn identity32(identity: u64) -> u32 {
+    identity as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +724,20 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<CreatorParams>> for Viewp
                     creator.post_error(Error::InvalidTf, "unknown transfer function");
                     return;
                 };
+                // Only the names this client was actually offered. Version 2
+                // renamed the sRGB curve to `compound_power_2_4` and stopped
+                // advertising `srgb` and `ext_srgb`; a raw number is free to
+                // carry any of the three whatever the client bound at, and
+                // accepting one that was never advertised builds a
+                // description out of a name its protocol version does not
+                // define. The protocol makes that `invalid_tf`.
+                if !supported_transfer_functions(creator.version()).contains(&tf) {
+                    creator.post_error(
+                        Error::InvalidTf,
+                        "the transfer function was not advertised to this client",
+                    );
+                    return;
+                }
                 let Some(transfer) = transfer_from_wire(tf) else {
                     creator.post_error(Error::InvalidTf, "unsupported transfer function");
                     return;
@@ -839,6 +877,10 @@ impl Dispatch<WpImageDescriptionV1, ImageDescription> for ViewportState {
                     return;
                 }
                 let info = data_init.init(information, ());
+                // The info object is made at its parent's version, and that is
+                // what decides between the transfer function names version 2
+                // deprecated and the one that replaced them.
+                let version = info.version();
 
                 // Deferred to an idle rather than sent here, because `done` is
                 // a destructor event. Sending it inside the callback that
@@ -849,7 +891,7 @@ impl Dispatch<WpImageDescriptionV1, ImageDescription> for ViewportState {
                 // finishes, so the client still gets everything in the same
                 // round trip.
                 state.loop_handle.insert_idle(move |_| {
-                    describe(&info, &held);
+                    describe(&info, &held, version);
                     info.done();
                 });
             }
@@ -905,10 +947,21 @@ impl Dispatch<WpColorManagementSurfaceV1, WlSurface> for ViewportState {
                             return;
                         }
 
-                        let Some(data) = image_description.data::<ImageDescription>() else {
+                        // A description that failed — or that is not ready
+                        // yet — carries nothing to attach. Parking `None` for
+                        // it would silently unset the surface's colour, which
+                        // the protocol calls `image_description` rather than
+                        // "use the default".
+                        let held = image_description
+                            .data::<ImageDescription>()
+                            .and_then(|data| data.description.lock().ok().and_then(|held| *held));
+                        let Some(held) = held else {
+                            object.post_error(
+                                Error::ImageDescription,
+                                "the image description is not ready",
+                            );
                             return;
                         };
-                        let held = data.description.lock().ok().and_then(|held| *held);
 
                         // Parked, not applied: the description takes effect when the
                         // client commits, via the post-commit hook registered in
@@ -921,7 +974,7 @@ impl Dispatch<WpColorManagementSurfaceV1, WlSurface> for ViewportState {
                                 .cached_state
                                 .get::<CachedSurfaceColor>()
                                 .pending()
-                                .description = held;
+                                .description = Some(held);
                         });
                     }
 
@@ -994,20 +1047,17 @@ pub const HDR_PEAK_LUMINANCE: f32 = 1000.0;
 /// then never sets an image description on its surface, so the compositor
 /// decodes those PQ bytes as sRGB — lifted blacks and a white that stops at
 /// about 58%, which is the washed-out picture every video looked like.
-fn describe(info: &WpImageDescriptionInfoV1, description: &Description) {
-    const CHROMATICITY: f32 = 1_000_000.0;
-    let xy = |(x, y): (f32, f32)| ((x * CHROMATICITY) as i32, (y * CHROMATICITY) as i32);
-
+fn describe(info: &WpImageDescriptionInfoV1, description: &Description, version: u32) {
     if let Some(named) = named_primaries(&description.primaries) {
         info.primaries_named(named);
     }
-    let (rx, ry) = xy(description.primaries.red);
-    let (gx, gy) = xy(description.primaries.green);
-    let (bx, by) = xy(description.primaries.blue);
-    let (wx, wy) = xy(description.primaries.white);
+    let (rx, ry) = chromaticity(description.primaries.red);
+    let (gx, gy) = chromaticity(description.primaries.green);
+    let (bx, by) = chromaticity(description.primaries.blue);
+    let (wx, wy) = chromaticity(description.primaries.white);
     info.primaries(rx, ry, gx, gy, bx, by, wx, wy);
 
-    if let Some(named) = named_transfer(description.transfer) {
+    if let Some(named) = named_transfer(description.transfer, version) {
         info.tf_named(named);
     }
 
@@ -1075,6 +1125,20 @@ fn displayable_peak(description: &Description) -> f32 {
     }
 }
 
+/// One CIE xy coordinate pair in the protocol's units.
+///
+/// The protocol carries each coordinate multiplied by one million, and the
+/// multiplication is done in `f64` and rounded: an `f32` product truncated by
+/// `as i32` lands a coordinate up to one unit — the last digit the wire format
+/// carries — below the value it names (0.64 is 639,999.98 as an `f32`).
+fn chromaticity((x, y): (f32, f32)) -> (i32, i32) {
+    const CHROMATICITY: f64 = 1_000_000.0;
+    (
+        (f64::from(x) * CHROMATICITY).round() as i32,
+        (f64::from(y) * CHROMATICITY).round() as i32,
+    )
+}
+
 /// The protocol name for a set of primaries, where there is one.
 fn named_primaries(primaries: &Primaries) -> Option<WirePrimaries> {
     supported_primaries()
@@ -1083,12 +1147,18 @@ fn named_primaries(primaries: &Primaries) -> Option<WirePrimaries> {
         .find(|wire| primaries_from_wire(*wire).as_ref() == Some(primaries))
 }
 
-/// The protocol name for a transfer function.
-fn named_transfer(transfer: TransferFunction) -> Option<WireTransferFunction> {
+/// The protocol name for a transfer function, as advertised at `version`.
+fn named_transfer(transfer: TransferFunction, version: u32) -> Option<WireTransferFunction> {
     // Reversed rather than stored, because several names share a curve and
     // the first match is the canonical one.
     Some(match transfer {
         TransferFunction::Linear => WireTransferFunction::ExtLinear,
+        // Version 2 deprecated `srgb` and `ext_srgb` as ambiguous names for
+        // the same curve and gave it an unambiguous one; a v2+ client is told
+        // the name its own protocol version was written against, and a v1
+        // client — which has never been offered `compound_power_2_4` — is
+        // told the one that exists there.
+        TransferFunction::Srgb if version >= 2 => WireTransferFunction::CompoundPower24,
         TransferFunction::Srgb => WireTransferFunction::Srgb,
         TransferFunction::Gamma22 => WireTransferFunction::Gamma22,
         TransferFunction::Gamma28 => WireTransferFunction::Gamma28,
@@ -1171,6 +1241,19 @@ pub fn windows_bt2100_description() -> Description {
 /// something a malicious client can do to itself and nobody else.
 const KNOWN_DESCRIPTIONS: usize = 1024;
 
+/// Whether a description is one the compositor itself hands out.
+///
+/// These are the identities that have to be stable: they are what
+/// `output_description` answers with, so `notify_surface_colour` looks them up
+/// on every layout. Any change to their identity reads as a change of the
+/// preferred description, and is announced to every client holding feedback.
+/// The rest of the table is whatever clients have minted.
+fn compositor_description(description: &Description) -> bool {
+    *description == Description::default()
+        || *description == hdr_description()
+        || *description == windows_scrgb_description()
+}
+
 /// The identity for a description, allocated once per distinct description.
 ///
 /// The protocol requires a given identity to always mean the same description,
@@ -1180,40 +1263,61 @@ const KNOWN_DESCRIPTIONS: usize = 1024;
 /// different, and would make the identity in `preferred_changed` disagree with
 /// the one the client then gets back from `get_preferred`.
 ///
-/// The table is capped at `KNOWN_DESCRIPTIONS` and evicts the *oldest* entry,
-/// which is safe precisely because of what identities are used for. Nothing on
-/// this side maps an identity back to a description — `Feedback.last` holds
-/// one only to notice that the answer is unchanged — and the protocol's
-/// requirement runs identity → description, not description → identity. So
-/// when an evicted description is asked about again it simply gets a new
-/// number, and the worst a client sees is one spurious `preferred_changed`
-/// telling it to look again: an event that is merely unnecessary, never a
-/// description that changed meaning under a client. The descriptions real
-/// sessions live on are asked about constantly, so they re-enter the table
-/// immediately and eviction lands on the mints of a hostile client instead.
-fn identity_for(description: &Description) -> u32 {
-    static KNOWN: Mutex<Vec<(Description, u32)>> = Mutex::new(Vec::new());
+/// The table is capped at `KNOWN_DESCRIPTIONS`. Eviction is oldest-first over
+/// the descriptions clients minted, never over the compositor's own: a FIFO
+/// over everything let any client minting 1024 descriptions push SDR and HDR
+/// out of the table, and the next lookup re-entered them under new identities
+/// — which is `preferred_changed` broadcast to every client in the session,
+/// triggered by a client that need not be one of them. The compositor's
+/// descriptions are a fixed handful and never age out, so no amount of minting
+/// can move them.
+///
+/// Evicting a *client's* description is still safe, and for the reason the
+/// protocol gives: nothing on this side maps an identity back to a
+/// description — `Feedback.last` holds one only to notice that the answer is
+/// unchanged — and the requirement runs identity → description, not
+/// description → identity. A description asked about again after eviction
+/// simply gets a new number, and the worst its client sees is one unnecessary
+/// `preferred_changed` telling it to look again: never a description that
+/// changed meaning under it. The descriptions real sessions live on are asked
+/// about constantly, so they re-enter the table immediately.
+fn identity_for(description: &Description) -> u64 {
+    // (description, identity, pinned)
+    static KNOWN: Mutex<Vec<(Description, u64, bool)>> = Mutex::new(Vec::new());
     let Ok(mut known) = KNOWN.lock() else {
         return next_identity();
     };
-    if let Some((_, identity)) = known.iter().find(|(held, _)| held == description) {
+    if let Some((_, identity, _)) = known.iter().find(|(held, _, _)| held == description) {
         return *identity;
     }
     let identity = next_identity();
+    let pinned = compositor_description(description);
     if known.len() >= KNOWN_DESCRIPTIONS {
-        known.remove(0);
+        // Oldest first, but never one of the compositor's. With every entry
+        // pinned — impossible with three of them and a cap of 1024, but not
+        // unreachable by construction — the oldest goes rather than the
+        // table growing without bound.
+        let oldest = known
+            .iter()
+            .position(|(_, _, pinned)| !*pinned)
+            .unwrap_or(0);
+        known.remove(oldest);
     }
-    known.push((*description, identity));
+    known.push((*description, identity, pinned));
     identity
 }
 
 /// Hand a client a ready image description carrying `description`.
+///
+/// Returns the 64-bit identity the object was given, so a caller that also
+/// holds the surface's feedback entry can record it — the client has just been
+/// told what the description is, and the next layout has nothing to announce.
 fn send_description(
     object: New<WpImageDescriptionV1>,
     description: Description,
     information: Information,
     data_init: &mut DataInit<'_, ViewportState>,
-) {
+) -> u64 {
     let object = data_init.init(
         object,
         ImageDescription {
@@ -1230,12 +1334,12 @@ fn send_description(
     // already in hand.
     let identity = identity_for(&description);
     if object.version() >= 2 {
-        // Identity 0 is reserved, so a 32-bit identity never fills the high
-        // half.
-        object.ready2(0, identity);
+        let (high, low) = identity_halves(identity);
+        object.ready2(high, low);
     } else {
-        object.ready(identity);
+        object.ready(identity32(identity));
     }
+    identity
 }
 
 /// Hand a client an image description that fails as soon as it is made.
@@ -1363,12 +1467,25 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, WlSurface> for ViewportState {
                 }
                 let output = state.output_of_surface(surface);
                 let description = output_description(state, output.as_ref());
-                send_description(
+                let identity = send_description(
                     image_description,
                     description,
                     Information::Allowed,
                     data_init,
                 );
+                // The client now holds this description, so the next layout
+                // has nothing to announce: without this, `Feedback.last`
+                // stayed at whatever was last pushed and every `get_preferred`
+                // was followed by a `preferred_changed` for the same identity
+                // — a hint to fetch what the client had just fetched.
+                if let Some(entry) = state
+                    .color_management
+                    .feedback
+                    .iter_mut()
+                    .find(|entry| &entry.object == object)
+                {
+                    entry.last = Some(identity);
+                }
             }
             // A destructor is legal on an inert object; there is nothing to
             // unset here (feedback only reads).
@@ -1412,7 +1529,19 @@ impl ViewportState {
             return None;
         }
         let mut root = surface.clone();
-        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        // The same holds for every surface on the way up, and the walk must
+        // not depend on Smithay tidying the tree in the order that keeps a
+        // live child pointing at a live parent: `get_parent` dereferences the
+        // surface it is handed, so a destroyed — or destroying — ancestor
+        // would take the compositor down instead of answering "not a window".
+        // A dead ancestor is no window's root either, so the answer is `None`.
+        loop {
+            if !root.is_alive() {
+                return None;
+            }
+            let Some(parent) = smithay::wayland::compositor::get_parent(&root) else {
+                break;
+            };
             root = parent;
         }
         let view = self.views.find_by_surface(&root)?;
@@ -1443,7 +1572,7 @@ impl ViewportState {
     pub fn notify_surface_colour(&mut self) {
         self.color_management.reap();
 
-        let current: Vec<(usize, u32)> = self
+        let current: Vec<(usize, u64)> = self
             .color_management
             .feedback
             .iter()
@@ -1467,9 +1596,10 @@ impl ViewportState {
             // `ready2` replaced `ready`: a 32-bit identity can be recycled, and
             // the pair is what says a description record is the same one.
             if entry.version >= 2 {
-                entry.object.preferred_changed2(0, identity);
+                let (high, low) = identity_halves(identity);
+                entry.object.preferred_changed2(high, low);
             } else {
-                entry.object.preferred_changed(identity);
+                entry.object.preferred_changed(identity32(identity));
             }
         }
     }
@@ -1599,20 +1729,45 @@ mod tests {
 
     #[test]
     fn identities_saturate_at_the_top_rather_than_wrapping() {
-        // The old counter did `fetch_add` and wrapped: at `u32::MAX` it came
-        // back around onto the reserved 0, handing out an identity the
-        // protocol says can never mean anything, and reusing every value's
-        // meaning after it. Saturating reuses one identity instead — the
-        // smaller failure by far, and unreachable outside four billion
-        // descriptions in one session.
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let counter = AtomicU32::new(u32::MAX - 1);
-        assert_eq!(next_identity_from(&counter), u32::MAX - 1);
-        assert_eq!(counter.load(Ordering::Relaxed), u32::MAX);
-        assert_eq!(next_identity_from(&counter), u32::MAX);
-        assert_eq!(next_identity_from(&counter), u32::MAX);
-        assert_eq!(next_identity_from(&counter), u32::MAX);
+        // The old counter did `fetch_add` and wrapped: at the top it came back
+        // around onto the reserved 0, handing out an identity the protocol
+        // says can never mean anything, and reusing every value's meaning
+        // after it. Saturating reuses one identity instead — the smaller
+        // failure by far, and unreachable now that the counter is 64-bit.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_identity_from(&counter), u64::MAX - 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(next_identity_from(&counter), u64::MAX);
+        assert_eq!(next_identity_from(&counter), u64::MAX);
+        assert_eq!(next_identity_from(&counter), u64::MAX);
         assert_ne!(next_identity(), 0);
+    }
+
+    #[test]
+    fn an_identity_with_a_zero_low_half_is_never_handed_out() {
+        // Version 1 clients are sent the low 32 bits as the whole identity,
+        // and 0 is invalid there. A 32-bit counter could not reach the point
+        // where the low half is zero without having already saturated; a
+        // 64-bit one passes through it, so the value is spent rather than
+        // sent.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = AtomicU64::new(u64::from(u32::MAX));
+        assert_eq!(next_identity_from(&counter), u64::from(u32::MAX));
+        assert_eq!(counter.load(Ordering::Relaxed), 1 << 32);
+        // 1 << 32 has a zero low half: skipped, and the next value returned.
+        assert_eq!(next_identity_from(&counter), (1 << 32) + 1);
+        assert_ne!(identity32(1 << 32 | 1), 0);
+    }
+
+    #[test]
+    fn the_two_halves_of_an_identity_are_high_then_low() {
+        // `ready2` and `preferred_changed2` take the high half first. Sending
+        // the pair the other way round would still round-trip through this
+        // side's own bookkeeping and confuse every client that compares them.
+        assert_eq!(identity_halves(0x0000_0002_0000_0001), (2, 1));
+        assert_eq!(identity_halves(1), (0, 1));
+        assert_eq!(identity32(0x0000_0002_0000_0001), 1);
     }
 
     #[test]
@@ -1708,13 +1863,92 @@ mod tests {
         assert_eq!(description.transfer, TransferFunction::Pq);
         assert_eq!(description.primaries, Primaries::BT2020);
         assert_eq!(
-            named_transfer(description.transfer),
+            named_transfer(description.transfer, 3),
             Some(WireTransferFunction::St2084Pq)
         );
         assert_eq!(
             named_primaries(&description.primaries),
             Some(WirePrimaries::Bt2020)
         );
+    }
+
+    #[test]
+    fn the_srgb_curve_is_named_by_the_name_the_client_was_told() {
+        // `describe` reports a named transfer function alongside the
+        // chromaticities, and version 2 deprecated `srgb` in favour of
+        // `compound_power_2_4` for the same curve. A v2+ client is sent the
+        // name its version was written against; a v1 client has never been
+        // offered the new name, so it gets the old one.
+        assert_eq!(
+            named_transfer(TransferFunction::Srgb, 1),
+            Some(WireTransferFunction::Srgb)
+        );
+        assert_eq!(
+            named_transfer(TransferFunction::Srgb, 2),
+            Some(WireTransferFunction::CompoundPower24)
+        );
+        assert_eq!(
+            named_transfer(TransferFunction::Srgb, 3),
+            Some(WireTransferFunction::CompoundPower24)
+        );
+
+        // And the name sent is always one that version was offered.
+        for version in 1..=3 {
+            for transfer in [
+                TransferFunction::Srgb,
+                TransferFunction::Linear,
+                TransferFunction::Gamma22,
+                TransferFunction::Gamma28,
+                TransferFunction::Pq,
+                TransferFunction::Hlg,
+            ] {
+                let named = named_transfer(transfer, version).expect("every curve here is named");
+                assert!(
+                    supported_transfer_functions(version).contains(&named),
+                    "{transfer:?} is described as {named:?} at version {version}, \
+                     which that version is not offered"
+                );
+                assert_eq!(transfer_from_wire(named), Some(transfer));
+            }
+        }
+    }
+
+    #[test]
+    fn a_chromaticity_keeps_the_precision_the_wire_format_was_given() {
+        // The protocol carries each coordinate multiplied by one million, so
+        // the last digit is one ppm. Truncating the f32 product loses it: 0.64
+        // is 0.63999998 as an f32, and `as i32` on 639999.98 sends 639,999.
+        // BT.709's red primary is exactly 0.64, so this was not a corner.
+        assert_eq!(chromaticity((0.640, 0.330)), (640_000, 330_000));
+        assert_eq!(chromaticity((0.300, 0.600)), (300_000, 600_000));
+        assert_eq!(chromaticity((0.150, 0.060)), (150_000, 60_000));
+        // D65, the white point every description here starts from.
+        assert_eq!(chromaticity((0.3127, 0.3290)), (312_700, 329_000));
+
+        // And every primary this compositor sends lands on the exact decimal
+        // it was defined with, not one ppm below it.
+        for primaries in [
+            Primaries::SRGB,
+            Primaries::BT2020,
+            Primaries::DISPLAY_P3,
+            Primaries::ADOBE_RGB,
+        ] {
+            for (x, y) in [
+                primaries.red,
+                primaries.green,
+                primaries.blue,
+                primaries.white,
+            ] {
+                let (wire_x, wire_y) = chromaticity((x, y));
+                for (value, wire) in [(x, wire_x), (y, wire_y)] {
+                    assert_eq!(
+                        f64::from(wire),
+                        (f64::from(value) * 1_000_000.0).round(),
+                        "{value} went out as {wire}, one ppm off the value it names"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1859,6 +2093,56 @@ mod tests {
             identity_for(&Description::default()),
             identity_for(&hdr_description())
         );
+    }
+
+    #[test]
+    fn a_client_minting_descriptions_cannot_evict_the_compositors_own() {
+        // The table is capped, so a client can always fill it. What it must
+        // not be able to do is push SDR or HDR out: those are the descriptions
+        // `notify_surface_colour` looks up on every layout, and a new identity
+        // for one of them is `preferred_changed` sent to every client in the
+        // session — a broadcast from a client that need not be one of the
+        // victims. They are pinned; the client's own mints are not.
+        let sdr = identity_for(&Description::default());
+        let hdr = identity_for(&hdr_description());
+        assert!(compositor_description(&Description::default()));
+        assert!(compositor_description(&hdr_description()));
+        assert!(compositor_description(&windows_scrgb_description()));
+
+        let client = Description {
+            transfer: TransferFunction::Srgb,
+            primaries: Primaries::BT2020,
+            reference_luminance: 999.0,
+        };
+        assert!(!compositor_description(&client));
+        let first = identity_for(&client);
+
+        // More distinct descriptions than the table holds, which is what a
+        // hostile client does with a parametric creator.
+        for step in 0..(KNOWN_DESCRIPTIONS + 6) {
+            let minted = Description {
+                reference_luminance: 1_000.0 + step as f32,
+                ..client
+            };
+            identity_for(&minted);
+        }
+
+        assert_eq!(
+            identity_for(&Description::default()),
+            sdr,
+            "the SDR description changed identity under a client's mints"
+        );
+        assert_eq!(
+            identity_for(&hdr_description()),
+            hdr,
+            "the HDR description changed identity under a client's mints"
+        );
+
+        // The client's own description *is* evictable — nothing depends on its
+        // identity — and it comes back with a fresh number rather than a
+        // recycled one.
+        let second = identity_for(&client);
+        assert_ne!(first, second);
     }
 
     #[test]
