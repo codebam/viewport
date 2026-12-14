@@ -731,10 +731,20 @@ fn art_url(url: &str) -> String {
 /// nothing about what a read of it returns, and several of them never end.
 /// Checked before the extension for exactly that reason: `zero.png` is still
 /// `/dev/zero`.
-fn in_pseudo_filesystem(path: &std::path::Path) -> bool {
+///
+/// Shared with [`crate::sound`], which refuses a `sound-file` hint the same
+/// way: the two are the bus-supplied paths that reach a file reader.
+pub(crate) fn in_pseudo_filesystem(path: &std::path::Path) -> bool {
     use std::path::Component;
+    // Only an absolute path names one of these directories: `sounds/dev/…`
+    // relative to the working directory is a directory someone made, not
+    // `/dev`, and refusing it by name would be a false positive.
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
     matches!(
-        path.components().nth(1),
+        components.next(),
         Some(Component::Normal(name)) if name == "proc" || name == "sys" || name == "dev"
     )
 }

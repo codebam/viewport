@@ -118,8 +118,10 @@ const DECODED_BUDGET: usize = 64 * 1024 * 1024;
 /// discipline [`crate::icon::art_data_url`] applies to cover art: the size
 /// comes from the open file rather than from the name, so what is checked is
 /// the inode that would be read, and a device or a FIFO named like a sound is
-/// refused before anything blocks on it. A theme sound is a second or two of
-/// stereo; nothing honest comes near this.
+/// refused before anything blocks on it. The size check is not the bound
+/// either: [`read_capped`] enforces it as the bytes arrive, because a file may
+/// grow between the measurement and the read. A theme sound is a second or two
+/// of stereo; nothing honest comes near this.
 const MAX_FILE: u64 = 32 << 20;
 
 /// Most samples one decode may produce.
@@ -140,14 +142,24 @@ struct Cache {
     map: HashMap<PathBuf, Arc<Pcm>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
+    /// What `bytes` is kept under. [`DECODED_BUDGET`] in a running
+    /// compositor, and a few bytes in a test: the eviction rule is the same
+    /// arithmetic either way, and a unit test that had to allocate 64 MiB to
+    /// reach it would not be run.
+    budget: usize,
 }
 
 impl Cache {
     fn new() -> Self {
+        Self::with_budget(DECODED_BUDGET)
+    }
+
+    fn with_budget(budget: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
+            budget,
         }
     }
 
@@ -174,7 +186,7 @@ impl Cache {
     /// take from it, and one oversized entry is a bound of its own.
     fn insert(&mut self, path: PathBuf, pcm: Arc<Pcm>) {
         let bytes = pcm.bytes();
-        while self.bytes + bytes > DECODED_BUDGET {
+        while self.bytes + bytes > self.budget {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -539,32 +551,36 @@ fn format(pcm: &Pcm) -> anyhow::Result<Vec<u8>> {
 /// many times over, and holding it there is what lets the second notification
 /// skip this entirely.
 ///
-/// Before anything is read, the file is measured: the path arrives off the
-/// bus, and the checks in [`MAX_FILE`] are what keep a hint from naming
-/// something endless or enormous.
+/// The path arrives off the bus, so nothing about it is trusted: see
+/// [`open_sound`] for the open, and [`read_capped`] for what keeps a file
+/// that grows while it is being read from running past [`MAX_FILE`].
 fn decode(path: &Path) -> anyhow::Result<Pcm> {
+    decode_capped(path, MAX_FILE, MAX_SAMPLES)
+}
+
+/// [`decode`] with the bounds as arguments.
+///
+/// The caps are parameters only so a test can drive them at a scale a test
+/// can afford — reaching the production ones would mean a 32 MiB file and
+/// sixteen million decoded samples. The arithmetic is the same either way.
+fn decode_capped(path: &Path, file_cap: u64, sample_cap: usize) -> anyhow::Result<Pcm> {
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::TrackType;
     use symphonia::core::io::MediaSourceStream;
 
-    let file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    // A length check alone never fires on `/dev/zero`, which reports no size
-    // at all, and a FIFO with no writer blocks forever — so the regular-file
-    // check comes first, on the inode rather than the name.
-    if !meta.is_file() {
-        anyhow::bail!("{} is not a regular file", path.display());
-    }
-    if meta.len() > MAX_FILE {
-        anyhow::bail!(
-            "{} is {} bytes, past the {} a notification sound may be",
-            path.display(),
-            meta.len(),
-            MAX_FILE
-        );
-    }
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
+    let file = open_sound(path, file_cap)?;
+    // The whole file, and never more than the cap: the metadata above was a
+    // measurement of the inode at one instant, and a file another process is
+    // writing to can be past it by the time the read starts. One byte past
+    // the cap is what says which of the two happened.
+    let bytes = read_capped(&file, file_cap)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} grew past the {file_cap} bytes a notification sound may be",
+            path.display()
+        )
+    })?;
+    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
 
     // The extension, as a hint only. It is what distinguishes the `.oga` and
     // `.wav` a theme mixes freely, and probing still decides — a hint that is
@@ -610,7 +626,7 @@ fn decode(path: &Path) -> anyhow::Result<Pcm> {
         samples.append(&mut frame);
         // Defensively, past the probe: a file that decompresses large stops
         // here rather than growing until the allocation does.
-        if samples.len() > MAX_SAMPLES {
+        if samples.len() > sample_cap {
             anyhow::bail!("{} decodes to more than the sample cap", path.display());
         }
     }
@@ -623,6 +639,68 @@ fn decode(path: &Path) -> anyhow::Result<Pcm> {
         channels,
         samples,
     })
+}
+
+/// Open a path a `sound-file` hint named, refusing anything that is not a
+/// regular file of a size worth reading.
+///
+/// The hint's path is chosen by whoever published the notification, and
+/// `resolve` only proved it was a regular file at one instant: swapping a
+/// regular file for a FIFO between that `stat` and this open is a race any
+/// sender can win, and a blocking `open` on a FIFO with no writer never
+/// returns — the single sound thread would be gone for the session. `O_NONBLOCK`
+/// makes the open return either way, and the decision is then made on the
+/// descriptor, which is the inode that would actually be read.
+///
+/// The pseudo-filesystems are refused by name as well, before the open:
+/// `/proc`, `/sys` and `/dev` hold files whose contents are whatever the
+/// kernel makes them, and several of them report themselves as regular files
+/// of a plausible size. Nothing there is a sound.
+fn open_sound(path: &Path, file_cap: u64) -> anyhow::Result<std::fs::File> {
+    if crate::mpris::in_pseudo_filesystem(path) {
+        anyhow::bail!("{} is not a file a sound may come from", path.display());
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+
+    let meta = file.metadata()?;
+    // A length check alone never fires on `/dev/zero`, which reports no size
+    // at all, and a FIFO with no writer blocks forever — so the regular-file
+    // check comes first, on the inode rather than the name.
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > file_cap {
+        anyhow::bail!(
+            "{} is {} bytes, past the {} a notification sound may be",
+            path.display(),
+            meta.len(),
+            file_cap
+        );
+    }
+    Ok(file)
+}
+
+/// Read at most `cap` bytes, and say so when there were more.
+///
+/// `Take` is the enforcement, not the metadata check in [`open_sound`]: a
+/// file another process is appending to grows between the measurement and the
+/// read, and a `/proc` entry can report a size unrelated to what reading it
+/// returns. One byte past the cap is read for the sole purpose of telling a
+/// file that happens to be exactly the cap from one that outgrew it.
+fn read_capped(source: impl std::io::Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    source.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= cap).then_some(bytes))
 }
 
 /// Finding a named sound in the installed sound theme.
@@ -981,5 +1059,221 @@ mod tests {
             samples: vec![0.0; 8],
         };
         assert_eq!(pcm.stride(), 8, "two f32 samples to a frame");
+    }
+
+    /// A scratch directory for the tests that need real files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("viewport-sound-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        dir
+    }
+
+    /// A minimal mono 16-bit PCM WAV, which is the format symphonia's `wav`
+    /// feature decodes and the one a hand-installed sound often is.
+    fn wav(frames: u32) -> Vec<u8> {
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&8_000u32.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend(
+            std::iter::repeat(0i16)
+                .take(frames as usize)
+                .flat_map(i16::to_le_bytes),
+        );
+        bytes
+    }
+
+    /// A PCM value of a chosen byte size, for the cache tests.
+    fn pcm(bytes: usize) -> Arc<Pcm> {
+        assert_eq!(bytes % 4, 0, "f32 samples come in four-byte units");
+        Arc::new(Pcm {
+            rate: 8_000,
+            channels: 1,
+            samples: vec![0.0; bytes / 4],
+        })
+    }
+
+    #[test]
+    fn a_sound_within_the_bounds_decodes() {
+        let dir = scratch("decode");
+        let path = dir.join("bell.wav");
+        std::fs::write(&path, wav(64)).expect("a wav");
+
+        let decoded = decode(&path).expect("a small wav should decode");
+        assert_eq!(decoded.rate, 8_000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.samples.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_past_the_size_cap_is_refused_before_it_is_read() {
+        let dir = scratch("oversize");
+        let path = dir.join("bell.wav");
+        // Sparse, so the test does not write thirty-two megabytes to prove a
+        // check that never reads them.
+        std::fs::File::create(&path)
+            .expect("a file")
+            .set_len(MAX_FILE + 1)
+            .expect("a file one byte past the cap");
+
+        let error = decode(&path)
+            .err()
+            .expect("a file past the cap should be refused");
+        assert!(error.to_string().contains("past the"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_decode_that_runs_past_the_sample_cap_is_stopped() {
+        let dir = scratch("samples");
+        let path = dir.join("bell.wav");
+        std::fs::write(&path, wav(64)).expect("a wav");
+
+        // Sixty-four frames against a cap of eight. The check lives in the
+        // decode loop, and this reaches the same arithmetic MAX_SAMPLES does
+        // without needing a compressed file the size of a small album.
+        let error = decode_capped(&path, MAX_FILE, 8)
+            .err()
+            .expect("past the sample cap");
+        assert!(error.to_string().contains("sample cap"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap is enforced by the read, not by the size measured before it:
+    /// a file an appending writer grows between the two would otherwise be
+    /// read whole.
+    #[test]
+    fn a_reader_past_the_cap_is_refused_rather_than_truncated() {
+        assert_eq!(
+            read_capped(Cursor::new(vec![0u8; 8]), 8).expect("a read"),
+            Some(vec![0u8; 8]),
+            "a file exactly at the cap is read"
+        );
+        assert_eq!(
+            read_capped(Cursor::new(vec![0u8; 9]), 8).expect("a read"),
+            None,
+            "one byte past the cap is refused"
+        );
+        // The shape of `/dev/zero`: a reader with no end at all still stops.
+        assert_eq!(
+            read_capped(std::io::repeat(0u8), 8).expect("a read"),
+            None,
+            "an endless reader is not read forever"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_named_like_a_sound_is_refused_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = scratch("fifo");
+        let fifo = dir.join("bell.ogg");
+        let path = CString::new(fifo.as_os_str().as_bytes()).expect("a path");
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        // On a thread with a deadline, because the defect this covers is that
+        // `decode` never returns: a test harness that hangs reports nothing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opened = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode(&opened).is_err());
+        });
+        let refused = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("decode blocked on a fifo with no writer");
+        assert!(refused, "a fifo is not a sound file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `sound-file` hint may name anything on the machine, and `/proc` and
+    /// `/dev` hold files that report as regular and read forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sound_from_a_pseudo_filesystem_is_refused() {
+        for path in ["/dev/zero", "/proc/self/environ", "/sys/kernel/vmcoreinfo"] {
+            let error = decode(Path::new(path))
+                .err()
+                .expect("a pseudo-file is not a sound");
+            assert!(
+                error.to_string().contains("not a file a sound"),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_running_cache_is_held_to_the_decoded_budget() {
+        assert_eq!(Cache::new().budget, DECODED_BUDGET);
+    }
+
+    #[test]
+    fn the_cache_evicts_what_was_played_least_recently() {
+        let mut cache = Cache::with_budget(32);
+        let (a, b, c) = (
+            PathBuf::from("/a.oga"),
+            PathBuf::from("/b.oga"),
+            PathBuf::from("/c.oga"),
+        );
+        cache.insert(a.clone(), pcm(16));
+        cache.insert(b.clone(), pcm(16));
+        assert_eq!(cache.bytes, 32);
+        assert_eq!(cache.order.len(), 2);
+
+        // Playing `a` makes `b` the least recently used, so `b` is what the
+        // next insertion has to evict.
+        assert!(cache.get(&a).is_some());
+        cache.insert(c.clone(), pcm(16));
+        assert!(cache.get(&a).is_some(), "a was played most recently");
+        assert!(cache.get(&c).is_some());
+        assert!(cache.get(&b).is_none(), "b should have been evicted");
+        assert_eq!(cache.bytes, 32, "the accounting follows the evictions");
+        assert_eq!(cache.order.len(), 2);
+    }
+
+    #[test]
+    fn replacing_an_entry_takes_its_old_size_off_the_books() {
+        let mut cache = Cache::with_budget(64);
+        let path = PathBuf::from("/a.oga");
+        cache.insert(path.clone(), pcm(32));
+        // A second decode of the same path, smaller than the first.
+        cache.insert(path.clone(), pcm(16));
+
+        assert_eq!(cache.bytes, 16, "the replaced size must not stay counted");
+        assert_eq!(cache.order.len(), 1, "one entry, one place in the queue");
+        assert!(cache.get(&path).is_some());
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_whole_budget_is_still_cached_alone() {
+        let mut cache = Cache::with_budget(32);
+        let small = PathBuf::from("/small.oga");
+        let huge = PathBuf::from("/huge.oga");
+        cache.insert(small.clone(), pcm(16));
+        cache.insert(huge.clone(), pcm(64));
+
+        assert!(cache.get(&small).is_none(), "everything else is evicted");
+        assert!(cache.get(&huge).is_some());
+        assert_eq!(cache.bytes, 64, "one oversized entry is a bound of its own");
+        assert_eq!(cache.order.len(), 1);
     }
 }
