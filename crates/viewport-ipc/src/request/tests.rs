@@ -1654,3 +1654,90 @@ fn the_one_pass_gate_stays_closed_on_large_non_layout_messages() {
     let plain = format!(r#"{{"type":"session.save","state":"{filler}"}}"#);
     assert!(decode_view_layout(plain.as_bytes()).is_none());
 }
+
+#[test]
+fn retained_config_values_over_the_cap_are_parse_errors() {
+    // theme, rules, layer_rules, workspaces and wallpaper_options are retained
+    // whole, deep-cloned on every notify_config and persisted by config.save.
+    // A ~1MiB document (the framing ceiling) must not get in that door, and
+    // neither must one nested past the depth cap.
+    let big = "x".repeat(MAX_CONFIG_VALUE_BYTES + 1);
+    for (wire, field) in [
+        ("config.theme", "value"),
+        ("config.rules", "value"),
+        ("config.layer_rules", "rules"),
+        ("config.workspaces", "rules"),
+        ("config.wallpaper_options", "options"),
+    ] {
+        let msg = format!(r#"{{"type":"{wire}","{field}":"{big}"}}"#);
+        let error = crate::parse(msg.as_bytes()).unwrap_err();
+        let crate::ParseError::BadBody { name, message } = error else {
+            panic!("{wire}: should be a bad body, not {error:?}");
+        };
+        assert_eq!(name, wire);
+        assert!(message.contains("bytes"), "{wire}: {message}");
+        assert!(
+            message.contains(&MAX_CONFIG_VALUE_BYTES.to_string()),
+            "{wire}: {message}"
+        );
+    }
+
+    // Depth: 33 levels of array nesting inside the value (the root is level 0).
+    let deep = format!(
+        "{}1{}",
+        "[".repeat(MAX_CONFIG_VALUE_DEPTH + 1),
+        "]".repeat(MAX_CONFIG_VALUE_DEPTH + 1)
+    );
+    let msg = format!(r#"{{"type":"config.rules","value":{deep}}}"#);
+    let error = crate::parse(msg.as_bytes()).unwrap_err();
+    let crate::ParseError::BadBody { name, message } = error else {
+        panic!("deep rules: should be a bad body, not {error:?}");
+    };
+    assert_eq!(name, "config.rules");
+    assert!(message.contains("nested deeper"), "{message}");
+
+    // At the caps, not over them, parses: a string whose serialised form is
+    // exactly the byte cap, and nesting exactly at the depth cap.
+    let at_cap = "x".repeat(MAX_CONFIG_VALUE_BYTES - 2); // quotes
+    let msg = format!(r#"{{"type":"config.theme","value":"{at_cap}"}}"#);
+    let parsed = crate::parse(msg.as_bytes());
+    assert!(
+        matches!(parsed, Ok(Request::ConfigTheme { .. })),
+        "at-cap theme should parse: {parsed:?}"
+    );
+    // Depth is counted from the value's own root: a value nested
+    // MAX_CONFIG_VALUE_DEPTH deep parses; one more level does not (above).
+    let at_depth = format!(
+        "{}1{}",
+        "[".repeat(MAX_CONFIG_VALUE_DEPTH),
+        "]".repeat(MAX_CONFIG_VALUE_DEPTH)
+    );
+    let msg = format!(r#"{{"type":"config.rules","value":{at_depth}}}"#);
+    let parsed = crate::parse(msg.as_bytes());
+    assert!(
+        matches!(parsed, Ok(Request::ConfigRules { .. })),
+        "at-depth rules should parse: {parsed:?}"
+    );
+
+    // Absent still clears / leaves alone, and an explicit null still reads as
+    // None — the bound changed nothing about the option's meaning.
+    assert_eq!(
+        parse(r#"{"type":"config.theme"}"#),
+        Request::ConfigTheme { value: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.theme","value":null}"#),
+        Request::ConfigTheme { value: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.wallpaper_options","options":null}"#),
+        Request::ConfigWallpaperOptions { options: None }
+    );
+    // Ordinary small payloads are untouched.
+    assert_eq!(
+        parse(r#"{"type":"config.layer_rules","rules":[{"match":{"namespace":"bar"}}]}"#),
+        Request::ConfigLayerRules {
+            rules: Some(serde_json::json!([{"match":{"namespace":"bar"}}]))
+        }
+    );
+}

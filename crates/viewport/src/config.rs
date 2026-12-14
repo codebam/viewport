@@ -16,6 +16,32 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Refuse a retained config `Value` over the parse-time bounds the IPC side
+/// enforces (`viewport_ipc::request::config_value_error`): at most
+/// `MAX_CONFIG_VALUE_BYTES` serialised bytes, nested at most
+/// `MAX_CONFIG_VALUE_DEPTH` deep.
+///
+/// The config file and the settings overlay feed the same retained fields
+/// (`theme`, `rules`, `wallpaper_options`, and each output's
+/// `wallpaper_options`) that the `config.*` requests set, and they are
+/// re-broadcast whole on every `notify_config` and persisted whole by
+/// `config.save`. Bounding them only on the socket would leave the file —
+/// the first thing read at startup — as the unbounded door. `workspaces` and
+/// `layer_rules` arrive already typed (`HashMap`/`Vec` of configs compiled
+/// and count-capped in `layer::Rules::compile`), and the per-output
+/// `wallpaper_options` is retained the same way the page-level one is, so it
+/// takes the same bound.
+fn ensure_value_within_bounds(
+    path: &Path,
+    key: &str,
+    value: &serde_json::Value,
+) -> anyhow::Result<()> {
+    match viewport_ipc::request::config_value_error(value) {
+        Some(message) => Err(anyhow::anyhow!("{}: {key}: {message}", path.display())),
+        None => Ok(()),
+    }
+}
+
 /// A single `outputs` entry.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -1282,6 +1308,24 @@ pub fn load(path: &Path) -> anyhow::Result<Option<File>> {
     // misplaced comma findable rather than "config is invalid".
     let mut file: File =
         serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    // The retained `Value` keys, bounded where they are read — the file is
+    // the first door these payloads come through, and everything downstream
+    // (notify_config's clone-and-broadcast, config.save's whole-document
+    // write) pays for whatever size is let in here.
+    if let Some(value) = file.theme.as_ref() {
+        ensure_value_within_bounds(path, "theme", value)?;
+    }
+    if let Some(value) = file.rules.as_ref() {
+        ensure_value_within_bounds(path, "rules", value)?;
+    }
+    if let Some(value) = file.wallpaper_options.as_ref() {
+        ensure_value_within_bounds(path, "wallpaper_options", value)?;
+    }
+    for (name, output) in file.outputs.iter() {
+        if let Some(value) = output.wallpaper_options.as_ref() {
+            ensure_value_within_bounds(path, &format!("outputs.{name}.wallpaper_options"), value)?;
+        }
+    }
     // The shell URL is privileged, and it can come from the config file just
     // as it can from `--url`. Resolve it the same way and apply the same
     // origin policy here, so a remote shell is refused at load with the file
@@ -2773,6 +2817,53 @@ mod tests {
         let file = load(&path).expect("valid config").expect("present");
         let env = file.env.expect("env block");
         assert_eq!(env.get("MOZ_ENABLE_WAYLAND").map(String::as_str), Some("1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_retained_value_over_the_byte_or_depth_cap_is_refused() {
+        // theme, rules and wallpaper_options (and each output's
+        // wallpaper_options) are retained whole, cloned and re-broadcast on
+        // every notify_config and persisted whole by config.save. The socket
+        // setters bound them at parse (viewport-ipc); the file is the other
+        // door into the same retained state, so it takes the same bound,
+        // naming the file and the key.
+        let dir =
+            std::env::temp_dir().join(format!("viewport-retained-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.json");
+        let big = "x".repeat(viewport_ipc::request::MAX_CONFIG_VALUE_BYTES + 1);
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(viewport_ipc::request::MAX_CONFIG_VALUE_DEPTH + 1),
+            "]".repeat(viewport_ipc::request::MAX_CONFIG_VALUE_DEPTH + 1)
+        );
+        for (json, key) in [
+            (format!(r#"{{"theme":"{big}"}}"#), "theme"),
+            (format!(r#"{{"rules":"{big}"}}"#), "rules"),
+            (
+                format!(r#"{{"wallpaper_options":"{big}"}}"#),
+                "wallpaper_options",
+            ),
+            (
+                format!(r#"{{"outputs":{{"DP-1":{{"wallpaper_options":"{big}"}}}}}}"#),
+                "outputs.DP-1.wallpaper_options",
+            ),
+            (format!(r#"{{"theme":{deep}}}"#), "theme"),
+        ] {
+            std::fs::write(&path, &json).expect("config");
+            let error = load(&path).expect_err("must be refused").to_string();
+            assert!(error.contains(key), "{key}: {error}");
+            assert!(error.contains("config.json"), "{error}");
+        }
+        // Ordinary payloads still load whole.
+        std::fs::write(
+            &path,
+            r##"{"theme":{"bg":"#111"},"rules":[{"app_id":"foot"}],"wallpaper_options":{"n":1}}"##,
+        )
+        .expect("config");
+        let file = load(&path).expect("valid config").expect("present");
+        assert!(file.theme.is_some() && file.rules.is_some() && file.wallpaper_options.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

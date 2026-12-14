@@ -1066,7 +1066,11 @@ pub enum Request {
     ConfigWallpaperOptions {
         /// The full options object handed to the extension. Absent clears it,
         /// which the extension sees as an empty object.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         options: Option<serde_json::Value>,
     },
 
@@ -1423,7 +1427,11 @@ pub enum Request {
     #[serde(rename = "config.theme")]
     ConfigTheme {
         /// The new theme, as the file's `theme` value.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         value: Option<serde_json::Value>,
     },
 
@@ -1437,7 +1445,11 @@ pub enum Request {
     #[serde(rename = "config.rules")]
     ConfigRules {
         /// The new rule set, as the file's `rules` value.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         value: Option<serde_json::Value>,
     },
 
@@ -1451,7 +1463,11 @@ pub enum Request {
     #[serde(rename = "config.layer_rules")]
     ConfigLayerRules {
         /// The new ordered rule set, as the file's `layer_rules` value.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         rules: Option<serde_json::Value>,
     },
 
@@ -1481,7 +1497,11 @@ pub enum Request {
     #[serde(rename = "config.workspaces")]
     ConfigWorkspaces {
         /// The new rule set, as the file's `workspaces` value.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         rules: Option<serde_json::Value>,
     },
 
@@ -2248,6 +2268,111 @@ pub const MAX_LAYOUT_EXTENSIONS: usize = 256;
 
 /// How many extension names one `config.extensions` enable/disable list may carry.
 pub const MAX_EXTENSION_NAMES: usize = 256;
+
+/// The largest retained config `Value` payload, in serialised bytes.
+///
+/// `config.theme`, `config.rules`, `config.layer_rules`, `config.workspaces`
+/// and `config.wallpaper_options` are kept whole in the compositor's `Config`,
+/// deep-cloned and re-broadcast on every `notify_config`, and written whole
+/// to `settings.json` by `config.save`. The lists this crate already bounds
+/// (`workspace.list`, `shell.overlay`, `gesture.capture`, ...) cap their
+/// *count* before allocating; a `Value` has no count to cap, so it is capped
+/// here by serialised size and nesting depth instead. Legitimate payloads are
+/// orders of magnitude smaller — the shipped example's rules, layer rules and
+/// workspaces together are under a kilobyte — while the framing layer's
+/// 1 MiB ceiling is exactly what a hostile or broken sender would otherwise
+/// get retained, cloned and re-sent forever.
+pub const MAX_CONFIG_VALUE_BYTES: usize = 256 * 1024;
+
+/// The deepest nesting a retained config `Value` may have.
+///
+/// `serde_json`'s own recursion limit (128) is a stack guard, not a shape
+/// policy: values nested a hundred deep parse, are cloned recursively, and
+/// round-trip through `to_value`/`from_value` in the apply path. No
+/// legitimate theme, rule set, workspace map or wallpaper option nests past
+/// single digits.
+pub const MAX_CONFIG_VALUE_DEPTH: usize = 32;
+
+/// Measure a parsed `Value` against [`MAX_CONFIG_VALUE_BYTES`] and
+/// [`MAX_CONFIG_VALUE_DEPTH`], returning the refusal the deserializer reports.
+///
+/// Byte cost is the serialised length — the same bytes `notify_config`
+/// re-broadcasts and `config.save` persists. Asking `serde_json` to serialise
+/// twice (once to measure, once to send) is cheaper than retaining the peer's
+/// say-so, and this runs only at parse time, once per setter message.
+pub fn config_value_error(value: &serde_json::Value) -> Option<String> {
+    // Depth first: it is the recursive walk, and a value nested past the cap
+    // fails there without paying for a serialisation of something already
+    // refused. The walk is iterative, so measuring an over-deep value cannot
+    // overflow the stack it is protecting.
+    #[derive(Debug)]
+    struct Frame<'a>(&'a serde_json::Value, usize);
+    let mut stack = vec![Frame(value, 0)];
+    while let Some(Frame(current, depth)) = stack.pop() {
+        if depth > MAX_CONFIG_VALUE_DEPTH {
+            return Some(format!(
+                "config value nested deeper than {MAX_CONFIG_VALUE_DEPTH} levels"
+            ));
+        }
+        match current {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push(Frame(item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for field in fields.values() {
+                    stack.push(Frame(field, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    match serde_json::to_string(value) {
+        Ok(serialised) if serialised.len() > MAX_CONFIG_VALUE_BYTES => Some(format!(
+            "config value is {} bytes; maximum is {MAX_CONFIG_VALUE_BYTES} bytes",
+            serialised.len()
+        )),
+        Ok(_) => None,
+        Err(error) => Some(format!("config value cannot be serialised: {error}")),
+    }
+}
+
+/// Deserialize an optional config `Value`, refusing one over
+/// [`config_value_error`]'s bounds. Absent is handled by `#[serde(default)]`;
+/// an explicit `null` stays `None`, as `Option<Value>` read it before.
+fn bounded_value_opt<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedValue;
+    impl<'de> serde::de::Visitor<'de> for BoundedValue {
+        type Value = Option<serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "null or a config value of at most {MAX_CONFIG_VALUE_BYTES} bytes nested at most {MAX_CONFIG_VALUE_DEPTH} deep"
+            )
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            let value = serde_json::Value::deserialize(deserializer)?;
+            match config_value_error(&value) {
+                Some(message) => Err(<D2::Error as serde::de::Error>::custom(message)),
+                None => Ok(Some(value)),
+            }
+        }
+    }
+    deserializer.deserialize_option(BoundedValue)
+}
 
 /// Deserialize an optional identifier where an explicit JSON `null` is refused
 /// rather than treated as absent (absent is handled by `#[serde(default)]`).
