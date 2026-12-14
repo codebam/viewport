@@ -113,6 +113,33 @@ impl ViewportState {
         // one does — this is the path the on-screen keyboard's Shift takes —
         // and a remote client watching the same seat has to hear about it.
         self.sync_eis_modifiers();
+        self.sync_logo_held();
+    }
+
+    /// Tell the shell whether the logo key is held, on the edge.
+    ///
+    /// The tail of the physical key path (`on_keyboard_event`): after the
+    /// key has been processed, or the state read is the one before it. Only
+    /// on a change, and only while the bar is on `"auto"` — this runs for
+    /// every Shift and Ctrl of ordinary typing, and a message per keystroke
+    /// saying Mod4 is still not held would be pure noise. Shared with the
+    /// key-release sweeps below, which change the seat's modifiers without
+    /// a key ever travelling the physical path: a logo key let go of by a
+    /// disconnect or a lock would otherwise stay "held" as far as the bar
+    /// is concerned for the rest of the session.
+    pub(crate) fn sync_logo_held(&mut self) {
+        if self.config.bar.as_deref() != Some("auto") {
+            return;
+        }
+        let logo = self
+            .seat
+            .get_keyboard()
+            .map(|keyboard| keyboard.modifier_state().logo)
+            .unwrap_or(false);
+        if logo != self.logo_held {
+            self.logo_held = logo;
+            self.notify(&viewport_ipc::Event::Modifiers { logo });
+        }
     }
 
     /// Let go of a key that something else was holding down when it vanished.
@@ -209,6 +236,15 @@ impl ViewportState {
         if intercepted && keyboard.modifier_state() != mods_before {
             keyboard.advertise_modifier_state(self);
         }
+        // The seat's modifiers changed here exactly as they do on the
+        // physical path, and the two audiences that path tells — the libei
+        // clients composing their own chords, and the shell bar riding on
+        // Mod4 — have to hear about a release nobody was present to make.
+        // Without the first, a remote Shift let go by a disconnect stays
+        // depressed on every remaining socket; without the second, the bar
+        // stays up for a logo key nothing is holding any more.
+        self.sync_eis_modifiers();
+        self.sync_logo_held();
     }
 
     /// Let go of every key the compositor is holding for a device that is gone.
@@ -289,6 +325,16 @@ impl ViewportState {
         // The deactivations the sweep queued are announced now, as
         // `release_injected_key` announces its own per key.
         self.flush_shortcuts();
+
+        // As each `release_injected_key` above already did per key, stated
+        // once for the sweep as a whole: the modifiers it let go of are
+        // news to the libei clients and to the shell's bar, and a sweep
+        // that found no keyboard to release through (or whose releases
+        // changed nothing `release_injected_key` compared) still owes
+        // them the settled state. Both are edge-triggered, so the per-key
+        // calls and this one together send at most one message each.
+        self.sync_eis_modifiers();
+        self.sync_logo_held();
     }
 
     /// A pointer motion from the control socket rather than from libinput.

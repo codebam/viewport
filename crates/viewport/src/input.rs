@@ -1107,24 +1107,12 @@ impl ViewportState {
         self.sync_eis_modifiers();
 
         // Whether the logo key is held, which is what the bar rides on
-        // when it is set to appear only while Mod4 is down.
-        //
-        // After the key has been processed, or the state read is the
-        // one before it. Only on a change, and only while the bar is
-        // on "auto": this runs for every Shift and Ctrl of ordinary
-        // typing, and a message per keystroke saying Mod4 is still not
-        // held would be pure noise (`src/input.c:922`).
-        if self.config.bar.as_deref() == Some("auto") {
-            let logo = self
-                .seat
-                .get_keyboard()
-                .map(|keyboard| keyboard.modifier_state().logo)
-                .unwrap_or(false);
-            if logo != self.logo_held {
-                self.logo_held = logo;
-                self.notify(&viewport_ipc::Event::Modifiers { logo });
-            }
-        }
+        // when it is set to appear only while Mod4 is down. After the key
+        // has been processed, or the state read is the one before it; only
+        // on a change, and only while the bar is on "auto". The rule lives
+        // in `sync_logo_held`, shared with the injection and release-sweep
+        // paths that change the same modifiers without a physical key.
+        self.sync_logo_held();
     }
 
     /// Relative pointer motion from a mouse.
@@ -1193,11 +1181,34 @@ impl ViewportState {
 
     /// A pointer button press or release.
     fn on_pointer_button<E: PointerButtonEvent<I>, I: InputBackend>(&mut self, event: E) {
+        self.on_pointer_button_at(event.button_code(), event.state(), event.time());
+    }
+
+    /// A pointer button press or release, by button, state and time.
+    ///
+    /// Split from `on_pointer_button` for the one caller that has a button
+    /// to release but no backend event to release it with: a libei client
+    /// that disconnects mid-press (see
+    /// `crate::libei::ViewportState::release_held`). Its presses travelled
+    /// the backend path, so their releases have to travel the bookkeeping
+    /// that path runs — ending a Mod4 drag, dropping the shell's grab
+    /// record and telling the shell the button came up, answering the
+    /// `click+`/`drag+` decision and forgetting a binding suppression —
+    /// rather than a bare `pointer.button`, which forwards a release for
+    /// a press the drag or the binding swallowed and strands every one of
+    /// those records behind it. No idle or cursor activity is counted
+    /// here, for the same reason `release_injected_key` counts none: the
+    /// hand that let go is gone, and a client that died is not activity.
+    pub(crate) fn on_pointer_button_at(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        time: InputTime,
+    ) {
         let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard())
         else {
             return;
         };
-        let state = event.state();
         // Subsurface stacking changes have no compositor callback.
         // Re-hit-test the first press so an immediate place_above,
         // place_below or role destruction cannot receive one stale
@@ -1218,10 +1229,10 @@ impl ViewportState {
             pointer.button(
                 self,
                 &ButtonEvent {
-                    button: event.button_code(),
+                    button,
                     state,
                     serial,
-                    time: event.time(),
+                    time,
                 },
             );
             pointer.frame(self);
@@ -1243,7 +1254,7 @@ impl ViewportState {
         // settled first.
         match drag_effect(
             self.pointer_drag.as_ref().map(|drag| drag.button),
-            event.button_code(),
+            button,
             state == ButtonState::Pressed,
         ) {
             DragEffect::End => {
@@ -1270,7 +1281,7 @@ impl ViewportState {
                         &mut self.pending_click,
                         &mut self.shell_grabbed_buttons,
                         &mut self.input_bookkeeping,
-                        event.button_code(),
+                        button,
                     );
                 }
                 return;
@@ -1289,7 +1300,7 @@ impl ViewportState {
             if let Some(bound) = crate::binding::find_button(
                 &self.bindings,
                 &keyboard.modifier_state(),
-                event.button_code(),
+                button,
                 &self.binding_mode,
                 self.locked,
                 false,
@@ -1305,11 +1316,9 @@ impl ViewportState {
                     // kept from the client either way; what the two
                     // flags choose is whether the release runs the
                     // action or does nothing.
-                    self.pending_click.insert(
-                        event.button_code(),
-                        (action, pointer.current_location(), click),
-                    );
-                    self.input_bookkeeping.suppress_button(event.button_code());
+                    self.pending_click
+                        .insert(button, (action, pointer.current_location(), click));
+                    self.input_bookkeeping.suppress_button(button);
                     return;
                 }
                 self.handle_action(Action::Bound(action));
@@ -1317,7 +1326,7 @@ impl ViewportState {
                     // Not forwarded: the button was bound, and handing
                     // a press it did not ask for to a client would
                     // leave it thinking the button is still down.
-                    self.input_bookkeeping.suppress_button(event.button_code());
+                    self.input_bookkeeping.suppress_button(button);
                     return;
                 }
                 // `non_consuming+`: the action has run, and the button
@@ -1327,7 +1336,7 @@ impl ViewportState {
             // A `click+` or `drag+` binding: the distance between the
             // press and the release is the whole question. The press
             // kept the decision, so the release answers it.
-            let pending = self.pending_click.remove(&event.button_code());
+            let pending = self.pending_click.remove(&button);
             let was_pending = pending.is_some();
             if let Some((action, from, click)) = pending {
                 let at = pointer.current_location();
@@ -1347,9 +1356,7 @@ impl ViewportState {
             // *next* ordinary release of the same button was swallowed
             // by the branch below — a client told a button came up that
             // never went down.
-            let suppressed = self
-                .input_bookkeeping
-                .release_suppressed(event.button_code());
+            let suppressed = self.input_bookkeeping.release_suppressed(button);
             // A `release+` binding fires now, exactly as
             // `find_binding(.., true)` does for a key. It is matched
             // even when the press was consumed, because the two halves
@@ -1358,7 +1365,7 @@ impl ViewportState {
             if let Some(bound) = crate::binding::find_button(
                 &self.bindings,
                 &keyboard.modifier_state(),
-                event.button_code(),
+                button,
                 &self.binding_mode,
                 self.locked,
                 true,
@@ -1371,8 +1378,7 @@ impl ViewportState {
                     // The release goes no further, so the shell grab
                     // record cannot outlive it: the shell saw the
                     // press, before there was a release to match.
-                    self.shell_grabbed_buttons
-                        .retain(|held| *held != event.button_code());
+                    self.shell_grabbed_buttons.retain(|held| *held != button);
                     return;
                 }
             }
@@ -1416,7 +1422,7 @@ impl ViewportState {
                 pointer.is_grabbed(),
                 on_overlay || top_layer.is_some(),
                 keyboard.modifier_state().logo,
-                event.button_code(),
+                button,
             )
         {
             let hit = self.window_under(pointer.current_location());
@@ -1438,7 +1444,7 @@ impl ViewportState {
             //
             // Left only. The right button on the desktop is not a
             // resize of anything.
-            let kind = match (dragging, event.button_code()) {
+            let kind = match (dragging, button) {
                 (Some(_), BTN_RIGHT) => crate::state::DragKind::Resize,
                 (Some(_), _) => crate::state::DragKind::Move,
                 (None, BTN_LEFT) => crate::state::DragKind::Pan,
@@ -1466,7 +1472,7 @@ impl ViewportState {
                     .unwrap_or((false, false));
                 self.pointer_drag = Some(crate::state::PointerDrag {
                     id: dragging.unwrap_or_default(),
-                    button: event.button_code(),
+                    button,
                     kind,
                     edges,
                     edge: None,
@@ -1621,26 +1627,25 @@ impl ViewportState {
             pressed,
         );
         if on_shell && self.shell_is_up() {
-            if pressed && !self.shell_grabbed_buttons.contains(&event.button_code()) {
-                self.shell_grabbed_buttons.push(event.button_code());
+            if pressed && !self.shell_grabbed_buttons.contains(&button) {
+                self.shell_grabbed_buttons.push(button);
             }
             let at = pointer.current_location();
-            self.shell_pointer_button(at, event.button_code(), pressed, event.time().millis());
+            self.shell_pointer_button(at, button, pressed, time.millis());
         }
         if !pressed {
             // Only the button that came up: another may still be down
             // over the page, and the grab belongs to it until then.
-            self.shell_grabbed_buttons
-                .retain(|button| *button != event.button_code());
+            self.shell_grabbed_buttons.retain(|held| *held != button);
         }
 
         pointer.button(
             self,
             &ButtonEvent {
-                button: event.button_code(),
+                button,
                 state,
                 serial,
-                time: event.time(),
+                time,
             },
         );
         pointer.frame(self);
