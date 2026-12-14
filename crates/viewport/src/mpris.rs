@@ -1,4 +1,3 @@
-use crate::dbus::sync::connection::BuildBlocking as _;
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // What is playing, for the bar.
@@ -19,6 +18,10 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 // while they buffer; a compositor that waited on one would drop frames for a
 // track title.
 
+// Both builders have a `build_blocking`, under one name in two modules: the
+// connection one for the worker's own connection, the proxy one for the
+// per-player proxies. Imported anonymously so both are in scope.
+use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
 use crate::dbus_util::Deadline;
@@ -42,6 +45,14 @@ const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 /// parked with it. The same discipline as the tray's `ITEM_TIMEOUT`.
 const PLAYER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// How long the worker waits for the session bus to accept a connection.
+///
+/// The worker's own first step, and the one place it had no bound: a daemon
+/// that accepts the socket and never answers `Hello` parked the thread before
+/// it reached its first command, with nothing in the log to say so. The same
+/// figure and the same reasoning as the Bluetooth worker's `BUS_TIMEOUT`.
+const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// How long any single call on the connection may run.
 ///
 /// This is what collects the threads [`crate::dbus_util::with_deadline`]
@@ -50,6 +61,16 @@ const PLAYER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 /// to `PLAYER_TIMEOUT` on purpose — the deadline that matters is the worker's,
 /// and this one must never be what an honest player trips over.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long one refresh may spend finding out who is playing, all of it.
+///
+/// One budget for the whole probe rather than one per player: the probes run
+/// concurrently (see [`Worker::probe`]), so a session whose first thirty names
+/// are all wedged costs what one wedged name costs instead of
+/// `MAX_PLAYERS_PROBED` times [`PLAYER_TIMEOUT`] — which, probed one after the
+/// other, was two minutes of a bar that could be made to hang again by any
+/// peer that flipped a well-known name in a loop.
+const PROBE_TIMEOUT: std::time::Duration = PLAYER_TIMEOUT;
 
 // Byte ceilings on what a player may put on the bar. MPRIS metadata is D-Bus
 // from any application on the session bus, and the shell repaints the whole
@@ -62,9 +83,47 @@ const MAX_ALBUM: usize = 512;
 const MAX_ART: usize = 2048;
 /// A data: URL is already-encoded art, not a URL to bound: truncating it
 /// produces invalid base64, which is a broken image rather than a smaller
-/// one. `icon::art_data_url` has already capped the source file; this is only
-/// the outer bound on the string one player can publish.
-const MAX_ART_DATA: usize = 16 << 20;
+/// one. The figure is the encoded form of [`crate::icon::MAX_ART`] — eight
+/// megabytes base64'd is 10.7 — with room for the header, so every cover this
+/// compositor produced itself fits and nothing larger than one arrives. It was
+/// 16 MiB, which admitted a fifth again as much as any cover this desktop can
+/// hold, all of it parsed on the shell's main thread.
+const MAX_ART_DATA: usize = 12 << 20;
+
+/// The image types a player's `data:` cover may name.
+///
+/// A data URL arrives as whatever MIME type the player typed, and the shell
+/// puts it straight into an `img` element: `data:text/html` or an
+/// `image/svg+xml` document is markup the page would be loading on the
+/// session bus's say-so, and an SVG can carry script and external references.
+/// [`crate::icon::art_data_url`] will not produce one either, so the list is
+/// the same one a local cover could arrive with — no SVG, no HTML, nothing
+/// that is not a raster picture.
+const ART_DATA_TYPES: [&str; 7] = ["png", "jpeg", "jpg", "webp", "gif", "bmp", "avif"];
+
+/// Whether a URL is a `data:` URL of a picture the shell may draw.
+///
+/// Both halves of the media type are compared case-insensitively — MIME types
+/// are, and a player that spells it `IMAGE/PNG` is naming the same picture —
+/// and the type has to be followed by a `;` (parameters) or the `,` that
+/// starts the payload, so `data:image/pngx` is not `png`. The media type has
+/// to be exactly two parts: `image/svg+xml` is a three-part subtype and is not
+/// in the list, and neither is anything that is not under `image/`.
+fn is_art_data_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return false;
+    };
+    let Some(end) = rest.find([',', ';']) else {
+        return false;
+    };
+    let Some((top, kind)) = rest[..end].split_once('/') else {
+        return false;
+    };
+    top.eq_ignore_ascii_case("image")
+        && ART_DATA_TYPES
+            .iter()
+            .any(|allowed| kind.eq_ignore_ascii_case(allowed))
+}
 
 /// Bound cover art without corrupting it: a data URL that is too large is
 /// dropped whole, a remote URL is truncated like any other metadata string.
@@ -95,8 +154,8 @@ fn is_player_name(name: &str) -> bool {
 
 /// The player names in a bus listing, in the bus's order.
 ///
-/// Order matters downstream: [`Worker::preferred_player`] keeps it to break
-/// ties between players of equal status.
+/// Order matters downstream: [`preference_order`] keeps it to break ties
+/// between players of equal status.
 fn player_names(names: Vec<String>) -> Vec<String> {
     names
         .into_iter()
@@ -156,6 +215,20 @@ pub enum Message {
     Player(Option<MprisPlayer>),
 }
 
+/// The controls a player says the bar may offer.
+///
+/// Four flags that travel together — out of one `read`, into one mapping, onto
+/// one widget — so they are one value rather than four parameters that a
+/// caller could put in the wrong order. Named as MPRIS names them, because
+/// that is what the bus answers with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Controls {
+    can_go_next: bool,
+    can_go_previous: bool,
+    can_pause: bool,
+    can_play: bool,
+}
+
 /// The half the compositor keeps.
 #[derive(Default)]
 pub struct Mpris {
@@ -202,14 +275,66 @@ impl Mpris {
     }
 
     /// A button on the bar.
-    pub fn control(&self, action: String) {
+    pub fn control(&mut self, action: String) {
         self.send(Command::Control(action));
     }
 
-    fn send(&self, command: Command) {
-        if let Some(worker) = self.worker.as_ref() {
-            let _ = worker.send(command);
+    /// Hand a command to the worker, starting it if this is the first one.
+    ///
+    /// A worker that has gone is replaced rather than kept. The worker ends
+    /// for two reasons — a signal feed reporting that the bus connection is
+    /// gone, and a connection that could not be made in the first place — and
+    /// in both the sender held here points into a channel nobody reads: every
+    /// later toggle and every later button press succeeded into it and did
+    /// nothing, so the widget kept whatever it last showed and its controls
+    /// were dead for the rest of the session. Failing the send is the one
+    /// notice the compositor gets of that, so it is acted on: a fresh worker
+    /// is started, told the widget's own state, and given the command that
+    /// found the corpse gone. The same shape as the Bluetooth worker's
+    /// `send`, for the same reason.
+    fn send(&mut self, command: Command) {
+        if self.worker.is_none() {
+            let Some(events) = self.events.clone() else {
+                return;
+            };
+            self.worker = Some(start(events));
         }
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let command = match worker.send(command) {
+            Ok(()) => {
+                self.worker = Some(worker);
+                return;
+            }
+            // Handed back by the failed send, which is the only way to still
+            // own it: the thread it was addressed to is gone.
+            Err(mpsc::SendError(command)) => command,
+        };
+        // Nothing to tell a worker that is gone when the message is that the
+        // widget is off: a fresh thread starts disabled and has no media
+        // state to drop. Restarting to say so would put a bus connection back
+        // to sleep again.
+        if matches!(command, Command::Enable(false)) {
+            tracing::debug!("media controls: the worker had ended; nothing to disable");
+            return;
+        }
+        tracing::warn!("media controls: the worker had ended; starting another");
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        let worker = start(events);
+        // The replacement is told the widget is wanted before the command that
+        // found the corpse gone: a fresh worker is disabled, and the arm that
+        // drops every control while it is would drop exactly the button
+        // somebody just pressed. A command that is itself `Enable` already
+        // says which way, so it needs no second one — and a `StreamEnded` is
+        // the worker's own report, which a replacement must not be handed.
+        if self.enabled && !matches!(command, Command::Enable(_)) {
+            let _ = worker.send(Command::Enable(true));
+        }
+        let _ = worker.send(command);
+        self.worker = Some(worker);
     }
 }
 
@@ -225,6 +350,11 @@ enum Command {
     OwnerChanged,
     Control(String),
     Enable(bool),
+    /// A signal feed ended: the connection it was reading is gone, which is
+    /// this worker's connection too. Sent by the pump threads when their
+    /// stream ends or errors — see [`note_feed_ended`] — and the one command
+    /// that ends the worker's run.
+    StreamEnded,
 }
 
 /// Whether an MPRIS refresh is already queued.
@@ -248,6 +378,29 @@ fn note_refresh(commands: &mpsc::Sender<Command>) {
     }
 }
 
+/// A signal feed's stream ended, so the bus connection it was reading is gone.
+///
+/// Passed to [`crate::dbus_util::pump`] as the feed's-end report. Both feeds
+/// read the worker's own connection, so either one ending is that connection
+/// ending: the worker acts on it by ending — see [`Command::StreamEnded`] —
+/// and the compositor's next command starts another on a fresh connection.
+/// Two feeds ending at once queue two of these, which is harmless: the first
+/// ends the worker and the second has nowhere to go.
+fn note_feed_ended(commands: &mpsc::Sender<Command>) {
+    let _ = commands.send(Command::StreamEnded);
+}
+
+/// Whether a command is a signal feed reporting that the bus is gone.
+///
+/// The one command a worker has to hear while the widget is off: a bar with
+/// no media widget still must not keep a worker over a dead connection, or the
+/// widget that is switched on later answers from a bus that is not there and
+/// never asks for another. Pure so that rule is pinned without a bus, a
+/// thread, or a widget.
+fn stream_ended(command: &Command) -> bool {
+    matches!(command, Command::StreamEnded)
+}
+
 /// How many bus names one owner-change burst may carry into the worker.
 ///
 /// The names are only needed to clear `unresponsive`; a peer that switches a
@@ -263,6 +416,16 @@ const MAX_OWNER_CHANGES: usize = 256;
 /// names is not a session whose bar can draw hundreds of widgets anyway, so a
 /// bounded prefix is the right sample rather than an arbitrary one.
 const MAX_PLAYERS_PROBED: usize = 32;
+
+/// The most candidates one refresh reads in full before giving up.
+///
+/// A probe is one property; a read is six of them plus, now, a file. The
+/// candidates are tried in preference order until one has something to show,
+/// so this bounds the second half of a refresh the way [`MAX_PLAYERS_PROBED`]
+/// bounds the first: a session of players that answer a status and then have
+/// no metadata would otherwise be a full timeout each, one after the other.
+/// Three is more attempts than an honest tie ever needs.
+const MAX_PLAYERS_READ: usize = 3;
 
 /// Names whose owner changed since the worker last looked, coalesced.
 ///
@@ -287,6 +450,13 @@ fn note_owner_changed(name: String, commands: &mpsc::Sender<Command>) {
 
 fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc::Sender<Command> {
     let (commands, inbox) = mpsc::channel();
+    // A feed that ended while a stale `Refresh` or owner change was still
+    // queued would leave the coalescing bit set for a replacement worker,
+    // silencing its first signals. Cleared when a worker starts, so the new
+    // worker's bits are its own — the same hygiene the Bluetooth worker's
+    // `start` does for its one bit.
+    MPRIS_REFRESH_PENDING.store(false, Ordering::Release);
+    MPRIS_OWNERS_PENDING.store(false, Ordering::Release);
 
     // Connecting happens here and not on the thread that called `start` —
     // which is the compositor's event loop, on the way out of a configuration
@@ -297,13 +467,34 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
     let spawned = std::thread::Builder::new()
         .name("mpris".to_owned())
         .spawn(move || {
-            let connection = match crate::dbus::sync::connection::Builder::session()
-                .method_timeout(CALL_TIMEOUT)
-                .build_blocking()
-            {
-                Ok(connection) => connection,
-                Err(e) => {
+            // Under a deadline like everything else here: a daemon that
+            // accepts the socket and never answers `Hello` would otherwise
+            // leave this thread stuck before its first command, with nothing
+            // in the log to say so. `method_timeout` is the other half — it
+            // bounds every call made afterwards, so a thread abandoned by the
+            // deadline below ends by itself instead of leaking one per read.
+            let connection = match crate::dbus_util::with_deadline(BUS_TIMEOUT, "mpris-connect", || {
+                crate::dbus::sync::connection::Builder::session()
+                    .method_timeout(CALL_TIMEOUT)
+                    .build_blocking()
+            }) {
+                Deadline::Answered(Ok(connection)) => connection,
+                Deadline::Answered(Err(e)) => {
                     tracing::warn!("media controls are unavailable: {e:#}");
+                    let _ = worker_events.send(Message::Player(None));
+                    return;
+                }
+                Deadline::Expired => {
+                    tracing::warn!(
+                        "media controls are unavailable: the session bus did not answer within {BUS_TIMEOUT:?}"
+                    );
+                    let _ = worker_events.send(Message::Player(None));
+                    return;
+                }
+                Deadline::Unspawned(error) => {
+                    tracing::warn!(
+                        "media controls are unavailable: no deadline thread to make the connection: {error}"
+                    );
                     let _ = worker_events.send(Message::Player(None));
                     return;
                 }
@@ -314,13 +505,20 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // subscribing per player: a rule per player would mean adding and
             // removing them as players come and go, for a message that is
             // cheap to over-receive.
+            //
+            // Both feeds report their end, and the report is the worker's:
+            // they read its connection, so a feed that ends means the bus
+            // connection is gone and there is nothing left to answer with —
+            // see [`Command::StreamEnded`]. A feed that could not be set up in
+            // the first place is the same fact from the other end: logged, and
+            // the worker goes on without it.
             if let Err(e) = crate::dbus_util::pump(
                 connection.clone(),
                 worker_commands.clone(),
                 "mpris-signals",
                 format!("type='signal',interface='org.freedesktop.DBus.Properties',path='{PATH}'"),
                 |_, commands| note_refresh(commands),
-                |_| {},
+                note_feed_ended,
             ) {
                 tracing::warn!("media controls: could not follow players: {e:#}");
             }
@@ -349,7 +547,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                     // command carries either.
                     note_owner_changed(name, commands);
                 },
-                |_| {},
+                note_feed_ended,
             ) {
                 tracing::warn!("media controls: could not follow the bus: {e:#}");
             }
@@ -397,6 +595,27 @@ impl Worker {
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
         while let Ok(command) = inbox.recv() {
+            // A signal feed ended: both feeds read this worker's connection, so
+            // the connection is gone and there is nothing left to answer with.
+            // Checked ahead of the disabled arm below, which would drop it like
+            // a refresh — and a feed can end while the widget is off, which is
+            // exactly when the worker has to go: a widget switched on later
+            // would otherwise answer from a bus that is not there and never ask
+            // for another worker.
+            //
+            // Nothing on the bar goes out first, so the last track does not
+            // stay up over a player that is unreachable, and ending the run
+            // drops the receiver — which is what makes the compositor's next
+            // command start a replacement on a fresh connection (see
+            // [`Mpris::send`]).
+            if stream_ended(&command) {
+                tracing::warn!(
+                    "media controls: the bus connection is gone; the next request restarts the worker"
+                );
+                self.last = None;
+                let _ = self.events.send(Message::Player(None));
+                return;
+            }
             match command {
                 Command::Enable(enabled) => {
                     self.enabled = enabled;
@@ -442,13 +661,15 @@ impl Worker {
                 }
                 _ if !self.enabled => {}
                 Command::Control(action) => self.control(&action),
+                // Heard above, before the disabled arm.
+                Command::StreamEnded => {}
             }
         }
     }
 
     /// Which player the bar shows, and what it says.
     fn refresh(&mut self) {
-        let player = self.pick().and_then(|name| self.read(&name));
+        let player = self.preferred();
         if player == self.last {
             return;
         }
@@ -456,15 +677,60 @@ impl Worker {
         let _ = self.events.send(Message::Player(player));
     }
 
-    /// The player worth showing.
+    /// The player worth showing, and what it says; `None` when none of them
+    /// has anything to say.
+    ///
+    /// The candidates are tried in preference order and the first that comes
+    /// back with a widget is the one shown. A single attempt was the shape
+    /// here, and it left the bar empty whenever the best-ranked player
+    /// answered a status probe and then had nothing to show: a player whose
+    /// metadata read ran out of time, or one that reports `Playing` for a
+    /// window that never sent a title. The player behind it was playing and
+    /// visible; the bar showed nothing.
+    ///
+    /// Bounded by [`MAX_PLAYERS_READ`]: every attempt can cost the player
+    /// timeout, and walking the whole candidate list would put thirty of them
+    /// back to back.
+    fn preferred(&mut self) -> Option<MprisPlayer> {
+        for name in self.candidates().into_iter().take(MAX_PLAYERS_READ) {
+            if let Some(player) = self.read(&name) {
+                return Some(player);
+            }
+            tracing::debug!("media player {name} had nothing to show; trying the next");
+        }
+        None
+    }
+
+    /// Every player the bar could show, best first.
     ///
     /// One that is playing wins over one that is paused, and a paused one over
-    /// one that is stopped — which is the rule `playerctl` uses and the one a
-    /// person would apply looking at the screen. Ties go to the first name the
-    /// bus lists, which is stable for as long as those players are running.
-    /// A player marked unresponsive is not a candidate at all: asking it would
-    /// be four seconds of waiting for a known answer.
-    fn pick(&mut self) -> Option<String> {
+    /// one that is stopped — the rule `playerctl` uses and the one a person
+    /// would apply looking at the screen. Ties go to the first name the bus
+    /// lists, which is stable for as long as those players are running. A
+    /// player marked unresponsive is not a candidate at all: asking it would be
+    /// four seconds of waiting for a known answer.
+    fn candidates(&mut self) -> Vec<String> {
+        let Some(listed) = self.listed() else {
+            return Vec::new();
+        };
+        let names = player_names(
+            listed
+                .into_iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+        );
+
+        // The list is the authority: a name no longer on the bus cannot answer
+        // again, so keeping its `unresponsive` row would be memory for nothing.
+        // And probing is bounded, because a hundred fake names would otherwise
+        // be a hundred round trips back to back.
+        prune_unresponsive(&mut self.unresponsive, &names);
+        let probed = probe_candidates(names, &self.unresponsive);
+        preference_order(self.probe(probed))
+    }
+
+    /// The bus's own list of names, or `None` where the bus did not answer.
+    fn listed(&self) -> Option<Vec<zbus::names::OwnedBusName>> {
         let listed = crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-names", {
             let connection = self.connection.clone();
             move || {
@@ -475,65 +741,53 @@ impl Worker {
                 })
             }
         });
-        let listed = match listed {
-            Deadline::Answered(Ok(listed)) => listed,
+        match listed {
+            Deadline::Answered(Ok(listed)) => Some(listed),
             // A refusal and an expiry both leave no player to show; the next
             // signal asks again.
-            Deadline::Answered(Err(_)) | Deadline::Expired => return None,
+            Deadline::Answered(Err(_)) | Deadline::Expired => None,
             Deadline::Unspawned(error) => {
                 tracing::warn!("mpris: the bus could not be asked: no deadline thread: {error}");
-                return None;
+                None
             }
-        };
-        let names = player_names(
-            listed
-                .into_iter()
-                .map(|name| name.as_str().to_owned())
-                .collect(),
-        );
-
-        // The list is the authority: a name no longer on the bus cannot answer
-        // again, so keeping its `unresponsive` row would be memory for
-        // nothing. And probing is bounded, because one round trip here can be
-        // the player timeout and a hundred fake names would be a hundred of
-        // them back to back.
-        prune_unresponsive(&mut self.unresponsive, &names);
-        let mut ranked: Vec<(u8, String)> = Vec::new();
-        for name in probe_candidates(names, &self.unresponsive) {
-            let rank = status_rank(&self.status(name.as_str()));
-            ranked.push((rank, name));
         }
-        Self::preferred_player(ranked)
     }
 
-    /// The best status rank, keeping the bus's list order when ranks tie.
-    fn preferred_player(ranked: Vec<(u8, String)>) -> Option<String> {
+    /// Ask every candidate for its playback status, all at once.
+    ///
+    /// Concurrently, under one [`PROBE_TIMEOUT`] for the lot: probed one after
+    /// the other, a single wedged player cost the whole timeout and a bus name
+    /// that could be flipped in a loop made the worker unresponsive for as
+    /// long as the peer kept flipping it. A candidate that does not answer in
+    /// the shared budget is noted as unresponsive, which is what it means.
+    fn probe(&mut self, names: Vec<String>) -> Vec<(u8, String)> {
+        let (answers, replies) = mpsc::channel();
+        for (index, name) in names.iter().enumerate() {
+            let connection = self.connection.clone();
+            let answers = answers.clone();
+            // One copy into the probe thread and one kept for the log line:
+            // the thread owns what it is handing over, and a probe that could
+            // not be started is worth naming.
+            let probed_name = name.clone();
+            let name = name.clone();
+            let spawned = std::thread::Builder::new()
+                .name("mpris-probe".to_owned())
+                .spawn(move || {
+                    let _ = answers.send((index, status_of(&connection, &name)));
+                });
+            if spawned.is_err() {
+                tracing::debug!("media controls: could not ask {probed_name} what it is playing");
+            }
+        }
+        // The worker's own sender would otherwise keep the channel open, and
+        // the gather would wait out its whole budget for replies that cannot
+        // come.
+        drop(answers);
+        let (ranked, wedged) = gather_probes(names, replies, PROBE_TIMEOUT);
+        for name in wedged {
+            self.stopped_answering(&name);
+        }
         ranked
-            .into_iter()
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, name)| name)
-    }
-
-    fn status(&mut self, name: &str) -> String {
-        let Some(proxy) = self.proxy(name) else {
-            return String::new();
-        };
-        match crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-status", move || {
-            proxy.property::<String>("PlaybackStatus")
-        }) {
-            Deadline::Answered(Ok(status)) => status,
-            Deadline::Answered(Err(_)) => String::new(),
-            Deadline::Expired => {
-                self.stopped_answering(name);
-                String::new()
-            }
-            // Nothing was asked, so nothing is known about the player: it is
-            // not marked unresponsive over a thread this process could not get.
-            Deadline::Unspawned(error) => {
-                tracing::warn!("mpris: {name} could not be asked: no deadline thread: {error}");
-                String::new()
-            }
-        }
     }
 
     /// Note that a player has stopped answering, once.
@@ -547,26 +801,22 @@ impl Worker {
 
     /// Everything the bar draws, from one player's answers.
     ///
-    /// Split from the bus reads so the fallback rules — a missing field is an
-    /// empty string rather than no player, wrong-typed values count as
-    /// missing, and a player with nothing to say is no player at all — are
-    /// testable without a bus.
+    /// The fallback rules — a missing field is an empty string rather than no
+    /// player, wrong-typed values count as missing, and a player with nothing
+    /// to say is no player at all — are testable without a bus.
+    ///
+    /// Cover art arrives resolved rather than as the URL the player published:
+    /// reading a file on a player's say-so is I/O, and I/O belongs on the
+    /// thread under a deadline (see [`Worker::cover_art`]), not in this mapping
+    /// — which is what made a cover on a hung mount a stalled bar despite
+    /// every bus read being bounded.
     fn from_metadata(
         name: &str,
         metadata: HashMap<String, zbus::OwnedVariant>,
+        art: String,
         status: String,
-        can_go_next: bool,
-        can_go_previous: bool,
-        can_pause: bool,
-        can_play: bool,
+        controls: Controls,
     ) -> Option<MprisPlayer> {
-        let text = |key: &str| -> String {
-            metadata
-                .get(key)
-                .and_then(|value| <&str>::try_from(value).ok())
-                .unwrap_or_default()
-                .to_owned()
-        };
         // Artists are a list, because a track can have several, and every
         // player sends one even for the single case.
         let artist = crate::text::truncate(
@@ -578,7 +828,11 @@ impl Worker {
             MAX_ARTIST,
             "mpris artist",
         );
-        let title = crate::text::truncate(&text("xesam:title"), MAX_TITLE, "mpris title");
+        let title = crate::text::truncate(
+            &metadata_text(&metadata, "xesam:title"),
+            MAX_TITLE,
+            "mpris title",
+        );
 
         // A player that is running with nothing loaded — a browser that has
         // published the interface for a tab that has no media yet — has
@@ -596,61 +850,97 @@ impl Worker {
             id: player_id(name).to_owned(),
             title,
             artist,
-            album: crate::text::truncate(&text("xesam:album"), MAX_ALBUM, "mpris album"),
+            album: crate::text::truncate(
+                &metadata_text(&metadata, "xesam:album"),
+                MAX_ALBUM,
+                "mpris album",
+            ),
             status: status.to_lowercase(),
-            art: bound_art(art_url(&text("mpris:artUrl"))),
-            can_go_next,
-            can_go_previous,
+            art: bound_art(art),
+            can_go_next: controls.can_go_next,
+            can_go_previous: controls.can_go_previous,
             // Two properties, and a player answers both — `CanPause` is false
             // for a live stream that can only be stopped, and a button that
             // does nothing is worse than no button.
-            can_pause,
-            can_play,
+            can_pause: controls.can_pause,
+            can_play: controls.can_play,
         })
     }
 
     /// Everything the bar draws, from one player.
     ///
     /// Every property read runs under one deadline, on a thread of its own:
-    /// this is where a buffering player used to park the whole bar. What comes
-    /// back is turned into the widget's shape here, off the stopwatch.
+    /// this is where a buffering player used to park the whole bar. The cover
+    /// art is resolved under a deadline of its own, for the same reason and one
+    /// degree further out — see [`Worker::cover_art`] — and what comes back is
+    /// then turned into the widget's shape with no I/O left in it.
     fn read(&mut self, name: &str) -> Option<MprisPlayer> {
         let proxy = self.proxy(name)?;
         let fetched = crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-read", move || {
             let metadata: HashMap<String, zbus::OwnedVariant> =
                 proxy.property("Metadata").unwrap_or_default();
-            (
-                metadata,
-                proxy
-                    .property::<String>("PlaybackStatus")
-                    .unwrap_or_default(),
-                proxy.property("CanGoNext").unwrap_or(false),
-                proxy.property("CanGoPrevious").unwrap_or(false),
-                proxy.property("CanPause").unwrap_or(false),
-                proxy.property("CanPlay").unwrap_or(false),
-            )
+            let status = proxy
+                .property::<String>("PlaybackStatus")
+                .unwrap_or_default();
+            let controls = Controls {
+                can_go_next: proxy.property("CanGoNext").unwrap_or(false),
+                can_go_previous: proxy.property("CanGoPrevious").unwrap_or(false),
+                can_pause: proxy.property("CanPause").unwrap_or(false),
+                can_play: proxy.property("CanPlay").unwrap_or(false),
+            };
+            (metadata, status, controls)
         });
-        let (metadata, status, can_go_next, can_go_previous, can_pause, can_play) = match fetched {
+        let (metadata, status, controls) = match fetched {
             Deadline::Answered(fields) => fields,
             Deadline::Expired => {
                 self.stopped_answering(name);
                 return None;
             }
-            // Not asked is not the player's failure — see [`Self::status`].
+            // Not asked is not the player's failure — see [`Worker::probe`].
             Deadline::Unspawned(error) => {
                 tracing::warn!("mpris: {name} could not be asked: no deadline thread: {error}");
                 return None;
             }
         };
-        Self::from_metadata(
-            name,
-            metadata,
-            status,
-            can_go_next,
-            can_go_previous,
-            can_pause,
-            can_play,
-        )
+        let art = Self::cover_art(&metadata);
+        Self::from_metadata(name, metadata, art, status, controls)
+    }
+
+    /// The cover art a player published, as something the shell can draw.
+    ///
+    /// On a thread under a deadline of its own, because this is the one step of
+    /// a read that is not a bus call: `mpris:artUrl` names a file, and reading
+    /// it — plus canonicalising it, see [`art_url`] — happens on whatever
+    /// filesystem that file lives on. The player chooses the path and this
+    /// compositor does not know the mount, so a cover on a spun-down disk or a
+    /// hung network share could hold the worker for as long as the kernel felt
+    /// like it. It was read after the bus deadline returned, which bounded
+    /// every call but this one.
+    ///
+    /// A cover that misses the deadline is dropped, not the player: a widget
+    /// with no picture is a state the shell draws, and one slow album cover
+    /// must not cost the track that is playing. The abandoned thread is
+    /// collected the same way the bus ones are — by the read itself ending.
+    fn cover_art(metadata: &HashMap<String, zbus::OwnedVariant>) -> String {
+        let url = metadata_text(metadata, "mpris:artUrl");
+        if url.is_empty() {
+            return String::new();
+        }
+        match crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-art", move || art_url(&url)) {
+            Deadline::Answered(art) => art,
+            Deadline::Expired => {
+                tracing::warn!(
+                    "media controls: cover art did not resolve within {PLAYER_TIMEOUT:?}; dropped"
+                );
+                String::new()
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "media controls: cover art could not be resolved: no deadline thread: {error}; dropped"
+                );
+                String::new()
+            }
+        }
     }
 
     /// A button, sent to whichever player the bar is showing.
@@ -679,16 +969,115 @@ impl Worker {
     }
 
     fn proxy(&self, name: &str) -> Option<crate::dbus::sync::Proxy<'static>> {
-        crate::dbus::sync::proxy::Builder::new(&self.connection)
-            .destination(name.to_owned())
-            .path(PATH)
-            .interface(PLAYER)
-            // The properties change constantly and the signal is what this
-            // listens to; a cache would be a second subscription per player.
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build_blocking()
-            .ok()
+        proxy_for(&self.connection, name)
     }
+}
+
+/// A proxy to one player's interface.
+///
+/// A free function as well as a method, because a status probe runs on a
+/// thread of its own with nothing but a connection (see [`Worker::probe`]) —
+/// and a probe that built its proxy some other way would be a second copy of
+/// the path, interface and caching rules.
+fn proxy_for(
+    connection: &crate::dbus::sync::Connection,
+    name: &str,
+) -> Option<crate::dbus::sync::Proxy<'static>> {
+    crate::dbus::sync::proxy::Builder::new(connection)
+        .destination(name.to_owned())
+        .path(PATH)
+        .interface(PLAYER)
+        // The properties change constantly and the signal is what this
+        // listens to; a cache would be a second subscription per player.
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build_blocking()
+        .ok()
+}
+
+/// What one player answered when asked what it is playing.
+#[derive(Debug)]
+enum Answer {
+    /// The playback status it reported.
+    Status(String),
+    /// It answered, with an error: a property it does not carry, or a
+    /// refusal. Ranked with everything else nobody recognises, but not held
+    /// against it — it is alive, and it may be the only thing playing.
+    Refused,
+}
+
+/// One player's playback status, asked over `connection`.
+///
+/// Free-standing for the reason [`proxy_for`] is: the caller is a probe thread
+/// that has a connection and a name, and nothing else of the worker.
+fn status_of(connection: &crate::dbus::sync::Connection, name: &str) -> Answer {
+    let Some(proxy) = proxy_for(connection, name) else {
+        return Answer::Refused;
+    };
+    match proxy.property::<String>("PlaybackStatus") {
+        Ok(status) => Answer::Status(status),
+        Err(_) => Answer::Refused,
+    }
+}
+
+/// The candidates ranked, and the ones that never answered, from a probe.
+///
+/// The gathering half of [`Worker::probe`], split out so the deadline and the
+/// wedged/answered distinction are tested without a bus: `answers` is whatever
+/// the probe threads send, and a name with no answer by `timeout` is a player
+/// that has stopped answering. The budget is one for the whole call — see
+/// [`PROBE_TIMEOUT`] — because the probes run at the same time.
+fn gather_probes(
+    names: Vec<String>,
+    answers: mpsc::Receiver<(usize, Answer)>,
+    timeout: std::time::Duration,
+) -> (Vec<(u8, String)>, Vec<String>) {
+    let mut answered: Vec<Option<Answer>> = names.iter().map(|_| None).collect();
+    let deadline = std::time::Instant::now() + timeout;
+    while answered.iter().any(Option::is_none) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match answers.recv_timeout(left) {
+            Ok((index, answer)) => {
+                if let Some(slot) = answered.get_mut(index) {
+                    *slot = Some(answer);
+                }
+            }
+            // Either the budget is spent or every probe thread has ended
+            // without answering for itself, and both mean the same thing to
+            // the names still waiting.
+            Err(_) => break,
+        }
+    }
+    let mut ranked = Vec::with_capacity(names.len());
+    let mut wedged = Vec::new();
+    for (name, answer) in names.into_iter().zip(answered) {
+        match answer {
+            Some(Answer::Status(status)) => ranked.push((status_rank(&status), name)),
+            // Ranked last, as the empty status a failed read used to give.
+            Some(Answer::Refused) => ranked.push((status_rank(""), name)),
+            None => wedged.push(name),
+        }
+    }
+    (ranked, wedged)
+}
+
+/// The candidates in the order they should be tried.
+///
+/// Best status first, and the bus's list order within a rank: a stable sort,
+/// so two players that are both playing keep the order the bus listed them in
+/// rather than being reordered by their names.
+fn preference_order(mut ranked: Vec<(u8, String)>) -> Vec<String> {
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, name)| name).collect()
+}
+
+/// A metadata value as text, or the empty string where the player sent none —
+/// or sent a value of another type, which counts as none.
+fn metadata_text(metadata: &HashMap<String, zbus::OwnedVariant>, key: &str) -> String {
+    metadata
+        .get(key)
+        .and_then(|value| <&str>::try_from(value).ok())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The MPRIS method a bar action names, if the bar may name one.
@@ -714,7 +1103,8 @@ fn control_method(action: &str) -> Option<&'static str> {
 /// is read and encoded here — the shell may be loaded over `http://`, where a
 /// `file://` image is refused — and the second is passed through, because the
 /// page can fetch it and this compositor has no business making outbound
-/// requests on a desktop's behalf.
+/// requests on a desktop's behalf. The third is passed through only when it is
+/// a picture — see [`is_art_data_url`].
 ///
 /// A `file://` path is an instruction to open a file, published by whoever
 /// could speak on the session bus, and what comes back is base64ed straight
@@ -724,9 +1114,31 @@ fn control_method(action: &str) -> Option<&'static str> {
 /// the legitimate case working, since cover caches live under `~/.cache` and
 /// `~/.local/share` and hold files called `folder.jpg`. [`icon::art_data_url`]
 /// applies the rest of the discipline: regular files only, and a size cap.
+///
+/// The path checked is the path opened, because it is canonicalised first: a
+/// player writes a name, and the name is not what `open` follows. Two ways of
+/// leaving the limits above were reachable through that gap — `..` walked the
+/// check off the root (`/tmp/../proc/self/environ` is `/proc`, and the name
+/// that was checked began with `tmp`), and a symlink pointed the check at one
+/// file and the read at another. [`std::fs::canonicalize`] resolves both, and
+/// what comes back is the path handed on, so the pseudo-filesystem check and
+/// the `open` after it are about the same inode. A path that cannot be
+/// canonicalised has no cover on it, so nothing is read at all — the
+/// `/nonexistent/cover.png` case, which used to fail in the reader.
 fn art_url(url: &str) -> String {
-    if url.is_empty() || url.starts_with("data:") || url.starts_with("https://") {
+    if url.is_empty() || url.starts_with("https://") {
         return url.to_owned();
+    }
+    if url.starts_with("data:") {
+        // A data URL is passed through whole or not at all — truncating it
+        // would be invalid base64 — but only when it is a picture: the shell
+        // puts it into an `img` element, and the type is whatever a player on
+        // the session bus typed.
+        if is_art_data_url(url) {
+            return url.to_owned();
+        }
+        tracing::debug!("cover art data URL is not a picture; dropped");
+        return String::new();
     }
     let Some(path) = url.strip_prefix("file://") else {
         // An unknown scheme is dropped rather than handed on: what would
@@ -737,11 +1149,24 @@ fn art_url(url: &str) -> String {
     // wants the decoded path. Keep `+` literal, as a URL path requires.
     let path = crate::config::percent_decode(path);
     let path = std::path::Path::new(&path);
-    if in_pseudo_filesystem(path) {
+    // `file://` names an absolute path; anything else would be resolved
+    // against whatever directory the compositor happens to run in.
+    if !path.is_absolute() {
+        tracing::debug!(
+            "cover art from the relative path {} refused",
+            path.display()
+        );
+        return String::new();
+    }
+    let Ok(path) = std::fs::canonicalize(path) else {
+        tracing::debug!("cover art from {} refused: no such file", path.display());
+        return String::new();
+    };
+    if in_pseudo_filesystem(&path) {
         tracing::debug!("cover art from {} refused", path.display());
         return String::new();
     }
-    crate::icon::art_data_url(path).unwrap_or_default()
+    crate::icon::art_data_url(&path).unwrap_or_default()
 }
 
 /// Whether a path lives somewhere the kernel synthesises rather than stores.
@@ -755,19 +1180,49 @@ fn art_url(url: &str) -> String {
 ///
 /// Shared with [`crate::sound`], which refuses a `sound-file` hint the same
 /// way: the two are the bus-supplied paths that reach a file reader.
+///
+/// The name is folded lexically first, because `.` and `..` are components a
+/// path may be written with and `/tmp/../proc/self/environ` lives in `/proc`,
+/// not under `/tmp`. Folding alone would not be enough — `..` after a symlink
+/// means the link's target's parent, which is not what a fold of the name
+/// says — so [`art_url`] asks this about the canonicalised path it is about to
+/// open; this is the check, and that is the path it has to be asked about.
+///
+/// Only an absolute path names one of these directories: `sounds/dev/…`
+/// relative to the working directory is a directory someone made, not
+/// `/dev`, and refusing it by name would be a false positive. An absolute
+/// path folds with its root dropped, so the check below is the same one
+/// either way once the leading root is required.
 pub(crate) fn in_pseudo_filesystem(path: &std::path::Path) -> bool {
     use std::path::Component;
-    // Only an absolute path names one of these directories: `sounds/dev/…`
-    // relative to the working directory is a directory someone made, not
-    // `/dev`, and refusing it by name would be a false positive.
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir) {
+    if path.components().next() != Some(Component::RootDir) {
         return false;
     }
     matches!(
-        components.next(),
-        Some(Component::Normal(name)) if name == "proc" || name == "sys" || name == "dev"
+        folded_components(path).first().map(String::as_str),
+        Some("proc" | "sys" | "dev")
     )
+}
+
+/// The names in a path, with `.` and `..` resolved as far as a name can be
+/// resolved without touching the filesystem.
+///
+/// `/tmp/../proc/x` folds to `/proc/x`, and `/proc/../home/x` to `/home/x`.
+/// A `..` at the root, where there is nothing to go up to, is dropped: the
+/// root's parent is the root.
+fn folded_components(path: &std::path::Path) -> Vec<String> {
+    use std::path::Component;
+    let mut folded: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => folded.push(name.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                folded.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    folded
 }
 
 #[cfg(test)]
@@ -927,8 +1382,8 @@ mod tests {
     }
 
     /// Two players with the same playback status keep the order the bus listed
-    /// them in. Tuple ordering would compare their names as a tiebreaker and
-    /// silently switch the widget to the alphabetically first player instead.
+    /// them in. Sorting on the tuple would compare their names as a tiebreaker
+    /// and silently switch the widget to the alphabetically first player.
     #[test]
     fn equal_status_keeps_the_first_player_in_bus_order() {
         let ranked = vec![
@@ -937,15 +1392,12 @@ mod tests {
             (1, "paused-player".to_owned()),
         ];
         assert_eq!(
-            Worker::preferred_player(ranked).as_deref(),
-            Some("z-player")
+            preference_order(ranked),
+            ["z-player", "a-player", "paused-player"]
         );
-        assert_eq!(Worker::preferred_player(Vec::new()), None);
+        assert!(preference_order(Vec::new()).is_empty());
         let reversed = vec![(1, "paused".to_owned()), (0, "playing".to_owned())];
-        assert_eq!(
-            Worker::preferred_player(reversed).as_deref(),
-            Some("playing")
-        );
+        assert_eq!(preference_order(reversed), ["playing", "paused"]);
     }
 
     /// A bus name is a player only with the prefix and something after it.
@@ -1054,6 +1506,21 @@ mod tests {
             .collect()
     }
 
+    /// The four capability flags, in the order the bar draws them.
+    fn controls(
+        can_go_next: bool,
+        can_go_previous: bool,
+        can_pause: bool,
+        can_play: bool,
+    ) -> Controls {
+        Controls {
+            can_go_next,
+            can_go_previous,
+            can_pause,
+            can_play,
+        }
+    }
+
     fn text_variant(text: &str) -> zbus::OwnedVariant {
         zbus::OwnedVariant::from(zbus::Str::from(text))
     }
@@ -1077,11 +1544,9 @@ mod tests {
         let player = Worker::from_metadata(
             "org.mpris.MediaPlayer2.spotify",
             metadata,
+            String::new(),
             "Playing".to_owned(),
-            true,
-            false,
-            true,
-            true,
+            controls(true, false, true, true),
         )
         .expect("a titled player is worth a widget");
         assert_eq!(player.id, "spotify");
@@ -1111,11 +1576,11 @@ mod tests {
         let player = Worker::from_metadata(
             "org.mpris.MediaPlayer2.org.mpris.MediaPlayer2.mpd",
             metadata,
+            // The resolved art, as `read` hands it over: a remote URL is
+            // passed through, so this is what the page would be given.
+            "https://cdn/cover.jpg".to_owned(),
             "Paused".to_owned(),
-            false,
-            true,
-            false,
-            false,
+            controls(false, true, false, false),
         )
         .expect("a complete player");
         assert_eq!(player.id, "org.mpris.MediaPlayer2.mpd");
@@ -1145,11 +1610,9 @@ mod tests {
         let player = Worker::from_metadata(
             "org.mpris.MediaPlayer2.firefox",
             metadata,
+            String::new(),
             "Stopped".to_owned(),
-            false,
-            false,
-            false,
-            false,
+            controls(false, false, false, false),
         )
         .expect("a status alone is worth a widget");
         assert_eq!(player.title, "");
@@ -1169,21 +1632,17 @@ mod tests {
             "org.mpris.MediaPlayer2.browser",
             empty(),
             String::new(),
-            false,
-            false,
-            false,
-            false,
+            String::new(),
+            controls(false, false, false, false),
         )
         .is_none());
 
         let by_status = Worker::from_metadata(
             "org.mpris.MediaPlayer2.browser",
             empty(),
+            String::new(),
             "Playing".to_owned(),
-            false,
-            false,
-            false,
-            false,
+            controls(false, false, false, false),
         )
         .expect("a status alone");
         assert_eq!(by_status.title, "");
@@ -1193,10 +1652,8 @@ mod tests {
             "org.mpris.MediaPlayer2.browser",
             meta(vec![("xesam:title", text_variant("Tab audio"))]),
             String::new(),
-            false,
-            false,
-            false,
-            false,
+            String::new(),
+            controls(false, false, false, false),
         )
         .expect("a title alone");
         assert_eq!(by_title.status, "");
@@ -1205,10 +1662,8 @@ mod tests {
             "org.mpris.MediaPlayer2.browser",
             meta(vec![("xesam:artist", artists_variant(vec!["Someone"]))]),
             String::new(),
-            false,
-            false,
-            false,
-            false,
+            String::new(),
+            controls(false, false, false, false),
         )
         .expect("an artist alone");
         assert_eq!(by_artist.title, "");
@@ -1228,10 +1683,8 @@ mod tests {
             "org.mpris.MediaPlayer2.quiet",
             metadata,
             String::new(),
-            false,
-            false,
-            false,
-            false,
+            String::new(),
+            controls(false, false, false, false),
         )
         .is_none());
     }
@@ -1277,23 +1730,25 @@ mod tests {
         }
     }
 
-    /// A cover art URL from an `http://` player is not passed to the page;
-    /// `art_url` drops unknown schemes and `bound_art` then has an empty
-    /// string to bound.
+    /// A cover art URL from an `http://` player is not passed to the page:
+    /// the resolution step drops every scheme but `https:`, `data:` and
+    /// `file:`, so what reaches the widget is nothing. The metadata is
+    /// resolved the way `read` resolves it, not by hand, so this pins the
+    /// real path rather than a paraphrase of it.
     #[test]
     fn an_http_art_url_is_dropped_not_passed_through() {
         let metadata = meta(vec![
             ("xesam:title", text_variant("Stream")),
             ("mpris:artUrl", text_variant("http://cdn/x.jpg")),
         ]);
+        let art = Worker::cover_art(&metadata);
+        assert_eq!(art, "", "an http cover was handed to the page");
         let player = Worker::from_metadata(
             "org.mpris.MediaPlayer2.streamer",
             metadata,
+            art,
             "Playing".to_owned(),
-            false,
-            false,
-            false,
-            false,
+            controls(false, false, false, false),
         )
         .expect("a titled player");
         assert_eq!(player.art, "");
@@ -1311,5 +1766,132 @@ mod tests {
             crate::text::truncate(&long, MAX_TITLE, "mpris title").len(),
             MAX_TITLE
         );
+    }
+
+    /// A `data:` cover reaches the page only when it is a raster picture. The
+    /// type is whatever a player on the session bus typed, and the shell puts
+    /// the string straight into an `img` element: `image/svg+xml` can carry
+    /// script and external references, and `text/html` is not an image at all,
+    /// so neither is let through. Casing is the MIME type's own and does not
+    /// change the answer.
+    #[test]
+    fn a_data_url_cover_is_passed_only_when_it_is_a_picture() {
+        for picture in [
+            "data:image/png;base64,AA==",
+            "data:image/jpeg;base64,AA==",
+            "data:IMAGE/PNG;base64,AA==",
+            "data:image/webp,AA==",
+        ] {
+            assert_eq!(art_url(picture), picture, "{picture} is a raster cover");
+        }
+        for other in [
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml;base64,PHN2Zy8+",
+            "data:image/pngx;base64,AA==",
+            "data:image/",
+            "data:",
+        ] {
+            assert_eq!(art_url(other), "", "{other} must not reach the page");
+        }
+    }
+
+    /// A `data:` cover over the cap is dropped whole rather than truncated:
+    /// half a base64 document is a broken image, and the cap is what stops a
+    /// player making the shell parse a picture larger than any this desktop
+    /// can hold.
+    #[test]
+    fn an_oversized_data_url_cover_is_dropped_whole() {
+        let header = "data:image/png;base64,";
+        let fits = format!("{header}{}", "A".repeat(MAX_ART_DATA - header.len()));
+        assert_eq!(bound_art(fits).len(), MAX_ART_DATA);
+        let over = format!("{header}{}", "A".repeat(MAX_ART_DATA));
+        assert_eq!(bound_art(over), "");
+    }
+
+    /// `..` and a symlink are both ways of naming a file in a pseudo-
+    /// filesystem while the published URL does not say so. The check runs on
+    /// the canonicalised path — the one actually opened — so both are refused
+    /// by the name of where the file really is.
+    #[test]
+    fn a_cover_cannot_walk_or_link_into_a_pseudo_filesystem() {
+        // The name says `tmp`; the path is `/proc` and `/dev`.
+        assert_eq!(art_url("file:///tmp/../proc/self/environ"), "");
+        assert_eq!(art_url("file:///tmp/../dev/zero"), "");
+
+        let dir = scratch("symlink");
+        let link = dir.join("cover.png");
+        std::os::unix::fs::symlink("/dev/zero", &link).expect("a symlink to a pseudo-file");
+        let art = art_url(&format!("file://{}", link.display()));
+        assert_eq!(art, "", "a symlink into /dev was followed and read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `file://` URL names an absolute path; a relative one would resolve
+    /// against whatever directory the compositor happened to start in.
+    #[test]
+    fn a_relative_file_url_is_refused() {
+        assert_eq!(art_url("file://covers/cover.png"), "");
+        assert_eq!(art_url("file://./cover.png"), "");
+    }
+
+    /// Probes answered out of order are gathered by index, and a candidate
+    /// that never answers within the shared budget is reported as wedged
+    /// rather than ranked. One budget for the whole probe is the point: a
+    /// session of wedged players costs one timeout, not one each.
+    #[test]
+    fn gather_probes_ranks_answers_and_reports_the_silent() {
+        let names = vec![
+            "org.mpris.MediaPlayer2.slow".to_owned(),
+            "org.mpris.MediaPlayer2.playing".to_owned(),
+            "org.mpris.MediaPlayer2.wedged".to_owned(),
+        ];
+        let (answers, replies) = mpsc::channel();
+        // Out of order on purpose: the second name answers first.
+        answers
+            .send((1, Answer::Status("Playing".to_owned())))
+            .expect("a reply");
+        answers
+            .send((0, Answer::Status("Paused".to_owned())))
+            .expect("a reply");
+        drop(answers);
+        let (ranked, wedged) = gather_probes(names, replies, std::time::Duration::from_millis(50));
+        assert_eq!(wedged, ["org.mpris.MediaPlayer2.wedged"]);
+        assert_eq!(
+            preference_order(ranked),
+            [
+                "org.mpris.MediaPlayer2.playing",
+                "org.mpris.MediaPlayer2.slow"
+            ]
+        );
+    }
+
+    /// A refused property still ranks — the player is alive and may be the
+    /// only thing playing — while a name with no answer at all is not ranked,
+    /// so a wedged player is never what the bar shows.
+    #[test]
+    fn a_refused_probe_ranks_last_but_is_not_wedged() {
+        let names = vec!["org.mpris.MediaPlayer2.refused".to_owned()];
+        let (answers, replies) = mpsc::channel();
+        answers.send((0, Answer::Refused)).expect("a reply");
+        drop(answers);
+        let (ranked, wedged) = gather_probes(names, replies, std::time::Duration::from_millis(50));
+        assert!(wedged.is_empty());
+        assert_eq!(ranked, [(2, "org.mpris.MediaPlayer2.refused".to_owned())]);
+    }
+
+    /// A feed reporting its end is the one command the worker acts on while
+    /// the widget is off; every other command is dropped there, so the
+    /// predicate has to be exactly this narrow.
+    #[test]
+    fn only_a_feed_end_ends_the_worker() {
+        assert!(stream_ended(&Command::StreamEnded));
+        for command in [
+            Command::Refresh,
+            Command::OwnerChanged,
+            Command::Control("next".to_owned()),
+            Command::Enable(true),
+        ] {
+            assert!(!stream_ended(&command), "not a feed end");
+        }
     }
 }
