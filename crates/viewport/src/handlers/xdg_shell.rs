@@ -204,10 +204,17 @@ impl XdgShellHandler for ViewportState {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
+        // `no_auto_hdr` matches on the title, so a title the client changes
+        // while it is fullscreen can claim or release the deny without any
+        // other window event to arm the re-decision.
+        self.auto_hdr_pending = true;
         self.notify_props(surface.wl_surface());
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        // The same for the app id: it is one of the three facts the deny
+        // matches on.
+        self.auto_hdr_pending = true;
         self.notify_props(surface.wl_surface());
     }
 
@@ -1272,5 +1279,32 @@ mod drag_tests {
             (0, 0).into(),
         );
         assert_eq!(target.loc, (i32::MIN, i32::MIN).into());
+    }
+
+    /// `no_auto_hdr` matches on title, app id and tag, so each setter has to
+    /// arm the re-decision: a game that retitles itself while fullscreen must
+    /// be released — or claimed — without waiting for an unrelated window
+    /// event. Pinned on the source, because driving the three setters here
+    /// needs a live client on each protocol.
+    #[test]
+    fn a_title_app_id_or_tag_change_arms_the_auto_hdr_decision() {
+        let xdg = include_str!("xdg_shell.rs");
+        let xdg = xdg.split("#[cfg(test)]").next().unwrap_or(xdg);
+        for hook in ["fn title_changed(", "fn app_id_changed("] {
+            let start = xdg.find(hook).expect("the xdg hook");
+            let body = &xdg[start..start + 600];
+            assert!(
+                body.contains("self.auto_hdr_pending = true;"),
+                "{hook} must arm the auto-HDR re-decision"
+            );
+        }
+        let tags = include_str!("mod.rs");
+        let tags = tags.split("#[cfg(test)]").next().unwrap_or(tags);
+        let start = tags.find("fn set_tag(").expect("the set_tag hook");
+        let body = &tags[start..start + 900];
+        assert!(
+            body.contains("self.auto_hdr_pending = true;"),
+            "set_tag must arm the auto-HDR re-decision"
+        );
     }
 }

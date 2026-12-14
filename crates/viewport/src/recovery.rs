@@ -607,6 +607,25 @@ impl ViewportState {
         // The reset cleared every gamma ramp, and the client that set one has no
         // way to know.
         self.restore_gamma();
+        // Reactivation re-enumerates the connectors, so the HDR capability
+        // cached when each was brought up is pre-reset: re-read it for this
+        // card's outputs before anything answers the shell or the auto-HDR
+        // gate from it.
+        {
+            let names: Vec<String> = self
+                .udev
+                .as_ref()
+                .map(|udev| {
+                    udev.outputs()
+                        .filter(|(id, _)| id.device == index)
+                        .map(|(_, surface)| surface.output.name())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for name in names {
+                self.refresh_connector_hdr(&name);
+            }
+        }
         // And the same reset cleared the connectors' HDR properties. Taking the
         // device back here is the same pass a VT switch back makes, so the same
         // state has to be put back — a card that was driving an HDR panel comes
