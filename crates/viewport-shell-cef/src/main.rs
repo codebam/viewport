@@ -97,6 +97,19 @@ const QUEUE_LIMIT: usize = 512;
 /// a reply, and the ids only have to be distinct.
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
+/// The id of the `document.readyState` probe [`install_bridge`] ends with,
+/// until its method result arrives.
+///
+/// The probe is how a page that had already run its own scripts when the
+/// bridge was installed is told apart from one that will still deliver
+/// `Page.loadEventFired`. A fast `file://` document can finish loading before
+/// the observer is even registered, and then the shim reached it after
+/// `data/shell/state.js` had read `window.webkit?.messageHandlers?.viewport`
+/// away: no load event will ever come, and every queued compositor event
+/// waits for ever. The answer is a reload, whose document gets the shim from
+/// `Page.addScriptToEvaluateOnNewDocument` before any of its own scripts run.
+static READY_PROBE: AtomicI64 = AtomicI64::new(0);
+
 thread_local! {
     /// The browser, and the registration that keeps the observer alive.
     ///
@@ -240,7 +253,7 @@ fn main() -> Result<()> {
     // Both directions, started before the loop: the socket is what the shell
     // is for, and a page that came up before the connection did would have
     // nothing to talk to.
-    let out = viewport_shell_bridge::connect(&options.socket, |line| match line {
+    let connected = viewport_shell_bridge::connect(&options.socket, |line| match line {
         Line::Event(json) => {
             // Onto CEF's UI thread. This closure runs on the socket reader,
             // and a `Browser` may not leave the thread that made it.
@@ -251,15 +264,48 @@ fn main() -> Result<()> {
             let mut task = Stop::new();
             post_task(ThreadId::UI, Some(&mut task));
         }
-    })?;
+    });
+    // CEF was initialised above, and `shutdown` is owed to it whether or not
+    // the rest of startup worked. A `?` here used to skip that: the process
+    // exited with the library still up, its zygote and GPU children still
+    // running, and the per-process profile directory dropped out from under
+    // them.
+    let out = match connected {
+        Ok(out) => out,
+        Err(error) => {
+            release_cef_objects();
+            shutdown();
+            return Err(error);
+        }
+    };
     let _ = OUT.set(out);
 
     tracing::info!("CEF is up on {}", options.url);
     run_message_loop();
+    // Before the library goes: `BROWSER` and `OBSERVER` are thread-locals, and
+    // their destructors would otherwise run at thread exit — releasing a
+    // browser and an observer registration into a library `shutdown` has
+    // already torn down.
+    release_cef_objects();
     shutdown();
     // `cache` removes the temporary profile directory on drop.
     drop(cache);
     Ok(())
+}
+
+/// Drop the CEF objects this process owns while CEF can still take them.
+///
+/// Both slots are thread-locals holding refcounted CEF objects. Left to their
+/// destructors they are released after `cef::shutdown`, which is a release
+/// into a library that is no longer there. The observer registration goes
+/// first: it is what keeps the observer object alive.
+fn release_cef_objects() {
+    OBSERVER.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+    BROWSER.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
 }
 
 // The macro takes the three delegate interfaces a window delegate is made of,
@@ -287,9 +333,17 @@ impl Argv {
             .map(CString::new)
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| anyhow!("an argument contains a nul byte: {e}"))?;
-        let pointers: Vec<*const c_char> = owned.iter().map(|arg| arg.as_ptr()).collect();
+        let pointers: Vec<*const c_char> = owned
+            .iter()
+            .map(|arg| arg.as_ptr())
+            // `argv[argc]` is the NULL sentinel C, POSIX and Chromium's own
+            // parsers all walk to: a vector of exactly `argc` pointers has
+            // whatever the allocator left past its end there, and a parser
+            // that reads it walks off the array.
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
         let main_args = MainArgs {
-            argc: pointers.len() as i32,
+            argc: (pointers.len() - 1) as i32,
             argv: pointers.as_ptr() as *mut *mut _,
         };
         Ok(Self {
@@ -341,8 +395,14 @@ wrap_browser_process_handler! {
                 background_color: if behind { 0 } else { BrowserSettings::default().background_color },
                 ..Default::default()
             };
+            // A client of this process's own, rather than CEF's default one:
+            // the renderer-crash recovery it carries is only reachable through
+            // a `CefRequestHandler`, and a browser whose renderer died has no
+            // document for the bridge to evaluate into until the page is
+            // reloaded.
+            let mut client = ShellClient::new();
             let Some(view) = browser_view_create(
-                None,
+                Some(&mut client),
                 Some(&CefString::from(self.url.as_str())),
                 Some(&settings),
                 None,
@@ -444,6 +504,102 @@ wrap_window_delegate! {
         fn can_close(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
             1
         }
+
+        /// The window is gone, so this process has nothing left to draw.
+        ///
+        /// Ending the message loop here is what lets `main` run its teardown —
+        /// observer, browser, `cef::shutdown` — instead of leaving a loop
+        /// spinning with no window until something outside kills it. A window
+        /// the compositor closed reaches this because `can_close` above says
+        /// it may.
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            tracing::info!("the shell window was destroyed; stopping");
+            quit_message_loop();
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct ShellLifeSpan;
+
+    impl LifeSpanHandler {
+    }
+}
+
+wrap_request_handler! {
+    struct ShellRequests;
+
+    impl RequestHandler {
+        /// The page's renderer died — a crash, an OOM kill, a failed launch.
+        /// The browser and this process are still here, but the page, its
+        /// execution contexts and the bridge installed in it are not; until a
+        /// document loads again nothing can be evaluated into the shell.
+        ///
+        /// The recovery is the reload a crashed page gets nowhere else: the
+        /// gate is shut for the document that is gone, and the reload installs
+        /// the bridge into the process that replaces the dead one. It is
+        /// posted rather than run here — this is a CEF callback, and the work
+        /// creates a new observer registration and sends commands back into
+        /// CEF.
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            tracing::error!(
+                "the page's renderer process terminated (status {}, code {}: {}); reloading the \
+                 page",
+                status.get_raw(),
+                error_code,
+                error_string.map(CefString::to_string).unwrap_or_default()
+            );
+            if let Ok(mut doc) = DOCUMENT.lock() {
+                doc.gate.reload_requested();
+            }
+            let mut task = Recover::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_client! {
+    struct ShellClient;
+
+    impl Client {
+        /// The handler that closes the browser, and the one that puts the page
+        /// back when its renderer goes away.
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(ShellLifeSpan::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(ShellRequests::new())
+        }
+    }
+}
+
+// Put the page back after its renderer died: a fresh renderer has none of the
+// binding, shim or frame bookkeeping the dead one had.
+wrap_task! {
+    struct Recover;
+
+    impl Task {
+        fn execute(&self) {
+            BROWSER.with(|slot| {
+                let slot = slot.borrow();
+                let Some(browser) = slot.as_ref() else {
+                    return;
+                };
+                install_bridge(browser);
+                browser.reload_ignore_cache();
+                // `install_bridge`'s probe asked about the crash page the
+                // reload replaces; a "complete" answer would ask for a second
+                // reload of a document already on its way out.
+                READY_PROBE.store(0, Ordering::SeqCst);
+            });
+        }
     }
 }
 
@@ -511,7 +667,29 @@ fn install_bridge(browser: &Browser) {
         let url = doc.guard.main_url.clone();
         doc.gate.frame_navigated(url.as_deref());
     }
+    // Whether the document had already run its own scripts before any of the
+    // above reached it. A `file://` shell can finish loading before the
+    // observer exists — then no `Page.loadEventFired` is ever delivered for
+    // it, and the shim above installed too late for `data/shell/state.js`.
+    // The answer arrives in `on_dev_tools_method_result`, which reloads such a
+    // page: the replacement document gets the shim from
+    // `Page.addScriptToEvaluateOnNewDocument` before its own scripts run.
+    if !PENDING_RELOAD.load(Ordering::SeqCst) {
+        let probe = next_id();
+        READY_PROBE.store(probe, Ordering::SeqCst);
+        send(
+            browser,
+            &json!({
+                "id": probe,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "document.readyState", "returnByValue": true},
+            }),
+        );
+    }
     if PENDING_RELOAD.swap(false, Ordering::SeqCst) {
+        // The probe asked about the document this reload replaces; its answer
+        // can no longer mean anything.
+        READY_PROBE.store(0, Ordering::SeqCst);
         // Asked for before the page existed. The shim above is installed, so
         // the document this reload produces has it; the queued events wait for
         // its load event rather than going into the document being replaced.
@@ -635,8 +813,17 @@ wrap_dev_tools_message_observer! {
             // anything about a message. This is what lets `bindingCalled`
             // below tell the shell document from an iframe. The gate wiring
             // rides the note: bookkeeping closes the gate, never opens it.
-            if let (Some(method), Some(params)) = (method.as_deref(), params) {
-                if let Some(wrapped) = bookkeeping_event(method, params) {
+            //
+            // An event with no params is still an event: CEF delivers the
+            // parameters of `Runtime.executionContextsCleared` — which carries
+            // none — as `None` (or an empty slice, depending on the call). The
+            // old `Some(params)` gate dropped the cleared-context event
+            // entirely, leaving a stale `main_context` and an open gate across
+            // the clearance. Only the methods that actually carry parameters
+            // need bytes; `bookkeeping_event` answers `None` for one whose
+            // parameters cannot be read, which still fails closed.
+            if let Some(method) = method.as_deref() {
+                if let Some(wrapped) = bookkeeping_event(method, params.unwrap_or_default()) {
                     if let Ok(mut doc) = DOCUMENT.lock() {
                         doc.note(&wrapped);
                     }
@@ -739,10 +926,48 @@ wrap_dev_tools_message_observer! {
         fn on_dev_tools_method_result(
             &self,
             browser: Option<&mut Browser>,
-            _message_id: ::std::os::raw::c_int,
+            message_id: ::std::os::raw::c_int,
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
+            // The readiness probe `install_bridge` ends with. A page that had
+            // already run its own scripts when the bridge was installed never
+            // delivers `Page.loadEventFired` again, so nothing else would open
+            // the gate; the reload is what produces a document the shim was in
+            // place for. The reply's result is the plain `Runtime.evaluate`
+            // result, which is wrapped back into the shape the shared rule
+            // reads (`{"result": {"result": {...}}}`).
+            let probe = READY_PROBE.load(Ordering::SeqCst);
+            if probe != 0 && probe == i64::from(message_id) {
+                READY_PROBE.store(0, Ordering::SeqCst);
+                let missed = success != 0
+                    && result
+                        .and_then(|result| serde_json::from_slice::<Value>(result).ok())
+                        .is_some_and(|result| {
+                            viewport_shell_bridge::cdp::ready_state_missed_bridge(
+                                &json!({"result": result}),
+                            )
+                        });
+                if missed {
+                    tracing::info!(
+                        "the page had already loaded before the bridge was installed; reloading it"
+                    );
+                    if let Ok(mut doc) = DOCUMENT.lock() {
+                        doc.gate.reload_requested();
+                    }
+                    if let Some(browser) = browser {
+                        send(
+                            browser,
+                            &json!({
+                                "id": next_id(),
+                                "method": "Page.reload",
+                                "params": {"ignoreCache": true},
+                            }),
+                        );
+                    }
+                }
+                return;
+            }
             if success == 0 {
                 return;
             }
@@ -816,6 +1041,9 @@ wrap_task! {
                 };
                 if viewport_shell_bridge::is_reload(&self.json) {
                     tracing::info!("reloading the shell");
+                    // The reload replaces the document any readiness probe was
+                    // asking about; its answer can no longer mean anything.
+                    READY_PROBE.store(0, Ordering::SeqCst);
                     // Held shut until the new document announces itself with
                     // `Page.loadEventFired`, which the DevTools observer
                     // watches for: events that arrive meanwhile would land in
@@ -954,5 +1182,56 @@ mod tests {
         assert!(frame_tree_result(b"{not json").is_none());
         // The reload's own result is not frame bookkeeping.
         assert!(frame_tree_result(b"{}").is_none());
+    }
+
+    /// CEF may hand an event's parameters over as `None` when the event has
+    /// none, and `Runtime.executionContextsCleared` has none. The observer
+    /// used to require `Some(params)` before it looked at the method at all,
+    /// so the cleared-context event was dropped: the stale main context and an
+    /// open gate survived the clearance, and nothing later moved either.
+    #[test]
+    fn an_event_with_no_params_is_still_bookkeeping() {
+        let params: Option<&[u8]> = None;
+        let wrapped = bookkeeping_event(
+            "Runtime.executionContextsCleared",
+            params.unwrap_or_default(),
+        )
+        .expect("clearing the contexts is bookkeeping, and it carries no parameters");
+        assert_eq!(wrapped["method"], "Runtime.executionContextsCleared");
+
+        // A method whose parameters are required, delivered without them, is
+        // still not noted: unreadable bookkeeping fails closed.
+        assert!(bookkeeping_event("Page.frameNavigated", params.unwrap_or_default()).is_none());
+        assert!(bookkeeping_event(
+            "Runtime.executionContextCreated",
+            params.unwrap_or_default()
+        )
+        .is_none());
+    }
+
+    /// `argv[argc]` is the NULL sentinel every C/POSIX argument parser walks
+    /// to. `Argv` used to hand CEF a vector of exactly `argc` pointers, so a
+    /// parser that read past the last argument read whatever the allocator
+    /// had left there.
+    #[test]
+    fn argv_is_terminated_by_a_null_sentinel_at_argc() {
+        let argv = vec![
+            "viewport-shell-cef".to_owned(),
+            "--url".to_owned(),
+            "file:///shell/index.html".to_owned(),
+        ];
+        let args = Argv::new(&argv, &["--no-sandbox"]).expect("argv");
+        assert_eq!(
+            args.main_args.argc, 4,
+            "argc counts the arguments, not the sentinel"
+        );
+        unsafe {
+            let pointers = args.main_args.argv;
+            assert!(!(*pointers.add(3)).is_null(), "the last argument is there");
+            assert!(
+                (*pointers.add(4)).is_null(),
+                "argv[argc] must be the NULL sentinel"
+            );
+        }
     }
 }

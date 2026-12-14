@@ -184,6 +184,20 @@ pub struct CdpSession {
     /// `handle_disconnect` — a new transport is a new budget, not another
     /// answer to the spent one.
     exhausted: bool,
+    /// The `document.readyState` probe sent at the end of
+    /// [`CdpSession::install_bridge`], until it is answered.
+    ///
+    /// The probe is how a page that had already run its own scripts when the
+    /// bridge was installed is told apart from one that will still deliver
+    /// `Page.loadEventFired`. A page that finishes loading before the attach
+    /// — a fast `file://` document racing `Page.enable`, or a live page
+    /// re-attached after `Target.detachedFromTarget` — never delivers that
+    /// event again, and the shim reached it after `data/shell/state.js` had
+    /// already read `window.webkit?.messageHandlers?.viewport` away. The
+    /// answer is a reload: the replacement document gets the shim from
+    /// `Page.addScriptToEvaluateOnNewDocument` before any of its own scripts
+    /// run, and its load event is the one that opens the gate.
+    ready_probe: Option<i64>,
     /// Whether compositor events can be evaluated directly into the page.
     ready: bool,
     /// Compositor events waiting until the shell document is attached and loaded.
@@ -222,6 +236,7 @@ impl CdpSession {
             attach: None,
             get_targets: None,
             exhausted: false,
+            ready_probe: None,
             ready: false,
             queued: EventQueue::with_default_limit(),
             pending_reload: false,
@@ -300,6 +315,9 @@ impl CdpSession {
         // comes back is asked again from `Target.targetCreated`.
         self.attach = None;
         self.get_targets = None;
+        // The readiness probe named a document that went with the session, so
+        // its answer can no longer open or reload anything.
+        self.ready_probe = None;
         // …and so did the spent budget: the next browser is asked afresh,
         // and an exhaustion carried across it would hand an exiting shell
         // to a page that had not refused anything yet.
@@ -461,7 +479,40 @@ impl CdpSession {
         // few lines down, which is the only way the error payload — which is
         // nothing but `{"id": n, "error": {...}}` — can name its command.
         let answered_id = message.get("id").and_then(Value::as_i64);
+
+        // Everything tagged with a session belongs to that session, and only
+        // the one this machine is attached to may move its bookkeeping. A
+        // flattened browser carries other sessions too — the page can attach
+        // its own, and a session that was detached leaves messages in flight
+        // — and an event from any of them that reached `FrameGuard` would
+        // rewrite the shell's frame or revoke its bridge. Message ids are per
+        // session, so a foreign reply with an id that collides with one of
+        // ours must not consume ours either: this runs before the record is
+        // read. The detach above is handled first because the browser sends it
+        // on the root session, without a top-level id.
+        if let Some(session) = message.get("sessionId").and_then(Value::as_str) {
+            if self.session.as_deref() != Some(session) {
+                return Ok(());
+            }
+        }
+
         let answered = answered_id.and_then(|id| self.commands.answered(id));
+
+        // The answer to the readiness probe `install_bridge` ends with. A page
+        // that had already run its own scripts when the bridge was installed
+        // will not deliver `Page.loadEventFired` again, so nothing else would
+        // ever open the gate; the reload is what produces a document the shim
+        // was in place for.
+        if answered_id.is_some() && answered_id == self.ready_probe {
+            self.ready_probe = None;
+            if ready_state_missed_bridge(&message) {
+                tracing::info!(
+                    "the page had already loaded before the bridge was installed; reloading it"
+                );
+                self.trigger_reload(sink)?;
+            }
+            return Ok(());
+        }
 
         if let Some(id) = attached_session(&message) {
             // Answered, however late: a reply carries the session id of the
@@ -528,11 +579,19 @@ impl CdpSession {
         }
 
         // A `getTargets` reply naming no page answers the recovery ask and
-        // ends it: there is no page to attach to, and the session waits for
-        // the next announcement, exactly as a detach whose target is gone
-        // does.
+        // ends it: there is no page to attach to, and nothing else will ask.
+        // A browser that holds no page is the state the shell cannot leave on
+        // its own — the announcement that would restart the attach may never
+        // come — so the exhaustion is recorded for the driver to arm its
+        // recovery deadline on, instead of waiting for ever while the queue
+        // sheds.
         if self.get_targets_answered(&message) {
             self.get_targets = None;
+            self.exhausted = true;
+            tracing::error!(
+                "the browser holds no page target; there is no document to evaluate into until \
+                 it announces a page again"
+            );
             return Ok(());
         }
 
@@ -603,6 +662,15 @@ impl CdpSession {
         // for the page it would have named.
         if self.attach.is_some() {
             return self.attach_again(sink);
+        }
+        // A lost readiness probe is the other answer nothing repeats, and the
+        // gate waits on what it would have said: an already loaded page never
+        // sends its load event, so the probe is asked again rather than left
+        // outstanding for ever.
+        if self.ready_probe.is_some() {
+            if let Some(session) = self.session.clone() {
+                return self.probe_document(sink, &session);
+            }
         }
         self.ask_for_targets_again(sink)
     }
@@ -719,6 +787,11 @@ impl CdpSession {
             return Ok(());
         };
         if ask.attempts >= GET_TARGETS_ATTEMPTS {
+            // Bounded out: the ask was the only way back from a detach that
+            // named no target, and a shell left waiting for an announcement
+            // that may never come is the one state the driver cannot see.
+            // Record it where `attach_exhausted` is read.
+            self.exhausted = true;
             tracing::error!(
                 "the browser would not list its targets in {} tries; there is no document \
                  to evaluate into until it announces a page again",
@@ -771,6 +844,9 @@ impl CdpSession {
     fn trigger_reload(&mut self, sink: &mut impl CdpSink) -> Result<()> {
         if let Some(session) = reload_target(self.session.as_deref(), &mut self.pending_reload) {
             self.pending_reload = false;
+            // The probe asked about the document this reload replaces; its
+            // answer can no longer mean anything.
+            self.ready_probe = None;
             self.ready = false;
             self.doc.gate.reload_requested();
             Self::call_session(
@@ -865,7 +941,30 @@ impl CdpSession {
             sink,
             session,
             viewport_ipc::js::BRIDGE_SHIM,
-        )
+        )?;
+        // Whether the document had already run its own scripts before any of
+        // this reached it. The answer arrives after everything above (one
+        // ordered pipe per session), so a `loading` page still has its load
+        // event ahead of it, while an `interactive`/`complete` one never will:
+        // its replace-by-reload is the only way to get a document the shim was
+        // in place for.
+        self.probe_document(sink, session)
+    }
+
+    /// Ask the page which `document.readyState` the bridge was installed into.
+    fn probe_document(&mut self, sink: &mut impl CdpSink, session: &str) -> Result<()> {
+        let id = self.commands.take("Runtime.evaluate");
+        sink.send(&json!({
+            "id": id,
+            "sessionId": session,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "document.readyState",
+                "returnByValue": true,
+            },
+        }))?;
+        self.ready_probe = Some(id);
+        Ok(())
     }
 
     fn drain_queued(
@@ -956,6 +1055,25 @@ pub fn attached_session(message: &Value) -> Option<String> {
         .get("sessionId")?
         .as_str()
         .map(str::to_owned)
+}
+
+/// Whether a reply to the `document.readyState` probe says the page had
+/// already finished running its own scripts when the bridge was installed.
+///
+/// `loading` is the one answer that leaves the load event ahead: `Page.enable`
+/// was already sent, so it will arrive and drain the queue. `interactive`
+/// already means the HTML parser is done — the shell's classic scripts have
+/// run, and `data/shell/state.js` read
+/// `window.webkit?.messageHandlers?.viewport` before the shim existed — and
+/// `complete` is the same page with nothing left to wait on. Either way the
+/// event will never come, so the caller reloads instead of waiting.
+pub fn ready_state_missed_bridge(reply: &Value) -> bool {
+    matches!(
+        reply
+            .pointer("/result/result/value")
+            .and_then(Value::as_str),
+        Some("interactive" | "complete")
+    )
 }
 
 /// Whether a DevTools message answers one of our commands rather than
@@ -1298,10 +1416,22 @@ mod tests {
         );
 
         // Attached: there is no attach outstanding for a lost reply to have
-        // answered.
+        // answered. The readiness probe is answered first, because it is the
+        // one other reply the session would ask for again.
         session
             .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
             .expect("attach");
+        let probe = session.ready_probe.expect("the readiness probe went out");
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": probe,
+                    "result": {"result": {"type": "string", "value": "loading"}},
+                }),
+            )
+            .expect("the probe answer");
         cdp.sent.clear();
         session
             .handle_dropped_reply(&mut cdp)
@@ -1531,7 +1661,9 @@ mod tests {
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Runtime.evaluate",
-            ]
+                "Runtime.evaluate",
+            ],
+            "the install, then the ready-state probe that tells a pre-loaded page apart"
         );
         assert!(!session.ready);
         assert_eq!(session.queued.len(), 1);
@@ -2494,6 +2626,244 @@ mod tests {
         );
     }
 
+    /// A re-attach lands on a page that finished loading long ago: the fast
+    /// `file://` document — or the live page re-attached after a detach —
+    /// never sends another `Page.loadEventFired`, and the shim reached it
+    /// after `data/shell/state.js` had read the bridge away. The readiness
+    /// probe is what tells that page apart from one still loading, and the
+    /// reload is the only document the shim can be in place for.
+    #[test]
+    fn an_attach_to_an_already_loaded_page_reloads_it() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        let probe = session.ready_probe.expect("the readiness probe went out");
+        let sent = cdp
+            .sent
+            .iter()
+            .find(|message| message["id"] == json!(probe))
+            .expect("the probe is on the wire");
+        assert_eq!(sent["method"], "Runtime.evaluate");
+        assert_eq!(sent["sessionId"], "S1");
+        assert_eq!(sent["params"]["expression"], "document.readyState");
+        assert_eq!(
+            sent["params"]["returnByValue"],
+            json!(true),
+            "the answer has to come back in the reply, not be evaluated again"
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": probe,
+                    "sessionId": "S1",
+                    "result": {"result": {"type": "string", "value": "complete"}},
+                }),
+            )
+            .expect("the probe answer");
+        assert_eq!(
+            cdp.methods(),
+            ["Page.reload"],
+            "a page that already loaded is reloaded, not waited on"
+        );
+        assert!(
+            !session.ready,
+            "the replacement document has not loaded yet"
+        );
+        assert!(session.ready_probe.is_none());
+        assert!(
+            !session.pending_reload,
+            "the reload went to the live session, not the pre-attach holding pen"
+        );
+
+        // And the reloaded document drains on its own load, exactly as any
+        // other document's does.
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added","id":9}"#.into())
+            .expect("queued during the reload");
+        assert_eq!(session.queued.len(), 1);
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        assert!(!session.ready);
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            [viewport_ipc::js::dispatch(
+                r#"{"type":"view.added","id":9}"#
+            )]
+        );
+    }
+
+    /// A page that is still loading will send the load event the gate waits
+    /// for, so the probe answer must not reload it.
+    #[test]
+    fn an_attach_to_a_page_still_loading_waits_for_its_own_load_event() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        let probe = session.ready_probe.expect("the readiness probe went out");
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": probe,
+                    "sessionId": "S1",
+                    "result": {"result": {"type": "string", "value": "loading"}},
+                }),
+            )
+            .expect("the probe answer");
+        assert!(
+            cdp.sent.is_empty(),
+            "a document that is still loading sends its own load event"
+        );
+        assert!(!session.ready);
+
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+    }
+
+    /// A lost readiness probe is the other reply nothing repeats: leaving it
+    /// outstanding would leave a pre-loaded page waiting for a load event
+    /// that never comes, so the ask goes out again.
+    #[test]
+    fn a_lost_readiness_probe_is_asked_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        let first = session.ready_probe.expect("the readiness probe went out");
+        cdp.sent.clear();
+
+        session
+            .handle_dropped_reply(&mut cdp)
+            .expect("the lost reply");
+        let retry = cdp.sent.last().cloned().expect("a second probe went out");
+        assert_eq!(retry["method"], "Runtime.evaluate");
+        assert_eq!(retry["params"]["expression"], "document.readyState");
+        assert_ne!(retry["id"].as_i64(), Some(first), "as a fresh request");
+        assert!(session.ready_probe.is_some());
+    }
+
+    /// A flattened browser carries sessions this machine is not attached to.
+    /// Their events must not move the shell's bookkeeping: without the
+    /// session check, a page's own attached session could navigate the main
+    /// frame away — revoking the bridge — or call the binding from a context
+    /// id that happens to match the shell's.
+    #[test]
+    fn another_sessions_events_cannot_move_the_shell_document() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "sessionId": "OTHER",
+                    "method": "Page.frameNavigated",
+                    "params": {"frame": {"id": "main", "url": "https://example.com/"}},
+                }),
+            )
+            .expect("another session's navigation");
+        assert!(
+            session.is_ready(),
+            "another session's document is not the shell's"
+        );
+        assert_eq!(
+            session.doc.guard.main_url.as_deref(),
+            Some("file:///shell/index.html")
+        );
+        assert!(session.doc.guard.url_allows());
+        assert_eq!(session.doc.guard.main_context, Some(1));
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "sessionId": "OTHER",
+                    "method": "Runtime.bindingCalled",
+                    "params": {
+                        "name": viewport_ipc::js::BINDING,
+                        "payload": r#"{"type":"view.close"}"#,
+                        "executionContextId": 1,
+                    },
+                }),
+            )
+            .expect("another session's binding call");
+        assert!(
+            out.sent.borrow().is_empty(),
+            "a foreign session's message reached the compositor"
+        );
+    }
+
+    /// Message ids are per session, so a reply from another one that collides
+    /// with an id this session has in flight must not consume it: the real
+    /// answer is still owed, and a refusal naming that id has to find the
+    /// command it belongs to.
+    #[test]
+    fn a_reply_from_another_session_does_not_consume_our_command() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = ready_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_compositor_event(&mut cdp, r#"{"type":"view.added"}"#.into())
+            .expect("evaluate");
+        let id = cdp.sent.last().expect("the evaluate")["id"]
+            .as_i64()
+            .expect("the request id");
+
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": id, "sessionId": "OTHER", "result": {}}),
+            )
+            .expect("another session's reply");
+        assert!(
+            session
+                .commands
+                .unanswered
+                .iter()
+                .any(|(sent, _)| *sent == id),
+            "a foreign session's reply answered a command it never received"
+        );
+    }
+
     /// A browser that does not name the target on the detach leaves nothing
     /// to attach to directly, so the session asks what targets the browser
     /// still holds: a page that already exists is not announced again, and
@@ -2619,6 +2989,11 @@ mod tests {
         assert!(
             session.get_targets.is_none(),
             "the recovery ask is answered"
+        );
+        assert!(
+            session.attach_exhausted(),
+            "a browser holding no page is the state the driver must arm recovery on: \
+             nothing else will ask, and the queue would shed for ever"
         );
         assert!(!session.is_ready());
 
@@ -2752,6 +3127,11 @@ mod tests {
             session.get_targets.is_none(),
             "and the session has stopped waiting for a reply"
         );
+        assert!(
+            session.attach_exhausted(),
+            "a bounded-out recovery ask leaves the session with no page and \
+             nothing that will ask again, which is what the driver must see"
+        );
 
         cdp.sent.clear();
         session
@@ -2761,6 +3141,10 @@ mod tests {
             cdp.methods(),
             ["Target.attachToTarget"],
             "a page announcement is another opportunity"
+        );
+        assert!(
+            !session.attach_exhausted(),
+            "a fresh page announcement is a fresh budget"
         );
     }
 
