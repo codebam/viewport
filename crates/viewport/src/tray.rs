@@ -737,6 +737,12 @@ enum Command {
     /// A bus name went away. Every item owned by it goes with it, which is the
     /// only removal notice a crashing application gives.
     NameLost(String),
+    /// One of the signal feeds stopped: the bus connection went away under it,
+    /// or the match rule was withdrawn. [`Worker::feed_lost`] is what the loss
+    /// costs the tray, and why nothing here reconnects.
+    SignalFeedLost {
+        feed: Feed,
+    },
     Activate {
         id: String,
         button: String,
@@ -782,6 +788,51 @@ enum Command {
     IconTheme(String),
 }
 
+/// The signal feeds the tray runs, named so that the rule a pump subscribes to
+/// and the rule a failure is reported against cannot drift apart.
+///
+/// What a lost feed costs depends on which one it was, because they carry
+/// different kinds of news: one is how an item says it changed, one is the only
+/// notice a dying application gives, one is how an open menu says its rows
+/// moved. [`Worker::feed_lost`] answers each with what the tray can still be
+/// trusted to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Feed {
+    /// Every item's own signals.
+    Items,
+    /// `NameOwnerChanged`: the only notice a dying application gives.
+    Owners,
+    /// `LayoutUpdated`: the notice an open menu's rows moved.
+    Menus,
+}
+
+impl Feed {
+    /// The match rule this feed reads.
+    ///
+    /// One place, because the pump subscribes with it and the log line that
+    /// reports the feed's end names it: a rule spelled twice is a rule that
+    /// reports the end of a feed nobody was reading.
+    fn rule(&self) -> String {
+        match self {
+            Self::Items => format!("type='signal',interface='{ITEM}'"),
+            Self::Owners => "type='signal',sender='org.freedesktop.DBus',\
+                             interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+                .to_owned(),
+            Self::Menus => format!("type='signal',interface='{MENU}',member='LayoutUpdated'"),
+        }
+    }
+}
+
+/// Tell the worker that one of its feeds has stopped.
+///
+/// A plain function so the mapping is testable without a bus: the end of a
+/// feed is a fact the pump discovers (`crate::dbus_util::drive`), and this is
+/// the one thing the tray does with it before the worker gets to decide what
+/// the loss costs — see [`Worker::feed_lost`].
+fn note_feed_lost(commands: &mpsc::Sender<Command>, feed: Feed) {
+    let _ = commands.send(Command::SignalFeedLost { feed });
+}
+
 /// One thread reading one match rule, turning messages into commands.
 ///
 /// The shape of [`crate::dbus_util::pump`], except the handler is generic
@@ -792,20 +843,35 @@ enum Command {
 fn pump_signals<F>(
     connection: crate::dbus::sync::Connection,
     commands: mpsc::Sender<Command>,
-    rule: String,
+    feed: Feed,
     handle: F,
 ) -> anyhow::Result<()>
 where
     F: Fn(&zbus::Message, &mpsc::Sender<Command>) + Send + 'static,
 {
+    let rule = feed.rule();
     let parsed = zbus::MatchRule::try_from(rule.as_str())?.to_owned();
     let messages = crate::dbus::sync::MessageIterator::for_match_rule(parsed, &connection, None)?;
     std::thread::Builder::new()
         .name("tray-signals".to_owned())
         .spawn(move || {
-            for message in messages.flatten() {
-                handle(&message, &commands);
-            }
+            // The feed's end is reported, not swallowed. This used to be a
+            // `for message in messages.flatten()`, which dropped the error that
+            // means the bus has gone away and ended on an exhausted stream
+            // without a word either way: the tray went on drawing the last
+            // picture anyone sent for the rest of the session, with every
+            // click still reaching an application nothing was listening to.
+            // `drive` logs the error — or the clean end, which is the common
+            // way a bus goes away — and reports it once; the worker answers
+            // with what it can still vouch for, and does not reconnect: see
+            // [`Worker::feed_lost`].
+            let named = format!("the system tray's {rule}");
+            crate::dbus_util::drive(
+                &named,
+                messages,
+                |message| handle(message, &commands),
+                || note_feed_lost(&commands, feed),
+            )
         })?;
     Ok(())
 }
@@ -878,7 +944,7 @@ fn start(
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
-                    format!("type='signal',interface='{ITEM}'"),
+                    Feed::Items,
                     move |message, commands| {
                         let header = message.header();
                         let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
@@ -913,9 +979,7 @@ fn start(
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
-                    "type='signal',sender='org.freedesktop.DBus',\
-                     interface='org.freedesktop.DBus',member='NameOwnerChanged'"
-                        .to_owned(),
+                    Feed::Owners,
                     move |message, commands| {
                         let Ok((name, _old, new)) =
                             message.body().deserialize::<(String, String, String)>()
@@ -972,7 +1036,7 @@ fn start(
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
-                    format!("type='signal',interface='{MENU}',member='LayoutUpdated'"),
+                    Feed::Menus,
                     move |message, commands| {
                         let header = message.header();
                         let (Some(sender), Some(menu_path)) = (header.sender(), header.path())
@@ -1654,9 +1718,12 @@ struct Worker {
     /// cache exists to avoid. This one is consulted first: the name, theme
     /// path and theme that were asked for, mapped to the cache key of the
     /// file they resolved to. A hit there skips the walk entirely and goes
-    /// straight to the resolved file's URL. Cleared with `icons` whenever
-    /// the theme changes, which is the only thing that can make a name
-    /// resolve elsewhere without an item having to say so.
+    /// straight to the resolved file's URL, once that file has been re-checked
+    /// against the key (`revalidate`) — the name is what the item asked for,
+    /// not a promise that the file behind it still holds the same bytes.
+    /// Cleared with `icons` whenever the theme changes, which is the only
+    /// thing that can make a name resolve elsewhere without an item having to
+    /// say so.
     names: HashMap<IconNameKey, IconCacheKey>,
     theme: String,
     /// Whether the names are currently held.
@@ -1770,6 +1837,7 @@ impl Worker {
                 _ if !self.enabled => {}
                 Command::Register { key } => self.register(key),
                 Command::NameLost(name) => self.drop_owner(&name),
+                Command::SignalFeedLost { feed } => self.feed_lost(feed),
                 Command::Activate { id, button, x, y } => {
                     // What the specification calls the two clicks, plus the
                     // menu. An item that says it *is* a menu gets its menu
@@ -2021,19 +2089,7 @@ impl Worker {
         // application would otherwise wait for. Told while the entries are
         // still here, because the entries are where the menu object's
         // location lives.
-        let open = std::mem::take(&mut self.open_menus);
-        for mut menu in open {
-            // Every level it left open is closed before the root, and while
-            // the entries can still name the menu object.
-            if let Some(proxy) = self.menu_proxy(&menu.service, &menu.path) {
-                let sink = MenuObject {
-                    proxy,
-                    id: menu.id.clone(),
-                };
-                menu.close_levels(&sink);
-            }
-            self.menu_event(&menu.id, 0, "closed");
-        }
+        self.close_all_menus();
         self.entries.clear();
         self.clear_icons();
         // The registry goes with them. The names are released, so whatever is
@@ -2048,6 +2104,88 @@ impl Worker {
         // told it is empty or the icons stay on the bar until the shell
         // reloads.
         self.publish();
+    }
+
+    /// A signal feed has stopped: what the tray can still be trusted to say.
+    ///
+    /// The three feeds do not cost the same, so the answer is not the same.
+    /// `NameOwnerChanged` is the only notice a dying application gives, and
+    /// what replaces it is the same orphan sweep the tray runs when that feed
+    /// cannot be started at all — ask the bus which registered names it has no
+    /// owner for, and drop those. Everything left is an item the bus is still
+    /// serving, so the bar keeps it: a tray that empties itself because one
+    /// feed died would take working applets with it.
+    ///
+    /// The other two are different in kind: one is how an item says it
+    /// changed, the other is how an open menu says its rows moved, and neither
+    /// has a question to ask in place of the signal. Their absence means the
+    /// drawn state can no longer be kept true, so the tray stops drawing it
+    /// rather than serving a still picture nobody can update:
+    ///
+    /// - an item feed that is gone takes the tray with it — the names are
+    ///   given back (which is what tells every application somebody who was
+    ///   listening is gone) and the bar is told empty, the same way it is when
+    ///   the tray is turned off;
+    /// - a menu feed that is gone only costs the menus: every open one is
+    ///   closed the way a dismissed one is, level by level and then the root,
+    ///   and the items stay — they are still exactly what the applications
+    ///   published.
+    ///
+    /// Nothing here reconnects. `start` does not retry a session with no bus,
+    /// and this does not retry a connection whose feeds have stopped: a
+    /// re-subscribe on a dead connection is a spin, and one on a live
+    /// connection that withdrew a match rule is a match rule that will be
+    /// withdrawn again. The way back is the configuration turning the tray off
+    /// and on again, which re-runs `start` from the top.
+    fn feed_lost(&mut self, feed: Feed) {
+        match feed {
+            Feed::Owners => {
+                tracing::warn!(
+                    "the system tray: no longer told when a bus name goes; \
+                     sweeping the names the bus can still answer for"
+                );
+                for gone in sweep_orphans(&self.connection, &self.registry) {
+                    self.drop_owner(&gone);
+                }
+            }
+            Feed::Menus => {
+                tracing::warn!(
+                    "the system tray: no longer told when an open menu changes; \
+                     closing the menus that were open"
+                );
+                self.close_all_menus();
+            }
+            Feed::Items => {
+                tracing::warn!(
+                    "the system tray: no longer told when an item changes; \
+                     giving the names back and clearing the bar"
+                );
+                self.release();
+            }
+        }
+    }
+
+    /// Close every menu the shell has open, levels first and then the root.
+    ///
+    /// The application is owed an `Event` for each menu it believes is open,
+    /// and the levels it left open are walked back out innermost first — the
+    /// same order they were opened in. Used where the menus are going without
+    /// the shell having said so: the tray being turned off, and the feed that
+    /// would have told an open menu its rows changed stopping.
+    fn close_all_menus(&mut self) {
+        let open = std::mem::take(&mut self.open_menus);
+        for mut menu in open {
+            // Every level it left open is closed before the root, and while
+            // the entries can still name the menu object.
+            if let Some(proxy) = self.menu_proxy(&menu.service, &menu.path) {
+                let sink = MenuObject {
+                    proxy,
+                    id: menu.id.clone(),
+                };
+                menu.close_levels(&sink);
+            }
+            self.menu_event(&menu.id, 0, "closed");
+        }
     }
 
     /// The entry for a shell-facing id. This is the boundary decode: the
@@ -2549,6 +2687,14 @@ impl Worker {
         };
         let ended = self.open_menus[index].key(key, item, &sink);
         if ended {
+            // Whatever ended the menu, its open levels are closed before the
+            // root's own `closed`: Escape already walked them back out inside
+            // `key`, and Enter — which ends at the row it chose — used to skip
+            // it, leaving the application serving submenus nothing was looking
+            // at. Closing here for both is what makes "a menu that ended has no
+            // open levels" true however it ended; on the Escape path this finds
+            // nothing left to close.
+            self.open_menus[index].close_levels(&sink);
             self.open_menus.remove(index);
             self.menu_event(id, 0, "closed");
             let _ = self.events.send(Message::MenuClosed { id: id.to_owned() });
@@ -2886,10 +3032,13 @@ fn cache_icon(
 /// asked for to the cache key of the file they resolved to last time, so a
 /// repeat lookup — the common case, an item flipping its status back and
 /// forth between two names for as long as it runs — never walks the theme
-/// directories at all. A hit whose file was evicted from `icons` in the
-/// meantime falls through to a fresh walk, which re-reads the file and
-/// re-caches it; a hit is only ever as stale as the resolved file's own
-/// cache key, which carries the file's size and modification time.
+/// directories at all. A hit is re-checked against the file it names before it
+/// is answered: the key carries the file's length and modification time, and
+/// an in-place update — a theme regenerating an icon, a package installing
+/// over one — leaves the path alone and changes what is at it, so a cache
+/// keyed on names alone served the old bytes for the rest of the session. A
+/// hit whose file was evicted from `icons` in the meantime falls through to a
+/// fresh walk, which re-reads the file and re-caches it.
 fn icon_by_name_cached(
     icons: &mut HashMap<IconCacheKey, String>,
     bytes: &mut usize,
@@ -2907,12 +3056,36 @@ fn icon_by_name_cached(
     let name = truncate(name, MAX_ICON_NAME, "tray icon name");
     let theme_path = truncate(theme_path, MAX_THEME_PATH, "tray icon theme path");
     let asked = (name.clone(), theme_path.clone(), theme.to_owned());
-    if let Some(key) = names.get(&asked) {
-        if let Some(url) = icons.get(key) {
-            return Some(url.clone());
+    if let Some(key) = names.get(&asked).cloned() {
+        match revalidate(&key) {
+            // The file is still the one this name resolved to.
+            Validation::Same => {
+                if let Some(url) = icons.get(&key) {
+                    return Some(url.clone());
+                }
+                // Evicted from `icons` since this name resolved to it: walk
+                // again below and let the answer re-cache it.
+            }
+            // Something else is at that path now. Both halves of the record
+            // go: the name so this lookup walks again, and the URL under the
+            // identity that no longer describes any file, so a name that still
+            // points at it is not handed the old picture.
+            Validation::Changed => {
+                names.remove(&asked);
+                if let Some(old) = icons.remove(&key) {
+                    *bytes = bytes.saturating_sub(old.len());
+                }
+            }
+            // The file could not be asked — gone, or unreadable by this
+            // process. That is not evidence the icon that was drawn is wrong,
+            // and walking again would answer nothing where the cache answers
+            // the picture already on the bar, so the cached URL stands.
+            Validation::Unknown => {
+                if let Some(url) = icons.get(&key) {
+                    return Some(url.clone());
+                }
+            }
         }
-        // The file was evicted from `icons` since this name resolved to it:
-        // walk again below and let the answer re-cache it.
     }
     // Through the candidate list, not just the best one: the best-scored
     // candidate is the theme's scalable icon at every size, and one SVG is
@@ -3200,6 +3373,47 @@ fn icon_cache_key(path: &Path) -> Option<IconCacheKey> {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since_epoch| since_epoch.as_nanos());
     Some((canonical, meta.len(), modified))
+}
+
+/// Whether the file behind a cache key is still the file the key describes.
+#[derive(Debug, PartialEq, Eq)]
+enum Validation {
+    /// Same path, same length, same modification time: the cached answer is
+    /// the file's answer.
+    Same,
+    /// Something else is at that path now.
+    Changed,
+    /// The file could not be asked — it is gone, or this process may not read
+    /// it. Not a verdict: it says nothing about whether the cached picture is
+    /// wrong, so the caller keeps what it has rather than losing the icon.
+    Unknown,
+}
+
+/// Re-check one cached icon against the file it was read from.
+///
+/// The key carries the canonical path, the length and the modification time,
+/// so this is one `metadata` call against the theme walk the cache saves — and
+/// the walk is the expensive half: a directory listing per theme, per size.
+///
+/// Both halves of the identity are compared because either alone misses the
+/// update that matters: a rewrite that keeps the length still moves the mtime,
+/// and a filesystem with coarse timestamps still moves the length. A file that
+/// is replaced by an atomic rename (the way package managers install) is caught
+/// by both.
+fn revalidate(key: &IconCacheKey) -> Validation {
+    let Ok(meta) = std::fs::metadata(&key.0) else {
+        return Validation::Unknown;
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since_epoch| since_epoch.as_nanos());
+    if meta.len() == key.1 && modified == key.2 {
+        Validation::Same
+    } else {
+        Validation::Changed
+    }
 }
 
 /// One node of a menu layout: an id, its properties, and its children.
@@ -4102,10 +4316,12 @@ mod tests {
     }
 
     /// A name that has resolved once is not walked for again: the name cache
-    /// is consulted before any theme directory is touched, so deleting the
-    /// very files the walk would have to find does not change the answer.
-    /// That is the lookup an item flipping its status back and forth between
-    /// two names makes for as long as it runs.
+    /// is consulted before any theme directory is touched, and a file that
+    /// cannot even be stat'ed — deleted, or unreadable here — is not evidence
+    /// against the picture already on the bar, so the cached answer stands
+    /// rather than the item losing its icon. That is the lookup an item
+    /// flipping its status back and forth between two names makes for as long
+    /// as it runs.
     #[test]
     fn a_resolved_name_is_not_walked_for_again() {
         let dir =
@@ -4146,6 +4362,82 @@ mod tests {
         )
         .expect("the cached icon");
         assert_eq!(second, first, "the same URL, answered without a walk");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An icon file updated in place — the same path, different bytes — is not
+    /// the icon the cache is holding: the name is re-checked against the file
+    /// it resolved to, found to describe something else, and resolved again.
+    /// Keyed on names alone (what this did before), the old bytes were served
+    /// for the rest of the session, through any number of theme updates and
+    /// package installs.
+    #[test]
+    fn a_file_rewritten_in_place_is_resolved_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "viewport-tray-icon-revalidate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sized = dir.join("22x22/apps");
+        std::fs::create_dir_all(&sized).expect("the sized directory");
+        let file = sized.join("viewport-test-tray.png");
+        let first_bytes = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+        std::fs::write(&file, &first_bytes).expect("the PNG");
+
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        let mut names: HashMap<IconNameKey, IconCacheKey> = HashMap::new();
+        let theme_path = dir.to_str().expect("a UTF-8 path").to_owned();
+        let first = icon_by_name_cached(
+            &mut icons,
+            &mut bytes,
+            &mut names,
+            "hicolor",
+            "viewport-test-tray",
+            &theme_path,
+        )
+        .expect("an icon");
+        assert_eq!(names.len(), 1, "the name is remembered where it resolved");
+
+        // The same path, holding something else: a theme regenerating an icon,
+        // a package installing over one. The length moves too, so this does not
+        // depend on the filesystem's timestamp granularity.
+        let second_bytes = b"\x89PNG\r\n\x1a\nsecond, longer payload".to_vec();
+        assert_ne!(first_bytes.len(), second_bytes.len());
+        std::fs::write(&file, &second_bytes).expect("the rewritten PNG");
+
+        let second = icon_by_name_cached(
+            &mut icons,
+            &mut bytes,
+            &mut names,
+            "hicolor",
+            "viewport-test-tray",
+            &theme_path,
+        )
+        .expect("the new icon");
+        assert_ne!(
+            second, first,
+            "the rewritten file is the icon now, not the cached one"
+        );
+
+        // And the cache holds the file that is there: the name points at the
+        // new identity, and the URL under the old one is gone.
+        let key = icon_cache_key(&file).expect("the file's identity");
+        assert_eq!(
+            names.get(&(
+                "viewport-test-tray".to_owned(),
+                theme_path.clone(),
+                "hicolor".to_owned()
+            )),
+            Some(&key)
+        );
+        assert_eq!(icons.get(&key), Some(&second));
+        assert_eq!(
+            bytes,
+            second.len(),
+            "the replaced entry's bytes were credited back"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5030,6 +5322,12 @@ mod tests {
             self.channel.try_recv().is_err()
         }
 
+        /// Throw away every snapshot published so far, so the next one read is
+        /// the one the test is about.
+        fn drain(&self) {
+            while self.channel.try_recv().is_ok() {}
+        }
+
         /// The one snapshot the shell was sent since the last drain.
         fn last_published(&self) -> Vec<TrayItem> {
             match self.channel.try_recv() {
@@ -5038,6 +5336,29 @@ mod tests {
                 Err(e) => panic!("the shell was sent nothing: {e}"),
             }
         }
+    }
+
+    /// A listener on the test bus: one thread reading one match rule, handing
+    /// every message to `handle`.
+    ///
+    /// The tray's own three feeds go through `pump_signals`, which reports the
+    /// feed's end to the worker; a test that only wants to hear what the tray
+    /// said is a bystander, so its end is logged and nothing else.
+    fn listen(
+        connection: crate::dbus::sync::Connection,
+        rule: String,
+        handle: impl Fn(&zbus::Message) + Send + 'static,
+    ) {
+        let parsed = zbus::MatchRule::try_from(rule.as_str())
+            .expect("a valid match rule")
+            .to_owned();
+        let messages =
+            crate::dbus::sync::MessageIterator::for_match_rule(parsed, &connection, None)
+                .expect("the listener's subscription");
+        std::thread::Builder::new()
+            .name("tray-test-listener".to_owned())
+            .spawn(move || crate::dbus_util::drive("the test's listener", messages, handle, || {}))
+            .expect("the listener thread");
     }
 
     /// One item, as `register` leaves it before the first fetch: the typed
@@ -5105,6 +5426,15 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             "Active".to_owned()
+        }
+    }
+
+    /// An item that publishes a title and a status and nothing else, which is
+    /// all a test about the *bus* — registration, death, feed loss — needs.
+    fn mock_item(title: &str) -> MockItem {
+        MockItem {
+            title: Arc::new(std::sync::Mutex::new(title.to_owned())),
+            wedged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -5501,6 +5831,151 @@ mod tests {
             .expect("the menu's connection")
     }
 
+    /// A `com.canonical.dbusmenu` object that records the `Event` calls it was
+    /// sent, so a test can see exactly what an application was told and in
+    /// what order. The fixture one records; this one is reachable over the bus,
+    /// which is what makes `menu_key`'s sends observable end to end.
+    struct RecordingMenu {
+        events: Arc<std::sync::Mutex<Vec<(i32, String)>>>,
+    }
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl RecordingMenu {
+        fn about_to_show(&self, _item: i32) -> bool {
+            true
+        }
+
+        fn get_layout(&self, _item: i32, _depth: i32, _properties: Vec<String>) -> (u32, MenuNode) {
+            (1, (0, HashMap::new(), Vec::new()))
+        }
+
+        fn event(&self, item: i32, name: String, _data: zbus::OwnedVariant, _timestamp: u32) {
+            self.events
+                .lock()
+                .expect("the recorded events")
+                .push((item, name));
+        }
+    }
+
+    /// A worker with one item whose menu is open with two levels open,
+    /// served by a recording menu object on the test bus.
+    ///
+    /// Returns the fixture, the menu's shell-facing id, what the application
+    /// was told so far, and the serving connection — which must be held for as
+    /// long as the test wants the menu on the bus.
+    #[allow(clippy::type_complexity)]
+    fn two_level_menu(
+        bus: &Bus,
+    ) -> (
+        Fixture,
+        String,
+        Arc<std::sync::Mutex<Vec<(i32, String)>>>,
+        crate::dbus::sync::Connection,
+    ) {
+        let service = "org.example.MenuLevels";
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let serving = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .name(service.to_owned())
+            .serve_at(
+                "/MenuBar",
+                RecordingMenu {
+                    events: events.clone(),
+                },
+            )
+            .build_blocking()
+            .expect("the recording menu's connection");
+
+        let mut fixture = Fixture::new(bus);
+        fixture.worker.enabled = true;
+        fixture.worker.entries.push(entry(service, DEFAULT_PATH));
+        fixture.worker.entries[0].menu = Some("/MenuBar".to_owned());
+        let id = fixture.worker.entries[0].item.id.clone();
+        let mut menu = OpenMenu::at(&id, service.to_owned(), "/MenuBar".to_owned(), 10, 20);
+        // Opened in this order, so they must be closed in the other one.
+        menu.levels = vec![3, 4];
+        fixture.worker.open_menus.push(menu);
+        (fixture, id, events, serving)
+    }
+
+    /// The events the application was told, once it has been told `expected`
+    /// of them.
+    ///
+    /// `Event` is a one-way call: the send returns before the serving
+    /// connection has run the handler, so this waits for the count rather than
+    /// asserting on a race. The order it reads is the order they were sent,
+    /// which is what the tests are about.
+    fn told(
+        events: &Arc<std::sync::Mutex<Vec<(i32, String)>>>,
+        expected: usize,
+    ) -> Vec<(i32, String)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let told = events.lock().expect("the recorded events").clone();
+            if told.len() >= expected || std::time::Instant::now() >= deadline {
+                return told;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Finding 3: Enter ends the menu at the row it chose, and every level the
+    /// keyboard had opened inside it is closed before the root is told it is
+    /// gone — innermost first, the order they were opened in. Enter used to
+    /// skip that, leaving the application serving submenus nothing was looking
+    /// at for as long as it ran.
+    #[test]
+    fn an_enter_that_ends_a_menu_closes_every_level_before_the_root() {
+        let bus = bus_or_panic();
+        let (mut fixture, id, events, _serving) = two_level_menu(&bus);
+
+        fixture.worker.menu_key(&id, "enter", Some(7));
+
+        assert_eq!(
+            told(&events, 4),
+            vec![
+                (7, "clicked".to_owned()),
+                (4, "closed".to_owned()),
+                (3, "closed".to_owned()),
+                (0, "closed".to_owned()),
+            ],
+            "the chosen row, then every level innermost first, then the root"
+        );
+        assert!(
+            fixture.worker.open_menus.is_empty(),
+            "the ended menu is out of the record"
+        );
+        assert!(
+            matches!(
+                fixture.channel.try_recv(),
+                Ok(Message::MenuClosed { id: told }) if told == id
+            ),
+            "and the shell is told it is gone"
+        );
+    }
+
+    /// Escape ends the menu the same way, and the levels it closed are not
+    /// closed twice: the path that walks them out on the key and the path that
+    /// walks them out when the menu goes both run, and the second finds nothing
+    /// left to say.
+    #[test]
+    fn an_escape_that_ends_a_menu_closes_every_level_once() {
+        let bus = bus_or_panic();
+        let (mut fixture, id, events, _serving) = two_level_menu(&bus);
+
+        fixture.worker.menu_key(&id, "escape", None);
+
+        assert_eq!(
+            told(&events, 3),
+            vec![
+                (4, "closed".to_owned()),
+                (3, "closed".to_owned()),
+                (0, "closed".to_owned()),
+            ],
+            "innermost first, then the root, and neither told twice"
+        );
+        assert!(fixture.worker.open_menus.is_empty());
+    }
+
     /// Finding 1, end to end: a `LayoutUpdated` from a unique-name sender
     /// (`:1.N`, the only kind there is) for a well-known-name registration
     /// refreshes exactly that item's open menu — its layout is re-fetched
@@ -5635,16 +6110,14 @@ mod tests {
             admit(&mut registry, &ItemKey::new(":1.4", "/item"), ":1.4");
         }
 
-        let (commands, _inbox) = mpsc::channel();
         let heard = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let heard_by_listener = heard.clone();
-        pump_signals(
+        listen(
             fixture.worker.connection.clone(),
-            commands,
             format!(
                 "type='signal',interface='{WATCHER_NAME}',member='StatusNotifierItemUnregistered'"
             ),
-            move |message, _commands| {
+            move |message| {
                 let service = message
                     .body()
                     .deserialize::<(String,)>()
@@ -5658,8 +6131,7 @@ mod tests {
                         .push(service);
                 }
             },
-        )
-        .expect("the unregistered listener");
+        );
 
         fixture.worker.drop_owner(":1.3");
 
@@ -5679,6 +6151,182 @@ mod tests {
             heard.lock().expect("what was heard").len(),
             1,
             "and only the dropped item"
+        );
+    }
+
+    /// Finding 6: a feed that stops is the worker's to answer, and it is told
+    /// which one stopped — the three cost different things, and a bare "a feed
+    /// ended" could not be answered. The pump's end detection is
+    /// `crate::dbus_util::drive`, which is tested where it lives; this is the
+    /// tray's half of the mapping.
+    #[test]
+    fn a_feed_that_ends_is_reported_with_the_feed_it_was() {
+        let (commands, inbox) = mpsc::channel();
+        note_feed_lost(&commands, Feed::Menus);
+        assert!(
+            matches!(
+                inbox.try_recv(),
+                Ok(Command::SignalFeedLost { feed: Feed::Menus })
+            ),
+            "the loss names the feed it was"
+        );
+        assert!(inbox.try_recv().is_err(), "and nothing else is queued");
+    }
+
+    /// The pump subscribes with the rule its feed names, and the removals feed
+    /// is the one the tray cannot do without: a name leaving the bus reaches
+    /// the handler as a message. This is the path whose end used to be
+    /// flattened away — a `for message in messages.flatten()` — so a bus that
+    /// went away left a tray nobody was listening to still being drawn.
+    #[test]
+    fn the_removals_feed_hears_a_name_leave_the_bus() {
+        let bus = bus_or_panic();
+        let (commands, inbox) = mpsc::channel();
+        pump_signals(
+            bus.connection(),
+            commands,
+            Feed::Owners,
+            |message, commands| {
+                let Ok((name, _old, new)) =
+                    message.body().deserialize::<(String, String, String)>()
+                else {
+                    return;
+                };
+                if new.is_empty() {
+                    let _ = commands.send(Command::NameLost(name));
+                }
+            },
+        )
+        .expect("the removals feed");
+
+        // Taken and given back: the daemon sends the name's arrival and its
+        // departure, and only the departure is what this feed exists for.
+        let departing = publish_item(&bus, "org.example.Departing", mock_item("leaving"));
+        drop(departing);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut heard: Vec<String> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match inbox.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(Command::NameLost(name)) => {
+                    heard.push(name);
+                    if heard.iter().any(|name| name == "org.example.Departing") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(
+            heard.iter().any(|name| name == "org.example.Departing"),
+            "the departing name reached the handler: {heard:?}"
+        );
+    }
+
+    /// A lost removals feed is answered with the question the tray can still
+    /// ask: the bus knows which registered names have no owner, and the sweep
+    /// it runs when that feed cannot be started at all is the same answer at
+    /// runtime. The item whose name nobody owns goes; the item the bus is still
+    /// serving stays, because a tray that emptied itself over one dead feed
+    /// would take working applets with it.
+    #[test]
+    fn a_lost_removals_feed_sweeps_the_names_the_bus_cannot_answer() {
+        let bus = bus_or_panic();
+        let _living = publish_item(&bus, "org.example.Living", mock_item("still here"));
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        for service in ["org.example.Living", "org.example.Gone"] {
+            fixture.worker.entries.push(entry(service, DEFAULT_PATH));
+            let mut registry = fixture.registry.lock().expect("the registry");
+            admit(&mut registry, &ItemKey::new(service, DEFAULT_PATH), service);
+        }
+
+        fixture.worker.feed_lost(Feed::Owners);
+
+        let left: Vec<&str> = fixture
+            .worker
+            .entries
+            .iter()
+            .map(|entry| entry.key.service.as_str())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["org.example.Living"],
+            "the item with no owner went, the one the bus serves stayed"
+        );
+        let registry = fixture.registry.lock().expect("the registry");
+        assert_eq!(registry.len(), 1, "and the watcher registers the same");
+        assert_eq!(registry[0].service(), "org.example.Living");
+    }
+
+    /// The item signals are how an item says it changed, and there is no
+    /// question to ask in their place: a tray that can no longer be kept true
+    /// stops rather than drawing a still picture. The names go back — which is
+    /// what tells the applications somebody who was listening is gone — the bar
+    /// is told empty, and nothing retries: a re-subscribe on a dead connection
+    /// is a spin, and the way back is the configuration turning the tray off
+    /// and on.
+    #[test]
+    fn a_lost_items_feed_gives_the_names_back_and_clears_the_bar() {
+        let bus = bus_or_panic();
+        let _item = publish_item(&bus, "org.example.Stopped", mock_item("frozen"));
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.claim();
+        fixture
+            .worker
+            .register(ItemKey::new("org.example.Stopped", DEFAULT_PATH));
+        assert_eq!(fixture.worker.entries.len(), 1, "the item registered");
+        fixture.drain();
+
+        fixture.worker.feed_lost(Feed::Items);
+
+        assert!(
+            !fixture.worker.enabled,
+            "the tray stops rather than drawing a still picture"
+        );
+        assert!(
+            fixture.worker.entries.is_empty(),
+            "nothing is left to draw or click"
+        );
+        assert!(
+            !holds(&fixture.worker, WATCHER_NAME),
+            "the names are given back, so the applications know"
+        );
+        assert!(
+            fixture.last_published().is_empty(),
+            "and the bar is told it is empty"
+        );
+    }
+
+    /// The layout feed is how an open menu says its rows moved. Its loss costs
+    /// the menus, not the tray: every open one is closed the way a dismissed
+    /// one is — levels innermost first, then the root — and the items stay,
+    /// because they are still exactly what the applications published.
+    #[test]
+    fn a_lost_menu_feed_closes_the_menus_that_were_open() {
+        let bus = bus_or_panic();
+        let (mut fixture, _id, events, _serving) = two_level_menu(&bus);
+
+        fixture.worker.feed_lost(Feed::Menus);
+
+        assert!(
+            fixture.worker.open_menus.is_empty(),
+            "no menu is left open on the application's books"
+        );
+        assert_eq!(
+            told(&events, 3),
+            vec![
+                (4, "closed".to_owned()),
+                (3, "closed".to_owned()),
+                (0, "closed".to_owned()),
+            ],
+            "levels innermost first, then the root"
+        );
+        assert_eq!(
+            fixture.worker.entries.len(),
+            1,
+            "the item stays: it is still what the application published"
         );
     }
 
