@@ -517,6 +517,22 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     })) {
         state.output_vrr.insert(config.name.clone(), mode);
         state.output_vrr_wanted.remove(&config.name);
+        // A new policy is a change to the state a refused `use_vrr` was
+        // measured under, so the backoff that refusal stamped has to go with
+        // the record it was guarding. Every other removal of the wanted entry
+        // clears it beside the removal — a modeset and an enable toggle in
+        // `ViewportState`, an unplug in `output_removed` — and this one used
+        // not to: a head that refused its previous policy skipped the new
+        // request until the five-second clock ran out, and `output_vrr_effective`
+        // kept answering `notify_output_layout` with the pre-change result for
+        // that window.
+        if let Some(surface) = state
+            .udev
+            .as_mut()
+            .and_then(|udev| udev.surfaces_mut().find(|s| s.output == output))
+        {
+            surface.vrr_retry_at = None;
+        }
         state.needs_render = true;
     }
 
@@ -1166,6 +1182,84 @@ mod tests {
         assert!(
             block.contains("reject(") && block.contains("return;"),
             "a refused mode rejects the request rather than reporting the layout landed"
+        );
+    }
+
+    /// A new VRR policy is a change to the state a refused `use_vrr` was
+    /// measured under, so the backoff clock that refusal stamped has to be
+    /// cleared with the wanted record beside it.
+    ///
+    /// `ViewportState::update_output_vrr` returns early while
+    /// `Surface::vrr_retry_at` is still in the future, and a refusal is
+    /// deliberately not recorded in `output_vrr_wanted` — so a head that had
+    /// refused the policy it used to have skipped the newly requested one for
+    /// up to `udev::VRR_REFUSAL_BACKOFF` (five seconds), and
+    /// `output_vrr_effective` kept answering `notify_output_layout` with the
+    /// pre-change result for that window. Every other removal of the wanted
+    /// entry in `state/outputs.rs` — the modeset, the enable toggle, the
+    /// unplug — clears the clock beside it; this path is the one that did not.
+    ///
+    /// The policy landing on the map is real and checked here. Clearing the
+    /// backoff cannot be: it needs a `Surface`, and a `Surface` needs a DRM
+    /// CRTC. That half is pinned on the source with comments stripped, as the
+    /// refused-mode guard above does, and the placement is pinned to the
+    /// branch itself rather than to the function at large.
+    #[test]
+    fn a_vrr_policy_change_over_output_configure_clears_the_refusal_backoff() {
+        fn strip_line_comments(source: &str) -> String {
+            source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        let (_loop, mut state, _output) = state_with_a_head();
+        let mut request = configure(None, None);
+        request.vrr = Some(viewport_ipc::event::VrrMode::Always);
+        output_configure(&mut state, request);
+
+        assert_eq!(
+            state.output_vrr.get("UNIT-1"),
+            Some(&viewport_ipc::event::VrrMode::Always),
+            "the per-head policy is what the frame path asks for, so it has to be recorded"
+        );
+        assert!(
+            !state.output_vrr_wanted.contains_key("UNIT-1"),
+            "the wanted record means \"already in force\": clearing it is what makes the \
+             next frame ask, and it is the change this test's second half is about"
+        );
+
+        let source = include_str!("output.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = strip_line_comments(&rest[..end]);
+
+        let removed = body
+            .find("state.output_vrr_wanted.remove(&config.name);")
+            .expect("the policy branch drops the wanted record for the head");
+        let branch = &body[removed..];
+        let cleared = branch.find("surface.vrr_retry_at = None;");
+        let rendered = branch
+            .find("state.needs_render = true;")
+            .expect("the policy branch asks for a frame");
+        assert!(
+            cleared.is_some_and(|at| at < rendered),
+            "a new VRR policy must clear the refusal backoff beside the wanted-record \
+             removal: without it the next frame returns early on a clock the old policy \
+             stamped, and the new policy is not asked until the backoff runs out"
+        );
+        let clear = &branch[..cleared.expect("checked just above")];
+        let surfaces = clear
+            .rfind("udev.surfaces_mut()")
+            .expect("the backoff lives on the surface, so it is the surface's clock cleared");
+        assert!(
+            clear[surfaces..].contains("s.output == output"),
+            "the clock cleared has to be this head's surface, not whichever one comes first"
         );
     }
 }
