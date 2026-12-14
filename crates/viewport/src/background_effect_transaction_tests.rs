@@ -14,17 +14,23 @@ use smithay::reexports::wayland_server::{
     Display, DisplayHandle,
 };
 use smithay::utils::{Logical, Rectangle};
-use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::{
+    BackgroundEffectState, Capability, ExtBackgroundEffectHandler,
+};
 use smithay::wayland::compositor::{
     add_blocker, with_states, Barrier, CompositorClientState, CompositorHandler, CompositorState,
     RectangleKind, RegionAttributes,
 };
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_compositor::WlCompositor as ClientCompositor, wl_registry,
+    wl_compositor::WlCompositor as ClientCompositor, wl_region::WlRegion, wl_registry,
     wl_surface::WlSurface as ClientSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
 
 type CommittedRects = Option<Vec<Rectangle<i32, Logical>>>;
 
@@ -47,6 +53,9 @@ struct TestCompositorState {
     surface: Option<ServerSurface>,
     post_commit_rects: Vec<CommittedRects>,
     handler_commits: usize,
+    set_blur_calls: usize,
+    unset_blur_calls: usize,
+    rejected_blur_regions: usize,
 }
 
 impl CompositorHandler for TestCompositorState {
@@ -78,6 +87,32 @@ impl AsMut<CompositorState> for TestCompositorState {
 
 smithay::delegate_dispatch2!(TestCompositorState);
 
+/// The handlers `ViewportState` implements, against the test compositor: the
+/// commit hook records what each applied commit carries, and an oversized
+/// region is dropped at the handler before the commit can apply it.
+impl ExtBackgroundEffectHandler for TestCompositorState {
+    fn capabilities(&self) -> Capability {
+        Capability::Blur
+    }
+
+    fn set_blur_region(&mut self, surface: ServerSurface, region: RegionAttributes) {
+        self.set_blur_calls += 1;
+        ensure_commit_hook_for::<TestCompositorState, _>(&surface, |state, surface| {
+            state.post_commit_rects.push(current_effect_rects(surface));
+        });
+        if reject_oversized_pending_region(&surface, &region) {
+            self.rejected_blur_regions += 1;
+        }
+    }
+
+    fn unset_blur_region(&mut self, surface: ServerSurface) {
+        self.unset_blur_calls += 1;
+        ensure_commit_hook_for::<TestCompositorState, _>(&surface, |state, surface| {
+            state.post_commit_rects.push(current_effect_rects(surface));
+        });
+    }
+}
+
 #[derive(Default)]
 struct ServerClientData {
     compositor_state: CompositorClientState,
@@ -99,8 +134,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientSideState {
     }
 }
 
-wayland_client::delegate_noop!(ClientSideState: ClientCompositor);
+wayland_client::delegate_noop!(ClientSideState: ignore ClientCompositor);
 wayland_client::delegate_noop!(ClientSideState: ignore ClientSurface);
+wayland_client::delegate_noop!(ClientSideState: ignore WlRegion);
+wayland_client::delegate_noop!(ClientSideState: ignore ExtBackgroundEffectManagerV1);
+wayland_client::delegate_noop!(ClientSideState: ignore ExtBackgroundEffectSurfaceV1);
 
 type ServerCommand =
     Box<dyn FnOnce(&mut TestCompositorState, &DisplayHandle, &ServerClientData) + Send + 'static>;
@@ -113,11 +151,16 @@ fn spawn_server(socket: UnixStream) -> (mpsc::Sender<ServerCommand>, JoinHandle<
         let mut display = Display::<TestCompositorState>::new().expect("test display");
         let mut display_handle = display.handle();
         let compositor_state = CompositorState::new::<TestCompositorState>(&display_handle);
+        let _background_effect_state =
+            BackgroundEffectState::new::<TestCompositorState>(&display_handle);
         let mut state = TestCompositorState {
             compositor_state,
             surface: None,
             post_commit_rects: Vec::new(),
             handler_commits: 0,
+            set_blur_calls: 0,
+            unset_blur_calls: 0,
+            rejected_blur_regions: 0,
         };
 
         let client_data = Arc::new(ServerClientData::default());
@@ -164,11 +207,9 @@ where
     reply_rx.recv().expect("test server reply")
 }
 
-fn stage_background_effect(
-    commands: &mpsc::Sender<ServerCommand>,
-    region: RegionAttributes,
-    blocker: Barrier,
-) {
+/// Install the commit hook and a blocked transaction before the client's next
+/// commit is processed.
+fn stage_blocker(commands: &mpsc::Sender<ServerCommand>, blocker: Barrier) {
     server_call(commands, move |state, _, _| {
         let surface = state
             .surface
@@ -177,42 +218,8 @@ fn stage_background_effect(
             .clone();
         ensure_commit_hook_for::<TestCompositorState, _>(&surface, |state, surface| {
             state.post_commit_rects.push(current_effect_rects(surface));
-        });
-        with_states(&surface, move |states| {
-            let mut cached = states
-                .cached_state
-                .get::<BackgroundEffectSurfaceCachedState>();
-            cached.pending().blur_region = Some(region);
         });
         add_blocker(&surface, blocker);
-    });
-}
-
-fn stage_unblocked_background_effect(
-    commands: &mpsc::Sender<ServerCommand>,
-    region: RegionAttributes,
-    reject_oversized: bool,
-) {
-    server_call(commands, move |state, _, _| {
-        let surface = state
-            .surface
-            .as_ref()
-            .expect("client surface was created")
-            .clone();
-        ensure_commit_hook_for::<TestCompositorState, _>(&surface, |state, surface| {
-            state.post_commit_rects.push(current_effect_rects(surface));
-        });
-        with_states(&surface, |states| {
-            states
-                .cached_state
-                .get::<BackgroundEffectSurfaceCachedState>()
-                .pending()
-                .blur_region = Some(region.clone());
-        });
-        assert_eq!(
-            reject_oversized_pending_region(&surface, &region),
-            reject_oversized
-        );
     });
 }
 
@@ -230,6 +237,9 @@ struct CommitSnapshot {
     handler_commits: usize,
     effect_rects: CommittedRects,
     cached_rects: CommittedRects,
+    set_blur_calls: usize,
+    unset_blur_calls: usize,
+    rejected_blur_regions: usize,
 }
 
 fn snapshot(commands: &mpsc::Sender<ServerCommand>) -> CommitSnapshot {
@@ -240,6 +250,9 @@ fn snapshot(commands: &mpsc::Sender<ServerCommand>) -> CommitSnapshot {
             handler_commits: state.handler_commits,
             effect_rects: current_effect_rects(surface),
             cached_rects: current_cached_rects(surface),
+            set_blur_calls: state.set_blur_calls,
+            unset_blur_calls: state.unset_blur_calls,
+            rejected_blur_regions: state.rejected_blur_regions,
         }
     })
 }
@@ -248,63 +261,158 @@ fn rect(x: i32, y: i32, width: i32, height: i32) -> Rectangle<i32, Logical> {
     Rectangle::new((x, y).into(), (width, height).into())
 }
 
-#[test]
-fn blocked_background_effect_commits_apply_in_order() {
-    let (client_socket, server_socket) = UnixStream::pair().expect("socket pair");
-    let (commands, server_thread) = spawn_server(server_socket);
-    let connection = Connection::from_socket(client_socket).expect("test client connection");
-    let (globals, mut event_queue) =
-        registry_queue_init::<ClientSideState>(&connection).expect("test registry");
-    let queue_handle = event_queue.handle();
-    let compositor: ClientCompositor = globals
-        .bind(&queue_handle, 1..=5, ())
-        .expect("wl_compositor");
-    let client_surface: ClientSurface = compositor.create_surface(&queue_handle, ());
-    let mut client_state = ClientSideState;
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("create test surface");
+#[derive(Clone, Copy)]
+enum RegionOp {
+    Add(i32, i32, i32, i32),
+    Subtract(i32, i32, i32, i32),
+}
 
-    let region_a = RegionAttributes {
-        rects: vec![(RectangleKind::Add, rect(1, 2, 30, 40))],
-    };
-    let region_b = RegionAttributes {
-        rects: vec![(RectangleKind::Add, rect(10, 20, 50, 60))],
-    };
-    let expected_a = resolve_region(&region_a);
-    let expected_b = resolve_region(&region_b);
+impl RegionOp {
+    fn attributes(self) -> (RectangleKind, Rectangle<i32, Logical>) {
+        match self {
+            RegionOp::Add(x, y, w, h) => (RectangleKind::Add, rect(x, y, w, h)),
+            RegionOp::Subtract(x, y, w, h) => (RectangleKind::Subtract, rect(x, y, w, h)),
+        }
+    }
+}
+
+fn attributes(ops: &[RegionOp]) -> RegionAttributes {
+    RegionAttributes {
+        rects: ops.iter().map(|op| op.attributes()).collect(),
+    }
+}
+
+/// A client of the test compositor, holding the protocol objects a surface
+/// needs to request a background effect.
+struct ClientHarness {
+    commands: mpsc::Sender<ServerCommand>,
+    server_thread: JoinHandle<()>,
+    event_queue: wayland_client::EventQueue<ClientSideState>,
+    client_state: ClientSideState,
+    compositor: ClientCompositor,
+    surface: ClientSurface,
+    effect: ExtBackgroundEffectSurfaceV1,
+}
+
+impl ClientHarness {
+    fn new() -> Self {
+        let (client_socket, server_socket) = UnixStream::pair().expect("socket pair");
+        let (commands, server_thread) = spawn_server(server_socket);
+        let connection = Connection::from_socket(client_socket).expect("test client connection");
+        let (globals, mut event_queue) =
+            registry_queue_init::<ClientSideState>(&connection).expect("test registry");
+        let queue_handle = event_queue.handle();
+        let compositor: ClientCompositor = globals
+            .bind(&queue_handle, 1..=5, ())
+            .expect("wl_compositor");
+        let background_effects: ExtBackgroundEffectManagerV1 = globals
+            .bind(&queue_handle, 1..=1, ())
+            .expect("ext_background_effect_manager_v1");
+        let surface = compositor.create_surface(&queue_handle, ());
+        let mut client_state = ClientSideState;
+        event_queue
+            .roundtrip(&mut client_state)
+            .expect("create test surface");
+        let effect = background_effects.get_background_effect(&surface, &queue_handle, ());
+        event_queue
+            .roundtrip(&mut client_state)
+            .expect("get background effect object");
+        Self {
+            commands,
+            server_thread,
+            event_queue,
+            client_state,
+            compositor,
+            surface,
+            effect,
+        }
+    }
+
+    fn client_region(&self, ops: &[RegionOp]) -> WlRegion {
+        let queue_handle = self.event_queue.handle();
+        let region = self.compositor.create_region(&queue_handle, ());
+        for op in ops {
+            match *op {
+                RegionOp::Add(x, y, w, h) => region.add(x, y, w, h),
+                RegionOp::Subtract(x, y, w, h) => region.subtract(x, y, w, h),
+            }
+        }
+        region
+    }
+
+    fn commit(&mut self) {
+        self.surface.commit();
+        self.event_queue
+            .roundtrip(&mut self.client_state)
+            .expect("commit surface");
+    }
+
+    fn set_region(&mut self, ops: &[RegionOp]) {
+        let region = self.client_region(ops);
+        self.effect.set_blur_region(Some(&region));
+        self.commit();
+    }
+
+    fn unset_region(&mut self) {
+        self.effect.set_blur_region(None);
+        self.commit();
+    }
+
+    fn snapshot(&self) -> CommitSnapshot {
+        snapshot(&self.commands)
+    }
+
+    fn finish(self) {
+        let Self {
+            commands,
+            server_thread,
+            ..
+        } = self;
+        drop(commands);
+        server_thread.join().expect("test server thread");
+    }
+}
+
+#[test]
+fn handler_requests_drive_blocked_commits_in_order() {
+    let mut client = ClientHarness::new();
+
+    let ops_a = [RegionOp::Add(1, 2, 30, 40)];
+    let ops_b = [RegionOp::Add(10, 20, 50, 60)];
+    let expected_a = resolve_region(&attributes(&ops_a));
+    let expected_b = resolve_region(&attributes(&ops_b));
     let blocker_a = Barrier::new(false);
     let blocker_b = Barrier::new(false);
 
-    stage_background_effect(&commands, region_a, blocker_a.clone());
-    client_surface.commit();
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("queue commit A");
+    stage_blocker(&client.commands, blocker_a.clone());
+    client.set_region(&ops_a);
 
-    stage_background_effect(&commands, region_b, blocker_b.clone());
-    client_surface.commit();
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("queue commit B");
+    stage_blocker(&client.commands, blocker_b.clone());
+    client.set_region(&ops_b);
 
-    let queued = snapshot(&commands);
+    let queued = client.snapshot();
     assert!(queued.post_commit_rects.is_empty());
     assert_eq!(queued.handler_commits, 0);
     assert_eq!(queued.effect_rects, None);
     assert_eq!(queued.cached_rects, None);
+    assert_eq!(
+        queued.set_blur_calls, 2,
+        "both requests reached the handler"
+    );
+    assert_eq!(queued.unset_blur_calls, 0);
+    assert_eq!(queued.rejected_blur_regions, 0);
 
     blocker_b.signal();
-    drain_transactions(&commands);
-    let b_released = snapshot(&commands);
+    drain_transactions(&client.commands);
+    let b_released = client.snapshot();
     assert!(b_released.post_commit_rects.is_empty());
     assert_eq!(b_released.handler_commits, 0);
     assert_eq!(b_released.effect_rects, None);
     assert_eq!(b_released.cached_rects, None);
 
     blocker_a.signal();
-    drain_transactions(&commands);
-    let applied = snapshot(&commands);
+    drain_transactions(&client.commands);
+    let applied = client.snapshot();
     assert_eq!(
         applied.post_commit_rects,
         vec![Some(expected_a), Some(expected_b.clone())]
@@ -312,66 +420,123 @@ fn blocked_background_effect_commits_apply_in_order() {
     assert_eq!(applied.handler_commits, 2);
     assert_eq!(applied.effect_rects, Some(expected_b.clone()));
     assert_eq!(applied.cached_rects, Some(expected_b));
+    assert_eq!(applied.set_blur_calls, 2);
+    assert_eq!(applied.unset_blur_calls, 0);
+    assert_eq!(applied.rejected_blur_regions, 0);
 
-    drop(commands);
-    server_thread.join().expect("test server thread");
+    client.finish();
 }
 
 #[test]
-fn oversized_region_clears_pending_state_at_the_commit_boundary() {
-    let (client_socket, server_socket) = UnixStream::pair().expect("socket pair");
-    let (commands, server_thread) = spawn_server(server_socket);
-    let connection = Connection::from_socket(client_socket).expect("test client connection");
-    let (globals, mut event_queue) =
-        registry_queue_init::<ClientSideState>(&connection).expect("test registry");
-    let queue_handle = event_queue.handle();
-    let compositor: ClientCompositor = globals
-        .bind(&queue_handle, 1..=5, ())
-        .expect("wl_compositor");
-    let client_surface: ClientSurface = compositor.create_surface(&queue_handle, ());
-    let mut client_state = ClientSideState;
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("create test surface");
+fn oversized_region_is_cleared_by_the_handler_at_the_commit_boundary() {
+    let mut client = ClientHarness::new();
 
-    let first = RegionAttributes {
-        rects: vec![(RectangleKind::Add, rect(1, 2, 30, 40))],
-    };
-    let final_region = RegionAttributes {
-        rects: vec![(RectangleKind::Add, rect(10, 20, 50, 60))],
-    };
-    let oversized = RegionAttributes {
-        rects: vec![(RectangleKind::Add, rect(0, 0, 1, 1)); MAX_REGION_OPERATIONS + 1],
-    };
-    let expected_first = resolve_region(&first);
-    let expected_final = resolve_region(&final_region);
+    let first = [RegionOp::Add(1, 2, 30, 40)];
+    let final_region = [RegionOp::Add(10, 20, 50, 60)];
+    let expected_first = resolve_region(&attributes(&first));
+    let expected_final = resolve_region(&attributes(&final_region));
+    let oversized = vec![RegionOp::Add(0, 0, 1, 1); MAX_REGION_OPERATIONS + 1];
 
-    stage_unblocked_background_effect(&commands, first, false);
-    client_surface.commit();
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("commit first region");
+    client.set_region(&first);
+    let applied_first = client.snapshot();
+    assert_eq!(
+        applied_first.post_commit_rects,
+        vec![Some(expected_first.clone())]
+    );
+    assert_eq!(applied_first.handler_commits, 1);
+    assert_eq!(applied_first.effect_rects, Some(expected_first.clone()));
+    assert_eq!(applied_first.cached_rects, Some(expected_first.clone()));
+    assert_eq!(applied_first.set_blur_calls, 1);
+    assert_eq!(applied_first.rejected_blur_regions, 0);
 
-    stage_unblocked_background_effect(&commands, oversized, true);
-    client_surface.commit();
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("commit rejected region");
-    let rejected = snapshot(&commands);
+    // The handler, not a direct write to the cached state, is what drops the
+    // oversized pending region before the commit applies it.
+    client.set_region(&oversized);
+    let rejected = client.snapshot();
     assert_eq!(rejected.post_commit_rects, vec![Some(expected_first), None]);
     assert_eq!(rejected.effect_rects, None);
     assert_eq!(rejected.cached_rects, None);
+    assert_eq!(rejected.handler_commits, 2);
+    assert_eq!(rejected.set_blur_calls, 2);
+    assert_eq!(rejected.rejected_blur_regions, 1);
 
-    stage_unblocked_background_effect(&commands, final_region, false);
-    client_surface.commit();
-    event_queue
-        .roundtrip(&mut client_state)
-        .expect("commit final region");
-    let recovered = snapshot(&commands);
+    client.set_region(&final_region);
+    let recovered = client.snapshot();
     assert_eq!(recovered.handler_commits, 3);
     assert_eq!(recovered.effect_rects, Some(expected_final.clone()));
     assert_eq!(recovered.cached_rects, Some(expected_final));
+    assert_eq!(recovered.set_blur_calls, 3);
+    assert_eq!(recovered.rejected_blur_regions, 1);
 
-    drop(commands);
-    server_thread.join().expect("test server thread");
+    client.finish();
+}
+
+#[test]
+fn handler_requests_drive_unset_blur_region() {
+    let mut client = ClientHarness::new();
+
+    let ordered = [
+        RegionOp::Add(0, 0, 100, 100),
+        RegionOp::Subtract(20, 20, 10, 10),
+    ];
+    let expected = resolve_region(&attributes(&ordered));
+    let again = [RegionOp::Add(5, 5, 20, 20)];
+    let expected_again = resolve_region(&attributes(&again));
+
+    client.set_region(&ordered);
+    let set = client.snapshot();
+    assert_eq!(set.post_commit_rects, vec![Some(expected.clone())]);
+    assert_eq!(set.effect_rects, Some(expected.clone()));
+    assert_eq!(set.cached_rects, Some(expected.clone()));
+    assert_eq!(set.set_blur_calls, 1);
+    assert_eq!(set.unset_blur_calls, 0);
+
+    client.unset_region();
+    let unset = client.snapshot();
+    assert_eq!(unset.post_commit_rects, vec![Some(expected.clone()), None]);
+    assert_eq!(unset.handler_commits, 2);
+    assert_eq!(unset.effect_rects, None);
+    assert_eq!(unset.cached_rects, None);
+    assert_eq!(unset.set_blur_calls, 1);
+    assert_eq!(unset.unset_blur_calls, 1);
+    assert_eq!(unset.rejected_blur_regions, 0);
+
+    client.set_region(&again);
+    let recovered = client.snapshot();
+    assert_eq!(recovered.handler_commits, 3);
+    assert_eq!(
+        recovered.post_commit_rects,
+        vec![Some(expected), None, Some(expected_again.clone())]
+    );
+    assert_eq!(recovered.effect_rects, Some(expected_again.clone()));
+    assert_eq!(recovered.cached_rects, Some(expected_again));
+    assert_eq!(recovered.set_blur_calls, 2);
+    assert_eq!(recovered.unset_blur_calls, 1);
+
+    client.finish();
+}
+
+#[test]
+fn destroying_the_effect_object_unsets_the_blur_region_on_the_next_commit() {
+    let mut client = ClientHarness::new();
+
+    let ops = [RegionOp::Add(0, 0, 40, 30)];
+    let expected = resolve_region(&attributes(&ops));
+
+    client.set_region(&ops);
+    assert_eq!(client.snapshot().effect_rects, Some(expected.clone()));
+
+    client.effect.destroy();
+    client.commit();
+    let after_destroy = client.snapshot();
+    assert_eq!(after_destroy.post_commit_rects, vec![Some(expected), None]);
+    assert_eq!(after_destroy.handler_commits, 2);
+    assert_eq!(after_destroy.effect_rects, None);
+    assert_eq!(after_destroy.cached_rects, None);
+    assert_eq!(
+        after_destroy.unset_blur_calls, 1,
+        "destroy unsets through the handler"
+    );
+
+    client.finish();
 }
