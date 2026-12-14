@@ -54,13 +54,21 @@ impl Drop for ScriptDir {
 /// `window.webkit.messageHandlers.viewport` name `data/shell/state.js` calls;
 /// the pump is a long poll that dispatches the same `CustomEvent('viewport')`
 /// every other backend delivers.
+///
+/// Both fetches carry the session token in an `X-Viewport-Token` request
+/// header, never in the URL: a query string is part of the resource's URL in
+/// the Resource Timing API and in any log line quoting the request, and this
+/// token is the only access control on a loopback server that can drive the
+/// desktop. The server answers the CORS preflight a custom header needs
+/// (`http.rs` `respond` allows the header and caches the preflight).
 pub(crate) fn bridge_script(port: u16, token: &str) -> String {
     let vars = format!("  var ORIGIN = 'http://127.0.0.1:{port}';\n");
     let post = r#"  function post(body, batched) {
     /* `keepalive` so that a message sent while the page is going away — a
        reload, a navigation — is still delivered. */
-    fetch(ORIGIN + '/send?t=' + TOKEN + (batched ? '&batch=1' : ''), {
+    fetch(ORIGIN + '/send' + (batched ? '?batch=1' : ''), {
       method: 'POST',
+      headers: { 'X-Viewport-Token': TOKEN },
       body: body,
       cache: 'no-store',
       keepalive: true,
@@ -80,8 +88,10 @@ pub(crate) fn bridge_script(port: u16, token: &str) -> String {
      so a poll that dies in flight is retried as the new page it still is. */
   var fresh = 1;
   function pump() {
-    fetch(ORIGIN + '/events?t=' + TOKEN + '&after=' + after + '&fresh=' + fresh,
-      {cache: 'no-store'})
+    fetch(ORIGIN + '/events?after=' + after + '&fresh=' + fresh, {
+      cache: 'no-store',
+      headers: { 'X-Viewport-Token': TOKEN },
+    })
       .then(function (response) {
         return response.status === 204 ? null : response.json();
       })
@@ -123,7 +133,7 @@ mod tests {
     fn the_script_batches_what_a_frame_produced() {
         let script = bridge_script(4321, "deadbeef");
         assert!(script.contains("Promise.resolve().then(flush)"), "{script}");
-        assert!(script.contains("&batch=1"), "{script}");
+        assert!(script.contains("?batch=1"), "{script}");
         assert!(script.contains("pagehide"), "{script}");
     }
 
@@ -137,6 +147,38 @@ mod tests {
         // The shared template quotes the token with string_literal, so it is a
         // double-quoted literal now rather than a raw single-quoted one.
         assert!(script.contains(r#"var TOKEN = "deadbeef""#), "{script}");
+    }
+
+    /// The token travels in a request header, not the query string: a query
+    /// string is part of the URL a Resource Timing entry records and a log
+    /// line quotes, and the token is the server's only access control.
+    #[test]
+    fn the_token_is_sent_in_a_header_and_not_in_a_url() {
+        let script = bridge_script(4321, "deadbeef");
+        assert_eq!(
+            script
+                .matches("headers: { 'X-Viewport-Token': TOKEN }")
+                .count(),
+            2,
+            "both fetches must carry the token header: {script}"
+        );
+        assert!(
+            !script.contains("/send?t=") && !script.contains("/events?t="),
+            "the token is back in a request URL: {script}"
+        );
+        assert!(
+            !script.contains("'&t='") && !script.contains("'?t='"),
+            "the token is back in a request URL: {script}"
+        );
+        // The query strings the server still reads are the routing ones.
+        assert!(
+            script.contains("/events?after=' + after + '&fresh=' + fresh"),
+            "{script}"
+        );
+        assert!(
+            script.contains("'/send' + (batched ? '?batch=1' : '')"),
+            "{script}"
+        );
     }
 
     /// The userscript is injected into every document, including one the page

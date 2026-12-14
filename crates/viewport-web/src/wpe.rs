@@ -484,6 +484,45 @@ mod tests {
         }
     }
 
+    /// A frame token is only good for the web process that minted it: the
+    /// generation is stamped at minting and bumped when that process dies, so
+    /// a token still held after the bump can be dropped instead of passed back
+    /// to a pool that no longer exists.
+    #[test]
+    fn bumping_the_generation_retires_every_token_minted_before_it() {
+        let generation = FrameGeneration::default();
+        let minted = generation.current();
+        // Clones are handles on the same counter, which is what lets the crash
+        // sink bump the generation the command loop reads.
+        let same = generation.clone();
+        same.bump();
+        assert_ne!(generation.current(), minted);
+        assert_eq!(generation.current(), same.current());
+    }
+
+    /// Constructing a token for an acknowledgement keeps its pointer and the
+    /// generation it was minted under; nothing here dereferences it.
+    #[test]
+    fn a_token_keeps_the_pointer_and_generation_it_was_wrapped_with() {
+        let mut buffer = 0u8;
+        let pointer = &mut buffer as *mut u8 as *mut c_void;
+        // SAFETY: wrapping the pointer does not read through it, and no shim
+        // call is made with the token.
+        let token = unsafe { FrameToken::from_ptr(pointer, 7) };
+        assert_eq!(token.as_ptr(), pointer);
+        assert_eq!(token.generation(), 7);
+    }
+
+    /// The C callback fails the frame instead of dereferencing a null `user`
+    /// or `frame` pointer handed across the FFI boundary.
+    #[test]
+    fn render_frame_refuses_a_null_user_or_frame() {
+        // SAFETY: the callback checks both pointers before touching them.
+        unsafe {
+            assert!(!render_frame(std::ptr::null_mut(), std::ptr::null()));
+        }
+    }
+
     #[test]
     fn a_display_needs_a_render_node_that_exists() {
         // The shim only checks that a node was given; WPE checks the rest when

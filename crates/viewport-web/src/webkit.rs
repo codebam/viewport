@@ -199,10 +199,43 @@ struct MessageContext {
     view: *mut c_void,
 }
 
+/// What a reload of this view means, given what it is showing and whether it
+/// was ever given a shell URL to go back to.
+///
+/// A document on the allowed shell origin is reloaded in place; anything else
+/// — a page that navigated to a remote origin, WebKit's own error page
+/// (`about:blank` or similar), or a view with nothing loaded at all — is not
+/// something `webkit_web_view_reload_bypass_cache` brings back. The recovery
+/// for those is a fresh load of the configured shell URL, which already
+/// passed the origin policy when [`WebView::load`] took it. Refusing instead
+/// (what `reload` used to do off-origin) left the desktop stranded on the
+/// wrong document until the compositor restarted the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadAction {
+    /// Re-request the current document, bypassing the HTTP cache.
+    Reload,
+    /// Load the configured shell URL afresh.
+    LoadShell,
+    /// There is no shell URL recorded to return to: refuse the reload.
+    Nothing,
+}
+
+fn reload_action(current_uri: Option<&str>, have_shell_uri: bool) -> ReloadAction {
+    match current_uri {
+        Some(uri) if viewport_ipc::js::shell_url_allowed(uri) => ReloadAction::Reload,
+        _ if have_shell_uri => ReloadAction::LoadShell,
+        _ => ReloadAction::Nothing,
+    }
+}
+
 /// A WebKit web view rendering into our WPE display.
 pub struct WebView {
     view: *mut c_void,
     manager: *mut c_void,
+    /// The shell URL this view was last told to load (`WebView::load`), as a C
+    /// string ready to hand back to WebKit. [`WebView::reload`] returns to it
+    /// when the document on screen is not one on the allowed shell origin.
+    shell_uri: std::cell::RefCell<Option<CString>>,
     // Kept alive as long as the signal handler can fire.
     _messages: Box<MessageContext>,
     _crash: Box<Box<dyn CrashSink>>,
@@ -373,6 +406,7 @@ impl WebView {
             Ok(Self {
                 view,
                 manager,
+                shell_uri: std::cell::RefCell::new(None),
                 _messages: messages,
                 _crash: crash,
                 _display: display,
@@ -385,6 +419,9 @@ impl WebView {
     /// The origin policy is enforced here as well as in the compositor's URL
     /// resolution, because this is the in-process engine: a page loaded past
     /// the policy is a page whose messages could run commands.
+    ///
+    /// The URL is remembered as the view's shell URL: [`WebView::reload`]
+    /// returns to it when the page has left the allowed origin.
     pub fn load(&self, uri: &str) -> Result<()> {
         anyhow::ensure!(
             viewport_ipc::js::shell_url_allowed(uri),
@@ -394,6 +431,7 @@ impl WebView {
         let uri = CString::new(uri).map_err(|_| anyhow!("the URL contains a nul byte"))?;
         // SAFETY: `view` is valid and the string outlives the call.
         unsafe { webkit_web_view_load_uri(self.view, uri.as_ptr()) };
+        *self.shell_uri.borrow_mut() = Some(uri);
         Ok(())
     }
 
@@ -468,13 +506,41 @@ impl WebView {
 
     /// Reload, ignoring the HTTP cache. The escape hatch for a shell being
     /// edited live.
+    ///
+    /// Only a document on the allowed shell origin is reloaded in place. A
+    /// page that left the origin — a remote redirect, WebKit's own error page
+    /// — or a view with nothing loaded is not something a reload brings back,
+    /// so recovery is a fresh load of the shell URL this view was last told to
+    /// load (`load` answered the origin policy for it). Refusing outright, as
+    /// this used to, stranded the shell on the wrong document until the
+    /// compositor restarted it. See [`reload_action`].
     pub fn reload(&self) {
-        if !self.current_origin_allowed() {
-            tracing::warn!("refusing to reload a page that left the allowed shell origin");
-            return;
+        let have_shell_uri = self.shell_uri.borrow().is_some();
+        match reload_action(self.uri().as_deref(), have_shell_uri) {
+            ReloadAction::Reload => {
+                // SAFETY: `view` is valid.
+                unsafe { webkit_web_view_reload_bypass_cache(self.view) };
+            }
+            ReloadAction::LoadShell => {
+                tracing::info!(
+                    "reloading the shell URL afresh: the page left the allowed shell origin"
+                );
+                // The borrow is held across the call so the C string stays
+                // alive for as long as WebKit may read it synchronously.
+                let shell_uri = self.shell_uri.borrow();
+                if let Some(uri) = shell_uri.as_ref() {
+                    // SAFETY: `view` is valid, and the stored string outlives
+                    // the call.
+                    unsafe { webkit_web_view_load_uri(self.view, uri.as_ptr()) };
+                }
+            }
+            ReloadAction::Nothing => {
+                tracing::warn!(
+                    "refusing to reload a page that left the allowed shell origin: \
+                     no shell URL was ever loaded into this view"
+                );
+            }
         }
-        // SAFETY: `view` is valid.
-        unsafe { webkit_web_view_reload_bypass_cache(self.view) };
     }
 
     /// Give a frame's buffer back to WebKit's pool.
@@ -615,4 +681,93 @@ unsafe fn take_error(error: *mut GError, fallback: &str) -> String {
     };
     g_error_free(error);
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `WebKitWebProcessTerminationReason` is a C enum whose values are part
+    /// of WebKit's ABI. An unknown future variant has to be treated as a
+    /// crash — refusing to act on it would leave a dead page on screen — and
+    /// only the API termination is something not to recover from.
+    #[test]
+    fn termination_reasons_map_to_the_recoveries_they_earn() {
+        assert_eq!(Termination::from_raw(0), Termination::Crashed);
+        assert_eq!(Termination::from_raw(1), Termination::ExceededMemoryLimit);
+        assert_eq!(Termination::from_raw(2), Termination::TerminatedByApi);
+        // A value this build cannot name is still a death to recover from.
+        assert_eq!(Termination::from_raw(99), Termination::Crashed);
+
+        assert!(Termination::Crashed.is_recoverable());
+        assert!(Termination::ExceededMemoryLimit.is_recoverable());
+        assert!(
+            !Termination::TerminatedByApi.is_recoverable(),
+            "an API termination is the engine shutting down, not a crash"
+        );
+
+        assert_eq!(Termination::Crashed.to_string(), "the web process crashed");
+        assert_eq!(
+            Termination::ExceededMemoryLimit.to_string(),
+            "the web process exceeded its memory limit"
+        );
+        assert_eq!(
+            Termination::TerminatedByApi.to_string(),
+            "the web process was terminated by an API call"
+        );
+    }
+
+    /// A reload of a document that is not on the allowed shell origin is not a
+    /// reload at all.
+    ///
+    /// The origin gate used to refuse it outright, which left a shell that
+    /// navigated to a remote page (or came up on WebKit's own error page)
+    /// stuck there for good: `shell.reload` did nothing and only restarting
+    /// the compositor's shell slot recovered the desktop. The recovery is the
+    /// shell URL the view was last told to load — which already passed the
+    /// origin policy in `load` — and a view that was never given one still
+    /// refuses rather than loading anything off-origin.
+    #[test]
+    fn a_reload_off_the_allowed_origin_loads_the_shell_url_afresh() {
+        // On-origin: an ordinary cache-bypassing reload.
+        assert_eq!(
+            reload_action(Some("file:///usr/share/viewport/shell/index.html"), true),
+            ReloadAction::Reload
+        );
+        assert_eq!(
+            reload_action(Some("http://127.0.0.1:8080/"), true),
+            ReloadAction::Reload
+        );
+        // Left the allowed origin: back to the configured shell URL.
+        assert_eq!(
+            reload_action(Some("https://example.com/"), true),
+            ReloadAction::LoadShell,
+            "a page that left the shell origin must not be reloaded in place"
+        );
+        // WebKit's own error page — about:blank or any other refused URI.
+        assert_eq!(
+            reload_action(Some("about:blank"), true),
+            ReloadAction::LoadShell
+        );
+        // Nothing loaded at all: a reload has nothing to re-request.
+        assert_eq!(reload_action(None, true), ReloadAction::LoadShell);
+        // Nothing to return to: refuse, and never load the off-origin page.
+        assert_eq!(
+            reload_action(Some("https://example.com/"), false),
+            ReloadAction::Nothing
+        );
+        assert_eq!(reload_action(None, false), ReloadAction::Nothing);
+    }
+
+    /// A failed WPE call that could not set a `GError` reports the fallback
+    /// message rather than dereferencing a null pointer.
+    #[test]
+    fn a_missing_gerror_is_the_fallback_message() {
+        // SAFETY: a null pointer is exactly what the function checks for, and
+        // nothing is freed for it.
+        assert_eq!(
+            unsafe { take_error(std::ptr::null_mut(), "wpe_display_connect failed") },
+            "wpe_display_connect failed"
+        );
+    }
 }

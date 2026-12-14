@@ -115,6 +115,25 @@ pub fn extra_args_env(var: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the boolean switch in the environment variable `var` is on.
+///
+/// `0` is off and everything else — `1`, `true`, an empty value — is on,
+/// which is how the compositor reads its own switches (`state.rs`) and what
+/// `VIEWPORT_SHELL_TRANSPARENT`, `VIEWPORT_CHROMIUM_GPU_PROCESS` and the
+/// WebKitGTK `WEBKIT_DISABLE_DMABUF_RENDERER` are documented to mean. Read
+/// by presence, `=0` turned the switch *on*: it made a shell asked to paint
+/// an opaque background paint transparent, and asked for a separate GPU
+/// process hand it back to the browser process instead.
+pub fn env_flag(var: &str) -> bool {
+    flag_value(std::env::var_os(var).as_deref())
+}
+
+/// The value half of [`env_flag`], split out so it can be tested without
+/// mutating this process's environment.
+pub fn flag_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value != std::ffi::OsStr::new("0"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +213,34 @@ mod tests {
         std::env::set_var(var, "  --one\ttwo  --three=four \n");
         assert_eq!(extra_args_env(var), ["--one", "two", "--three=four"]);
         std::env::remove_var(var);
+    }
+
+    /// `0` is off in every switch this bridges, and an unset one is off too.
+    /// Read by presence, `=0` turned the transparent background and the
+    /// in-process GPU on — the opposite of what a session that spelled the
+    /// switch out to turn it off asked for.
+    #[test]
+    fn a_boolean_switch_is_off_for_zero_and_unset() {
+        use std::ffi::OsStr;
+        assert!(!flag_value(None), "unset is off");
+        assert!(!flag_value(Some(OsStr::new("0"))), "=0 is off");
+        assert!(flag_value(Some(OsStr::new("1"))));
+        assert!(flag_value(Some(OsStr::new("true"))));
+        assert!(flag_value(Some(OsStr::new(""))), "an empty value is not 0");
+        assert!(
+            flag_value(Some(OsStr::new("00"))),
+            "only the exact value `0` is off"
+        );
+    }
+
+    #[test]
+    fn env_flag_reads_the_environment_by_value() {
+        let var = "VIEWPORT_BRIDGE_TEST_FLAG_4b27";
+        std::env::set_var(var, "0");
+        assert!(!env_flag(var));
+        std::env::set_var(var, "1");
+        assert!(env_flag(var));
+        std::env::remove_var(var);
+        assert!(!env_flag(var));
     }
 }

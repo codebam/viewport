@@ -267,6 +267,13 @@ struct RequestLine {
 struct ParsedHeaders {
     content_length: Option<usize>,
     keep_alive: bool,
+    /// The session token from `X-Viewport-Token`, if the request carried one.
+    ///
+    /// The token is a header rather than a query parameter: the page's fetch
+    /// URLs are visible to Resource Timing entries and to anything that logs a
+    /// URL, and the token is the access control for a server that can drive
+    /// the desktop.
+    token: Option<String>,
 }
 
 /// One connection, for as many requests as the page sends down it.
@@ -328,6 +335,7 @@ fn read_headers(
     // ends as a short read rather than a String that grows until the client
     // runs out of patience or this process runs out of memory.
     let mut content_length = None;
+    let mut token = None;
     let mut limited = reader.take(MAX_HEADER_BYTES as u64);
     let mut lines = 0usize;
     loop {
@@ -371,10 +379,14 @@ fn read_headers(
                 keep_alive = true;
             }
         }
+        if let Some(value) = header_value(&header, "x-viewport-token") {
+            token = Some(value);
+        }
     }
     Ok(Some(ParsedHeaders {
         content_length,
         keep_alive,
+        token,
     }))
 }
 
@@ -483,7 +495,7 @@ fn serve_one(
         return Ok(if keep { Flow::Keep } else { Flow::Close });
     }
 
-    if query_value(&req.target, "t").as_deref() != Some(bridge.token.as_str()) {
+    if headers.token.as_deref() != Some(bridge.token.as_str()) {
         if !TOKEN_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!("a request to {path} arrived without this session's token");
         }
@@ -545,8 +557,9 @@ fn respond(
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: content-type\r\n\
+         Access-Control-Allow-Headers: content-type, x-viewport-token\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Max-Age: 600\r\n\
          Cache-Control: no-store\r\n\
          Content-Length: {}\r\n",
         body.len()
@@ -591,9 +604,10 @@ fn header_value(line: &str, name: &str) -> Option<String> {
 
 /// One query parameter, undecoded.
 ///
-/// Undecoded is correct rather than lazy: the two parameters this server takes
-/// are a hex token and a decimal number, and a request carrying anything that
-/// would need decoding is a request that fails the token check.
+/// Undecoded is correct rather than lazy: the parameters this server takes are
+/// a decimal number and a flag, and a request carrying anything that would
+/// need decoding is a request that fails the check it is for. The session
+/// token is not one of them — it travels in the `X-Viewport-Token` header.
 fn query_value(target: &str, name: &str) -> Option<String> {
     let (_, query) = target.split_once('?')?;
     query.split('&').find_map(|pair| {
@@ -695,17 +709,30 @@ mod tests {
         }
     }
 
-    /// One HTTP request, and everything that came back.
+    /// One request, and everything that came back.
     /// One request on a connection of its own, read to the close that ends it.
     ///
     /// `Connection: close` is what makes reading to EOF the right way to read
     /// the answer: the server keeps a connection otherwise, and a read to EOF
     /// on a kept one waits for a close that is not coming. The page does the
     /// keeping — see `several_requests_share_one_connection`.
+    ///
+    /// The session token goes in its `X-Viewport-Token` header, the way the
+    /// injected script sends it.
     fn request(port: u16, head: &str, body: &str) -> String {
+        request_as(port, Some("secret"), head, body)
+    }
+
+    /// One request with an explicit token header (`None` sends none), for the
+    /// tests about what a missing or wrong token is answered with.
+    fn request_as(port: u16, token: Option<&str>, head: &str, body: &str) -> String {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("the bridge");
+        let token = match token {
+            Some(token) => format!("X-Viewport-Token: {token}\r\n"),
+            None => String::new(),
+        };
         let request = format!(
-            "{head} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "{head} HTTP/1.1\r\n{token}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream
@@ -750,11 +777,7 @@ mod tests {
         let bridge = TestBridge::start();
 
         // Outbound: what the page posts is what the compositor reads.
-        let answer = request(
-            bridge.port,
-            "POST /send?t=secret",
-            r#"{"type":"view.focus"}"#,
-        );
+        let answer = request(bridge.port, "POST /send", r#"{"type":"view.focus"}"#);
         assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
         assert_eq!(
             bridge
@@ -768,13 +791,19 @@ mod tests {
         bridge
             .queue
             .push(Item::Event(r#"{"type":"view.added"}"#.to_owned()));
-        let answer = request(bridge.port, "GET /events?t=secret&after=0", "");
+        let answer = request(bridge.port, "GET /events?after=0", "");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains(r#""kind":"event""#), "{answer}");
         assert!(answer.contains("view.added"), "{answer}");
         // Whatever the page's origin is, it has to be allowed to read this.
         assert!(
             answer.contains("Access-Control-Allow-Origin: *"),
+            "{answer}"
+        );
+        // And the token header is what the page's cross-origin request is
+        // allowed to carry through the preflight.
+        assert!(
+            answer.contains("Access-Control-Allow-Headers: content-type, x-viewport-token"),
             "{answer}"
         );
     }
@@ -785,9 +814,10 @@ mod tests {
     fn a_request_without_the_token_is_refused() {
         let bridge = TestBridge::start();
 
-        let answer = request(
+        let answer = request_as(
             bridge.port,
-            "POST /send?t=guess",
+            Some("guess"),
+            "POST /send",
             r#"{"type":"view.focus"}"#,
         );
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
@@ -797,6 +827,40 @@ mod tests {
                 .recv_timeout(Duration::from_millis(250))
                 .is_err(),
             "a message with no token reached the compositor"
+        );
+
+        // No header at all is the same refusal.
+        let answer = request_as(bridge.port, None, "POST /send", r#"{"type":"view.focus"}"#);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(
+            bridge
+                .from_page
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "a message with no token reached the compositor"
+        );
+    }
+
+    /// The token is no longer a query parameter: putting it back in the URL
+    /// does not authenticate, which is the point of moving it to a header
+    /// where a Resource Timing entry or a URL log cannot see it.
+    #[test]
+    fn a_token_in_the_query_string_is_not_a_credential() {
+        let bridge = TestBridge::start();
+
+        let answer = request_as(
+            bridge.port,
+            None,
+            "POST /send?t=secret",
+            r#"{"type":"view.focus"}"#,
+        );
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(
+            bridge
+                .from_page
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "a query-string token was accepted after it moved to a header"
         );
     }
 
@@ -811,8 +875,9 @@ mod tests {
         let answer = raw_request(
             bridge.port,
             &format!(
-                "POST /send?t=secret HTTP/1.1\r\n\
+                "POST /send HTTP/1.1\r\n\
                  Connection: close\r\n\
+                 X-Viewport-Token: secret\r\n\
                  Content-Length: {}\r\n\
                  \r\n",
                 MAX_BODY + 1
@@ -830,8 +895,9 @@ mod tests {
         let bridge = TestBridge::start();
         let answer = raw_request(
             bridge.port,
-            "POST /send?t=wrong HTTP/1.1\r\n\
+            "POST /send HTTP/1.1\r\n\
              Connection: close\r\n\
+             X-Viewport-Token: wrong\r\n\
              Content-Length: 65536\r\n\
              \r\n",
         );
@@ -849,7 +915,7 @@ mod tests {
     #[test]
     fn too_many_headers_are_a_bad_request() {
         let bridge = TestBridge::start();
-        let mut head = String::from("GET /events?t=secret HTTP/1.1\r\nConnection: close\r\n");
+        let mut head = String::from("GET /events?after=0 HTTP/1.1\r\nConnection: close\r\n");
         for i in 0..MAX_HEADER_LINES {
             head.push_str(&format!("X-Filler-{i}: a\r\n"));
         }
@@ -866,7 +932,7 @@ mod tests {
     fn a_header_over_the_byte_bound_is_a_bad_request() {
         let bridge = TestBridge::start();
         let mut head = format!(
-            "GET /events?t=secret HTTP/1.1\r\nX-Big: {}",
+            "GET /events?after=0 HTTP/1.1\r\nX-Big: {}",
             "a".repeat(MAX_HEADER_BYTES * 2)
         );
         head.truncate(MAX_HEADER_BYTES);
@@ -887,7 +953,7 @@ mod tests {
 
         let answer = request(
             bridge.port,
-            "POST /send?t=secret&batch=1",
+            "POST /send?batch=1",
             "{\"type\":\"a\"}\n{\"type\":\"b\"}\n{\"type\":\"c\"}",
         );
         assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
@@ -900,7 +966,7 @@ mod tests {
         }
 
         // Without the parameter the body is one message whatever is in it.
-        let answer = request(bridge.port, "POST /send?t=secret", "{\"type\":\"d\"}");
+        let answer = request(bridge.port, "POST /send", "{\"type\":\"d\"}");
         assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
         let got = bridge
             .from_page
@@ -927,7 +993,7 @@ mod tests {
             let body = format!("{{\"type\":\"m{n}\"}}");
             write!(
                 writer,
-                "POST /send?t=secret HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /send HTTP/1.1\r\nX-Viewport-Token: secret\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .expect("writing a request");
@@ -968,8 +1034,8 @@ mod tests {
     #[test]
     fn a_request_line_is_its_method_and_target() {
         assert_eq!(
-            parse_request_line("GET /events?t=abc&after=3 HTTP/1.1\r\n"),
-            Some(("GET".to_owned(), "/events?t=abc&after=3".to_owned()))
+            parse_request_line("GET /events?after=3 HTTP/1.1\r\n"),
+            Some(("GET".to_owned(), "/events?after=3".to_owned()))
         );
         assert_eq!(parse_request_line("\r\n"), None);
     }
@@ -980,17 +1046,25 @@ mod tests {
             header_value("Content-Length: 12\r\n", "content-length"),
             Some("12".to_owned())
         );
+        assert_eq!(
+            header_value("X-Viewport-Token: abc\r\n", "x-viewport-token"),
+            Some("abc".to_owned())
+        );
         assert_eq!(header_value("Origin: null\r\n", "content-length"), None);
     }
 
     #[test]
     fn a_query_parameter_is_found_wherever_it_is() {
         assert_eq!(
-            query_value("/events?t=abc&after=3", "after"),
+            query_value("/events?after=3&fresh=1", "after"),
             Some("3".to_owned())
         );
-        assert_eq!(query_value("/send?t=abc", "t"), Some("abc".to_owned()));
-        assert_eq!(query_value("/send", "t"), None);
+        assert_eq!(
+            query_value("/events?after=3&fresh=1", "fresh"),
+            Some("1".to_owned())
+        );
+        assert_eq!(query_value("/send?batch=1", "batch"), Some("1".to_owned()));
+        assert_eq!(query_value("/send", "batch"), None);
     }
 
     /// A satisfied range: an `after` below the end hands back everything
@@ -1005,7 +1079,7 @@ mod tests {
             .queue
             .push(Item::Event(r#"{"type":"two"}"#.to_owned()));
 
-        let answer = request(bridge.port, "GET /events?t=secret&after=1", "");
+        let answer = request(bridge.port, "GET /events?after=1", "");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("\"next\":2"), "{answer}");
         assert!(answer.contains("two"), "{answer}");
@@ -1027,7 +1101,7 @@ mod tests {
             .queue
             .push(Item::Event(r#"{"type":"one"}"#.to_owned()));
 
-        let answer = request(bridge.port, "GET /events?t=secret&after=999", "");
+        let answer = request(bridge.port, "GET /events?after=999", "");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(
             answer.contains("\"next\":1"),
@@ -1036,7 +1110,7 @@ mod tests {
         assert!(!answer.contains("\"one\""), "{answer}");
 
         // Nothing was acknowledged by the impossible mark.
-        let answer = request(bridge.port, "GET /events?t=secret&after=0", "");
+        let answer = request(bridge.port, "GET /events?after=0", "");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("one"), "{answer}");
     }
@@ -1051,8 +1125,9 @@ mod tests {
         let bridge = TestBridge::start();
         let answer = raw_request(
             bridge.port,
-            "POST /send?t=secret HTTP/1.1\r\n\
+            "POST /send HTTP/1.1\r\n\
              Connection: close\r\n\
+             X-Viewport-Token: secret\r\n\
              Content-Length: 64\r\n\
              \r\n\
              {\"type\":\"partial\"}",
@@ -1076,7 +1151,7 @@ mod tests {
         let bridge = TestBridge::start();
         let answer = raw_request(
             bridge.port,
-            "POST /send?t=secret HTTP/1.1\r\nConnection: close\r\n\r\n{\"type\":\"view.focus\"}",
+            "POST /send HTTP/1.1\r\nX-Viewport-Token: secret\r\nConnection: close\r\n\r\n{\"type\":\"view.focus\"}",
         );
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         assert!(
@@ -1129,7 +1204,7 @@ mod tests {
         .expect("the bridge starts");
 
         // The page's retry, after the refused attempt above.
-        let answer = request(port, "POST /send?t=secret", r#"{"type":"view.focus"}"#);
+        let answer = request(port, "POST /send", r#"{"type":"view.focus"}"#);
         assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
         assert_eq!(
             from_page
