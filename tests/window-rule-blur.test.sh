@@ -84,7 +84,9 @@ printf '{ "layout": "tiling", "rules": [ { "app_id": "%s", "blur": true, "floati
 # The state home is isolated for the same reason — a restored layout would
 # tile the backdrop beside windows that are not there.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$workdir/runtime"
+chmod 700 "$workdir/runtime"
+export XDG_RUNTIME_DIR="$workdir/runtime"
 export XDG_STATE_HOME="$workdir/state"
 
 # The placement lines are debug-level; raising the filter lets the waits below

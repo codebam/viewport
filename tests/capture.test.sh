@@ -72,7 +72,9 @@ fi
 # Off whatever session is already running: this test starts its own compositor
 # and must not join, or be joined to, the one the developer is sitting in.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$workdir/runtime"
+chmod 700 "$workdir/runtime"
+export XDG_RUNTIME_DIR="$workdir/runtime"
 
 # The trace that logs placement is debug-level; raise the filter so the waits
 # below can watch for the window really being there instead of guessing at

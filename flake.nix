@@ -1007,6 +1007,15 @@
             # a reason nobody reads. See scripts/integration.sh's
             # VIEWPORT_STRICT_TESTS and the test's own note.
             foot
+
+            # tests/shell-stop.test.sh (the shell stub), tests/workspace.test.sh
+            # (drives the control socket) and tests/bench-shell-parse.test.sh
+            # (the pacing parser is the Python harness itself) all exec
+            # python3. None was in this shell — locally the host profile
+            # covered it, on a runner it did not — so under strict mode they
+            # skipped to a failure. The package belongs here for the same
+            # reason foot does.
+            python3
         ];
 
         # The environment both need, extracted for the same reason: an ASan

@@ -41,7 +41,9 @@ trap cleanup EXIT
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the one the developer is sitting in.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$WORK/runtime"
+chmod 700 "$WORK/runtime"
+export XDG_RUNTIME_DIR="$WORK/runtime"
 
 "$VIEWPORT" --headless --timeout 1 >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!

@@ -36,9 +36,35 @@ done
 viewport=$(realpath "$viewport")
 frontend=$(realpath "$frontend")
 
-if ! command -v dbus-run-session >/dev/null; then
-	echo "SKIP: no dbus-run-session to hold the private bus"
+
+strict_tests() {
+	case "${VIEWPORT_STRICT_TESTS:-}" in
+	""|0|false) ;;
+	*) return 0 ;;
+	esac
+	case "${CI:-}" in
+	""|0|false) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# A dependency this suite cannot run without. Outside strict mode that is
+# the automake skip (77) a machine without the package has always had;
+# under VIEWPORT_STRICT_TESTS or CI it is a failure, because a green run
+# over a suite that never ran is exactly what strict mode exists to
+# prevent. Mirrors tests/view-ipc.test.sh, the one suite that already
+# enforced this. VIEWPORT_STRICT_TESTS=0 forces the old skip under CI.
+skip_or_fail() {
+	if strict_tests; then
+		echo "FAIL: $1" >&2
+		exit 1
+	fi
+	echo "SKIP: $1"
 	exit 77
+}
+
+if ! command -v dbus-run-session >/dev/null; then
+	skip_or_fail "no dbus-run-session to hold the private bus"
 fi
 
 bus_config=$(cd "$(dirname "$0")" && pwd)/private-session.conf
@@ -93,7 +119,9 @@ trap cleanup EXIT INT TERM
 # Off whatever session is already running: this test starts its own compositor
 # and must not join, or be joined to, the one the developer is sitting in.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$workdir/runtime"
+chmod 700 "$workdir/runtime"
+export XDG_RUNTIME_DIR="$workdir/runtime"
 
 # Debug, because refusing a token says so at that level: what the compositor
 # did with a piece of restore data it would not read is the whole assertion,
