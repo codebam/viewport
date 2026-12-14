@@ -74,12 +74,15 @@ fi
 workdir=$(mktemp -d)
 viewport_pid=
 item_pid=
+subscribe_pid=
 
 # By PID, and named ones at that. Pattern matching on "viewport" has killed a
 # live session more than once, and this script runs on the same machine as one.
 cleanup() {
+	[ -n "$subscribe_pid" ] && kill "$subscribe_pid" 2>/dev/null
 	[ -n "$item_pid" ] && kill "$item_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
+	[ -n "$subscribe_pid" ] && wait "$subscribe_pid" 2>/dev/null
 	[ -n "$item_pid" ] && wait "$item_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
@@ -95,6 +98,23 @@ check() {
 		echo "FAIL: $what — wanted $expected, got $got" >&2
 		failures=$((failures + 1))
 	fi
+}
+
+# The item's log is append-only for the whole run, so a wait that greps it
+# matches lines an earlier phase wrote: by the menu checks below, escape has
+# already logged "menu about to show" and "menu event 0 closed", and a loop
+# that searched the whole file broke on those before the action it was
+# waiting for had happened — which passed the close check vacuously and let
+# the click race the menu opening. Each pointer-path wait is scoped to the
+# lines its own action added: `mark_item_log` records the line count, and
+# `since_mark` greps only what came after it.
+item_mark=
+mark_item_log() { item_mark=$(wc -l <"$workdir/item.log"); }
+since_mark() {
+	# No mark yet means no phase has acted, so nothing here can be what an
+	# action caused: answering yes would be the whole-file match again.
+	[ -n "$item_mark" ] || return 1
+	tail -n +"$((item_mark + 1))" "$workdir/item.log" 2>/dev/null | grep -q -- "$1"
 }
 
 log="$workdir/viewport.log"
@@ -140,6 +160,7 @@ for _ in $(seq 1 100); do
 done
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
 
 update=$(grep '"tray.update"' "$workdir/events.json" | tail -1)
 check "the compositor forwarded a tray" yes \
@@ -193,6 +214,7 @@ for _ in $(seq 1 100); do
 done
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
 menu=$(grep '"tray.menu"' "$workdir/menu.json" | tail -1)
 
 check "asking for the menu fetches a layout" yes \
@@ -253,25 +275,32 @@ wait "$subscribe_pid" 2>/dev/null
 check "escape closes the open submenus and answers tray.menu.closed on the socket" yes \
 	"$(grep -q "^menu event 5 opened" "$workdir/item.log" && grep -q "^menu event 5 closed" "$workdir/item.log" && grep -q '"tray.menu.closed"' "$workdir/menu-closed.json" && echo yes || echo no)"
 # `tray.menu.key escape` has already told the application the menu closed and
-# forgotten it; the pointer-path checks below reopen it with a fresh fetch.
+# forgotten it; the pointer-path checks below reopen it with a fresh fetch,
+# and the mark is what makes waiting for that fetch mean anything.
+mark_item_log
 "$viewport" msg --socket "$socket" -t tray.activate --id "$id" \
 	--button menu --x 40 --y 30 >/dev/null 2>&1
 for _ in $(seq 1 100); do
-	grep -q "^menu about to show" "$workdir/item.log" && break
+	since_mark "^menu about to show" && break
 	sleep 0.1
 done
+check "the pointer path reopens the menu with a fresh fetch" yes \
+	"$(since_mark '^menu about to show' && echo yes || echo no)"
 
+# Marked again, so the click and the dismissal below are the only things
+# that can account for what the checks then read.
+mark_item_log
 "$viewport" msg --socket "$socket" -t tray.menu.click --id "$id" --item 6 \
 	>/dev/null 2>&1
 "$viewport" msg --socket "$socket" -t tray.menu.closed --id "$id" >/dev/null 2>&1
 for _ in $(seq 1 100); do
-	grep -q "^menu event 0 closed" "$workdir/item.log" && break
+	since_mark "^menu event 0 closed" && break
 	sleep 0.1
 done
 check "choosing a row reaches the application as a click on that row" yes \
-	"$(grep -q "^menu event 6 clicked" "$workdir/item.log" && echo yes || echo no)"
+	"$(since_mark '^menu event 6 clicked' && echo yes || echo no)"
 check "and a menu dismissed without a choice is reported too" yes \
-	"$(grep -q "^menu event 0 closed" "$workdir/item.log" && echo yes || echo no)"
+	"$(since_mark '^menu event 0 closed' && echo yes || echo no)"
 
 # An application exiting is not announced by anything but its bus name going
 # away, which is the only notice a crash gives either.

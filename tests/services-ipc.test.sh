@@ -98,10 +98,15 @@ fi
 
 workdir=$(mktemp -d)
 viewport_pid=
+# Initialised before the trap: under `set -u` a cleanup that read an unset
+# variable would abort the trap itself, which is the exit path that matters.
+EVENTS_PID=
 
 # By PID, and only the one this test started.
 cleanup() {
+	[ -n "$EVENTS_PID" ] && kill "$EVENTS_PID" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
+	[ -n "$EVENTS_PID" ] && wait "$EVENTS_PID" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
@@ -260,6 +265,9 @@ if [ -n "$second_id" ]; then
 	check "and a stranger's close does not take it out of the history" yes \
 		"$(printf '%s' "$HISTORY" | grep -q 'to be expired' && echo yes || echo no)"
 
+	# Set before the send: under `set -u`, a sender that failed would make the
+	# wait below abort the script instead of reporting the failure above it.
+	third_id=
 	if "$sender" withdraw "to be expired" >"$workdir/withdraw.txt" 2>&1; then
 		third_id=$(sed -n 's/^id=\([0-9]\{1,\}\)$/\1/p' "$workdir/withdraw.txt")
 		if [ -n "$third_id" ]; then
@@ -275,17 +283,20 @@ if [ -n "$second_id" ]; then
 	# The withdrawal is a fresh id: ownership is the unique name, and the
 	# sender example is another connection, so it cannot name second_id —
 	# the stranger's close above proved the daemon would refuse that. What
-	# is pinned is the sender's own close, by its own id.
-	for _ in $(seq 1 50); do
-		grep '"type":"notification.close"' "$workdir/events.json" 2>/dev/null |
-			grep -q "\"id\":$third_id" && break
-		sleep 0.1
-	done
-	check "and it arrived as a notification.close for that id" yes \
-		"$(grep '"type":"notification.close"' "$workdir/events.json" | grep -q "\"id\":$third_id" && echo yes || echo no)"
-	HISTORY=$(history_now)
-	check "and a withdrawn notification leaves the history (unlike an expired one)" yes \
-		"$(printf '%s' "$HISTORY" | grep -q "\"id\":$third_id" && echo no || echo yes)"
+	# is pinned is the sender's own close, by its own id. Without an id there
+	# is nothing to wait for, and the FAIL above is the report.
+	if [ -n "$third_id" ]; then
+		for _ in $(seq 1 50); do
+			grep '\"type\":\"notification.close\"' "$workdir/events.json" 2>/dev/null |
+				grep -q "\"id\":$third_id" && break
+			sleep 0.1
+		done
+		check "and it arrived as a notification.close for that id" yes \
+			"$(grep '\"type\":\"notification.close\"' "$workdir/events.json" | grep -q "\"id\":$third_id" && echo yes || echo no)"
+		HISTORY=$(history_now)
+		check "and a withdrawn notification leaves the history (unlike an expired one)" yes \
+			"$(printf '%s' "$HISTORY" | grep -q "\"id\":$third_id" && echo no || echo yes)"
+	fi
 fi
 
 # A dismiss naming no notification is silently ignored (a stale id is a race,

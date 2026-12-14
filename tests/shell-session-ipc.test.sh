@@ -46,8 +46,12 @@ WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
+# Initialised before the trap: under `set -u` reading an unset variable inside
+# cleanup would abort the trap, and this one runs on every early exit too.
+SUB_PID=
 
 cleanup() {
+	[ -n "$SUB_PID" ] && kill "$SUB_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
@@ -57,6 +61,8 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	[ -n "$SUB_PID" ] && wait "$SUB_PID" 2>/dev/null
+	[ -n "$PAINT_PID" ] && wait "$PAINT_PID" 2>/dev/null
 	rm -rf "$WORK"
 }
 trap cleanup EXIT

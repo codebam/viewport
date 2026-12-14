@@ -29,6 +29,15 @@
 #include <time.h>
 #include <unistd.h>
 
+// Monotonic seconds. `time(NULL)` is quantized to whole seconds, so a bound
+// written with it expires anywhere inside the last second it names, which is
+// not a deadline anything should be held to.
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static void die_no_display(void) {
     fprintf(stderr, "no X display — is Xwayland running?\n");
     exit(2);
@@ -117,10 +126,18 @@ int main(int argc, char **argv) {
     XSelectInput(d, win, FocusChangeMask | KeyPressMask);
     XFlush(d);
 
-    time_t start = time(NULL);
+    // How long this window serves events waiting for the key the test
+    // injects. Every wait in tests/xwayland-grab.test.sh is bounded — three
+    // ten-second awaits and a one-second settle — so the key can arrive some
+    // thirty seconds after the grab; a five-second bound expired first, took
+    // the window (and its view) away, and failed the keypress check with the
+    // compositor having done nothing wrong. The test kills this client, so
+    // this is only a backstop for a test that died.
+    const double life = 120.0;
+    const double start = now_seconds();
     int keypresses = 0;
     for (;;) {
-        // Both ends of the wait: an event, or five seconds gone by.
+        // Both ends of the wait: an event, or the backstop above.
         while (XPending(d)) {
             XEvent event;
             XNextEvent(d, &event);
@@ -137,7 +154,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (time(NULL) - start >= 5) {
+        if (now_seconds() - start >= life) {
             XCloseDisplay(d);
             return 0;
         }

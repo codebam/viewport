@@ -54,9 +54,11 @@ export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 "$VIEWPORT" --headless --timeout 1 >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!
 
+# Both sockets, or neither: the loop used to break on whichever appeared
+# first, which then failed the check below on a machine where the other one
+# was merely a moment behind.
 for _ in $(seq 300); do
-  grep -q 'control socket at' "$LOG" && break
-  grep -q 'WAYLAND_DISPLAY=' "$LOG" && break
+  grep -q 'control socket at' "$LOG" && grep -q 'WAYLAND_DISPLAY=' "$LOG" && break
   kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
   sleep 0.1
 done
@@ -134,9 +136,12 @@ send({
     ],
 })
 
-# A bar binds, sees the group and workspace, and asks to switch to it.
+# A bar binds, sees the group and workspace, and asks to switch to it. The
+# `--activate` is what asks: invoked bare the client only lists what it found,
+# and the wait for a workspace.request below would then have nothing that
+# could ever produce one.
 result = subprocess.run(
-    [os.environ["WS_CLIENT"]],
+    [os.environ["WS_CLIENT"], "--activate", "1"],
     env={**os.environ, "WAYLAND_DISPLAY": os.environ["WAYLAND_DISPLAY"]},
     capture_output=True,
     text=True,

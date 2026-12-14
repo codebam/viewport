@@ -79,8 +79,12 @@ trap cleanup EXIT
 client=$workdir/focus-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 if ! cc "$root/tests/xwayland-focus-client.c" -o "$client" $(pkg-config --cflags --libs x11); then
-	echo "SKIP: the X client would not compile"
-	exit 77
+	# pkg-config above already gated the missing package, so the headers were
+	# there and this is the C source (or the compiler) failing: a defect in
+	# the tree, not a machine that cannot run the suite. A skip here hid a
+	# broken test client outside strict mode.
+	echo "FAIL: the X client would not compile" >&2
+	exit 1
 fi
 
 log=$workdir/viewport.log

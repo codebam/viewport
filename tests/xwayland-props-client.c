@@ -9,10 +9,11 @@
 // the one that works by luck.
 //
 // Prints `mapped` once the window is up (the moment after which the test can
-// wait for the announcement of the first title), sleeps through the window
-// the test uses to subscribe, then prints `retitled` after both writes and
-// stays alive serving events until it is killed, like
-// tests/xwayland-float-client.c. Exit 2 if there is no display to map into.
+// wait for the announcement of the first title), then waits for the test to
+// write a line on stdin — its cue that the `view.props` subscriber is
+// attached — prints `retitled` after both writes and stays alive serving
+// events until it is killed, like tests/xwayland-float-client.c. Exit 2 if
+// there is no display to map into.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -54,10 +55,18 @@ int main(void) {
     printf("mapped\n");
     fflush(stdout);
 
-    // The window the subscriber gets: the test asks for `view.props` while
-    // the title is still the first one, so the event it later reads cannot
-    // be a replay of the announcement.
-    sleep(1);
+    // The test's cue, not a fixed sleep. It subscribes to `view.props` and
+    // only then writes "retitle" to this client's stdin, so the change
+    // cannot go out before anything is listening for it: the one-second
+    // sleep this replaces raced that subscribe on any machine slow enough
+    // to spend a second reading view.query, and the event was then lost
+    // rather than late. EOF means the test has gone, which is nobody left
+    // to tell.
+    char cue[64];
+    if (fgets(cue, sizeof cue, stdin) == NULL) {
+        XCloseDisplay(d);
+        return 0;
+    }
 
     // Both spellings of the same fact. `WM_NAME` is what XStoreName writes;
     // `_NET_WM_NAME` is what a GTK or Qt client writes alongside it, and a
