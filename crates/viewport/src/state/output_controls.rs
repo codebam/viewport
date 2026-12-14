@@ -471,6 +471,13 @@ impl ViewportState {
         // Nothing can be seen to fade on a screen that is off.
         if blanked {
             self.drop_fade_frames();
+            // The same stranded fate for a queued portal screenshot: its
+            // serving pass skips blanked outputs (`service_screencopy`
+            // returns before it), and a blank can outlast the deadline the
+            // queue keeps, so it would sit here until the tick reaps it
+            // through `output_powered` — exactly the wait the fade drop above
+            // already refuses. Answer it now instead.
+            self.drop_all_pending_screenshots();
         }
     }
 }
@@ -630,8 +637,11 @@ mod output_control_tests {
         );
         assert!(
             body.contains("if blanked {"),
-            "and only while the screens are off: a wake keeps whatever fade was \
-             interrupted"
+            "and only while the screens are off: a wake keeps whatever fade was interrupted"
+        );
+        assert!(
+            body.contains("drop_all_pending_screenshots()"),
+            "the blank path must also answer queued portal screenshots now: their serving pass skips blanked outputs, so left queued they sit until the tick reaps them through output_powered"
         );
     }
 
