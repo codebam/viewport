@@ -16,10 +16,10 @@ FROM ${ARCH_BASE}
 # the image so a rebuild does not re-download them every time. makepkg
 # --syncdeps installs anything still missing on top.
 RUN pacman -Syu --noconfirm --disable-sandbox --needed \
-      base-devel git rust cargo pkgconf clang \
-      wayland wayland-protocols libxkbcommon pixman libdrm libinput seatd \
+      base-devel git rust pkgconf clang \
+      wayland wayland-protocols libxkbcommon libdrm libinput seatd \
       systemd-libs mesa libglvnd vulkan-icd-loader vulkan-headers \
-      wpewebkit glib2 json-glib libxcb xcb-util-wm pipewire shared-mime-info \
+      wpewebkit glib2 libxcb pipewire shared-mime-info \
  && pacman -Scc --noconfirm
 
 # makepkg refuses to run as root, and normally the answer is an unprivileged
