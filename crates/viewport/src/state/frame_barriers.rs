@@ -455,7 +455,11 @@ impl ViewportState {
         // a core.
         //
         // Still re-armed below, so it takes over within two frames if the
-        // chain really does stop.
+        // chain really does stop — but only while the quiet stretch has not
+        // elapsed, and past it only while a walk still finds a surface
+        // asking. A vblank that is doing the work is not a reason to keep a
+        // second clock running after the last barrier client has gone; see
+        // `settle_barrier_tick`.
         //
         // Asked once per screen rather than once for the device. It used to be
         // one stamp — "has *anything* flipped lately" — and the release it
@@ -535,9 +539,38 @@ impl ViewportState {
                     log.barrier_ticks_starved += 1;
                 }
             }
-            self.arm_barrier_tick();
+            // Deferred is not the same as exempt. This round released nothing
+            // of its own, but it is still a round of the clock, and the quiet
+            // stretch is what stops the clock. Returning from here armed the
+            // timer for ever: with no outputs at all every round lands in this
+            // branch, and so does every round on a desk whose screens are all
+            // flipping — including after the last fifo client has exited, when
+            // nothing is outstanding and the wakeups buy nothing. See
+            // `settle_barrier_tick`.
+            self.settle_barrier_tick(released);
             return;
         }
+        self.settle_barrier_tick(released);
+    }
+
+    /// Stamp the quiet stretch and decide whether the barrier clock runs on.
+    ///
+    /// Both endings of [`Self::release_barriers`] land here — the round that
+    /// walked a screen, and the round that deferred to every screen's own
+    /// vblank. The second used to re-arm straight from its early exit and so
+    /// never reached the stop condition at all: a desk with no outputs (every
+    /// round `walked == 0`) or one whose screens are all flipping woke the
+    /// loop at the refresh rate for the life of the session, releasing
+    /// nothing, and — because the empty stretch below is also where the
+    /// monotonic flag is given back — never letting `barrier_ever_armed` go
+    /// either.
+    ///
+    /// Nothing is stranded by stopping from the deferred branch as well,
+    /// because the clock only stops when a full walk finds no surface asking:
+    /// a blocked fifo commit, or any surface that has ever used commit
+    /// timing, keeps `barriers_outstanding` answering yes, and a screen that
+    /// later stops flipping is then simply walked by the round that follows.
+    fn settle_barrier_tick(&mut self, released: bool) {
         // Only when something was let go. Releasing a barrier applies the
         // commit it was blocking, and an applied commit is damage, and damage
         // is what asks for a frame — so the frame arrives without being
@@ -582,11 +615,21 @@ impl ViewportState {
         // asking any more — the clock stops and the next commit re-arms
         // it by walking again. A client between commits whose state still
         // asks is found by that walk, so nothing still waiting is stranded.
+        //
+        // Finding one starts the stretch over rather than leaving it elapsed.
+        // This is the round that paid for the walk, and leaving the stamp
+        // where it is would clear the flag and walk again on every round
+        // from here on: a desk whose screens are doing the releasing (so this
+        // tick's own `released` is never set) would pay the whole
+        // surface-tree walk once per refresh for as long as one fifo client
+        // kept its state, which is most of what the flag exists to avoid.
+        // One walk a second answers the same question.
         if !quiet_done {
             self.arm_barrier_tick();
         } else {
             self.barrier_ever_armed.set(false);
             if self.barriers_outstanding() {
+                self.barrier_quiet_since = Some(std::time::Instant::now());
                 self.arm_barrier_tick();
             }
         }
@@ -1025,6 +1068,18 @@ mod barrier_walk_tests {
         }
     }
 
+    /// The text of one method, from its signature to the closing brace at
+    /// impl indent. The neighboring tests slice to the next `pub fn`; this
+    /// one needs the private helper too, so it cuts at the brace instead.
+    fn method<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} in the source"));
+        let rest = &source[start..];
+        let end = rest.find("\n    }").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
     /// The quiet stretch is a second of wall time, however fast the fastest
     /// output is.
     ///
@@ -1040,25 +1095,30 @@ mod barrier_walk_tests {
     fn the_barrier_quiet_stretch_is_elapsed_time_not_ticks() {
         let barriers = include_str!("frame_barriers.rs");
         let barriers = barriers.split("#[cfg(test)]").next().unwrap_or(barriers);
-        let tick = barriers
-            .find("pub(super) fn release_barriers")
-            .expect("release_barriers in the source");
-        let tick = &barriers[tick..];
+        let tick = method(barriers, "pub(super) fn release_barriers");
+        let settle = method(barriers, "fn settle_barrier_tick");
 
+        // Both endings of the tick — the round that walked a screen and the
+        // one that deferred to every vblank — decide whether to re-arm here,
+        // so a round cannot skip the stretch by returning early.
         assert!(
-            tick.contains("self.barrier_quiet_since"),
+            tick.contains("self.settle_barrier_tick("),
+            "the tick must decide whether to re-arm through settle_barrier_tick"
+        );
+        assert!(
+            settle.contains("self.barrier_quiet_since"),
             "the quiet stretch must be stamped with an instant"
         );
         assert!(
-            tick.contains("since.elapsed() >= Self::QUIET"),
+            settle.contains("since.elapsed() >= Self::QUIET"),
             "the stretch must be judged by elapsed wall time"
         );
         assert!(
-            !tick.contains("barrier_quiet.saturating_add"),
+            !settle.contains("barrier_quiet.saturating_add"),
             "the quiet stretch must not be counted in ticks"
         );
         assert!(
-            !tick.contains("self.barrier_quiet < Self::QUIET"),
+            !settle.contains("self.barrier_quiet < Self::QUIET"),
             "the stop decision must not compare a tick count"
         );
 
@@ -1066,6 +1126,42 @@ mod barrier_walk_tests {
         assert!(
             config.contains("const QUIET: std::time::Duration"),
             "QUIET must be a duration, not a number of ticks"
+        );
+    }
+
+    /// A round that deferred to every screen's own vblank is still a round of
+    /// the clock, and it has to reach the stop condition the other ending
+    /// uses.
+    ///
+    /// The `walked == 0` branch is taken by every round on a desk with no
+    /// outputs at all, and by every round on one whose screens are all
+    /// flipping — a fifo or commit-timing client painting flat out, and
+    /// equally the same desk after the last such client has exited. Re-arming
+    /// from inside that branch, as it used to, is a timer that wakes the loop
+    /// at the refresh rate for the life of the session and releases nothing;
+    /// `barrier_ever_armed` was never given back there either, so
+    /// `barriers_outstanding` kept answering yes without walking.
+    #[test]
+    fn the_deferred_round_reaches_the_stop_condition() {
+        let barriers = include_str!("frame_barriers.rs");
+        let barriers = barriers.split("#[cfg(test)]").next().unwrap_or(barriers);
+        let tick = method(barriers, "pub(super) fn release_barriers");
+        let at = tick
+            .find("if walked == 0 {")
+            .expect("the walked == 0 branch in release_barriers");
+        let branch = &tick[at + "if walked == 0 {".len()..];
+        // The branch body is indented one level deeper than the `if`, so its
+        // closing brace is the first one at the `if`'s own indent.
+        let end = branch.find("\n        }").unwrap_or(branch.len());
+        let branch = &branch[..end];
+
+        assert!(
+            branch.contains("settle_barrier_tick("),
+            "the deferred round must decide whether to re-arm through settle_barrier_tick"
+        );
+        assert!(
+            !branch.contains("self.arm_barrier_tick()"),
+            "the deferred round must not re-arm unconditionally"
         );
     }
 }
