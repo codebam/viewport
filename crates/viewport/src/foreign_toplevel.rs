@@ -25,6 +25,7 @@ use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::{
     zwlr_foreign_toplevel_handle_v1::{self, State as HandleState, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::{
     backend::ClientId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
@@ -144,6 +145,27 @@ impl ForeignToplevelState {
     ) where
         D: Dispatch<ZwlrForeignToplevelHandleV1, HandleData> + 'static,
     {
+        self.prune();
+        self.add_unpruned::<D>(dh, id, title, app_id, state, outputs, parent);
+    }
+
+    /// [`ForeignToplevelState::add`] without the [`ForeignToplevelState::prune`]
+    /// at the front: the pass that prunes has just done so, and a second scan
+    /// of every manager and handle per window is the same work the hoist
+    /// exists to avoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_unpruned<D>(
+        &mut self,
+        dh: &DisplayHandle,
+        id: u32,
+        title: &str,
+        app_id: &str,
+        state: (bool, bool, bool, bool),
+        outputs: Vec<Output>,
+        parent: Option<u32>,
+    ) where
+        D: Dispatch<ZwlrForeignToplevelHandleV1, HandleData> + 'static,
+    {
         let (activated, maximized, minimized, fullscreen) = state;
         let toplevel = Toplevel {
             title: title.to_owned(),
@@ -153,9 +175,12 @@ impl ForeignToplevelState {
             minimized,
             fullscreen,
             outputs,
-            parent,
+            // A window named as its own parent — an X11 `transient_for`
+            // pointing at itself — has no parent to name: the `parent` event
+            // would carry the window's own handle, and a taskbar grouping
+            // dialogs under their program draws the window under itself.
+            parent: parent.filter(|&candidate| candidate != id),
         };
-        self.prune();
         let previous = self.toplevels.insert(id, toplevel.clone());
         self.handles.entry(id).or_default();
 
@@ -213,6 +238,12 @@ impl ForeignToplevelState {
     /// Its title or app id changed.
     pub fn update(&mut self, id: u32, title: &str, app_id: &str) {
         self.prune();
+        self.update_unpruned(id, title, app_id);
+    }
+
+    /// [`ForeignToplevelState::update`] without the prune: for a pass that
+    /// prunes once for the lot. See [`ForeignToplevelState::add_unpruned`].
+    pub fn update_unpruned(&mut self, id: u32, title: &str, app_id: &str) {
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -239,6 +270,19 @@ impl ForeignToplevelState {
         fullscreen: bool,
     ) {
         self.prune();
+        self.set_state_unpruned(id, activated, maximized, minimized, fullscreen);
+    }
+
+    /// [`ForeignToplevelState::set_state`] without the prune: for a pass that
+    /// prunes once for the lot. See [`ForeignToplevelState::add_unpruned`].
+    pub fn set_state_unpruned(
+        &mut self,
+        id: u32,
+        activated: bool,
+        maximized: bool,
+        minimized: bool,
+        fullscreen: bool,
+    ) {
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -271,6 +315,15 @@ impl ForeignToplevelState {
     /// dialog as a separate application until it closes.
     pub fn set_parent(&mut self, id: u32, parent: Option<u32>) {
         self.prune();
+        self.set_parent_unpruned(id, parent);
+    }
+
+    /// [`ForeignToplevelState::set_parent`] without the prune: for a pass that
+    /// prunes once for the lot. See [`ForeignToplevelState::add_unpruned`].
+    pub fn set_parent_unpruned(&mut self, id: u32, parent: Option<u32>) {
+        // A window named as its own parent has no parent to name: the
+        // `parent` event would carry its own handle.
+        let parent = parent.filter(|&candidate| candidate != id);
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -292,6 +345,12 @@ impl ForeignToplevelState {
     /// the window in its list for ever, and clicking it does nothing.
     pub fn remove(&mut self, id: u32) {
         self.prune();
+        self.remove_unpruned(id);
+    }
+
+    /// [`ForeignToplevelState::remove`] without the prune: for a pass that
+    /// prunes once for the lot. See [`ForeignToplevelState::add_unpruned`].
+    pub fn remove_unpruned(&mut self, id: u32) {
         self.toplevels.remove(&id);
         for entry in self.handles.remove(&id).into_iter().flatten() {
             entry.resource.closed();
@@ -328,6 +387,12 @@ impl ForeignToplevelState {
     /// this keeps that true as the shell re-layouts.
     pub fn set_outputs(&mut self, id: u32, outputs: Vec<Output>) {
         self.prune();
+        self.set_outputs_unpruned(id, outputs);
+    }
+
+    /// [`ForeignToplevelState::set_outputs`] without the prune: for a pass that
+    /// prunes once for the lot. See [`ForeignToplevelState::add_unpruned`].
+    pub fn set_outputs_unpruned(&mut self, id: u32, outputs: Vec<Output>) {
         let Some(toplevel) = self.toplevels.get_mut(&id) else {
             return;
         };
@@ -346,12 +411,106 @@ impl ForeignToplevelState {
         }
     }
 
+    /// Which outputs every window is on now, in one prune-priced pass.
+    ///
+    /// The full half of a layout change: every window re-asked. Pruning once
+    /// here instead of inside each [`ForeignToplevelState::set_outputs`]
+    /// turns a pass that is in windows-times-handles into one that is in
+    /// handles, plus the windows that actually changed.
+    pub fn sync_outputs(&mut self, outputs: Vec<(u32, Vec<Output>)>) {
+        self.prune();
+        for (id, outputs) in outputs {
+            self.set_outputs_unpruned(id, outputs);
+        }
+    }
+
+    /// One handle's outputs, re-told to a client that just bound the output.
+    ///
+    /// A client that binds its `wl_output` after the handle was published got
+    /// no `output_enter` at publication — `client_outputs` was empty then —
+    /// and is told `output_leave` later with no enter to balance it, which the
+    /// protocol does not allow and a per-monitor taskbar reads as "not on
+    /// this screen at all". Re-announcing the stored list to the new binding
+    /// is the usual case: [`OutputHandler::output_bound`]
+    /// (`ViewportState`'s) is what calls this, for the one client, one output.
+    pub fn announce_outputs_for(&self, output: &Output, wl_output: &WlOutput) {
+        let Some(client) = wl_output.client() else {
+            return;
+        };
+        for (id, toplevel) in &self.toplevels {
+            if !toplevel.outputs.contains(output) {
+                continue;
+            }
+            for entry in self.handles.get(id).into_iter().flatten() {
+                if entry.resource.client().as_ref() == Some(&client) {
+                    entry.resource.output_enter(wl_output);
+                    entry.resource.done();
+                }
+            }
+        }
+    }
+
+    /// Drop an output nobody has any more from every stored list.
+    ///
+    /// `output_removed` runs while the unplugged monitor's global is already
+    /// coming down, so notifying here would race that teardown; what a
+    /// late-binding manager needs is for the dead monitor to be gone from
+    /// the stored list it is announced with, and for the `Output` not to be
+    /// retained past its unplug by this state alone. The wire-level
+    /// `output_leave` for clients already watching is
+    /// `ViewportState::sync_foreign_outputs` arriving from the
+    /// `output.layout` notification that every unplug also sends. Views the
+    /// shell has not placed (or has put away) are skipped by that sync, so
+    /// this is the only thing that clears them.
+    pub fn output_gone(&mut self, output: &Output) {
+        for toplevel in self.toplevels.values_mut() {
+            toplevel.outputs.retain(|kept| kept != output);
+        }
+    }
+
+    /// The stored `Output` a head name stands for, if any window is on it.
+    ///
+    /// The foreign list is named by windows, not heads, so an output removal
+    /// arrives by name and this is the lookup that joins the two. The
+    /// `Output` is cloned out because the list is about to be edited.
+    pub fn toplevel_outputs_by_name(&self, name: &str) -> Option<Output> {
+        self.toplevels
+            .values()
+            .flat_map(|toplevel| toplevel.outputs.iter())
+            .find(|output| output.name() == name)
+            .cloned()
+    }
+
+    /// Whether this handle still takes requests.
+    ///
+    /// After `stop` the manager's handles are forgotten (`forget_manager`),
+    /// and after a `destroy` the handle itself is removed (`destroyed`) —
+    /// and both resources stay alive until the client lets go of them, so
+    /// `is_alive` alone cannot tell this apart from a live handle. A request
+    /// on either is not a request the protocol allows, and acting on it
+    /// would let a manager that has been told `finished` still raise and
+    /// close windows.
+    fn accepts_requests(&self, id: u32, handle: &ZwlrForeignToplevelHandleV1) -> bool {
+        self.handles
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .any(|entry| entry.resource == *handle && entry.manager.is_alive())
+    }
+
     /// Forget what no handle can be written to any more.
     ///
     /// A handle whose client destroyed it, and every handle of a manager that
     /// is gone: keeping those leaks a handle per window per taskbar restart,
     /// and writing to them after `finished` is a protocol error.
-    fn prune(&mut self) {
+    ///
+    /// Once per pass, not once per view: [`ForeignToplevelState::sync_outputs`]
+    /// over every window, and the early-return checks in the per-view
+    /// mutators (`update_unpruned` and friends) are what allow the pass to
+    /// skip the windows nothing changed for. A full output sync is then one
+    /// scan of the managers and handles, plus one scan of the handles of each
+    /// window that actually changed — not the product of the two.
+    pub fn prune(&mut self) {
         self.managers.retain(|manager| manager.is_alive());
         let managers = &self.managers;
         self.handles.retain(|_, entries| {
@@ -635,6 +794,14 @@ where
             );
             return;
         }
+        // `stop` has finished the manager and a `destroy` has closed the
+        // handle; both resources are still alive, and neither may act.
+        let known = state
+            .foreign_toplevel_state()
+            .accepts_requests(data.id, _handle);
+        if !known {
+            return;
+        }
         match request {
             zwlr_foreign_toplevel_handle_v1::Request::Activate { .. } => {
                 state.activate_toplevel(data.id)
@@ -706,6 +873,7 @@ mod tests {
 
     use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
     use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
     use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
     use smithay::reexports::wayland_server::{Client, Display};
     use smithay::utils::Transform;
@@ -783,9 +951,13 @@ mod tests {
 
     /// The client half: one connection that binds the manager and records what
     /// arrives on the handles the compositor makes for it.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct TestClient {
         globals: HashMap<String, (u32, u32)>,
+        /// Every `wl_output` global, in announcement order, so a test can
+        /// bind a second one by name. `globals` above is keyed by interface
+        /// and holds only the last.
+        output_globals: Vec<(u32, u32)>,
         /// The manager that made each handle, with what that handle was told.
         toplevels: Vec<(ObjectId, ObjectId, HandleLog)>,
         proxies: HashMap<ObjectId, ClientHandle>,
@@ -796,6 +968,24 @@ mod tests {
         /// event that announced it.
         registry: Option<wl_registry::WlRegistry>,
         finished: usize,
+        /// Whether a `wl_output` global is bound on sight. The late-bind
+        /// test turns this off so publication happens with no output bound.
+        bind_outputs: bool,
+    }
+
+    impl Default for TestClient {
+        fn default() -> Self {
+            Self {
+                globals: HashMap::new(),
+                output_globals: Vec::new(),
+                toplevels: Vec::new(),
+                proxies: HashMap::new(),
+                outputs: Vec::new(),
+                registry: None,
+                finished: 0,
+                bind_outputs: true,
+            }
+        }
     }
 
     impl TestClient {
@@ -828,10 +1018,13 @@ mod tests {
                     // The outputs half of the handle is measured in `wl_output`
                     // objects: `client_outputs` is empty for a client that
                     // never bound one, and then a move sends nothing at all.
-                    let registry = state.registry.as_ref().expect("bound registry");
-                    state
-                        .outputs
-                        .push(registry.bind(name, version.min(4), queue, ()));
+                    state.output_globals.push((name, version));
+                    if state.bind_outputs {
+                        let registry = state.registry.as_ref().expect("bound registry");
+                        state
+                            .outputs
+                            .push(registry.bind(name, version.min(4), queue, ()));
+                    }
                 }
                 state.globals.insert(interface, (name, version));
             }
@@ -946,7 +1139,11 @@ mod tests {
         fn commit(&mut self, _surface: &WlSurface) {}
     }
 
-    impl OutputHandler for TestCompositor {}
+    impl OutputHandler for TestCompositor {
+        fn output_bound(&mut self, output: Output, wl_output: ServerWlOutput) {
+            self.foreign.announce_outputs_for(&output, &wl_output);
+        }
+    }
 
     impl ForeignToplevelHandler for TestCompositor {
         fn foreign_toplevel_state(&mut self) -> &mut ForeignToplevelState {
@@ -1019,6 +1216,16 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::build(true)
+        }
+
+        /// A harness whose client has not bound any `wl_output`, so a
+        /// publication sends no `output_enter` — the late-bind ordering.
+        fn purge_outputs() -> Self {
+            Self::build(false)
+        }
+
+        fn build(bind_outputs: bool) -> Self {
             let display = Display::<TestCompositor>::new().expect("display");
             let mut dh = display.handle();
             let compositor = CompositorState::new::<TestCompositor>(&dh);
@@ -1063,6 +1270,9 @@ mod tests {
                 outputs,
             };
             harness.client.registry = Some(registry);
+            if !bind_outputs {
+                harness.client.bind_outputs = false;
+            }
             harness.pump();
             harness
         }
@@ -1186,6 +1396,30 @@ mod tests {
                 .find(|(_, _, log)| log.title == title)
                 .map(|(_, _, log)| log)
                 .expect("a handle with that title")
+        }
+
+        /// A second `wl_output` for one of the harness outputs, bound
+        /// through the real registry path — the client asks again after its
+        /// foreign handles already exist, which is the late-bind ordering.
+        /// Smithay's `output_bound` fires during the dispatch, exactly as
+        /// in production. Returns the client-side object id the events
+        /// will name. `at` is the index into the `wl_output` globals in
+        /// announcement order; `HashMap` iteration is unordered, so the
+        /// caller picks by the returned id's own identity instead.
+        fn bind_output_late(&mut self, name: u32) -> ObjectId {
+            let qh = self.queue.handle();
+            let proxy = self
+                .registry
+                .bind::<client_output::WlOutput, (), TestClient>(name, 4, &qh, ());
+            let id = proxy.id();
+            self.pump();
+            id
+        }
+
+        /// The registry name of the `n`th `wl_output` global the client
+        /// saw, in the order they arrived (`globals` keeps every entry).
+        fn output_global(&self, n: usize) -> u32 {
+            self.client.output_globals[n].0
         }
     }
 
@@ -1729,5 +1963,295 @@ mod tests {
         assert_eq!(h.state.closed, vec![1]);
         // Activation names a seat, which this test does not have.
         assert!(h.state.activated.is_empty());
+    }
+
+    #[test]
+    fn re_announcing_a_window_refreshes_outputs_and_parent() {
+        // The same view id announced again — what a remap looks like — must
+        // refresh the handle in place rather than publish a second one, and
+        // it must carry the whole of what changed: outputs, parent and
+        // state, or a taskbar keeps the old screen and the old grouping.
+        let mut h = Harness::new();
+        h.bind_manager();
+        let (first, second) = (h.outputs[0].clone(), h.outputs[1].clone());
+        h.add_on(
+            1,
+            "Editor",
+            "editor",
+            (true, false, false, false),
+            vec![first.clone()],
+        );
+        h.add(2, "Save", "editor", (false, false, false, false));
+        let entered = h.log_for("Editor").entered.clone();
+        assert_eq!(entered.len(), 1);
+        let first_id = entered[0].clone();
+        assert_eq!(h.log_for("Save").parent_events, 0);
+        let done = (
+            h.log_for("Editor").done_events,
+            h.log_for("Save").done_events,
+        );
+
+        // Second announcement of window 1, now on the second screen and
+        // fullscreen; window 2 re-announced with its parent named.
+        h.add_on(
+            1,
+            "Editor",
+            "editor",
+            (true, false, false, true),
+            vec![second.clone()],
+        );
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+
+        assert_eq!(h.client.toplevels.len(), 2, "still one handle per window");
+        let editor_log = h.log_for("Editor");
+        assert_eq!(editor_log.left, vec![first_id.clone()]);
+        assert_eq!(editor_log.entered.len(), 2);
+        assert_eq!(
+            editor_log.states,
+            vec![
+                HandleState::Activated as u32,
+                HandleState::Fullscreen as u32
+            ]
+        );
+        assert_eq!(editor_log.done_events, done.0 + 1);
+        let save_log = h.log_for("Save");
+        assert_eq!(save_log.parent, Some(h.handle_for("Editor")));
+        assert_eq!(save_log.parent_events, 1);
+        assert!(
+            save_log.done_events > done.1,
+            "the parent arrived under a done"
+        );
+        assert_eq!(h.state.foreign.toplevels[&1].outputs, vec![second]);
+        assert!(h.state.foreign.toplevels[&1].fullscreen);
+        assert_eq!(h.state.foreign.toplevels[&2].parent, Some(1));
+    }
+
+    #[test]
+    fn two_managers_at_different_versions_each_get_their_own_desktop() {
+        // v3 and v2 bound side by side: the v3 manager is told the parent,
+        // the v2 manager is told everything else and nothing about a
+        // parent, and a request on either still acts.
+        let mut h = Harness::new();
+        h.bind_manager_up_to(2);
+        h.bind_manager();
+        h.add(1, "Editor", "editor", (false, false, false, false));
+        h.add_parented(2, "Save", "editor", (false, false, false, false), Some(1));
+
+        assert_eq!(
+            h.client.toplevels.len(),
+            4,
+            "one handle per manager per window"
+        );
+        let saves: Vec<&HandleLog> = h.logs().filter(|log| log.title == "Save").collect();
+        assert_eq!(saves.len(), 2);
+        let winners: Vec<&HandleLog> = saves
+            .iter()
+            .copied()
+            .filter(|log| log.parent_events > 0)
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "only the version 3 manager names a parent"
+        );
+        assert!(saves.iter().any(|log| log.parent_events == 0));
+        // The parent is named by the handle that manager made for the
+        // window — one of the two Editor handles on this connection.
+        let editor_handles: Vec<ObjectId> = h
+            .client
+            .toplevels
+            .iter()
+            .filter(|(_, _, log)| log.title == "Editor")
+            .map(|(_, handle, _)| handle.clone())
+            .collect();
+        assert!(
+            winners[0]
+                .parent
+                .as_ref()
+                .is_some_and(|parent| editor_handles.contains(parent)),
+            "the v3 manager names its own Editor handle"
+        );
+
+        h.state.foreign.set_parent(2, None);
+        h.pump();
+        assert_eq!(
+            h.client
+                .toplevels
+                .iter()
+                .filter(|(_, _, log)| log.title == "Save" && log.parent_events > 1)
+                .count(),
+            1,
+            "the cleared parent reaches the v3 manager only"
+        );
+    }
+
+    #[test]
+    fn a_late_wl_output_bind_gets_its_output_enter() {
+        // Publication happened while the client had no `wl_output` for the
+        // screen at all (`client_outputs` empty), so no `output_enter`
+        // could be sent. Binding one afterwards must re-announce the stored
+        // outputs for that binding — before the fix the window later got a
+        // bare `output_leave` with no enter behind it.
+        let mut h = Harness::purge_outputs();
+        let (first, second) = (h.outputs[0].clone(), h.outputs[1].clone());
+        h.bind_manager();
+        h.add_on(
+            1,
+            "One",
+            "a",
+            (true, false, false, false),
+            vec![first.clone()],
+        );
+        assert!(
+            h.log().entered.is_empty(),
+            "no wl_output bound yet, so no enter could be sent"
+        );
+
+        let late = h.bind_output_late(h.output_global(0));
+        assert_eq!(
+            h.log().entered,
+            vec![late.clone()],
+            "the late bind is announced"
+        );
+
+        h.state.foreign.set_outputs(1, vec![second.clone()]);
+        h.pump();
+        assert_eq!(h.log().left, vec![late], "and the leave matches an enter");
+    }
+
+    #[test]
+    fn requests_after_the_manager_finished_are_ignored() {
+        // `stop` sends `finished` and the handles are forgotten here, but
+        // the resources stay alive until the client destroys them. A
+        // request sent in that window must not act: the manager has been
+        // told it is over.
+        let mut h = Harness::new();
+        let manager = h.bind_manager();
+        h.add(1, "One", "a", (false, false, false, false));
+        let proxy = h.client.proxies[&h.client.toplevels[0].1].clone();
+
+        manager.stop();
+        h.pump();
+        assert_eq!(h.client.finished, 1);
+
+        proxy.set_fullscreen(None);
+        proxy.close();
+        h.pump();
+        assert!(
+            h.state.fullscreen.is_empty(),
+            "a finished manager cannot fullscreen"
+        );
+        assert!(h.state.closed.is_empty(), "nor close");
+        assert!(h.state.maximized.is_empty() && h.state.minimized.is_empty());
+    }
+
+    #[test]
+    fn requests_after_a_handle_is_destroyed_are_ignored() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(1, "One", "a", (false, false, false, false));
+        let proxy = h.client.proxies[&h.client.toplevels[0].1].clone();
+
+        proxy.destroy();
+        h.pump();
+        assert!(
+            h.state
+                .foreign
+                .handles
+                .get(&1)
+                .is_none_or(|handles| handles.is_empty()),
+            "the destroyed handle is forgotten"
+        );
+        proxy.set_maximized();
+        h.pump();
+        assert!(
+            h.state.maximized.is_empty(),
+            "a destroyed handle cannot act"
+        );
+    }
+
+    #[test]
+    fn a_window_named_as_its_own_parent_has_no_parent() {
+        // An X11 `transient_for` naming itself (or a dialog re-announced
+        // with its own id) must not publish `parent` equal to the window's
+        // own handle.
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add_parented(1, "One", "a", (false, false, false, false), Some(1));
+        assert_eq!(h.log().parent_events, 0);
+        assert_eq!(h.state.foreign.toplevels[&1].parent, None);
+
+        h.add(2, "Two", "b", (false, false, false, false));
+        h.state.foreign.set_parent(2, Some(2));
+        h.pump();
+        let log = h.log_for("Two");
+        assert_ne!(log.parent, Some(h.handle_for("Two")));
+        assert_eq!(h.state.foreign.toplevels[&2].parent, None);
+    }
+
+    #[test]
+    fn a_removed_output_leaves_the_stored_outputs() {
+        // A window the shell has not placed is skipped by the output sync,
+        // so `output_gone` is the only thing that takes the dead monitor
+        // out of its stored list — a late-binding manager would otherwise
+        // be told the window sits on an unplugged screen.
+        let mut h = Harness::new();
+        let (first, second) = (h.outputs[0].clone(), h.outputs[1].clone());
+        h.add_on(
+            1,
+            "One",
+            "a",
+            (false, false, false, false),
+            vec![first.clone(), second.clone()],
+        );
+        let gone = h.state.foreign.toplevel_outputs_by_name("UNIT-1");
+        assert_eq!(gone, Some(first.clone()));
+        h.state.foreign.output_gone(&first);
+
+        assert_eq!(h.state.foreign.toplevels[&1].outputs, vec![second.clone()]);
+        assert_eq!(h.state.foreign.toplevel_outputs_by_name("UNIT-1"), None);
+
+        // A manager binding now is announced only what survived.
+        h.bind_manager();
+        assert_eq!(h.log().entered.len(), 1, "one screen, not the dead one too");
+    }
+
+    #[test]
+    fn sync_outputs_prunes_once_and_touches_every_window() {
+        // The hoist: one prune for the pass, and the windows that did not
+        // change send nothing, while the ones that did still move.
+        let mut h = Harness::new();
+        h.bind_manager();
+        let (first, second) = (h.outputs[0].clone(), h.outputs[1].clone());
+        h.add_on(
+            1,
+            "One",
+            "a",
+            (true, false, false, false),
+            vec![first.clone()],
+        );
+        h.add_on(
+            2,
+            "Two",
+            "b",
+            (false, false, false, false),
+            vec![second.clone()],
+        );
+        let (done_one, done_two) = (h.log_for("One").done_events, h.log_for("Two").done_events);
+        let entered_two = h.log_for("Two").entered.len();
+
+        h.state
+            .foreign
+            .sync_outputs(vec![(1, vec![first.clone()]), (2, vec![first.clone()])]);
+        h.pump();
+
+        assert_eq!(
+            h.log_for("One").done_events,
+            done_one,
+            "unchanged windows send nothing"
+        );
+        assert_eq!(h.log_for("Two").done_events, done_two + 1);
+        assert_eq!(h.log_for("Two").entered.len(), entered_two + 1);
+        assert_eq!(h.state.foreign.toplevels[&2].outputs, vec![first]);
     }
 }
