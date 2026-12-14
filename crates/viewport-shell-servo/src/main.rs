@@ -51,7 +51,8 @@
 // invisible. `crates/viewport/src/shell_backend.rs` is where that is decided.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -158,9 +159,20 @@ fn main() -> Result<()> {
         lines,
         waker: Waker(proxy),
         inspector: options.inspector,
+        pending: VecDeque::new(),
     }));
     event_loop.run_app(&mut app).context("the event loop")?;
-    Ok(())
+    // The loop has ended. Release the view before the process winds down so
+    // the `Rc<Shell>` delegate it holds does not keep the shell — and the
+    // view — alive past the session it was drawing.
+    app.shutdown();
+    // A shell that could not start exits with its error (status 1) rather
+    // than `Ok(())`: the compositor reads the status to tell a shell that
+    // came up and finished from one that never started at all.
+    match app {
+        App::Failed(error) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Why the event loop was woken.
@@ -193,18 +205,59 @@ struct PageState {
 }
 
 impl PageState {
-    /// Whether compositor events may be evaluated into the page.
+    /// Whether the document showing is on an origin the bridge may speak to.
     ///
     /// `None` — nothing heard yet — is the moment before the first load: the
-    /// URL the webview was built with already passed the policy, so events
-    /// waiting for the page are fine. Once a document exists it has to pass
-    /// the same policy, and the load event is what says the listener the
-    /// events are dispatched to exists.
-    fn events_allowed(&self) -> bool {
+    /// URL the webview was built with already passed the policy, so messages
+    /// from it are fine.
+    fn origin_allowed(&self) -> bool {
         match self.url.as_deref() {
-            Some(url) => viewport_ipc::js::shell_url_allowed(url) && self.loaded,
+            Some(url) => viewport_ipc::js::shell_url_allowed(url),
             None => true,
         }
+    }
+
+    /// Whether compositor events may be evaluated into the page right now.
+    ///
+    /// Two facts and their conjunction, the same gate the chromium and CEF
+    /// backends keep: the document has loaded — the listener the events are
+    /// dispatched to exists only then — and the URL it is on passes the
+    /// origin policy, so a document that navigated away is not handed the
+    /// desktop's clipboard, notifications or session state.
+    fn events_allowed(&self) -> bool {
+        self.loaded && self.origin_allowed()
+    }
+
+    /// Fold a main-frame URL change in.
+    ///
+    /// Only the URL moves; `loaded` belongs to the load status. Clearing
+    /// `loaded` here wedged the page on every same-document navigation: a
+    /// `#fragment` change and `history.pushState` both arrive through
+    /// `notify_url_changed` (they are history changes), neither reports a
+    /// load status, and `LoadStatus::Complete` never re-fires for one — so
+    /// `loaded` stayed false and every event was refused for the rest of the
+    /// session. A real cross-document navigation reports `LoadStatus::Started`
+    /// before `Complete`, which is what closes the gate while the new
+    /// document loads; an origin that left the policy is refused by
+    /// `origin_allowed` at once, whatever the load state.
+    fn note_url(&mut self, url: &str) {
+        self.url = Some(url.to_owned());
+    }
+
+    /// Fold a load status change in: only `Complete` opens the event path.
+    fn note_load_status(&mut self, complete: bool) {
+        self.loaded = complete;
+    }
+
+    /// The compositor's `shell.reload` has been passed on to the engine.
+    ///
+    /// `WebView::reload` sets Servo's internal load status to `Started`
+    /// without notifying the delegate, so the status callback alone does not
+    /// close the gate at the moment a reload starts: until the replacement
+    /// document reports `Complete`, nothing may be evaluated into the one
+    /// being thrown away.
+    fn note_reload(&mut self) {
+        self.loaded = false;
     }
 }
 
@@ -231,11 +284,70 @@ struct Starting {
     lines: Receiver<Line>,
     waker: Waker,
     inspector: bool,
+    /// Events that arrived while the shell had no window yet, in arrival
+    /// order. See [`take_available_lines`].
+    pending: VecDeque<String>,
+}
+
+impl Starting {
+    /// Take every line the compositor has sent so far without blocking.
+    ///
+    /// The socket reader is live before `resumed` has built the engine, and a
+    /// compositor can talk before there is a window — a layout, a reload, or
+    /// the end of the session. A closed socket means there is nothing left to
+    /// start a shell for; any event is *kept* for the page in arrival order.
+    /// What this replaces read one line with `try_recv` and threw it away when
+    /// it was an event: the event that woke the loop was the one event the
+    /// page never got, and the rest of the lines sat unread until something
+    /// else woke the loop — which for a `Line::Closed` never came.
+    ///
+    /// Returns `true` when the compositor closed the socket and the shell
+    /// should stop rather than start.
+    fn collect(&mut self) -> bool {
+        take_available_lines(&self.lines, &mut self.pending)
+    }
+}
+
+/// Take every line the compositor has sent so far without blocking, keeping
+/// event lines in `pending` in arrival order.
+///
+/// Returns `true` if a `Line::Closed` was among them: there is nothing left
+/// to start a shell for.
+fn take_available_lines(lines: &Receiver<Line>, pending: &mut VecDeque<String>) -> bool {
+    loop {
+        match lines.try_recv() {
+            Ok(Line::Closed) => return true,
+            Ok(Line::Event(json)) => pending.push_back(json),
+            Err(_) => return false,
+        }
+    }
 }
 
 enum App {
     Starting(Box<Starting>),
     Running(Rc<Shell>),
+    /// Starting the shell failed. The event loop has been asked to exit; this
+    /// is what `main` returns, so a shell that could not come up exits with an
+    /// error status instead of `Ok(())` — the compositor reads the status to
+    /// tell a shell that came up from one that never did.
+    Failed(anyhow::Error),
+}
+
+impl App {
+    /// Release the shell's view before the process winds down.
+    ///
+    /// The `WebView` holds an `Rc<Shell>` delegate and `Shell` holds the
+    /// `WebView`, so while both exist neither is ever dropped: dropping `App`
+    /// would drop one half of the cycle and the other half would keep the
+    /// engine, the window and its buffers alive for as long as the process
+    /// lasts. Clearing the slot drops the view — and with it its delegate
+    /// handle — while the `Rc<Shell>` in `App::Running` is still alive, so
+    /// the shell is released as well once the loop's handle goes.
+    fn shutdown(&mut self) {
+        if let App::Running(shell) = self {
+            shell.webview.borrow_mut().take();
+        }
+    }
 }
 
 /// The shell, once there is a window.
@@ -243,16 +355,31 @@ struct Shell {
     window: Window,
     servo: Servo,
     rendering_context: Rc<WindowRenderingContext>,
-    /// Set from `resumed`, and never unset while the process lives.
+    /// Set from `resumed`, and cleared by [`App::shutdown`] when the loop ends.
     webview: RefCell<Option<WebView>>,
     out: viewport_shell_bridge::Sender,
     lines: Receiver<Line>,
+    /// Compositor events that arrived before the page could take them, in
+    /// arrival order. Bounded in messages and bytes, shedding the oldest past
+    /// the bound and counting what it shed. See [`Shell::deliver`].
+    queue: RefCell<viewport_shell_bridge::EventQueue>,
+    /// Whether a drain pass is handing queued events to the page. See
+    /// [`drain_queue`].
+    drain: Drain,
+    /// A weak handle to this shell, for the callbacks the drain leaves behind.
+    ///
+    /// Weak rather than strong on purpose: the `WebView` already holds an
+    /// `Rc<Shell>` delegate, and a pending evaluate callback holding another
+    /// strong handle would be one more cycle [`App::shutdown`] would have to
+    /// break.
+    me: Weak<Shell>,
     /// The per-run secret every outbound message must carry.
     ///
-    /// The injected script embeds it, and `load_web_resource` refuses
-    /// anything addressed to the bridge host without it. A page cannot read
-    /// it out of the script's closure, so another local process — or a frame
-    /// whose script did not install the bridge — cannot forge a message.
+    /// The injected script embeds it in the `Accept` header of every request
+    /// to the bridge host, and `load_web_resource` refuses anything without
+    /// it. A page cannot read it out of the script's closure, so another local
+    /// process — or a frame whose script did not install the bridge — cannot
+    /// forge a message.
     bridge_token: String,
     /// Whether a tokenless bridge request has already been logged.
     warned_bad_token: Cell<bool>,
@@ -274,10 +401,28 @@ impl ApplicationHandler<Wake> for App {
         };
 
         match start(event_loop, starting) {
-            Ok(shell) => *self = App::Running(shell),
+            Ok(shell) => {
+                *self = App::Running(shell);
+                // The socket reader has been live since before `resumed`, and
+                // any wake its lines sent while the app was still `Starting`
+                // has already been answered (and could not be acted on). Run
+                // the queue once here so those lines — a layout, a reload, the
+                // end of the session — are not left sitting in the channel
+                // until something else happens to wake the loop.
+                if let App::Running(shell) = self {
+                    if !shell.drain_compositor() {
+                        tracing::info!("the compositor closed the socket; stopping");
+                        event_loop.exit();
+                    }
+                }
+            }
             Err(e) => {
                 tracing::error!("the shell could not start: {e:#}");
                 event_loop.exit();
+                // Kept, not dropped: `main` returns this as the process's
+                // error, so a shell that could not start exits non-zero
+                // instead of reporting a clean finish.
+                *self = App::Failed(e);
             }
         }
     }
@@ -287,18 +432,16 @@ impl ApplicationHandler<Wake> for App {
             // Arrived while the window was still coming up: the socket reader
             // is live before `resumed` has built the shell, and a compositor
             // that talks fast — or one that closes the socket because it is
-            // exiting — says its first word in exactly this window. Discarding
-            // the wake here meant the queued lines sat unread until the *next*
-            // compositor event, which for a `Line::Closed` never came: a
-            // servoshell-style hang where nothing ever exits.
+            // exiting — says its first word in exactly this window.
+            // `Starting::collect` keeps every event line for the page and
+            // reports a close; the old code read one line with `try_recv` and
+            // discarded it when it was an event, and discarded the wake with
+            // it — so the queued lines sat unread until the *next* compositor
+            // event, which for a `Line::Closed` never came.
             if let App::Starting(starting) = self {
-                if let Ok(line) = starting.lines.try_recv() {
-                    // The socket closed before the page existed: there is
-                    // nothing left to draw for, whatever the event was.
-                    if matches!(line, Line::Closed) {
-                        tracing::info!("the compositor closed the socket; stopping");
-                        event_loop.exit();
-                    }
+                if starting.collect() {
+                    tracing::info!("the compositor closed the socket; stopping");
+                    event_loop.exit();
                 }
             }
             return;
@@ -380,13 +523,26 @@ fn start(event_loop: &ActiveEventLoop, starting: &mut Starting) -> Result<Rc<She
     let user_content = Rc::new(UserContentManager::new(&servo));
     user_content.add_script(Rc::new(UserScript::new(bridge_script(&bridge_token), None)));
 
-    let shell = Rc::new(Shell {
+    // Everything the compositor said while the window was coming up is owed
+    // to the page: the events that arrived before `resumed` (kept by
+    // `Starting::collect`) wait in the same bounded queue as anything that
+    // arrives while the page loads, and the page's first
+    // `LoadStatus::Complete` hands them over in arrival order.
+    let mut queue = viewport_shell_bridge::EventQueue::with_default_limit();
+    for json in std::mem::take(&mut starting.pending) {
+        queue.push(json);
+    }
+
+    let shell = Rc::new_cyclic(|me| Shell {
         window,
         servo,
         rendering_context: rendering_context.clone(),
         webview: RefCell::new(None),
         out: starting.out.clone(),
         lines: std::mem::replace(&mut starting.lines, mpsc::channel().1),
+        queue: RefCell::new(queue),
+        drain: Drain::default(),
+        me: me.clone(),
         bridge_token,
         warned_bad_token: Cell::new(false),
         pointer: Cell::new(DevicePoint::new(0.0, 0.0)),
@@ -434,42 +590,69 @@ impl Shell {
                     };
                     if viewport_shell_bridge::is_reload(&json) {
                         tracing::info!("reloading the shell");
+                        // The document being thrown away is not one events go
+                        // to any more: close the gate before the reload starts
+                        // so nothing arriving while it loads is evaluated into
+                        // the old one. The reloaded page's own
+                        // `LoadStatus::Complete` opens it again.
+                        self.page.borrow_mut().note_reload();
                         webview.reload();
                         continue;
                     }
-                    // The origin and load check every other backend makes:
-                    // a page that navigated or redirected away from a
-                    // file:/loopback origin must not be handed the desktop's
-                    // clipboard, notifications or session state, and a
-                    // document still loading has no listener to receive them.
-                    // Dropped, not queued: the events the page missed while it
-                    // was somewhere else are the ones it has no use for, and
-                    // the next `config` on any change re-establishes the state
-                    // the page actually draws from.
-                    if !self.page.borrow().events_allowed() {
-                        static DROP_WARNED: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
-                        if !DROP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            tracing::warn!(
-                                "dropping a compositor event: the page is not a loaded \
-                                 file:/loopback shell; set {}=1 to allow a remote shell",
-                                viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
-                            );
-                        }
-                        continue;
-                    }
-                    // The same script every other backend evaluates, built by
-                    // the same function, so a message that reaches the page
-                    // here is the message that reaches it there.
-                    webview.evaluate_javascript(viewport_ipc::js::dispatch(&json), |result| {
-                        if let Err(e) = result {
-                            tracing::warn!("the page refused an event: {e:?}");
-                        }
-                    });
+                    self.deliver(&webview, json);
                 }
             }
         }
         true
+    }
+
+    /// Hand one compositor event to the page if it can take it, or queue it.
+    ///
+    /// A document that left the allowed shell origin is not handed events and
+    /// does not queue them behind itself: what it missed while it was
+    /// somewhere else is not state it has any use for, and the next `config`
+    /// on any change re-establishes what the page actually draws from (the
+    /// same decision the chromium and CEF gates make). A document that is
+    /// merely still loading — the first load, a reload — is owed the events
+    /// that arrive meanwhile: they wait in the bounded queue in arrival order
+    /// and are drained when the page reports `LoadStatus::Complete` (see
+    /// [`drain_queue`]). A loaded, allowed page takes the event directly —
+    /// unless older events are still queued, in which case this one joins the
+    /// back of the queue rather than overtaking them. What used to happen
+    /// here was every event being dropped on the floor whenever the page was
+    /// not ready yet, which is the whole startup window of the compositor.
+    fn deliver(&self, webview: &WebView, json: String) {
+        if !self.page.borrow().origin_allowed() {
+            static DROP_WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !DROP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "dropping a compositor event: the page is not a loaded \
+                     file:/loopback shell; set {}=1 to allow a remote shell",
+                    viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
+                );
+            }
+            return;
+        }
+        let mut queue = self.queue.borrow_mut();
+        if !self.page.borrow().loaded || !queue.is_empty() {
+            queue.push(json);
+            return;
+        }
+        drop(queue);
+        self.evaluate(webview, &json);
+    }
+
+    /// Evaluate one compositor event into the page, logging a refusal.
+    fn evaluate(&self, webview: &WebView, json: &str) {
+        // The same script every other backend evaluates, built by the same
+        // function, so a message that reaches the page here is the message
+        // that reaches it there.
+        webview.evaluate_javascript(viewport_ipc::js::dispatch(json), |result| {
+            if let Err(e) = result {
+                tracing::warn!("the page refused an event: {e:?}");
+            }
+        });
     }
 
     /// One winit event, as far as Servo is concerned.
@@ -526,30 +709,159 @@ impl Shell {
     }
 }
 
+/// Whether a drain pass is handing queued events to the page, and whether a
+/// load completed while it was.
+///
+/// A pass is a chain of asynchronous deliveries: `evaluate_javascript` answers
+/// after it returns, so between steps the pass exists only as a pending
+/// callback and nothing about the queue says one is running. A second
+/// `LoadStatus::Complete` in that window — a reload's — must not start a
+/// second pass: two passes interleave, each popping the next event, and the
+/// document is handed the queue out of order. Claiming the pass here makes it
+/// single-flight, and a completion the claim turned away is remembered in
+/// `again` for the pass's own ending to honour.
+#[derive(Default)]
+struct Drain {
+    /// A pass is between its first delivery and its ending.
+    active: Cell<bool>,
+    /// A load completed while `active` was set.
+    again: Cell<bool>,
+}
+
+impl Drain {
+    /// Claim the pass for a new drain, answering whether it was claimed.
+    fn claim(&self) -> bool {
+        if self.active.replace(true) {
+            self.again.set(true);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// End the pass, answering whether a turned-away completion is waiting for
+    /// a new one to start.
+    fn finish(&self) -> bool {
+        self.active.set(false);
+        self.again.replace(false)
+    }
+}
+
+/// Hand the page the events that queued while it could not take them.
+///
+/// One at a time, oldest first, and the next only once the page has answered
+/// for the one before: `evaluate_javascript` answers asynchronously, so
+/// draining the queue up front would hand over events that a document going
+/// away under a reload — or crashing — never received, with no way to tell
+/// which. A refused delivery puts its event back at the front and stops; the
+/// rest stay behind it in arrival order for the document that loads next.
+///
+/// Called when the page reports `LoadStatus::Complete` on an allowed origin:
+/// that is the one moment the document's listener exists and the event path
+/// is open again.
+fn drain_queue(shell: Rc<Shell>, webview: WebView) {
+    if !shell.drain.claim() {
+        // A pass is already in flight; the completion is remembered in
+        // `again` and the pass's own ending restarts against this document.
+        return;
+    }
+    drain_step(shell, webview);
+}
+
+/// One step of the claimed pass: hand over the oldest queued event, or end
+/// the pass if there is none left — or if the page is no longer one events go
+/// to, which leaves the queue in arrival order for the document that loads
+/// next.
+fn drain_step(shell: Rc<Shell>, webview: WebView) {
+    let next = if shell.page.borrow().events_allowed() {
+        shell.queue.borrow_mut().pop()
+    } else {
+        None
+    };
+    let Some(json) = next else {
+        if shell.drain.finish() {
+            // A load completed while this pass ran and the page is that
+            // document now: restart against it rather than leave the backlog
+            // queued behind it while live events are handed over directly.
+            drain_queue(shell, webview);
+        }
+        return;
+    };
+    let undelivered = json.clone();
+    let next_shell = shell.clone();
+    let next_webview = webview.clone();
+    webview.evaluate_javascript(viewport_ipc::js::dispatch(&json), move |result| {
+        match result {
+            Ok(_) => drain_step(next_shell, next_webview),
+            Err(error) => {
+                tracing::warn!("the page refused a queued event: {error:?}");
+                next_shell.queue.borrow_mut().requeue(undelivered);
+                if next_shell.drain.finish() {
+                    // A load completed during this pass and the document that
+                    // refused the event is gone. Restarting hands the
+                    // requeued event — it arrived first — to the document
+                    // that loaded, ahead of everything queued behind it.
+                    drain_queue(next_shell, next_webview);
+                }
+            }
+        }
+    });
+}
+
 impl WebViewDelegate for Shell {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         self.window.request_redraw();
     }
 
-    /// Where the document is now, and whether events may go into it.
+    /// Where the document is now.
     ///
     /// Every navigation — including the load of the URL the webview was built
-    /// with — arrives here. The origin is what `drain_compositor` checks
-    /// before it evaluates anything; without it this backend was the one
-    /// backend that handed queued events to whatever the page had become.
+    /// with — arrives here, and so does a same-document change: a `#fragment`
+    /// navigation and `history.pushState` are history changes, which is what
+    /// this callback is driven from. Only the URL is recorded; see
+    /// [`PageState::note_url`] for why the load state is not touched here.
     fn notify_url_changed(&self, _webview: WebView, url: Url) {
-        let mut page = self.page.borrow_mut();
-        page.url = Some(url.to_string());
-        // A new document at a new URL has not loaded yet, whatever the last
-        // one had done.
-        page.loaded = false;
+        self.page.borrow_mut().note_url(&url.to_string());
     }
 
     /// The load reaching `Complete` is the one thing that opens the event
-    /// path again, the same signal the chromium and CEF gates wait on.
-    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
-        let mut page = self.page.borrow_mut();
-        page.loaded = status == LoadStatus::Complete;
+    /// path again, the same signal the chromium and CEF gates wait on — and
+    /// the moment the events that queued while the page loaded are handed
+    /// over, in arrival order.
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        self.page
+            .borrow_mut()
+            .note_load_status(status == LoadStatus::Complete);
+        if status != LoadStatus::Complete {
+            return;
+        }
+        if !self.page.borrow().origin_allowed() {
+            // The document that finished loading is not the shell: whatever
+            // queued while it loaded is not its to receive, and keeping it
+            // would put the desktop's events in the next page's path out of
+            // order. Shed the queue the way the CDP gates do.
+            let mut queue = self.queue.borrow_mut();
+            let discarded = queue.len().saturating_add(queue.take_dropped());
+            queue.clear();
+            if discarded > 0 {
+                tracing::warn!(
+                    "dropping {discarded} queued compositor event(s): the shell left the allowed origin"
+                );
+            }
+            return;
+        }
+        // Said here rather than per drop: a busy desktop behind a page that
+        // never loads sheds hundreds of events a second, and each line would
+        // be the same line.
+        let dropped = self.queue.borrow_mut().take_dropped();
+        if dropped > 0 {
+            tracing::warn!(
+                "the page loaded after {dropped} queued compositor event(s) had been dropped"
+            );
+        }
+        if let Some(shell) = self.me.upgrade() {
+            drain_queue(shell, webview);
+        }
     }
 
     /// The outbound half of the bridge.
@@ -562,19 +874,39 @@ impl WebViewDelegate for Shell {
         if url.host_str() != Some(BRIDGE_HOST) {
             return;
         }
-        // Every valid sender carries this run's token; a request without it
-        // is answered but not forwarded, because it did not come from the
-        // bridge script this process injected. The origin/top-frame check
-        // lives in that script for the same reason: `WebResourceLoad` does
-        // not say which frame or document issued the load, and the page is
+        // The document the request is coming from has to be one the bridge
+        // may speak for. The injected script checks its own origin before it
+        // installs anything, and the token is the secret — but a document
+        // that navigated away from the allowed shell origin has no business
+        // forwarding to the compositor even if it holds a token. The load
+        // does not say which frame or document issued it, so the main frame's
+        // document is what is checked.
+        if !self.page.borrow().origin_allowed() {
+            load.intercept(WebResourceResponse::new(url)).finish();
+            return;
+        }
+        // Every valid sender carries this run's token in the `Accept` header:
+        // a CORS-safelisted header, so the page's `no-cors` fetch keeps it,
+        // and not a query parameter, where a Resource Timing entry — or a log
+        // line quoting the URL — would expose the session's secret. A request
+        // without it is answered but not forwarded, because it did not come
+        // from the bridge script this process injected. The origin/top-frame
+        // check also lives in that script for the reason above: the page is
         // the only place that knows. This token is what makes the script's
         // check load-bearing rather than advisory.
-        let mut token_ok = false;
+        let token_ok = load
+            .request()
+            .headers
+            .get("accept")
+            .and_then(|value| value.to_str().ok())
+            .and_then(accept_token)
+            .is_some_and(|token| token == self.bridge_token);
+        // `batch=1` says `m` is a line per message, which is what a frame's
+        // worth of them is sent as. See `bridge_script`.
         let mut batched = false;
         let mut message: Option<String> = None;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
-                "t" => token_ok |= value.as_ref() == self.bridge_token,
                 "batch" => batched |= value == "1",
                 "m" => {
                     if message.is_none() {
@@ -586,13 +918,13 @@ impl WebViewDelegate for Shell {
         }
         if !token_ok {
             if !self.warned_bad_token.replace(true) {
-                tracing::warn!("dropping a bridge request without this session's token: {url}");
+                // Without the URL: it carries the message text, and there is
+                // nothing in it a refused request needs to have logged.
+                tracing::warn!("dropping a bridge request without this session's token");
             }
             load.intercept(WebResourceResponse::new(url)).finish();
             return;
         }
-        // `batch=1` says `m` is a line per message, which is what a frame's
-        // worth of them is sent as. See `bridge_script`.
         match message {
             Some(message) if batched => {
                 for message in message.split('\n') {
@@ -600,7 +932,7 @@ impl WebViewDelegate for Shell {
                 }
             }
             Some(message) => self.out.send(message),
-            None => tracing::warn!("a bridge request carried no message: {url}"),
+            None => tracing::warn!("a bridge request carried no message"),
         }
         // Answered rather than cancelled: a cancelled fetch rejects, and the
         // page would log an error for every message it successfully sent.
@@ -630,6 +962,29 @@ impl WebViewDelegate for Shell {
     }
 }
 
+/// The `Accept` value prefix the page carries its session token after.
+///
+/// `Accept` because it is a CORS-safelisted request header: the fetch below is
+/// `no-cors`, and a custom header would be stripped before this process ever
+/// saw the request. A query parameter would be readable from a Resource Timing
+/// entry (and from any log line quoting the URL), which is what the token
+/// moved out of; the header carries it where only the intercepted request
+/// does.
+const TOKEN_HEADER: &str = "application/x-viewport-bridge; t=";
+
+/// The session token out of a bridge request's `Accept` header, if it carries
+/// one.
+///
+/// The script sends `application/x-viewport-bridge; t=<token>`; anything else
+/// — a page's own `Accept`, a request from something else on the machine —
+/// has no `t=` parameter and yields `None`.
+fn accept_token(value: &str) -> Option<&str> {
+    value
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("t="))
+}
+
 /// The script that puts the compositor within reach of the page.
 ///
 /// Three gates before it installs anything: it returns immediately in a
@@ -648,10 +1003,15 @@ fn bridge_script(token: &str) -> String {
         r#"  function post(message, batched) {{
     /* Intercepted by the embedder before it reaches the network. `no-cors`
        so that no preflight is needed and no origin matters; the response is
-       an empty 200 nobody reads. The token is what the embedder checks. */
+       an empty 200 nobody reads. The session token travels in the Accept
+       header — a CORS-safelisted header, so `no-cors` keeps it — rather than
+       in the URL, where a Resource Timing entry or a log quoting the request
+       would expose it. The message stays in the query: the intercepted
+       request carries no body to read it from. */
     fetch('http://{BRIDGE_HOST}/send?m=' + encodeURIComponent(message) +
-            (batched ? '&batch=1' : '') + '&t=' + TOKEN, {{
+            (batched ? '&batch=1' : ''), {{
       mode: 'no-cors',
+      headers: {{ Accept: '{TOKEN_HEADER}' + TOKEN }},
       cache: 'no-store',
       keepalive: true,
     }}).catch(function (e) {{
@@ -814,15 +1174,103 @@ mod tests {
     }
 
     /// The delegate refuses anything without the run's token, so the token
-    /// must actually be in the URL the script sends.
+    /// must actually be in the request — and in the `Accept` header, not the
+    /// URL, where a Resource Timing entry or a log line quoting the request
+    /// would expose the session's secret.
     #[test]
-    fn the_script_carries_the_runs_token() {
+    fn the_script_carries_the_runs_token_in_a_header_not_the_url() {
         let script = bridge_script("0123456789abcdef");
         assert!(
             script.contains("var TOKEN = \"0123456789abcdef\""),
             "{script}"
         );
-        assert!(script.contains("'&t=' + TOKEN"), "{script}");
+        assert!(
+            script.contains("headers: { Accept: 'application/x-viewport-bridge; t=' + TOKEN }"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("&t=") && !script.contains("?t="),
+            "the token is back in the request URL: {script}"
+        );
+    }
+
+    /// The `Accept` header's token parameter survives the round trip through
+    /// the script and is read back by the delegate; an ordinary `Accept` has
+    /// no `t=` parameter and yields nothing.
+    #[test]
+    fn the_session_token_is_read_from_the_accept_header_parameter() {
+        assert_eq!(
+            accept_token("application/x-viewport-bridge; t=0123456789abcdef"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(accept_token("t=abc"), Some("abc"));
+        assert_eq!(accept_token("application/x-viewport-bridge"), None);
+        assert_eq!(accept_token("*/*"), None);
+        assert_eq!(accept_token(""), None);
+        assert_eq!(
+            accept_token("application/x-viewport-bridge; t=first; t=second"),
+            Some("first")
+        );
+    }
+
+    /// The token parameter the script writes is the one the delegate parses.
+    #[test]
+    fn the_script_writes_the_header_the_delegate_reads() {
+        let script = bridge_script("0123456789abcdef");
+        assert!(script.contains(TOKEN_HEADER), "{script}");
+        let value = format!("{TOKEN_HEADER}0123456789abcdef");
+        assert_eq!(accept_token(&value), Some("0123456789abcdef"));
+    }
+
+    /// Lines the compositor sent before the window existed are kept for the
+    /// page, in arrival order, rather than discarded one per wake.
+    #[test]
+    fn startup_event_lines_are_kept_in_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Line::Event("{\"type\":\"first\"}".into())).unwrap();
+        tx.send(Line::Event("{\"type\":\"second\"}".into()))
+            .unwrap();
+
+        let mut pending = VecDeque::new();
+        assert!(
+            !take_available_lines(&rx, &mut pending),
+            "no close among them"
+        );
+        assert_eq!(
+            pending.iter().cloned().collect::<Vec<_>>(),
+            ["{\"type\":\"first\"}", "{\"type\":\"second\"}"]
+        );
+
+        // A later wake adds to what is already held, still in arrival order.
+        tx.send(Line::Event("{\"type\":\"third\"}".into())).unwrap();
+        assert!(!take_available_lines(&rx, &mut pending));
+        assert_eq!(
+            pending.into_iter().collect::<Vec<_>>(),
+            [
+                "{\"type\":\"first\"}",
+                "{\"type\":\"second\"}",
+                "{\"type\":\"third\"}"
+            ]
+        );
+    }
+
+    /// The session ending while the shell is still starting still stops it,
+    /// and the events queued ahead of the close do not hide it.
+    #[test]
+    fn startup_lines_see_the_close_behind_events() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Line::Event("{\"type\":\"first\"}".into())).unwrap();
+        tx.send(Line::Closed).unwrap();
+
+        let mut pending = VecDeque::new();
+        assert!(
+            take_available_lines(&rx, &mut pending),
+            "the close must be seen even with an event queued ahead of it"
+        );
+        assert_eq!(
+            pending.into_iter().collect::<Vec<_>>(),
+            ["{\"type\":\"first\"}"]
+        );
     }
 
     /// A producer faster than the consumer must not grow the channel, but the
@@ -847,37 +1295,106 @@ mod tests {
 mod page_state_tests {
     use super::*;
 
-    /// The origin and load gate `drain_compositor` asks before evaluating an
+    /// The origin and load gate `Shell::deliver` asks before evaluating an
     /// event into the page.
     ///
-    /// Nothing was checked at all here: this backend was the only one that
-    /// handed queued events to whatever the page had become, and a document
-    /// still loading has no listener to receive them. `None` — nothing heard
-    /// yet — is the moment before the first load, which the built-in URL
-    /// already passed the policy for.
+    /// Before the first document has loaded nothing may be evaluated: an
+    /// unknown URL is the moment before the first load (whose built-in URL
+    /// already passed the policy), not permission to dispatch into a page that
+    /// does not exist yet. A document still loading has no listener to receive
+    /// the events either.
     #[test]
     fn events_wait_for_a_loaded_allowed_page() {
         let mut page = PageState::default();
         assert!(
-            page.events_allowed(),
-            "nothing has loaded yet: the built-in url governs"
+            !page.events_allowed(),
+            "nothing has loaded yet: the page has no listener to dispatch to"
+        );
+        assert!(
+            page.origin_allowed(),
+            "the built-in url still governs the origin before any callback"
         );
 
         // A navigation to an allowed origin, still loading: held.
-        page.url = Some("file:///shell/index.html".to_owned());
-        page.loaded = false;
-        assert!(
-            !page.events_allowed(),
-            "loading at an allowed origin still waits"
-        );
+        page.note_url("file:///shell/index.html");
+        assert!(!page.events_allowed(), "loading at an allowed origin waits");
 
         // Loaded: open.
-        page.loaded = true;
+        page.note_load_status(true);
         assert!(page.events_allowed());
 
-        // Navigated away: shut again, however loaded.
-        page.url = Some("https://example.com/".to_owned());
-        page.loaded = true;
+        // Left the allowed origin: shut at the origin check, however loaded.
+        page.note_url("https://example.com/");
+        assert!(!page.origin_allowed(), "a remote origin is refused");
         assert!(!page.events_allowed(), "a remote origin is refused");
+    }
+
+    /// A same-document URL change — a `#fragment` navigation or a
+    /// `history.pushState` — arrives through `notify_url_changed` like any
+    /// other history change, but no `LoadStatus::Complete` ever re-fires for
+    /// it. Clearing `loaded` on the URL change wedged the page: it stayed
+    /// false and every event was refused for the rest of the session.
+    #[test]
+    fn a_same_document_url_change_keeps_a_loaded_page_open() {
+        let mut page = PageState::default();
+        page.note_url("file:///shell/index.html");
+        page.note_load_status(true);
+        assert!(page.events_allowed());
+
+        // A hash change, then a pushState to another same-origin path: both
+        // are URL changes only, and the page stays loaded.
+        page.note_url("file:///shell/index.html#settings");
+        assert!(page.events_allowed(), "a hash change wedged the page shut");
+        page.note_url("file:///shell/index.html/settings");
+        assert!(page.events_allowed(), "a pushState wedged the page shut");
+
+        // An off-origin pushState is still refused at the origin check: only
+        // the load state is left alone by a URL change.
+        page.note_url("https://example.com/settings");
+        assert!(!page.events_allowed(), "a remote origin is refused");
+        assert!(!page.origin_allowed());
+    }
+
+    /// A real navigation closes the gate through the load status — `Started`
+    /// (and `HeadParsed`) are not `Complete` — and the replacement document's
+    /// own `Complete` is what opens it again.
+    #[test]
+    fn a_real_navigation_closes_the_gate_through_the_load_status() {
+        let mut page = PageState::default();
+        page.note_url("file:///shell/index.html");
+        page.note_load_status(true);
+        assert!(page.events_allowed());
+
+        page.note_load_status(false);
+        assert!(
+            !page.events_allowed(),
+            "a navigation still loading must not take events"
+        );
+        // The URL of the new document arrives while it is loading; that does
+        // not open the gate.
+        page.note_url("file:///shell/other.html");
+        assert!(!page.events_allowed());
+        page.note_load_status(true);
+        assert!(page.events_allowed());
+    }
+
+    /// A reload closes the gate at the moment it is asked for, not when the
+    /// engine gets round to reporting a status: `WebView::reload` sets
+    /// Servo's internal status to `Started` without notifying the delegate.
+    #[test]
+    fn a_reload_closes_the_gate_until_the_next_complete() {
+        let mut page = PageState::default();
+        page.note_url("file:///shell/index.html");
+        page.note_load_status(true);
+        assert!(page.events_allowed());
+
+        page.note_reload();
+        assert!(
+            !page.events_allowed(),
+            "events went into a document being thrown away by a reload"
+        );
+        assert!(page.origin_allowed(), "the reload is still the same origin");
+        page.note_load_status(true);
+        assert!(page.events_allowed());
     }
 }

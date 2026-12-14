@@ -56,9 +56,12 @@ impl Item {
 /// it has N, so nothing below N is anyone's any more. `base` is how many have
 /// gone, and every mark in and out of here stays absolute across the trim.
 ///
-/// The floor never rises past the mark of the last reload: a page created by
-/// that reload starts from it. The mark is kept; the item at it is not, once
-/// the page that had to read it has said so.
+/// A page created by the last reload starts from that reload's mark, not from
+/// the top of the log. The mark is kept even after its item has been trimmed
+/// away — it is a number, not an event — and a fresh page whose mark sits
+/// below what has already been trimmed starts from what is left: `since`
+/// clamps the start up to `base`, so it gets the surviving events rather than
+/// a gap.
 ///
 /// **A reload is in that log, and a reloaded page must not act on it.** This
 /// backend is the only one that reloads by telling the page to reload itself —
@@ -101,16 +104,20 @@ impl QueueState {
 
     /// Forget what has been delivered and nobody can be handed again.
     ///
-    /// `reloaded_at + 1` rather than `reloaded_at`: what a new page needs from
-    /// the last reload is where it sits, which is this number, and the number
-    /// outlives the item. Nothing is ever handed the item at that mark except
-    /// a page that has not acknowledged it, and `delivered` is what says one
-    /// has.
+    /// `delivered` is the highest mark any page has asked from — that page
+    /// saying it has everything below it — so nothing below it can be handed
+    /// out again, whatever is in the log. The floor used to be
+    /// `delivered.min(reloaded_at + 1)` once a reload was in the log, which
+    /// pinned `base` at or before the first reload's mark for ever: the log
+    /// kept every event the reloaded page read after it (up to the whole
+    /// `QUEUE_LIMIT`), and a fresh page after a later reload was handed
+    /// events from long before it.
+    ///
+    /// `reloaded_at` itself is kept: it is a mark, not an item, and a fresh
+    /// page whose floor it names below `base` is clamped up to `base` in
+    /// [`Queue::since`] — the page gets what is left rather than a gap.
     fn trim(&mut self) {
-        let floor = match self.reloaded_at {
-            Some(at) => self.delivered.min(at + 1),
-            None => self.delivered,
-        };
+        let floor = self.delivered;
         if floor <= self.base {
             return;
         }
@@ -389,6 +396,63 @@ mod tests {
             items[0]["data"], r#"{"type":"config"}"#,
             "a new page was handed the reload that created it"
         );
+    }
+
+    /// `trim` must keep releasing read items after a reload.
+    ///
+    /// The floor used to be `delivered.min(reloaded_at + 1)` once a reload was
+    /// in the log, so `base` could never advance past the first reload's mark
+    /// again: every event the reloaded page went on to read stayed in the log
+    /// — up to the whole `QUEUE_LIMIT` — for the rest of the session. The
+    /// queue is only bounded by that limit, so an afternoon of dragging with a
+    /// reload early in it sat in memory, and events the page had acknowledged
+    /// long ago were still there to be handed out again.
+    #[test]
+    fn trim_keeps_advancing_past_the_last_reload_mark() {
+        let queue = Queue::new();
+        queue.push(Item::Event(r#"{"type":"before"}"#.to_owned()));
+        queue.push(Item::Reload);
+
+        // The reloaded page starts after the reload (mark 2) and reads three
+        // events.
+        queue.push(Item::Event(r#"{"type":"one"}"#.to_owned()));
+        queue.push(Item::Event(r#"{"type":"two"}"#.to_owned()));
+        queue.push(Item::Event(r#"{"type":"three"}"#.to_owned()));
+        let (next, items) = queue.since(2, true);
+        assert_eq!(next, 5);
+        assert_eq!(items_of(&items).len(), 3);
+
+        // It acknowledges all five by asking for what comes after them; a
+        // sixth event makes that poll answer rather than wait out its timeout.
+        queue.push(Item::Event(r#"{"type":"four"}"#.to_owned()));
+        let (next, items) = queue.since(5, false);
+        assert_eq!(next, 6);
+        assert_eq!(items_of(&items).len(), 1);
+        {
+            let state = queue
+                .state
+                .lock()
+                .expect("the queue lock is never poisoned");
+            assert_eq!(
+                state.base, 5,
+                "trim stopped at the reload mark instead of the acknowledged mark"
+            );
+            assert_eq!(
+                state.items.len(),
+                1,
+                "acknowledged events were retained past the reload mark"
+            );
+        }
+
+        // And a fresh page after a second reload gets only what came after it,
+        // not the acknowledged history behind the first reload.
+        queue.push(Item::Reload);
+        queue.push(Item::Event(r#"{"type":"after"}"#.to_owned()));
+        let (next, items) = queue.since(0, true);
+        let items = items_of(&items);
+        assert_eq!(next, 8);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["data"], r#"{"type":"after"}"#);
     }
 
     /// A new page with a reload behind it must still *wait* rather than being

@@ -38,12 +38,13 @@
 // taking the compositor with it, and the compositor can restart it without
 // restarting itself.
 
-use std::ffi::OsStr;
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
 use gtk4 as gtk;
-use viewport_shell_bridge::{init_tracing, EventQueue, Line, Options, DEFAULT_QUEUE_LIMIT};
+use viewport_shell_bridge::{
+    env_flag, init_tracing, EventQueue, Line, Options, DEFAULT_QUEUE_LIMIT,
+};
 // One prelude, not two: webkit6's re-exports the GTK traits this uses, and
 // importing both is an unused import rather than a missing one.
 use webkit6::prelude::*;
@@ -151,6 +152,27 @@ enum LoadFailureAction {
     Ignore,
 }
 
+/// What the view is showing, for deciding what a failed load, a dead web
+/// process or the compositor's `shell.reload` does next.
+///
+/// Three states, not a `showing_fallback` boolean: after the fallback itself
+/// fails to load the fallback is no longer on screen but WebKit's own error
+/// page is — a state a boolean could not name. Reloading that error page means
+/// re-requesting whatever URI it reports, which is the failed synthetic
+/// [`FALLBACK_URI`] (no file behind it) or an origin the bridge refuses, and
+/// either one strands the desktop there until the shell is restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Showing {
+    /// The shell page at the configured URL — or still on its way there,
+    /// before any load has been refused or failed.
+    #[default]
+    Shell,
+    /// The bundled fallback page, loaded under [`FALLBACK_URI`].
+    Fallback,
+    /// WebKit's own error page, shown after the fallback itself failed to load.
+    ErrorPage,
+}
+
 /// Decide the response to one failed load.
 ///
 /// The fallback is shown once per failure of the real page. A failure *of*
@@ -171,15 +193,97 @@ enum LoadFailureAction {
 fn load_failure_action(
     failing_uri: &str,
     fallback_uri: &str,
-    showing_fallback: bool,
+    showing: Showing,
     superseded: bool,
 ) -> LoadFailureAction {
     if superseded {
         LoadFailureAction::Ignore
-    } else if showing_fallback || failing_uri == fallback_uri {
+    } else if showing == Showing::Fallback || failing_uri == fallback_uri {
         LoadFailureAction::ShowWebKitError
     } else {
         LoadFailureAction::ShowFallback
+    }
+}
+
+/// What loading the shell back means, given what the view is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    /// Re-request the document on screen: `view.reload()` after a crash,
+    /// `view.reload_bypass_cache()` for a forced reload.
+    InPlace,
+    /// Load the embedded fallback page under [`FALLBACK_URI`].
+    LoadFallback,
+    /// Load the configured shell URL afresh.
+    LoadShell,
+}
+
+/// What a web-process death should load to bring the shell back.
+///
+/// Only a shell page that is still on the allowed origin is reloaded with
+/// `view.reload()`. The fallback page is the one document a crash must *not*
+/// reload: its URI is the synthetic [`FALLBACK_URI`] put there as `load_html`'s
+/// base URI, and there is no such file, so re-requesting it reports a load
+/// error and replaces the fallback with WebKit's error page. WebKit's error
+/// page — and any page that left the allowed shell origin — is not recovered by
+/// reloading what is on screen either; both load the configured shell URL
+/// afresh.
+fn crash_reload(showing: Showing, origin_allowed: bool) -> Reload {
+    match showing {
+        Showing::Fallback => Reload::LoadFallback,
+        Showing::Shell if origin_allowed => Reload::InPlace,
+        Showing::Shell | Showing::ErrorPage => Reload::LoadShell,
+    }
+}
+
+/// What the compositor's `shell.reload` should load.
+///
+/// A shell document that is still on the allowed origin is reloaded, bypassing
+/// the cache as a shell being edited live expects. From the fallback page,
+/// WebKit's error page, or a page that left the allowed origin there is
+/// nothing worth reloading — the fallback's URI names no file, and the others
+/// are refused or re-request the wrong document — so the reload is a fresh
+/// load of the configured shell URL. That is also what clears the fallback and
+/// error state, so a failure of the retry shows the fallback again instead of
+/// being mistaken for a failure of it.
+fn forced_reload(showing: Showing, origin_allowed: bool) -> Reload {
+    match showing {
+        Showing::Shell if origin_allowed => Reload::InPlace,
+        Showing::Shell | Showing::Fallback | Showing::ErrorPage => Reload::LoadShell,
+    }
+}
+
+/// Carry out a [`Reload`] decision against `view`.
+///
+/// `bypass_cache` is the compositor's forced reload — the escape hatch for a
+/// shell being edited live — and applies to a plain reload of the shell page
+/// only; the fallback and shell-URL loads are fresh loads either way.
+fn apply_reload(
+    view: &webkit6::WebView,
+    showing: &Rc<std::cell::Cell<Showing>>,
+    action: Reload,
+    bypass_cache: bool,
+    shell_url: &str,
+) {
+    match action {
+        Reload::InPlace => {
+            if bypass_cache {
+                view.reload_bypass_cache();
+            } else {
+                view.reload();
+            }
+        }
+        // `load_html` of the embedded document, not `view.reload()`: the
+        // document's URI is the synthetic `FALLBACK_URI`, which names no file,
+        // so re-requesting it would report a load error and replace the
+        // fallback with WebKit's error page.
+        Reload::LoadFallback => view.load_html(FALLBACK_HTML, Some(FALLBACK_URI)),
+        Reload::LoadShell => {
+            // Clear the fallback/error state first, so a failure of this retry
+            // is classified as a failure of the shell page and shows the
+            // fallback again rather than being mistaken for a failure of it.
+            showing.set(Showing::Shell);
+            view.load_uri(shell_url);
+        }
     }
 }
 
@@ -443,18 +547,10 @@ impl PendingReload {
 /// has it on is the dead end this fixes.
 ///
 /// `VIEWPORT_SHELL_TRANSPARENT` is read the same way, which is also how the
-/// compositor reads its own `0`-means-off switches (`state.rs`). The
-/// compositor sets both to `1`.
-fn env_flag(name: &str) -> bool {
-    flag_value(std::env::var_os(name).as_deref())
-}
-
-/// The value half of [`env_flag`], split out so it can be tested without
-/// mutating this process's environment.
-fn flag_value(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|value| value != OsStr::new("0"))
-}
-
+/// compositor reads its own `0`-means-off switches (`state.rs`). The compositor
+/// sets both to `1`. The rule itself lives once in
+/// `viewport_shell_bridge::env_flag`, beside the other switches the out-of-process
+/// backends share.
 fn main() -> Result<()> {
     init_tracing();
 
@@ -581,9 +677,9 @@ fn activate(
     // Recovery is a fresh load of the real shell — the compositor's
     // `shell.reload`, which the bridge honours from the fallback too — and
     // that clears the fallback state before trying again.
-    let showing_fallback = Rc::new(std::cell::Cell::new(false));
+    let showing = Rc::new(std::cell::Cell::new(Showing::Shell));
     {
-        let showing_fallback = showing_fallback.clone();
+        let showing = showing.clone();
         view.connect_load_failed(move |view, _, uri, error| {
             // A load interrupted by another one is reported here as a failure
             // too: `LOAD_FAILED` with `NetworkError::Cancelled`, "Load request
@@ -600,9 +696,9 @@ fn activate(
             } else {
                 tracing::error!("the shell page failed to load from {uri}: {error}");
             }
-            match load_failure_action(uri, FALLBACK_URI, showing_fallback.get(), superseded) {
+            match load_failure_action(uri, FALLBACK_URI, showing.get(), superseded) {
                 LoadFailureAction::ShowFallback => {
-                    showing_fallback.set(true);
+                    showing.set(Showing::Fallback);
                     view.load_html(FALLBACK_HTML, Some(FALLBACK_URI));
                     // True: handled. The fallback page is on its way, and
                     // WebKit's own error page would only cover it.
@@ -612,12 +708,13 @@ fn activate(
                     // False: let WebKit show its own error page. The fallback
                     // already failed once; loading it again in a loop helps
                     // nothing, and a blank page says even less than its does.
-                    // Clear the flag: the error page has replaced the
-                    // fallback, so it is no longer showing, and leaving it
-                    // set would misclassify the next real failure as a
-                    // fallback failure (no fallback shown) until a
-                    // `shell.reload` happened to clear it.
-                    showing_fallback.set(false);
+                    // The state records the error page: the fallback is no
+                    // longer showing, so the next failure of the real shell
+                    // shows the fallback again rather than being misread as a
+                    // fallback failure — and a reload from the error page has
+                    // to load the shell URL afresh rather than re-request
+                    // whatever URI WebKit reports for it.
+                    showing.set(Showing::ErrorPage);
                     false
                 }
                 // Handled, and nothing to show: the page that displaced this
@@ -667,6 +764,14 @@ fn activate(
     // starting a load — a crash's immediate reload, the compositor's forced
     // one — cancels it first, so a pending wait never reloads over a page
     // that was already coming up.
+    //
+    // The origin answer is shared with the bridge below for the same reason it
+    // exists there: a crash on a page that left the allowed shell origin is
+    // recovered by loading the configured shell URL, not by reloading the
+    // remote page the bridge already refuses to speak to.
+    let gate = OriginGate {
+        allowed: Rc::new(std::cell::Cell::new(None)),
+    };
     let pending_reload = Rc::new(PendingReload::new());
     {
         let counts = std::cell::Cell::new(TerminationCounts::default());
@@ -674,6 +779,9 @@ fn activate(
         let exit_code = exit_code.clone();
         let app = app.clone();
         let pending_reload = pending_reload.clone();
+        let showing = showing.clone();
+        let gate = gate.clone();
+        let shell_url = options.url.clone();
         view.connect_web_process_terminated(move |view, reason| {
             let mut state = counts.get();
             let action =
@@ -700,7 +808,12 @@ fn activate(
                     // starts would spawn a second web process over it and
                     // burn crash budget on a death that never happened.
                     pending_reload.cancel();
-                    view.reload();
+                    // What to reload depends on what is on screen — see
+                    // `crash_reload`: the fallback's URI has no file behind it
+                    // and the error page or an off-origin page reloads the
+                    // wrong document.
+                    let action = crash_reload(showing.get(), gate.allows());
+                    apply_reload(view, &showing, action, false, &shell_url);
                 }
                 TerminationAction::ReloadAfter(delay) => {
                     tracing::error!(
@@ -715,8 +828,16 @@ fn activate(
                     // cannot render still owns the window everyone can see.
                     // `arm` cancels any wait already pending, so the next
                     // death replaces this one instead of running beside it.
+                    // What the reload loads is decided when it fires, against
+                    // what is on screen by then.
                     let view = view.clone();
-                    pending_reload.arm(delay, move || view.reload());
+                    let showing = showing.clone();
+                    let gate = gate.clone();
+                    let shell_url = shell_url.clone();
+                    pending_reload.arm(delay, move || {
+                        let action = crash_reload(showing.get(), gate.allows());
+                        apply_reload(&view, &showing, action, false, &shell_url);
+                    });
                 }
                 TerminationAction::Exit(code) => {
                     if code == RETRY_WITHOUT_DMABUF {
@@ -782,8 +903,9 @@ fn activate(
         &manager,
         options,
         app,
-        &showing_fallback,
+        &showing,
         &pending_reload,
+        &gate,
     )?;
 
     view.load_uri(&options.url);
@@ -817,8 +939,9 @@ fn bridge(
     manager: &webkit6::UserContentManager,
     options: &Options,
     app: &gtk::Application,
-    showing_fallback: &Rc<std::cell::Cell<bool>>,
+    showing: &Rc<std::cell::Cell<Showing>>,
     pending_reload: &Rc<PendingReload>,
+    gate: &OriginGate,
 ) -> Result<()> {
     // Bounded like the outbound queue: a UI thread that is busy with a
     // relayout or a reload must not let the reader thread grow this for the
@@ -846,21 +969,19 @@ fn bridge(
     // installing their own handler in the first place.
     //
     // `None` (no URI known) is refused, exactly as a `None` URI was per
-    // message before: no document has named an allowed origin yet.
-    let origin_allowed: Rc<std::cell::Cell<Option<bool>>> = Rc::new(std::cell::Cell::new(None));
+    // message before: no document has named an allowed origin yet. The cell
+    // was created by `activate` because the crash handler consults it too.
     {
-        let origin_allowed = origin_allowed.clone();
+        let gate = gate.clone();
         view.connect_notify_local(Some("uri"), move |view, _| {
-            origin_allowed.set(
+            gate.allowed.set(
                 view.uri()
                     .map(|uri| viewport_ipc::js::shell_url_allowed(&uri)),
             );
         });
     }
     let warned = Rc::new(std::cell::Cell::new(false));
-    let inbound = OriginGate {
-        allowed: origin_allowed.clone(),
-    };
+    let inbound = gate.clone();
     manager.connect_script_message_received(Some("viewport"), move |_, value| {
         if !inbound.allows() {
             if !warned.replace(true) {
@@ -915,9 +1036,7 @@ fn bridge(
         let queue = queue.clone();
         let loaded = loaded.clone();
         let drain = drain.clone();
-        let gate = OriginGate {
-            allowed: origin_allowed.clone(),
-        };
+        let gate = gate.clone();
         view.connect_load_changed(move |view, event| match event {
             webkit6::LoadEvent::Committed => {
                 // Committed, not Finished: the document and its scripts exist
@@ -955,11 +1074,8 @@ fn bridge(
     {
         let view = view.clone();
         let app = app.clone();
-        let showing_fallback = showing_fallback.clone();
-        let origin_allowed = origin_allowed.clone();
-        let reload_gate = OriginGate {
-            allowed: origin_allowed.clone(),
-        };
+        let showing = showing.clone();
+        let reload_gate = gate.clone();
         let pending_reload = pending_reload.clone();
         let shell_url = options.url.clone();
         gtk::glib::spawn_future_local(async move {
@@ -977,33 +1093,33 @@ fn bridge(
                             // is bringing up, spawning a second web process
                             // and spending crash budget on it.
                             pending_reload.cancel();
-                            // From the fallback page a plain reload would
-                            // reload the fallback, not the shell, so recovery
-                            // loads the real URL afresh. That covers the
-                            // `shell.reload` the compositor sends after the
-                            // shell server comes back, and the web-process
-                            // crash handler's reloads land here too. Clear the
-                            // fallback state first, so a failure of the retry
-                            // may show the fallback again rather than being
-                            // mistaken for a failure of it.
-                            if showing_fallback.get() {
-                                showing_fallback.set(false);
-                                tracing::info!("reloading the shell from the fallback page");
-                                view.load_uri(&shell_url);
-                            } else {
-                                // The cached answer for the document
-                                // showing, refreshed on every URI change
-                                // (see the inbound gate above): no fresh
-                                // read or parse for this one message either.
-                                if reload_gate.allows() {
-                                    tracing::info!("reloading the shell");
-                                    view.reload_bypass_cache();
-                                } else {
-                                    tracing::warn!(
-                                        "refusing to reload a page that left the allowed shell origin"
-                                    );
+                            // What a reload loads depends on what is on
+                            // screen — see `forced_reload`. A plain reload of
+                            // the fallback page re-requests the synthetic
+                            // `FALLBACK_URI`, which has no file behind it;
+                            // WebKit's error page re-requests whatever failed;
+                            // and a page that left the allowed origin is
+                            // refused outright. Each of those stranded the
+                            // shell on the wrong page until it was restarted.
+                            // Recovery is a fresh load of the configured shell
+                            // URL, with the fallback/error state cleared first
+                            // so a failure of the retry may show the fallback
+                            // again rather than being mistaken for a failure
+                            // of it.
+                            let action = forced_reload(showing.get(), reload_gate.allows());
+                            match (action, showing.get()) {
+                                (Reload::InPlace, _) => tracing::info!("reloading the shell"),
+                                (_, Showing::Fallback) => {
+                                    tracing::info!("reloading the shell from the fallback page")
                                 }
+                                (_, Showing::ErrorPage) => {
+                                    tracing::info!("reloading the shell from WebKit's error page")
+                                }
+                                (_, Showing::Shell) => tracing::info!(
+                                    "reloading the shell from outside the allowed origin"
+                                ),
                             }
+                            apply_reload(&view, &showing, action, true, &shell_url);
                             continue;
                         }
                         deliver_live(
@@ -1013,6 +1129,7 @@ fn bridge(
                             },
                             &queue,
                             loaded.get(),
+                            &drain,
                             json,
                         );
                     }
@@ -1089,10 +1206,21 @@ struct WebViewPage {
 /// be handed anything yet — the same two outcomes as the pre-load queue, on
 /// whichever path the event arrived.
 ///
-/// A `loaded` document is handed the event directly. The answer arrives after
-/// the call; a document that went away in between reports the failure in
-/// `done`, and the events behind it queue meanwhile, as `loaded` flips on the
-/// next `Started`.
+/// A loaded document is handed the event directly only when nothing older is
+/// still owed to it: no drain pass in flight, and an empty queue. A pass is a
+/// chain of asynchronous deliveries ([`drain_queue`]): `loaded` is already
+/// true for the document that committed while events queued before it are
+/// still being handed over one answer at a time, and a live event evaluated in
+/// that window overtakes every one of them. Worse, when a queued delivery is
+/// refused and requeued behind a live event that was already delivered, arrival
+/// order comes out inverted rather than merely delayed. So a live event that
+/// cannot go straight in joins the back of the queue: the pass in flight picks
+/// it up at its next step, in order behind the events already waiting.
+///
+/// A non-empty queue with no pass in flight is what a refusal leaves: the
+/// document that refused is gone (or is off the allowed origin), and the next
+/// commit restarts the drain. A live event must queue behind the events that
+/// arrived before it rather than jump them.
 ///
 /// A document that is loaded but off the allowed shell origin is the other
 /// case, and it is not the document having seen and refused the event: `post`
@@ -1103,11 +1231,17 @@ struct WebViewPage {
 /// does for the same refusal on the queued path. An attempted delivery that
 /// the document refused is not this case: it was handed the event, and stays
 /// logged and dropped, exactly as before.
-fn deliver_live<P>(page: &P, queue: &Rc<std::cell::RefCell<EventQueue>>, loaded: bool, json: String)
-where
+fn deliver_live<P>(
+    page: &P,
+    queue: &Rc<std::cell::RefCell<EventQueue>>,
+    loaded: bool,
+    drain: &Rc<Drain>,
+    json: String,
+) where
     P: Page,
 {
-    if !loaded {
+    let must_queue = !loaded || drain.is_active() || !queue.borrow().is_empty();
+    if must_queue {
         queue.borrow_mut().push(json);
         return;
     }
@@ -1198,6 +1332,15 @@ struct Drain {
 }
 
 impl Drain {
+    /// Whether a pass is handing the queue over right now.
+    ///
+    /// True from the claim until the pass ends — including while a delivery
+    /// waits for the document's answer, which is exactly when `deliver_live`
+    /// must queue behind it rather than hand a newer event over directly.
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
     /// Claim the pass for a new drain, answering whether it was claimed.
     ///
     /// A refusal records the commit in `again` for the running pass to
@@ -1317,17 +1460,21 @@ mod tests {
     #[test]
     fn the_environment_switches_are_read_as_booleans_not_by_presence() {
         // Unset is off, and `0` is off — the case presence-reading got wrong.
-        assert!(!flag_value(None));
-        assert!(!flag_value(Some(OsStr::new("0"))));
+        // The rule is `viewport_shell_bridge::env_flag`'s, shared with the
+        // other out-of-process backends; this pins what this process relies on
+        // from it.
+        use std::ffi::OsStr;
+        assert!(!viewport_shell_bridge::flag_value(None));
+        assert!(!viewport_shell_bridge::flag_value(Some(OsStr::new("0"))));
         // `1` is what the compositor sets on both (`shell_client.rs`).
-        assert!(flag_value(Some(OsStr::new("1"))));
+        assert!(viewport_shell_bridge::flag_value(Some(OsStr::new("1"))));
         // Everything else stays on, `false` and an empty value included,
         // because that is WebKit's own rule: it compares against `"0"` alone
         // and disables the DMA-BUF renderer for any other value. Reading
         // `=false` as off here would exit 87 against a renderer WebKit has
         // already turned off, and be restarted into the same state forever.
-        assert!(flag_value(Some(OsStr::new("false"))));
-        assert!(flag_value(Some(OsStr::new(""))));
+        assert!(viewport_shell_bridge::flag_value(Some(OsStr::new("false"))));
+        assert!(viewport_shell_bridge::flag_value(Some(OsStr::new(""))));
     }
 
     #[test]
@@ -1337,13 +1484,18 @@ mod tests {
             load_failure_action(
                 "file:///usr/share/viewport/shell/index.html",
                 FALLBACK_URI,
-                false,
+                Showing::Shell,
                 false
             ),
             LoadFailureAction::ShowFallback
         );
         assert_eq!(
-            load_failure_action("http://127.0.0.1:8080/", FALLBACK_URI, false, false),
+            load_failure_action(
+                "http://127.0.0.1:8080/",
+                FALLBACK_URI,
+                Showing::Shell,
+                false
+            ),
             LoadFailureAction::ShowFallback
         );
     }
@@ -1358,7 +1510,7 @@ mod tests {
             load_failure_action(
                 "file:///usr/share/viewport/shell/index.html",
                 FALLBACK_URI,
-                false,
+                Showing::Shell,
                 true
             ),
             LoadFailureAction::Ignore
@@ -1366,7 +1518,7 @@ mod tests {
         // Even from the fallback page, where the load interrupted is the
         // fallback the reload is trying to leave: nothing to show either way.
         assert_eq!(
-            load_failure_action(FALLBACK_URI, FALLBACK_URI, true, true),
+            load_failure_action(FALLBACK_URI, FALLBACK_URI, Showing::Fallback, true),
             LoadFailureAction::Ignore
         );
     }
@@ -1376,15 +1528,70 @@ mod tests {
         // The fallback itself failed, reported under its own URI: leave
         // WebKit's error page alone rather than reloading it forever.
         assert_eq!(
-            load_failure_action(FALLBACK_URI, FALLBACK_URI, false, false),
+            load_failure_action(FALLBACK_URI, FALLBACK_URI, Showing::Shell, false),
             LoadFailureAction::ShowWebKitError
         );
         // …and likewise any failure while the fallback is already showing,
         // whatever URI it is reported under.
         assert_eq!(
-            load_failure_action("file:///shell/index.html", FALLBACK_URI, true, false),
+            load_failure_action(
+                "file:///shell/index.html",
+                FALLBACK_URI,
+                Showing::Fallback,
+                false
+            ),
             LoadFailureAction::ShowWebKitError
         );
+    }
+
+    /// A crash must not reload the document a crash left on screen when that
+    /// document is not one `view.reload()` can bring back.
+    ///
+    /// The fallback is loaded with `load_html(..., Some(FALLBACK_URI))`, so
+    /// its URI is the synthetic `file:///fallback.html` with no file behind it:
+    /// `view.reload()` re-requests that path, WebKit reports a load error, and
+    /// the error page replaces the fallback. The error page and any page that
+    /// left the allowed shell origin are not recovered by reloading them
+    /// either — both have to go back to the configured shell URL.
+    #[test]
+    fn a_crash_reloads_the_fallback_from_its_embedded_html_and_nothing_else_from_a_uri() {
+        // A shell document that is still on the allowed origin: an ordinary
+        // reload.
+        assert_eq!(crash_reload(Showing::Shell, true), Reload::InPlace);
+        // The fallback: the embedded HTML under its synthetic base URI, never
+        // `view.reload()` of that URI.
+        assert_eq!(crash_reload(Showing::Fallback, true), Reload::LoadFallback);
+        assert_eq!(crash_reload(Showing::Fallback, false), Reload::LoadFallback);
+        // WebKit's own error page — whatever its URI reports — and a page that
+        // navigated off the allowed shell origin: the configured shell URL
+        // afresh.
+        assert_eq!(crash_reload(Showing::ErrorPage, true), Reload::LoadShell);
+        assert_eq!(crash_reload(Showing::ErrorPage, false), Reload::LoadShell);
+        assert_eq!(crash_reload(Showing::Shell, false), Reload::LoadShell);
+    }
+
+    /// `shell.reload` brings the desktop back from every state it can be
+    /// stranded in, not only from the fallback page.
+    ///
+    /// The origin gate used to make `shell.reload` a no-op whenever the page
+    /// was not on the allowed origin — a remote page, or an error page that
+    /// reports a refused URI — so the only way out was restarting the shell.
+    /// The recovery is the configured shell URL, which `load` has already
+    /// passed the origin policy for.
+    #[test]
+    fn shell_reload_recovers_from_the_fallback_the_error_page_and_a_foreign_origin() {
+        // Ordinary case: the loaded shell page on its allowed origin is
+        // reloaded, cache bypassed.
+        assert_eq!(forced_reload(Showing::Shell, true), Reload::InPlace);
+        // Fallback page: the real shell URL, never a reload of the fallback.
+        assert_eq!(forced_reload(Showing::Fallback, true), Reload::LoadShell);
+        assert_eq!(forced_reload(Showing::Fallback, false), Reload::LoadShell);
+        // WebKit's error page: neither the failed URI nor a refusal.
+        assert_eq!(forced_reload(Showing::ErrorPage, true), Reload::LoadShell);
+        assert_eq!(forced_reload(Showing::ErrorPage, false), Reload::LoadShell);
+        // A shell page that left the allowed origin is not reloaded either;
+        // it is replaced by a fresh load of the configured URL.
+        assert_eq!(forced_reload(Showing::Shell, false), Reload::LoadShell);
     }
 
     #[test]
@@ -2018,7 +2225,13 @@ mod tests {
         let queue = queued(&["queued"]);
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
 
-        deliver_live(&OffOrigin, &queue, true, "live".into());
+        deliver_live(
+            &OffOrigin,
+            &queue,
+            true,
+            &Rc::new(Drain::default()),
+            "live".into(),
+        );
         assert_eq!(
             contents(&queue),
             ["queued", "live"],
@@ -2030,12 +2243,13 @@ mod tests {
             "a retry is not a shed event"
         );
 
-        drain_queue(
-            Recording::new(seen.clone(), Answers::default()),
-            &queue,
-            &Rc::new(Drain::default()),
-        );
+        let page = Recording::new(seen.clone(), Answers::default());
+        drain_queue(page.clone(), &queue, &Rc::new(Drain::default()));
+        // One at a time: "queued" is in flight until the document answers.
+        assert_eq!(*seen.borrow(), ["queued"]);
+        page.answer_oldest(Ok(()));
         assert_eq!(*seen.borrow(), ["queued", "live"]);
+        page.answer_oldest(Ok(()));
         assert!(queue.borrow().is_empty());
     }
 
@@ -2047,7 +2261,13 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let page = Recording::new(seen.clone(), Answers::default());
 
-        deliver_live(&page, &queue, false, "early".into());
+        deliver_live(
+            &page,
+            &queue,
+            false,
+            &Rc::new(Drain::default()),
+            "early".into(),
+        );
 
         assert!(
             seen.borrow().is_empty(),
@@ -2057,14 +2277,20 @@ mod tests {
     }
 
     /// A loaded, on-origin document takes the live event directly and the
-    /// queue is left alone.
+    /// queue is left alone — when nothing older is still queued or in flight.
     #[test]
     fn a_live_event_reaches_a_loaded_page_without_queueing() {
         let queue = queued(&[]);
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let page = Recording::new(seen.clone(), Answers::default());
 
-        deliver_live(&page, &queue, true, "live".into());
+        deliver_live(
+            &page,
+            &queue,
+            true,
+            &Rc::new(Drain::default()),
+            "live".into(),
+        );
 
         assert_eq!(*seen.borrow(), ["live"]);
         assert!(queue.borrow().is_empty());
@@ -2083,13 +2309,115 @@ mod tests {
             ])));
         let page = Recording::new(seen.clone(), answers);
 
-        deliver_live(&page, &queue, true, "live".into());
+        deliver_live(
+            &page,
+            &queue,
+            true,
+            &Rc::new(Drain::default()),
+            "live".into(),
+        );
 
         assert_eq!(*seen.borrow(), ["live"]);
         assert!(
             queue.borrow().is_empty(),
             "an attempted delivery stays dropped, only a not-attempted one queues"
         );
+    }
+
+    /// The failure `deliver_live` used to have during a drain: `loaded` turns
+    /// true on the commit that *starts* the drain, and the drain hands events
+    /// over one asynchronous answer at a time. A live compositor event landing
+    /// in that window was evaluated directly into the page, overtaking every
+    /// older event the drain had not reached yet.
+    ///
+    /// It joins the back of the queue instead, and the pass in flight hands it
+    /// over after the events that arrived before it.
+    #[test]
+    fn a_live_event_during_an_active_drain_waits_behind_the_queued_events() {
+        let queue = queued(&["first", "second"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Pending::new(seen.clone());
+        let drain = std::rc::Rc::new(Drain::default());
+
+        // The commit launched the drain: "first" is in flight, "second" is
+        // still queued behind its answer, and `loaded` is already true.
+        drain_queue(page.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first"]);
+        assert!(drain.is_active());
+
+        deliver_live(&page, &queue, true, &drain, "live".into());
+        assert_eq!(
+            *seen.borrow(),
+            ["first"],
+            "the live event overtook the events the drain had not reached"
+        );
+        assert_eq!(contents(&queue), ["second", "live"]);
+
+        // One answer per event, oldest first, with the live event last.
+        page.answer_next(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+        page.answer_next(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "second", "live"]);
+        page.answer_next(Ok(()));
+
+        assert!(queue.borrow().is_empty());
+        assert!(
+            !drain.is_active(),
+            "the pass ended when it ran out of events to hand over"
+        );
+
+        // With the pass over and nothing queued, the next live event goes
+        // straight in again rather than waiting for a commit.
+        deliver_live(&page, &queue, true, &drain, "later".into());
+        assert_eq!(
+            *seen.borrow(),
+            ["first", "second", "live", "later"],
+            "a live event after the drain finished still goes directly"
+        );
+    }
+
+    /// A live event that lands while a drain's last delivery is refused, with
+    /// no commit to restart the pass, must wait behind the requeued event and
+    /// the rest of the backlog: `loaded` is still true until the replacement
+    /// document starts, and evaluating the newer event ahead of the older ones
+    /// would invert arrival order once the commit's drain requeued them.
+    #[test]
+    fn a_live_event_waits_behind_a_queue_a_refusal_left_behind() {
+        let queue = queued(&["first", "second"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Pending::new(seen.clone());
+        let drain = std::rc::Rc::new(Drain::default());
+
+        drain_queue(page.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first"]);
+
+        // The document went away under "first": it is requeued, the pass
+        // ends, and the queue holds both older events with no pass running.
+        page.answer_next(Err("the document went away".into()));
+        assert!(!drain.is_active());
+        assert_eq!(contents(&queue), ["first", "second"]);
+
+        // A live event now must not be delivered directly: it arrived after
+        // both queued events and belongs behind them.
+        deliver_live(&page, &queue, true, &drain, "live".into());
+        assert_eq!(
+            *seen.borrow(),
+            ["first"],
+            "the live event jumped a queue a refusal left behind"
+        );
+        assert_eq!(contents(&queue), ["first", "second", "live"]);
+
+        // The replacement document commits: the whole backlog, including the
+        // live event, is handed over in arrival order.
+        drain_queue(page.clone(), &queue, &drain);
+        assert_eq!(*seen.borrow(), ["first", "first"]);
+        page.answer_next(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "first", "second"]);
+        page.answer_next(Ok(()));
+        assert_eq!(*seen.borrow(), ["first", "first", "second", "live"]);
+        page.answer_next(Ok(()));
+        assert!(queue.borrow().is_empty());
+        assert!(!drain.is_active());
     }
 
     #[test]
