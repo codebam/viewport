@@ -687,18 +687,10 @@ mod tests {
     use smithay::reexports::calloop::EventLoop;
     use smithay::reexports::wayland_server::Display;
 
-    /// One live state with a single 1920x1080 head mapped at the origin — the
-    /// least a request needs to be servable. The event loop is returned with it
-    /// because the state holds nothing but its handle, and a deadline armed on a
-    /// handle whose loop has been dropped is not the code under test.
-    fn state_with_a_head() -> (EventLoop<'static, ViewportState>, ViewportState, Output) {
-        let mut event_loop: EventLoop<'static, ViewportState> =
-            EventLoop::try_new().expect("event loop");
-        let display = Display::<ViewportState>::new().expect("display");
-        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
-
+    /// One 1920x1080 head called `name`, mapped into the space at `at`.
+    fn add_head(state: &mut ViewportState, name: &str, at: (i32, i32)) -> Output {
         let output = Output::new(
-            "UNIT-1".to_owned(),
+            name.to_owned(),
             PhysicalProperties {
                 size: (0, 0).into(),
                 subpixel: Subpixel::Unknown,
@@ -715,10 +707,23 @@ mod tests {
             Some(mode),
             Some(SmithayTransform::Normal),
             Some(Scale::Integer(1)),
-            Some((0, 0).into()),
+            Some(at.into()),
         );
         output.set_preferred(mode);
-        state.map_output_at(&output, (0, 0));
+        state.map_output_at(&output, at);
+        output
+    }
+
+    /// One live state with a single 1920x1080 head mapped at the origin — the
+    /// least a request needs to be servable. The event loop is returned with it
+    /// because the state holds nothing but its handle, and a deadline armed on a
+    /// handle whose loop has been dropped is not the code under test.
+    fn state_with_a_head() -> (EventLoop<'static, ViewportState>, ViewportState, Output) {
+        let mut event_loop: EventLoop<'static, ViewportState> =
+            EventLoop::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        let output = add_head(&mut state, "UNIT-1", (0, 0));
         (event_loop, state, output)
     }
 
@@ -944,34 +949,6 @@ mod tests {
                 .map(|geometry| geometry.loc.x),
             Some(1920),
             "a 3840x1080 desk is not a layout worth refusing"
-        );
-    }
-
-    /// A configure that names no position must leave the remembered one alone.
-    ///
-    /// The mode, scale and rotation requests are the ones that arrive while a
-    /// monitor is being brought back up — a panel changing a refresh rate, a
-    /// settings dialog setting a rotation — and the rectangle at that moment is
-    /// the backend's invented placement. Writing it down turns one wake's
-    /// connector ordering into the arrangement every later wake restores; the
-    /// guarded write is what keeps the two apart.
-    #[test]
-    fn an_output_configure_without_a_position_keeps_the_remembered_one() {
-        let source = include_str!("output.rs");
-        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
-        let start = source
-            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
-            .expect("output_configure in output.rs");
-        let rest = &source[start..];
-        let end = rest.find("\n/// ").expect("the end of output_configure");
-        let body = &rest[..end];
-        assert!(
-            body.contains("names_a_position(config.x, config.y)"),
-            "the write has to ask whether the request named a position"
-        );
-        assert!(
-            body.contains("remember_output_shape(&output)"),
-            "a request without a position must keep the remembered rectangle"
         );
     }
 
@@ -1260,6 +1237,114 @@ mod tests {
         assert!(
             clear[surfaces..].contains("s.output == output"),
             "the clock cleared has to be this head's surface, not whichever one comes first"
+        );
+    }
+
+    /// A configure that names no position keeps the rectangle the desk was
+    /// arranged at, rather than writing down the backend's invented placement.
+    ///
+    /// The mode, scale and rotation requests are the ones that arrive while a
+    /// monitor is being brought back up, and the live rectangle at that moment
+    /// is whatever the backend last put there. Writing it down turns one wake's
+    /// connector ordering into the arrangement every later wake restores. Run
+    /// against a live head, not pinned on the source: the head is moved the way
+    /// a rescan moves it, and the remembered rectangle is read back.
+    #[test]
+    fn a_configure_without_a_position_keeps_the_remembered_rectangle() {
+        let (_loop, mut state, output) = state_with_a_head();
+        state.remember_output(&output);
+        assert_eq!(
+            state
+                .output_memory
+                .get("UNIT-1")
+                .map(|saved| (saved.x, saved.y)),
+            Some((0, 0)),
+            "the head is arranged at the origin and that is what is remembered"
+        );
+
+        // The backend moves the head — the invented placement a rescan leaves
+        // behind — and a request about its shape, naming no position, arrives
+        // before anything re-arranges the desk.
+        state.map_output_at(&output, (640, 0));
+        assert_eq!(
+            state
+                .space
+                .output_geometry(&output)
+                .map(|geometry| geometry.loc),
+            Some((640, 0).into())
+        );
+        let mut request = configure(None, None);
+        request.vrr = Some(viewport_ipc::event::VrrMode::Off);
+        output_configure(&mut state, request);
+
+        assert_eq!(
+            state
+                .output_memory
+                .get("UNIT-1")
+                .map(|saved| (saved.x, saved.y)),
+            Some((0, 0)),
+            "a request that names no position must not write the live rectangle \
+             down as the arrangement"
+        );
+    }
+
+    /// A head that is switched off leaves the layout, so `output_by_name` no
+    /// longer sees it. `output.configure` has to reach it anyway, or nothing
+    /// can turn it back on: the settings dialog and
+    /// `viewport msg -t output.configure --enabled` both come through here.
+    ///
+    /// A headless pair is the fixture: switching a plain `Output` in a unit
+    /// test off unmaps it from the space, and that is the only thing that
+    /// remembers it — so it is not a head any backend can be asked about. A
+    /// virtual head lives in `headless.outputs`, which is what
+    /// `any_output_by_name` falls back to, exactly as a DRM surface does on
+    /// udev.
+    #[test]
+    fn a_disabled_head_can_be_configured_back_on() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("a virtual head");
+        // A second one, because turning off the only output left on is
+        // refused on purpose — there would be no way back to a screen.
+        let _second = crate::headless::add(&mut state).expect("a second virtual head");
+        let output = state.any_output_by_name(&name).expect("the head");
+
+        let power = |enabled: bool| OutputConfigure {
+            name: name.clone(),
+            enabled: Some(enabled),
+            mode: None,
+            scale: None,
+            transform: None,
+            adaptive_sync: None,
+            vrr: None,
+            mirror: None,
+            x: None,
+            y: None,
+        };
+
+        output_configure(&mut state, power(false));
+        assert!(
+            !state.output_is_enabled(&output),
+            "the head is switched off"
+        );
+        assert!(
+            state.space.output_geometry(&output).is_none(),
+            "a disabled head is out of the layout"
+        );
+        assert!(
+            state.any_output_by_name(&name).is_some(),
+            "a head that is off must still be reachable by name, or nothing can \
+             turn it back on"
+        );
+
+        output_configure(&mut state, power(true));
+        assert!(state.output_is_enabled(&output), "the head comes back on");
+        assert!(
+            state.space.output_geometry(&output).is_some(),
+            "and back into the layout, at the rectangle it was remembered at"
         );
     }
 }

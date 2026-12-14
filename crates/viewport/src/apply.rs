@@ -43,11 +43,12 @@ const MAX_RUNTIME_BINDINGS: usize = 1024;
 /// writer thread — so a failure there (ENOSPC, EACCES) was previously
 /// invisible to the sender: `save` said Ok, the `msg` barrier read success,
 /// and the file still held the previous layout. The generation is the save's
-/// name in both places; this map is the sender's. Entries are dropped as
-/// their failures are answered, and on `session.query`'s flush for the
-/// generations it settles. Bounded by the saves in flight: a new save for a
-/// path supersedes the previous sender's entry for that path, whose failure
-/// (if any) is still answered through the path's own failure list.
+/// name in both places; this map is the sender's. An entry is dropped as soon
+/// as its generation's fate is known — the failure is answered, or the write
+/// landed, or a later save for the same path replaced the blob before the
+/// writer took it — see [`forget_session_save_senders`]. It is therefore
+/// bounded by the saves actually in flight, which was not true while only the
+/// failure path removed one.
 static SESSION_SAVE_SENDERS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
 
 fn session_save_senders() -> &'static Mutex<HashMap<u64, u64>> {
@@ -74,10 +75,33 @@ fn session_save_sender(generation: u64) -> Option<u64> {
         .remove(&generation)
 }
 
+/// Forget the senders of saves whose fate is known.
+///
+/// The map exists only to answer a disk failure to the client that sent the
+/// save. A generation that landed, or that a newer save for the same file
+/// superseded, has no failure left to answer and nothing to remember; keeping
+/// it was an unbounded leak, since success is the ordinary case. Drained with
+/// the failures on the event loop's tick and at `session.query`'s flush (see
+/// [`report_failed_session_saves`]).
+pub(crate) fn forget_session_save_senders(settled: impl IntoIterator<Item = u64>) {
+    let mut senders = session_save_senders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for generation in settled {
+        senders.remove(&generation);
+    }
+}
+
 /// Answer the senders of the saves whose writes failed: one `error` event
 /// per failed save, to the client that sent it (broadcast when the sender
 /// was the compositor itself, client 0). Drained on the event loop's tick;
 /// the writer thread only records, this only reports.
+///
+/// Every other generation that settled — written, or superseded by a newer
+/// save — is forgotten here too. Answering the failures first is what makes
+/// that safe: a failed generation is settled at the same moment it is queued
+/// for an answer, so pruning before the report would drop the sender it is
+/// owed to.
 pub(crate) fn report_failed_session_saves(state: &mut ViewportState) {
     for (generation, _path) in session::take_failures() {
         let Some(client) = session_save_sender(generation) else {
@@ -95,6 +119,7 @@ pub(crate) fn report_failed_session_saves(state: &mut ViewportState) {
             state.ipc.send_to(client, &event);
         }
     }
+    forget_session_save_senders(session::take_settled_generations());
 }
 
 /// Whether carrying this request out would move the keyboard.
@@ -194,6 +219,23 @@ fn reads_only(request: &Request) -> bool {
     )
 }
 
+/// Whether a `view.visible true` maps the window back into the `Space`.
+///
+/// The three facts are the ones the arm used to check inline, with one
+/// missing: `view.minimized` takes a window out of the `Space`, and the shell
+/// sends `visible true` for every window of the desk it switches to — the
+/// minimized ones included — so mapping on `placed && mapped` alone put a
+/// window the person had put away back on screen, hit-testable and stacked over
+/// the focused one. `view_layout` refuses the same combination for the same
+/// reason. A minimized window's `visible` is still recorded by the caller: the
+/// layout that follows an un-minimize maps it.
+///
+/// A free function so the rule can be tested without a `ViewportState`, which
+/// owns a `Display`, a `LoopHandle` and a live `Space`.
+fn visible_maps_into_space(placed: bool, mapped: bool, minimized: bool) -> bool {
+    placed && mapped && !minimized
+}
+
 pub fn apply(state: &mut ViewportState, request: Request) {
     // Who is allowed to ask for what, before anything in here is allowed to
     // touch the session.
@@ -266,8 +308,17 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             let window = view.window.clone();
             let placed = view.placed;
             let mapped = view.mapped;
+            let minimized = view.minimized;
             if visible {
-                if placed && mapped {
+                // A minimized window stays out of the Space. `view.minimized`
+                // took it out, and mapping it back here — the shell sends
+                // `visible true` for every window of the desk it switches to,
+                // minimized ones included — rendered it again and made it
+                // hit-testable, stacked over the focused window, while the
+                // person believed it was put away. `view_layout` refuses the
+                // same combination for the same reason. `visible` is still
+                // recorded, so the layout that follows an un-minimize maps it.
+                if visible_maps_into_space(placed, mapped, minimized) {
                     let location = (view.box_.x, view.box_.y);
                     state.space.map_element(window, location, false);
                     // Mapping stacks on top, which is wrong for a tiled window
@@ -649,6 +700,13 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             // handing back the arrangement from before that save is a desktop
             // that comes up one edit old.
             session::flush();
+            // The flush waited on every save accepted before it — and the
+            // event loop was blocked in it, so no new one could arrive while
+            // it ran. Their fates are all known here: answer the failures now
+            // rather than at the next tick (the asker is owed the layout those
+            // saves carry), which also lets the senders of the ones that
+            // landed be dropped with them.
+            report_failed_session_saves(state);
             let event = Event::SessionRestore {
                 state: session::load(&state.socket_name),
             };
@@ -1894,6 +1952,79 @@ mod tests {
         assert!(
             cap < add,
             "the cap and the extent check have to run before the head is created"
+        );
+    }
+
+    /// `view.visible true` is not enough to put a window back on the desk.
+    ///
+    /// The shell sends it for every window of the desk it switches to, the
+    /// minimized ones included. Mapping on `placed && mapped` alone put a
+    /// window the person had put away back into the `Space`: rendered again,
+    /// hit-testable, and stacked on top of the focused window, while its own
+    /// frame said it was minimized. The rule is a free function so it can be
+    /// run here — the arm around it needs a `ViewportState`, which owns a
+    /// `Display`, a `LoopHandle` and a live `Space`.
+    #[test]
+    fn a_minimized_view_is_not_mapped_back_by_view_visible() {
+        assert!(
+            visible_maps_into_space(true, true, false),
+            "a placed, mapped, un-minimized window comes back with its desk"
+        );
+        assert!(
+            !visible_maps_into_space(true, true, true),
+            "a minimized window must stay out of the Space: it is not drawn, \
+             not hit-tested, and not stacked over the focused one"
+        );
+        // The two facts that were already checked stay checked.
+        assert!(
+            !visible_maps_into_space(true, false, false),
+            "an unmapped window"
+        );
+        assert!(
+            !visible_maps_into_space(false, true, false),
+            "an unplaced window"
+        );
+    }
+
+    /// A save's sender is remembered only until the save's fate is known.
+    ///
+    /// The map exists to answer a *failure* to the client that sent the save,
+    /// so an entry whose generation has landed — or was superseded before the
+    /// writer took it — has nothing left to wait for. Only the failure path
+    /// used to remove one, which grew the map by an entry per save for the
+    /// life of the process. Generations of this test's own, because the map is
+    /// process-wide and these tests run in parallel.
+    #[test]
+    fn a_settled_saves_sender_is_forgotten() {
+        const LANDED: u64 = 9_000_001;
+        const FAILED: u64 = 9_000_002;
+
+        // A deduped identical blob is accepted as generation 0 and has no
+        // sender of its own: the earlier save's is answered for the same bytes.
+        note_session_save_sender(0, 7);
+        assert_eq!(
+            session_save_sender(0),
+            None,
+            "a deduped save records no sender"
+        );
+
+        // Written: nothing left to answer, so the entry goes.
+        note_session_save_sender(LANDED, 7);
+        forget_session_save_senders([LANDED]);
+        assert_eq!(
+            session_save_sender(LANDED),
+            None,
+            "a save whose bytes landed has no failure left to answer"
+        );
+
+        // Failed: the entry is still there for the report to answer with, and
+        // pruning another generation does not take it.
+        note_session_save_sender(FAILED, 7);
+        forget_session_save_senders([LANDED]);
+        assert_eq!(
+            session_save_sender(FAILED),
+            Some(7),
+            "a failed save's sender is still owed its error event"
         );
     }
 }

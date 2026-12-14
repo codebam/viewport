@@ -482,6 +482,19 @@ struct Pending {
     /// first: that is what "everything handed over is on the disk" means.
     accepted: HashMap<PathBuf, u64>,
     written: HashMap<PathBuf, u64>,
+    /// Generations whose outcome is known and which nobody has to wait on
+    /// any more.
+    ///
+    /// A save leaves the queue three ways: it is written, it fails, or a
+    /// newer save for the same file replaces the blob before the writer takes
+    /// it. The first and third are successes as far as the caller is
+    /// concerned — the file holds a save at least as new as the one asked
+    /// about — and the event loop only ever records who sent a save in order
+    /// to answer a *failure* to them. This list is what tells it that record
+    /// has nothing left to wait for, so the per-generation sender map stays
+    /// bounded by the saves actually in flight. Drained by
+    /// [`Writer::take_settled`].
+    settled: Vec<u64>,
     /// Generations whose write failed and whose sender has not been answered
     /// yet: `(generation, path)`. The writer appends, [`Writer::take_failures`]
     /// drains. This is what lets a disk failure reach the `session.save`
@@ -588,7 +601,14 @@ impl Writer {
         let generation = pending.submitted;
         pending.last.insert(path.clone(), blob_digest(&state));
         pending.accepted.insert(path.clone(), generation);
-        pending.newest.insert(path, (generation, state));
+        if let Some((superseded, _)) = pending.newest.insert(path, (generation, state)) {
+            // This blob replaces one the writer never took, so the older
+            // save will never be written and never fail: its outcome is the
+            // newer one's, and its generation is settled now. Without this
+            // the sender recorded for it sat in the map for the life of the
+            // process.
+            pending.settled.push(superseded);
+        }
         drop(pending);
         self.landed.notify_all();
         generation
@@ -637,6 +657,10 @@ impl Writer {
             *failed = (*failed).max(generation);
             pending.failures.push((generation, path.to_path_buf()));
         }
+        // Either way this generation is done: landed, or failed and waiting
+        // to be answered through `take_failures`. The event loop drops the
+        // sender it recorded for it from here (see `take_settled`).
+        pending.settled.push(generation);
         drop(pending);
         self.landed.notify_all();
     }
@@ -645,6 +669,17 @@ impl Writer {
     fn take_failures(&self) -> Vec<(u64, PathBuf)> {
         let mut pending = self.lock();
         std::mem::take(&mut pending.failures)
+    }
+
+    /// The generations whose outcome became known since the last call,
+    /// clearing the list.
+    ///
+    /// A generation here is one the file either holds bytes at least as new
+    /// as, or whose failure is in [`Writer::take_failures`]. Nothing is still
+    /// waiting on it, so the record of who sent it can go.
+    fn take_settled(&self) -> Vec<u64> {
+        let mut pending = self.lock();
+        std::mem::take(&mut pending.settled)
     }
 
     /// Wait until everything handed over has been written — or give up
@@ -937,6 +972,22 @@ pub fn flush() {
 pub fn take_failures() -> Vec<(u64, PathBuf)> {
     match WRITER.get() {
         Some(writer) if writer.threaded => writer.take_failures(),
+        _ => Vec::new(),
+    }
+}
+
+/// The save generations whose outcome became known since the last call:
+/// written, failed, or superseded by a newer save for the same file.
+///
+/// The caller records who sent each save only so an asynchronous failure can
+/// be answered to them ([`take_failures`]); a generation listed here has no
+/// failure left to answer — its bytes are on the disk, a newer save for the
+/// same file is, or it is in the failure list above — so the record can be
+/// dropped. Without this the map grew by one entry per accepted save for the
+/// life of the process, since only the failure path removed one.
+pub fn take_settled_generations() -> Vec<u64> {
+    match WRITER.get() {
+        Some(writer) if writer.threaded => writer.take_settled(),
         _ => Vec::new(),
     }
 }
@@ -2416,6 +2467,81 @@ mod tests {
         assert!(
             check_layout(&deep).is_ok(),
             "one complete object, however deeply nested"
+        );
+    }
+
+    /// A save reports its settlement however it ends, so the sender the event
+    /// loop recorded for it can be dropped.
+    ///
+    /// The writer used to record only *failures*, and the per-generation sender
+    /// map in `apply.rs` removed an entry only when the failure was answered —
+    /// so every save that landed (the ordinary case) left one behind for the
+    /// life of the process. The threaded writer cannot be driven
+    /// deterministically from a test, because the thread takes the blob
+    /// whenever it gets to it, so the bookkeeping is exercised on a `Writer`
+    /// of its own: `submit` and `finished` are the same code the thread runs.
+    #[test]
+    fn a_save_reports_its_settlement_however_it_ends() {
+        let writer = Writer {
+            pending: Mutex::new(Pending::default()),
+            landed: Condvar::new(),
+            threaded: false,
+        };
+        let path = PathBuf::from("/nonexistent/viewport/session-settled.json");
+
+        let first = writer.submit(path.clone(), "{\"version\":1}".to_owned());
+        assert!(first > 0, "a new blob is a new generation");
+        assert!(
+            writer.take_settled().is_empty(),
+            "nothing has settled: the writer has not taken it yet"
+        );
+
+        // The same bytes again: deduped, so no generation of its own and
+        // nothing of its own to settle.
+        assert_eq!(
+            writer.submit(path.clone(), "{\"version\":1}".to_owned()),
+            0,
+            "an identical blob is deduped"
+        );
+        assert!(writer.take_settled().is_empty());
+
+        // The writer takes it and the write lands — settled, and not a failure
+        // to answer.
+        let (taken, taken_path, taken_blob) = writer.take();
+        assert_eq!((taken, taken_path.clone()), (first, path.clone()));
+        writer.finished(taken, &taken_path, &taken_blob, true);
+        assert_eq!(
+            writer.take_settled(),
+            vec![first],
+            "a write that landed is settled too, not only a failed one"
+        );
+        assert!(
+            writer.take_failures().is_empty(),
+            "a write that landed is not a failure to answer"
+        );
+
+        // A newer blob for the same file replaces one the writer never took.
+        // The older save will never be written and never fail, so its fate is
+        // the newer one's and it is settled the moment it is replaced.
+        let second = writer.submit(path.clone(), "{\"version\":1,\"a\":2}".to_owned());
+        let third = writer.submit(path.clone(), "{\"version\":1,\"a\":3}".to_owned());
+        assert_eq!(
+            writer.take_settled(),
+            vec![second],
+            "the superseded generation settles when a newer save replaces it"
+        );
+
+        // And the one it does take settles however its write ends — here
+        // failed, so it is settled *and* in the failure list the event loop
+        // answers from.
+        let (taken, taken_path, taken_blob) = writer.take();
+        assert_eq!((taken, taken_path.clone()), (third, path.clone()));
+        writer.finished(taken, &taken_path, &taken_blob, false);
+        assert_eq!(writer.take_settled(), vec![third]);
+        assert_eq!(
+            writer.take_failures(),
+            vec![(third, path)],
+            "a failed write still reaches the client that asked for it"
         );
     }
 }

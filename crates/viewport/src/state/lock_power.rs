@@ -172,11 +172,28 @@ impl ViewportState {
     /// finds nothing pending and does nothing.
     fn arm_lock_delay(&mut self, delay: std::time::Duration, keep_blanked: bool) {
         tracing::info!("lock: standing black for {delay:?} before locking");
+        // Armed before the pending flag is set, and the result is the rest of
+        // this function. The countdown is the only thing that ever takes the
+        // lock out of the black window: with `idle.lock_pending()` set and no
+        // timer behind it the session stays unlocked for ever, and every
+        // later `lock_session` returns on the pending flag — the idle
+        // deadline, the lid and the `lock` binding all do nothing, silently,
+        // on the one state where doing nothing is a security hole. A delay
+        // that cannot be armed fails closed: lock now.
+        if !self.lock_delay_timer.arm(&self.loop_handle, delay) {
+            tracing::warn!(
+                "lock: the {delay:?} delay could not be armed; locking now rather than \
+                 leaving the session unlocked"
+            );
+            if keep_blanked {
+                self.blank_screens();
+            }
+            self.perform_lock();
+            return;
+        }
         self.lock_delay_keep_blanked = keep_blanked;
         self.idle.arm_lock();
         self.blank_screens();
-
-        self.lock_delay_timer.arm(&self.loop_handle, delay);
     }
 
     /// The black window ran out: lock for real. A cancelled delay is
@@ -215,6 +232,16 @@ impl ViewportState {
     /// the pointer would keep clicks away from the lock screen. The caller
     /// sets focus again afterwards, so the focus a grab restores on the way
     /// out is immediately replaced.
+    ///
+    /// A compositor drag — `Mod4` held with a button down, moving or resizing a
+    /// window — is not a seat grab, so the pointer `unset_grab` above does not
+    /// end it: the state is this one's own. Left running it keeps swallowing
+    /// the lock screen's clicks and emitting `layout.drag` deltas for a desk
+    /// nobody can see. Ended here because this is the one place both lock paths
+    /// pass through — the shell's own screen and an `ext-session-lock-v1`
+    /// client — and a drag that outlived either would be exactly the same
+    /// defect. The end is announced to the shell through the same
+    /// `layout.drag.end` a button release sends.
     pub(crate) fn release_input_grabs(&mut self) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.unset_grab(self);
@@ -224,6 +251,7 @@ impl ViewportState {
             let time = smithay::backend::input::InputTime::now();
             pointer.unset_grab(self, serial, time);
         }
+        self.finish_pointer_drag();
     }
 
     /// Lock the session and ask the shell to draw the lock screen.
@@ -264,7 +292,9 @@ impl ViewportState {
         // A popup's grab and an open portal chooser both outlive a focus
         // move. Dropping the grabs first lets the lock screen take the seat,
         // and cancelling the chooser answers its application and puts the
-        // keyboard nowhere (`restore_focus` refuses while locked).
+        // keyboard nowhere (`restore_focus` refuses while locked). The same
+        // call ends a compositor drag the hand still has — see
+        // `release_input_grabs`.
         self.release_input_grabs();
         self.cancel_screencast_pick();
         self.locked_at = Some(std::time::Instant::now());
