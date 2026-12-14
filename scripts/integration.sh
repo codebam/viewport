@@ -86,9 +86,15 @@ sources+=("$(generate color-representation-v1 \
 # whether the display can do HDR at all.
 sources+=("$(generate color-management-v1 \
 	"$protocols/staging/color-management/color-management-v1.xml")")
+# Vendored for the same reason wlr-layer-shell is: the virtual keyboard
+# protocol lives in wayland-protocols-misc now (where Smithay's server side
+# gets it from), not in the wayland-protocols package this script reads, so
+# there is no installed copy to generate from on a current system.
+sources+=("$(generate virtual-keyboard-unstable-v1 \
+	"$root/protocols/virtual-keyboard-unstable-v1.xml")")
 
 for client in paint capture lock foreign-toplevel output-management workspace background-effect \
-	color-representation color-management; do
+	color-representation color-management virtual-keyboard; do
 	# shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 	cc -std=c11 -Wall -Wextra -Wno-unused-parameter \
 		-I"$work" \
@@ -288,7 +294,8 @@ run session-lock-lifecycle "$root/tests/lock-lifecycle.test.sh" \
 run session-lock-builtin "$root/tests/lock-builtin.test.sh" \
 	"$VIEWPORT" "$work/capture-client" "$work/paint-client"
 run session-lock-delay "$root/tests/lock-delay.test.sh" \
-	"$VIEWPORT" "$work/capture-client" "$work/paint-client"
+	"$VIEWPORT" "$work/capture-client" "$work/paint-client" \
+	"$work/virtual-keyboard-client"
 run foreign-toplevel "$root/tests/foreign-toplevel.test.sh" \
 	"$VIEWPORT" "$work/foreign-toplevel-client" "$work/paint-client"
 run output-management "$root/tests/output-management.test.sh" \

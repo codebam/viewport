@@ -11,12 +11,17 @@
 # lock rather than letting it fire at second two regardless.
 #
 # Modeled on lock-builtin.test.sh: same harness, same capture client
-# discipline, same PID-only cleanup.
+# discipline, same PID-only cleanup. The deliberate act is a real key
+# through a virtual keyboard (`tests/virtual-keyboard-client.c`), because
+# the control socket's synthetic input carries no idle-activity half and
+# cannot cancel anything — `input.key` would prove the opposite of what
+# this file claims.
 set -uo pipefail
 
-VIEWPORT=${1:?usage: lock-delay.test.sh VIEWPORT CAPTURE_CLIENT PAINT_CLIENT}
+VIEWPORT=${1:?usage: lock-delay.test.sh VIEWPORT CAPTURE_CLIENT PAINT_CLIENT VIRTUAL_KEYBOARD_CLIENT}
 CAPTURE_CLIENT=${2:?}
 PAINT_CLIENT=${3:?}
+VIRTUAL_KEYBOARD_CLIENT=${4:?}
 
 WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
@@ -43,9 +48,13 @@ chmod 700 "$WORK/runtime"
 export XDG_RUNTIME_DIR="$WORK/runtime"
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 
-cat >"$WORK/delay.json" <<'JSON'
-{ "idle": {"lock_delay": 2} }
-JSON
+# Five seconds of black phase: long enough that a capture and a keypress
+# both land inside the window on a slow runner, short enough that waiting
+# out a cancelled countdown costs seconds rather than patience. Every
+# wait below that has to outlast the delay is derived from this, so the
+# two cannot drift apart.
+DELAY=5
+printf '{ "idle": {"lock_delay": %s} }\n' "$DELAY" >"$WORK/delay.json"
 
 SOCKET=
 start_compositor() {
@@ -77,6 +86,39 @@ fail() {
 	status=1
 }
 
+# How many times a log line has been said. The phases below count rather
+# than grep once, so the second lock's lines cannot be satisfied by the
+# first lock's.
+count_log() {
+	grep -c "$1" "$LOG" 2>/dev/null || true
+}
+
+# Wait (in tenths of a second) for a log line to have been said $3 times.
+wait_for_count() {
+	local pattern=$1 want=$2 tenths=$3 _
+	for _ in $(seq "$tenths"); do
+		[ "$(count_log "$pattern")" -ge "$want" ] && return 0
+		sleep 0.1
+	done
+	[ "$(count_log "$pattern")" -ge "$want" ]
+}
+
+# Ask for a lock, the way the `lock` binding and the power menu's row do.
+ask_lock() {
+	if ! msg -t session.lock >"$WORK/msg.log" 2>&1; then
+		echo "FAIL the compositor would not take a lock"
+		cat "$WORK/msg.log"
+		sed -n '1,60p' "$LOG"
+		exit 2
+	fi
+}
+
+# Every pixel black, as the capture client decides it. Redirected so a
+# failure can show what the capture actually saw.
+capture_black() {
+	"$CAPTURE_CLIENT" --output 000000 >"$WORK/capture.log" 2>&1
+}
+
 if ! start_compositor "$WORK/delay.json"; then
 	echo "FAIL the compositor never published a wayland socket"
 	tail -20 "$LOG"
@@ -106,41 +148,119 @@ if [ -z "$placed" ]; then
 fi
 echo "ok   the red window is on screen"
 
-# Ask for a lock. The black phase has to be visible in the log before any
-# lock screen can be drawn, and the session must still be answerable.
-if ! msg -t session.lock >"$WORK/msg.log" 2>&1; then
-	echo "FAIL the compositor would not take a lock"
-	cat "$WORK/msg.log"
-	sed -n '1,60p' "$LOG"
+# The desktop the black phase has to hide, proven present by capture
+# rather than by the placement line above: a headless desk with nothing
+# visible is already black, and "black during the delay" would then pass
+# against a compositor that never stood anything down at all.
+if capture_black; then
+	echo "FAIL nothing visible on screen before the lock, so the test would"
+	echo "     pass no matter what the delay did"
+	tail -20 "$WORK/capture.log"
+	tail -20 "$LOG"
 	exit 2
 fi
-sleep 0.5
+echo "ok   the desktop is visible in the capture before the delay"
 
-if grep -q "lock: standing black for" "$LOG"; then
-	echo "ok   the lock delay stood the outputs black"
-else
-	fail "no black phase before the lock"
+# ── First lock: a deliberate act during the black phase cancels it ─────────
+
+ask_lock
+if ! wait_for_count "lock: standing black for" 1 50; then
+	echo "FAIL no black phase before the lock"
 	grep -i "lock" "$LOG" | tail -10
+	exit 2
 fi
 
-if ! grep -q "lock: delay over; locking" "$LOG"; then
-	echo "ok   the session is not locked during the black phase"
+# Still inside the window: the capture is black and the session has not
+# locked. The black is a blanked output, not a lock screen — there is no
+# lock yet for a screen to be drawn over, and the log must not claim one.
+if capture_black; then
+	echo "ok   the capture is black during the delay, before any lock"
+else
+	fail "the desktop is still visible during the black phase"
+	tail -5 "$WORK/capture.log"
+fi
+if [ "$(count_log 'lock: delay over; locking')" -eq 0 ] \
+	&& ! grep -q "session locked" "$LOG"; then
+	echo "ok   and the session is not locked during the black phase"
 else
 	fail "the lock fired inside its own delay window"
 fi
 
-# The delay runs out and the real lock happens.
-sleep 2.5
-if grep -q "lock: delay over; locking" "$LOG"; then
+# The deliberate act: one key press and release through a virtual
+# keyboard, which reaches the same idle-activity path a physical
+# keyboard's does. Sent well inside the window — the capture above is
+# the only thing between the arm and here, and it takes a fraction of
+# the delay on anything this suite runs on.
+if ! "$VIRTUAL_KEYBOARD_CLIENT" >"$WORK/vkb.log" 2>&1; then
+	fail "could not send a deliberate key during the black phase"
+	cat "$WORK/vkb.log"
+fi
+
+# Past where the delay would have run out. A countdown that activity
+# merely fails to reset — or a key that never became activity — fires
+# here, at its original second, and says so.
+sleep $((DELAY + 2))
+if [ "$(count_log 'lock: delay over; locking')" -eq 0 ]; then
+	echo "ok   the cancelled lock did not fire when the delay ran out"
+else
+	fail "the lock fired at expiry despite the keypress during the black phase"
+	grep -E "lock:|session locked" "$LOG" | tail -5
+fi
+if ! grep -q "session locked" "$LOG"; then
+	echo "ok   and the session never locked"
+else
+	fail "a cancelled lock delay locked the session anyway"
+fi
+
+# The cancel woke the outputs: the desktop the delay hid is back in the
+# capture. (The wake is also what makes the second lock below a fresh
+# arm rather than a re-ask over a scaled-down, still-pending one.)
+if capture_black; then
+	fail "the outputs stayed black after the cancel woke them"
+	tail -5 "$WORK/capture.log"
+else
+	echo "ok   and the desktop is visible again after the cancel"
+fi
+
+# ── Second lock: left alone, the delay runs out and the lock lands ─────────
+
+ask_lock
+if ! wait_for_count "lock: standing black for" 2 50; then
+	echo "FAIL the second lock never stood the outputs black"
+	grep -i "lock" "$LOG" | tail -10
+	exit 2
+fi
+
+if capture_black; then
+	echo "ok   the second delay is black in the capture too"
+else
+	fail "the desktop is visible during the second black phase"
+	tail -5 "$WORK/capture.log"
+fi
+if [ "$(count_log 'lock: delay over; locking')" -eq 0 ]; then
+	echo "ok   and still unlocked while the second delay runs"
+else
+	fail "the second lock fired inside its own delay window"
+fi
+
+if wait_for_count "lock: delay over; locking" 1 100; then
 	echo "ok   the lock fired when the delay ran out"
 else
 	fail "the delayed lock never fired"
+	grep -i "lock" "$LOG" | tail -10
 fi
 
-if "$CAPTURE_CLIENT" --output 000000; then
+if grep -q "session locked" "$LOG"; then
+	echo "ok   and the session locked"
+else
+	fail "the delayed lock fired without locking the session"
+fi
+
+if capture_black; then
 	echo "ok   and the lock screen is black"
 else
 	fail "the desktop is still on screen behind a locked session"
+	tail -5 "$WORK/capture.log"
 fi
 
 exit "$status"
