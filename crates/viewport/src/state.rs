@@ -3991,13 +3991,23 @@ impl ViewportState {
     /// ways for the two to disagree.
     pub fn confirm_output_revert(&mut self) {
         self.output_revert_prior_touched = None;
-        self.output_revert_mirrors = None;
+        let mirrors = self.output_revert_mirrors.take();
         if let Some(confirmed) = self.output_revert.take() {
-            for change in confirmed {
-                if self.output_settings_touched.contains(&change.name) {
-                    if let Some(output) = self.any_output_by_name(&change.name) {
+            let mut names: std::collections::BTreeSet<String> =
+                confirmed.into_iter().map(|change| change.name).collect();
+            if let Some(mirrors) = mirrors {
+                // A mirror sink is omitted from `heads()` and so from the
+                // confirmed head snapshot; a sink detached during the window
+                // is named only by the mirror topology. Confirm its new
+                // independent overlay here too, matching an attach whose sink
+                // was already a head in the snapshot.
+                names.extend(mirrors.into_keys());
+            }
+            for name in names {
+                if self.output_settings_touched.contains(&name) {
+                    if let Some(output) = self.any_output_by_name(&name) {
                         let overlay = self.output_overlay_for(&output);
-                        self.saved_output_overlays.insert(change.name, overlay);
+                        self.saved_output_overlays.insert(name, overlay);
                     }
                 }
             }

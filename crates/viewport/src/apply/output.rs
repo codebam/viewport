@@ -46,13 +46,21 @@ pub(crate) fn output_configure_matches_live(
     output: &Output,
     config: &OutputConfigure,
 ) -> bool {
+    // Resolve the named mode first: an unresolvable mode matches nothing,
+    // even beside a power request that would otherwise be treated as a no-op
+    // on a head that is already off. Returning false hands it to
+    // `output_configure`, which refuses the whole message.
+    let resolved_mode = match config.mode {
+        Some(requested) => match resolve_output_mode(output, requested) {
+            Some(mode) => Some(mode),
+            None => return false,
+        },
+        None => None,
+    };
     if config.enabled == Some(false) {
         return !state.output_is_enabled(output);
     }
 
-    let resolved_mode = config
-        .mode
-        .and_then(|requested| resolve_output_mode(output, requested));
     if let Some(mode) = resolved_mode {
         // Preferred as well as current: naming a mode also makes it the
         // advertised preferred one, so a head whose current mode matches but
@@ -100,15 +108,117 @@ pub(crate) fn output_configure_matches_live(
         }
     }
 
-    // A mode, a scale or a rotation maps an output that is switched off back
-    // into the space as it applies, so one of those named for an unmapped
-    // output is work even when its value matches what the output carries.
-    let geometry_named =
-        resolved_mode.is_some() || config.scale.is_some() || config.transform.is_some();
+    // A mode, a scale, a rotation or a position maps an output that is
+    // switched off back into the space as it applies, so one named for an
+    // unmapped output is work even when its value matches what the output
+    // carries while dark.
+    let geometry_named = config.x.is_some()
+        || config.y.is_some()
+        || config.mode.is_some()
+        || config.scale.is_some()
+        || config.transform.is_some();
     if !state.output_is_enabled(output) && (geometry_named || config.enabled == Some(true)) {
         return false;
     }
     true
+}
+
+/// What a refused `output_configure` has to put back.
+///
+/// A mode request mutates the output's description, enables a dark head, arms
+/// the twelve-second revert and records the head as touched before
+/// `set_output_mode` is asked to program the CRTC, and `configure_mirror` can
+/// reject a topology after the snapshot was taken. A refusal that returned
+/// without undoing those left a head half-described, clients told a shape the
+/// panel is not scanning, and a revert countdown for a change that never
+/// landed. The prior values are captured once, before any of it.
+struct OutputApplySnapshot {
+    name: String,
+    enabled: bool,
+    transform: SmithayTransform,
+    scale: Scale,
+    vrr: Option<viewport_ipc::event::VrrMode>,
+    vrr_wanted: Option<bool>,
+    vrr_retry_at: Option<std::time::Instant>,
+    touched_before: bool,
+    revert_was_armed: bool,
+}
+
+impl OutputApplySnapshot {
+    fn capture(state: &ViewportState, output: &Output) -> Self {
+        let name = output.name();
+        let vrr_retry_at = state.udev.as_ref().and_then(|udev| {
+            udev.surfaces()
+                .find(|surface| surface.output == *output)
+                .and_then(|surface| surface.vrr_retry_at)
+        });
+        Self {
+            vrr: state.output_vrr.get(&name).copied(),
+            vrr_wanted: state.output_vrr_wanted.get(&name).copied(),
+            touched_before: state.output_settings_touched.contains(&name),
+            revert_was_armed: state.output_revert.is_some(),
+            enabled: state.output_is_enabled(output),
+            transform: output.current_transform(),
+            scale: output.current_scale(),
+            name,
+            vrr_retry_at,
+        }
+    }
+}
+
+/// Undo the partial application a refused configure left behind.
+fn rollback_output_configure(
+    state: &mut ViewportState,
+    output: &Output,
+    snapshot: &OutputApplySnapshot,
+    armed_revert_here: bool,
+) {
+    if state.output_is_enabled(output) != snapshot.enabled {
+        state.set_output_enabled(output, snapshot.enabled);
+        state.remap_placed_views();
+    }
+    output.change_current_state(None, Some(snapshot.transform), Some(snapshot.scale), None);
+    match snapshot.vrr {
+        Some(vrr) => {
+            state.output_vrr.insert(snapshot.name.clone(), vrr);
+        }
+        None => {
+            state.output_vrr.remove(&snapshot.name);
+        }
+    }
+    match snapshot.vrr_wanted {
+        Some(wanted) => {
+            state
+                .output_vrr_wanted
+                .insert(snapshot.name.clone(), wanted);
+        }
+        None => {
+            state.output_vrr_wanted.remove(&snapshot.name);
+        }
+    }
+    if let Some(surface) = state
+        .udev
+        .as_mut()
+        .and_then(|udev| udev.surfaces_mut().find(|s| s.output == *output))
+    {
+        surface.vrr_retry_at = snapshot.vrr_retry_at;
+    }
+    if !snapshot.touched_before {
+        state.output_settings_touched.remove(&snapshot.name);
+    }
+    if armed_revert_here && !snapshot.revert_was_armed {
+        state.output_revert = None;
+        state.output_revert_prior_touched = None;
+        state.output_revert_mirrors = None;
+        state.output_revert_timer.cancel();
+    }
+    // The description and the layer map were moved for a shape the CRTC
+    // refused; put the map and the layout clients see back in step with what
+    // the panel is actually scanning.
+    state.output_reshaped(output);
+    state.notify_output_layout();
+    state.advertise_outputs();
+    state.needs_render = true;
 }
 
 pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigure) {
@@ -210,6 +320,31 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             }
         }
     }
+    // What this request changes and where a returning head will be put.
+    // Worked out before the geometry guard below: a bare enable and a mirror
+    // detach both map a head back into the layout, and the rectangle they
+    // will produce is one the guard has to validate with everything else.
+    let previous_mirror = state.output_mirrors.get(&config.name).cloned();
+    let wanted_mirror = config
+        .mirror
+        .as_deref()
+        .filter(|source| !source.is_empty())
+        .map(str::to_owned);
+    let mirror_changed = config.mirror.is_some() && previous_mirror != wanted_mirror;
+    let geometry_named = config.x.is_some()
+        || config.y.is_some()
+        || config.mode.is_some()
+        || config.scale.is_some()
+        || config.transform.is_some();
+    let previously_enabled = state.output_is_enabled(&output);
+    // A geometry request naming a switched-off head maps it back into the
+    // space; it has to enable the head on the way, or the output sits dark in
+    // `Space` and inflates the count the last-output guard below trusts.
+    let auto_enable = config.enabled.is_none() && geometry_named && !previously_enabled;
+    let enables_transition = !previously_enabled && (config.enabled == Some(true) || auto_enable);
+    let mirror_detach = mirror_changed && wanted_mirror.is_none() && previous_mirror.is_some();
+    let mirror_detach_maps = mirror_detach && previously_enabled;
+
     // A coordinate inside the bound is not a rectangle inside it: a monitor
     // at `MAX_LAYOUT_COORD` with any size puts its far edge past the bound
     // the pointer clamp later sums. `apply_output_configuration` refuses
@@ -219,20 +354,18 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     // the output's own where they are not.
     //
     // A geometry change that names no position is checked too, against the
-    // position the output already has (or the one it is remembered at, where
-    // it will land when turned back on): shrinking the scale, rotating, or
-    // switching to a larger mode grows the rectangle in place, and a far
-    // edge inside the bound at the old shape can be past it at the new one.
-    // With no mode to project — none named that resolves, and none current —
-    // there is no rectangle to approve, so the request is refused rather
-    // than waved through: every backend that registers an output gives it
-    // a mode, so this is the fail-closed answer for one that has none.
-    if config.x.is_some()
-        || config.y.is_some()
-        || config.mode.is_some()
-        || config.scale.is_some()
-        || config.transform.is_some()
-    {
+    // position the output already has (or the one it will land at when
+    // enabled, or the one it is remembered at): shrinking the scale,
+    // rotating, or switching to a larger mode grows the rectangle in place,
+    // and a far edge inside the bound at the old shape can be past it at the
+    // new one. A bare enable is a geometry change too — `set_output_enabled`
+    // maps the head again — and so is detaching a mirror sink, which
+    // `configure_mirror` maps back beside its source. With no mode to project
+    // — none named that resolves, and none current — there is no rectangle to
+    // approve, so the request is refused rather than waved through: every
+    // backend that registers an output gives it a mode, so this is the
+    // fail-closed answer for one that has none.
+    if geometry_named || enables_transition || mirror_detach_maps {
         use crate::output_management::{
             layout_extent, layout_extent_ok, logical_size, projected_rect_ok,
         };
@@ -249,23 +382,49 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         let scale = config
             .scale
             .unwrap_or_else(|| output.current_scale().fractional_scale());
-        let remembered = state.output_memory.get(&output.name());
-        let x = config.x.unwrap_or_else(|| {
-            state
-                .space
-                .output_geometry(&output)
-                .map(|geometry| geometry.loc.x)
-                .or_else(|| remembered.map(|saved| saved.x))
+        let (base_x, base_y) = if mirror_detach_maps {
+            // `configure_mirror`'s detach branch puts the sink immediately to
+            // the right of its source's rectangle, or at the origin if the
+            // source has no geometry. Validate the rectangle it will map.
+            previous_mirror
+                .as_deref()
+                .and_then(|source| state.any_output_by_name(source))
+                .and_then(|source| state.space.output_geometry(&source))
+                .map(|geometry| {
+                    (
+                        geometry.loc.x.saturating_add(geometry.size.w),
+                        geometry.loc.y,
+                    )
+                })
                 .unwrap_or_default()
-        });
-        let y = config.y.unwrap_or_else(|| {
+        } else if enables_transition {
+            // `set_output_enabled` restores the remembered position or puts
+            // the head to the right of everything already mapped, not at the
+            // origin. Validate that placement rather than `(0, 0)`.
             state
-                .space
-                .output_geometry(&output)
-                .map(|geometry| geometry.loc.y)
-                .or_else(|| remembered.map(|saved| saved.y))
-                .unwrap_or_default()
-        });
+                .output_memory
+                .get(&config.name)
+                .map(|saved| (saved.x, saved.y))
+                .unwrap_or_else(|| {
+                    let x = state
+                        .space
+                        .outputs()
+                        .filter(|other| *other != &output)
+                        .filter_map(|other| state.space.output_geometry(other))
+                        .map(|geometry| geometry.loc.x.saturating_add(geometry.size.w))
+                        .max()
+                        .unwrap_or(0);
+                    (x, 0)
+                })
+        } else if let Some(geometry) = state.space.output_geometry(&output) {
+            (geometry.loc.x, geometry.loc.y)
+        } else if let Some(remembered) = state.output_memory.get(&config.name) {
+            (remembered.x, remembered.y)
+        } else {
+            (0, 0)
+        };
+        let x = config.x.unwrap_or(base_x);
+        let y = config.y.unwrap_or(base_y);
         let inside =
             mode_size.is_some_and(|mode_size| projected_rect_ok(x, y, mode_size, transform, scale));
         if !inside {
@@ -370,24 +529,6 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             return;
         }
     }
-    // Whether the mapping this request names differs from the one in place.
-    // `mirror` is the one field whose change is applied before the no-op check
-    // below; `configure_mirror` skips the teardown and rebuild when it does
-    // not change, but the tail after a change still has to run.
-    let previous_mirror = state.output_mirrors.get(&config.name).cloned();
-    let wanted_mirror = config
-        .mirror
-        .as_deref()
-        .filter(|source| !source.is_empty())
-        .map(str::to_owned);
-    let mirror_changed = config.mirror.is_some() && previous_mirror != wanted_mirror;
-    if let Some(source) = config.mirror.as_deref() {
-        if let Err(e) = state.configure_mirror(&output, Some(source)) {
-            reject(state, "output.configure", &e);
-            return;
-        }
-    }
-
     // The last refusal, hoisted out of the `enabled` branch below so that
     // every `return` meaning "nothing happened" is above the point where the
     // change becomes provisional. A refused configuration that had already
@@ -398,6 +539,14 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     // recovered from by pointing at a screen, which is why this is refused at
     // all — the same rule `apply_output_configuration` follows.
     let disabling_logical = state.space.outputs().any(|candidate| candidate == &output);
+    // Count what is actually lit, not everything in `Space`: a stale dark head
+    // the backend calls disabled may still be mapped, and must not count as a
+    // surviving screen that lets the last lit display be switched off.
+    let lit_logical = state
+        .space
+        .outputs()
+        .filter(|candidate| state.output_is_enabled(candidate))
+        .count();
     let has_surviving_mirror = state.output_mirrors.iter().any(|(sink, source)| {
         source == &config.name
             && state
@@ -406,7 +555,7 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     });
     if config.enabled == Some(false)
         && disabling_logical
-        && state.space.outputs().count() <= 1
+        && lit_logical <= 1
         && !has_surviving_mirror
     {
         reject(
@@ -438,21 +587,40 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
     // somebody has an opinion about — after the last `return` that means
     // "nothing happened", and before the first line that means something did.
     //
-    // Which fields count: a mode, a scale, a rotation or the power. Those are
-    // the four that can leave a person looking at a screen they can no longer
-    // read the undo button on. A position cannot — a monitor moved in the
-    // layout is still showing what it showed — so moving one does not start a
-    // countdown, and a panel dragging a monitor about does not have to answer
-    // a dialog for every pixel of it.
+    // Which fields count: a mode, a scale, a rotation, the power, a mirror
+    // group change, or a geometry request that turns a dark head back on.
+    // Those are the ones that can leave a person looking at a screen they can
+    // no longer read the undo button on. A bare position on a head already on
+    // cannot — a monitor moved in the layout is still showing what it showed
+    // — so moving one does not start a countdown, and a panel dragging a
+    // monitor about does not have to answer a dialog for every pixel of it.
+    //
+    // The snapshot is taken before the arm so that a refused mode or mirror
+    // topology (below) can put back the state the apply had begun to change,
+    // and the mirror change itself is applied after the snapshot so that an
+    // unconfirmed attach or detach is undone by the countdown rather than
+    // becoming the new baseline.
+    let snapshot = OutputApplySnapshot::capture(state, &output);
     let risky = config.mode.is_some()
         || config.scale.is_some()
         || config.transform.is_some()
-        || config.enabled.is_some();
+        || config.enabled.is_some()
+        || auto_enable
+        || mirror_changed;
+    let mut armed_revert_here = false;
     if !state.output_config_replay {
         if risky {
+            armed_revert_here = !snapshot.revert_was_armed;
             state.arm_output_revert();
         }
         state.output_settings_touched.insert(config.name.clone());
+    }
+    if let Some(source) = config.mirror.as_deref() {
+        if let Err(e) = state.configure_mirror(&output, Some(source)) {
+            rollback_output_configure(state, &output, &snapshot, armed_revert_here);
+            reject(state, "output.configure", &e);
+            return;
+        }
     }
 
     // Turning a screen off, which this request has documented since it was
@@ -505,6 +673,13 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         // returning head while the windows sat unmapped on it. The skip at
         // `output_configure_matches_live` already covers the config that names
         // nothing different; this is about the one that changed the power.
+        state.remap_placed_views();
+    } else if auto_enable {
+        // A geometry request on a head that is switched off maps it back into
+        // the space in the tail below. Enable it first, with the same
+        // bookkeeping an explicit `enabled: true` runs, so it is a lit head in
+        // `Space` rather than a dark one the last-output guard counts.
+        state.set_output_enabled(&output, true);
         state.remap_placed_views();
     }
 
@@ -574,11 +749,13 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         // A refusal here rejects the request instead: the mode is not made
         // preferred, the head is not recorded as configured, and the
         // clients are told through the rejection rather than a layout that
-        // never landed. The transform/scale above have already moved the
-        // description; that is the same partial application the management
-        // path leaves behind a refused mode, and the next request retries
-        // from the mode the panel is actually scanning.
+        // never landed. Everything above this point — the enabled head, the
+        // VRR policy, the transform/scale description, the armed revert and
+        // the touched mark — is put back before the refusal, so a display that
+        // refuses the mode leaves no half-applied state and no countdown
+        // waiting to undo a change that never happened.
         if !state.set_output_mode(&output, mode) {
+            rollback_output_configure(state, &output, &snapshot, armed_revert_here);
             reject(
                 state,
                 "output.configure",
@@ -642,6 +819,10 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             .output_revert
             .as_deref()
             .is_none_or(|changes| !changes.iter().any(|c| c.name == config.name))
+        && state
+            .output_revert_mirrors
+            .as_ref()
+            .is_none_or(|mirrors| !mirrors.contains_key(&config.name))
     {
         state
             .saved_output_overlays
@@ -1345,6 +1526,510 @@ mod tests {
         assert!(
             state.space.output_geometry(&output).is_some(),
             "and back into the layout, at the rectangle it was remembered at"
+        );
+    }
+
+    /// A geometry request on a switched-off head maps it back into `Space`.
+    /// It has to enable the head on the way: mapping it while the backend
+    /// still calls it disabled left a dark output in `Space`, and the
+    /// last-output guard counts `Space` outputs — so the one lit display
+    /// could then be switched off, leaving every screen dark.
+    #[test]
+    fn a_geometry_configure_on_a_disabled_head_enables_it_rather_than_mapping_it_dark() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let first = crate::headless::add(&mut state).expect("a virtual head");
+        let second = crate::headless::add(&mut state).expect("a second virtual head");
+        let first_output = state.any_output_by_name(&first).expect("the first head");
+        let second_output = state.any_output_by_name(&second).expect("the second head");
+        let request = |name: &str, enabled: Option<bool>, scale: Option<f64>| OutputConfigure {
+            name: name.to_owned(),
+            enabled,
+            mode: None,
+            scale,
+            transform: None,
+            adaptive_sync: None,
+            vrr: None,
+            mirror: None,
+            x: None,
+            y: None,
+        };
+
+        output_configure(&mut state, request(&first, Some(false), None));
+        state.confirm_output_revert();
+        assert!(!state.output_is_enabled(&first_output));
+        assert!(state.space.output_geometry(&first_output).is_none());
+
+        // `enabled: None` plus a geometry field: the head is mapped back into
+        // `Space`, so it has to be enabled rather than left dark in it.
+        output_configure(&mut state, request(&first, None, Some(2.0)));
+        assert!(
+            state.output_is_enabled(&first_output),
+            "a geometry configure must not leave the head dark in the space"
+        );
+        assert!(
+            state.space.output_geometry(&first_output).is_some(),
+            "the geometry configure maps the head it enabled"
+        );
+        assert_eq!(
+            state
+                .space
+                .outputs()
+                .filter(|output| !state.output_is_enabled(output))
+                .count(),
+            0,
+            "no disabled head may sit in the space inflating the last-output count"
+        );
+
+        // With two genuinely lit heads, disabling one is allowed; the last
+        // one still stays on.
+        output_configure(&mut state, request(&second, Some(false), None));
+        assert!(!state.output_is_enabled(&second_output));
+        output_configure(&mut state, request(&first, Some(false), None));
+        assert!(
+            state.output_is_enabled(&first_output),
+            "the last lit output must be refused even after a geometry configure on the other head"
+        );
+    }
+
+    /// Even if a stale dark head is left mapped in `Space` (the state the
+    /// geometry configure above used to create), the last-output guard counts
+    /// lit outputs rather than `Space` members, so it still refuses to turn
+    /// off the only screen that is actually on.
+    #[test]
+    fn a_dark_head_left_in_the_space_does_not_let_the_last_lit_output_be_switched_off() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let first = crate::headless::add(&mut state).expect("a virtual head");
+        let second = crate::headless::add(&mut state).expect("the lit virtual head");
+        let first_output = state.any_output_by_name(&first).expect("the first head");
+        let second_output = state.any_output_by_name(&second).expect("the second head");
+        // Leave the first head mapped while marking it disabled, as the old
+        // geometry path did.
+        state
+            .headless
+            .as_mut()
+            .expect("headless")
+            .disabled
+            .insert(first.clone());
+        assert!(!state.output_is_enabled(&first_output));
+        assert!(state.space.outputs().any(|output| output == &first_output));
+
+        output_configure(
+            &mut state,
+            OutputConfigure {
+                name: second.clone(),
+                enabled: Some(false),
+                mode: None,
+                scale: None,
+                transform: None,
+                adaptive_sync: None,
+                vrr: None,
+                mirror: None,
+                x: None,
+                y: None,
+            },
+        );
+
+        assert!(
+            state.output_is_enabled(&second_output),
+            "a dark head left in Space must not count as the surviving lit screen"
+        );
+    }
+
+    /// A refused modeset has to put back everything the request touched before
+    /// `set_output_mode` answered: transform, scale, VRR bookkeeping, enabled
+    /// state, the touched mark and the provisional revert arm. The rollback
+    /// itself is exercised here; the wiring to the refusal is pinned on the
+    /// source beside it because a CRTC refusal cannot be produced headlessly.
+    #[test]
+    fn a_refused_mode_rolls_back_partial_mutations_and_disarms_its_revert() {
+        let (_loop, mut state, output) = state_with_a_head();
+        let snapshot = OutputApplySnapshot::capture(&state, &output);
+        assert!(!snapshot.revert_was_armed);
+
+        // What `output_configure` has done by the time the CRTC says no.
+        state.arm_output_revert();
+        state.output_settings_touched.insert("UNIT-1".to_owned());
+        output.change_current_state(
+            None,
+            Some(SmithayTransform::_90),
+            Some(Scale::Fractional(2.0)),
+            None,
+        );
+        state
+            .output_vrr
+            .insert("UNIT-1".to_owned(), viewport_ipc::event::VrrMode::Always);
+        state.output_vrr_wanted.insert("UNIT-1".to_owned(), true);
+        rollback_output_configure(&mut state, &output, &snapshot, true);
+
+        assert_eq!(
+            output.current_transform(),
+            snapshot.transform,
+            "a refused mode leaves the output described as it was"
+        );
+        assert_eq!(
+            output.current_scale().fractional_scale(),
+            snapshot.scale.fractional_scale(),
+            "a refused mode restores the scale description"
+        );
+        assert!(!state.output_vrr.contains_key("UNIT-1"));
+        assert!(!state.output_vrr_wanted.contains_key("UNIT-1"));
+        assert!(
+            state.output_settings_touched.is_empty(),
+            "a refused configure is not something the head was configured with"
+        );
+        assert!(state.output_revert.is_none());
+        assert!(state.output_revert_prior_touched.is_none());
+        assert!(state.output_revert_mirrors.is_none());
+
+        // And the wiring: the refusal block must call the rollback before
+        // rejecting and returning.
+        fn strip_line_comments(source: &str) -> String {
+            source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let source = include_str!("output.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = strip_line_comments(&rest[..end]);
+        let refused = body
+            .find("if !state.set_output_mode(&output, mode)")
+            .expect("the CRTC refusal");
+        let preferred = body
+            .find("output.set_preferred(mode);")
+            .expect("the preferred mode after a successful programme");
+        let block = &body[refused..preferred];
+        assert!(
+            block.contains(
+                "rollback_output_configure(state, &output, &snapshot, armed_revert_here);"
+            ),
+            "a refused mode must restore the state it mutated before answering failed"
+        );
+        assert!(block.contains("reject(") && block.contains("return;"));
+
+        let rollback = source
+            .find("fn rollback_output_configure(")
+            .expect("rollback_output_configure in output.rs");
+        let rollback_end = source[rollback..]
+            .find("\n}\n")
+            .map(|at| rollback + at + 3)
+            .expect("the end of rollback_output_configure");
+        let rollback_body = strip_line_comments(&source[rollback..rollback_end]);
+        for marker in [
+            "state.set_output_enabled(output, snapshot.enabled)",
+            "output.change_current_state(None, Some(snapshot.transform), Some(snapshot.scale), None)",
+            "state.output_revert = None;",
+            "state.output_revert_timer.cancel();",
+            "state.output_settings_touched.remove(&snapshot.name);",
+            "state.output_reshaped(output);",
+            "state.notify_output_layout();",
+            "state.advertise_outputs();",
+        ] {
+            assert!(
+                rollback_body.contains(marker),
+                "rollback_output_configure must put back {marker:?}"
+            );
+        }
+    }
+
+    /// A mirror change is a provisional monitor change like any other: the
+    /// snapshot has to be taken before `configure_mirror` runs, and the
+    /// unconfirmed sink must not overwrite its last confirmed overlay.
+    #[test]
+    fn an_output_configure_mirror_change_arms_the_revert_and_holds_its_overlay() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("a virtual source");
+        let sink = crate::headless::add(&mut state).expect("a virtual sink");
+        let sink_output = state.any_output_by_name(&sink).expect("the sink head");
+        let mirror = |name: &str, source: Option<&str>| OutputConfigure {
+            name: name.to_owned(),
+            enabled: None,
+            mode: None,
+            scale: None,
+            transform: None,
+            adaptive_sync: None,
+            vrr: None,
+            mirror: source.map(str::to_owned),
+            x: None,
+            y: None,
+        };
+
+        output_configure(&mut state, mirror(&sink, Some(&source)));
+        assert_eq!(state.output_mirrors.get(&sink), Some(&source));
+        assert!(
+            state.output_revert.is_some(),
+            "a mirror change must arm the twelve-second revert"
+        );
+        assert_eq!(
+            state.output_revert_mirrors,
+            Some(std::collections::HashMap::new()),
+            "the snapshot is the topology from before the attach"
+        );
+        assert!(
+            !state.saved_output_overlays.contains_key(&sink),
+            "an unconfirmed mirror change is not saved before confirm"
+        );
+
+        // Confirming records the confirmed mirrored overlay for the sink.
+        state.confirm_output_revert();
+        let confirmed_overlay = state
+            .saved_output_overlays
+            .get(&sink)
+            .cloned()
+            .expect("the confirmed sink overlay is recorded");
+        assert_eq!(confirmed_overlay.mirror, Some(source.clone()));
+
+        // Detaching while unconfirmed arms another revert, snapshots the
+        // mirror topology before the detach, and leaves the last confirmed
+        // overlay in place rather than writing the detached state down.
+        output_configure(&mut state, mirror(&sink, Some("")));
+        assert!(!state.output_mirrors.contains_key(&sink));
+        assert!(state.output_revert.is_some());
+        assert_eq!(
+            state
+                .output_revert_mirrors
+                .as_ref()
+                .and_then(|mirrors| mirrors.get(&sink)),
+            Some(&source),
+            "the unconfirmed detach snapshots the mirror pair it has to restore"
+        );
+        assert_eq!(
+            state
+                .saved_output_overlays
+                .get(&sink)
+                .and_then(|overlay| overlay.mirror.clone()),
+            Some(source.clone()),
+            "an unconfirmed detached sink must not overwrite its last confirmed overlay"
+        );
+
+        // Letting the countdown run puts the sink back behind its source.
+        state.output_revert_tick();
+        assert_eq!(state.output_mirrors.get(&sink), Some(&source));
+        assert!(state.space.output_geometry(&sink_output).is_none());
+
+        // Confirming the detach instead records the sink's independent state.
+        output_configure(&mut state, mirror(&sink, Some("")));
+        state.confirm_output_revert();
+        assert_eq!(
+            state
+                .saved_output_overlays
+                .get(&sink)
+                .and_then(|overlay| overlay.mirror.clone()),
+            Some(String::new()),
+            "a confirmed detach writes the sink's independent overlay"
+        );
+    }
+
+    /// A bare `enabled: true` maps an unremembered head to the right of the
+    /// current desk, so its rectangle has to be validated there — and a
+    /// rectangle that would push the desk past one frame must be refused
+    /// before the enable and its revert arm land.
+    #[test]
+    fn a_bare_enable_validates_the_rectangle_it_will_map() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let first = crate::headless::add(&mut state).expect("a wide virtual head");
+        let second = crate::headless::add(&mut state).expect("a virtual head to enable");
+        let first_output = state.any_output_by_name(&first).expect("the first head");
+        let second_output = state.any_output_by_name(&second).expect("the second head");
+        first_output.change_current_state(
+            Some(OutputMode {
+                size: (16000, 100).into(),
+                refresh: 60_000,
+            }),
+            Some(SmithayTransform::Normal),
+            Some(Scale::Integer(1)),
+            None,
+        );
+        state.map_output_at(&first_output, (0, 0));
+        state.set_output_enabled(&second_output, false);
+        state.output_memory.remove(&second);
+
+        output_configure(
+            &mut state,
+            OutputConfigure {
+                name: second.clone(),
+                enabled: Some(true),
+                mode: None,
+                scale: None,
+                transform: None,
+                adaptive_sync: None,
+                vrr: None,
+                mirror: None,
+                x: None,
+                y: None,
+            },
+        );
+
+        assert!(
+            !state.output_is_enabled(&second_output),
+            "enabling at the right edge would span 17920 pixels and must be refused"
+        );
+        assert!(state.space.output_geometry(&second_output).is_none());
+        assert!(
+            state.output_revert.is_none(),
+            "a refused bare enable must not arm a revert"
+        );
+    }
+
+    /// An unremembered disabled head is placed to the right of the desk when
+    /// enabled, not at `(0, 0)`. Validating the origin rejected a legal enable
+    /// once the other head sat far to the right — the projected layout spanned
+    /// 21920 pixels even though the real one spans 3840.
+    #[test]
+    fn an_unremembered_disabled_head_is_validated_where_it_will_be_mapped() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let first = crate::headless::add(&mut state).expect("a virtual head");
+        let second = crate::headless::add(&mut state).expect("a disabled virtual head");
+        let first_output = state.any_output_by_name(&first).expect("the first head");
+        let second_output = state.any_output_by_name(&second).expect("the second head");
+        state.map_output_at(&first_output, (20_000, 0));
+        state.set_output_enabled(&second_output, false);
+        state.output_memory.remove(&second);
+
+        output_configure(
+            &mut state,
+            OutputConfigure {
+                name: second.clone(),
+                enabled: None,
+                mode: None,
+                scale: Some(1.0),
+                transform: None,
+                adaptive_sync: None,
+                vrr: None,
+                mirror: None,
+                x: None,
+                y: None,
+            },
+        );
+
+        assert!(
+            state.output_is_enabled(&second_output),
+            "a legal geometry configure must not be refused by validating (0, 0)"
+        );
+        assert_eq!(
+            state
+                .space
+                .output_geometry(&second_output)
+                .map(|geometry| geometry.loc),
+            Some((21_920, 0).into()),
+            "the enabled head lands at the right edge of the desk"
+        );
+    }
+
+    /// Detaching a mirror sink maps it beside its source; that rectangle has
+    /// to clear the layout extent check before `configure_mirror` runs.
+    #[test]
+    fn detaching_a_mirror_validates_the_rectangle_it_will_map_back_at() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display = Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("a wide virtual source");
+        let sink = crate::headless::add(&mut state).expect("a wide virtual sink");
+        let source_output = state.any_output_by_name(&source).expect("the source head");
+        let sink_output = state.any_output_by_name(&sink).expect("the sink head");
+        let wide = OutputMode {
+            size: (15000, 100).into(),
+            refresh: 60_000,
+        };
+        source_output.change_current_state(
+            Some(wide),
+            Some(SmithayTransform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        sink_output.change_current_state(
+            Some(wide),
+            Some(SmithayTransform::Normal),
+            Some(Scale::Integer(1)),
+            Some((1920, 0).into()),
+        );
+        state
+            .configure_mirror(&sink_output, Some(&source))
+            .expect("matching wide heads mirror");
+
+        output_configure(
+            &mut state,
+            OutputConfigure {
+                name: sink.clone(),
+                enabled: None,
+                mode: None,
+                scale: None,
+                transform: None,
+                adaptive_sync: None,
+                vrr: None,
+                mirror: Some(String::new()),
+                x: None,
+                y: None,
+            },
+        );
+
+        assert_eq!(
+            state.output_mirrors.get(&sink),
+            Some(&source),
+            "detaching would map a 30000-pixel desk and must be refused"
+        );
+        assert!(state.space.output_geometry(&sink_output).is_none());
+        assert!(state.output_revert.is_none());
+    }
+
+    /// A config-file reload skips a request that matches what the head is
+    /// already doing. A mode the output cannot resolve matches nothing: if it
+    /// were treated as live, the invalid request would be skipped instead of
+    /// reaching `output_configure` and being rejected.
+    #[test]
+    fn an_unresolvable_mode_is_not_treated_as_matching_live() {
+        let (_loop, state, output) = state_with_a_head();
+        let unresolvable = configure(
+            Some(ModeRequest {
+                width: 999,
+                height: 999,
+                refresh: 0,
+            }),
+            None,
+        );
+        assert!(
+            !output_configure_matches_live(&state, &output, &unresolvable),
+            "an unresolvable mode must not be skipped as already live"
+        );
+        let live = configure(
+            Some(ModeRequest {
+                width: 1920,
+                height: 1080,
+                refresh: 60_000,
+            }),
+            None,
+        );
+        assert!(
+            output_configure_matches_live(&state, &output, &live),
+            "the head's own current and preferred mode still matches live"
         );
     }
 }

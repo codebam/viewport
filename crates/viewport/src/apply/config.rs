@@ -1417,11 +1417,19 @@ pub(super) fn apply_config(
 /// the overlay is rewritten whole, a `config.save` from the shell or the CLI
 /// during the countdown is the one way that still happens now that the panel
 /// disables its Save button while confirming.
+///
+/// The mirror topology is snapshotted beside the heads, and a sink is not in
+/// `heads()` — it has no rectangle and no `wl_output` global — so a head that
+/// was detached while the change was unconfirmed is named only by the mirror
+/// snapshot. Checking the heads alone let `config.save` write that sink's new
+/// mirrored-or-independent state before the countdown put it back.
 fn head_is_unconfirmed(
     revert: Option<&[crate::output_management::HeadChange]>,
+    mirrors: Option<&std::collections::HashMap<String, String>>,
     name: &str,
 ) -> bool {
     revert.is_some_and(|changes| changes.iter().any(|change| change.name == name))
+        || mirrors.is_some_and(|map| map.contains_key(name))
 }
 
 /// The `bar_widgets` half of a save.
@@ -1663,7 +1671,11 @@ fn config_save(state: &mut ViewportState) {
         if !touched.contains(&name) {
             continue;
         }
-        if head_is_unconfirmed(state.output_revert.as_deref(), &name) {
+        if head_is_unconfirmed(
+            state.output_revert.as_deref(),
+            state.output_revert_mirrors.as_ref(),
+            &name,
+        ) {
             // Its current mode and scale belong to a configuration that is
             // about to be reverted; saving them would outlive the countdown
             // and the confirmation it was waiting for.
@@ -1700,7 +1712,9 @@ mod tests {
     /// A save during the revert countdown must not write the mode or scale the
     /// revert is about to take back. The panel disables Save while it is
     /// confirming, but `config.save` is a plain IPC message and can arrive from
-    /// the shell or the CLI at any point in the twelve seconds.
+    /// the shell or the CLI at any point in the twelve seconds. A detached
+    /// mirror sink is named only by the mirror-topology snapshot — `heads()`
+    /// omits sinks — so it must still count as unconfirmed.
     #[test]
     fn saving_omits_heads_waiting_on_confirmation() {
         use crate::output_management::HeadChange;
@@ -1710,12 +1724,81 @@ mod tests {
             enabled: true,
             ..Default::default()
         }];
-        assert!(head_is_unconfirmed(Some(&reverting), "DP-1"));
+        assert!(head_is_unconfirmed(Some(&reverting), None, "DP-1"));
         // A head the pending revert does not cover is still saved; the
         // countdown is about one configuration, not a freeze on saving.
-        assert!(!head_is_unconfirmed(Some(&reverting), "HDMI-A-1"));
+        assert!(!head_is_unconfirmed(Some(&reverting), None, "HDMI-A-1"));
         // No countdown, nothing withheld.
-        assert!(!head_is_unconfirmed(None, "DP-1"));
+        assert!(!head_is_unconfirmed(None, None, "DP-1"));
+
+        let mirrors = std::collections::HashMap::from([("DP-1".to_owned(), "DP-2".to_owned())]);
+        assert!(
+            head_is_unconfirmed(None, Some(&mirrors), "DP-1"),
+            "a sink detached while the revert was armed is named only by the \
+             mirror snapshot and must not be saved before the countdown puts \
+             it back"
+        );
+        assert!(
+            !head_is_unconfirmed(None, Some(&mirrors), "HDMI-A-1"),
+            "an unrelated head is not withheld by another head's mirror snapshot"
+        );
+    }
+
+    /// The full save path for an unconfirmed mirror detach: the sink is named
+    /// only by the mirror snapshot, so `config.save` has to keep its last
+    /// confirmed mirrored overlay rather than persisting the detached state
+    /// the countdown is about to undo.
+    #[test]
+    fn config_save_does_not_persist_an_unconfirmed_detached_mirror_sink() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("a virtual source");
+        let sink = crate::headless::add(&mut state).expect("a virtual sink");
+
+        let dir = std::env::temp_dir().join(format!(
+            "viewport-mirror-save-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let config_path = dir.join("config.json");
+        state.config_file_path = Some(config_path.clone());
+
+        let mirror = |name: &str, source: Option<&str>| {
+            Request::OutputConfigure(viewport_ipc::request::OutputConfigure {
+                name: name.to_owned(),
+                enabled: None,
+                mode: None,
+                scale: None,
+                transform: None,
+                adaptive_sync: None,
+                vrr: None,
+                mirror: source.map(str::to_owned),
+                x: None,
+                y: None,
+            })
+        };
+        crate::apply::apply(&mut state, mirror(&sink, Some(&source)));
+        state.confirm_output_revert();
+
+        // Detach without confirming: the revert window is open.
+        crate::apply::apply(&mut state, mirror(&sink, Some("")));
+        assert!(state.output_revert.is_some());
+        crate::apply::apply(&mut state, Request::ConfigSave);
+
+        let saved = std::fs::read_to_string(crate::settings::path(&config_path))
+            .expect("settings.json was written");
+        let value: serde_json::Value = serde_json::from_str(&saved).expect("valid JSON");
+        assert_eq!(
+            value["outputs"][&sink]["mirror"],
+            serde_json::json!(source),
+            "an unconfirmed detached sink must keep its last confirmed mirror entry: {saved}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A clear made in the panel is a value the overlay has to write down.
