@@ -81,6 +81,10 @@ impl AutoHdrView {
 struct AutoHdrPlan {
     /// Screens this code switched that nothing asks for any more.
     release: Vec<String>,
+    /// `(output, view)` this code already switched for another view, which
+    /// `view` now claims. The screen is already in HDR, so no switch is owed;
+    /// only the record changes hands — see `auto_hdr_plan`.
+    adopt: Vec<(String, u32)>,
     /// `(output, view)` to switch into HDR for the first time.
     engage: Vec<(String, u32)>,
 }
@@ -119,13 +123,31 @@ fn auto_hdr_plan(
         .collect();
     release.sort();
 
+    // A screen this code switched for one window that another fullscreen HDR
+    // window now claims: already in HDR, so neither a release nor an engage —
+    // but the record has to change hands. `scaled_output_of` finds a scaled
+    // window's screen, in `sync_auto_hdr`, by the view id recorded here, so
+    // leaving the replaced window's id in place hides the screen from the
+    // new window scaled in the overview, and opening the overview put the
+    // screen back into SDR for a window that never left it.
+    let mut adopt: Vec<(String, u32)> = wanted
+        .iter()
+        .filter(|(name, id)| tracked.get(*name).is_some_and(|owner| owner != *id))
+        .map(|(name, id)| (name.clone(), *id))
+        .collect();
+    adopt.sort();
+
     let mut engage: Vec<(String, u32)> = wanted
         .into_iter()
         .filter(|(name, _)| !tracked.contains_key(name) && !output_hdr(name))
         .collect();
     engage.sort();
 
-    AutoHdrPlan { release, engage }
+    AutoHdrPlan {
+        release,
+        adopt,
+        engage,
+    }
 }
 
 /// What one turn did, so the caller can log it and a test can read it.
@@ -145,9 +167,12 @@ struct AutoHdrApplied {
 /// plan runs in the tests against a recorder: the decision table says what a
 /// turn decides, and this says that a decided release or engage reaches the
 /// switch, in that order, and that only a switch that succeeded changes the
-/// record of what this code switched. A refusal is reported rather than
-/// returned, because the turn still has to finish the other switches and then
-/// put itself back on the clock — see `retry_auto_hdr`.
+/// record of what this code switched. The one change to the record that is
+/// not a switch is an adoption: a screen another window now claims was
+/// switched once and stays switched, so the record simply names the new
+/// window. A refusal is reported rather than returned, because the turn still
+/// has to finish the other switches and then put itself back on the clock —
+/// see `retry_auto_hdr`.
 fn apply_auto_hdr_plan(
     plan: AutoHdrPlan,
     tracked: &mut std::collections::HashMap<String, u32>,
@@ -168,6 +193,13 @@ fn apply_auto_hdr_plan(
             // else sets it for a failed commit.
             Err(e) => applied.release_failed.push((name, format!("{e:#}"))),
         }
+    }
+    // Hand the screens a new window now claims to that window. No switch and
+    // nothing to refuse: this code switched the screen once and it stays in
+    // HDR, so only whose name is on the record changes. Disjoint from the
+    // release above, which holds the screens nothing claims.
+    for (name, id) in plan.adopt {
+        tracked.insert(name, id);
     }
     // And switch on the ones that do ask.
     for (name, id) in plan.engage {
@@ -830,6 +862,59 @@ mod tests {
         assert!(
             plan.release.is_empty(),
             "the window has not left its screen"
+        );
+    }
+
+    /// A different fullscreen HDR window taking over a screen this code
+    /// already switched needs no new switch — but the record has to name the
+    /// new window, or the scaled fallback in `sync_auto_hdr` cannot find the
+    /// screen when the new window is drawn scaled in the overview and HDR is
+    /// dropped for a window that never left its screen.
+    #[test]
+    fn a_new_claiming_view_inherits_the_screen_already_switched() {
+        let plan = auto_hdr_plan(
+            true,
+            [claiming(9, "DP-1")],
+            &tracked(&[("DP-1", 7)]),
+            |name| name == "DP-1",
+        );
+        assert!(plan.engage.is_empty(), "already in HDR, no switch owed");
+        assert!(plan.release.is_empty(), "the screen is still claimed");
+        assert_eq!(
+            plan.adopt,
+            vec![("DP-1".to_owned(), 9)],
+            "the decision hands the record to the claiming view"
+        );
+
+        let mut recorded = tracked(&[("DP-1", 7)]);
+        let mut calls = 0;
+        apply_auto_hdr_plan(plan, &mut recorded, |_: &str, _: bool| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(calls, 0, "adopting the screen touches no connector");
+        assert_eq!(
+            recorded,
+            tracked(&[("DP-1", 9)]),
+            "the record names the claiming view, not the one it replaced"
+        );
+        assert_eq!(
+            scaled_output_of(&recorded, 9),
+            Some("DP-1".to_owned()),
+            "the scaled fallback finds the screen for the new view"
+        );
+        assert_eq!(scaled_output_of(&recorded, 7), None);
+
+        // The view already recorded hands nothing over.
+        let same = auto_hdr_plan(
+            true,
+            [claiming(7, "DP-1")],
+            &tracked(&[("DP-1", 7)]),
+            |_| true,
+        );
+        assert!(
+            same.adopt.is_empty() && same.engage.is_empty() && same.release.is_empty(),
+            "the recorded owner reclaiming its screen has nothing to hand over"
         );
     }
 
