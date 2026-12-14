@@ -77,16 +77,27 @@ impl ViewportState {
     }
 
     pub fn output_is_enabled(&self, output: &Output) -> bool {
-        self.udev
+        if let Some(surface) = self
+            .udev
             .as_ref()
             .and_then(|udev| udev.surfaces().find(|surface| surface.output == *output))
-            .map(|surface| surface.enabled)
-            .unwrap_or_else(|| {
-                self.headless.as_ref().is_some_and(|headless| {
-                    headless.outputs.contains_key(&output.name())
-                        && !headless.disabled.contains(&output.name())
-                }) || self.space.outputs().any(|other| other == output)
-            })
+        {
+            return surface.enabled;
+        }
+        // A head the headless backend owns has its power in `disabled`, and
+        // that answer is final. Written as a plain `||` over `Space` it also
+        // answered for a head that had been switched off: as long as the head
+        // was still mapped, `space.outputs().any(..)` said "enabled". That is
+        // the count `has_surviving_mirror` must not make when the last screen
+        // is about to be turned off — a disabled sink may not keep the desk
+        // lit. `Space` is only the answer for a backend that keeps no power
+        // state of its own (the nested one).
+        if let Some(headless) = self.headless.as_ref() {
+            if headless.outputs.contains_key(&output.name()) {
+                return !headless.disabled.contains(&output.name());
+            }
+        }
+        self.space.outputs().any(|other| other == output)
     }
 
     pub fn configured_vrr(&self, name: &str) -> viewport_ipc::event::VrrMode {
@@ -1593,6 +1604,52 @@ mod output_mode_tests {
             vec![source],
             "the layout must name exactly the screen the sink mirrors, not no \
              screen at all"
+        );
+    }
+
+    /// A head the headless backend has switched off is not a lit screen, even
+    /// while it is still in the `Space`.
+    ///
+    /// `output_is_enabled` answers from the backend that owns the head first
+    /// and falls back to `Space` only for a backend that keeps no power state
+    /// of its own (the nested one). Written as one disjunction, the fallback
+    /// also answered for a headless head in `headless.disabled`: the head was
+    /// still mapped, so `space.outputs().any(..)` reported it enabled. That is
+    /// the count `has_surviving_mirror` must not make when the last screen is
+    /// about to be turned off — a disabled sink may not keep the desk lit.
+    #[test]
+    fn a_headless_head_that_is_off_is_not_enabled_because_it_is_still_mapped() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("a virtual head");
+        let output = state.any_output_by_name(&name).expect("the head");
+
+        assert!(
+            state.output_is_enabled(&output),
+            "a mapped head that was never switched off is enabled"
+        );
+        // The state `set_output_enabled(false)` writes. The head is left in
+        // the `Space` on purpose: that is the state the old fallback
+        // misanswered, and the invariant has to hold without relying on every
+        // caller unmapping first.
+        state
+            .headless
+            .as_mut()
+            .expect("headless")
+            .disabled
+            .insert(name.clone());
+        assert!(
+            state.space.outputs().any(|mapped| mapped == &output),
+            "the head has to still be in the Space to exercise the fallback"
+        );
+        assert!(
+            !state.output_is_enabled(&output),
+            "a head in headless.disabled was reported enabled because it was \
+             still in the Space, so a disabled sink could keep the desk lit"
         );
     }
 
