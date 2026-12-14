@@ -3429,5 +3429,102 @@ mod tests {
                 "the pointer still names a window the drag moved away from it"
             );
         }
+
+        /// A VT switch takes every device away at once: libinput is suspended
+        /// before any release still to come could be reported, so nothing
+        /// that only a release closes may outlive the pause — the seat's held
+        /// keys and modifiers, the `long_press+`/`repeating+` hold tables
+        /// whose timers would otherwise fire off-VT, the compositor's drag,
+        /// and the button records a lost release would leave pairing the
+        /// next press. This is the device-removed sweep, for all devices.
+        #[test]
+        fn a_vt_switch_releases_keys_drags_and_holds() {
+            use smithay::input::keyboard::keysyms;
+
+            let mut h = Harness::new("vt-pause");
+            let (id, ..) = h.create_and_map(400, 300, "vt-pause");
+            place(&mut h, id, 100);
+            h.pump();
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id });
+            h.pump();
+            h.state.inject_pointer(200.0, 150.0);
+            h.pump();
+
+            // A key physically down (evdev 30 is KEY_A), both hold tables
+            // armed against it, and a drag and its button records open.
+            h.state.inject_key(30, true);
+            h.pump();
+            assert!(
+                h.state
+                    .seat
+                    .get_keyboard()
+                    .is_some_and(|kb| !kb.pressed_keys().is_empty()),
+                "the press never reached the seat"
+            );
+            h.state
+                .long_press_pending
+                .insert(keysyms::KEY_a, crate::binding::Action::Close);
+            h.state
+                .repeating_held
+                .insert(keysyms::KEY_a, crate::binding::Action::Close);
+            h.state.shortcuts_held.push((
+                keysyms::KEY_a,
+                crate::shortcuts::Fired {
+                    session: zbus::OwnedObjectPath::try_from("/org/example/session").unwrap(),
+                    id: "push-to-talk".to_owned(),
+                },
+            ));
+            h.state.pointer_drag = Some(dragging(id, (200.0, 150.0)));
+            h.state.pending_click.insert(
+                BTN_LEFT,
+                (
+                    crate::binding::Action::Close,
+                    smithay::utils::Point::from((200.0, 150.0)),
+                    false,
+                ),
+            );
+            h.state.shell_grabbed_buttons.push(BTN_LEFT);
+            h.state.input_bookkeeping.suppress_button(BTN_LEFT);
+
+            h.state.on_session_paused();
+            h.pump();
+
+            assert!(
+                h.state
+                    .seat
+                    .get_keyboard()
+                    .is_some_and(|kb| kb.pressed_keys().is_empty()),
+                "a key was left held in the seat across the VT switch"
+            );
+            assert!(
+                h.state.long_press_pending.is_empty(),
+                "the long-press timer would fire its binding off-VT"
+            );
+            assert!(
+                h.state.repeating_held.is_empty(),
+                "the repeat timer would keep firing off-VT"
+            );
+            assert!(
+                h.state.shortcuts_held.is_empty(),
+                "a held shortcut was never announced deactivated"
+            );
+            assert!(
+                h.state.pointer_drag.is_none(),
+                "the drag outlived the button that started it"
+            );
+            assert!(
+                h.state.pending_click.is_empty(),
+                "a stale click decision was left for the next release"
+            );
+            assert!(
+                h.state.shell_grabbed_buttons.is_empty(),
+                "the shell was left holding a button that is gone"
+            );
+            assert!(
+                !h.state.input_bookkeeping.release_suppressed(BTN_LEFT),
+                "the button suppression outlived the press it paired with"
+            );
+        }
     }
 }
