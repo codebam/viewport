@@ -18,12 +18,28 @@ use crate::state::ViewportState;
 /// protocol's own answer for a copy that will not be served.
 const MAX_PENDING_COPIES_PER_OUTPUT: usize = 8;
 
-/// The same bound for `ext-image-copy-capture` frames, across every session.
+/// The same bound for `ext-image-copy-capture` frames, and one client's share
+/// of it.
 ///
 /// The door is different and the cost is the same: each frame composites and
-/// reads back on the frame pass. Sessions are already capped by their own
-/// protocol object count; a backlog is not.
-const MAX_PENDING_CAPTURE_FRAMES: usize = 8;
+/// reads back on the frame pass. A client holds one outstanding frame per
+/// session — Smithay refuses a second `create_frame` before the last frame is
+/// destroyed — but nothing bounds how many sessions it makes, so counting
+/// every client's frames against one number let a single client take the whole
+/// budget and leave the recorder behind it refused. The share is what a client
+/// may hold on its own; the total is what one pass may be made to composite
+/// however many clients are asking.
+///
+/// The share is generous on purpose: a session per monitor plus one per window
+/// is what a recorder of a whole desk looks like, and being refused a frame is
+/// a dropped frame in the recording.
+const MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT: usize = 8;
+
+/// Every client's frames together, counted against
+/// [`MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT`] per client. Four clients' worth:
+/// far more than a desk serves at once, and still a bound on the readbacks one
+/// pass can be made to do.
+const MAX_PENDING_CAPTURE_FRAMES: usize = MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT * 4;
 
 impl crate::screencopy::ScreencopyHandler for ViewportState {
     fn queue_copy(
@@ -246,65 +262,111 @@ impl smithay::wayland::image_copy_capture::ImageCopyCaptureHandler for ViewportS
         session: &smithay::wayland::image_copy_capture::SessionRef,
         frame: smithay::wayland::image_copy_capture::Frame,
     ) {
+        use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
+
         tracing::debug!("a capture frame was asked for");
         // Stopped, not Unknown: the source named a screen that was unplugged
         // or a window that closed, and neither is coming back.
         let Some(target) = target_of(self, &session.source()) else {
-            frame.fail(
-                smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Stopped,
-            );
+            frame.fail(FailureReason::Stopped);
             return;
         };
-        // The same bound as `queue_copy`'s, for the same reason: every held
-        // frame is an offscreen composite and a readback in the frame pass.
-        // `Unknown` is the protocol's general failure; a frame refused for
-        // backlog was not served and cannot claim `Stopped`, which says the
-        // source went away.
-        if self.pending_capture_frames.len() >= MAX_PENDING_CAPTURE_FRAMES {
+        // The source still resolves, but may be nothing a render pass can
+        // draw: an output taken out of the desktop, or a window that has been
+        // unmapped or minimized since its session was made. Queueing for one
+        // held the client's `wl_buffer` (and, with it, the capture pool) until
+        // the housekeeping tick noticed a second later and answered `Stopped`;
+        // the same answer is owed now, and no queue entry is made at all.
+        // `Stopped` rather than `Unknown` for the tick's own reason: the
+        // source is not capturable now, and retrying will not make it so.
+        if !self.capture_target_servable(&target) {
             tracing::debug!(
-                "image capture: {} frames already queued; refusing another",
+                "image capture: refusing a frame whose source is no longer drawn by any output"
+            );
+            frame.fail(FailureReason::Stopped);
+            return;
+        }
+        // What the copy will be composited at, which is the size the client's
+        // buffer was negotiated for. `None` here is a source with no size to
+        // give — an output that is in the desktop but has no mode — and there
+        // is no picture to copy for it.
+        let Some(expected_size) = crate::state::capture_expected_size(self, &target) else {
+            tracing::debug!("image capture: refusing a frame of a source with no size");
+            frame.fail(FailureReason::Stopped);
+            return;
+        };
+        // Held frames are offscreen composites and readbacks in the frame
+        // pass, bounded per client and in total: one client's share is not the
+        // whole queue, and no number of clients can make one pass compose
+        // without end. `Unknown` is the protocol's general failure; a frame
+        // refused for backlog was not served and cannot claim `Stopped`, which
+        // says the source went away. A frame whose client has disconnected
+        // carries no id and is counted against the total only — the tick reaps
+        // it rather than the queue reserving a share for a client that is gone.
+        let client = session.client().map(|client| client.id());
+        let by_client = client.as_ref().map_or(0, |client| {
+            self.pending_capture_frames
+                .iter()
+                .filter(|pending| pending.client.as_ref() == Some(client))
+                .count()
+        });
+        if by_client >= MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT
+            || self.pending_capture_frames.len() >= MAX_PENDING_CAPTURE_FRAMES
+        {
+            tracing::debug!(
+                "image capture: {by_client} frame(s) already queued for this client, {} overall; \
+                 refusing another",
                 self.pending_capture_frames.len()
             );
-            frame.fail(
-                smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
-            );
+            frame.fail(FailureReason::Unknown);
             return;
         }
         // The buffer's whole geometry, checked now rather than after a full
-        // composite: Smithay has already validated width/height and format
-        // against the negotiated constraints at `capture` time, but a buffer
-        // at the right size with a tight stride, a far offset, or a pool
-        // truncated past the far edge still sailed through to the serve-time
-        // blit — which only refuses it after the output has been composited
-        // offscreen. A shared-memory buffer that cannot hold the copy fails
-        // `BufferConstraints` here; a DMA-BUF is drawn into directly and has
-        // no such geometry to check (its shape was validated against the
-        // dma constraints, and a buffer that is neither is `Unknown`, as the
-        // serve path's `Err` arm has always read it).
+        // composite: Smithay has already validated the buffer against the
+        // constraints the session was given at `capture` time, but those
+        // constraints are a snapshot — a modeset, a rotation or a window
+        // resize since leaves a buffer that was the right size for a picture
+        // this compositor will no longer compose. Serving it would copy a
+        // wrong-sized sub-rectangle, or draw into the top-left of a buffer the
+        // client reads out whole, so it fails `BufferConstraints` before any
+        // compositing — the reason that tells a client to reallocate and
+        // retry. Exact size, not "at least": the protocol's `buffer_size` says
+        // the client must attach buffers that match it, and a larger one is a
+        // picture that fills only part of what the client then reads.
         let buffer = frame.buffer();
-        let expected_size = crate::state::capture_expected_size(self, &target);
-        if let Err(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&buffer) {
-            let _ = dmabuf;
-            if let Some(size) = expected_size {
-                if !shm_buffer_fits(&buffer, size) {
-                    tracing::warn!(
-                        "image capture: refusing a frame whose buffer cannot hold {}x{}",
-                        size.w,
-                        size.h
-                    );
-                    frame.fail(
-                        smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
-                    );
-                    return;
-                }
+        let fits = match smithay::backend::renderer::buffer_type(&buffer) {
+            // Shared memory: its declared width and height, plus offset,
+            // stride and the far edge of the mapping.
+            Some(smithay::backend::renderer::BufferType::Shm) => {
+                shm_buffer_fits(&buffer, expected_size)
             }
+            // A DMA-BUF is bound and drawn into directly, so there is no
+            // geometry of its own to check beyond its size.
+            Some(smithay::backend::renderer::BufferType::Dma) => {
+                dmabuf_fits(&buffer, expected_size)
+            }
+            // Neither, or a buffer nobody manages any more: not a shape this
+            // protocol can serve. `BufferConstraints` is what Smithay's own
+            // `capture`-time validation answers for these, so it is the answer
+            // a client already knows here.
+            _ => false,
+        };
+        if !fits {
+            tracing::warn!(
+                "image capture: refusing a frame whose buffer does not match the {}x{} being captured",
+                expected_size.w,
+                expected_size.h
+            );
+            frame.fail(FailureReason::BufferConstraints);
+            return;
         }
         self.pending_capture_frames
             .push(crate::state::PendingCaptureFrame {
                 target,
                 frame,
                 queued_at: std::time::Instant::now(),
-                expected_size,
+                expected_size: Some(expected_size),
+                client,
             });
         // An idle desktop draws nothing, and a screenshot of an idle desktop
         // is the ordinary case.
@@ -312,18 +374,25 @@ impl smithay::wayland::image_copy_capture::ImageCopyCaptureHandler for ViewportS
     }
 }
 
-/// Whether the shared-memory `buffer` can hold a `size` copy: the same
-/// whole-geometry check the screencopy queue makes (`buffer_fits_region` in
-/// `screencopy.rs`, sharing `shm_buffer_geometry` in `state.rs`) — declared
-/// width/height, plus offset, stride and the far edge of the mapping. A
-/// buffer that is not shared memory at all cannot hold one either.
+/// Whether the shared-memory `buffer` is exactly the `size` being captured:
+/// the same whole-geometry check the screencopy queue makes
+/// (`buffer_fits_region` in `screencopy.rs`, sharing `shm_buffer_geometry` in
+/// `state.rs`) — declared width/height, plus offset, stride and the far edge
+/// of the mapping.
+///
+/// The size is an equality, not a lower bound. The protocol's `buffer_size`
+/// says the client must attach buffers that match the size the session
+/// advertised, and a larger one is not merely untidy: the copy fills the
+/// top-left of it and the client reads its own buffer out whole, so what it
+/// gets is a picture with a border of whatever the buffer held before. A
+/// buffer that is not shared memory cannot hold one either.
 fn shm_buffer_fits(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     size: smithay::utils::Size<i32, smithay::utils::Physical>,
 ) -> bool {
     smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, len, data| {
-        data.width >= size.w
-            && data.height >= size.h
+        data.width == size.w
+            && data.height == size.h
             && crate::state::shm_buffer_geometry(
                 data.offset,
                 data.stride,
@@ -334,6 +403,31 @@ fn shm_buffer_fits(
             .is_ok()
     })
     .unwrap_or(false)
+}
+
+/// Whether the DMA-BUF `buffer` is exactly the `size` being captured.
+///
+/// A DMA-BUF is bound and composited into directly, so there is no offset or
+/// stride of its own to check: the renderer draws the whole picture this
+/// capture composed at, into the whole buffer. What it must therefore be is
+/// the right size. Smithay's `capture`-time validation only knows the
+/// constraints the session was given, which go stale — an output whose mode
+/// grew, or a window that was resized, leaves a buffer that is no longer the
+/// size of the picture. Composited into anyway, the picture fills the top-left
+/// of it and the client reads the rest out as part of the same frame, which is
+/// the same wrong-sized copy the shared-memory half refuses.
+fn dmabuf_fits(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    size: smithay::utils::Size<i32, smithay::utils::Physical>,
+) -> bool {
+    use smithay::backend::allocator::Buffer as _;
+
+    smithay::wayland::dmabuf::get_dmabuf(buffer)
+        .map(|dmabuf| {
+            let buffer_size = dmabuf.size();
+            buffer_size.w == size.w && buffer_size.h == size.h
+        })
+        .unwrap_or(false)
 }
 
 /// What a capture source names, if it still exists.
@@ -374,6 +468,7 @@ mod image_copy_wire_tests {
     };
 
     use super::super::test_client::{make_shm_buffer_format, Harness};
+    use super::{MAX_PENDING_CAPTURE_FRAMES, MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT};
 
     /// A session over the harness output, with its source kept alive by
     /// the compositor. Returns the session proxy.
@@ -535,6 +630,90 @@ mod image_copy_wire_tests {
         assert!(
             !h.client.capture_frame_ready,
             "an expired frame must never claim ready"
+        );
+    }
+
+    /// A buffer *larger* than the mode is refused at queue time too.
+    /// Smithay's capture-time validation refuses only one that is too small,
+    /// and the copy would fill the top-left of a larger buffer while the client
+    /// reads the whole of it out as one frame — a picture with a border of
+    /// whatever the buffer held before. `buffer_constraints` is the answer, and
+    /// nothing joins the queue.
+    #[test]
+    fn a_buffer_larger_than_the_mode_is_refused_at_queue_time() {
+        let mut h = Harness::new("icb");
+        set_output_mode(&mut h, 320, 200);
+        let session = output_session(&mut h);
+        capture_with(&mut h, &session, 480, 300);
+
+        assert_eq!(
+            h.client.capture_frame_failures,
+            vec![1],
+            "buffer_constraints (1), refused at queue time"
+        );
+        assert!(
+            h.state.pending_capture_frames.is_empty(),
+            "a refused frame is never queued"
+        );
+    }
+
+    /// The source has left the desktop since the session was made: the frame is
+    /// answered `stopped` now rather than queued to wait for a render pass that
+    /// will never come — the same answer the housekeeping tick gives it a
+    /// second later, without the client's buffer being pinned until then.
+    #[test]
+    fn a_frame_for_a_source_that_left_the_desktop_is_refused_at_queue_time() {
+        let mut h = Harness::new("icg");
+        set_output_mode(&mut h, 320, 200);
+        let session = output_session(&mut h);
+
+        // What unplugging a head does with its space entry.
+        h.state.space.unmap_output(&h._output);
+        capture_with(&mut h, &session, 320, 200);
+
+        assert_eq!(
+            h.client.capture_frame_failures,
+            vec![2],
+            "stopped (2): the source is not capturable, and retrying will not make it so"
+        );
+        assert!(
+            h.state.pending_capture_frames.is_empty(),
+            "a refused frame is never queued"
+        );
+    }
+
+    /// One client's frames are bounded by its own share of the queue, not by
+    /// the whole of it, so a client that opens a session per request fills its
+    /// share and is then refused instead of taking every slot and leaving the
+    /// next client's recorder refused. Two clients cannot be driven from one
+    /// test client, so this pins the share itself and the fact that the total
+    /// is larger than a share — which is the room the other client has.
+    #[test]
+    fn one_client_cannot_fill_the_whole_capture_queue() {
+        assert!(
+            MAX_PENDING_CAPTURE_FRAMES > MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT,
+            "a share smaller than the total is what leaves room for another client"
+        );
+        let mut h = Harness::new("icl");
+        set_output_mode(&mut h, 320, 200);
+        // One session per frame, because a session holds one outstanding frame
+        // at a time: sessions are the thing a client inflates to fill a queue.
+        let sessions: Vec<_> = (0..=MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT)
+            .map(|_| output_session(&mut h))
+            .collect();
+        for session in &sessions {
+            capture_with(&mut h, session, 320, 200);
+        }
+
+        assert_eq!(
+            h.state.pending_capture_frames.len(),
+            MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT,
+            "the client holds its own share, and no more than it"
+        );
+        assert_eq!(
+            h.client.capture_frame_failures,
+            vec![0],
+            "unknown (0): refused for backlog, not for a source that is gone"
         );
     }
 }

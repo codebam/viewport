@@ -1560,7 +1560,12 @@ impl ViewportState {
     /// that is minimized, unmapped, has closed, or has no non-empty space
     /// geometry waits on no such pass; a powered-off output is skipped by the
     /// backend before its pass. Either way the frame has nowhere left to run.
-    pub(super) fn capture_target_servable(&self, target: &CaptureTarget) -> bool {
+    ///
+    /// `pub(crate)` because `handlers/capture.rs` asks the same question at
+    /// queue time: the answer a frame would get from the tick a second later
+    /// is the answer it should get now, rather than being queued and pinned
+    /// until then.
+    pub(crate) fn capture_target_servable(&self, target: &CaptureTarget) -> bool {
         match target {
             CaptureTarget::Window(id) => {
                 self.window_capture_geometry(*id).is_some()
@@ -1609,6 +1614,7 @@ impl ViewportState {
                 frame,
                 queued_at,
                 expected_size,
+                client,
             } = pending;
             // The deadline first: a frame that has waited out its time is
             // dropped whatever its target is doing.
@@ -1636,6 +1642,7 @@ impl ViewportState {
                     frame,
                     queued_at,
                     expected_size,
+                    client,
                 });
             }
         }

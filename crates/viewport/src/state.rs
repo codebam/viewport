@@ -206,6 +206,17 @@ pub struct PendingCaptureFrame {
     pub frame: smithay::wayland::image_copy_capture::Frame,
     pub queued_at: std::time::Instant,
     pub expected_size: Option<smithay::utils::Size<i32, smithay::utils::Physical>>,
+    /// The client whose session asked for this frame.
+    ///
+    /// The pending queue is bounded per client as well as in total, and this
+    /// is what tells one client's frames from another's. A client holds one
+    /// outstanding frame per session — Smithay refuses a second `create_frame`
+    /// before the last frame is destroyed — but it can create sessions freely,
+    /// so without this a single client could take every slot and leave a
+    /// recorder behind it refused. `None` once the client has disconnected,
+    /// which is counted against the total only: the tick reaps those frames
+    /// rather than the queue reserving a share for a client that is gone.
+    pub client: Option<smithay::reexports::wayland_server::backend::ClientId>,
 }
 
 /// What starting a share put in motion, and what its answer is made of.
