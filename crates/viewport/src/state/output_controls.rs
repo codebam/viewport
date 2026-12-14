@@ -168,6 +168,14 @@ impl ViewportState {
     /// notion of either. The client half — a client saying what its content
     /// actually is, and the renderer converting — is already here; without it
     /// this would only make every SDR window look washed out.
+    ///
+    /// Two renderer answers gate it before anything is read or recorded: the
+    /// session's (has any card a colour pipeline at all) and the card's own
+    /// (the one that draws this screen). The card's cannot be left to the
+    /// commit at the end: the connector states are read below and the
+    /// connector-match path writes `surface.hdr` and answers `Ok` without
+    /// committing anything, so a GLES card would be recorded as HDR — and the
+    /// badge and every client told so — for a picture nothing converts.
     pub fn set_hdr(&mut self, name: &str, enabled: bool) -> anyhow::Result<()> {
         if !self.cm_enabled {
             anyhow::bail!("colour management is switched off (render:cm_enabled)");
@@ -205,6 +213,33 @@ impl ViewportState {
         let Some(gpu) = udev.devices.get(crtc.device) else {
             anyhow::bail!("no such gpu");
         };
+
+        // This card's renderer, before anything is read or recorded. The
+        // session-level answer above is not enough for one screen: a second
+        // card can have fallen back to GLES while the first is Vulkan, and
+        // this screen is drawn by the second. It has to be asked here — ahead
+        // of the record bookkeeping below — because the connector-match path
+        // further down records the requested state and answers `Ok` without
+        // committing anything (`current == enabled`), and a screen recorded
+        // as HDR on a card that cannot convert for it is a panel lit with an
+        // SDR image that the badge and every client are told is PQ. The
+        // states read and the commit below are only worth reaching on a
+        // renderer that can honour them, whichever of the two would have
+        // answered the request.
+        //
+        // Switching *out* of HDR needs no pipeline and is never refused here:
+        // the one case where a GLES card can hold a screen in HDR is a
+        // fallback after a reset, and leaving it there would be the panel
+        // this switch exists to put back.
+        if enabled && !gpu.renderer.colour_managed() {
+            let reason = format!(
+                "{name}: the renderer on gpu {} has no colour pipeline (OpenGL); \
+                 HDR needs the Vulkan renderer",
+                crtc.device
+            );
+            tracing::warn!("{reason}");
+            anyhow::bail!(reason);
+        }
         let device = gpu.manager.device();
 
         // What this compositor recorded it did, and what the connector is in
@@ -256,17 +291,6 @@ impl ViewportState {
             return Ok(());
         }
 
-        // The session-level answer above is not enough for this screen: this
-        // card can have fallen back to GLES while the first one is Vulkan.
-        if !gpu.renderer.colour_managed() {
-            let reason = format!(
-                "{name}: the renderer on gpu {} has no colour pipeline (OpenGL); \
-                 HDR needs the Vulkan renderer",
-                crtc.device
-            );
-            tracing::warn!("{reason}");
-            anyhow::bail!(reason);
-        }
         if !crate::hdr::capable(device, connector) {
             anyhow::bail!("the display does not offer BT.2020 with PQ metadata");
         }
@@ -642,6 +666,46 @@ mod output_control_tests {
         assert!(
             body.contains("drop_all_pending_screenshots()"),
             "the blank path must also answer queued portal screenshots now: their serving pass skips blanked outputs, so left queued they sit until the tick reaps them through output_powered"
+        );
+    }
+
+    /// The connector-match correction below is a write to the record that
+    /// commits nothing: it answers `Ok` on a panel that already holds the
+    /// requested state. A per-card colour guard placed after it would let a
+    /// GLES card — a mixed multi-GPU desk, where the session-level answer is
+    /// yes because another card is Vulkan — record this screen as HDR and
+    /// tell the shell and every client so, for a picture nothing converts.
+    /// So the card's guard has to come before the record is read or written.
+    #[test]
+    fn the_per_card_colour_guard_runs_before_the_record_is_corrected() {
+        let body = method_body(include_str!("output_controls.rs"), "pub fn set_hdr");
+        let guard = body
+            .find("if enabled && !gpu.renderer.colour_managed()")
+            .expect("set_hdr has to ask the card's own renderer");
+        let connector_match = body
+            .find("if current == enabled && crate::hdr::states(device, connector, enabled)")
+            .expect("the connector-match correction");
+        let first_record = body
+            .find("surface.hdr = ")
+            .expect("set_hdr records the switch");
+        assert!(
+            guard < connector_match,
+            "the card's guard must run before the path that records without committing, \
+             or a GLES card is recorded as HDR"
+        );
+        assert!(
+            guard < first_record,
+            "nothing may write the record before the card is known to convert for it"
+        );
+        assert!(
+            body.matches("gpu.renderer.colour_managed()").count() == 1,
+            "one guard, in one place: a second copy further down is one that can be \
+             reached too late"
+        );
+        assert!(
+            !body.contains("if !gpu.renderer.colour_managed()"),
+            "switching out of HDR needs no colour pipeline, so the guard is on \
+             switching into it"
         );
     }
 
