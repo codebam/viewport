@@ -57,15 +57,31 @@ done
 
 workdir=$(mktemp -d)
 viewport_pid=
+wl_copy_pids=()
 
 # By PID, and a named one: pattern matching on "viewport" has killed a live
-# session more than once and this runs on the same machine as one.
+# session more than once and this runs on the same machine as one. The
+# wl-copy owners below are tracked the same way — never by name.
 cleanup() {
+	local pid
+	for pid in "${wl_copy_pids[@]+"${wl_copy_pids[@]}"}"; do
+		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+	done
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
 trap cleanup EXIT
+
+# A private runtime directory, off whatever session is already running:
+# the compositor's Wayland and control sockets live under
+# XDG_RUNTIME_DIR, so sharing the developer's would let this test's
+# sockets collide with — or be joined to — their live session.
+mkdir -p "$workdir/runtime"
+chmod 700 "$workdir/runtime"
+export XDG_RUNTIME_DIR="$workdir/runtime"
+unset WAYLAND_DISPLAY
 
 failures=0
 check() {
@@ -76,6 +92,41 @@ check() {
 		echo "FAIL: $what — wanted $expected, got $got" >&2
 		failures=$((failures + 1))
 	fi
+}
+
+# Offer a selection through a wl-copy this test owns by PID.
+#
+# --foreground keeps wl-copy in the PID we are handed ($! is the last
+# command of the pipeline), where the default would fork a child we
+# cannot name. Every owner spawned is tracked, so stopping them stops
+# only this test's clients — never every wl-copy on the host, the
+# developer's included. An earlier owner is left to the selection it
+# loses, exactly as a forking wl-copy would be: killing it before its
+# replacement is offered can lose the copy it was holding.
+#
+# The wait for the text to paste back is what keeps two copies in the
+# order they were made. A forking wl-copy returns only once its child
+# holds the selection, but a backgrounded --foreground one races the
+# next copy: the second can be offered first, and the history then
+# reads newest-first backwards.
+stop_wl_copy() {
+	local pid
+	for pid in "${wl_copy_pids[@]+"${wl_copy_pids[@]}"}"; do
+		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+	done
+	wl_copy_pids=()
+}
+
+copy_selection() {
+	local text=$1 pasted=
+	printf '%s' "$text" | wl-copy --foreground >/dev/null 2>&1 &
+	wl_copy_pids+=($!)
+	for _ in $(seq 1 50); do
+		pasted=$(timeout 5 wl-paste --no-newline 2>/dev/null)
+		[ "$pasted" = "$text" ] && break
+		sleep 0.1
+	done
 }
 
 start_viewport() {
@@ -129,8 +180,8 @@ export WAYLAND_DISPLAY="$display"
 
 # wl-copy stays alive holding the selection, which is exactly what a real
 # application does — and what makes the last check below mean something.
-printf 'the first thing' | wl-copy
-printf 'the second thing' | wl-copy
+copy_selection 'the first thing'
+copy_selection 'the second thing'
 for _ in $(seq 1 50); do
 	case "$(history_json)" in *'the second thing'*) break ;; esac
 	sleep 0.1
@@ -148,7 +199,7 @@ check "newest first" yes \
 
 # The point of the whole thing: the clients that offered these selections are
 # gone, and the older entry can still be pasted.
-pkill -x wl-copy 2>/dev/null
+stop_wl_copy
 sleep 0.3
 id=$(printf '%s' "$entries" | tr '{' '\n' | grep 'the first thing' |
 	grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
@@ -190,7 +241,7 @@ check "so nothing pastes" "" "$(timeout 5 wl-paste --no-newline 2>/dev/null)"
 
 # And the clipboard still works afterwards, because forgetting is not a
 # one-way door: the next copy is offered and pasted like any other.
-printf 'after forgetting' | wl-copy
+copy_selection 'after forgetting'
 pasted=
 for _ in $(seq 1 50); do
 	pasted=$(timeout 5 wl-paste --no-newline 2>/dev/null)
@@ -214,14 +265,14 @@ socket=$(grep -o "control socket at .*" "$workdir/off.log" | tail -1 | cut -d' '
 display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/off.log" | head -1 | cut -d= -f2)
 export WAYLAND_DISPLAY="$display"
 
-printf 'not remembered' | wl-copy
+copy_selection 'not remembered'
 sleep 0.5
 check "a history of zero keeps nothing" no \
 	"$(case "$(history_json)" in *'not remembered'*) echo yes ;; *) echo no ;; esac)"
 # And the clipboard itself still works, because none of this touches it.
 check "but the clipboard itself is untouched" "not remembered" \
 	"$(timeout 5 wl-paste --no-newline 2>/dev/null)"
-pkill -x wl-copy 2>/dev/null
+stop_wl_copy
 
 if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed; the compositor's log:" >&2
