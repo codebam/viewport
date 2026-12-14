@@ -2928,6 +2928,69 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'network', args: [] });
 }
 
+/* An SSID is drawn sanitized: control, bidi-override and zero-width
+ * characters are stripped where a name is shown — the row, the spoken
+ * name, the passphrase prompt — so a neighbouring broadcaster cannot draw
+ * a trusted name reordered or invisible-spoofed. The name a join is asked
+ * for keeps its exact characters: that is what the compositor matches
+ * against the radio's. */
+{
+  const picker = () => globalThis.__shell.networkEl;
+  const dialog = () => picker().children[0];
+  const rows = () => (dialog()?.children[1]?.children ?? [])
+    .map((item) => item.children[0]);
+  const click = (el, event = {}) => (el.listeners.click ?? [])
+    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
+
+  /* U+202E (right-to-left override) reorders what follows it; U+200B is
+   * an invisible zero-width space. Drawn, the first would show the
+   * trusted name backwards-ish and the second would compare visually
+   * equal to it — both stripped before either is shown. */
+  const spoof = 'kit\u202Echen\u200B';
+  emit({
+    type: 'network.update',
+    available: true,
+    wireless: true,
+    enabled: true,
+    state: 'connected',
+    ssid: spoof,
+    access_points: [
+      { ssid: spoof, strength: 90, security: 'wpa2', known: false, active: false },
+    ],
+  });
+  emit({ type: 'shell.command', command: 'network', args: [] });
+
+  /* Row shape: [icon, label, detail] — the label child is index 1. */
+  check('a row draws the SSID without its spoofing characters',
+    rows()[0].children[1].textContent === 'kitchen');
+  /* The spoken name is the sanitized one too: a screen reader reordering
+   * bidi text says the spoofed name just as a drawing does. */
+  check('and the row is named without them',
+    rows()[0].getAttribute('aria-label') === 'kitchen, secured, signal 3 of 4');
+
+  /* The passphrase box opens for the spoofed name, and its prompt — where
+   * the name is trusted most, being the name a secret is about to be typed
+   * for — shows the sanitized form, while the join it submits carries the
+   * exact SSID the compositor sent. */
+  let before = sent.length;
+  click(rows()[0]);
+  check('clicking the spoofed secured network asks for a passphrase',
+    !sent.slice(before).some((m) => m.type === 'network.connect'));
+  const box = () => dialog().children[1].children[0].children[1];
+  const input = () => box().children[0];
+  check('and the prompt names the sanitized SSID',
+    input().placeholder === 'Passphrase for kitchen');
+
+  input().value = 'correct horse';
+  (input().listeners.keydown ?? []).forEach((fn) =>
+    fn({ preventDefault() {}, stopPropagation() {}, key: 'Enter' }));
+  check('but the join is asked for under the exact SSID',
+    sent.slice(before).some((m) => m.type === 'network.connect' &&
+      m.ssid === spoof && m.passphrase === 'correct horse'));
+
+  emit({ type: 'shell.command', command: 'network', args: [] });
+}
+
 /* Placement on a two-monitor desk — see the clipboard's own placement test
  * above for why 50%/50% is the wrong centre and what the harness can check
  * about the fix instead. This is the bug as it was actually reported: the

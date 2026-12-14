@@ -867,6 +867,24 @@ function sendOverlays() {
   send({ type: 'shell.overlay', rects: [...overlays.values()].flat() });
 }
 
+/* What an SSID is drawn as: the real name, minus the characters that would
+ * make it lie about itself.
+ *
+ * An SSID is bytes on the wire and any of these is legal in one — it is the
+ * drawing that lies, not the radio: a neighbour broadcasting a bidi
+ * override draws the trusted name reordered, a zero-width character makes
+ * a spoof compare visually equal to the real one, and a control character
+ * draws as nothing or as a glyph that is not its sound. Stripped for
+ * display only: the name a join is asked for (`send`) keeps its exact
+ * characters, because that is what the compositor matches against the
+ * radio's. Applied wherever an SSID is shown — the picker row, its spoken
+ * name, the passphrase prompt and the bar tooltip — never to the wire. */
+const SSID_SPOOF_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200b-\u200d\u202a-\u202e\u2066-\u2069\ufeff]/g;
+function displaySsid(ssid) {
+  return String(ssid ?? '').replace(SSID_SPOOF_RE, '');
+}
+
 /* Everything a departing monitor left in the map.
  *
  * The per-output rectangles are keyed `kind:name` — `notifications:DP-1`,
