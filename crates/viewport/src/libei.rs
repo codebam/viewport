@@ -1114,7 +1114,10 @@ mod tests {
     #[test]
     fn a_dead_clients_button_release_drops_the_shells_grab_record() {
         let (mut state, _outputs) = screen(&[(0, 0)]);
-        state.shell_grabbed_buttons.push(0x110);
+        state.shell_grabbed_buttons.push(crate::input::ShellGrab {
+            button: 0x110,
+            press: Point::new(0.0, 0.0),
+        });
         state.release_held(Held {
             buttons: vec![0x110],
             ..Default::default()

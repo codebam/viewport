@@ -171,6 +171,30 @@ fn drag_effect(held: Option<u32>, button: u32, pressed: bool) -> DragEffect {
     }
 }
 
+/// A button the shell took an implicit grab for.
+///
+/// The press position is kept with the button rather than read again on the
+/// release, because the release belongs to the page that saw the press go
+/// down. On a desk with more than one page the pointer may have crossed onto
+/// another monitor — or between two pages — by the time it comes up, and the
+/// current position would hand the release to a page that never saw the press
+/// (or to none at all), leaving the pressed page's button latched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellGrab {
+    pub button: u32,
+    /// Where the pointer was when the press arrived.
+    pub press: Point<f64, Logical>,
+}
+
+/// The grab this button holds, if it holds one.
+///
+/// By button, not "is any button grabbed": another button held over the shell
+/// says nothing about this one, and answering by the list's emptiness sent
+/// every release that arrived while one was held to the shell.
+fn shell_grab(grabs: &[ShellGrab], button: u32) -> Option<ShellGrab> {
+    grabs.iter().find(|grab| grab.button == button).copied()
+}
+
 /// Close the per-button records a release that never reaches the ordinary
 /// release path would otherwise outlive.
 ///
@@ -185,12 +209,12 @@ fn discard_button_records(
         u32,
         (crate::binding::Action, Point<f64, Logical>, bool),
     >,
-    shell_grabbed_buttons: &mut Vec<u32>,
+    shell_grabbed_buttons: &mut Vec<ShellGrab>,
     bookkeeping: &mut InputBookkeeping,
     button: u32,
 ) {
     pending_click.remove(&button);
-    shell_grabbed_buttons.retain(|held| *held != button);
+    shell_grabbed_buttons.retain(|grab| grab.button != button);
     bookkeeping.release_suppressed(button);
 }
 
@@ -389,6 +413,10 @@ fn take_suppressed(keys: &mut Vec<Keysym>, sym: Keysym) -> bool {
 /// release and `release_injected_key` (a libei client that vanished mid-chord)
 /// both run this; before, only the former did, so a remote client's hold
 /// repeated for ever.
+///
+/// The timer source itself is removed by `ViewportState::finish_key_hold`,
+/// which every caller goes through: emptying the table alone leaves a source
+/// in the loop that a re-press has already given something to do.
 fn finish_key_hold(
     code: u32,
     long_press_pending: &mut std::collections::HashMap<u32, crate::binding::Action>,
@@ -766,7 +794,36 @@ impl ViewportState {
                 let unmodified_sym = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(keysym);
                 let unmodified = unmodified_sym.raw();
                 if pressed {
-                    // The compositor's own chords first: those have to
+                    // The chooser owns the keyboard while it is up, ahead of
+                    // every other claim on the key — including a client's
+                    // shortcut inhibitor.
+                    //
+                    // Everything is taken, not only the keys it uses: a
+                    // keystroke that fell through would go to whatever
+                    // was focused before the share was asked for, which
+                    // is a password typed into a terminal the user is
+                    // not looking at. And it has to be decided before the
+                    // inhibitor below, because that path forwards any key
+                    // it does not recognise as a bypassing binding: a
+                    // browser asking for a share — the one client that
+                    // always has an inhibitor armed on this dialog — would
+                    // otherwise receive the Return and Escape meant to
+                    // answer the consent prompt, and the prompt could not
+                    // be confirmed or cancelled from the keyboard at all.
+                    //
+                    // A VT switch is taken by the chooser too, as it is
+                    // for an uninhibited client: the session is not the
+                    // user's to leave mid-answer, and coming back finds the
+                    // same prompt.
+                    if state.picker.is_some() {
+                        state.suppressed_keys.push(unmodified_sym);
+                        return FilterResult::Intercept(
+                            picker_pick(keysym)
+                                .map(Action::Pick)
+                                .or(Some(Action::Swallow)),
+                        );
+                    }
+                    // The compositor's own chords next: those have to
                     // work even when a binding table is broken.
                     // A client holding an inhibitor gets everything
                     // except a VT switch. That one is the session's
@@ -802,28 +859,6 @@ impl ViewportState {
                                 }
                             }
                         }
-                    }
-                    // The chooser owns the keyboard while it is up.
-                    //
-                    // Everything is taken, not only the keys it uses: a
-                    // keystroke that fell through would go to whatever
-                    // was focused before the share was asked for, which
-                    // is a password typed into a terminal the user is
-                    // not looking at.
-                    if state.picker.is_some() {
-                        state.suppressed_keys.push(unmodified_sym);
-                        let pick = match keysym {
-                            Keysym::Escape => Some(Pick::Cancel),
-                            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                                Some(Pick::Confirm)
-                            }
-                            Keysym::Up | Keysym::k => Some(Pick::Step(-1)),
-                            Keysym::Down | Keysym::j | Keysym::Tab => Some(Pick::Step(1)),
-                            _ => None,
-                        };
-                        return FilterResult::Intercept(
-                            pick.map(Action::Pick).or(Some(Action::Swallow)),
-                        );
                     }
 
                     if let Some(action) = shortcut(modifiers, keysym) {
@@ -920,11 +955,13 @@ impl ViewportState {
                             } else if auto_consuming && !state.binding_will_act(&action) {
                                 // `auto_consuming+`: the dispatcher has
                                 // nothing to act on, so the key is given
-                                // back rather than swallowed by a no-op.
-                                // Whether it can act is read from the
-                                // state now, because the action runs
-                                // after the filter and cannot report back.
-                                state.deferred_bindings.push(action);
+                                // back — and the no-op is not run either.
+                                // Running it anyway is what put a key in a
+                                // client *and* a dispatcher on the desk
+                                // doing the same thing whenever the
+                                // prediction was wrong (a `focus+` with
+                                // nothing focused, which `focus_direction`
+                                // still answers): see `binding_will_act`.
                                 FilterResult::Forward
                             } else {
                                 state.suppressed_keys.push(unmodified_sym);
@@ -973,20 +1010,21 @@ impl ViewportState {
                     // ends here: taking it out is what cancels the
                     // hold and stops the repeat. A push-to-talk
                     // shortcut is told it came up at the same time.
-                    finish_key_hold(
-                        unmodified,
-                        &mut state.long_press_pending,
-                        &mut state.repeating_held,
-                        &mut state.shortcuts_held,
-                        &mut state.shortcuts_to_announce,
-                    );
+                    // The armed timer goes with it — see
+                    // `ViewportState::finish_key_hold`.
+                    state.finish_key_hold(unmodified);
                     let mut result = FilterResult::Forward;
                     // Whose release this is was decided by the press,
                     // not by where focus is now: a page-bound key that
                     // was held while a click focused a window still
                     // belongs to the page, or the page latches it.
                     let web = state.input_bookkeeping.release_web_key(unmodified_sym);
-                    if take_suppressed(&mut state.suppressed_keys, unmodified_sym) {
+                    // Whether the compositor kept the press. This is also
+                    // what a `release+` binding below is allowed to take:
+                    // only a release whose press the client never saw can
+                    // be swallowed.
+                    let taken = take_suppressed(&mut state.suppressed_keys, unmodified_sym);
+                    if taken {
                         result = if web {
                             FilterResult::Intercept(Some(Action::Web(web_key(
                                 handle.raw_code().raw(),
@@ -1033,13 +1071,24 @@ impl ViewportState {
                                 bound.dont_inhibit,
                             ) {
                                 let action = bound.action.clone();
-                                if bound.non_consuming
-                                    || (bound.auto_consuming && !state.binding_will_act(&action))
-                                    || web
-                                {
-                                    state.deferred_bindings.push(action);
-                                } else {
-                                    result = FilterResult::Intercept(Some(Action::Bound(action)));
+                                // Whether the dispatcher has anything to act
+                                // on, read once: the action runs after the
+                                // filter and cannot report back.
+                                let acts = !bound.auto_consuming || state.binding_will_act(&action);
+                                if acts {
+                                    // Consuming is only possible when the
+                                    // compositor kept the press: a release the
+                                    // client saw go down has to reach it, or
+                                    // the key repeats for ever. Everything else
+                                    // runs the action and lets `result` stand —
+                                    // the release goes back to the client (or
+                                    // to the page) untaken.
+                                    if release_binding_takes(taken, web, bound.non_consuming) {
+                                        result =
+                                            FilterResult::Intercept(Some(Action::Bound(action)));
+                                    } else {
+                                        state.deferred_bindings.push(action);
+                                    }
                                 }
                             }
                         }
@@ -1318,11 +1367,15 @@ impl ViewportState {
                 false,
                 self.current_input_device.as_deref(),
             ) {
-                let consuming = !bound.non_consuming
-                    && (!bound.auto_consuming || self.binding_will_act(&bound.action));
                 let action = bound.action.clone();
                 let click = bound.click;
                 let drag = bound.drag;
+                let non_consuming = bound.non_consuming;
+                // Whether the dispatcher has anything to act on, for
+                // `auto_consuming+`. Read once, with everything else this
+                // needs out of `bound`: the borrow of the binding table has to
+                // end before the action runs.
+                let acts = !bound.auto_consuming || self.binding_will_act(&action);
                 if click || drag {
                     // Held until the release decides. The button is
                     // kept from the client either way; what the two
@@ -1333,8 +1386,10 @@ impl ViewportState {
                     self.input_bookkeeping.suppress_button(button);
                     return;
                 }
-                self.handle_action(Action::Bound(action));
-                if consuming {
+                if acts {
+                    self.handle_action(Action::Bound(action));
+                }
+                if acts && !non_consuming {
                     // Not forwarded: the button was bound, and handing
                     // a press it did not ask for to a client would
                     // leave it thinking the button is still down.
@@ -1342,7 +1397,9 @@ impl ViewportState {
                     return;
                 }
                 // `non_consuming+`: the action has run, and the button
-                // goes on to the client like any other.
+                // goes on to the client like any other. `auto_consuming+`
+                // with nothing to act on is the same from here: nothing
+                // ran, and the button is the client's.
             }
         } else {
             // A `click+` or `drag+` binding: the distance between the
@@ -1383,14 +1440,25 @@ impl ViewportState {
                 true,
                 self.current_input_device.as_deref(),
             ) {
-                let consuming = !bound.non_consuming
-                    && (!bound.auto_consuming || self.binding_will_act(&bound.action));
-                self.handle_action(Action::Bound(bound.action.clone()));
+                let action = bound.action.clone();
+                // Whether the dispatcher has anything to act on. Read once:
+                // the action runs after the match and cannot report back.
+                let acts = !bound.auto_consuming || self.binding_will_act(&action);
+                // What a consuming release may take. Only a press the client
+                // never saw — one a `click+`/`drag+` decision or a consuming
+                // binding kept — can have its release withheld; for the
+                // ordinary case the client saw the press and has to see the
+                // release too, or the button stays down for it for ever.
+                let consuming = acts && !bound.non_consuming && (suppressed || was_pending);
+                if acts {
+                    self.handle_action(Action::Bound(action));
+                }
                 if consuming {
                     // The release goes no further, so the shell grab
                     // record cannot outlive it: the shell saw the
                     // press, before there was a release to match.
-                    self.shell_grabbed_buttons.retain(|held| *held != button);
+                    self.shell_grabbed_buttons
+                        .retain(|grab| grab.button != button);
                     return;
                 }
             }
@@ -1632,23 +1700,33 @@ impl ViewportState {
         // on a window, drag off it onto the shell, let go, and the
         // page was handed a button up for a button it never saw go
         // down.
+        //
+        // The grab is per button, and so is this test: another button
+        // held over the shell says nothing about this one. Asking
+        // whether *any* button was grabbed sent every release that
+        // arrived while one was held to the shell — a client's release
+        // for a press the shell never saw, and its button stuck down.
         let pressed = state == ButtonState::Pressed;
-        let on_shell = shell_gets_button(
-            !self.shell_grabbed_buttons.is_empty(),
-            self.surface_under(pointer.current_location()).is_none(),
-            pressed,
-        );
+        let at = pointer.current_location();
+        let held = shell_grab(&self.shell_grabbed_buttons, button);
+        let on_shell = shell_gets_button(held.is_some(), self.surface_under(at).is_none(), pressed);
         if on_shell && self.shell_is_up() {
-            if pressed && !self.shell_grabbed_buttons.contains(&button) {
-                self.shell_grabbed_buttons.push(button);
+            if pressed && held.is_none() {
+                self.shell_grabbed_buttons
+                    .push(ShellGrab { button, press: at });
             }
-            let at = pointer.current_location();
-            self.shell_pointer_button(at, button, pressed, time.millis());
+            // The page that saw the press, not the one under the pointer
+            // now: a release belongs to the page that has the button down,
+            // and on a multi-monitor desk the pointer may have crossed onto
+            // another page — or off every page — by the time it comes up.
+            let page = self.shell_page_at(held.map_or(at, |grab| grab.press));
+            self.shell_pointer_button(page, at, button, pressed, time.millis());
         }
         if !pressed {
             // Only the button that came up: another may still be down
             // over the page, and the grab belongs to it until then.
-            self.shell_grabbed_buttons.retain(|held| *held != button);
+            self.shell_grabbed_buttons
+                .retain(|grab| grab.button != button);
         }
 
         pointer.button(
@@ -1707,12 +1785,19 @@ impl ViewportState {
                         false,
                         self.current_input_device.as_deref(),
                     ) {
-                        let consuming = !bound.non_consuming
-                            && (!bound.auto_consuming || self.binding_will_act(&bound.action));
                         let action = bound.action.clone();
-                        self.handle_action(Action::Bound(action));
-                        if consuming {
-                            return;
+                        let non_consuming = bound.non_consuming;
+                        let acts = !bound.auto_consuming || self.binding_will_act(&action);
+                        // `auto_consuming+`: a scroll that the dispatcher has
+                        // nothing to act on for goes to the client, and the
+                        // no-op is not run — an action on the desk *and* a
+                        // scroll in the client is the double-handling the
+                        // flag exists to avoid.
+                        if acts {
+                            self.handle_action(Action::Bound(action));
+                            if !non_consuming {
+                                return;
+                            }
                         }
                         // `non_consuming+`: the action has run, and the
                         // scroll goes on to the client below.
@@ -1955,7 +2040,15 @@ impl ViewportState {
     pub(crate) fn binding_will_act(&self, action: &crate::binding::Action) -> bool {
         use crate::binding::Action;
         match action {
-            Action::Close | Action::Focus(_) => self.views.get(self.focused).is_some(),
+            Action::Close => self.views.get(self.focused).is_some(),
+            // By the dispatcher's own rule, not by whether a window is
+            // focused: `focus_direction` takes the nearest window when
+            // nothing is focused (`crate::focus::nearest`), and hands a
+            // direction with no neighbour on to the shell when crossing
+            // outputs is allowed. Both of those act. Answering "no focused
+            // window, so no" here mispredicted them, and the key was then
+            // given back to the client *and* the focus moved anyway.
+            Action::Focus(target) => !matches!(self.focus_move(target), FocusMove::Nothing),
             _ => true,
         }
     }
@@ -2140,23 +2233,39 @@ impl ViewportState {
     /// The key is already suppressed when this runs, so if the timer cannot be
     /// created the action is deferred rather than the hold being swallowed for
     /// an action that will never fire.
+    ///
+    /// The source's token is kept in `long_press_timers`, because the table
+    /// alone does not end a hold: a timer left in the loop reads the table when
+    /// it fires, and a re-press of the same key has already put the *new*
+    /// hold's action there for it to run. A virtual keyboard's repeated
+    /// presses made that trivial — every repeat armed another source beside
+    /// the first, and the oldest one fired the newest hold early.
     fn arm_long_press(&mut self, code: u32, action: crate::binding::Action) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+        self.cancel_key_timers(code);
         self.long_press_pending.insert(code, action);
         let timer = Timer::from_duration(LONG_PRESS);
         let result = self
             .loop_handle
             .insert_source(timer, move |_, _, state: &mut Self| {
+                // Dropped by calloop after this returns, so the record goes
+                // with it — `remove` from inside the callback is refused.
+                state.long_press_timers.remove(&code);
                 if let Some(action) = state.long_press_pending.remove(&code) {
                     state.run_binding(action);
                 }
                 TimeoutAction::Drop
             });
-        if let Err(e) = result {
-            tracing::warn!("could not arm the long-press timer: {e}");
-            if let Some(action) = self.long_press_pending.remove(&code) {
-                self.deferred_bindings.push(action);
+        match result {
+            Ok(token) => {
+                self.long_press_timers.insert(code, token);
+            }
+            Err(e) => {
+                tracing::warn!("could not arm the long-press timer: {e}");
+                if let Some(action) = self.long_press_pending.remove(&code) {
+                    self.deferred_bindings.push(action);
+                }
             }
         }
     }
@@ -2167,9 +2276,14 @@ impl ViewportState {
     /// its repeat rate, so a held volume key steps at the speed the rest of
     /// the keyboard repeats rather than at whatever rate this loop happens to
     /// run.
+    ///
+    /// The token is kept for the same reason as in `arm_long_press`: the
+    /// release takes the source out, so no tick of a finished hold can find
+    /// the next hold's entry and step it a second time beside its own timer.
     fn arm_repeating(&mut self, code: u32, action: crate::binding::Action) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+        self.cancel_key_timers(code);
         self.repeating_held.insert(code, action);
         let delay = std::time::Duration::from_millis(
             self.keyboard_config.repeat_delay.unwrap_or(200).max(1) as u64,
@@ -2182,14 +2296,60 @@ impl ViewportState {
             .loop_handle
             .insert_source(timer, move |_, _, state: &mut Self| {
                 let Some(action) = state.repeating_held.get(&code).cloned() else {
+                    // The release took the entry away; this source is on its
+                    // way out and must not be named by the table any more.
+                    state.repeat_timers.remove(&code);
                     return TimeoutAction::Drop;
                 };
                 state.run_binding(action);
                 TimeoutAction::ToDuration(interval)
             });
-        if let Err(e) = result {
-            tracing::warn!("could not arm the repeat timer: {e}");
-            self.repeating_held.remove(&code);
+        match result {
+            Ok(token) => {
+                self.repeat_timers.insert(code, token);
+            }
+            Err(e) => {
+                tracing::warn!("could not arm the repeat timer: {e}");
+                self.repeating_held.remove(&code);
+            }
+        }
+    }
+
+    /// The end of a key hold, with its timer taken off the loop.
+    ///
+    /// `finish_key_hold` above empties the tables; this also removes the
+    /// source that was armed for them. Both are needed: the tables say whether
+    /// an action is still wanted when a timer fires, but a source nobody kept
+    /// a token for cannot be stopped, and a re-press of the same key puts a new
+    /// action in the table for the old timer to run. Every release path ends a
+    /// hold through this — the physical release, `release_injected_key` and the
+    /// sweep for a device that went away with keys down.
+    fn finish_key_hold(&mut self, code: u32) -> bool {
+        let ended = finish_key_hold(
+            code,
+            &mut self.long_press_pending,
+            &mut self.repeating_held,
+            &mut self.shortcuts_held,
+            &mut self.shortcuts_to_announce,
+        );
+        self.cancel_key_timers(code);
+        ended
+    }
+
+    /// Take any armed `long_press+`/`repeating+` timer for a key off the loop.
+    ///
+    /// Called by `finish_key_hold` and before arming a hold, which is what
+    /// makes a repeated press of an already-held key a re-arm rather than a
+    /// second source beside the first. A source's own callback never reaches
+    /// here: calloop refuses a removal from inside the callback, so the
+    /// callbacks drop their own record and return `TimeoutAction::Drop`
+    /// instead.
+    fn cancel_key_timers(&mut self, code: u32) {
+        if let Some(token) = self.long_press_timers.remove(&code) {
+            self.loop_handle.remove(token);
+        }
+        if let Some(token) = self.repeat_timers.remove(&code) {
+            self.loop_handle.remove(token);
         }
     }
 
@@ -2235,8 +2395,28 @@ impl ViewportState {
         let _ = (at, time);
     }
 
+    /// The shell page whose region holds a point, if any.
+    ///
+    /// A page is named by its index in `shells`. The index is only read back
+    /// out for the duration of one press — the release asks this again about
+    /// the *press* position — so a page restarting in between cannot matter:
+    /// the same point still names whichever page is drawing there now, which
+    /// is the one the shell's restart replaced.
+    fn shell_page_at(&self, at: Point<f64, Logical>) -> Option<usize> {
+        #[cfg(feature = "wpe")]
+        {
+            self.shells.iter().position(|page| page.contains(at))
+        }
+        #[cfg(not(feature = "wpe"))]
+        {
+            let _ = at;
+            None
+        }
+    }
+
     fn shell_pointer_button(
         &mut self,
+        page: Option<usize>,
         at: Point<f64, Logical>,
         button: u32,
         pressed: bool,
@@ -2250,15 +2430,17 @@ impl ViewportState {
         #[cfg(feature = "wpe")]
         {
             let modifiers = self.shell_modifiers();
-            // Only the page under the pointer. A click is not an event every page
-            // should see.
-            if let Some(page) = self.shells.iter().find(|page| page.contains(at)) {
+            // Only the page the press went to — for a release, the page that
+            // saw it go down even if the pointer has left it since. The point
+            // is the release's own, so a page sees the button come up where
+            // the hand is, exactly as a client with the implicit grab would.
+            if let Some(page) = page.and_then(|index| self.shells.get(index)) {
                 let local = page.local(at);
                 page.engine
                     .pointer_button(time, local.x, local.y, button, pressed, modifiers);
             }
         }
-        let _ = (at, button, pressed, time);
+        let _ = (page, at, button, pressed, time);
     }
 
     /// A scroll sent to the page under the pointer.
@@ -2455,14 +2637,63 @@ impl ViewportState {
     }
 }
 
+/// Where a directional focus would go, if anywhere.
+///
+/// The whole of the decision, split out of `focus_direction` so that
+/// `binding_will_act` answers the same question `auto_consuming+` asks instead
+/// of a second copy of it: a prediction that drifts from the dispatcher either
+/// swallows a key that did nothing, or gives the key to the client *and* moves
+/// the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusMove {
+    /// A window, named by its view.
+    View(u32),
+    /// The shell, which knows where the neighbouring output is even when it is
+    /// empty.
+    Shell,
+    /// Nowhere: the edge of the layout, or a target that is not a direction.
+    Nothing,
+}
+
 impl ViewportState {
     /// Move focus to the neighbouring window, or step through them.
     ///
     /// Falls back to the shell when there is no window that way: in sway a
     /// directional focus with nothing there moves to the monitor in that
     /// direction even when it is empty, and only the shell knows which output
-    /// is active (`src/xdg_shell.c:1052`).
+    /// is active (`src/xdg_shell.c:1052`). Which of the three happens is
+    /// decided by `focus_move`.
     fn focus_direction(&mut self, target: &str) {
+        use crate::focus::Direction;
+
+        match self.focus_move(target) {
+            FocusMove::View(id) => crate::apply::focus_view(self, id),
+            FocusMove::Shell => {
+                let event = viewport_ipc::Event::ShellCommand {
+                    command: "output.focus".to_owned(),
+                    args: vec![target.to_owned()],
+                };
+                self.notify(&event);
+            }
+            FocusMove::Nothing => {
+                // `next`, `prev` and every direction are answers; anything
+                // else is a config error, and one worth saying rather than
+                // swallowing as a dead key.
+                if target != "next" && target != "prev" && Direction::parse(target).is_none() {
+                    tracing::warn!("unknown focus direction {target:?}");
+                }
+            }
+        }
+    }
+
+    /// Where a directional focus would go, if anywhere.
+    ///
+    /// The candidate walk is the same one the dispatcher has always made: the
+    /// windows the shell has mapped, made visible and placed, in the space's
+    /// own geometry, with `nearest` choosing among them. `next`/`prev` are the
+    /// shell's own order and wrap, so they answer whenever any window is
+    /// visible — even with nothing focused, which is what `step` says too.
+    fn focus_move(&self, target: &str) -> FocusMove {
         use crate::focus::{self, Candidate, Direction};
 
         if target == "next" || target == "prev" {
@@ -2472,16 +2703,15 @@ impl ViewportState {
                 .filter(|v| v.mapped && v.visible)
                 .map(|v| v.id)
                 .collect();
-            let current = (self.focused != crate::views::NO_VIEW).then_some(self.focused);
-            if let Some(id) = focus::step(&ids, current, target == "next") {
-                crate::apply::focus_view(self, id);
-            }
-            return;
+            let current = (self.focused != NO_VIEW).then_some(self.focused);
+            return match focus::step(&ids, current, target == "next") {
+                Some(id) => FocusMove::View(id),
+                None => FocusMove::Nothing,
+            };
         }
 
         let Some(direction) = Direction::parse(target) else {
-            tracing::warn!("unknown focus direction {target:?}");
-            return;
+            return FocusMove::Nothing;
         };
 
         let candidates: Vec<Candidate> = self
@@ -2497,8 +2727,7 @@ impl ViewportState {
         let from = candidates.iter().find(|c| c.id == self.focused).copied();
 
         if let Some(id) = focus::nearest(&candidates, from, direction) {
-            crate::apply::focus_view(self, id);
-            return;
+            return FocusMove::View(id);
         }
 
         // Nothing that way. Hand the direction to the shell rather than doing
@@ -2507,14 +2736,11 @@ impl ViewportState {
         // Unless that was turned off, in which case the edge of the monitor is
         // where directional focus stops and the keypress does nothing — which
         // is the point, rather than an omission.
-        if !self.config.focus_crosses_outputs {
-            return;
+        if self.config.focus_crosses_outputs {
+            FocusMove::Shell
+        } else {
+            FocusMove::Nothing
         }
-        let event = viewport_ipc::Event::ShellCommand {
-            command: "output.focus".to_owned(),
-            args: vec![target.to_owned()],
-        };
-        self.notify(&event);
     }
 }
 
@@ -2564,6 +2790,23 @@ fn click_focus_target(
     ClickFocus::Shell
 }
 
+/// What a key means to the screen-share chooser, if anything.
+///
+/// Split out of the key filter so the mapping — which is the whole of the
+/// chooser's keyboard handling — can be checked without a compositor, and so
+/// that the *order* of the gates above it is the only thing left to get wrong
+/// there. `None` means the chooser does not use the key; it is still swallowed,
+/// which is what makes the chooser own the keyboard.
+fn picker_pick(keysym: Keysym) -> Option<Pick> {
+    match keysym {
+        Keysym::Escape => Some(Pick::Cancel),
+        Keysym::Return | Keysym::KP_Enter | Keysym::space => Some(Pick::Confirm),
+        Keysym::Up | Keysym::k => Some(Pick::Step(-1)),
+        Keysym::Down | Keysym::j | Keysym::Tab => Some(Pick::Step(1)),
+        _ => None,
+    }
+}
+
 /// Whether a matched `release+` key binding is permitted to run.
 ///
 /// Release bindings obey the same picker and keyboard-shortcut-inhibitor gates
@@ -2571,6 +2814,18 @@ fn click_focus_target(
 /// client only yields to bindings marked `dont_inhibit+`.
 fn allow_release_binding(picker_open: bool, inhibited: bool, dont_inhibit: bool) -> bool {
     !picker_open && (!inhibited || dont_inhibit)
+}
+
+/// Whether a matched `release+` binding may swallow the release.
+///
+/// Only when the compositor kept the press. A release the client saw go down
+/// has to reach it, or the key repeats for ever and a pointer button stays
+/// down; a page's key is the same problem one step further away. A
+/// `non_consuming+` binding never takes it. A `release+` binding still
+/// *runs* in every one of those cases — the press it pairs with is its own
+/// record — it just cannot keep the release from whoever saw the press.
+fn release_binding_takes(taken: bool, web: bool, non_consuming: bool) -> bool {
+    taken && !web && !non_consuming
 }
 
 /// Whether a matched `repeating+` binding suppresses the press and its
@@ -2663,6 +2918,15 @@ fn wheel_direction(vertical: f64) -> Option<crate::binding::Wheel> {
 /// this has: what these sessions are is script-driven and short, and the
 /// keymap goes back when the device does. A client that does not upload a
 /// keymap (`no_keymap`) leaves the seat's alone and nothing here changes.
+///
+/// What upstream's example leaves to the compositor is what the rest of this
+/// is: the keymap and modifier requests are the *seat's* — not one client's —
+/// so they are refused outright while the session is locked (the lock screen's
+/// password is read under them, and a client that remaps the keys or latches a
+/// modifier chooses what that field reads), they are tracked per device so one
+/// virtual keyboard going away does not take a sibling's keymap or its keys
+/// with it, and a modifier set this way is passed on to the two readers a
+/// physical modifier reaches — the remote clients on the seat, and the bar.
 impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportState {
     fn process_virtual_keyboard_event(
         &mut self,
@@ -2670,7 +2934,7 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
             smithay::wayland::virtual_keyboard::VirtualKeyboardBackend,
         >,
     ) {
-        use smithay::backend::input::InputEvent;
+        use smithay::backend::input::{Device as _, InputEvent};
         use smithay::wayland::virtual_keyboard::{
             VirtualKeyboardBackend, VirtualKeyboardSpecialEvent,
         };
@@ -2680,19 +2944,43 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
             | InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {
                 // The client picked its keycodes out of the keymap it uploaded,
                 // so that keymap has to be the seat's before any of them are
-                // read. The seat's own is owed back when the device goes, and
-                // the flag says one is owed — it cannot be read out of the
-                // seat, so it is re-applied from the configuration then.
+                // read. The seat's own is owed back when the last device that
+                // needed one goes: it cannot be read out of the seat, so it is
+                // re-applied from the configuration then.
                 let Some(keymap) = device.keymap() else {
+                    // `no_keymap`, or a device that had one and dropped it:
+                    // its keycodes are read with whatever keymap the seat
+                    // already has. With nothing else holding a keymap of its
+                    // own, the seat owes the configured one — which is the one
+                    // the client is now asking to share.
+                    if self.virtual_keyboard_keymaps.remove(&device.id()) {
+                        self.restore_virtual_keymap();
+                    }
                     return;
                 };
+                // Behind a lock no client changes what the seat's keys mean:
+                // the lock screen's password is typed under this keymap, and a
+                // client that remaps it can make the field read something else
+                // than the keys pressed. The same floor the key path applies to
+                // grabs, for the same reason.
+                if self.locked {
+                    tracing::warn!(
+                        device = %device.id(),
+                        "virtual keyboard: keymap refused while locked"
+                    );
+                    return;
+                }
                 let Some(keyboard) = self.seat.get_keyboard() else {
                     return;
                 };
-                self.virtual_keyboard_replaced_keymap = true;
                 if let Err(err) = keyboard.set_keymap_from_keymap_file(self, keymap) {
+                    // The seat still reads with whatever it had — which is this
+                    // device's own earlier keymap if it had already put one
+                    // there, so an older record stands.
                     tracing::warn!(?err, "virtual keyboard: keymap not applied");
+                    return;
                 }
+                self.virtual_keyboard_keymaps.insert(device.id());
             }
             InputEvent::Keyboard { event } => {
                 // The regular entry point, exactly as a physical key arrives.
@@ -2705,24 +2993,57 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
                 group,
                 ..
             }) => {
+                // The mask is the seat's, and it is absolute: a client setting
+                // it can latch — or clear — Ctrl for everything else. Behind a
+                // lock that is a say in what the password field reads, so it is
+                // refused there as the keymap is.
+                if self.locked {
+                    tracing::warn!("virtual keyboard: modifiers refused while locked");
+                    return;
+                }
                 let Some(keyboard) = self.seat.get_keyboard() else {
                     return;
                 };
                 keyboard.with_xkb_state(self, |mut context| {
                     context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
                 });
+                // The two readers the physical path tells about a modifier
+                // state it changed: a remote client composes its own keystrokes
+                // against it, and the bar rides on Mod4 when it is set to
+                // appear only while that is held.
+                self.sync_eis_modifiers();
+                self.sync_logo_held();
             }
-            InputEvent::DeviceRemoved { .. } => {
-                self.release_held_keys();
-                if self.virtual_keyboard_replaced_keymap {
-                    // The seat reads with its own keymap again: the configured
-                    // one is re-applied, because the keymap that was on the seat
-                    // before the device cannot be read back out to put back.
-                    self.virtual_keyboard_replaced_keymap = false;
-                    self.replace_keyboard();
+            InputEvent::DeviceRemoved { device } => {
+                // Nothing is released here. Smithay emits the release of every
+                // key this device still holds *before* it announces the removal
+                // (see `VirtualKeyboardData::destroyed`), so those have already
+                // run through the regular release path — the holds finished,
+                // the page told, the client that saw the press given the
+                // release. Sweeping the seat here would release every *other*
+                // keyboard's keys as well: a sibling virtual keyboard's press,
+                // or a physical key somebody is still holding down.
+                if self.virtual_keyboard_keymaps.remove(&device.id()) {
+                    self.restore_virtual_keymap();
                 }
             }
             _ => (),
+        }
+    }
+}
+
+impl ViewportState {
+    /// Put the configured keymap back once no virtual keyboard needs its own.
+    ///
+    /// A seat's keymap cannot be read back out, so "the one before" is a
+    /// re-apply of what the config file describes (`replace_keyboard`). Only
+    /// when the last keymap-owning device has gone: while one is still there,
+    /// its keycodes only mean anything under the keymap it uploaded, and taking
+    /// that away would leave a sibling typing the wrong letters for the rest of
+    /// its life.
+    fn restore_virtual_keymap(&mut self) {
+        if self.virtual_keyboard_keymaps.is_empty() {
+            self.replace_keyboard();
         }
     }
 }
@@ -2939,7 +3260,16 @@ mod tests {
             other,
             (crate::binding::Action::Exit, Point::from((0.0, 0.0)), false),
         );
-        let mut shell_grabbed_buttons = vec![other, button];
+        let mut shell_grabbed_buttons = vec![
+            ShellGrab {
+                button: other,
+                press: Point::from((0.0, 0.0)),
+            },
+            ShellGrab {
+                button,
+                press: Point::from((10.0, 20.0)),
+            },
+        ];
         let mut bookkeeping = InputBookkeeping::default();
         bookkeeping.suppress_button(button);
         bookkeeping.suppress_button(other);
@@ -2952,14 +3282,18 @@ mod tests {
         );
 
         assert!(!pending_click.contains_key(&button));
-        assert!(!shell_grabbed_buttons.contains(&button));
+        assert!(!shell_grabbed_buttons
+            .iter()
+            .any(|grab| grab.button == button));
         assert!(
             !bookkeeping.release_suppressed(button),
             "the press suppression is consumed, exactly once"
         );
         // Another button's records are somebody else's to close.
         assert!(pending_click.contains_key(&other));
-        assert!(shell_grabbed_buttons.contains(&other));
+        assert!(shell_grabbed_buttons
+            .iter()
+            .any(|grab| grab.button == other));
         assert!(
             bookkeeping.release_suppressed(other),
             "and its suppression is left alone"
@@ -3297,6 +3631,83 @@ mod tests {
         assert!(allow_release_binding(false, false, false));
     }
 
+    /// A `release+` binding may only swallow a release whose press the client
+    /// never saw.
+    ///
+    /// Swallowing an ordinary release left the client with a key that was
+    /// physically up and repeating, and every later press of the same chord
+    /// firing its press half into the same latch. The page's own release is
+    /// the same problem across the bridge, and `non_consuming+` promises the
+    /// release through whatever else the binding does.
+    #[test]
+    fn a_consuming_release_only_takes_a_press_the_client_never_saw() {
+        assert!(
+            release_binding_takes(true, false, false),
+            "the compositor kept the press, so it may keep the release"
+        );
+        assert!(
+            !release_binding_takes(false, false, false),
+            "the client saw the press and has to see the release"
+        );
+        assert!(
+            !release_binding_takes(false, true, false),
+            "the page saw the press and has to see the release"
+        );
+        // Both can be true — a page-bound press is also on `suppressed_keys`
+        // for its release — and the page's release still wins.
+        assert!(!release_binding_takes(true, true, false));
+        assert!(
+            !release_binding_takes(true, false, true),
+            "non_consuming+ never takes the release"
+        );
+    }
+
+    /// The chooser's keys, and that the rest are swallowed rather than leaked.
+    ///
+    /// Enter confirms and Escape cancels: the two a consent dialog cannot be
+    /// answered without. Everything else is `None`, which the caller turns
+    /// into a swallow — the chooser owns the keyboard while it is up, and a
+    /// key that fell through would go to whatever was focused before the share
+    /// was asked for.
+    #[test]
+    fn the_chooser_confirms_and_cancels_and_swallows_the_rest() {
+        assert_eq!(picker_pick(Keysym::Escape), Some(Pick::Cancel));
+        assert_eq!(picker_pick(Keysym::Return), Some(Pick::Confirm));
+        assert_eq!(picker_pick(Keysym::KP_Enter), Some(Pick::Confirm));
+        assert_eq!(picker_pick(Keysym::space), Some(Pick::Confirm));
+        assert_eq!(picker_pick(Keysym::Up), Some(Pick::Step(-1)));
+        assert_eq!(picker_pick(Keysym::k), Some(Pick::Step(-1)));
+        assert_eq!(picker_pick(Keysym::Down), Some(Pick::Step(1)));
+        assert_eq!(picker_pick(Keysym::j), Some(Pick::Step(1)));
+        assert_eq!(picker_pick(Keysym::Tab), Some(Pick::Step(1)));
+        assert_eq!(picker_pick(Keysym::q), None, "swallowed, not sent on");
+    }
+
+    /// A shell grab belongs to one button, not to the shell in general.
+    ///
+    /// The press position is part of it: the release is delivered to the page
+    /// that saw the press, so where the pointer was then is the only thing
+    /// that can name that page once the hand has moved.
+    #[test]
+    fn a_shell_grab_is_per_button_and_keeps_where_the_press_landed() {
+        let grabs = [ShellGrab {
+            button: BTN_LEFT,
+            press: Point::from((3.0, 4.0)),
+        }];
+        assert_eq!(
+            shell_grab(&grabs, BTN_LEFT),
+            Some(ShellGrab {
+                button: BTN_LEFT,
+                press: Point::from((3.0, 4.0)),
+            })
+        );
+        assert!(
+            shell_grab(&grabs, BTN_RIGHT).is_none(),
+            "another button is the client's, whatever the shell is holding"
+        );
+        assert!(shell_grab(&[], BTN_LEFT).is_none());
+    }
+
     #[test]
     fn repeating_non_consuming_binding_does_not_suppress_key_release() {
         assert!(!should_suppress_repeating_press(true));
@@ -3336,7 +3747,7 @@ mod tests {
     /// on its own.
     mod hover_focus_while_dragging {
         use crate::handlers::test_client::Harness;
-        use crate::input::BTN_LEFT;
+        use crate::input::{ShellGrab, BTN_LEFT};
         use crate::state::{DragKind, PointerDrag};
 
         /// A 400x300 window at `x`, top-aligned.
@@ -3501,7 +3912,10 @@ mod tests {
                     false,
                 ),
             );
-            h.state.shell_grabbed_buttons.push(BTN_LEFT);
+            h.state.shell_grabbed_buttons.push(ShellGrab {
+                button: BTN_LEFT,
+                press: smithay::utils::Point::from((200.0, 150.0)),
+            });
             h.state.input_bookkeeping.suppress_button(BTN_LEFT);
 
             h.state.on_session_paused();

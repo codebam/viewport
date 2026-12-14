@@ -610,6 +610,22 @@ pub struct ViewportState {
     /// time and stops when the release has taken the entry away.
     pub repeating_held: std::collections::HashMap<u32, crate::binding::Action>,
 
+    /// The armed `long_press+` timer source for each key, by keysym.
+    ///
+    /// The hold tables above say whether an action is still wanted; these say
+    /// which timer is still armed for it. A timer that is only in the loop —
+    /// no token kept — cannot be taken out when the key comes up or goes down
+    /// again, so it fires later against whatever the *next* hold put in the
+    /// table: a rapid tap-then-hold runs its action half a second early, and
+    /// a second `repeating+` hold stacks a second timer on the same key.
+    pub long_press_timers:
+        std::collections::HashMap<u32, smithay::reexports::calloop::RegistrationToken>,
+
+    /// The armed `repeating+` timer source for each key, by keysym; see
+    /// `long_press_timers`.
+    pub repeat_timers:
+        std::collections::HashMap<u32, smithay::reexports::calloop::RegistrationToken>,
+
     /// Buttons waiting to decide `click+` or `drag+` on release: the action,
     /// where the pointer was when the button went down, and which of the two
     /// the binding is.
@@ -1122,14 +1138,20 @@ pub struct ViewportState {
     pub _text_input_state: smithay::wayland::text_input::TextInputManagerState,
     pub _input_method_state: smithay::wayland::input_method::InputMethodManagerState,
     pub _virtual_keyboard_state: smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState,
-    /// Whether a virtual keyboard has put its keymap on the seat and the
-    /// seat's own is owed back. Its client's keycodes only mean anything
-    /// under the keymap it uploaded, so that one has to be the seat's while
-    /// its keys are read — and the seat's cannot be read back out (see
-    /// `keyboard_config`), so what is owed is a re-apply of the configured
-    /// one, which `replace_keyboard` in `state/config_apply.rs` does when the
-    /// device goes. See the handler in `input.rs`.
-    pub virtual_keyboard_replaced_keymap: bool,
+    /// The virtual keyboards whose uploaded keymap is on the seat, by device
+    /// id.
+    ///
+    /// A client's keycodes only mean anything under the keymap it uploaded, so
+    /// that one has to be the seat's while its keys are read — and the seat's
+    /// own cannot be read back out (see `keyboard_config`), so what is owed
+    /// when the last of these goes is a re-apply of the configured one, which
+    /// `replace_keyboard` in `state/config_apply.rs` does.
+    ///
+    /// A set of device ids rather than a flag: two virtual keyboards can be up
+    /// at once, and one going away must not take the other's keymap off the
+    /// seat — its keycodes would then be read under the wrong one for the rest
+    /// of its life. See the handler in `input.rs`.
+    pub virtual_keyboard_keymaps: std::collections::HashSet<String>,
     /// Whether the client with keyboard focus had an active text-input, last
     /// time `sync_osk_wanted` in `input.rs` checked. Mirrored to the shell as
     /// `osk.wanted` only when it changes, which is what this is kept for: the
@@ -1265,7 +1287,7 @@ pub struct ViewportState {
     /// A list rather than a flag: two buttons can be down over the page at
     /// once, and clearing the grab on the first release left the page holding
     /// the second button for ever.
-    pub shell_grabbed_buttons: Vec<u32>,
+    pub shell_grabbed_buttons: Vec<crate::input::ShellGrab>,
     /// The chooser that is up, while an application is waiting to be told what
     /// it may share.
     pub picker: Option<crate::screencast::Picker>,
@@ -2212,6 +2234,8 @@ impl ViewportState {
             input_bookkeeping: crate::input::InputBookkeeping::default(),
             long_press_pending: std::collections::HashMap::new(),
             repeating_held: std::collections::HashMap::new(),
+            long_press_timers: std::collections::HashMap::new(),
+            repeat_timers: std::collections::HashMap::new(),
             pending_click: std::collections::HashMap::new(),
             drag_threshold: 5.0,
             bindings: crate::binding::defaults(
@@ -2318,7 +2342,7 @@ impl ViewportState {
             _text_input_state: text_input_state,
             _input_method_state: input_method_state,
             _virtual_keyboard_state: virtual_keyboard_state,
-            virtual_keyboard_replaced_keymap: false,
+            virtual_keyboard_keymaps: std::collections::HashSet::new(),
             osk_wanted: false,
             osk_mode: crate::config::OskMode::Auto,
             xwayland_scale: crate::config::XwaylandScale::Off,
