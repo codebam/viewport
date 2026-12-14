@@ -3338,10 +3338,8 @@ mod capture_queue_tests {
     }
 
     /// Disabling a head and mirroring a sink take the head out of the
-    /// space the same way; both already dropped screencopies and now
-    /// drop image-capture frames too. (Neither drops portal
-    /// screenshots: a disabled head can come back and be drawn again,
-    /// and the tick's servability sweep answers the rest.)
+    /// space the same way; both already dropped screencopies and portal
+    /// screenshots and now drop image-capture frames too.
     #[test]
     fn disable_and_mirror_drop_their_capture_frames() {
         let outputs = include_str!("outputs.rs");
