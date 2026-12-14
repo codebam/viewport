@@ -80,14 +80,41 @@ fn mirror_is_one_logical_desktop_with_two_physical_heads() {
     assert_eq!(layout["outputs"][0]["x"], layout["outputs"][1]["x"]);
     assert_eq!(layout["outputs"][0]["width"], layout["outputs"][1]["width"]);
 
+    // A sink's power is not its own while it follows a source: it has no
+    // layout rectangle and no `wl_output` global to come back to, so the only
+    // way to switch it off is to detach it first. (`apply::output`'s
+    // `a_mirror_sinks_power_is_refused_until_the_mirror_is_detached` is the
+    // unit guard for the same rule.)
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-2","enabled":false}"#);
+    let error = client.wait_for("error");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("detach this mirror"),
+        "a sink's power was changed while it still mirrored: {error}"
+    );
+
+    // Detached, it is a head of its own again. Switching it off leaves
+    // HEADLESS-1 as the only lit screen, whose own power request must be
+    // refused rather than leave the desk dark.
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-2","mirror":""}"#);
     client.send(r#"{"type":"output.configure","name":"HEADLESS-2","enabled":false}"#);
     client.send(r#"{"type":"output.configure","name":"HEADLESS-1","enabled":false}"#);
     let error = client.wait_for("error");
-    assert!(error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("only output"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only output"),
+        "the last lit screen was switched off: {error}"
+    );
+
+    // Back on and re-mirrored for the rest of the test: a disabled sink must
+    // not keep the desk lit, and an enabled one is the survivor the removal
+    // below promotes.
     client.send(r#"{"type":"output.configure","name":"HEADLESS-2","enabled":true}"#);
+    client.send(r#"{"type":"output.configure","name":"HEADLESS-2","mirror":"HEADLESS-1"}"#);
 
     client.send(r#"{"type":"output.configure","name":"HEADLESS-2","mirror":"HEADLESS-2"}"#);
     let error = client.wait_for("error");
