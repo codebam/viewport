@@ -3245,6 +3245,34 @@ impl ViewportState {
     /// The VT was switched away from. Every device fd is about to be revoked.
     pub fn on_session_paused(&mut self) {
         self.cancel_gesture();
+        // A VT switch is every input device going away at once, and libinput
+        // was suspended before this ran: a key or button still held will
+        // never report its release from here, so everything only a release
+        // closes is let go now — the same sweep `on_device_removed` runs for
+        // one device, for all of them. Left standing, the seat keeps the
+        // key and its modifiers depressed for the rest of the session, the
+        // `long_press+`/`repeating+` timers keep firing off-VT, and the
+        // drag left open swallows the first presses after the VT comes back.
+        self.release_held_keys();
+        if self.pointer_drag.is_some() {
+            if self
+                .pointer_drag
+                .as_ref()
+                .is_some_and(|drag| drag.client_requested)
+            {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    pointer.unset_grab(self, serial, smithay::backend::input::InputTime::now());
+                }
+            }
+            // A client-requested grab's `unset` already ended its drag, so
+            // this is a no-op there; a compositor drag, or one whose grab is
+            // already gone, is ended here — and the shell told, either way.
+            self.finish_pointer_drag();
+        }
+        self.pending_click.clear();
+        self.shell_grabbed_buttons.clear();
+        self.input_bookkeeping.clear_suppressed_buttons();
         self.suspend_input_capture();
         let Some(udev) = self.udev.as_mut() else {
             return;
