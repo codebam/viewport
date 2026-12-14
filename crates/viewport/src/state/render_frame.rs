@@ -1130,7 +1130,15 @@ impl ViewportState {
                 // next housekeeping tick; drawing one is drawing nothing.
                 .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
                 .map(|lock| lock.wl_surface().clone()),
-            locked_blank: self.locked,
+            // Black while locked with nothing drawing, and black while the
+            // outputs are blanked — the lock delay's black phase is a blank
+            // (`arm_lock_delay` stands the screens down before the lock
+            // lands), so a frame built in that window is black on every
+            // backend, not only where DPMS can turn a panel off. Without
+            // the blanked half a headless or nested frame — and every
+            // capture composited from one — hands back the desktop the
+            // person is being shown nothing of.
+            locked_blank: self.locked || self.idle.blanked(),
             // Drawn only where all three hold: the session is locked with the
             // built-in screen, the shell has drawn one for *this* lock and
             // painted since saying so, and its rectangle covers this monitor.

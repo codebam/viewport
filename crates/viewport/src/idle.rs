@@ -287,9 +287,10 @@ impl Idle {
 
     /// Whether the screens are currently blanked.
     ///
-    /// Read by the tests, which is what checks that a deadline actually
-    /// blanked them rather than only setting a flag.
-    #[cfg(test)]
+    /// Read by `frame_for`, which builds a black frame for a blanked desk —
+    /// the lock delay's black phase included — and by the tests, which is
+    /// what checks that a deadline actually blanked them rather than only
+    /// setting a flag.
     pub fn blanked(&self) -> bool {
         self.blanked
     }

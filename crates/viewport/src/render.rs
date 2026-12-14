@@ -531,6 +531,14 @@ pub struct Frame {
     /// Locked with no surface for this output yet — the locker has not drawn,
     /// or has died. Black, because showing the desktop instead would be a way
     /// past the lock.
+    ///
+    /// Also set while the outputs are blanked with no lock up — an idle
+    /// blank, and the black phase of `idle.lock_delay`, which is a blank the
+    /// lock lands after. The panel is off in that window on the DRM backend
+    /// and never drawn there; on the backends with no panel to turn off the
+    /// black frame is the blank, for captures most of all: a screencopy
+    /// composited from a desktop frame during the delay would hand back
+    /// pixels nobody can see.
     pub locked_blank: bool,
     /// The shell is drawing the lock screen, and it covers this output.
     ///
