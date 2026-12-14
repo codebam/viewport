@@ -3403,10 +3403,36 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'notifications', args: [] });
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   check('turning manual DND off does not replay an old popup', strip().children.length === 0);
+
+  /* A restore is refused outright over windows already open — the layout
+     part of it, anyway. The DND adoption goes through the same door: it is
+     part of the layout being restored, so a refused restore must not flip
+     it either. The accepted half needs an empty `views` to get past the
+     refusal, and the session-mode cases' own shape — clear the map,
+     restore, put the windows back — is the one that keeps the live trees:
+     a restore into an empty session rebuilds the workspaces from the
+     file, and this test restores a file with no windows in it, so the
+     real windows' records are put back over the rebuilt (empty) trees
+     and the trees swapped back in after. */
+  const openViews = [...globalThis.__shell.views.entries()];
+  const openTrees = [...globalThis.__shell.workspaces.entries()];
+  const focusedBefore = globalThis.__shell.focusedIdForTest;
+  globalThis.__shell.views.clear();
+  const beforeRestore = sent.length;
   globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
   check('manual DND survives a shell reload',
     globalThis.__shell.notificationDndForTest === true);
+  check('and adopting it at restore sends no setter back',
+    !sent.slice(beforeRestore).some((m) => m.type === 'config.notifications'));
+  for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
+  for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
+  if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  const beforeRefused = sent.length;
+  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
+  check('a restore refused over open windows does not flip DND either',
+    globalThis.__shell.notificationDndForTest === false
+    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -3567,8 +3593,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   /* Absent is a compositor that does not know the key — an older one, or a
      config file that never set it — and it must leave the session's answer
      alone rather than silently turning the switch off. */
+  const openViews2 = [...globalThis.__shell.views.entries()];
+  const openTrees2 = [...globalThis.__shell.workspaces.entries()];
+  const focusedBefore2 = globalThis.__shell.focusedIdForTest;
+  globalThis.__shell.views.clear();
   globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
     notification_dnd: true }));
+  for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
+  for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
+  if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   check('a config without the key leaves the session\'s choice standing',
     globalThis.__shell.notificationDndForTest === true);
@@ -3608,6 +3641,29 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   keyOn(spanToggle(), 'Enter', { repeat: true });
   check('and a held Enter (auto-repeat) does not toggle again',
     globalThis.__shell.notificationDndForTest === false);
+
+  /* An element wired as the toggle can be standing for another module by
+     the next click: the override keeps its elements by position, so moving
+     `dnd` off this one and putting `net` (or `clock`) on it reuses the same
+     node — and `wireDndToggle`'s bound-once guard means the toggle handler
+     is still on it. Without the module gate, every click on the reused
+     element would toggle DND beside opening the network picker. */
+  const reused = spanToggle();
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_items: ['net', 'clock'] });
+  check('the reused element now stands for the network module',
+    out().modules.net === reused && reused._module === 'net');
+  const beforeReuse = sent.length;
+  reused.click();
+  check('clicking the reused element does not toggle DND',
+    globalThis.__shell.notificationDndForTest === false);
+  check('and it still opens the picker it now stands for',
+    globalThis.__shell.networkEl.hidden === false
+    && sent.slice(beforeReuse).some((m) => m.type === 'network.scan'));
+  keyOn(reused, 'Enter');
+  check('and Enter on the reused element does not toggle DND either',
+    globalThis.__shell.notificationDndForTest === false);
+  emit({ type: 'shell.command', command: 'network', args: [] });
 
   /* Back to the shipped markup: its toggle is a real `<button>`, whose
      activation the engine supplies, so it must not also carry a keydown

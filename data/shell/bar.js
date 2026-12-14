@@ -486,8 +486,18 @@ function wireDndToggle(el) {
   el._dndWired = true;
   /* The same shape the tray's own buttons use: a click that is this toggle
      stops at it, so the document's close-everything listener does not treat
-     the press as a click that missed a picker. */
+     the press as a click that missed a picker. Gated on the element's
+     current module: the elements are kept by position across a `bar_items`
+     change, so an element wired as `dnd` can be standing for `net` or
+     `clock` by the next click — and its module handler (wireWidget, bound
+     once like this one) reads `el._module` back at click time for exactly
+     that reason. Without the gate, such a reused element toggled DND on
+     every click beside its new action. The shipped `<button>` has no
+     `_module` — it is never reused — so it is asked whether it is the
+     toggle instead: the class the markup gives it. */
   el.addEventListener('click', (e) => {
+    if (el._module !== undefined ? el._module !== 'dnd'
+      : !el.classList.contains('dnd')) return;
     e.stopPropagation?.();
     toggleNotificationDnd();
   });
@@ -500,9 +510,12 @@ function wireDndToggle(el) {
      would otherwise scroll. A real `<button>` already activates on these
      keys and fires the click above, so wiring them there too would toggle
      twice, once on the press and once on the click. A held key repeats;
-     one press is one toggle. */
+     one press is one toggle. Gated on the element's current module for the
+     click handler's reason: an element reused away from `dnd` must not
+     toggle on its new module's keys either. */
   if (String(el.tagName ?? '').toLowerCase() !== 'button') {
     el.addEventListener('keydown', (e) => {
+      if (el._module !== 'dnd') return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       if (isRepeatKeydown(e)) return;
       e.preventDefault?.();
