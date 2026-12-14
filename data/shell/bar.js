@@ -1732,18 +1732,7 @@ function aiUsageTitle(provider) {
  * so the widget collapses through `.module:empty`. */
 function batteryText() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) {
-    /* No battery to warn about: forget every threshold, so a battery that
-       comes back — a DisplayDevice that went away and returned — starts
-       unfired rather than carrying warnings from a previous device. The
-       toasts those warnings fired go with them, for the same reason a
-       recovery above a threshold takes its own down: a device that is gone
-       has no charge left to warn about. */
-    lowBatteryWarned.clear();
-    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
-    return '';
-  }
-  checkLowBattery(bat);
+  if (!bat || !(bat.percentage >= 0)) return '';
   const pct = Math.round(bat.percentage);
   /* md-battery / md-battery-charging / md-battery-alert. Alert is empty. */
   const glyph = bat.state === 'charging' ? '󰂄'
@@ -1755,7 +1744,7 @@ function batteryText() {
 /* ------------------------------------------------------------------------
  * Low battery warnings
  *
- * batteryText() runs on every power sample while a battery widget is drawn,
+ * applyPower (power.js) runs this on every power sample, widget or not,
  * which is exactly the tick a warning must not repeat on: UPower sends
  * `power.update` whenever the percentage moves, so a naive "warn at 15%"
  * would toast at 15, 14, 13 … until the machine died. Each threshold fires
@@ -1808,7 +1797,21 @@ function batteryTimeRemaining(seconds) {
   return rest ? `about ${hours}h ${rest}m` : `about ${hours}h`;
 }
 
-function checkLowBattery(bat) {
+/* One check per power sample, driven by `applyPower` (power.js) rather
+   than by the widget's paint, so a laptop with no battery widget on the
+   bar still warns. Takes no argument: it reads `powerState` itself, which
+   is the sample `applyPower` has just stored, and folds the no-battery
+   case in here — forget every threshold and take their toasts down, so a
+   battery that comes back starts unfired rather than carrying warnings
+   from a previous device. That re-arm lived in `batteryText` while the
+   widget was the only caller; `batteryText` now only formats. */
+function checkLowBattery() {
+  const bat = powerState?.batteries?.[0];
+  if (!bat || !(bat.percentage >= 0)) {
+    lowBatteryWarned.clear();
+    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
+    return;
+  }
   /* Only a battery that is actually draining warns. Charging, full or an
      unknown state at 4% is a machine plugged in or a reading nobody should
      act on; the thresholds re-arm below either way, so the next discharge

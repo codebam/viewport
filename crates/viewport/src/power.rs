@@ -112,7 +112,9 @@ pub struct Power {
     action_in_flight: bool,
     enabled: bool,
     /// Whether a battery widget is on the bar. Lid policy can keep the
-    /// worker alive with this off; the shell is only told when it is on.
+    /// worker alive with this off; the shell is told anyway — its
+    /// low-battery warnings are not the widget's to gate (see
+    /// `handle_power`).
     widget: bool,
     events: Option<smithay::reexports::calloop::channel::Sender<Message>>,
 }
@@ -126,7 +128,9 @@ impl Power {
         self.set_enabled(enabled);
     }
 
-    /// Whether the shell should be sent `power.update`.
+    /// Whether a battery widget is on the bar. Callers keep the worker
+    /// alive for a widget *or* a lid policy; telling the shell the snapshot
+    /// is not gated on this (see `handle_power`).
     pub fn set_widget(&mut self, widget: bool) {
         self.widget = widget;
     }

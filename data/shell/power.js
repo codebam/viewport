@@ -106,6 +106,15 @@ function batteryTimeText(battery) {
 
 function applyPower(snapshot) {
   powerState = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  /* The low-battery warnings ride this path, not the widget's paint: a
+     laptop with a lid policy and no battery widget on the bar still has a
+     battery to warn about, and the compositor sends the snapshot for it
+     (see `handle_power`). Driving the check from here — once per sample,
+     ahead of the paint — keeps the \"no battery\" re-arm in one place
+     (`checkLowBattery`) instead of duplicated in `batteryText`, which then
+     only formats the percentage. `typeof` because power.js loads after
+     bar.js, so the lookup is at call time. */
+  if (typeof checkLowBattery === 'function') checkLowBattery();
   renderBarsWidgets();
   if (powerOpen) renderPowerPicker();
 }

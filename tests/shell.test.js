@@ -9532,6 +9532,21 @@ if (mode === 'scrolling') {
     check('a battery that returns already low warns once', cards().length === 1);
     closeToasts();
 
+    /* The warnings are not the widget's: with no battery widget configured
+       at all — the lid-policy-only laptop, whose worker runs for the lid —
+       a crossing still toasts, and recovering above the line still takes
+       it down. Driven from `power.update` alone, with no widget to paint. */
+    emit({ type: 'config', layout: mode });
+    power(90, 'charging');
+    power(12, 'discharging', 2100);
+    check('no battery widget on the bar still warns', cards().length === 1);
+    power(14, 'discharging', 2400);
+    check('and stays quiet below the line with no widget', cards().length === 1);
+    power(16, 'charging');
+    check('and recovering with no widget takes the toast down',
+      cards().length === 0);
+    closeToasts();
+
     /* The remaining-time phrase itself: minutes, hours, and no number at
        all when UPower reported none. */
     const remaining = globalThis.__shell.batteryTimeRemainingForTest;

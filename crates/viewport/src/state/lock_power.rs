@@ -19,9 +19,17 @@ impl ViewportState {
                 }
             }
         }
-        if self.power.widget() {
-            self.notify(&viewport_ipc::Event::PowerUpdate(snapshot));
-        }
+        /* The snapshot goes to the shell whenever the worker is running —
+        a battery widget paints from it, and the lid-only laptop with no
+        widget still needs it for its low-battery warnings (bar.js),
+        which are driven from `power.update` regardless of what is
+        drawn. Gating on the widget alone was what left that machine
+        unwarned: the worker ran for the lid policy, but the shell
+        never heard about the charge. A disabled worker sends only the
+        default (empty) snapshot on its way down, and `refresh`
+        coalesces unchanged ones, so a desktop with neither still hears
+        nothing. */
+        self.notify(&viewport_ipc::Event::PowerUpdate(snapshot));
     }
 
     /// The lid just closed.
@@ -758,6 +766,49 @@ mod lock_power_tests {
         assert!(
             body.contains("self.lock_owned_by_shell"),
             "unlock must ask whether the shell owns the lock"
+        );
+    }
+
+    /// The power snapshot is told to the shell whenever the worker runs,
+    /// widget or no widget.
+    ///
+    /// The low-battery warnings live in the shell (`checkLowBattery` in
+    /// bar.js, driven from `power.update`), so gating the snapshot on a
+    /// battery widget left the lid-policy-only laptop — worker alive for
+    /// the lid, no widget drawn — with no warnings at all. A `ViewportState`
+    /// cannot be built in a unit test, so — like the gates above — the
+    /// invariant is checked against the sources: `handle_power` must not
+    /// ask the widget, and `apply_lid` keeps the worker alive on the lid
+    /// policy alone, which is the combination that used to strand it.
+    #[test]
+    fn power_snapshots_are_not_gated_on_a_battery_widget() {
+        let power = include_str!("lock_power.rs");
+        let power = power.split("#[cfg(test)]").next().unwrap_or(power);
+        let start = power.find("pub fn handle_power(").expect("handle_power");
+        let rest = &power[start..];
+        let body = &rest[..rest
+            .find("pub fn apply_lid_close(")
+            .expect("the end of handle_power")];
+        assert!(
+            !body.contains("power.widget()"),
+            "handle_power must not gate power.update on a battery widget"
+        );
+        assert!(
+            body.contains("Event::PowerUpdate(snapshot)"),
+            "handle_power must tell the shell the snapshot"
+        );
+
+        let apply = include_str!("config_apply.rs");
+        let apply = apply.split("#[cfg(test)]").next().unwrap_or(apply);
+        let start = apply.find("pub fn apply_lid(").expect("apply_lid");
+        let rest = &apply[start..];
+        let body = &rest[..rest
+            .find("pub fn convert_workspace_rules(")
+            .expect("the end of apply_lid")];
+        assert!(
+            body.contains("action != crate::power::LidAction::Ignore"),
+            "a lid policy alone must keep the power worker alive, \
+             which is what makes the ungated snapshot reachable"
         );
     }
 }
