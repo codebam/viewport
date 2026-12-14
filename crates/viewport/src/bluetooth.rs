@@ -3229,6 +3229,48 @@ mod tests {
         }
     }
 
+    /// The worker's own read of the tree must survive the same poison.
+    ///
+    /// `sync_bonded` runs on every snapshot the worker takes — the picker
+    /// refreshes, and every signal while an agent is registered — so an
+    /// `expect` there panicked the worker on the first read after the
+    /// poisoning and the picker never updated again. Driven through
+    /// `Worker::snapshot` with a private bus the read never touches, so
+    /// the poisoned lock is the only thing between the call and a snapshot.
+    #[test]
+    fn a_poisoned_pairing_lock_syncs_rather_than_panicking() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        // Poisoned the way a panicking holder poisons it: a panic while the
+        // guard is alive, caught here so it does not end the test.
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = shared.lock().expect("an unpoisoned lock");
+            panic!("a holder died with the pairing state locked");
+        }));
+        assert!(died.is_err(), "the holder panicked");
+        assert!(shared.is_poisoned(), "and left the lock poisoned");
+
+        let (events, _receiver) = smithay::reexports::calloop::channel::channel::<Message>();
+        let mut worker = Worker::new(bus.connect(), events);
+        worker.pairing = Some(shared.clone());
+
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let objects: Objects =
+            HashMap::from([(headset.clone(), bond("AA:BB:CC:DD:EE:FF", true, false))]);
+        let _snapshot = worker.snapshot(Some(&objects));
+
+        // The sync recovered the inner value and handed the agent the bond,
+        // so a service request for the headset is answered for it.
+        let agent = PairingAgent(shared);
+        assert!(matches!(
+            agent.authorize_service(headset, "1101".to_owned()),
+            Ok(())
+        ));
+    }
+
     /// A worker that has gone is not kept.
     ///
     /// The sender a dead thread left behind can never deliver anything, so
