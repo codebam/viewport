@@ -21,11 +21,13 @@ use smithay::backend::renderer::element::memory::{
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
-use smithay::backend::renderer::element::utils::{
-    CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
+use smithay::backend::renderer::element::utils::{CropRenderElement, RescaleRenderElement};
+use smithay::backend::renderer::element::{
+    AsRenderElements as _, Element, Id, Kind, RenderElement, UnderlyingStorage,
 };
-use smithay::backend::renderer::element::{AsRenderElements as _, Id, Kind};
-use smithay::backend::renderer::utils::{DamageSnapshot, RendererSurfaceStateUserData};
+use smithay::backend::renderer::utils::{
+    CommitCounter, DamageSet, DamageSnapshot, OpaqueRegions, RendererSurfaceStateUserData,
+};
 use smithay::backend::renderer::{ImportAll, ImportDma, ImportMem, Renderer, RendererSuper};
 use smithay::desktop::{LayerSurface, Window};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -88,12 +90,193 @@ smithay::backend::renderer::element::render_elements! {
     BackgroundEffect=BackgroundEffectRenderElement,
 }
 
+/// The magnifier's transform on one element: scaled about the output's
+/// corner by `zoom`, then pushed back so the region starts at that corner.
+///
+/// Smithay's `RescaleRenderElement` and `RelocateRenderElement` both forward
+/// `underlying_storage`, which is the wrong answer for a *magnified* element:
+/// the DRM compositor takes that storage as the buffer to put on a plane and
+/// pairs it with this element's `src()` and scaled `geometry()`, so the
+/// plane's source rectangle is the unscaled buffer while its destination is
+/// `zoom` times larger than the picture in it — the window drawn at the
+/// wrong size, or, for the cursor, a pointer the cursor-plane copy refuses
+/// (it only copies at scale 1, so the magnified cursor silently falls back
+/// or vanishes). See the analysis halves of this fix: magnified elements
+/// must be composited, never scanned out.
+///
+/// This wrapper is the one place that rule is enforced. It keeps
+/// Smithay's geometry and `damage_since` scaling — both of which the
+/// damage tracker depends on — but declines the storage, so every
+/// magnified frame is drawn through the primary plane the way a
+/// composited frame always has been. `kind` is forwarded, so a cursor
+/// still reports itself a cursor; what changes is that the cursor plane
+/// is never offered a buffer it cannot take. The `udev` backend
+/// additionally drops the cursor/overlay scanout flags while magnified,
+/// which is the coarse half of the same fix for the elements that
+/// reach the compositor by other routes.
+#[derive(Debug)]
+pub struct MagnifiedElement<E> {
+    element: E,
+    zoom: f64,
+    offset: Point<i32, Physical>,
+}
+
+impl<E> MagnifiedElement<E> {
+    pub fn from_element(element: E, zoom: f64, offset: Point<i32, Physical>) -> Self {
+        Self {
+            element,
+            zoom,
+            offset,
+        }
+    }
+
+    /// The element's geometry scaled about the output's corner and pushed
+    /// back by `offset` — the magnified destination. Shared with
+    /// `damage_since`, which scales the same rectangle's damage the same
+    /// way, so the two cannot disagree about where a band lands.
+    fn scaled_geometry(&self, geometry: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
+        if !(self.zoom.is_finite() && self.zoom > 0.0) {
+            return geometry;
+        }
+        let mut scaled: Rectangle<i32, Physical> = geometry
+            .to_f64()
+            .upscale(Scale::from(self.zoom))
+            .to_i32_round();
+        scaled.loc.x = scaled.loc.x.saturating_add(self.offset.x);
+        scaled.loc.y = scaled.loc.y.saturating_add(self.offset.y);
+        scaled
+    }
+
+    fn scaled_location(&self, location: Point<i32, Physical>) -> Point<i32, Physical> {
+        if !(self.zoom.is_finite() && self.zoom > 0.0) {
+            return location;
+        }
+        let mut scaled: Point<i32, Physical> = location
+            .to_f64()
+            .upscale(Scale::from(self.zoom))
+            .to_i32_round();
+        scaled.x = scaled.x.saturating_add(self.offset.x);
+        scaled.y = scaled.y.saturating_add(self.offset.y);
+        scaled
+    }
+}
+
+impl<E: Element> Element for MagnifiedElement<E> {
+    fn id(&self) -> &Id {
+        self.element.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.element.current_commit()
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.scaled_location(self.element.location(scale))
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        self.element.src()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.scaled_geometry(self.element.geometry(scale))
+    }
+
+    fn transform(&self) -> Transform {
+        self.element.transform()
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        // Scaled about the element's own origin and otherwise forwarded,
+        // exactly as Smithay's `RescaleRenderElement` does it. The damage
+        // tracker adds `location()` back on, and `location()` here is
+        // already the scaled, pushed-back location, so no further shift
+        // belongs in the set: shifting by the offset here as well would
+        // count it twice and put a band's damage on the wrong band at
+        // every zoom but 1. `RelocateRenderElement` gets away with
+        // forwarding damage unchanged for the same reason — the tracker
+        // adds the relocated location. `to_i32_up` (floor the near edge,
+        // ceil the far one) is what keeps the rounding of
+        // `origin * zoom + rel * zoom` from losing a pixel at the seam.
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        };
+        self.element
+            .damage_since(scale, commit)
+            .into_iter()
+            .map(|rect| rect.to_f64().upscale(Scale::from(zoom)).to_i32_up())
+            .collect()
+    }
+
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        };
+        self.element
+            .opaque_regions(scale)
+            .into_iter()
+            .map(|rect| rect.to_f64().upscale(Scale::from(zoom)).to_i32_round())
+            .collect()
+    }
+
+    fn alpha(&self) -> f32 {
+        self.element.alpha()
+    }
+
+    fn kind(&self) -> Kind {
+        self.element.kind()
+    }
+
+    fn is_framebuffer_effect(&self) -> bool {
+        self.element.is_framebuffer_effect()
+    }
+}
+
+impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for MagnifiedElement<E> {
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
+    ) -> Result<(), R::Error> {
+        self.element
+            .draw(frame, src, dst, damage, opaque_regions, cache)
+    }
+
+    /// Declined, always: a magnified element's buffer is not the picture
+    /// the plane would draw. See the type's header.
+    fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
+
+    fn capture_framebuffer(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        cache: &smithay::utils::user_data::UserDataMap,
+    ) -> Result<(), R::Error> {
+        self.element.capture_framebuffer(frame, src, dst, cache)
+    }
+}
+
 smithay::backend::renderer::element::render_elements! {
     /// What actually reaches the screen: an [`OutputElement`], possibly with
     /// the magnifier's transform on top of it.
     ///
     /// A second enum rather than another variant of the first, and it has to
-    /// be: a variant holding `RescaleRenderElement<OutputElement<R>>` would
+    /// be: a variant holding `OutputElement<R>` transformed would
     /// make `OutputElement` contain itself, which is a type of infinite size.
     /// Wrapping the finished list once is also the only place the transform
     /// can honestly go — the magnifier magnifies *the screen*, which means
@@ -104,10 +287,11 @@ smithay::backend::renderer::element::render_elements! {
     pub ScreenElement<R> where R: ImportAll + ImportMem + BackgroundEffectRenderer;
     Plain=OutputElement<R>,
     /// Scaled about the output's corner and then pushed back, which together
-    /// are "show this region, filling the screen". Two elements because the
-    /// single-element version needs an origin of `origin * zoom / (zoom - 1)`
-    /// — a division by zero at exactly the zoom where the magnifier turns off.
-    Magnified=RelocateRenderElement<RescaleRenderElement<OutputElement<R>>>,
+    /// are "show this region, filling the screen". One wrapper rather than
+    /// Smithay's `Rescale`+`Relocate` pair because those forward
+    /// `underlying_storage` and a magnified buffer must never be scanned
+    /// out — see [`MagnifiedElement`].
+    Magnified=MagnifiedElement<OutputElement<R>>,
 }
 
 /// The pointer image, resolved but not yet imported.
@@ -419,13 +603,10 @@ where
             // multiplication and the pushback below is a constant. Scaling
             // about the region's origin instead would leave that origin
             // fixed, which is the one point that must *move* — to the corner.
-            let scaled =
-                RescaleRenderElement::from_element(element, Point::from((0, 0)), view.zoom);
-            ScreenElement::from(RelocateRenderElement::from_element(
-                scaled,
-                offset,
-                Relocate::Relative,
-            ))
+            // [`MagnifiedElement`] declines `underlying_storage`, so no
+            // magnified element — window or cursor — is ever handed to a
+            // DRM plane with its unscaled buffer; it is composited.
+            ScreenElement::from(MagnifiedElement::from_element(element, view.zoom, offset))
         })
         .collect()
 }
@@ -1723,6 +1904,7 @@ pub fn window_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
     use smithay::backend::renderer::element::Element as _;
     use smithay::backend::renderer::gles::GlesRenderer;
     use viewport_ipc::geometry::Box;
@@ -1743,6 +1925,104 @@ mod tests {
         assert_eq!(cropped.geometry(1.0.into()), expected);
         assert!(cropped.geometry(1.0.into()).contains_rect(clip));
         assert_ne!(cropped.geometry(1.0.into()), clip);
+    }
+
+    /// A magnified element must never offer its buffer for direct scanout.
+    ///
+    /// Smithay's `RescaleRenderElement`/`RelocateRenderElement` forward
+    /// `underlying_storage`, and the DRM compositor pairs that storage
+    /// with the element's scaled geometry — the plane's source is the
+    /// unscaled buffer while its destination is `zoom` times larger.
+    /// For the cursor the same forwarding also defeats the cursor-plane
+    /// copy's scale-1 check, risking a missing or misplaced pointer.
+    /// [`MagnifiedElement`] is the one place the storage is declined;
+    /// this pins that `build_for` wraps magnified elements in it and
+    /// that the wrapper's `underlying_storage` is `None` by source
+    /// inspection, as the lock/frame walks are pinned.
+    #[test]
+    fn a_magnified_element_is_never_scanned_out() {
+        let source = include_str!("render.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let start = source
+            .find("pub struct MagnifiedElement")
+            .expect("MagnifiedElement");
+        let rest = &source[start..];
+        let impl_at = rest
+            .find("fn underlying_storage")
+            .expect("underlying_storage");
+        let body = &rest[impl_at..];
+        let end = body.find("\n    }").expect("the end of underlying_storage");
+        assert!(
+            body[..end].contains("None"),
+            "a magnified element must decline its underlying storage"
+        );
+        assert!(
+            !body[..end].contains("self.element.underlying_storage"),
+            "forwarding the inner storage is the defect this wrapper exists to stop"
+        );
+
+        let build = source.find("fn build_for<R>").expect("build_for");
+        let build_rest = &source[build..];
+        let build_end = build_rest
+            .find("\nfn layers<R>")
+            .expect("the end of build_for");
+        let build_body = &build_rest[..build_end];
+        assert!(
+            build_body.contains("MagnifiedElement::from_element"),
+            "magnified elements must go through MagnifiedElement, not Smithay's Rescale/Relocate"
+        );
+        assert!(
+            !build_body.contains("RescaleRenderElement::from_element(element"),
+            "build_for must not wrap a magnified element in RescaleRenderElement"
+        );
+
+        // The cursor element keeps its kind through the wrapper (so the
+        // compositor still classifies it), but the storage refusal above
+        // is what keeps it off the cursor plane while magnified — and
+        // the udev flags drop the cursor plane entirely. Smithay's flat
+        // elements forward `kind`; this one does too.
+        let kind_at = rest.find("fn kind").expect("kind forwarding");
+        assert!(
+            rest[kind_at..].contains("self.element.kind()"),
+            "kind must be forwarded so a magnified cursor is still a cursor element"
+        );
+
+        // And the geometry is the scaled one: a magnified element drawn
+        // at its unscaled geometry would be the wrong picture even
+        // composited.
+        assert!(
+            source.contains("fn scaled_geometry"),
+            "the magnified geometry must be computed in one place"
+        );
+    }
+
+    /// The magnifier's relocation is folded into the location the damage
+    /// tracker adds back, and the damage set itself is only scaled —
+    /// never shifted a second time. A double shift puts a band's damage
+    /// on the wrong band at every zoom but 1, and the relocated
+    /// partial-damage tiling test in `rounded` is the geometry half;
+    /// this pins the wrapper half by source.
+    #[test]
+    fn magnified_damage_is_scaled_not_shifted_twice() {
+        let source = include_str!("render.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let wrapper = source
+            .find("impl<E: Element> Element for MagnifiedElement")
+            .expect("wrapper");
+        let rest = &source[wrapper..];
+        let at = rest.find("fn damage_since").expect("wrapper damage_since");
+        let body = &rest[at..];
+        let end = body.find("\n    }").expect("the end of damage_since");
+        let damage = &body[..end];
+        assert!(
+            damage.contains("upscale") && damage.contains("to_i32_up"),
+            "magnified damage is the inner damage scaled about the element origin"
+        );
+        assert!(
+            !damage.contains("saturating_add(shift"),
+            "the offset must not be added to damage a second time"
+        );
     }
 
     /// A frame drawn over the window instead of around it is the desktop drawn

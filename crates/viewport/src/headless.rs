@@ -329,6 +329,15 @@ pub fn add(state: &mut ViewportState) -> Option<String> {
         headless.outputs.insert(name.clone(), output.clone());
     }
 
+    // The new head's scale is a scale the cursor theme may never have been
+    // asked for. `add` is the one place every virtual output appears —
+    // the first headless output and every `output.test_add` — and neither
+    // goes through `output_reshaped`, so without this the first capture
+    // frame that asks for a shape at this scale loads it on the render
+    // thread. The preload is deduplicated by scale, so a second head at
+    // the same scale costs a cache read.
+    state.preload_cursors();
+
     tracing::info!("headless output {name} plugged in at x={x}");
     Some(name)
 }

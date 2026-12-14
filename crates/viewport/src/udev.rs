@@ -1796,6 +1796,13 @@ impl ViewportState {
         // A monitor appearing or going is exactly what an output-management
         // client is watching for.
         self.advertise_outputs();
+        // A bare hotplug — a monitor plugged in with no `output.configure`
+        // and no scale change anyone narrated — reaches the cursor theme
+        // through no other path: `output_reshaped` preloads because a
+        // reshape is what calls it, and this scan maps the output directly
+        // in the space. Without this the first frame on the new head that
+        // asks for a shape at its scale loads it on the render thread.
+        self.preload_cursors();
 
         // Draw once per new output. Rendering is driven by vblank, and vblank
         // only arrives after a frame has been queued — so without this first
@@ -2810,8 +2817,23 @@ impl ViewportState {
             // produced. The cursor is composited into the frame instead of
             // riding its own plane, which is what it does on any frame where
             // the plane is unavailable anyway.
+            //
+            // While magnified the cursor and overlay planes are likewise
+            // refused, whatever tearing says: a magnified element's
+            // geometry is `zoom` times its buffer, so the cursor plane
+            // (which copies at scale 1 and has a fixed size the magnified
+            // pointer exceeds) and an overlay plane (which would pair the
+            // unscaled buffer with the scaled destination) both misplace
+            // or drop the picture. `MagnifiedElement` already declines
+            // the storage that would let an element be scanned out at
+            // all; this is the coarse half, for the cursor element the
+            // compositor classifies by kind before it ever asks for
+            // storage. The primary plane stays allowed: a composited
+            // frame is drawn into it, which is correct at any zoom.
             if surface.tearing {
                 FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+            } else if frame.magnify.is_some_and(|view| view.zoom > 1.0) {
+                frame_flags() & FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
             } else {
                 frame_flags()
             },
@@ -2942,6 +2964,17 @@ impl ViewportState {
                     }
                 }
                 tracing::debug!("{}: nothing to draw", output.name());
+                // The animated-cursor chain ends here too, unless it is
+                // re-armed: `arm_cursor_frame` only fired on a submitted
+                // flip, so an empty pass — the common case on a quiet
+                // desktop whose only pending picture is the next cursor
+                // frame — wedged the animation until unrelated damage
+                // forced a frame. The deadline rides on the frame this
+                // pass built, which the damage tracker just found already
+                // current; arming it here is what lets the tick ask for
+                // the next frame when it comes due. The tick stops itself
+                // when the pointer is hidden, so this cannot spin.
+                self.arm_cursor_frame(cursor_deadline);
             }
             Err(e) => {
                 // A renderer whose device has been lost fails here and goes on
@@ -3586,6 +3619,66 @@ mod tests {
         assert!(
             body.contains("lease_offered.insert(connector.handle())"),
             "a successful offer has to be recorded per card"
+        );
+    }
+
+    /// An empty DRM pass must re-arm the animated-cursor deadline.
+    ///
+    /// `arm_cursor_frame` only fired on a submitted flip. On a quiet
+    /// desktop the only pending picture is the next cursor frame, so
+    /// the pass that would have carried it comes back empty — no flip,
+    /// no vblank, nothing to drive the next frame — and the spinner
+    /// wedged until unrelated damage forced one. The empty arm of
+    /// `render_frame`'s result now arms the deadline the frame it
+    /// built carried, which is what lets `cursor_frame_tick` ask for
+    /// the next frame when it comes due. Checked against the source:
+    /// a DRM backend cannot be built in a unit test.
+    #[test]
+    fn an_empty_drm_pass_rearms_the_cursor_deadline() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source.find("fn render_pass").expect("render_pass");
+        let rest = &source[start..];
+        let empty_at = rest.find("nothing to draw").expect("the empty-pass arm");
+        let body = &rest[empty_at..];
+        let end = body
+            .find("\n            Err(e)")
+            .expect("the end of the empty arm");
+        assert!(
+            body[..end].contains("arm_cursor_frame(cursor_deadline)"),
+            "an empty pass must re-arm the cursor deadline or the animation wedges"
+        );
+
+        // And the submitted arm still arms it — presented is what makes
+        // the next frame due, so both arms must.
+        assert!(
+            rest.contains("self.arm_cursor_frame(cursor_deadline)"),
+            "the submitted flip must still arm the next cursor frame"
+        );
+    }
+
+    /// A bare hotplug preloads the cursor shapes for the new head's scale.
+    ///
+    /// `scan_device` maps outputs directly in the space, so neither
+    /// `output_reshaped` nor a config replay — the two paths that call
+    /// `preload_cursors` — ever runs for a monitor plugged in without a
+    /// narrated reshape. Without the preload here the first frame on
+    /// the new head that asks for a shape at its scale loads it on the
+    /// render thread.
+    #[test]
+    fn a_bare_hotplug_preloads_cursors() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let rest = &source[start..];
+        let end = rest
+            .find("fn finish_unplugged(")
+            .expect("the end of scan_device");
+        assert!(
+            rest[..end].contains("self.preload_cursors()"),
+            "a hotplug that maps an output directly must preload its cursor shapes"
         );
     }
 }

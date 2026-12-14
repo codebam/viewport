@@ -297,8 +297,16 @@ thread_local! {
     ///
     /// Per thread and unsynchronised because rendering is: the compositor draws
     /// from one thread and the map never leaves it.
-    static SHAPES: std::cell::RefCell<std::collections::HashMap<ShapeKey, (Shape, Shape)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    ///
+    /// Bounded by [`BoundedCache`], not by clearing whole: the key carries
+    /// the absolute location, so a window being dragged mints a fresh key
+    /// every frame and a whole-map clear at the limit threw away every
+    /// still window's shape to make room for one frame of the drag — the
+    /// thrash this bound exists to prevent. Eviction is by insertion age
+    /// (oldest first, in batches), so a drag's keys age out while the
+    /// shapes still on screen stay cached.
+    static SHAPES: std::cell::RefCell<BoundedCache<ShapeKey, (Shape, Shape)>> =
+        std::cell::RefCell::new(BoundedCache::new());
 }
 
 /// Everything the two lists are a function of, flattened into something
@@ -308,9 +316,66 @@ thread_local! {
 type ShapeKey = [i32; 10];
 
 /// How many shapes to keep. A desk with a window per column on four screens is
-/// a few dozen live keys; past this the map is holding rectangles for windows
-/// that have moved on, so it is dropped whole rather than aged entry by entry.
+/// a few dozen live keys; past this the oldest batch is evicted rather than
+/// the whole map, so a drag cannot flush the shapes still on screen.
 const SHAPE_LIMIT: usize = 256;
+
+/// Entries evicted at a time once the limit is passed: a batch, because
+/// evicting one entry per insert is a queue operation on every miss, and
+/// a batch is the whole of the cost a drag can impose — nothing, once
+/// amortised over the batch.
+const SHAPE_EVICT_BATCH: usize = 64;
+
+/// A cache bounded by insertion age, oldest first.
+///
+/// Keys are the absolute geometry, so a moving window is a stream of
+/// distinct keys that will never be asked for again. A plain
+/// `HashMap` bounded by `clear()` keeps them all until the limit and
+/// then keeps none — including the shapes of windows still on screen,
+/// which the next frame recomputes. This keeps insertion order
+/// alongside the map and evicts the oldest batch past the limit, which
+/// is the drag's own keys: they were inserted last frame and nothing
+/// still visible was inserted before the drag began.
+struct BoundedCache<K: Eq + std::hash::Hash + Clone, V> {
+    map: std::collections::HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    /// Insert, evicting the oldest batch first if the limit is reached.
+    ///
+    /// Re-inserting a key that is already present replaces its value
+    /// without duplicating its place in the order, so a hit-then-store
+    /// caller cannot grow the order past the map.
+    #[allow(clippy::map_entry)]
+    fn insert(&mut self, key: K, value: V) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            return;
+        }
+        if self.map.len() >= SHAPE_LIMIT {
+            for _ in 0..SHAPE_EVICT_BATCH {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
 
 /// The bands and the solid parts for these inputs, computed once.
 fn shape(
@@ -379,9 +444,6 @@ fn shape(
         .filter(|part| !part.is_empty())
         .collect();
 
-        if shapes.len() >= SHAPE_LIMIT {
-            shapes.clear();
-        }
         let shape = (std::rc::Rc::new(cut), std::rc::Rc::new(solid));
         shapes.insert(key, shape.clone());
         shape
@@ -390,9 +452,9 @@ fn shape(
 
 thread_local! {
     /// The corner wedges of a border ring, by what they were computed from.
-    /// See [`corner_wedges`].
-    static WEDGES: std::cell::RefCell<std::collections::HashMap<ShapeKey, Shape>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// See [`corner_wedges`]. Bounded like [`SHAPES`].
+    static WEDGES: std::cell::RefCell<BoundedCache<ShapeKey, Shape>> =
+        std::cell::RefCell::new(BoundedCache::new());
 }
 
 /// The wedges a border's curve cuts into its hole, held inside the frame's own
@@ -420,7 +482,8 @@ thread_local! {
 /// radius), so a hit is the same answer by construction, and a window that
 /// moved, resized, or was reconfigured by a border change misses and
 /// recomputes. Stale entries are unreachable by the same argument and the
-/// map is dropped whole at the limit, like [`SHAPES`].
+/// cache is bounded by insertion age like [`SHAPES`], so a drag cannot
+/// flush the wedges still on screen.
 pub fn corner_wedges(
     hole: Rectangle<i32, Physical>,
     hole_radius: i32,
@@ -448,9 +511,6 @@ pub fn corner_wedges(
             cutaway(hole, hole_radius),
             &bands_within(frame, frame_radius),
         ));
-        if wedges.len() >= SHAPE_LIMIT {
-            wedges.clear();
-        }
         wedges.insert(key, computed.clone());
         computed
     })
@@ -1688,6 +1748,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The magnified draw the test above does not cover: the destination is
+    /// *relocated* by the magnifier's pushback (negative, i.e. part of the
+    /// element is off the top-left of the output) and only *part* of it is
+    /// damaged, in relative-to-`dst` coordinates as the tracker hands them
+    /// over.
+    ///
+    /// A relocated destination is where `to_dst`'s edge arithmetic earns
+    /// its keep: the bands are absolute, the destination is absolute, and
+    /// the damage is relative — three frames that have to agree to the
+    /// pixel or a band is drawn twice, dropped, or shifted by the offset.
+    /// And partial damage is where a band that shares no row with the
+    /// damage must be left out entirely rather than drawn whole, which
+    /// the full-damage test above cannot see.
+    #[test]
+    fn a_magnified_relocated_partial_damage_tiles_exactly() {
+        let geometry = rect(0, 0, 100, 100);
+        let radius = 10;
+        let element = rounded(geometry, radius);
+        let src = element.element.src();
+
+        // Zoom 2.5 about the output corner, pushed back by (-137, -42):
+        // the destination starts off-screen at the top-left, as a
+        // magnified window near the region's start does.
+        let zoom = 2.5;
+        let dst = Rectangle::new(
+            (-137, -42).into(),
+            (
+                (f64::from(geometry.size.w) * zoom).round() as i32,
+                (f64::from(geometry.size.h) * zoom).round() as i32,
+            )
+                .into(),
+        );
+        assert_eq!(dst.size, (250, 250).into());
+
+        // Partial damage, relative to `dst` as the tracker supplies it:
+        // a horizontal strip across the middle, and a strip only over
+        // the top corner.
+        for damage in [
+            Rectangle::new((0, 30).into(), (250, 60).into()),
+            Rectangle::new((0, 0).into(), (250, 25).into()),
+            Rectangle::new((50, 200).into(), (100, 50).into()),
+        ] {
+            let pieces = element.pieces(src, dst, &[damage], &[]);
+            assert!(!pieces.is_empty(), "damage {damage:?} drew nothing");
+
+            // Every piece lies inside the destination, and its damage is
+            // the piece clipped to the (absolute) damage rectangle,
+            // rebased onto the piece.
+            let absolute = Rectangle::new(
+                (damage.loc.x + dst.loc.x, damage.loc.y + dst.loc.y).into(),
+                damage.size,
+            );
+            for piece in &pieces {
+                assert_eq!(
+                    piece.dst.intersection(dst),
+                    Some(piece.dst),
+                    "damage {damage:?}: {piece:?} left the destination"
+                );
+                let mut want_damage = piece
+                    .dst
+                    .intersection(absolute)
+                    .expect("a drawn piece overlaps the damage");
+                want_damage.loc.x -= piece.dst.loc.x;
+                want_damage.loc.y -= piece.dst.loc.y;
+                assert_eq!(
+                    piece.damage.as_slice(),
+                    [want_damage],
+                    "damage {damage:?}: {piece:?} carries the wrong damage"
+                );
+                // And the piece samples the buffer at 1/zoom of its size,
+                // relocated with it: the source origin has not moved.
+                assert!(
+                    (piece.src.size.w - f64::from(piece.dst.size.w) / zoom).abs() < 1e-6
+                        && (piece.src.size.h - f64::from(piece.dst.size.h) / zoom).abs() < 1e-6,
+                    "damage {damage:?}: {piece:?} samples the wrong part of the buffer"
+                );
+            }
+
+            // The pieces cover the damaged region's rows exactly once:
+            // sorted by y, the bands the damage touches meet with no gap
+            // and no overlap. A piece is the whole band — `pieces_into`
+            // leaves undamaged rows of a band to the draw's damage
+            // clipping — so the covered rows are the bands' intersection
+            // with the damage, not the bands themselves.
+            let mut rows: Vec<_> = pieces
+                .iter()
+                .filter_map(|p| p.dst.intersection(absolute))
+                .map(|hit| (hit.loc.y, hit.size.h))
+                .collect();
+            rows.sort();
+            for pair in rows.windows(2) {
+                assert_eq!(
+                    pair[0].0 + pair[0].1,
+                    pair[1].0,
+                    "damage {damage:?}: bands do not meet: {rows:?}"
+                );
+            }
+            assert!(
+                rows.first().map(|r| r.0) >= Some(absolute.loc.y)
+                    && rows
+                        .last()
+                        .map(|r| r.0 + r.1)
+                        .is_none_or(|bottom| bottom <= absolute.loc.y + absolute.size.h),
+                "damage {damage:?}: pieces escaped the damage: {rows:?} vs {absolute:?}"
+            );
+
+            // No band the damage does not touch is drawn.
+            for piece in &pieces {
+                assert!(
+                    piece.dst.intersection(absolute).is_some(),
+                    "damage {damage:?}: {piece:?} was drawn outside the damage"
+                );
+            }
+        }
+
+        // The middle strip damages only the full-width band: one piece,
+        // full width. The piece is the whole band, so its top is the
+        // band's own — the damage clips it at draw time, and the piece's
+        // carried damage is the strip rebased onto the band. A wrong
+        // relocation shift breaks this first: the strip would land on a
+        // corner band and draw the corner instead.
+        let strip = Rectangle::new((0, 30).into(), (250, 60).into());
+        let pieces = element.pieces(src, dst, &[strip], &[]);
+        assert_eq!(pieces.len(), 1, "the middle strip: {pieces:?}");
+        assert_eq!(
+            pieces[0].dst.loc.x, dst.loc.x,
+            "full width, at the destination"
+        );
+        assert_eq!(pieces[0].dst.size.w, dst.size.w);
+        assert_eq!(
+            pieces[0].dst.loc.y + pieces[0].damage.as_slice()[0].loc.y,
+            dst.loc.y + strip.loc.y,
+            "the strip lands where the damage says, relocation included"
+        );
+        assert_eq!(
+            pieces[0].damage.as_slice()[0].size,
+            strip.size,
+            "and the whole strip is carried by the one band it touches"
+        );
     }
 
     /// A scale above 1 must not leave a degenerate mask.
