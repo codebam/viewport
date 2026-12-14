@@ -1047,6 +1047,16 @@ impl ViewportState {
     pub fn apply_effective_gamma(&mut self, output: &Output) -> bool {
         let name = output.name();
         let Some(size) = self.output_gamma_size(output) else {
+            if self.gamma_vcgt.contains_key(&name) || self.gamma_ramps.contains_key(&name) {
+                // There is a ramp to wear and nowhere to program it — a
+                // nested or virtual output, say. Saying so here, where the
+                // caller asked for the ramp to land, beats the caller
+                // having logged it as applied when nothing reached a CRTC.
+                tracing::warn!(
+                    "{name}: a gamma ramp is loaded but this output has no CRTC \
+                     gamma to program it on"
+                );
+            }
             return false;
         };
         let effective = crate::gamma::effective_ramp(
@@ -1094,6 +1104,40 @@ impl ViewportState {
         }
     }
 
+    /// Withdraw an output's ICC calibration ramp and colour cube after the
+    /// config stopped naming a profile for it.
+    ///
+    /// This is the reap beside the mirror/VRR ones in `load_config`: a
+    /// reload that removes `outputs.<name>.icc`, or empties it (which the
+    /// config loader normalizes to absent), leaves `apply_output_config`
+    /// nothing to load — and without this the old ramp and cube would stay
+    /// in force indefinitely, with nothing on any later reload to notice.
+    /// The client's own ramp (`gamma_ramps`) is untouched: it is a night
+    /// light's, not the profile's, and survives the profile going away just
+    /// as it survives a profile arriving.
+    pub fn clear_output_icc(&mut self, name: &str) {
+        let had_ramp = self.gamma_vcgt.remove(name).is_some();
+        let had_cube = self.icc_cubes.remove(name).is_some();
+        let had_record = self.icc_loaded.remove(name).is_some();
+        self.icc_bakes.remove(name);
+        if had_ramp || had_cube || had_record {
+            tracing::info!(
+                "{name}: the ICC profile was removed from the config; \
+                 withdrawing its calibration and colour cube"
+            );
+            // The pixels drawn through the old cube only come back out
+            // through the plain pipeline on a frame, and the desk may
+            // otherwise be still (see `load_output_icc`).
+            self.needs_render = true;
+            if let Some(output) = self.any_output_by_name(name) {
+                // Reprogram with no calibration under the client's ramp (or
+                // the identity), so the withdrawn ramp leaves the CRTC now
+                // rather than on the next gamma change.
+                self.apply_effective_gamma(&output);
+            }
+        }
+    }
+
     /// Read an ICC profile and apply its calibration ramp to an output.
     ///
     /// Only the `vcgt` tag: it is a table, not a colour transform, and it is
@@ -1126,6 +1170,24 @@ impl ViewportState {
         let Some(output) = self.any_output_by_name(name) else {
             return;
         };
+        // This load replaces whatever calibration the previous profile left
+        // on the output. Every refusal below — a file that will not open,
+        // stat or read, or is not a regular file / is oversized — clears the
+        // stored ramp and cube first, exactly as a file that reads but does
+        // not parse does (the `None` arms further down): a deleted profile
+        // must not silently keep its calibration in force.
+        let clear_stored = |state: &mut Self| {
+            tracing::warn!("{name}: withdrawing the previous ICC calibration and colour cube");
+            state.gamma_vcgt.remove(name);
+            state.icc_loaded.remove(name);
+            state.icc_bakes.remove(name);
+            if state.icc_cubes.remove(name).is_some() {
+                // The pixels drawn through the old cube have to come back
+                // out through the plain pipeline (see the stale-cube
+                // removal in the transform read below).
+                state.needs_render = true;
+            }
+        };
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -1134,6 +1196,8 @@ impl ViewportState {
             Ok(file) => file,
             Err(e) => {
                 tracing::warn!("{name}: could not open the ICC profile {path}: {e}");
+                clear_stored(self);
+                self.apply_effective_gamma(&output);
                 return;
             }
         };
@@ -1141,11 +1205,15 @@ impl ViewportState {
             Ok(meta) => meta,
             Err(e) => {
                 tracing::warn!("{name}: could not stat the ICC profile {path}: {e}");
+                clear_stored(self);
+                self.apply_effective_gamma(&output);
                 return;
             }
         };
         if !meta.is_file() {
             tracing::warn!("{name}: refusing non-regular ICC profile {path}");
+            clear_stored(self);
+            self.apply_effective_gamma(&output);
             return;
         }
         if meta.len() > MAX_ICC_BYTES {
@@ -1153,17 +1221,23 @@ impl ViewportState {
                 "{name}: refusing oversized ICC profile {path} ({} bytes > {MAX_ICC_BYTES})",
                 meta.len()
             );
+            clear_stored(self);
+            self.apply_effective_gamma(&output);
             return;
         }
         let mut bytes = Vec::new();
         if let Err(e) = file.take(MAX_ICC_BYTES + 1).read_to_end(&mut bytes) {
             tracing::warn!("{name}: could not read the ICC profile {path}: {e}");
+            clear_stored(self);
+            self.apply_effective_gamma(&output);
             return;
         }
         if bytes.len() as u64 > MAX_ICC_BYTES {
             tracing::warn!(
                 "{name}: refusing ICC profile {path} that grew past {MAX_ICC_BYTES} bytes"
             );
+            clear_stored(self);
+            self.apply_effective_gamma(&output);
             return;
         }
 
@@ -1195,11 +1269,22 @@ impl ViewportState {
         // time rather than on the frame somebody's colours come out wrong.
         match crate::icc::vcgt(&bytes) {
             Some(ramp) => {
-                tracing::info!(
-                    "{name}: {} ICC calibration entries from {path}",
-                    ramp.red.len()
-                );
-                self.gamma_vcgt.insert(name.to_owned(), ramp);
+                self.gamma_vcgt.insert(name.to_owned(), ramp.clone());
+                // `apply_effective_gamma` below is what programs this ramp
+                // into the CRTC, and it can do nothing on an output with no
+                // gamma (nested, virtual): the entry count is logged as
+                // loaded here, but it has only been *applied* when that
+                // call lands. A `false` is "no CRTC gamma or the ioctl
+                // refused" — the warn inside `apply_effective_gamma` (no
+                // gamma at all) and the one in `apply_gamma` (refused)
+                // name which; this line keeps the count honest about it.
+                if !self.apply_effective_gamma(&output) {
+                    tracing::warn!(
+                        "{name}: {} ICC calibration entries loaded from {path} but \
+                         could not be programmed on this output",
+                        ramp.red.len()
+                    );
+                }
             }
             None => {
                 tracing::warn!("{name}: {path} has no usable vcgt tag; no calibration applied");
@@ -1701,6 +1786,9 @@ mod output_mode_tests {
     ///   worker bake lands, and in the inline fallback's own insert;
     /// - removing one when a reload's profile stops describing a transform
     ///   (the guarded removal in `load_output_icc`);
+    /// - removing one when the profile file itself cannot be opened or
+    ///   read (the `clear_stored` closure in `load_output_icc`, which
+    ///   withdraws the whole previous profile);
     /// - removing one in `unload_output_icc`, when the key goes away.
     ///
     /// The removals are the halves that are easy to miss — skip one and the
@@ -1728,6 +1816,9 @@ mod output_mode_tests {
         let guard = body
             .find("if self.icc_cubes.remove(name).is_some()")
             .expect("the guarded stale-cube removal in load_output_icc");
+        let cleared = body
+            .find("if state.icc_cubes.remove(name).is_some()")
+            .expect("the guarded stale-cube removal on a failed profile load");
         assert!(
             body[insert..guard].contains("self.needs_render = true;"),
             "installing a cube must mark a frame: the cube only shows through a render pass"
@@ -1737,12 +1828,17 @@ mod output_mode_tests {
             "removing a stale cube must mark a frame too, or a still desk keeps \
              the old profile's pixels"
         );
+        assert!(
+            block_at(&body, cleared).contains("state.needs_render = true;"),
+            "withdrawing a cube when the profile file fails to load must mark \
+             a frame too, or a still desk keeps the deleted profile's pixels"
+        );
         assert_eq!(
-            body.matches("self.needs_render = true;").count(),
-            2,
-            "the inline install and the guarded removal are the two places a \
-             cube change in load_output_icc reaches the screen; a mark \
-             anywhere else is a frame nothing asked for"
+            body.matches("needs_render = true;").count(),
+            3,
+            "the cube install, the guarded removal and the failed-load withdrawal \
+             are the three places a cube change in load_output_icc reaches \
+             the screen; a mark anywhere else is a frame nothing asked for"
         );
 
         // The worker install.
@@ -1769,6 +1865,133 @@ mod output_mode_tests {
             unload.contains("self.needs_render = true;"),
             "unloading a cube must mark a frame too, or a still desk keeps \
              sampling the cube of a profile the file no longer names"
+        );
+    }
+
+    /// A reload that cannot open, stat or read the profile file it names
+    /// must leave the output with no calibration at all — the ramp withdrawn
+    /// and reprogrammed, the cube dropped — exactly as a file that reads but
+    /// does not parse does. Before this, those early returns kept the
+    /// previous ramp and cube, so deleting the profile file silently kept
+    /// its calibration in force. Every early exit from `load_output_icc`
+    /// before the tag reads is one of the six refusal shapes; each has to
+    /// withdraw the stored profile and reprogram the (now calibration-free)
+    /// effective ramp, and the withdrawal itself has to clear both halves.
+    /// Pinned on the source, comments stripped: a `ViewportState` cannot be
+    /// built in a unit test, and prose quoting the calls is not the code.
+    #[test]
+    fn a_failed_profile_load_withdraws_the_stored_calibration() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn load_output_icc(")
+            .expect("load_output_icc in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = strip_line_comments(&rest[..end]);
+
+        // The withdrawal itself: both halves, under the one closure every
+        // refusal path calls.
+        let clear = block_at(
+            &body,
+            body.find("let clear_stored = |state: &mut Self|")
+                .expect("the stored-profile withdrawal in load_output_icc"),
+        );
+        assert!(
+            clear.contains("state.gamma_vcgt.remove(name);"),
+            "a failed load must drop the stored calibration ramp"
+        );
+        assert!(
+            clear.contains("state.icc_cubes.remove(name)"),
+            "a failed load must drop the stored colour cube"
+        );
+
+        // Every early exit before the bytes are read withdraws first, then
+        // reprograms what's left (the client's ramp over no calibration) —
+        // except the two exits that name no failed profile: the
+        // no-such-output guard at the top and the unchanged-profile skip
+        // once the bytes are in (the installed profile stands there, so
+        // withdrawing it would tear down the very calibration that a
+        // reload just confirmed. Eight exits before the tag reads; six
+        // carry a `clear_stored` beside them.
+        let vcgt_at = body
+            .find("crate::icc::vcgt(&bytes)")
+            .expect("the vcgt read in load_output_icc");
+        let before_reads = &body[..vcgt_at];
+        let exits = before_reads.matches("return;").count();
+        assert_eq!(
+            exits, 8,
+            "the no-such-output guard, the unchanged-profile skip \
+             (withdrawing nothing: the installed profile stands) and six \
+             refusal shapes before the tag reads: open, stat, \
+             non-regular, oversized, read error, and grew-past-the-cap"
+        );
+        assert_eq!(
+            before_reads.matches("clear_stored(self);").count(),
+            6,
+            "every refusal before the tag reads must withdraw the stored \
+             calibration, or a deleted profile keeps its ramp"
+        );
+        assert_eq!(
+            before_reads
+                .matches("self.apply_effective_gamma(&output);")
+                .count(),
+            6,
+            "every refusal must reprogram the ramp that remains, or the \
+             withdrawn calibration stays in the CRTC until the next change"
+        );
+    }
+
+    /// A loaded calibration ramp that cannot be programmed — an output with
+    /// no CRTC gamma, nested or virtual — must be said out loud where it
+    /// failed to land, not only counted as loaded. `apply_effective_gamma`
+    /// already warns when it has a ramp and no CRTC to wear it on; the
+    /// store site additionally checks the result and warns with the entry
+    /// count, so "N entries from <path>" never reads as applied when it
+    /// was not. Pinned on the source, comments stripped.
+    #[test]
+    fn an_unprogrammable_calibration_is_logged_as_such() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn load_output_icc(")
+            .expect("load_output_icc in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = strip_line_comments(&rest[..end]);
+
+        let store = body
+            .find("self.gamma_vcgt.insert(name.to_owned(), ramp.clone());")
+            .expect("the vcgt store in load_output_icc");
+        let gate = body
+            .find("if !self.cm_enabled")
+            .expect("the colour-pipeline gate in load_output_icc");
+        let between = &body[store..gate];
+        assert!(
+            between.contains("if !self.apply_effective_gamma(&output)"),
+            "storing a ramp must check that it was programmed, and say so \
+             when this output cannot take it"
+        );
+        assert!(
+            between.contains("could not be programmed on this output"),
+            "an unprogrammable calibration must be logged as unprogrammable, \
+             with its origin"
+        );
+
+        // And the no-CRTC-gamma arm of `apply_effective_gamma` itself warns
+        // when a ramp is loaded: that is what a nested compositor's log
+        // shows instead of a silent nothing.
+        let apply_start = source
+            .find("pub fn apply_effective_gamma(")
+            .expect("apply_effective_gamma in outputs.rs");
+        let apply_body = strip_line_comments(block_at(source, apply_start));
+        assert!(
+            apply_body.contains("gamma_vcgt.contains_key(&name)"),
+            "the no-gamma arm must know a ramp is loaded before it can warn"
+        );
+        assert!(
+            apply_body.contains("no CRTC"),
+            "the no-gamma arm must warn that nothing could be programmed"
         );
     }
 

@@ -263,6 +263,17 @@ pub trait GammaControlHandler {
     /// what it was: a night-light client being killed must not leave the screen
     /// orange until the next reboot.
     fn set_gamma(&mut self, output: &Output, ramp: Option<&Ramp>) -> bool;
+
+    /// Whether the session is locked, so a ramp is refused rather than
+    /// programmed behind the lock screen.
+    ///
+    /// Every other display mutator refuses while locked (output power,
+    /// output management, the IPC path in `apply.rs`); the Wayland dispatch
+    /// never passes through those, so it asks here instead. A background
+    /// daemon must not reprogram — or blacken — the lock screen.
+    fn session_locked(&mut self) -> bool {
+        false
+    }
 }
 
 /// The global, and who holds each output.
@@ -431,6 +442,15 @@ where
             return;
         }
 
+        if state.session_locked() {
+            // A ramp changes every pixel on the screen, including the lock
+            // screen's: refused like output power and output management are.
+            tracing::debug!("gamma: refusing a control while the session is locked");
+            let control = data_init.init(id, unavailable_control());
+            control.failed();
+            return;
+        }
+
         let Some(output) = Output::from_resource(&output) else {
             // The output went between the client looking it up and asking.
             // Initialising and failing is the only way to say so: there is no
@@ -507,6 +527,11 @@ where
             // Someone else owns this output now. Silently ignoring is right:
             // the client has already been told, and a second failed event on
             // an object it is about to destroy is noise.
+            return;
+        }
+
+        if state.session_locked() {
+            tracing::debug!("gamma: ignoring a ramp while the session is locked");
             return;
         }
 
@@ -1103,6 +1128,58 @@ mod tests {
         assert!(
             source.contains("controls.get(&data.output) == Some(control)"),
             "a destroy may only clear the entry it still owns, tested by Output identity"
+        );
+    }
+
+    /// While the session is locked, gamma control is refused at both
+    /// dispatch points, the way output power and output management already
+    /// are: a background daemon must not reprogram — or blacken — the lock
+    /// screen behind the password prompt. The Wayland objects cannot be
+    /// built in a unit test, so — as above — the wiring is checked against
+    /// this source, comments stripped so prose quoting the gate cannot
+    /// satisfy it. The handler in `handlers/mod.rs` is pinned the same way:
+    /// its `session_locked` must answer from the state's lock flag, or the
+    /// trait default (`false`) would silently re-open the hole.
+    #[test]
+    fn a_locked_session_refuses_gamma_control() {
+        let source = include_str!("gamma.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = strip(source);
+        assert_eq!(
+            body.matches("state.session_locked()").count(),
+            2,
+            "both gamma dispatch points (get_gamma_control and set_gamma) \
+             must ask whether the session is locked"
+        );
+        assert!(
+            body.contains("fn session_locked(&mut self) -> bool"),
+            "the handler trait must carry the lock question, with a \
+             not-locked default for handlers that cannot be locked"
+        );
+
+        let handlers = include_str!("handlers/mod.rs");
+        let handlers = handlers.split("#[cfg(test)]").next().unwrap_or(handlers);
+        let handlers = strip(handlers);
+        let impl_at = handlers
+            .find("impl crate::gamma::GammaControlHandler for ViewportState")
+            .expect("the gamma handler impl in handlers/mod.rs");
+        let impl_body = &handlers[impl_at..];
+        assert!(
+            impl_body
+                .contains("fn session_locked(&mut self) -> bool {\n        self.locked\n    }"),
+            "ViewportState's gamma handler must answer from its lock flag"
+        );
+        assert!(
+            !impl_body[..impl_body.find("\n}\n").unwrap_or(impl_body.len())]
+                .contains("trusted_native"),
+            "the gamma handler's lock answer must not be the trust check \
+             restated — a trusted daemon is still refused while locked"
         );
     }
 }

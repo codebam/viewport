@@ -30,9 +30,17 @@ pub(super) fn be_f32(bytes: &[u8]) -> f64 {
 ///
 /// * be long enough to hold a header and a tag count (132 bytes),
 /// * carry the `acsp` signature that identifies an ICC profile,
+/// * be a monitor (`mntr`) profile at a version this reader knows (2.x or
+///   4.x): an RGB *input* profile, though it passes every other check, is
+///   not a description of this screen and must not be inverted into one,
 /// * describe an `RGB ` device space (an XYZ/Lab/CMYK/GRAY device space is
 ///   not what a display pipeline on this compositor consumes), and
 /// * declare a PCS (`XYZ ` or `Lab `) whose colour the reader understands.
+///
+/// The version is the high byte of the header's version field (bytes 8..12):
+/// the ICC major version. 2 and 4 are real; 0, 1, 3, 5 and anything else is
+/// a header this reader was never written against, and guessing at it is
+/// what the gate exists to stop.
 ///
 /// All slices below are gated on the length, so this never reads out of
 /// bounds and a truncated file is refused rather than half-read.
@@ -41,6 +49,8 @@ pub(super) fn header_ok(profile: &[u8]) -> bool {
         return false;
     }
     &profile[36..40] == b"acsp"
+        && &profile[12..16] == b"mntr"
+        && matches!(profile[8], 2 | 4)
         && &profile[16..20] == b"RGB "
         && matches!(&profile[20..24], b"XYZ " | b"Lab ")
 }
@@ -96,6 +106,8 @@ mod tests {
     /// tag-directory entries (so nothing is present).
     fn profile(device: &[u8; 4], pcs: &[u8; 4], signature: &[u8; 4], count: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; 132 + 12 * count as usize];
+        bytes[8] = 4;
+        bytes[12..16].copy_from_slice(b"mntr");
         bytes[16..20].copy_from_slice(device);
         bytes[20..24].copy_from_slice(pcs);
         bytes[36..40].copy_from_slice(signature);
@@ -125,6 +137,24 @@ mod tests {
             );
         }
         assert!(header_ok(&profile(b"RGB ", b"Lab ", b"acsp", 0)));
+
+        // A profile class other than `mntr` — an input profile named as a
+        // display wants one — and an unknown major version are each refused
+        // on their own: everything else about the file can be honest.
+        for class in [b"scnr", b"prtr", b"link", b"    "] {
+            let mut bytes = profile(b"RGB ", b"XYZ ", b"acsp", 0);
+            bytes[12..16].copy_from_slice(class);
+            assert!(!header_ok(&bytes), "a {class:?} profile class is refused");
+        }
+        for version in [0u8, 1, 3, 5, 0xFF] {
+            let mut bytes = profile(b"RGB ", b"XYZ ", b"acsp", 0);
+            bytes[8] = version;
+            assert!(!header_ok(&bytes), "version major {version} is refused");
+        }
+        // v2 is a real major version too.
+        let mut bytes = profile(b"RGB ", b"XYZ ", b"acsp", 0);
+        bytes[8] = 2;
+        assert!(header_ok(&bytes), "a v2 profile is accepted");
     }
 
     #[test]
