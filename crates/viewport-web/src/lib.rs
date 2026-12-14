@@ -11,7 +11,7 @@
 // fence, and exchanges JSON. If Servo does not work out, only this crate
 // changes.
 
-use std::os::unix::io::OwnedFd;
+use std::os::unix::{ffi::OsStrExt, io::OwnedFd};
 use std::path::Path;
 
 #[cfg(feature = "wpe")]
@@ -135,10 +135,21 @@ const FILE_PATH: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
 /// A path is arbitrary bytes as far as the shell is concerned, but a URI is
 /// not: a space or a `#` left raw would truncate the path WebKit sees, and a
 /// shell installed under such a path would come up blank.
+///
+/// The raw path bytes are encoded rather than a lossy string conversion, so
+/// a non-UTF-8 name survives as percent escapes instead of being replaced
+/// with U+FFFD. A relative path is first resolved against the current
+/// directory: left as-is, `file://relative/x` would put `relative` in the
+/// authority, where the shell-origin policy reads it as a remote host and
+/// refuses it, while the absolutised form has the empty authority that
+/// policy requires. If the current directory cannot be read, the path is
+/// rooted at `/` instead, which keeps the URL a local one.
 pub fn file_url(path: &Path) -> String {
+    let absolute =
+        std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from("/").join(path));
     format!(
         "file://{}",
-        percent_encoding::utf8_percent_encode(&path.to_string_lossy(), FILE_PATH)
+        percent_encoding::percent_encode(absolute.as_os_str().as_bytes(), FILE_PATH)
     )
 }
 
@@ -170,5 +181,27 @@ mod tests {
     #[test]
     fn non_ascii_is_utf8_percent_encoded() {
         assert_eq!(file_url(Path::new("/tmp/é")), "file:///tmp/%C3%A9");
+    }
+
+    #[test]
+    fn non_utf8_bytes_are_percent_encoded_not_replaced() {
+        // 0xFF/0xFE are never valid UTF-8: a lossy conversion would turn
+        // them into U+FFFD (%EF%BF%BD) and point at a different file.
+        use std::os::unix::ffi::OsStringExt;
+        let path =
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff\xfe/x".to_vec()));
+        assert_eq!(file_url(&path), "file:///tmp/%FF%FE/x");
+    }
+
+    #[test]
+    fn a_relative_path_does_not_become_a_remote_authority() {
+        // `file://relative/...` puts the first segment in the authority,
+        // which `shell_url_allowed` refuses as a remote host. The path is
+        // resolved against the current directory instead, so the URL has
+        // the empty authority of an absolute path and keeps its tail.
+        let url = file_url(Path::new("relative/index.html"));
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("/relative/index.html"), "{url}");
+        assert!(viewport_ipc::js::shell_url_allowed(&url), "{url}");
     }
 }
