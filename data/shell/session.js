@@ -147,6 +147,186 @@ const MAX_SESSION_NODES = 10000;
 const MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1;
 const MAX_SESSION_WEIGHT = 1000000;
 
+/* Entry budget for every top-level restore loop — the map loops below, not
+ * just the node budget for trees. A hand-edited file with a million
+ * `workspace_homes` entries would otherwise iterate them all through
+ * `ensureWorkspace` before the workspace cap stopped it creating anything:
+ * the cap bounds what exists, not what is walked. This is the same order of
+ * magnitude as the node budget; a desktop with more entries than this in any
+ * one map is not a layout this shell wrote. */
+const MAX_SESSION_ENTRIES = 4096;
+
+/* One contract with the compositor's checker (`check_layout` in
+ * crates/viewport/src/session.rs`), enforced on both sides of the file:
+ *
+ *   - `version` is the integer 1 exactly — not 1.0, not "1", not anything
+ *     else. `JSON.parse` reads 1.0 as the integer 1, so the integer test
+ *     alone would accept bytes the checker refuses to write; the raw token
+ *     is checked instead (see `assertSingleLayoutKeys`).
+ *   - no duplicate top-level `version` or `workspaces` key. `JSON.parse` is
+ *     last-wins, so `{"version":2,"version":1,...}` restores as version 1
+ *     here while the checker, which validates every occurrence, refuses to
+ *     write it. The same bytes must not save on one side and restore
+ *     differently on the other.
+ *
+ * `saved` is the `JSON.parse` result; `text` is the raw document. Returns the
+ * refusal reason, or null when the document is one both sides agree on.
+ * The scan is a shallow token walk over the top level only — it never
+ * descends into a value, so nesting bounded by `MAX_SESSION_DEPTH` on the
+ * tree walk is untouched, and a document too large to be a layout at all is
+ * refused by size before this runs (the compositor's 1 MiB cap). */
+function layoutContractRefusal(saved, text) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    return 'not an object';
+  }
+  if (!Number.isInteger(saved.version) || saved.version !== 1) {
+    return `version ${JSON.stringify(saved.version)}`;
+  }
+  if (!saved.workspaces || typeof saved.workspaces !== 'object'
+      || Array.isArray(saved.workspaces)) {
+    return 'workspaces is not an object';
+  }
+  const permission = topLevelKeyCounts(text);
+  if (permission === null) return 'not a single JSON object';
+  const { version, workspaces } = permission;
+  if (version !== 1) return `duplicate "version" key (${version} times)`;
+  if (workspaces !== 1) return `duplicate "workspaces" key (${workspaces} times)`;
+  /* The integer-token rule: `1.0`/`1e0` parse to 1 above but are not the
+   * integer the checker requires. The raw token is the first `version`
+   * value, which — the duplicate check having passed — is the only one. */
+  const token = firstVersionToken(text);
+  if (token !== '1') return `non-integer version token ${JSON.stringify(token)}`;
+  return null;
+}
+
+/* Count the top-level `version`/`workspaces` keys in a JSON document text,
+ * by walking the top-level tokens only. Returns null when the text is not a
+ * single object a token walk can read (the `JSON.parse` above has already
+ * rejected those, so this is a belt over the braces). Strings are skipped
+ * with escapes honoured, so a key-like word inside a value never counts. */
+function topLevelKeyCounts(text) {
+  let i = 0;
+  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
+  const skipString = () => {
+    i++; // opening quote
+    while (i < text.length) {
+      const c = text[i++];
+      if (c === '\\') i++;
+      else if (c === '"') return true;
+    }
+    return false;
+  };
+  const readString = () => {
+    const start = i;
+    if (!skipString()) return null;
+    try { return JSON.parse(text.slice(start, i)); } catch { return null; }
+  };
+  const skipValue = () => {
+    skipWs();
+    const c = text[i];
+    if (c === '"') return skipString();
+    if (c === '{' || c === '[') {
+      let depth = 0;
+      while (i < text.length) {
+        const ch = text[i++];
+        if (ch === '"') {
+          i--;
+          if (!skipString()) return false;
+        } else if (ch === '{' || ch === '[') depth++;
+        else if (ch === '}' || ch === ']') {
+          depth--;
+          if (depth === 0) return true;
+        }
+      }
+      return false;
+    }
+    // A bare token (number, true, false, null): to the next delimiter.
+    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
+    return true;
+  };
+  skipWs();
+  if (text[i] !== '{') return null;
+  i++;
+  const counts = { version: 0, workspaces: 0 };
+  skipWs();
+  if (text[i] === '}') return counts;
+  for (;;) {
+    skipWs();
+    if (text[i] !== '"') return null;
+    const key = readString();
+    if (key === null) return null;
+    skipWs();
+    if (text[i] !== ':') return null;
+    i++;
+    if (key === 'version') counts.version++;
+    else if (key === 'workspaces') counts.workspaces++;
+    if (!skipValue()) return null;
+    skipWs();
+    if (text[i] === ',') { i++; continue; }
+    if (text[i] === '}') return counts;
+    return null;
+  }
+}
+
+/* The raw token of the first top-level `version` value, or null when there
+ * is none the walk can read. Same token walk as `topLevelKeyCounts`. */
+function firstVersionToken(text) {
+  let i = 0;
+  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
+  const skipString = () => {
+    i++;
+    while (i < text.length) {
+      const c = text[i++];
+      if (c === '\\') i++;
+      else if (c === '"') return true;
+    }
+    return false;
+  };
+  const skipValue = () => {
+    skipWs();
+    const c = text[i];
+    if (c === '"') return skipString();
+    if (c === '{' || c === '[') {
+      let depth = 0;
+      while (i < text.length) {
+        const ch = text[i++];
+        if (ch === '"') { i--; if (!skipString()) return false; }
+        else if (ch === '{' || ch === '[') depth++;
+        else if (ch === '}' || ch === ']') { depth--; if (depth === 0) return true; }
+      }
+      return false;
+    }
+    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
+    return true;
+  };
+  skipWs();
+  if (text[i] !== '{') return null;
+  i++;
+  skipWs();
+  if (text[i] === '}') return null;
+  for (;;) {
+    skipWs();
+    if (text[i] !== '"') return null;
+    const start = i;
+    if (!skipString()) return null;
+    let key;
+    try { key = JSON.parse(text.slice(start, i)); } catch { return null; }
+    skipWs();
+    if (text[i] !== ':') return null;
+    i++;
+    skipWs();
+    if (key === 'version') {
+      const tokenStart = i;
+      if (!skipValue()) return null;
+      return text.slice(tokenStart, i).trim();
+    }
+    if (!skipValue()) return null;
+    skipWs();
+    if (text[i] === ',') { i++; continue; }
+    return null;
+  }
+}
+
 /* A saved number only becomes layout state if it is a finite number; NaN and
  * Infinity parse (1e400 parses to Infinity) and reach the DOM style as a
  * string no layout can recover from. */
@@ -206,7 +386,8 @@ function sanitizeCanvasState(saved) {
       x: slot.x, y: slot.y, width: slot.width, height: slot.height,
     }));
   const viewports = {};
-  for (const [workspace, viewport] of Object.entries(saved.viewports ?? {})) {
+  for (const [workspace, viewport] of Object.entries(saved.viewports ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     if (!viewport || typeof viewport !== 'object'
         || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) continue;
     viewports[workspace] = {
@@ -407,10 +588,15 @@ function restoreSessionImpl(text) {
      already announced as "restoring layout", so a desktop that came back
      empty used to have that announcement as its last line and nothing saying
      why nothing was restored. Each one names itself and its reason. */
-  if (!saved || saved.version !== 1) {
-    const version = saved && typeof saved === 'object' ? saved.version : undefined;
-    console.warn('viewport: not restoring the saved layout: it is version '
-      + `${JSON.stringify(version) ?? 'missing'}, this shell reads version 1`);
+  /* One contract with the compositor's checker: a document it would refuse
+     to write (a duplicate `version`/`workspaces` key, a non-integer version
+     token) is refused here too, for the same reason and in the same words
+     the refusal below gives. See `layoutContractRefusal`. */
+  const contract = layoutContractRefusal(saved, text);
+  if (contract !== null) {
+    console.warn('viewport: not restoring the saved layout: the document '
+      + `does not match the layout contract (${contract}, this shell reads `
+      + 'version 1)');
     return;
   }
 
@@ -446,7 +632,8 @@ function restoreSessionImpl(text) {
   }
 
   const budget = { nodes: 0 };
-  for (const [n, tree] of Object.entries(saved.workspaces ?? {})) {
+  for (const [n, tree] of Object.entries(saved.workspaces ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     if (budget.nodes >= MAX_SESSION_NODES) break;
     const workspace = ensureWorkspace(Number(n));
     if (workspace === null || !tree || typeof tree !== 'object') continue;
@@ -478,12 +665,14 @@ function restoreSessionImpl(text) {
       && typeof slot.app === 'string' && slot.app
       && ensureWorkspace(Number(slot.workspace)) !== null)
     .map(sanitizeFloatingSlot);
-  for (const [n, name] of Object.entries(saved.workspace_homes ?? {})) {
+  for (const [n, name] of Object.entries(saved.workspace_homes ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     const workspace = Number(n);
     if (ensureWorkspace(workspace) !== null
         && typeof name === 'string') workspaceHomes.set(workspace, name);
   }
-  for (const [n, state] of Object.entries(saved.workspace_state ?? {})) {
+  for (const [n, state] of Object.entries(saved.workspace_state ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     const workspace = Number(n);
     if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') continue;
     const restored = {};
@@ -497,7 +686,8 @@ function restoreSessionImpl(text) {
      same as never having run the layout. */
   restoreCanvas(sanitizeCanvasState(saved.canvas));
 
-  for (const [name, state] of Object.entries(saved.outputs ?? {})) {
+  for (const [name, state] of Object.entries(saved.outputs ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     if (!state || typeof state !== 'object') continue;
     const output = outputs.get(name);
     const workspace = ensureWorkspace(Number(state.workspace));

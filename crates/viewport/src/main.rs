@@ -350,7 +350,47 @@ fn run() -> Result<()> {
         }
     }
 
+    // SIGTERM/SIGINT: stop the loop so the teardown below runs — and with it
+    // `session::flush()` at the end of `run`, which is what lands the last
+    // debounced save. Without a handler the default disposition kills the
+    // process mid-write: `systemctl stop` sends SIGTERM, the writer thread
+    // dies between stage and rename, and the last layout is lost.
+    //
+    // calloop's `Signals` source is a signalfd, so delivery is a loop event
+    // like any other — no handler runs on a signal stack. It masks the
+    // signals on the creating thread, and threads spawned afterwards inherit
+    // the mask, so the source is created here, before any thread is spawned
+    // and before `ViewportState::new` starts its own: every thread this
+    // process ever makes then has SIGTERM/SIGINT blocked and the signalfd is
+    // the only reader. The fd does not move; only the mask is thread-local.
+    let termination_signals = {
+        use smithay::reexports::calloop::signals::{Signal, Signals};
+
+        match Signals::new(&[Signal::SIGTERM, Signal::SIGINT]) {
+            Ok(signals) => Some(signals),
+            Err(e) => {
+                // No signal source is worse than this log line but better
+                // than not starting: the compositor that cannot catch
+                // SIGTERM still runs, it just dies the old way.
+                tracing::error!("cannot listen for SIGTERM/SIGINT: {e}");
+                None
+            }
+        }
+    };
+
     let mut event_loop: EventLoop<ViewportState> = EventLoop::try_new()?;
+    if let Some(signals) = termination_signals {
+        event_loop
+            .handle()
+            .insert_source(signals, |event, _, state: &mut ViewportState| {
+                tracing::info!(
+                    "received {:?}; stopping so pending session saves flush",
+                    event.signal()
+                );
+                state.shutdown();
+            })
+            .map_err(|e| anyhow::anyhow!("inserting the signal source: {e}"))?;
+    }
     let display: Display<ViewportState> = Display::new()?;
 
     // `render:cm_enabled` is read here, before the state exists, because the
@@ -769,6 +809,11 @@ fn run() -> Result<()> {
             .insert_source(timer, |_, _, state| {
                 state.idle_tick();
                 state.check_lock_screen();
+                // A session save that failed on the writer thread: answer
+                // its sender now (see `session::take_failures`). Before
+                // this, `save` returned Ok before any I/O and the failure
+                // was a log line the sender never saw.
+                crate::apply::report_failed_session_saves(state);
                 // How fast the shell is painting, which the frame counter on
                 // its own cannot say.
                 state.report_shell_rate();

@@ -1143,11 +1143,10 @@ if (sessionTest) {
       return count;
     };
 
-    /* A colliding restore over live windows is refused whole. The DND flag
-     * is the one field that still applies — it is session policy, not layout,
-     * and the DND round-trip above depends on it surviving a reload that
-     * arrives after windows — so the payload carries it off and the layout
-     * assertions below are what "refused" means. */
+    /* A colliding restore over live windows is refused whole — tree,
+     * catalog, homes, output assignment, floating slots and the DND flag
+     * alike (the flag is applied only after both refusals; see below) — so
+     * the layout assertions below are what "refused" means. */
     globalThis.__shell.views.clear();
     emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
     open(1201, 'foot');
@@ -1210,6 +1209,62 @@ if (sessionTest) {
       check('a restore refused over open windows logs how many are open',
         refusals.some((line) => line.includes('already open')
           && new RegExp(`\\b${openCount} windows?\\b`).test(line)));
+    }
+
+    /* DND is applied only after both refusals: a refused restore must not
+     * toggle it as a side effect. (Before item 1 of this bundle it flipped
+     * first, so the colliding restore above — `notification_dnd: true` —
+     * turned DND on in the running session even though nothing landed.) */
+    globalThis.__shell.views.clear();
+    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+    open(1204, 'foot');
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
+    check('a restore refused over open windows does not flip DND',
+      globalThis.__shell.notificationDndForTest === false);
+    emit({ type: 'session.restore', state: '{"version":2,"notification_dnd":true,"workspaces":{}}' });
+    check('a wrong-version restore does not flip DND either',
+      globalThis.__shell.notificationDndForTest === false);
+    /* The other side: with no windows open the same flag still lands. */
+    globalThis.__shell.views.clear();
+    emit({ type: 'session.restore', state: JSON.stringify({
+      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
+    check('an accepted restore still applies its DND flag',
+      globalThis.__shell.notificationDndForTest === true);
+    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+
+    /* One contract with the compositor's checker (item 4): a duplicate
+     * top-level `version`/`workspaces` key, or a non-integer version token,
+     * is refused here exactly as `check_layout` refuses to write it — even
+     * though `JSON.parse` alone would read them as version 1. */
+    {
+      const plant = (state) => {
+        globalThis.__shell.views.clear();
+        emit({ type: 'session.restore', state });
+      };
+      plant('{"version":2,"version":1,"workspaces":{"471":{"type":"leaf","app":"foot"}}}');
+      check('a duplicate "version" key is refused, initial 2 and all',
+        treeLeaves(471) === null);
+      plant('{"version":1,"version":1,"workspaces":{"472":{"type":"leaf","app":"foot"}}}');
+      check('a duplicate "version" key is refused even when both say 1',
+        treeLeaves(472) === null);
+      plant('{"version":1,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
+      check('a duplicate "workspaces" key is refused',
+        treeLeaves(473) === null);
+      plant('{"version":1.0,"workspaces":{"474":{"type":"leaf","app":"foot"}}}');
+      check('a non-integer version token (1.0) is refused',
+        treeLeaves(474) === null);
+      plant('{"version":1e0,"workspaces":{"475":{"type":"leaf","app":"foot"}}}');
+      check('an exponent version token (1e0) is refused',
+        treeLeaves(475) === null);
+      /* And the ordinary document still restores. */
+      plant('{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}');
+      check('a plain version-1 document still restores',
+        treeLeaves(476) !== null && treeLeaves(476)[0].app === 'foot');
+      /* The 476 slot is a pending foot slot now; the duplicate-slot block
+       * below opens feet that must land in 463's slots, not this one's.
+       * Remove the tree so the next block starts clean. */
+      globalThis.__shell.workspaces.delete(476);
     }
 
     /* Duplicate saved slots for one app resolve in saved order, once each. */
@@ -1300,6 +1355,26 @@ if (sessionTest) {
       && globalThis.__shell.floatingForTest(1232)?.workspace === 467
       && globalThis.__shell.floatingForTest(1232)?.x === 222
       && globalThis.__shell.floatingForTest(1233) === null);
+
+    /* Entry budget (item 8), last in this block because its probe fills the
+     * workspace catalog to its cap: a top-level map wider than the budget is
+     * walked only as far as the budget. The probe rides on
+     * `workspace_homes` — the first entry (workspace 5000) lands; entries
+     * past the budget (5000+4096) do not, and the catalog never exceeds its
+     * own cap. The walk itself is the slice; landing is its observable. */
+    {
+      globalThis.__shell.views.clear();
+      const homes = {};
+      for (let i = 0; i < 6000; i++) homes[String(5000 + i)] = 'DP-1';
+      emit({ type: 'session.restore', state: JSON.stringify({
+        version: 1, workspaces: {}, outputs: {}, floating: [],
+        workspace_homes: homes }) });
+      const landed = globalThis.__shell.workspacePolicyForTest.homes;
+      check('a workspace_homes map past the entry budget is cut at the budget',
+        landed.get(5000) === 'DP-1'
+        && landed.get(5000 + 4096) === undefined
+        && globalThis.__shell.workspaceCatalog.size <= 512);
+    }
   }
 
   {
@@ -3496,16 +3571,31 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   /* A restore is refused outright over windows already open — the layout
      part of it, anyway. The DND adoption goes through the same door: it is
      part of the layout being restored, so a refused restore must not flip
-     it either. The accepted half needs an empty `views` to get past the
-     refusal, and the session-mode cases' own shape — clear the map,
-     restore, put the windows back — is the one that keeps the live trees:
-     a restore into an empty session rebuilds the workspaces from the
-     file, and this test restores a file with no windows in it, so the
-     real windows' records are put back over the rebuilt (empty) trees
-     and the trees swapped back in after. */
+     it either way, and must not answer the compositor with a setter of its
+     own. Both directions are pinned below: refused while off leaves it off,
+     refused while on leaves it on.
+
+     The accepted half needs an empty `views` to get past the refusal, and
+     the session-mode cases' own shape — clear the map, restore, put the
+     windows back — is the one that keeps the live trees: a restore into an
+     empty session rebuilds the workspaces from the file, and this test
+     restores a file with no windows in it, so the real windows' records are
+     put back over the rebuilt (empty) trees and the trees swapped back in
+     after. */
   const openViews = [...globalThis.__shell.views.entries()];
   const openTrees = [...globalThis.__shell.workspaces.entries()];
   const focusedBefore = globalThis.__shell.focusedIdForTest;
+
+  /* Off (the chord above turned it off), so a refused restore must leave it
+     off — the toggle the user set is not replaced by a file that never
+     landed, on the reload any more than in a running session. */
+  const beforeRefused = sent.length;
+  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
+  check('a restore refused over open windows does not flip DND on a reload',
+    globalThis.__shell.notificationDndForTest === false
+    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
+
+  /* On, through the one door an accepted restore opens: an empty session. */
   globalThis.__shell.views.clear();
   const beforeRestore = sent.length;
   globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
@@ -3516,12 +3606,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
   for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
   if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  const beforeRefused = sent.length;
+
+  /* And the other direction, now that it is on: a restore refused over open
+     windows cannot turn it back off either. */
+  const beforeRefusedOn = sent.length;
   globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
   check('a restore refused over open windows does not flip DND either',
-    globalThis.__shell.notificationDndForTest === false
-    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
+    globalThis.__shell.notificationDndForTest === true
+    && !sent.slice(beforeRefusedOn).some((m) => m.type === 'config.notifications'));
+  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -3681,16 +3774,23 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   /* Absent is a compositor that does not know the key — an older one, or a
      config file that never set it — and it must leave the session's answer
-     alone rather than silently turning the switch off. */
+     alone rather than silently turning the switch off. The session's answer
+     here is put there by the restore just below: taking it from a restore
+     rather than from the chord is the stricter setup, because a restore is
+     exactly what must not clobber a choice it was not asked about. A restore
+     over open windows is refused whole (above), so the map is cleared first
+     and the live records are put back over the rebuilt, windowless trees. */
   const openViews2 = [...globalThis.__shell.views.entries()];
   const openTrees2 = [...globalThis.__shell.workspaces.entries()];
   const focusedBefore2 = globalThis.__shell.focusedIdForTest;
   globalThis.__shell.views.clear();
   globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
-    notification_dnd: true }));
+    notification_dnd: true, workspaces: {} }));
   for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
   for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
   if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
+  check('the accepted restore is what put the standing answer there',
+    globalThis.__shell.notificationDndForTest === true);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   check('a config without the key leaves the session\'s choice standing',
     globalThis.__shell.notificationDndForTest === true);
