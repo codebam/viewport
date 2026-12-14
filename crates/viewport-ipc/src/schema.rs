@@ -182,14 +182,26 @@ fn declaration_field_names<'a>(
     }
     let mut fields = Vec::new();
     let mut flatten = false;
+    // Lines inside a multi-line `#[serde(...)]` attribute are not fields:
+    // `skip_serializing_if = "Option::is_none",` alone would read as a field
+    // named `skip_serializing_if = "Option`. Track the attribute until its
+    // closing `)]` so its continuation lines are skipped like its opening line.
+    let mut in_attribute = false;
     loop {
         // An attribute is a whole line: splitting one on its own commas would
         // read the `::` in `Option::is_none` as a field boundary.
         let whole = text.trim();
         if whole == "#[serde(flatten)]" {
             flatten = true;
-        } else if !(whole.starts_with("///") || whole.starts_with("//") || whole.starts_with("#["))
-        {
+        } else if in_attribute {
+            if whole.ends_with(")]") {
+                in_attribute = false;
+            }
+        } else if whole.starts_with("#[") {
+            if whole != "#[serde(flatten)]" && whole.contains('(') && !whole.ends_with(")]") {
+                in_attribute = true;
+            }
+        } else if !(whole.starts_with("///") || whole.starts_with("//")) {
             for part in text.split(',') {
                 let part = part.trim();
                 if part.is_empty() || part.starts_with("///") || part.starts_with("//") {
