@@ -22,6 +22,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::set_data_device_focus;
+use smithay::wayland::selection::primary_selection::set_primary_focus;
 
 use crate::state::ViewportState;
 
@@ -60,7 +61,12 @@ impl SeatHandler for ViewportState {
     ) {
         let dh = &self.display_handle;
         let client = focused.and_then(|focus| dh.get_client(focus.surface().id()).ok());
-        set_data_device_focus(dh, seat, client);
+        // Clipboard and middle-click primary selection follow the same focus.
+        // Smithay offers the current selection to a client only when it is
+        // told the focus moved, so setting just the data-device focus left
+        // every client with no primary-selection offer to paste from.
+        set_data_device_focus(dh, seat, client.clone());
+        set_primary_focus(dh, seat, client);
         // Catches a text-input that was already enabled on the surface
         // gaining focus — `commit` alone would only notice the next time that
         // client paints, which for a window that was merely clicked into and
@@ -244,9 +250,13 @@ impl crate::foreign_toplevel::ForeignToplevelHandler for ViewportState {
             return;
         }
         // Only a window that is actually on screen:
-        // focusing one the shell has parked on another workspace would move
-        // the keyboard somewhere the user cannot see.
-        if self.views.get(id).map(|view| view.mapped).unwrap_or(false) {
+        // focusing one the shell has parked on another workspace, or hidden,
+        // would move the keyboard somewhere the user cannot see.
+        if self
+            .views
+            .get(id)
+            .is_some_and(|view| view.mapped && view.visible)
+        {
             crate::apply::focus_view(self, id);
         }
     }
@@ -367,19 +377,39 @@ impl crate::output_management::OutputManagementHandler for ViewportState {
 /// Something asking the session not to go idle, which is what a video player
 /// does while it is playing.
 ///
-/// The surfaces are remembered rather than counted: a client that dies without
-/// releasing its inhibitor would otherwise hold the screen awake for ever, and
-/// a count cannot tell which one to forget.
+/// Each surface is held with a count of the inhibitors still pointing at it:
+/// a client may create several `zwp_idle_inhibitor_v1` objects for one
+/// surface, each with its own destroy request, and destroying one must not
+/// release the hold the others still have. A dead surface is dropped from the
+/// list by `CompositorHandler::destroyed` and by `refresh_idle_inhibit`, so a
+/// client that dies without releasing its inhibitor does not hold the screen
+/// awake (or its last shm buffer mapped) for ever.
 impl smithay::wayland::idle_inhibit::IdleInhibitHandler for ViewportState {
     fn inhibit(&mut self, surface: WlSurface) {
-        if !self.idle_inhibitors.contains(&surface) {
-            self.idle_inhibitors.push(surface);
+        if let Some((_, count)) = self
+            .idle_inhibitors
+            .iter_mut()
+            .find(|(held, _)| held == &surface)
+        {
+            *count = count.saturating_add(1);
+        } else {
+            self.idle_inhibitors.push((surface, 1));
         }
         self.refresh_idle_inhibit();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
-        self.idle_inhibitors.retain(|held| held != &surface);
+        if let Some(index) = self
+            .idle_inhibitors
+            .iter()
+            .position(|(held, _)| held == &surface)
+        {
+            let count = &mut self.idle_inhibitors[index].1;
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.idle_inhibitors.swap_remove(index);
+            }
+        }
         self.refresh_idle_inhibit();
     }
 }
@@ -421,34 +451,62 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for ViewportStat
 }
 
 impl ViewportState {
-    /// The output a surface's window is being shown on, if it has been
-    /// placed at all.
+    /// The output a surface is shown on, if it has been placed at all.
     ///
     /// Walks to the root, as `mark_dirty_for_surface` does: a client asks
     /// about the subsurface it draws video into, and only the toplevel above
     /// it has been put somewhere. Of the outputs that window touches, the one
     /// it covers most of wins — "whichever came first" answered differently
     /// depending on the order monitors were plugged in, and a window nine
-    /// tenths onto the second screen was told it lived on the first.
+    /// tenths onto the second screen was told it lived on the first. A
+    /// surface with no view — a layer surface or its popup, a lock surface —
+    /// resolves through whoever recorded its output when it mapped, below.
     fn output_for_surface(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
-        let mut root = surface.clone();
-        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
-            root = parent;
+        // Both `wl_subsurface` and `xdg_popup` parents: a popup's fractional
+        // scale is its root's, and a root that is a layer or lock surface
+        // has no view at all, which is the cases below.
+        let root = crate::handlers::compositor::owning_root_surface(surface);
+        if let Some(view) = self.views.find_by_surface(&root) {
+            if let Some(geometry) = self.space.element_geometry(&view.window) {
+                if let Some(output) = self
+                    .space
+                    .outputs_for_element(&view.window)
+                    .into_iter()
+                    .max_by_key(|output| {
+                        self.space
+                            .output_geometry(output)
+                            .and_then(|area| area.intersection(geometry))
+                            // i64, because two 4K dimensions multiplied overflow the
+                            // i32 these are measured in.
+                            .map(|shared| shared.size.w as i64 * shared.size.h as i64)
+                            .unwrap_or(0)
+                    })
+                {
+                    return Some(output);
+                }
+            }
+            return None;
         }
-        let view = self.views.find_by_surface(&root)?;
-        let geometry = self.space.element_geometry(&view.window)?;
-        self.space
-            .outputs_for_element(&view.window)
-            .into_iter()
-            .max_by_key(|output| {
-                self.space
-                    .output_geometry(output)
-                    .and_then(|area| area.intersection(geometry))
-                    // i64, because two 4K dimensions multiplied overflow the
-                    // i32 these are measured in.
-                    .map(|shared| shared.size.w as i64 * shared.size.h as i64)
-                    .unwrap_or(0)
-            })
+        // A layer surface, or a popup hanging off one (nested ones inherit
+        // the owner at creation — see `XdgShellHandler::new_popup`): the
+        // output the layer was mapped on, recorded when it mapped. The
+        // surface itself is checked too, in case the popup chain has not
+        // been recorded as this root's yet.
+        if let Some((output, _)) =
+            crate::layer::owner(&root).or_else(|| crate::layer::owner(surface))
+        {
+            return Some(output);
+        }
+        // An `ext-session-lock` surface: keyed by the name of the output it
+        // was created for, and only that output's scale is ever right for
+        // it — a lock screen on the secondary HiDPI monitor was told the
+        // first monitor's scale and painted at the wrong size.
+        let lock_output = self.lock_surfaces.iter().find_map(|(name, lock)| {
+            (lock.wl_surface() == &root || lock.wl_surface() == surface)
+                .then(|| self.output_by_name(name))
+                .flatten()
+        });
+        lock_output
     }
 }
 
@@ -497,29 +555,29 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for ViewportState {
         // Smithay has checked that the token exists; these gates are what it
         // does not check.
         //
-        // A token from the same client may activate its own surface. A token
-        // minted by a different process is also legitimate — that is how a
-        // launcher hands "this application may take focus" to the process it
-        // started — but it must carry the input serial the user's action
-        // produced, so a page cannot conjure one from nothing. Smithay does
-        // not verify the serial against the event that produced it, which is
-        // why the lock check above and the age check below are both needed.
-        let asking_client = surface.client().map(|client| client.id());
-        let same_client = data
-            .client_id
-            .as_ref()
-            .zip(asking_client.as_ref())
-            .is_some_and(|(token, asking)| token == asking);
-
-        // A serial is what ties the token to a real input event; one made
-        // without it is a token somebody conjured, not an answer to what the
-        // user just did. And it has to be recent: a token held for a minute
-        // is a stale claim about a moment that has passed. A same-client
-        // token may omit it (toolkits do when they self-activate), but a
-        // cross-client token may not.
-        if data.serial.is_none() && !same_client {
-            tracing::debug!("ignoring a cross-client activation token with no input serial");
-            return;
+        // A token the compositor minted itself — the launcher's
+        // XDG_ACTIVATION_TOKEN — carries no client_id. No client can produce
+        // one of those, so it is honoured on the compositor's word (and the
+        // age check below). A token a client minted always names its
+        // client_id, and must carry a serial this compositor issued for a
+        // real person's input event — whether it is activating its own
+        // surface or another process's. A same-client token without one let
+        // a background client raise itself at any moment, and a serial that
+        // was never checked let any client name a number it was never handed
+        // for a user action. Smithay does not verify the serial at all,
+        // which is why the check has to happen here.
+        if data.client_id.is_some() {
+            let Some((serial, _seat)) = data.serial else {
+                tracing::debug!("ignoring a client activation token with no input serial");
+                return;
+            };
+            if !self.user_action_serial_valid(serial) {
+                tracing::debug!(
+                    "ignoring an activation token naming serial {} which was not issued for a recent input event",
+                    u32::from(serial)
+                );
+                return;
+            }
         }
         if data.timestamp.elapsed() > std::time::Duration::from_secs(10) {
             tracing::debug!("ignoring a stale activation token");
@@ -530,9 +588,10 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for ViewportState {
             return;
         };
         // A window that has not been announced has no rectangle to be focused
-        // into, and the shell would be told to focus something it has never
-        // heard of.
-        if !view.mapped {
+        // into, the shell would be told to focus something it has never heard
+        // of, and one parked on another workspace or hidden must not take the
+        // keyboard somewhere the user cannot see.
+        if !view.mapped || !view.visible {
             return;
         }
         let id = view.id;
@@ -786,6 +845,14 @@ impl crate::workspace::WorkspaceHandler for ViewportState {
 
     fn workspace_asked(&mut self, ask: crate::workspace::Ask) {
         use crate::workspace::Ask;
+        // Like every other request a client outside the shell can make: a
+        // locked session is not taking workspace mutations. The shell is not
+        // drawing them, and a request forwarded through it would act on a
+        // desk nobody is allowed to see.
+        if self.locked {
+            tracing::debug!("ignoring a workspace request while the session is locked");
+            return;
+        }
         let event = match ask {
             Ask::Activate(id) => viewport_ipc::event::Event::WorkspaceRequest {
                 action: "activate".to_owned(),
@@ -990,5 +1057,274 @@ mod grab_focus_tests {
         // An unlocked session with no focus grants nothing: the grab would be
         // the first holder of keys nobody gave away.
         assert_eq!(xwayland_grab_focus(false, None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod handler_policy_tests {
+    use super::test_client::Harness;
+    use super::ViewportState;
+
+    /// Every keyboard-focus change must move the primary-selection focus
+    /// along with the clipboard's. Smithay only offers the current selection
+    /// to a client when told its focus moved; setting just the data-device
+    /// focus left every client with no primary-selection offer to paste from.
+    #[test]
+    fn focus_changes_move_the_primary_selection_focus_too() {
+        let src = include_str!("mod.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn focus_changed(")
+            .expect("SeatHandler::focus_changed");
+        let rest = &src[start..];
+        let end = rest.find("\n    }\n").expect("the end of focus_changed");
+        let body = &rest[..end];
+        assert!(
+            body.contains("set_data_device_focus(dh, seat, client.clone())"),
+            "the clipboard focus still follows the keyboard"
+        );
+        assert!(
+            body.contains("set_primary_focus(dh, seat, client)"),
+            "the primary-selection focus has to follow it too"
+        );
+    }
+
+    /// `ext-workspace-v1` mutations from outside the shell are forwarded as
+    /// `workspace.request`; a locked session must not forward them.
+    #[test]
+    fn workspace_requests_are_refused_while_locked() {
+        let src = include_str!("mod.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn workspace_asked(")
+            .expect("WorkspaceHandler::workspace_asked");
+        let rest = &src[start..];
+        let end = rest.find("\n    }\n").expect("the end of workspace_asked");
+        let body = &rest[..end];
+        let guard = body.find("if self.locked {").expect("a lock guard");
+        let notify = body.find("self.notify(&event)").expect("the forward");
+        assert!(
+            guard < notify,
+            "the lock guard must return before the request is forwarded"
+        );
+        assert!(body[guard..notify].contains("return;"));
+    }
+
+    /// Two `zwp_idle_inhibitor_v1` objects on one surface are two holds:
+    /// destroying one (its own destroy request) must leave the other active.
+    /// A dead surface must release its holds and any cursor hint at once —
+    /// a held `WlSurface` pins the last committed shm buffer and its pool.
+    #[test]
+    fn idle_inhibitors_on_one_surface_are_counted_and_dropped_with_it() {
+        use smithay::wayland::compositor::CompositorHandler;
+
+        let mut h = Harness::new("idle-refcount");
+        let (id, surface, _xdg, _top, _buf) = h.create_and_map(100, 80, "idle");
+        let qh = h.queue.handle();
+        let manager = h
+            .client
+            .idle_inhibit
+            .as_ref()
+            .expect("idle inhibit manager")
+            .clone();
+        let first = manager.create_inhibitor(&surface, &qh, ());
+        let second = manager.create_inhibitor(&surface, &qh, ());
+        h.pump();
+        assert_eq!(h.state.idle_inhibitors.len(), 1);
+        assert_eq!(
+            h.state.idle_inhibitors[0].1, 2,
+            "two inhibitors on one surface count twice"
+        );
+
+        first.destroy();
+        h.pump();
+        assert_eq!(
+            h.state.idle_inhibitors.len(),
+            1,
+            "destroying one inhibitor leaves the other holding the surface"
+        );
+        assert_eq!(h.state.idle_inhibitors[0].1, 1);
+
+        let server_surface = h
+            .state
+            .views
+            .get(id)
+            .and_then(|view| view.surface())
+            .expect("view surface");
+        h.state.cursor_position_hint = Some((server_surface.clone(), (10.0, 10.0).into()));
+        <ViewportState as CompositorHandler>::destroyed(&mut h.state, &server_surface);
+        assert!(
+            h.state.idle_inhibitors.is_empty(),
+            "a destroyed surface releases every idle hold on it"
+        );
+        assert!(
+            h.state.cursor_position_hint.is_none(),
+            "a destroyed surface drops the cursor hint it owned"
+        );
+
+        second.destroy();
+        h.pump();
+        assert!(h.state.idle_inhibitors.is_empty());
+    }
+
+    fn focus(h: &mut Harness, id: u32) {
+        h.state
+            .handle_request(viewport_ipc::Request::ViewFocus { id });
+        h.pump();
+        assert_eq!(h.state.focused, id, "focusing view {id} did not take");
+    }
+
+    fn mint_token(h: &mut Harness, serial: Option<u32>) -> String {
+        let qh = h.queue.handle();
+        let activation = h
+            .client
+            .activation
+            .as_ref()
+            .expect("xdg activation manager")
+            .clone();
+        let seat = h.client.seat.as_ref().expect("seat").clone();
+        let token = activation.get_activation_token(&qh, ());
+        if let Some(serial) = serial {
+            token.set_serial(serial, &seat);
+        }
+        token.set_app_id("policy-test".to_owned());
+        token.commit();
+        h.pump();
+        h.client.activation_tokens.pop().expect("token done event")
+    }
+
+    /// A same-client activation token without a serial, and one naming a
+    /// serial the compositor never issued for a recent user action, must not
+    /// move focus. A real recent input serial does.
+    #[test]
+    fn activation_tokens_need_a_real_recent_input_serial() {
+        let mut h = Harness::new("activation-serial");
+        let (id_a, surface_a, _xa, _ta, _ba) = h.create_and_map(200, 150, "acts-a");
+        let (id_b, _surface_b, _xb, _tb, _bb) = h.create_and_map(200, 150, "acts-b");
+        h.layout(id_a, 200, 150, false);
+        h.layout(id_b, 200, 150, false);
+        h.pump();
+        focus(&mut h, id_b);
+        let activation = h
+            .client
+            .activation
+            .as_ref()
+            .expect("xdg activation manager")
+            .clone();
+
+        // Same client, no serial: a background window raising itself.
+        let token = mint_token(&mut h, None);
+        activation.activate(token, &surface_a);
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_b,
+            "a same-client token with no input serial must not steal focus"
+        );
+
+        // A serial with the right shape that this compositor never issued for
+        // a user action is not evidence of one.
+        let token = mint_token(&mut h, Some(0xDEAD_BEEF));
+        activation.activate(token, &surface_a);
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_b,
+            "an unverified serial must not steal focus"
+        );
+
+        // A user action happened; its serial is honoured.
+        h.state.inject_button(0x110, true);
+        let serial = u32::from(
+            h.state
+                .user_action_serials
+                .last()
+                .expect("the button press was recorded")
+                .0,
+        );
+        let token = mint_token(&mut h, Some(serial));
+        activation.activate(token, &surface_a);
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_a,
+            "a token with a real recent input serial focuses its window"
+        );
+    }
+
+    /// The launcher's own token carries no client_id and no serial: it cannot
+    /// be minted by a client, so it is honoured on the compositor's word.
+    #[test]
+    fn a_compositor_minted_token_is_honoured_without_a_serial() {
+        let mut h = Harness::new("activation-external");
+        let (id_a, surface_a, _xa, _ta, _ba) = h.create_and_map(200, 150, "acte-a");
+        let (id_b, _surface_b, _xb, _tb, _bb) = h.create_and_map(200, 150, "acte-b");
+        h.layout(id_a, 200, 150, false);
+        h.layout(id_b, 200, 150, false);
+        h.pump();
+        focus(&mut h, id_b);
+        let token = {
+            let (token, _) = h.state.xdg_activation_state.create_external_token(
+                smithay::wayland::xdg_activation::XdgActivationTokenData::default(),
+            );
+            token.as_str().to_owned()
+        };
+        let activation = h
+            .client
+            .activation
+            .as_ref()
+            .expect("xdg activation manager")
+            .clone();
+        activation.activate(token, &surface_a);
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_a,
+            "the launcher's own token is trusted without a serial"
+        );
+    }
+
+    /// Neither xdg-activation nor foreign-toplevel activation may move the
+    /// keyboard to a window the shell has hidden (another workspace).
+    #[test]
+    fn activation_refuses_hidden_windows() {
+        let mut h = Harness::new("activation-hidden");
+        let (id_a, surface_a, _xa, _ta, _ba) = h.create_and_map(200, 150, "acth-a");
+        let (id_b, _surface_b, _xb, _tb, _bb) = h.create_and_map(200, 150, "acth-b");
+        h.layout(id_a, 200, 150, false);
+        h.layout(id_b, 200, 150, false);
+        h.pump();
+        focus(&mut h, id_b);
+        h.state.inject_button(0x110, true);
+        let serial = u32::from(h.state.user_action_serials.last().unwrap().0);
+        let activation = h
+            .client
+            .activation
+            .as_ref()
+            .expect("xdg activation manager")
+            .clone();
+
+        h.state.views.get_mut(id_a).unwrap().visible = false;
+        let token = mint_token(&mut h, Some(serial));
+        activation.activate(token, &surface_a);
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_b,
+            "xdg-activation must not focus a hidden window"
+        );
+        <ViewportState as crate::foreign_toplevel::ForeignToplevelHandler>::activate_toplevel(
+            &mut h.state,
+            id_a,
+        );
+        h.pump();
+        assert_eq!(
+            h.state.focused, id_b,
+            "foreign-toplevel activation must not focus a hidden window"
+        );
+
+        // Shown again, the same window can take focus.
+        h.state.views.get_mut(id_a).unwrap().visible = true;
+        <ViewportState as crate::foreign_toplevel::ForeignToplevelHandler>::activate_toplevel(
+            &mut h.state,
+            id_a,
+        );
+        h.pump();
+        assert_eq!(h.state.focused, id_a);
     }
 }

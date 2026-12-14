@@ -240,8 +240,22 @@ impl XdgShellHandler for ViewportState {
         // Not discarded: a popup that fails to be tracked is in no manager, so
         // nothing draws it and nothing finds it under the pointer — and the
         // client is told nothing either, so the menu simply never appears.
-        if let Err(e) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+        if let Err(e) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
             tracing::warn!("popup: could not be tracked: {e}");
+        }
+        // A submenu of a layer popup arrives here, not in the layer hook:
+        // only the popup directly on the layer surface goes through
+        // `zwlr_layer_surface.get_popup`. Its parent is the popup above it,
+        // which the layer hook already gave the layer surface's owner (and
+        // registered as a layer popup), so inheriting from that parent is
+        // what gives this one an owner at all. Without it the nested popup
+        // is invisible to every owner-keyed path — its commits are not
+        // recognised as layer commits, its geometry never enters the hit
+        // test, and its fractional scale is the first output's.
+        if let Some(parent) = surface.get_parent_surface() {
+            if crate::layer::inherit_owner(surface.wl_surface(), &parent) {
+                crate::layer::register_popup(&surface);
+            }
         }
     }
 
@@ -283,7 +297,9 @@ impl XdgShellHandler for ViewportState {
             return;
         };
 
-        let grab = self.popups.grab_popup(root.into(), kind, &seat, serial);
+        let grab = self
+            .popups
+            .grab_popup(root.clone().into(), kind, &seat, serial);
         let mut grab = match grab {
             Ok(grab) => grab,
             Err(e) => {
@@ -291,38 +307,121 @@ impl XdgShellHandler for ViewportState {
                 return;
             }
         };
+
+        // Every refusal below is decided before either seat grab is
+        // installed. Installing the keyboard grab first and only then
+        // discovering the pointer grab is not ours to take left that grab
+        // in place with the keyboard focused on a popup that was never
+        // granted the pointer — `PopupGrab::ungrab` dismisses the popup
+        // tree but does not unset a seat grab already installed, so the
+        // stolen focus stood until the next keypress happened to clear it.
+        //
+        // The serial is asked about here too, not only when another grab is
+        // active. The protocol requires it to name the user action the
+        // popup answers (a button press, a key, a touch), and with no grab
+        // active nothing in the old path checked it at all: any unfocused
+        // client could grab the keyboard and pointer with an arbitrary
+        // serial. A grab that follows an existing one needs no fresh
+        // serial — a submenu legitimately carries the serial that opened
+        // its parent — but a grab from nowhere needs a recent user-action
+        // serial *and* a seat whose focus already belongs to this popup's
+        // client, never a serial merely guessed at.
+        let previous = grab.previous_serial();
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+        let follows_keyboard = keyboard
+            .as_ref()
+            .is_some_and(|kb| kb.has_grab(serial) || kb.has_grab(previous.unwrap_or(serial)));
+        let follows_pointer = pointer.as_ref().is_some_and(|pointer| {
+            pointer.has_grab(serial) || pointer.has_grab(previous.unwrap_or(grab.serial()))
+        });
+        let keyboard_ok = keyboard
+            .as_ref()
+            .is_none_or(|kb| !kb.is_grabbed() || follows_keyboard);
+        let pointer_ok = pointer
+            .as_ref()
+            .is_none_or(|pointer| !pointer.is_grabbed() || follows_pointer);
+        let fresh_serial = u32::from(serial) != 0 && self.user_action_serial_valid(serial);
+        let client_active = popup_grab_client_active(&seat, &root);
+        if !keyboard_ok
+            || !pointer_ok
+            || !popup_grab_serial_allowed(
+                follows_keyboard || follows_pointer,
+                fresh_serial,
+                client_active,
+            )
+        {
+            tracing::debug!(
+                "popup: grab refused (keyboard_ok={keyboard_ok}, \
+                 pointer_ok={pointer_ok}, fresh_serial={fresh_serial}, \
+                 client_active={client_active})"
+            );
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
         tracing::debug!("popup: grabbed");
 
-        // A grab is only allowed to follow the one it was asked for. A client
-        // grabbing from a serial that belongs to somebody else's grab would
-        // take the pointer away from a menu that is already open — which is
-        // how a misbehaving client freezes a desktop.
+        // A grab is only allowed to follow the one it was asked for, which
+        // the checks above have just established for both seats.
         if let Some(keyboard) = seat.get_keyboard() {
-            if keyboard.is_grabbed()
-                && !(keyboard.has_grab(serial)
-                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-            {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
-            }
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
 
         if let Some(pointer) = seat.get_pointer() {
-            if pointer.is_grabbed()
-                && !(pointer.has_grab(serial)
-                    || pointer.has_grab(grab.previous_serial().unwrap_or(grab.serial())))
-            {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
-            }
             // Focus kept: the pointer stays on whatever it was over, because a
             // menu grabbing focus to itself would send a leave to the window
             // that opened it and some clients close the menu on that.
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
     }
+}
+
+/// Whether a popup grab's serial may be honoured.
+///
+/// Split from the seat so the rule is testable without a display. A grab
+/// that follows the seat grab already running (`follows_existing_grab`: the
+/// serial names that grab, or the one before it) is a nested popup and
+/// needs nothing more. Any other grab must name a recent user action and
+/// come from a client the seat is already talking to
+/// (`client_active`) — a fresh serial alone is only a number any client
+/// can guess at, and this compositor's serials are sequential.
+fn popup_grab_serial_allowed(
+    follows_existing_grab: bool,
+    fresh_user_serial: bool,
+    client_active: bool,
+) -> bool {
+    follows_existing_grab || (fresh_user_serial && client_active)
+}
+
+/// Whether the seat is already talking to the client that owns `root`:
+/// as the keyboard's focus, as the pointer's focus, or as either seat
+/// grab's start-data focus (a popup grab's start data names its root).
+///
+/// That is every shape a legitimate grab arrives in — a click focuses its
+/// window before the button event is delivered, a key reaches only the
+/// focused client, a touch focuses what it lands on, and a nested popup's
+/// parent already holds the grab — and none of the shapes a background
+/// client stealing the seat arrives in.
+fn popup_grab_client_active(seat: &Seat<ViewportState>, root: &WlSurface) -> bool {
+    let same_client = |surface: &WlSurface| surface.id().same_client_as(&root.id());
+    seat.get_keyboard()
+        .and_then(|keyboard| keyboard.current_focus())
+        .is_some_and(|focus| same_client(focus.surface()))
+        || seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+            .is_some_and(|surface| same_client(&surface))
+        || seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.grab_start_data())
+            .and_then(|start| start.focus)
+            .is_some_and(|focus| same_client(focus.surface()))
+        || seat
+            .get_pointer()
+            .and_then(|pointer| pointer.grab_start_data())
+            .and_then(|start| start.focus)
+            .is_some_and(|(surface, _)| same_client(&surface))
 }
 
 /// Server-side decorations, always.
@@ -438,6 +537,15 @@ impl ViewportState {
         let Some(seat) = Seat::<Self>::from_resource(&seat_resource) else {
             return;
         };
+        // One drag at a time, as the X11 twin of this function already
+        // refuses. Without this a repeated request carrying the active
+        // grab's serial passed the checks below, overwrote `pointer_drag`,
+        // and then installed its grab — whose installation ran the
+        // replaced grab's `unset`, clearing the drag it had just been
+        // handed and unsetting `Resizing` under the new grab.
+        if self.pointer_drag.is_some() {
+            return;
+        }
         let Some(pointer) = seat.get_pointer() else {
             return;
         };
@@ -1238,6 +1346,22 @@ mod layer_popup_tests {
 #[cfg(test)]
 mod drag_tests {
     use super::*;
+
+    /// A popup grab from nowhere — no grab to follow, no fresh user-action
+    /// serial, no seat focus belonging to its client — is the background
+    /// client stealing the keyboard and pointer with a guessed serial, and
+    /// it is refused. A fresh serial alone does not save it either: the
+    /// serials are sequential, so the number is guessable and only the
+    /// already-focused client may spend it. A grab following the running
+    /// grab (a nested popup) needs neither.
+    #[test]
+    fn a_popup_grab_needs_a_followed_grab_or_a_fresh_serial_from_the_focused_client() {
+        assert!(!popup_grab_serial_allowed(false, false, false));
+        assert!(!popup_grab_serial_allowed(false, true, false));
+        assert!(!popup_grab_serial_allowed(false, false, true));
+        assert!(popup_grab_serial_allowed(false, true, true));
+        assert!(popup_grab_serial_allowed(true, false, false));
+    }
 
     #[test]
     fn xdg_resize_edges_preserve_corner_direction() {

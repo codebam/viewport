@@ -1216,9 +1216,10 @@ fn shadows(earlier: &Binding, binding: &Binding) -> bool {
 /// Whether `earlier`'s device filter covers every device `binding`'s does.
 ///
 /// Mirrors [`find_binding`]'s `binding.device … .matches(device)`: no filter
-/// covers everything, an exclusion covers another exclusion naming a subset,
-/// and an inclusion covers only a `binding` filter naming the same devices.
-/// Anything else leaves a device the later binding still matches.
+/// covers everything, an exclusion covers another exclusion whose excluded
+/// names are a superset of its own, and an inclusion covers only a `binding`
+/// filter naming the same devices. Anything else leaves a device the later
+/// binding still matches.
 fn device_shadows(earlier: &Binding, binding: &Binding) -> bool {
     match (&earlier.device, &binding.device) {
         (None, _) => true,
@@ -1238,12 +1239,16 @@ fn device_shadows(earlier: &Binding, binding: &Binding) -> bool {
                     .iter()
                     .all(|name| !earlier.names.contains(name))
             } else {
-                // Both exclusions: the earlier covers the later when it
-                // excludes at least everything the later excludes.
-                binding
+                // Both exclusions: the earlier matches every device except
+                // its own names, the later every device except its. The
+                // earlier covers the later exactly when its excluded names
+                // are a subset of the later's — a device the later excludes
+                // but the earlier does not is one the later never reaches
+                // anyway, and any other device is matched by both.
+                earlier
                     .names
                     .iter()
-                    .all(|name| earlier.names.contains(name))
+                    .all(|name| binding.names.contains(name))
             }
         }
     }
@@ -2476,6 +2481,109 @@ mod exit_tests {
         assert!(!shadows(&restricted, &plain));
         // The other way it is coverage: no filter shadows every filter.
         assert!(shadows(&plain, &restricted));
+    }
+
+    #[test]
+    fn an_exclusion_shadows_an_exclusion_excluding_at_least_as_much() {
+        // Two `device:!` filters: `!A` matches everything but A, `!A+!B`
+        // everything but A and B. The first covers the second — every
+        // device the second reaches, the first reaches too — but not the
+        // other way round: B reaches the `!A` binding and no key on B ever
+        // fires the `!A+!B` one in front of it. The subset runs from the
+        // earlier filter's names into the later one's, never the reverse;
+        // the reverse counted an `!A+!B` in front as covering an `!A`
+        // behind it, and `guarantee_an_exit` reported a way out on B that
+        // no key reaches.
+        let one = parse("device:!A+Mod4+q=none").unwrap();
+        let two = parse("device:!A+device:!B+Mod4+q=exit").unwrap();
+        assert!(shadows(&one, &two), "!A covers !A+!B");
+        assert!(
+            !shadows(&two, &one),
+            "!A+!B leaves B for the binding behind it"
+        );
+        // Equal exclusions cover each other.
+        let again = parse("device:!A+Mod4+q=exit").unwrap();
+        assert!(shadows(&one, &again));
+        assert!(shadows(&again, &one));
+    }
+
+    #[test]
+    fn disjoint_exclusions_shadow_neither_way_and_mixed_filters_follow_coverage() {
+        // The subset test above only ever compares filters whose excluded
+        // names nest. Disjoint exclusions nest neither way: `!A` leaves
+        // device B for the binding behind it (B is excluded by `!B` but
+        // reached by `!A`), and `!B` leaves device A, so neither shadows
+        // the other. Counting either as covering left `guarantee_an_exit`
+        // reporting a way out on a device no key reaches.
+        let not_a = parse("device:!A+Mod4+q=none").unwrap();
+        let not_b = parse("device:!B+Mod4+q=exit").unwrap();
+        assert!(!shadows(&not_a, &not_b), "!A leaves B for the !B behind it");
+        assert!(!shadows(&not_b, &not_a), "!B leaves A for the !A behind it");
+
+        // `!B` in front does cover `!A+!B` behind it: every device the
+        // later binding reaches (neither A nor B) is one the earlier
+        // reaches too. The subset runs earlier-names ⊆ later-names.
+        let not_a_not_b = parse("device:!A+device:!B+Mod4+q=exit").unwrap();
+        assert!(shadows(&not_b, &not_a_not_b), "!B covers !A+!B");
+        assert!(
+            !shadows(&not_a_not_b, &not_b),
+            "!A+!B leaves B, which !B behind it never matches either — \
+             but A is left for it, so it is not covered"
+        );
+
+        // Exclusion in front, inclusion behind: the exclusion covers an
+        // included device exactly when it does not exclude that device.
+        let only_a = parse("device:A+Mod4+q=exit").unwrap();
+        assert!(!shadows(&not_a, &only_a), "!A never reaches device A");
+        assert!(shadows(&not_b, &only_a), "!B covers device:A");
+
+        // Inclusion in front never covers an exclusion behind it: the
+        // exclusion still fires on every device the inclusion did not name.
+        assert!(!shadows(&only_a, &not_a));
+        assert!(!shadows(&only_a, &not_b));
+
+        // Inclusion covers inclusion only by subset, like the exclusions.
+        let a_or_b = parse("device:A+device:B+Mod4+q=none").unwrap();
+        assert!(shadows(&a_or_b, &only_a), "A+B covers A");
+        assert!(!shadows(&only_a, &a_or_b), "A alone leaves B");
+    }
+
+    #[test]
+    fn an_exit_behind_a_disjoint_exclusion_needs_no_fallback() {
+        // `!C` in front, the exit on `!A+!B` behind it: a key on device C
+        // reaches the exit (C is neither A nor B, and `!C` excludes C), so
+        // the exit is reachable and no fallback chord is added. Asserted
+        // on the list length, not `reachable_exit`: that helper asks the
+        // device-blind matcher, where an exclusion matches unnamed input,
+        // so it would report the `!C` unbind in front as covering on every
+        // device at once — exactly the device-blindness `shadows` exists
+        // to correct.
+        let mut bindings: Vec<Binding> =
+            ["device:!C+Mod4+q=none", "device:!A+device:!B+Mod4+q=exit"]
+                .iter()
+                .filter_map(|spec| parse(spec))
+                .collect();
+        guarantee_an_exit(&mut bindings);
+        assert_eq!(
+            bindings.len(),
+            2,
+            "the exit is reached from device C, so nothing was added"
+        );
+
+        // The covering case for contrast: `!A` in front reaches every
+        // device the `!A+!B` exit behind it does, so the only exit was
+        // unreachable and the fallback is added.
+        let mut bindings: Vec<Binding> =
+            ["device:!A+Mod4+q=none", "device:!A+device:!B+Mod4+q=exit"]
+                .iter()
+                .filter_map(|spec| parse(spec))
+                .collect();
+        guarantee_an_exit(&mut bindings);
+        assert_eq!(
+            bindings.len(),
+            3,
+            "the exit behind a covering exclusion left nothing reachable"
+        );
     }
 
     #[test]

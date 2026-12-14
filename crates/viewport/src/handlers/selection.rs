@@ -256,6 +256,23 @@ impl SelectionHandler for ViewportState {
         source: Option<smithay::wayland::selection::SelectionSource>,
         _seat: Seat<Self>,
     ) {
+        // Behind the lock screen a new selection must not broadcast at all:
+        // not to Xwayland (whose clients could then enumerate the locked
+        // session's copy), not to a remote desktop session, and not into
+        // the history offer this copy replaces. All three used to happen
+        // before the locked check that only guarded the history capture,
+        // so any client that could set a selection while locked — the
+        // lock screen is the only client the user is talking to, and every
+        // other one is behind it — could announce its copy to both and
+        // retire the picked history entry. The seat's selection itself is
+        // Smithay's to install; serving it is already refused while locked
+        // (`send_selection`, `allow_client_selection_receive`), so refusing
+        // the announcements leaves the lock exactly as isolated as the
+        // serving side already was.
+        if self.locked {
+            tracing::debug!("selection: a new selection arrived while locked; not announced");
+            return;
+        }
         // Ahead of the returns below: Xwayland is owed this for every
         // selection, whether or not it is the clipboard and whether or not
         // this end keeps a history of it.
@@ -329,10 +346,9 @@ impl SelectionHandler for ViewportState {
         // second), and a picker paste in between made the capture fail
         // outright against the compositor's own offer. `source` is moved in
         // whole — it is the clone the handler was given and this is its one
-        // use.
-        if self.locked {
-            return;
-        }
+        // use. The lock can still fall between this turn and the idle, so
+        // the refusal lives in `capture_clipboard` itself, which is where
+        // the read actually starts.
         self.loop_handle
             .insert_idle(move |state| state.capture_clipboard(mime, source));
     }
@@ -430,6 +446,17 @@ impl WaylandDndGrabHandler for ViewportState {
         serial: Serial,
         type_: GrabType,
     ) {
+        // Behind the lock screen no drag starts. A grab taken here would
+        // receive the pointer/touch stream the lock screen is owed — the
+        // lock paths release every grab, but nothing released them again
+        // after this one, and a DnD grab forwards motion and the drop
+        // itself to its source client. Cancelling the source is the
+        // protocol's own "no": the dragging client is told it is over
+        // rather than left waiting on a grab that never comes.
+        if self.locked {
+            source.cancel();
+            return;
+        }
         match type_ {
             GrabType::Pointer => {
                 let Some(pointer) = seat.get_pointer() else {
@@ -692,6 +719,41 @@ mod tests {
         );
     }
 
+    /// Behind the lock screen a new selection announces nothing: the picked
+    /// history offer is not retired, no offer is recorded for a late
+    /// Xwayland, and the capture guard is not the only lock check standing
+    /// between a locked-session copy and both broadcasts.
+    #[test]
+    fn a_selection_made_while_locked_announces_nothing() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.clipboard.record("picked".to_owned());
+        let id = state.clipboard.entries()[0].id;
+        assert_eq!(state.clipboard.take(id).as_deref(), Some("picked"));
+        state.clipboard.offer_made();
+        let offered = state.clipboard.current();
+        assert_eq!(offered.as_deref(), Some("picked"));
+
+        state.locked = true;
+        let seat = state.seat.clone();
+        state.new_selection(SelectionTarget::Clipboard, None, seat);
+        assert_eq!(
+            state.clipboard.current(),
+            offered,
+            "the history offer a locked-session copy would have retired still stands"
+        );
+        assert!(
+            state
+                .selection_offers
+                .of(SelectionTarget::Clipboard)
+                .is_none(),
+            "and nothing was recorded to replay to a late Xwayland"
+        );
+    }
+
     /// A drag that ends, either way, leaves the selection alone. The grab is
     /// released by smithay and the icon goes with the drag; the compositor's
     /// own hooks must not clear or re-offer anything, or abandoning a drag
@@ -746,6 +808,33 @@ mod tests {
         assert!(
             body.contains("set_grab"),
             "and a drag that can start takes the grab, which is what a cancel releases"
+        );
+    }
+
+    /// Behind the lock screen a drag request is cancelled before either
+    /// grab is taken: the lock paths release every grab on the way in, but
+    /// a grab installed *after* them — this hook had no locked check at
+    /// all — would receive the lock screen's pointer or touch stream.
+    #[test]
+    fn a_drag_requested_while_locked_never_takes_a_grab() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("fn dnd_requested").expect("the drag request hook");
+        let end = src[start..]
+            .find("fn primary_selection_state")
+            .expect("the next handler after it");
+        let body = &src[start..start + end];
+
+        let locked = body.find("if self.locked").expect("the locked refusal");
+        let grab = body.find("GrabType::Pointer").expect("the grab arms");
+        assert!(
+            locked < grab,
+            "the lock refusal comes before either grab is taken"
+        );
+        let refusal = &body[locked..grab];
+        assert!(
+            refusal.contains("source.cancel()"),
+            "a refused drag cancels its source rather than stranding it"
         );
     }
 

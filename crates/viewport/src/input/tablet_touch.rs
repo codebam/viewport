@@ -127,6 +127,7 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = event.time();
         match event.tip_state() {
             smithay::backend::input::TabletToolTipState::Down => {
@@ -175,6 +176,8 @@ impl ViewportState {
         let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = event.time();
         // A button on the pen is a click, and it goes to the tool's last
         // reported focus like the tip does — a window a lock screen now
@@ -186,7 +189,7 @@ impl ViewportState {
             tool.button(
                 self,
                 &smithay::input::tablet::tool::ButtonEvent {
-                    serial: SERIAL_COUNTER.next_serial(),
+                    serial,
                     button: event.button(),
                     state: event.button_state(),
                     time,
@@ -235,11 +238,13 @@ impl ViewportState {
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         touch.up(
             self,
             &smithay::input::touch::UpEvent {
                 slot: event.slot(),
-                serial: SERIAL_COUNTER.next_serial(),
+                serial,
                 time: event.time(),
             },
         );
@@ -305,10 +310,18 @@ impl ViewportState {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
         }
+        // The pointer button's floor, for touch: a grab installed after
+        // the lock (a touch drag-and-drop) receives the down before the
+        // surface under the finger is ever asked. Released first, so the
+        // finger lands on the lock screen it was aimed at.
+        if self.locked {
+            self.release_input_grabs();
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let under = self.surface_under(position);
 
         // The window under the finger takes the keyboard too. There is
@@ -340,6 +353,11 @@ impl ViewportState {
     ) {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
+        }
+        // As on the down: a touch grab still standing behind the lock
+        // would be fed this motion instead of the lock surface.
+        if self.locked {
+            self.release_input_grabs();
         }
         let Some(touch) = self.seat.get_touch() else {
             return;

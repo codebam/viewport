@@ -95,6 +95,11 @@ impl SessionLockHandler for ViewportState {
         // come after the refusal above: `lock_screen_is_drawing` compares the
         // generation too, and bumping first would make a working shell lock
         // screen look dead and let this locker take over.
+        // Remember whether the built-in screen held the session before this
+        // takeover, for the dismissal below: `lock_shell_drawn` alone cannot
+        // say so, because a shell that hung before it announced its frame
+        // left that `None` while its lock overlay was still up in the page.
+        let shell_had_lock = self.locked && self.lock_owned_by_shell;
         self.lock_generation = self.lock_generation.wrapping_add(1);
         // The shell is not the lock screen any more, whatever it was before
         // this line. The gates in `state/lock_power.rs` read this, so focus,
@@ -133,8 +138,13 @@ impl SessionLockHandler for ViewportState {
         // to take over, and the refusal above already turned away the case
         // where it is drawing. Dropping it here stops the shell's next frame
         // from being drawn over the locker that has just taken the session,
-        // and tells the page to put its own lock screen away.
-        if self.lock_shell_drawn.take().is_some() {
+        // and tells the page to put its own lock screen away. Ownership is
+        // asked as well as the drawn record: a page that hung after putting
+        // its overlay up but before announcing a painted frame has no drawn
+        // record, and gating the dismissal on that record alone left its
+        // overlay in place over the unlocked session once this locker let
+        // go — a desktop nobody could click.
+        if self.lock_shell_drawn.take().is_some() || shell_had_lock {
             self.notify(&viewport_ipc::Event::SessionUnlock);
         }
         self.lock_attempt = None;
@@ -146,6 +156,17 @@ impl SessionLockHandler for ViewportState {
             let serial = SERIAL_COUNTER.next_serial();
             keyboard.set_focus(self, None, serial);
         }
+
+        // The pointer is in the same position as the keyboard was, and a
+        // window holding it captured (`zwp_pointer_constraints_v1`) is in a
+        // worse one: `refresh_pointer_focus` will not re-aim a captured
+        // pointer, so without ending the capture first the leave this lock
+        // needs is never sent and the window keeps a lock over a desk it can
+        // no longer see. End any capture, then recompute the focus — while
+        // locked that answers with nothing (or the shell's own lock screen),
+        // which is what sends the leave.
+        self.release_any_capture();
+        let _ = self.refresh_pointer_focus();
 
         // Confirmed only once nothing else can be seen, which is what the
         // client waits for before it will show anything of its own.
@@ -174,20 +195,30 @@ impl SessionLockHandler for ViewportState {
         self.accepted_lock = None;
         self.locked_at = None;
         self.lock_surfaces.clear();
-        // The page is told either way. It will not normally have a lock screen
-        // up when an external locker unlocks — the two do not run together —
-        // but it does after a takeover of a built-in lock that had stopped
-        // drawing, and a page left holding one over an unlocked session is a
-        // desktop nobody can click.
-        // Ownership, not the configured mode — the same rule every other
-        // built-in-screen gate asks. A session configured for the built-in
-        // screen can still have been taken by an external locker; telling the
-        // shell to put a lock screen away then drew a page that owned nothing
-        // over a session somebody else holds, and one nobody could click.
-        if self.lock_shell_drawn.take().is_some() {
-            self.notify(&viewport_ipc::Event::SessionUnlock);
-        }
+        // The page is told unconditionally, and the shell's handler for it
+        // is idempotent — putting away a lock screen that is not up is a
+        // no-op there. Gating it on `lock_shell_drawn` was the hole: that
+        // record is only set once the page has announced a painted frame,
+        // so a page that hung with its overlay up (and the takeover in
+        // `lock` already consumed whatever record there was) never got told
+        // and reappeared over the unlocked desk with a lock screen nobody
+        // could click. It will not normally have a lock screen up when an
+        // external locker unlocks — the two do not run together — but it
+        // does after a takeover of a built-in lock that had stopped drawing,
+        // and a page left holding one over an unlocked session is a desktop
+        // nobody can click.
+        self.lock_shell_drawn = None;
+        self.notify(&viewport_ipc::Event::SessionUnlock);
         self.lock_attempt = None;
+        // A lock is a state change the idle tick now refreshes conditionally;
+        // settle the inhibitor answer with it, as `lock` does, so a hold
+        // taken or dropped around the lock cannot lag the notifier state.
+        self.refresh_idle_inhibit();
+        // The pointer's focus was recomputed to nothing (or the shell) when
+        // the lock took the session; put it back on whatever is under it now
+        // that the desk is visible again, or the next click goes wherever the
+        // pre-lock motion said until the hand moves.
+        let _ = self.refresh_pointer_focus();
         self.needs_render = true;
     }
 
@@ -495,13 +526,37 @@ impl ViewportState {
             .map(|index| candidates[index].3.clone())
         };
         if let Some(surface) = surface {
-            self.focus_lock_surface(&surface);
+            // The key path, not the commit path: `refocus_lock` has already
+            // chosen this surface as the one the next key belongs on (the
+            // active output's, drawing if any is), so it may take the
+            // keyboard from a sibling lock surface. A commit may not — see
+            // `focus_lock_surface`.
+            self.set_lock_focus(&surface, true);
         }
     }
 
+    /// Focus a lock surface because it committed.
+    ///
+    /// Called from the commit path for every surface, lock surfaces
+    /// included. The first lock surface to commit takes the keyboard; a
+    /// sibling on another monitor committing afterwards must not take it
+    /// back. With one lock surface per output and every monitor animating
+    /// its own surface (a clock, a password field mirrored per screen),
+    /// stealing on each commit ping-ponged `enter`/`leave` between monitors
+    /// at frame rate and could split one typed password across two lockers'
+    /// surfaces. Moving between lock surfaces is `refocus_lock`'s job, on
+    /// the key path, where the choice is made deliberately.
     pub fn focus_lock_surface(
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        self.set_lock_focus(surface, false);
+    }
+
+    fn set_lock_focus(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        force: bool,
     ) {
         if !self.locked {
             return;
@@ -513,13 +568,18 @@ impl ViewportState {
         if !ours {
             return;
         }
-        let already = self
+        let focused = self
             .seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus())
-            .map(|focused| focused.is_surface(surface))
-            .unwrap_or(false);
-        if already {
+            .map(|focus| focus.surface().clone());
+        let on_this = focused.as_ref() == Some(surface);
+        let on_any_lock = focused.as_ref().is_some_and(|current| {
+            self.lock_surfaces
+                .values()
+                .any(|lock| lock.wl_surface() == current)
+        });
+        if !lock_focus_should_move(on_this, on_any_lock, force) {
             return;
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -528,6 +588,16 @@ impl ViewportState {
         }
         self.needs_render = true;
     }
+}
+
+/// Whether a lock surface should take the keyboard now.
+///
+/// Split from the Wayland handles so the rule is testable without a display.
+/// `force` is the key path's `refocus_lock`, which has already picked this
+/// surface deliberately; the commit path passes `false` and must not steal
+/// the keyboard from a sibling lock surface that committed first.
+fn lock_focus_should_move(on_this: bool, on_any_lock: bool, force: bool) -> bool {
+    !on_this && (force || !on_any_lock)
 }
 
 /// Choose which lock surface receives keyboard focus during `refocus_lock`.
@@ -549,7 +619,9 @@ fn pick_lock_surface_index<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{lock_surface_drawing, pick_lock_surface_index, surface_lock_matches};
+    use super::{
+        lock_focus_should_move, lock_surface_drawing, pick_lock_surface_index, surface_lock_matches,
+    };
 
     /// An alive locker that never committed a buffer is not drawing: that is
     /// what lets a takeover rescue a hung locker, and what makes
@@ -572,6 +644,24 @@ mod tests {
             !surface_lock_matches(None, &7),
             "with no accepted locker there is no surface of ours"
         );
+    }
+
+    /// A committing lock surface takes the keyboard only when no lock
+    /// surface holds it yet: on a multi-monitor lock every surface commits
+    /// every frame, and letting each one steal focus in turn ping-ponged
+    /// enter/leave between monitors. The key path forces the move to the
+    /// surface it picked, but never re-focuses the surface that has it.
+    #[test]
+    fn a_commit_must_not_steal_focus_from_a_sibling_lock_surface() {
+        // Nothing focused: the first commit takes it.
+        assert!(lock_focus_should_move(false, false, false));
+        // A sibling lock surface holds it: a commit leaves it alone.
+        assert!(!lock_focus_should_move(false, true, false));
+        // This surface already holds it: no-op either way.
+        assert!(!lock_focus_should_move(true, true, false));
+        assert!(!lock_focus_should_move(true, true, true));
+        // The key path may move it to the surface it chose.
+        assert!(lock_focus_should_move(false, true, true));
     }
 
     #[test]

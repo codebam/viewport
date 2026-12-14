@@ -1002,9 +1002,15 @@ pub struct ViewportState {
     /// Clients that want to know when the session went idle, rather than
     /// asking the compositor to act on it.
     pub idle_notifier_state: smithay::wayland::idle_notify::IdleNotifierState<Self>,
-    /// Surfaces that have been asked to hold idle off. Kept because a dead or
-    /// hidden one must stop counting, and the client will not say so.
-    pub idle_inhibitors: Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    /// Surfaces that have been asked to hold idle off, with how many
+    /// inhibitors each still holds. Kept because a dead or hidden one must
+    /// stop counting, and the client will not say so. The count is per
+    /// surface because each `zwp_idle_inhibitor_v1` has its own destroy
+    /// request: destroying one must not release the others on that surface.
+    pub idle_inhibitors: Vec<(
+        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        u32,
+    )>,
 
     /// Buffer scaling and cropping, which a client uses to present a video at
     /// one size from a buffer of another without a copy.
@@ -1054,6 +1060,17 @@ pub struct ViewportState {
     /// How many hints have arrived, for `VIEWPORT_POINTER_DEBUG` to report
     /// every hundredth rather than every one.
     pub cursor_position_hints: u64,
+    /// Serials the compositor issued for input events a person performed — a
+    /// key, a pointer button, a touch, a pen tip — and when each was issued.
+    ///
+    /// `xdg-activation` token data names a serial the minting client says was
+    /// the action that prompted the activation, and Smithay checks only that
+    /// the token exists. A serial is evidence of a real event only if it is
+    /// one this compositor issued and is recent, so a client-minted token is
+    /// checked against this list (see `request_activation` in
+    /// `handlers/mod.rs`). Bounded and pruned on use; the age window matches
+    /// the token's own freshness bound.
+    pub user_action_serials: Vec<(smithay::utils::Serial, std::time::Instant)>,
     /// How many relative motions have arrived, for the same reason.
     pub pointer_motions: u64,
     /// What the motion path last decided about capture, so a change of state
@@ -1185,9 +1202,13 @@ pub struct ViewportState {
     /// there is already GPU work ahead of any capture service, so capture is
     /// held back until the point signals. Keyed by the committing surface so a
     /// fast client replaces instead of accumulating; a destroyed surface's
-    /// entry is forgotten (it can never commit again) and the map is bounded
-    /// on insert by evicting the oldest point that has not signalled, so a
-    /// client that only ever creates surfaces cannot pin capture forever.
+    /// entry is forgotten (it can never commit again), a commit that puts a
+    /// buffer no fence describes on screen (SHM, null, or a dmabuf on its
+    /// implicit fence) drops it too, and the map is bounded on insert by
+    /// giving up a point whose fence has already signalled before a live
+    /// one — a signalled point is a dead entry no capture needs to wait
+    /// behind — so a client that only ever creates surfaces cannot pin
+    /// capture forever.
     pub carried_acquire_points:
         std::collections::HashMap<ObjectId, smithay::wayland::drm_syncobj::DrmSyncPoint>,
     /// A capture retry tick is armed. Only one may be outstanding, so a gate
@@ -2368,6 +2389,7 @@ impl ViewportState {
             cursor_position_hint: None,
             remembered_confinement: None,
             cursor_position_hints: 0,
+            user_action_serials: Vec::new(),
             pointer_motions: 0,
             pointer_capture: None,
             relative_pointer_state,
@@ -3525,6 +3547,34 @@ impl ViewportState {
         }
     }
 
+    /// Remember a serial the compositor issued for an input event a person
+    /// performed, so an `xdg-activation` token naming it can be trusted.
+    ///
+    /// The list is capped and entries older than the token freshness window
+    /// are dropped on the way in: an old serial is not evidence of the
+    /// action that caused a request minutes later.
+    pub(crate) fn note_user_action_serial(&mut self, serial: smithay::utils::Serial) {
+        const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+        const KEEP: usize = 16;
+        let now = std::time::Instant::now();
+        self.user_action_serials
+            .retain(|(_, at)| now.saturating_duration_since(*at) <= FRESH_FOR);
+        self.user_action_serials.push((serial, now));
+        if self.user_action_serials.len() > KEEP {
+            let drop = self.user_action_serials.len() - KEEP;
+            self.user_action_serials.drain(..drop);
+        }
+    }
+
+    /// Whether `serial` names an input event a person performed recently.
+    pub(crate) fn user_action_serial_valid(&self, serial: smithay::utils::Serial) -> bool {
+        const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+        let now = std::time::Instant::now();
+        self.user_action_serials.iter().any(|(issued, at)| {
+            *issued == serial && now.saturating_duration_since(*at) <= FRESH_FOR
+        })
+    }
+
     /// Whether a capture on `view` may be taken right now.
     ///
     /// The activation half of [`Self::end_capture_if_keyboard_left`]: a lock
@@ -3664,7 +3714,7 @@ impl ViewportState {
     /// for the rest of the session, and it is in no position to say so.
     pub fn refresh_idle_inhibit(&mut self) {
         use smithay::utils::IsAlive as _;
-        self.idle_inhibitors.retain(|surface| surface.alive());
+        self.idle_inhibitors.retain(|(surface, _)| surface.alive());
         // Any of the three is enough. A film inhibits over the bus and a
         // full-screen game over Wayland, and a session that honoured only the
         // protocol would blank under the first of those — which is most of
