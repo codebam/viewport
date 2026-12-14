@@ -301,6 +301,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 "network-signals",
                 format!("type='signal',interface='org.freedesktop.DBus.Properties',sender='{NM}'"),
                 |_, commands| note_refresh(commands),
+                |_| {},
             ) {
                 tracing::warn!("network: could not follow NetworkManager's signals: {e:#}");
             }

@@ -173,7 +173,14 @@ enum Command {
     Refresh,
     Watch(bool),
     Power(Option<bool>),
-    Device { address: String, action: String },
+    Device {
+        address: String,
+        action: String,
+    },
+    /// A signal feed ended: the bus connection its stream was reading is
+    /// gone, so the worker's connection is dead with it. Sent by the pump
+    /// threads when their stream ends or errors — see [`note_feed_ended`].
+    StreamEnded,
 }
 
 impl Command {
@@ -193,6 +200,18 @@ impl Command {
         matches!(self, Command::Refresh)
     }
 
+    /// Whether this is the signal feed's own report that the bus is gone.
+    ///
+    /// Not a signal read — it is acted on with no picker open, and it is the
+    /// only command that is: a stream that ended while no picker is up still
+    /// means a dead connection, and leaving the worker in place would strand
+    /// the next picker on it. It is the one command the worker has to hear
+    /// to know to end, so the gate in [`Worker::run`] checks it ahead of the
+    /// refresh it would otherwise drop just like one.
+    fn is_stream_end(&self) -> bool {
+        matches!(self, Command::StreamEnded)
+    }
+
     /// Whether the worker hears this command with no picker open.
     ///
     /// The picker's own opening and closing, and the requests somebody named:
@@ -208,7 +227,7 @@ impl Command {
     /// and whether a pairing agent is registered whose copy of BlueZ's bonds
     /// that same read keeps current (see [`Self::is_signal_read`]).
     fn heard_while_idle(&self) -> bool {
-        !self.is_signal_read()
+        !self.is_signal_read() && !self.is_stream_end()
     }
 
     /// What a log line calls this command.
@@ -222,6 +241,7 @@ impl Command {
             Self::Watch(_) => "watch",
             Self::Power(_) => "power",
             Self::Device { .. } => "device",
+            Self::StreamEnded => "stream-ended",
         }
     }
 }
@@ -247,6 +267,41 @@ fn note_refresh(commands: &mpsc::Sender<Command>) {
     if !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
         let _ = commands.send(Command::Refresh);
     }
+}
+
+/// A signal feed's stream ended, so the bus connection it was reading is
+/// gone.
+///
+/// Passed to [`crate::dbus_util::pump`] as the feed's-end report. Both feeds
+/// share one connection with the worker, so either one ending is that
+/// connection ending: the worker acts on it by ending — see
+/// [`Command::StreamEnded`] — and the compositor's next command starts
+/// another on a fresh connection. Two feeds ending at once queue two of
+/// these, which is harmless: the first ends the worker, and the second has
+/// nowhere to go.
+fn note_feed_ended(commands: &mpsc::Sender<Command>) {
+    let _ = commands.send(Command::StreamEnded);
+}
+
+/// What an ended signal feed costs the worker: the end of its run.
+///
+/// A feed ending is the connection ending — both feeds read the worker's own
+/// connection — so there is nothing left for the worker to do but stop, and
+/// stopping is what makes the compositor's next command start a replacement
+/// on a fresh connection ([`Bluetooth::send`]). The alternative was a worker
+/// that stayed alive over a dead connection, answering every picker action
+/// with the unavailable snapshot and never being replaced, because the send
+/// that would have replaced it kept succeeding into a channel nobody was
+/// reading any more usefully than before.
+///
+/// Pure so the decision is tested without a bus: `true` for a feed's end, and
+/// `false` for every command a picker or a named request sends, which are
+/// the ones the worker goes on answering. [`Worker::run`] acts on it ahead of
+/// the not-watching gate, because a feed can end with no picker open — the
+/// bus going away while nobody is looking — and that is exactly when the
+/// worker has to go.
+fn stream_ended(command: &Command) -> bool {
+    command.is_stream_end()
 }
 
 /// The verbs a picker may send for one device, as `bluetooth.device` names
@@ -492,6 +547,11 @@ impl PairingAgent {
 
 fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc::Sender<Command> {
     let (commands, inbox) = mpsc::channel();
+    // A feed that ends while a stale `Refresh` is still queued would leave
+    // the coalescing bit set for the replacement worker, silencing its first
+    // signals. Cleared when the worker starts, so the new worker's bit is
+    // its own — the same hygiene `run` does for a dropped refresh.
+    REFRESH_PENDING.store(false, Ordering::Release);
 
     // Connecting happens here and not on the thread that called `start`, for
     // the reason network.rs gives: the caller is the compositor's event loop,
@@ -521,6 +581,14 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // would show the devices that were already known and never grow a
             // row for the one somebody just switched on, which is the one
             // they are waiting for.
+            //
+            // Both report their end the same way: a feed ending is this
+            // connection ending, and the worker ends with it, so the
+            // compositor's next command starts another on a fresh connection
+            // rather than answering the picker from a dead bus for the rest
+            // of the session. A feed that could not be set up in the first
+            // place is the same fact from the other end — logged, and the
+            // other feed and the worker go on without it.
             if let Err(e) = crate::dbus_util::pump(
                 connection.clone(),
                 worker_commands.clone(),
@@ -529,6 +597,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                     "type='signal',interface='org.freedesktop.DBus.Properties',sender='{BLUEZ}'"
                 ),
                 |_, commands| note_refresh(commands),
+                note_feed_ended,
             ) {
                 tracing::warn!("bluetooth: could not follow BlueZ's properties: {e:#}");
             }
@@ -540,6 +609,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                     "type='signal',interface='org.freedesktop.DBus.ObjectManager',sender='{BLUEZ}'"
                 ),
                 |_, commands| note_refresh(commands),
+                note_feed_ended,
             ) {
                 tracing::warn!("bluetooth: could not follow BlueZ's objects: {e:#}");
             }
@@ -606,6 +676,27 @@ impl Worker {
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
         while let Ok(command) = inbox.recv() {
+            // The stream that fed this worker has ended: the connection it
+            // was reading is gone, so there is nothing left to answer with.
+            // Checked ahead of the gate below, which would drop it like a
+            // refresh with no picker open — and a feed can end while nobody
+            // is looking, which is exactly when the worker has to go, or the
+            // picker that opens next strands on a dead connection.
+            //
+            // The unavailable snapshot goes out first, so a picker that is
+            // open hears "no radio" rather than keeping the stale list it
+            // had — the same default the no-bus case sends. Ending the run
+            // then drops the receiver, which is what makes the compositor's
+            // next command start a replacement on a fresh connection (see
+            // [`Bluetooth::send`]).
+            if stream_ended(&command) {
+                tracing::warn!(
+                    "bluetooth: the bus connection is gone; the next request restarts the worker"
+                );
+                self.error = None;
+                self.publish(BluetoothSnapshot::default());
+                return;
+            }
             // The gate the whole worker is behind: with no picker open only
             // the picker's own verbs, and the requests somebody sent by name,
             // are heard — see [`Command::heard_while_idle`]. Said out loud
@@ -693,6 +784,11 @@ impl Worker {
                     }
                     self.refresh();
                 }
+                // Handled ahead of the gate and the match, in
+                // `stream_ended`: a feed's end ends the run there, so this
+                // arm is the exhaustiveness the match needs, not a second
+                // place that decides it.
+                Command::StreamEnded => {}
             }
         }
     }
@@ -1699,6 +1795,37 @@ mod tests {
             .kind(),
             "device"
         );
+        // The feed's end report is named too, and it is not heard while idle:
+        // it arrives through the gate's own check ahead of it, not through
+        // the picker's verbs, and hearing it here would mean acting on a
+        // dead connection as if a picker had asked.
+        assert_eq!(Command::StreamEnded.kind(), "stream-ended");
+        assert!(
+            !Command::StreamEnded.heard_while_idle(),
+            "a stream's end is acted on ahead of the gate, not through it"
+        );
+    }
+
+    /// A signal feed ending ends the worker, and nothing a picker or a named
+    /// request sends does.
+    ///
+    /// The feed reads the worker's own connection, so its stream ending is
+    /// that connection gone — with no picker open just as with one — and the
+    /// only useful answer is to stop, so the compositor's next command
+    /// starts another worker on a fresh connection. Answering it like a
+    /// refresh to drop, or going on over the dead connection, is what left
+    /// the picker stale for the session.
+    #[test]
+    fn a_feed_end_ends_the_worker() {
+        assert!(stream_ended(&Command::StreamEnded));
+        assert!(!stream_ended(&Command::Refresh));
+        assert!(!stream_ended(&Command::Watch(true)));
+        assert!(!stream_ended(&Command::Watch(false)));
+        assert!(!stream_ended(&Command::Power(None)));
+        assert!(!stream_ended(&Command::Device {
+            address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            action: "pair".to_owned(),
+        }));
     }
 
     /// A property BlueZ did not send is not an error and not a panic. Every
