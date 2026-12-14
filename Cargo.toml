@@ -89,6 +89,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 #   honour — the async flip flag lives inside the atomic commit smithay builds,
 #   and nothing upstream reaches it.
 # - drm/renderer: carry a client's acquire point instead of assuming it waited.
+# - selection/xwayland: flush a selection announcement without waiting for a
+#   reply (`X11Wm::flush_selections`), ask a handed-in `SelectionSource` for its
+#   data instead of whatever the seat holds now (`send_on_source`), and let a
+#   compositor refuse receives on client-owned offers
+#   (`allow_client_selection_receive`) — a locked session needs the third
+#   because client-owned offers never reach `send_selection`.
 # - xwayland: read `_NET_WM_STATE` back when a client writes it itself. Wine
 #   sets fullscreen by writing the property, not by sending the EWMH
 #   ClientMessage, and upstream only ever hears the message; the fork re-reads
@@ -157,7 +163,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "7ef1e52958daa075c7225f3d1e4080a9cbab6a06"
+rev = "06cf9aa172b52bad451fd16dea68e946acd7c5e7"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -182,7 +188,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "7ef1e52958daa075c7225f3d1e4080a9cbab6a06" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "06cf9aa172b52bad451fd16dea68e946acd7c5e7" }
 
 [profile.release]
 debug = 1

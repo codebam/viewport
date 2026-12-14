@@ -364,6 +364,12 @@ impl Clipboard {
         // its id: a picker still holding that id must land on the same entry,
         // now at the top, rather than on a fresh one it has never seen.
         if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
+            if index == 0 {
+                // Already the newest entry: nothing moved, so nothing to
+                // announce. Returning `true` here sent the whole history to
+                // the shell on every repeated identical copy.
+                return false;
+            }
             let entry = self.entries.remove(index);
             self.entries.insert(0, entry);
             return true;
@@ -733,6 +739,25 @@ mod tests {
         assert_eq!(clipboard.entries()[0].text, "one");
     }
 
+    /// Re-copying the text that is already newest reports no change: nothing
+    /// moved, so the caller must not rebroadcast the whole history.
+    #[test]
+    fn a_duplicate_of_the_newest_entry_reports_no_change() {
+        let mut clipboard = clipboard();
+        assert!(clipboard.record("one".to_owned()));
+        assert!(clipboard.record("two".to_owned()));
+        assert!(
+            !clipboard.record("two".to_owned()),
+            "already newest: no change for the shell to hear about"
+        );
+        assert_eq!(clipboard.entries().len(), 2);
+        assert_eq!(clipboard.entries()[0].text, "two");
+
+        // Moving an older entry back to the top *is* a change.
+        assert!(clipboard.record("one".to_owned()));
+        assert_eq!(clipboard.entries()[0].text, "one");
+    }
+
     /// Nothing worth showing is not recorded: a picker row that looks empty is
     /// one nobody can choose on purpose.
     #[test]
@@ -846,9 +871,13 @@ mod tests {
 
         clipboard.offer_ended();
         assert!(
-            clipboard.record("one".to_owned()),
-            "a real copy, once offered no more"
+            !clipboard.record("one".to_owned()),
+            "the same text copied again is already the newest entry, so \
+             nothing changed and the shell is told nothing"
         );
+        assert_eq!(clipboard.entries().len(), 2);
+        // A different copy after the same hand-off is an ordinary copy again.
+        assert!(clipboard.record("three".to_owned()));
     }
 
     /// Forgetting: one entry, or everything, which is what somebody asks for

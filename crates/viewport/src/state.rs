@@ -4520,6 +4520,9 @@ impl ViewportState {
                 tracing::warn!("could not hand the selection to Xwayland: {e}");
             }
         }
+        // Buffered announcements, like every other: deliver them now or the
+        // replay waits for unrelated X traffic to reach the server.
+        self.deliver_xwayland_selection();
     }
 
     /// The libinput settings that apply to a device, by its config identifier.
