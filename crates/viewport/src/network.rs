@@ -265,36 +265,35 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // with nothing in the log to say so. `method_timeout` is the other
             // half: it is what bounds the calls made after this one, so a
             // thread abandoned by the deadline above ends by itself.
-            let connection = match crate::dbus_util::with_deadline(
-                BUS_TIMEOUT,
-                "network-connect",
-                || {
+            let connection =
+                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-connect", || {
                     crate::dbus::sync::connection::Builder::system()
                         .method_timeout(CALL_TIMEOUT)
                         .build_blocking()
-                },
-            ) {
-                Deadline::Answered(Ok(connection)) => connection,
-                Deadline::Answered(Err(e)) => {
-                    tracing::warn!("network: NetworkManager is unavailable: {e:#}");
-                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                    return;
-                }
-                Deadline::Expired => {
-                    tracing::warn!("network: the system bus did not answer within {BUS_TIMEOUT:?}");
-                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                    return;
-                }
-                // A thread this process could not start is not the bus
-                // failing to answer, and the log must not say it was.
-                Deadline::Unspawned(error) => {
-                    tracing::warn!(
+                }) {
+                    Deadline::Answered(Ok(connection)) => connection,
+                    Deadline::Answered(Err(e)) => {
+                        tracing::warn!("network: NetworkManager is unavailable: {e:#}");
+                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                        return;
+                    }
+                    Deadline::Expired => {
+                        tracing::warn!(
+                            "network: the system bus did not answer within {BUS_TIMEOUT:?}"
+                        );
+                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                        return;
+                    }
+                    // A thread this process could not start is not the bus
+                    // failing to answer, and the log must not say it was.
+                    Deadline::Unspawned(error) => {
+                        tracing::warn!(
                         "network: the system bus could not be asked: no deadline thread: {error}"
                     );
-                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                    return;
-                }
-            };
+                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                        return;
+                    }
+                };
 
             // One match rule for the whole daemon rather than one per object.
             // The manager's properties, each device's, each access point's and

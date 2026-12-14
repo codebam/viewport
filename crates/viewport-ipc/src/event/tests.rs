@@ -2137,6 +2137,31 @@ fn debug_redacts_what_is_private_over_the_wire() {
             },
             "WXYZ-1234",
         ),
+        (
+            Event::AiAuth {
+                provider: "openai".into(),
+                state: "error".into(),
+                url: None,
+                code: None,
+                message: Some("device flow expired for alice@example.invalid".into()),
+            },
+            "alice@example.invalid",
+        ),
+        (
+            Event::AiUsage {
+                usage: vec![AiUsage {
+                    provider: "openai".into(),
+                    primary: Some(87.5),
+                    secondary: Some(42.25),
+                    remaining: Some(12.5),
+                    primary_seconds: Some(3600),
+                    secondary_seconds: Some(7200),
+                    primary_reset: Some("resets-2031-01-01".into()),
+                    secondary_reset: Some("resets-2032-02-02".into()),
+                }],
+            },
+            "resets-2031-01-01",
+        ),
     ];
     for (event, secret) in &cases {
         assert!(event.is_private(), "{event:?} should be private");
@@ -2169,6 +2194,29 @@ fn debug_redacts_what_is_private_over_the_wire() {
         auth.contains("\"pending\"") && !auth.contains("example.invalid"),
         "{auth}"
     );
+
+    // The same for a usage sample: the provider names the row and stays, the
+    // plan figures and reset times it reported do not.
+    let usage = format!(
+        "{:?}",
+        Event::AiUsage {
+            usage: vec![AiUsage {
+                provider: "openai".into(),
+                primary: Some(87.5),
+                secondary: None,
+                remaining: Some(12.5),
+                primary_seconds: Some(3600),
+                secondary_seconds: None,
+                primary_reset: Some("resets-2031-01-01".into()),
+                secondary_reset: None,
+            }],
+        }
+    );
+    assert!(
+        usage.contains("openai") && !usage.contains("87.5") && !usage.contains("resets-"),
+        "{usage}"
+    );
+    assert!(usage.contains("<secret>"), "{usage}");
 }
 
 /// An entry logged on its own redacts its text too. `Event`'s `Debug` covers
@@ -2184,6 +2232,56 @@ fn a_clipboard_entry_s_debug_redacts_its_text() {
     assert!(!printed.contains("correct horse"), "{printed}");
     assert!(
         printed.contains("<secret>") && printed.contains("41"),
+        "{printed}"
+    );
+}
+
+/// A notification logged on its own redacts its summary and body too.
+/// `Event`'s `Debug` covers `notification.add` / `notification.history`, but
+/// the derived `Debug` printed both verbatim at any other debug site.
+#[test]
+fn a_notifications_debug_redacts_its_summary_and_body() {
+    let notification = Notification {
+        id: 9,
+        app_name: "Chat".into(),
+        icon: String::new(),
+        summary: "Alice".into(),
+        body: "meet me at the pier".into(),
+        urgency: 2,
+        timeout: -1,
+        actions: Vec::new(),
+        at: 12,
+    };
+    let printed = format!("{notification:?}");
+    assert!(!printed.contains("Alice"), "{printed}");
+    assert!(!printed.contains("meet me at the pier"), "{printed}");
+    assert!(
+        printed.contains("<secret>") && printed.contains('9'),
+        "{printed}"
+    );
+}
+
+/// An AI usage row logged on its own redacts the usage values too. The
+/// provider is the configured account's name, not the usage; the numbers
+/// and reset times are what `is_private` keeps off the broadcast channel.
+#[test]
+fn an_ai_usage_s_debug_redacts_its_values() {
+    let usage = AiUsage {
+        provider: "openai".into(),
+        primary: Some(87.5),
+        secondary: Some(42.25),
+        remaining: Some(12.5),
+        primary_seconds: Some(3600),
+        secondary_seconds: Some(7200),
+        primary_reset: Some("resets-2031-01-01".into()),
+        secondary_reset: Some("resets-2032-02-02".into()),
+    };
+    let printed = format!("{usage:?}");
+    assert!(!printed.contains("87.5"), "{printed}");
+    assert!(!printed.contains("resets-2031-01-01"), "{printed}");
+    assert!(!printed.contains("resets-2032-02-02"), "{printed}");
+    assert!(
+        printed.contains("<secret>") && printed.contains("openai"),
         "{printed}"
     );
 }
