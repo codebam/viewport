@@ -2138,7 +2138,11 @@ mod tests {
             "changing only the source's mode breaks the exact match the sink needs"
         );
 
-        // The same, naming only the sink.
+        // The same, naming only the sink. (Refused before the match is even
+        // judged: a sink may not be given a mode of its own at all — see the
+        // no-independent-mode rule in `validate_output_configuration` — so a
+        // sink-only mode change is refused even though it would also break
+        // the match.)
         let mut sink_mode = wanting("DP-2");
         sink_mode.mode = Some(OutputMode {
             size: (1280, 720).into(),
@@ -2146,7 +2150,7 @@ mod tests {
         });
         assert!(
             !validate(&heads, &[sink_mode]),
-            "changing only the sink's mode breaks the exact match too"
+            "a sink may not name a mode of its own"
         );
 
         // A scale change naming only the source.
@@ -2166,6 +2170,39 @@ mod tests {
         assert!(
             validate(&heads, &[sink_same_scale]),
             "a change that leaves the sink and source matching is accepted"
+        );
+
+        // Both members to the same new shape: the match is kept. A sink may
+        // not be handed a mode of its own (the no-independent-mode rule in
+        // `validate_output_configuration`), so "both moved together" is
+        // expressed the way the pair lawfully moves: a scale naming both,
+        // which is what the match check reads.
+        let mut both_source = wanting("eDP-1");
+        both_source.scale = Some(2.0);
+        let mut both_sink = wanting("DP-2");
+        both_sink.scale = Some(2.0);
+        assert!(
+            validate(&heads, &[both_source, both_sink]),
+            "moving both members of the pair together keeps the match"
+        );
+
+        // The same move expressed through `mode` cannot take the sink along:
+        // a sink has no mode of its own, so naming one is refused before the
+        // match is judged. A pair is moved by detaching the mirror, not by
+        // configuring the sink.
+        let mut both_source = wanting("eDP-1");
+        both_source.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        let mut both_sink = wanting("DP-2");
+        both_sink.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        assert!(
+            !validate(&heads, &[both_source, both_sink]),
+            "a matched pair cannot be moved by naming the sink's mode: a sink has none of its own"
         );
 
         // And a configuration that touches neither member's shape is still
