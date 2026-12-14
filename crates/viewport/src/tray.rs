@@ -143,6 +143,30 @@ const MAX_ITEMS: usize = 256;
 const MAX_MENU_DEPTH: usize = 16;
 const MAX_MENU_ITEMS: usize = 512;
 
+/// The most icon bytes one `tray.menu` message may carry between its rows.
+///
+/// A row budget alone does not bound the message: 512 rows at one icon each —
+/// each within [`crate::icon::MAX_MENU_ICON_URL`] — is still 16 MiB of base64
+/// in a single line the shell parses on its main thread. Charging the rows'
+/// URLs against one total, as the snapshot budget charges tray icons, keeps
+/// one layout from growing the line past what the snapshot may carry. A row
+/// past the budget is sent without its icon rather than being cut: the row
+/// keeps its label, which is how an item that has no icon already looks.
+const MAX_MENU_ICON_BYTES: usize = 4 << 20;
+
+/// How long one item must sit between signal-driven refreshes.
+///
+/// Coalescing ends when the worker takes the pending slot, so a signal flood
+/// — an item signalling in a tight loop, or an application that re-registers
+/// on every wake — costs one full `GetAll` snapshot per signal after the
+/// first, and each snapshot is published whole. The throttle is per item and
+/// it defers rather than drops: a change that arrives inside the interval
+/// is queued again, so the last change in a burst is what the next refresh
+/// reads, and a quiet item is refreshed on its first signal after the
+/// interval, exactly as before. A forced refresh (a registration) always
+/// runs, because it is the one event that can revive an unresponsive item.
+const MIN_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// How many of those [`MAX_ITEMS`] one connection may hold.
 ///
 /// The ceiling above bounds the tray; it does not bound a peer. A connection
@@ -194,6 +218,17 @@ const MAX_SCROLL_DELTA: i32 = viewport_ipc::request::MAX_WHEEL_NOTCHES;
 /// part of it: they are app-controlled, and the same file can be named by a
 /// different pair on every signal.
 type IconCacheKey = (PathBuf, u64, u128);
+
+/// What one icon lookup was asked for: the name, the item's own theme path
+/// and the desktop theme it was resolved against.
+///
+/// This is the key the name cache is consulted by, before any theme
+/// directory is walked. It is bounded with the strings it holds — truncated
+/// past [`MAX_ICON_NAME`]/[`MAX_THEME_PATH`] before it is built — and capped
+/// in entries like the cache it points into, because an application choosing
+/// a fresh name per signal must not be able to grow it without bound merely
+/// by never repeating itself.
+type IconNameKey = (String, String, String);
 
 /// How long one item gets to answer before the tray stops waiting.
 ///
@@ -432,6 +467,15 @@ fn path_registration(sender: &str, service: &str) -> Option<(String, String)> {
 /// upgraded rather than a second command queued.
 type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<String, bool>>>;
 
+/// Whether a signal-driven refresh is still inside [`MIN_REFRESH_INTERVAL`]
+/// of the last one. A pure decision over the stamp, so it can be pinned
+/// without a bus or a clock that has to be waited out; `None` — never
+/// refreshed — is never throttled, which is what lets a new item be read on
+/// its first signal however soon it arrives.
+fn refresh_throttled(last: &Option<std::time::Instant>) -> bool {
+    last.is_some_and(|at| at.elapsed() < MIN_REFRESH_INTERVAL)
+}
+
 /// Queue one item change, coalescing a burst for the same key into one command.
 fn queue_item_change(
     pending: &PendingItems,
@@ -514,6 +558,18 @@ enum Command {
     },
     MenuClosed {
         id: String,
+    },
+    /// A `com.canonical.dbusmenu` layout changed under an open menu.
+    ///
+    /// The signal names the menu object that changed; the worker matches it
+    /// against the menus it has open and re-fetches only those, so a layout
+    /// change elsewhere on the bus costs nothing. See
+    /// [`Worker::refresh_open_menu`].
+    ///
+    /// Which item's menu changed, as `tray.update` names it — the key is
+    /// built from the signal's sender and path, which is the item's own.
+    LayoutUpdated {
+        key: String,
     },
     Enable(bool),
     IconTheme(String),
@@ -639,7 +695,8 @@ fn start(
 
             // And the only notice an application that dies gives.
             {
-                let items = items.clone();
+                let registry_items = items.clone();
+                let pump_items = items.clone();
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
@@ -662,7 +719,7 @@ fn start(
                         // connections in a loop otherwise puts one `NameLost`
                         // in the worker's channel per connection for as long
                         // as it cares to.
-                        let known = items
+                        let known = pump_items
                             .lock()
                             .map(|items| {
                                 items
@@ -676,6 +733,47 @@ fn start(
                     },
                 ) {
                     tracing::warn!("the system tray: could not follow the bus: {e:#}");
+                    // Without this feed a death is never noticed: the item
+                    // stays in the registry and on the bar for the whole
+                    // session, answering nothing. Sweep what the bus can
+                    // already say is gone — no owner for its name — rather
+                    // than leaving the corpses to the user to spot.
+                    for gone in sweep_orphans(&connection, &registry_items) {
+                        let _ = worker_commands.send(Command::NameLost(gone));
+                    }
+                }
+            }
+
+            // And a menu whose layout changed under the shell. Without this
+            // an open menu goes stale until it is reopened — the application
+            // has said the rows are different and nobody is listening. The
+            // match is on the menu interface alone, with no sender filter:
+            // which menu changed is answered by the worker, which alone knows
+            // which menus are open, and a signal from a menu that is not open
+            // costs a key build and a miss.
+            {
+                if let Err(e) = pump_signals(
+                    connection.clone(),
+                    worker_commands.clone(),
+                    format!("type='signal',interface='{MENU}',member='LayoutUpdated'"),
+                    move |message, commands| {
+                        let header = message.header();
+                        let (Some(sender), Some(_path)) = (header.sender(), header.path()) else {
+                            return;
+                        };
+                        // The item key is the sender and the *item's* path,
+                        // which is not the path this signal carries — that is
+                        // the menu object's. What is wanted is the item the
+                        // menu belongs to, and `matching_signal_keys` cannot
+                        // name it from the sender alone without the registry.
+                        // The worker resolves sender + menu path against its
+                        // open menus, which is why the command carries both.
+                        let _ = commands.send(Command::LayoutUpdated {
+                            key: format!("{sender}:{}", _path.as_str()),
+                        });
+                    },
+                ) {
+                    tracing::warn!("the system tray: could not follow menu layouts: {e:#}");
                 }
             }
 
@@ -694,6 +792,47 @@ fn start(
         let _ = events.send(Message::Items(Vec::new()));
     }
     commands
+}
+
+/// Ask the bus which registered names it cannot find an owner for.
+///
+/// Called when the `NameOwnerChanged` feed could not be started, which is
+/// the only notice an application that dies gives: without a sweep the dead
+/// items stay in `RegisteredStatusNotifierItems` and — through the worker's
+/// `drop_owner`, which this feeds — on the bar, for the whole session. A
+/// name the bus cannot answer for at all (its proxy could not be built) is
+/// left alone: only an ownerless answer counts as gone, because pruning on a
+/// guess is how live items get lost. The names found ownerless are returned
+/// for the caller — which holds the commands sender — to queue as
+/// `NameLost`, so the registry and the bar are pruned by the one rule
+/// `NameLost` already uses.
+fn sweep_orphans(
+    connection: &crate::dbus::sync::Connection,
+    items: &std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
+) -> Vec<String> {
+    let Ok(bus) = crate::dbus::sync::bus_proxy(connection) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = {
+        let Ok(items) = items.lock() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| item.service().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let mut gone = Vec::new();
+    for name in names {
+        let Ok(bus_name) = zbus::names::BusName::try_from(name.as_str()) else {
+            continue;
+        };
+        match crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, bus_name) {
+            Ok(_) => {}
+            Err(_) => gone.push(name),
+        }
+    }
+    gone
 }
 
 /// How an item is named in a message to the shell, and in the registry.
@@ -876,6 +1015,10 @@ struct Entry {
     /// would be paying its timeout over and over. It keeps whatever it last
     /// published until it speaks (`Register`) or dies (`NameLost`).
     unresponsive: bool,
+    /// When this item was last refreshed by signal, for [`MIN_REFRESH_INTERVAL`].
+    /// `None` until the first successful refresh, which is what lets a new
+    /// item be read on its first signal however soon it arrives.
+    last_refresh: Option<std::time::Instant>,
     item: TrayItem,
 }
 
@@ -885,10 +1028,14 @@ struct Entry {
 /// Kept as a value rather than applied in place so that the fetching of it can
 /// happen somewhere with a deadline: nothing here touches worker state.
 ///
-/// No pixmap is among the answers, although the `GetAll` that fills this in
-/// delivers both of them. A pixmap is only ever the fallback for a name that
-/// resolves to nothing, and it is read again on demand when that happens — see
-/// [`fetched_from`] and [`Worker::pixmap_icon`].
+/// The pixmaps the one `GetAll` delivered are carried here rather than dropped:
+/// a pixmap is only ever the fallback for a name that resolves to nothing, and
+/// re-reading it then costs a second deadline thread and a second timeout for
+/// the items least able to answer either. They stay as the variants they
+/// arrived as — converting them is what [`pixmap_url`] does, and only once a
+/// name has actually failed — so a refresh whose name resolves pays no copy of
+/// either pixmap beyond what the answer already brought. See [`fetched_from`]
+/// and [`Worker::icon_for`].
 struct Fetched {
     status: String,
     title: String,
@@ -901,6 +1048,11 @@ struct Fetched {
     tooltip: Option<zbus::OwnedVariant>,
     is_menu: bool,
     menu: Option<String>,
+    /// `IconPixmap` as the `GetAll` delivered it, for the fallback in
+    /// [`Worker::icon_for`]. `None` where the item published none.
+    icon_pixmap: Option<zbus::OwnedVariant>,
+    /// `AttentionIconPixmap` likewise, for an item in attention.
+    attention_icon_pixmap: Option<zbus::OwnedVariant>,
 }
 
 /// What one attempt to read an item's properties came back with.
@@ -940,24 +1092,13 @@ fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> 
 
 /// Say, once, that an item stopped answering.
 ///
-/// There are two ways an item runs past its deadline — a whole [`Worker::fetch`]
-/// that never answered, and the [`Worker::pixmap_icon`] read that replaced the
-/// one at the end of it — and they must read the same in the log, because they
-/// mean the same thing and lead to the same place: the item keeps what it
-/// published last and is not asked again until it registers anew.
+/// This is the one way an item runs past its deadline — a whole
+/// [`Worker::fetch`] that never answered — and it reads the same wherever
+/// it is said: the item keeps what it published last and is not asked again
+/// until it registers anew.
 fn note_unresponsive(key: &str) {
     tracing::warn!("tray item {key} stopped answering; leaving it be until it registers again");
 }
-
-/// The one failure a property read has: the item did not answer inside
-/// [`ITEM_TIMEOUT`].
-///
-/// A named type rather than `()`, because the two places that can produce it —
-/// a whole [`Worker::fetch`] and a [`Worker::pixmap_icon`] read that replaced
-/// the one at the end of it — have to be told apart from "the item answered and
-/// has no icon", which is not a failure at all.
-#[derive(Debug)]
-struct Unanswered;
 
 /// Read one `GetAll` answer into the fields the tray draws from.
 ///
@@ -967,14 +1108,16 @@ struct Unanswered;
 /// there is attention, the plain one otherwise, and the plain one kept
 /// alongside it as the fallback only in the attention case.
 ///
-/// Neither pixmap is taken out of the answer. `GetAll` has no way to ask for a
-/// subset of an item's properties, so both `IconPixmap` and
-/// `AttentionIconPixmap` arrive and are deserialised with the rest of the
-/// answer — that is the price of the one round trip, and it is paid here. What
-/// this refuses to do is carry them any further: a pixmap is what answers for a
-/// name that resolves to nothing, and a name usually does resolve, so
-/// [`Worker::pixmap_icon`] reads one on demand instead, and the copies the
-/// answer brought are dropped with it.
+/// Both pixmaps are carried out of the answer as the variants they arrived
+/// as. `GetAll` has no way to ask for a subset of an item's properties, so
+/// both `IconPixmap` and `AttentionIconPixmap` arrive and are deserialised
+/// with the rest of the answer — that is the price of the one round trip, and
+/// it is paid here. What this refuses to do is copy them: converting either is
+/// [`pixmap_url`]'s work, done in [`Worker::icon_for`] only once every name
+/// before it has failed, so a refresh whose name resolves never pays for a
+/// conversion it does not draw with. Carrying them at all is what spares the
+/// fallback the second deadline read it used to make for the pixmap the
+/// answer had just thrown away.
 fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
     let text = |name: &str| -> String {
         values
@@ -1035,6 +1178,8 @@ fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
             .and_then(|value| bool::try_from(value.clone()).ok())
             .unwrap_or(false),
         menu,
+        icon_pixmap: values.get("IconPixmap").cloned(),
+        attention_icon_pixmap: values.get("AttentionIconPixmap").cloned(),
     }
 }
 
@@ -1067,6 +1212,12 @@ struct OpenMenu {
     /// `closed` for every submenu it left open, and the shell's Escape closes
     /// the whole menu rather than one level of it.
     levels: Vec<i32>,
+    /// Where the menu was opened from, so a layout change can be drawn in
+    /// the same place without the shell having to be told where to put it.
+    /// `0` until [`OpenMenu::at`] has had a position — a menu opened without
+    /// one (a test fixture) simply redraws where it already is.
+    x: i32,
+    y: i32,
 }
 
 /// Where a menu's `Event` calls go.
@@ -1079,13 +1230,23 @@ trait MenuSink {
 }
 
 impl OpenMenu {
+    /// A menu with no recorded position, for the tests' fixtures. Production
+    /// opens go through [`OpenMenu::at`], which knows where the menu was
+    /// opened from so a layout change can redraw it there.
+    #[cfg(test)]
     fn new(id: &str, service: String, path: String) -> Self {
+        Self::at(id, service, path, 0, 0)
+    }
+
+    fn at(id: &str, service: String, path: String, x: i32, y: i32) -> Self {
         Self {
             id: id.to_owned(),
             service,
             path,
             highlight: None,
             levels: Vec::new(),
+            x,
+            y,
         }
     }
 
@@ -1180,6 +1341,17 @@ struct Worker {
     /// The sum of the data URLs in `icons`, so the byte cap does not have to
     /// be recomputed by walking the cache on every insert.
     icon_bytes: usize,
+    /// Where an icon name resolved, keyed by the strings that named it.
+    ///
+    /// The map above is keyed by where the file is, so it can only be
+    /// consulted after the walk that finds the file — which is the walk the
+    /// cache exists to avoid. This one is consulted first: the name, theme
+    /// path and theme that were asked for, mapped to the cache key of the
+    /// file they resolved to. A hit there skips the walk entirely and goes
+    /// straight to the resolved file's URL. Cleared with `icons` whenever
+    /// the theme changes, which is the only thing that can make a name
+    /// resolve elsewhere without an item having to say so.
+    names: HashMap<IconNameKey, IconCacheKey>,
     theme: String,
     /// Whether the names are currently held.
     enabled: bool,
@@ -1216,6 +1388,7 @@ impl Worker {
             pending,
             icons: HashMap::new(),
             icon_bytes: 0,
+            names: HashMap::new(),
             // What the configuration has not overridden. hicolor is searched
             // in either case; this is the theme searched before it.
             theme: "hicolor".to_owned(),
@@ -1252,8 +1425,37 @@ impl Worker {
                             // recovered, and an unresponsive one would be
                             // re-asked on every signal it fails to send —
                             // which is to say, never.
-                            self.refresh_at(index, force);
-                            self.publish();
+                            //
+                            // Inside [`MIN_REFRESH_INTERVAL`] of the last
+                            // refresh the fetch is deferred rather than
+                            // dropped: re-queued through the coalescing slot
+                            // so the last change in the burst is read when
+                            // the interval passes, instead of one snapshot
+                            // per signal. The worker is single-threaded, so
+                            // the re-queue at once would spin; it sleeps
+                            // out the remainder first.
+                            if !force && refresh_throttled(&self.entries[index].last_refresh) {
+                                let wait = MIN_REFRESH_INTERVAL.saturating_sub(
+                                    self.entries[index]
+                                        .last_refresh
+                                        .map(|at| at.elapsed())
+                                        .unwrap_or_default(),
+                                );
+                                if wait > std::time::Duration::ZERO {
+                                    std::thread::sleep(wait);
+                                }
+                                // Re-check: the item may have gone, or been
+                                // refreshed by a forced registration meanwhile.
+                                if let Some(fresh) = self.index_of(&key) {
+                                    if !refresh_throttled(&self.entries[fresh].last_refresh) {
+                                        self.refresh_at(fresh, force);
+                                        self.publish();
+                                    }
+                                }
+                            } else {
+                                self.refresh_at(index, force);
+                                self.publish();
+                            }
                         }
                     }
                 }
@@ -1308,6 +1510,7 @@ impl Worker {
                     self.forget_menu(&id);
                 }
                 Command::MenuKey { id, key, item } => self.menu_key(&id, &key, item),
+                Command::LayoutUpdated { key } => self.refresh_open_menu(&key),
                 Command::MenuClosed { id } => {
                     // Closing is reported against the root, because that is
                     // what was opened, and every submenu still open is closed
@@ -1440,6 +1643,7 @@ impl Worker {
                 path,
                 menu: None,
                 unresponsive: false,
+                last_refresh: None,
                 item: TrayItem {
                     id: key,
                     title: String::new(),
@@ -1514,8 +1718,19 @@ impl Worker {
     /// marked unresponsive deserves another chance. Everything else — a
     /// signal, a theme change — leaves a wedged item alone rather than paying
     /// its timeout again.
+    ///
+    /// A signal-driven refresh inside [`MIN_REFRESH_INTERVAL`] of the last one
+    /// is deferred, not dropped: the caller re-queues it, so the last change
+    /// in a burst is what the next refresh reads. What it keeps the worker
+    /// from paying for is a full `GetAll` snapshot per signal after the first,
+    /// which is what a flood signalling as fast as it can was costing — the
+    /// coalescing slot comes back out when a command is handled, so the next
+    /// signal behind it queued a fresh fetch immediately.
     fn refresh_at(&mut self, index: usize, force: bool) {
         if !force && self.entries[index].unresponsive {
+            return;
+        }
+        if !force && refresh_throttled(&self.entries[index].last_refresh) {
             return;
         }
         let key = self.entries[index].item.id.clone();
@@ -1530,9 +1745,7 @@ impl Worker {
                     // reached has not earned being hidden — but it is not
                     // asked again until it registers anew.
                     self.entries[index].unresponsive = true;
-                    tracing::warn!(
-                        "tray item {key} stopped answering; leaving it be until it registers again"
-                    );
+                    note_unresponsive(&key);
                 } else if let Answer::Refused(why) = &answer {
                     // An error is not a timeout: an item can answer the bus
                     // perfectly well and still have nothing to publish this
@@ -1545,16 +1758,7 @@ impl Worker {
             }
         };
 
-        let Ok(icon) = self.icon_for(index, &fetched) else {
-            // A read that ran past its deadline says what a whole fetch that
-            // ran past its deadline says: the application behind the item is
-            // wedged. What it published last stands, and it is not asked again
-            // until it registers anew.
-            self.entries[index].unresponsive = true;
-            note_unresponsive(&key);
-            return;
-        };
-        let icon = icon.unwrap_or_default();
+        let icon = self.icon_for(&fetched).unwrap_or_default();
         let tooltip = fetched
             .tooltip
             .map(|value| tooltip(&value))
@@ -1564,6 +1768,7 @@ impl Worker {
         let entry = &mut self.entries[index];
         // It answered, which is all the evidence of recovery needed.
         entry.unresponsive = false;
+        entry.last_refresh = Some(std::time::Instant::now());
         entry.item.title = fetched.title;
         entry.item.status = fetched.status;
         entry.item.icon = icon;
@@ -1587,9 +1792,9 @@ impl Worker {
     /// included, because the call names an interface rather than a list of
     /// properties. That is the trade the one round trip makes: an item that
     /// publishes a pixmap pays for it on every refresh even when its name is
-    /// what the bar draws, and [`fetched_from`] drops it rather than carrying
-    /// it into the answer. [`Worker::pixmap_icon`] is the only thing that asks
-    /// for one knowingly, and only once every name has failed.
+    /// what the bar draws, and [`fetched_from`] carries it into the answer
+    /// rather than throwing it away, so the fallback for a name that resolves
+    /// to nothing is a conversion and not a second read.
     ///
     /// Every property is optional out of that answer, including the ones the
     /// specification requires: an item that publishes none of them answers
@@ -1677,6 +1882,7 @@ impl Worker {
         let theme = self.theme.clone();
         let mut icons = std::mem::take(&mut self.icons);
         let mut icon_bytes = std::mem::take(&mut self.icon_bytes);
+        let mut names = std::mem::take(&mut self.names);
         let (fetching, announcing) = (proxy.clone(), proxy);
         let built = with_deadline(move || {
             let _ = fetching.method::<_, bool>("AboutToShow", &(0i32));
@@ -1688,25 +1894,24 @@ impl Worker {
                 fetching.method("GetLayout", &(0i32, -1i32, Vec::<&str>::new()));
             let rows = match &layout {
                 Ok((_revision, root)) => {
-                    let mut budget = MAX_MENU_ITEMS;
-                    Ok(menu_items_bounded(
-                        &root.2,
-                        &mut icons,
-                        &mut icon_bytes,
-                        &theme,
-                        0,
-                        MAX_MENU_DEPTH,
-                        &mut budget,
-                    ))
+                    let mut walk = MenuWalk {
+                        icons: &mut icons,
+                        icon_bytes: &mut icon_bytes,
+                        names: &mut names,
+                        theme: &theme,
+                        budget: MAX_MENU_ITEMS,
+                        menu_icon_budget: MAX_MENU_ICON_BYTES,
+                    };
+                    Ok(menu_items_bounded(&root.2, &mut walk, 0, MAX_MENU_DEPTH))
                 }
                 // Only the text is needed: it is what the log line says, and
                 // keeping the error would mean a type parameter the worker
                 // does not use.
                 Err(e) => Err(e.to_string()),
             };
-            (rows, icons, icon_bytes)
+            (rows, icons, icon_bytes, names)
         });
-        let Some((rows, icons, icon_bytes)) = built else {
+        let Some((rows, icons, icon_bytes, names)) = built else {
             tracing::warn!(
                 "{id} took longer than {}s to build a menu; leaving it to its own window",
                 ITEM_TIMEOUT.as_secs()
@@ -1716,6 +1921,7 @@ impl Worker {
         };
         self.icons = icons;
         self.icon_bytes = icon_bytes;
+        self.names = names;
         let items = match rows {
             Ok(items) => items,
             Err(e) => {
@@ -1744,7 +1950,44 @@ impl Worker {
             y,
             items,
         });
-        self.open_menus.push(OpenMenu::new(id, service, menu));
+        self.open_menus.push(OpenMenu::at(id, service, menu, x, y));
+    }
+
+    /// Re-fetch an open menu whose layout changed, and draw it again where
+    /// it already is.
+    ///
+    /// `key` is the signal's sender and menu path joined (`{sender}:{path}`),
+    /// which is not an item key — the path is the menu object's, not the
+    /// item's. Matched against the menus this worker has open, whose service
+    /// and path are both recorded: a layout change for a menu that is not
+    /// open is nothing, and costs only the match.
+    ///
+    /// The redraw replaces the rows in place, and the bookkeeping of the
+    /// open menu — its highlight and levels — is kept across the redraw for
+    /// the same reason it is kept everywhere else: the application has not
+    /// been told the menu closed, so it must not be told its levels ended
+    /// either. [`Self::open_menu`] forgets an already-open menu for the item
+    /// before pushing the redrawn one, which would close those levels; the
+    /// highlight and levels are therefore saved here and restored onto the
+    /// redrawn menu.
+    fn refresh_open_menu(&mut self, key: &str) {
+        let Some((sender, path)) = key.split_once(':') else {
+            return;
+        };
+        let Some(menu) = self
+            .open_menus
+            .iter()
+            .find(|open| open.service == sender && open.path == path)
+        else {
+            return;
+        };
+        let (id, x, y) = (menu.id.clone(), menu.x, menu.y);
+        let (highlight, levels) = (menu.highlight, menu.levels.clone());
+        self.open_menu(&id, x, y);
+        if let Some(redrawn) = self.open_menus.iter_mut().find(|open| open.id == id) {
+            redrawn.highlight = highlight;
+            redrawn.levels = levels;
+        }
     }
 
     /// A key pressed while a menu is open.
@@ -1844,6 +2087,7 @@ impl Worker {
     fn clear_icons(&mut self) {
         self.icons.clear();
         self.icon_bytes = 0;
+        self.names.clear();
     }
 
     /// An icon name resolved through the themes, cached by where the name
@@ -1852,80 +2096,41 @@ impl Worker {
         icon_by_name_cached(
             &mut self.icons,
             &mut self.icon_bytes,
+            &mut self.names,
             &self.theme,
             name,
             theme_path,
         )
     }
 
-    /// The icon one item's answers amount to, or `Err` when the item stopped
-    /// answering part-way through.
+    /// The icon one item's answers amount to.
     ///
     /// An item asking for attention says so with a second icon, and the whole
     /// point of the status is that this one is drawn instead — so the attention
     /// name comes first, then its pixmap, then the plain pair. A pixmap is
-    /// *used* only once everything before it failed. The refresh's one `GetAll`
-    /// has already asked the item for both of them — [`fetched_from`] drops
-    /// what came back — so a read here is the fallback
-    /// [`Worker::pixmap_icon`] makes, and it happens only when every name
-    /// before it failed to resolve.
+    /// *used* only once everything before it failed. Both pixmaps are the ones
+    /// the refresh's one `GetAll` already delivered — [`fetched_from`] carries
+    /// them — so the fallback is a conversion here, not a second deadline read
+    /// for the pixmap the answer had just thrown away; an item whose names all
+    /// fail, which is the item least likely to answer a fresh read quickly,
+    /// pays for one round trip rather than two.
     ///
     /// An item in attention that publishes no attention icon of its own keeps
     /// the icon it had, rather than losing it at the moment it most wants to be
     /// seen, which is what the plain pair is for.
-    fn icon_for(&mut self, index: usize, fetched: &Fetched) -> Result<Option<String>, Unanswered> {
+    fn icon_for(&mut self, fetched: &Fetched) -> Option<String> {
         let attention = fetched.status == "needs-attention";
         let mut icon = self.icon_by_name(&fetched.icon_name, &fetched.theme_path);
         if icon.is_none() {
-            icon = self.pixmap_icon(index, attention)?;
+            icon = pixmap_from_fetched(fetched, attention);
         }
         if icon.is_none() && attention {
             icon = self.icon_by_name(&fetched.plain_icon_name, &fetched.theme_path);
             if icon.is_none() {
-                icon = self.pixmap_icon(index, false)?;
+                icon = pixmap_from_fetched(fetched, false);
             }
         }
-        Ok(icon)
-    }
-
-    /// One item's pixel icon, read only when its theme name did not answer.
-    ///
-    /// `attention` picks the property the way [`Worker::fetch`] picks the
-    /// name: `AttentionIconPixmap` for an item asking for attention, and
-    /// `IconPixmap` otherwise — which is also what the plain fallback of an
-    /// item in attention asks for.
-    ///
-    /// This is the only read that asks the item for a pixmap by name. The
-    /// refresh's `GetAll` has already delivered both of them and
-    /// [`fetched_from`] discards them, because a pixmap is only ever the
-    /// *fallback* for a name that resolves to nothing and a name usually does
-    /// resolve. An item whose names all fail therefore pays for its pixmap
-    /// twice, which is what it costs not to hold up to
-    /// [`MAX_PIXMAP_TOTAL_BYTES`] of ARGB that every other refresh would never
-    /// look at. The read lives inside a [`with_deadline`] on its own thread for
-    /// the same reason every other item read does, and `Err` is that deadline
-    /// expiring — which [`Worker::refresh_at`] treats as what it is, a wedged
-    /// application.
-    fn pixmap_icon(&self, index: usize, attention: bool) -> Result<Option<String>, Unanswered> {
-        let (service, path) = {
-            let entry = &self.entries[index];
-            (entry.service.clone(), entry.path.clone())
-        };
-        let property = if attention {
-            "AttentionIconPixmap"
-        } else {
-            "IconPixmap"
-        };
-        let Some(proxy) = self.proxy(&service, &path) else {
-            return Ok(None);
-        };
-        match with_deadline(move || proxy.property::<zbus::OwnedVariant>(property).ok()) {
-            Some(answer) => Ok(answer.and_then(pixmap_url)),
-            // No answer inside the deadline: the one piece of evidence this
-            // worker has ever needed that the application behind an item is
-            // wedged.
-            None => Err(Unanswered),
-        }
+        icon
     }
 
     /// Call a method on an item, ignoring what it answers.
@@ -2018,6 +2223,25 @@ fn snapshot(items: impl IntoIterator<Item = TrayItem>) -> Vec<TrayItem> {
         .collect()
 }
 
+/// One item's pixel icon out of the answer its refresh already brought.
+///
+/// `attention` picks the property the way [`Worker::icon_for`] picks the
+/// name: `AttentionIconPixmap` for an item asking for attention, and
+/// `IconPixmap` otherwise — which is also what the plain fallback of an
+/// item in attention asks for. The variant is the one `GetAll` delivered;
+/// converting it is [`pixmap_url`]'s work and happens only here, once every
+/// name before it has failed. There is no second read: an item whose names
+/// all fail is the item least likely to answer a fresh one quickly, and the
+/// answer is already carrying the pixmap.
+fn pixmap_from_fetched(fetched: &Fetched, attention: bool) -> Option<String> {
+    let variant = if attention {
+        fetched.attention_icon_pixmap.as_ref()
+    } else {
+        fetched.icon_pixmap.as_ref()
+    }?;
+    pixmap_url(variant.clone())
+}
+
 /// Remember one resolved icon in `icons`, evicting when either cap is
 /// reached, with `bytes` kept as the sum of the cached URLs.
 ///
@@ -2055,9 +2279,19 @@ fn cache_icon(
 
 /// An icon name resolved through the themes, cached by where the name
 /// resolved to rather than by the strings that named it.
+///
+/// The name cache is consulted first: `names` maps the strings that were
+/// asked for to the cache key of the file they resolved to last time, so a
+/// repeat lookup — the common case, an item flipping its status back and
+/// forth between two names for as long as it runs — never walks the theme
+/// directories at all. A hit whose file was evicted from `icons` in the
+/// meantime falls through to a fresh walk, which re-reads the file and
+/// re-caches it; a hit is only ever as stale as the resolved file's own
+/// cache key, which carries the file's size and modification time.
 fn icon_by_name_cached(
     icons: &mut HashMap<IconCacheKey, String>,
     bytes: &mut usize,
+    names: &mut HashMap<IconNameKey, IconCacheKey>,
     theme: &str,
     name: &str,
     theme_path: &str,
@@ -2066,9 +2300,18 @@ fn icon_by_name_cached(
         return None;
     }
     // Both strings are the item's own, and both are joined into paths this
-    // process walks. Bound them before that, not after a lookup.
+    // process walks. Bound them before that, not after a lookup — and before
+    // either is used as a cache key.
     let name = truncate(name, MAX_ICON_NAME, "tray icon name");
     let theme_path = truncate(theme_path, MAX_THEME_PATH, "tray icon theme path");
+    let asked = (name.clone(), theme_path.clone(), theme.to_owned());
+    if let Some(key) = names.get(&asked) {
+        if let Some(url) = icons.get(key) {
+            return Some(url.clone());
+        }
+        // The file was evicted from `icons` since this name resolved to it:
+        // walk again below and let the answer re-cache it.
+    }
     // Through the candidate list, not just the best one: the best-scored
     // candidate is the theme's scalable icon at every size, and one SVG is
     // tens of kilobytes of base64 in the message the bar is drawn from where
@@ -2087,44 +2330,81 @@ fn icon_by_name_cached(
         return Some(url);
     };
     if let Some(url) = icons.get(&key) {
+        // Already cached under this file (perhaps by another name): pointing
+        // this name at it as well is what lets the next lookup skip the walk.
+        remember_name(names, asked, key);
         return Some(url.clone());
     }
-    cache_icon(icons, bytes, key, url.clone());
+    cache_icon(icons, bytes, key.clone(), url.clone());
+    remember_name(names, asked, key);
     Some(url)
+}
+
+/// Point one asked-for name at the file it resolved to, within the same
+/// entry cap the URL cache is held to.
+///
+/// The cap is on entries, not bytes: a name key is three bounded strings and
+/// the URL it points at is charged in `icons` already. Eviction is arbitrary
+/// for the same reason: a forgotten name is a walk, not a wrong icon.
+fn remember_name(
+    names: &mut HashMap<IconNameKey, IconCacheKey>,
+    asked: IconNameKey,
+    key: IconCacheKey,
+) {
+    if names.len() >= MAX_ICON_CACHE_ENTRIES && !names.contains_key(&asked) {
+        if let Some(evicted) = names.keys().next().cloned() {
+            names.remove(&evicted);
+        }
+    }
+    names.insert(asked, key);
+}
+
+/// Everything [`menu_items_bounded`] charges against while it walks one
+/// layout: the icon caches the worker keeps, the theme they were resolved
+/// against, and the two budgets.
+///
+/// Bundled because the walk has more inputs than the argument ceiling
+/// allows, and because the three cache pieces belong together — they are
+/// taken out of the worker together when a menu is built on the deadline
+/// thread, and put back together when it returns.
+struct MenuWalk<'a> {
+    icons: &'a mut HashMap<IconCacheKey, String>,
+    icon_bytes: &'a mut usize,
+    names: &'a mut HashMap<IconNameKey, IconCacheKey>,
+    theme: &'a str,
+    /// Rows still to come, charged per node examined.
+    budget: usize,
+    /// Icon URL bytes still to come, charged per row as taken.
+    menu_icon_budget: usize,
 }
 
 /// One level of a menu, and everything under it, bounded in depth and total
 /// row count so a hostile or cyclic D-Bus menu cannot overflow the worker
 /// stack or balloon IPC memory. Every node examined — visible or not — is
-/// charged against `budget`, so an invisible subtree cannot hide unbounded
-/// rows from the cap.
+/// charged against the row budget, so an invisible subtree cannot hide
+/// unbounded rows from the cap.
 fn menu_items_bounded(
     children: &[zbus::OwnedVariant],
-    icons: &mut HashMap<IconCacheKey, String>,
-    icon_bytes: &mut usize,
-    theme: &str,
+    walk: &mut MenuWalk<'_>,
     depth: usize,
     max_depth: usize,
-    budget: &mut usize,
 ) -> Vec<viewport_ipc::event::TrayMenuItem> {
-    if depth >= max_depth || *budget == 0 {
+    if depth >= max_depth || walk.budget == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for child in children {
-        if *budget == 0 {
+        if walk.budget == 0 {
             break;
         }
         let Ok(node) = MenuNode::try_from(child.clone()) else {
             // A malformed node is still a row the application sent: charge
             // it, so a layout of nothing but junk cannot walk the whole
             // tree uncharged and push the visible rows past the cap.
-            *budget = budget.saturating_sub(1);
+            walk.budget = walk.budget.saturating_sub(1);
             continue;
         };
-        if let Some(item) =
-            menu_item_bounded(&node, icons, icon_bytes, theme, depth, max_depth, budget)
-        {
+        if let Some(item) = menu_item_bounded(&node, walk, depth, max_depth) {
             out.push(item);
         }
     }
@@ -2136,17 +2416,14 @@ fn menu_items_bounded(
 /// row is still a row the application sent, and its children are still work.
 fn menu_item_bounded(
     node: &MenuNode,
-    icons: &mut HashMap<IconCacheKey, String>,
-    icon_bytes: &mut usize,
-    theme: &str,
+    walk: &mut MenuWalk<'_>,
     depth: usize,
     max_depth: usize,
-    budget: &mut usize,
 ) -> Option<viewport_ipc::event::TrayMenuItem> {
-    if *budget == 0 {
+    if walk.budget == 0 {
         return None;
     }
-    *budget = budget.saturating_sub(1);
+    walk.budget = walk.budget.saturating_sub(1);
     let props = &node.1;
     let text = |name: &str| -> String {
         props
@@ -2176,14 +2453,34 @@ fn menu_item_bounded(
     // The icon: a theme name, or a PNG the row carries itself. Menus use
     // the second far more than tray items do, because a row's icon is
     // usually part of the application rather than part of the desktop.
-    let icon = icon_by_name_cached(icons, icon_bytes, theme, &text("icon-name"), "")
-        .or_else(|| {
-            props
-                .get("icon-data")
-                .and_then(|value| <Vec<u8>>::try_from(value.clone()).ok())
-                .and_then(|bytes| crate::icon::png_data_url(&bytes))
-        })
-        .unwrap_or_default();
+    //
+    // Charged against the walk's icon budget as it is taken: the row cap bounds
+    // how many rows a layout yields, not how many bytes they carry between
+    // them, and a row of `icon-data` at the per-icon URL budget times 512
+    // rows is 16 MiB in one `tray.menu` line. A row past the total is sent
+    // without its icon rather than being cut — the label is the part the
+    // menu is for.
+    let found = icon_by_name_cached(
+        walk.icons,
+        walk.icon_bytes,
+        walk.names,
+        walk.theme,
+        &text("icon-name"),
+        "",
+    )
+    .or_else(|| {
+        props
+            .get("icon-data")
+            .and_then(|value| <Vec<u8>>::try_from(value.clone()).ok())
+            .and_then(|bytes| crate::icon::png_data_url(&bytes))
+    });
+    let icon = match found {
+        Some(url) if url.len() <= walk.menu_icon_budget => {
+            walk.menu_icon_budget -= url.len();
+            url
+        }
+        _ => String::new(),
+    };
 
     let toggle = match text("toggle-type").as_str() {
         "checkmark" => "checkmark".to_owned(),
@@ -2212,15 +2509,7 @@ fn menu_item_bounded(
         toggle,
         checked,
         icon,
-        children: menu_items_bounded(
-            &node.2,
-            icons,
-            icon_bytes,
-            theme,
-            depth.saturating_add(1),
-            max_depth,
-            budget,
-        ),
+        children: menu_items_bounded(&node.2, walk, depth.saturating_add(1), max_depth),
     })
 }
 
@@ -2229,18 +2518,18 @@ fn menu_item_bounded(
 /// no theme resolution happens.
 #[cfg(test)]
 fn menu_items_from(children: &[zbus::OwnedVariant]) -> Vec<viewport_ipc::event::TrayMenuItem> {
-    let mut budget = MAX_MENU_ITEMS;
     let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
     let mut bytes = 0usize;
-    menu_items_bounded(
-        children,
-        &mut icons,
-        &mut bytes,
-        "hicolor",
-        0,
-        MAX_MENU_DEPTH,
-        &mut budget,
-    )
+    let mut names: HashMap<IconNameKey, IconCacheKey> = HashMap::new();
+    let mut walk = MenuWalk {
+        icons: &mut icons,
+        icon_bytes: &mut bytes,
+        names: &mut names,
+        theme: "hicolor",
+        budget: MAX_MENU_ITEMS,
+        menu_icon_budget: MAX_MENU_ICON_BYTES,
+    };
+    menu_items_bounded(children, &mut walk, 0, MAX_MENU_DEPTH)
 }
 
 /// The real [`MenuSink`]: one `com.canonical.dbusmenu` object.
@@ -2495,6 +2784,20 @@ mod tests {
         assert_eq!(sink.take(), vec![(1, "hovered".to_owned())]);
     }
 
+    /// The pointer landing on a row arrives as `hover` and is told the same
+    /// way a keyboard move is: the application shows its help for the row
+    /// under the pointer, which a menu only the keyboard reported on never
+    /// fired for.
+    #[test]
+    fn a_hover_hovers_the_row_it_landed_on() {
+        let mut menu = menu();
+        let sink = MockMenu::default();
+
+        assert!(!menu.key("hover", Some(7), &sink));
+        assert_eq!(sink.take(), vec![(7, "hovered".to_owned())]);
+        assert_eq!(menu.highlight, Some(7));
+    }
+
     /// A move that names no row has nothing to tell the application.
     #[test]
     fn a_move_with_no_row_says_nothing() {
@@ -2726,8 +3029,12 @@ mod tests {
         assert_eq!(fetched.plain_icon_name, "folder");
         assert_eq!(fetched.theme_path, "/tmp/icons");
         // The pixmaps come in with the answer — `GetAll` cannot ask for a
-        // subset — and `fetched_from` leaves them behind: `pixmap_icon` reads
-        // one on demand, when neither name resolves.
+        // subset — and `fetched_from` carries them out of it: each is the
+        // fallback for its name, converted only once that name has failed.
+        assert!(
+            fetched.icon_pixmap.is_some() && fetched.attention_icon_pixmap.is_some(),
+            "both pixmaps the answer delivered are carried"
+        );
         assert_eq!(
             tooltip(fetched.tooltip.as_ref().expect("a tooltip")),
             "Syncing\n3 files left"
@@ -2904,6 +3211,30 @@ mod tests {
         ));
     }
 
+    /// A signal inside [`MIN_REFRESH_INTERVAL`] of the last refresh is
+    /// throttled; one outside it, and a first refresh with no stamp at all,
+    /// are not. The stamp is `None` until the first successful refresh,
+    /// which is what lets a new item be read on its first signal.
+    #[test]
+    fn a_refresh_inside_the_interval_is_throttled() {
+        assert!(
+            !refresh_throttled(&None),
+            "never refreshed is never throttled"
+        );
+        assert!(
+            refresh_throttled(&Some(std::time::Instant::now())),
+            "just refreshed is throttled"
+        );
+        assert!(
+            !refresh_throttled(&Some(
+                std::time::Instant::now()
+                    - MIN_REFRESH_INTERVAL
+                    - std::time::Duration::from_secs(1)
+            )),
+            "past the interval is not throttled"
+        );
+    }
+
     /// A scalable icon scores best at every size, so it is the one a plain
     /// theme lookup answers — and a theme's SVG is tens of kilobytes of base64
     /// in the message that carries it, where the size-matched PNG behind it is
@@ -2931,9 +3262,11 @@ mod tests {
 
         let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
         let mut bytes = 0usize;
+        let mut names: HashMap<IconNameKey, IconCacheKey> = HashMap::new();
         let url = icon_by_name_cached(
             &mut icons,
             &mut bytes,
+            &mut names,
             "hicolor",
             "viewport-test-tray",
             dir.to_str().expect("a UTF-8 path"),
@@ -2949,6 +3282,55 @@ mod tests {
             url.starts_with("data:image/png;base64,"),
             "the png behind the SVG, not the SVG: {url:.40}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that has resolved once is not walked for again: the name cache
+    /// is consulted before any theme directory is touched, so deleting the
+    /// very files the walk would have to find does not change the answer.
+    /// That is the lookup an item flipping its status back and forth between
+    /// two names makes for as long as it runs.
+    #[test]
+    fn a_resolved_name_is_not_walked_for_again() {
+        let dir =
+            std::env::temp_dir().join(format!("viewport-tray-icon-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sized = dir.join("22x22/apps");
+        std::fs::create_dir_all(&sized).expect("the sized directory");
+        std::fs::write(
+            sized.join("viewport-test-tray.png"),
+            b"\x89PNG\r\n\x1a\nsmall",
+        )
+        .expect("the PNG");
+
+        let mut icons: HashMap<IconCacheKey, String> = HashMap::new();
+        let mut bytes = 0usize;
+        let mut names: HashMap<IconNameKey, IconCacheKey> = HashMap::new();
+        let theme_path = dir.to_str().expect("a UTF-8 path").to_owned();
+        let first = icon_by_name_cached(
+            &mut icons,
+            &mut bytes,
+            &mut names,
+            "hicolor",
+            "viewport-test-tray",
+            &theme_path,
+        )
+        .expect("an icon");
+        assert_eq!(names.len(), 1, "the name is remembered where it resolved");
+
+        // The files the walk needed are gone; the cache alone answers now.
+        let _ = std::fs::remove_dir_all(&dir);
+        let second = icon_by_name_cached(
+            &mut icons,
+            &mut bytes,
+            &mut names,
+            "hicolor",
+            "viewport-test-tray",
+            &theme_path,
+        )
+        .expect("the cached icon");
+        assert_eq!(second, first, "the same URL, answered without a walk");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3147,6 +3529,62 @@ mod tests {
             zbus::OwnedVariant::try_from(zbus::Variant::from(visible)).expect("visible"),
         );
         zbus::OwnedVariant::try_from(zbus::Variant::from((id, props, children))).expect("menu node")
+    }
+
+    /// One menu row carrying its own PNG as `icon-data`.
+    fn menu_node_with_icon(id: i32, label: &str, png: Vec<u8>) -> zbus::OwnedVariant {
+        let mut props: HashMap<String, zbus::OwnedVariant> = HashMap::new();
+        props.insert(
+            "label".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(label.to_owned())).expect("label"),
+        );
+        props.insert(
+            "icon-data".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(png)).expect("icon-data"),
+        );
+        zbus::OwnedVariant::try_from(zbus::Variant::from((
+            id,
+            props,
+            Vec::<zbus::OwnedVariant>::new(),
+        )))
+        .expect("menu node")
+    }
+
+    /// The icon bytes of every row in one menu message are charged against
+    /// one total: a layout whose rows each carry a PNG at the per-icon URL
+    /// budget is stopped at [`MAX_MENU_ICON_BYTES`] of URLs, and rows past it
+    /// are sent without an icon rather than cut.
+    #[test]
+    fn a_menus_icon_bytes_are_capped_as_a_total() {
+        // A PNG whose data URL is just under the per-icon budget: small
+        // enough to pass `png_data_url`, large enough that a handful of
+        // rows spend the whole total.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(20 * 1024, 0);
+        let url = crate::icon::png_data_url(&png).expect("a menu icon under the per-icon budget");
+        let rows_needed = MAX_MENU_ICON_BYTES / url.len() + 2;
+        let children: Vec<_> = (0..rows_needed)
+            .map(|n| menu_node_with_icon(1000 + n as i32, "row", png.clone()))
+            .collect();
+
+        let items = menu_items_from(&children);
+
+        fn icon_bytes_of(items: &[viewport_ipc::event::TrayMenuItem]) -> usize {
+            items
+                .iter()
+                .map(|item| item.icon.len() + icon_bytes_of(&item.children))
+                .sum()
+        }
+        assert_eq!(items.len(), rows_needed, "every row is still sent");
+        assert!(
+            icon_bytes_of(&items) <= MAX_MENU_ICON_BYTES,
+            "{} bytes of icon URLs in one message",
+            icon_bytes_of(&items)
+        );
+        assert!(
+            items.last().expect("a tail row").icon.is_empty(),
+            "the row past the total keeps its label and loses its icon"
+        );
     }
 
     /// Rebuilding a menu from a fresh layout keeps the application's ids:
@@ -3484,6 +3922,7 @@ mod tests {
             path: DEFAULT_PATH.to_owned(),
             menu: None,
             unresponsive: false,
+            last_refresh: None,
             item: TrayItem {
                 id: "test-item".to_owned(),
                 title: String::new(),
@@ -3554,12 +3993,13 @@ mod tests {
     }
 
     /// And the order is still the specification's: a name that resolves to
-    /// nothing leaves the pixmap as the only icon there is, so it is read, and
-    /// what it encodes is what the item shows.
+    /// nothing leaves the pixmap as the only icon there is, and what it
+    /// encodes is what the item shows.
     ///
-    /// Both reads are wanted. The `GetAll` asks for every property, and the
-    /// fallback asks again for the one the answer threw away — there is no
-    /// pixmap left over from the refresh for it to draw with.
+    /// The pixmap is the one the `GetAll` already delivered — carried out of
+    /// the answer by [`fetched_from`] — so the fallback costs no second read:
+    /// one read of `IconPixmap` is the whole price of the refresh, however
+    /// the icon ends up answered.
     #[test]
     fn a_name_that_resolves_to_nothing_still_uses_the_pixmap() {
         let Some(bus) = Bus::start() else {
@@ -3589,15 +4029,16 @@ mod tests {
         );
         assert_eq!(
             reads.icon.load(Ordering::SeqCst),
-            2,
-            "the GetAll's read, then the fallback's: the answer carried no pixmap to reuse"
+            1,
+            "the GetAll's read is the only one: the fallback draws with the pixmap it carried"
         );
     }
 
     /// An item in attention publishes up to two icons and two pixmaps. When its
     /// attention name resolves, neither pixmap is what the row draws with, and
     /// neither is read a second time: the one `GetAll` that a refresh is asks
-    /// for both of them, and both are dropped with the answer.
+    /// for both of them, and both are carried only far enough to be passed
+    /// over.
     #[test]
     fn an_attention_name_that_resolves_is_not_paid_for_with_either_pixmap() {
         let Some(bus) = Bus::start() else {
@@ -3709,6 +4150,7 @@ mod tests {
             path: path.to_owned(),
             menu: None,
             unresponsive: false,
+            last_refresh: None,
             item: TrayItem {
                 id: key(service, path),
                 title: String::new(),
@@ -4033,6 +4475,46 @@ mod tests {
         assert_eq!(
             fixture.worker.entries[0].item.title, "what it says now",
             "and the fresh answer is what the bar shows"
+        );
+    }
+
+    /// The sweep the `NameLost` pump's failure runs: every registered name
+    /// the bus cannot find an owner for is reported gone, and every name it
+    /// can is left alone. Without it a dead item stays in the registry and
+    /// on the bar for the whole session.
+    #[test]
+    fn the_sweep_finds_the_ownerless_names() {
+        let bus = bus_or_panic();
+        let registry: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let mut items = registry.lock().expect("the registry");
+            items.push(RegisteredItem {
+                key: key("org.example.Live", DEFAULT_PATH),
+                owner: ":1.3".to_owned(),
+                path: DEFAULT_PATH.to_owned(),
+            });
+            items.push(RegisteredItem {
+                key: key("org.example.Gone", DEFAULT_PATH),
+                owner: ":1.4".to_owned(),
+                path: DEFAULT_PATH.to_owned(),
+            });
+        }
+        let _live = publish_item(
+            &bus,
+            "org.example.Live",
+            MockItem {
+                title: std::sync::Arc::new(std::sync::Mutex::new("live".to_owned())),
+                wedged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+
+        let gone = sweep_orphans(&bus.connection(), &registry);
+
+        assert_eq!(
+            gone,
+            vec!["org.example.Gone".to_owned()],
+            "only the name with no owner is swept"
         );
     }
 

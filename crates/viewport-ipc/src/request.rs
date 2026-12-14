@@ -703,8 +703,10 @@ pub enum Request {
     TrayMenuKey {
         /// Which item's menu, as `tray.update` named it.
         id: String,
-        /// `"up"`, `"down"`, `"left"`, `"right"`, `"enter"` or `"escape"`.
-        /// Anything else does nothing rather than guessing.
+        /// `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`
+        /// or `"hover"` — the last being the pointer landing on a row rather
+        /// than a key at all, reported the same way so the application hears
+        /// `hovered` for both. Anything else does nothing rather than guessing.
         key: String,
         /// The row the key happened to, as `tray.menu` named it. Required for
         /// the keys that move or open something; absent for `escape`, which

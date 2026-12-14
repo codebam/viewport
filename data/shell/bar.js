@@ -589,8 +589,18 @@ function safeImageUrl(value) {
  * point — the shell cannot address an application, only name which icon was
  * clicked. */
 function applyTray(items) {
+  /* Whether the menu's own item is gone is answered against the snapshot
+     being landed, so it can be decided before the bar is redrawn. */
+  const ownItemVanished = trayMenuOpen !== null
+    && !(Array.isArray(items) ? items : []).some((item) => item?.id === trayMenuOpen);
   trayItems = Array.isArray(items) ? items : [];
   for (const [, output] of outputs) syncTray(output);
+  /* Only the menu's own item going away closes it. An unrelated blink, a
+     status flip elsewhere on the bar, used to dismiss the menu mid-
+     navigation because every `tray.update` closed it whatever it carried;
+     the menu on screen belongs to one item, and only that item leaving the
+     snapshot says it is no longer the menu the application published. */
+  if (ownItemVanished) closeTrayMenu();
 }
 
 /* Where the tray sits on one output's bar, whichever shape built the bar. The
@@ -922,6 +932,19 @@ function buildTrayMenuRows(list, items, depth) {
       chevron.className = 'tray-menu-chevron';
       chevron.textContent = '▸';
       row.append(chevron);
+    }
+
+    /* The pointer landing on a row is what `hovered` answers for, and the
+       compositor only ever heard about the keyboard's moves. Rows are
+       reported as they are entered — the compositor deduplicates against
+       the highlight it already holds, so a row the keyboard is already on
+       is not said twice — and a disabled row is a dead end the pointer can
+       rest on without the application being told anything it could act on. */
+    if (item.enabled) {
+      row.addEventListener('mouseenter', () => {
+        if (trayMenuOpen === null) return;
+        send({ type: 'tray.menu.key', id: trayMenuOpen, key: 'hover', item: item.id });
+      });
     }
 
     row.addEventListener('click', (e) => {
