@@ -560,6 +560,12 @@ pub struct ViewportState {
     pub anr_flagged: std::collections::HashMap<u32, std::time::Instant>,
     /// Per-window opacity fades (fadeDim) and popup arrival fades (fadePopups).
     pub fades: crate::fade::FadeTracker,
+    /// This presented round's fade snapshot: the eased dim opacities and
+    /// popup alphas `advance_fades` sampled once, read by every `frame_for`
+    /// build in the round. Empty until the first presented round takes one —
+    /// a capture built before any presentation reads targets, exactly as it
+    /// did when the maps were built inside the builder only while active.
+    pub fade_snapshot: crate::fade::FadeSnapshot,
     /// Per-compositor-instance input suppression, web-key, and scroll cache bookkeeping.
     pub(crate) input_bookkeeping: crate::input::InputBookkeeping,
 
@@ -2139,6 +2145,7 @@ impl ViewportState {
             anr_pending: std::collections::HashMap::new(),
             anr_flagged: std::collections::HashMap::new(),
             fades: crate::fade::FadeTracker::default(),
+            fade_snapshot: crate::fade::FadeSnapshot::default(),
             input_bookkeeping: crate::input::InputBookkeeping::default(),
             long_press_pending: std::collections::HashMap::new(),
             repeating_held: std::collections::HashMap::new(),

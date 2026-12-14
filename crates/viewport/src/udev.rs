@@ -2491,6 +2491,10 @@ impl ViewportState {
         // the two showing the same desktop.
         #[cfg(feature = "wpe")]
         self.import_shell_frame();
+        // One fade/ghost snapshot for this presented frame, taken here — the
+        // DRM round `render_if_needed` and `on_vblank` both reach — rather
+        // than inside `frame_for`, which also builds screencopy frames.
+        self.advance_fades();
         let source = self.mirror_source(&output);
         let wanted_vrr = self.desired_vrr(&output);
         self.update_output_vrr(&output, wanted_vrr);

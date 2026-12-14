@@ -350,6 +350,10 @@ impl ViewportState {
         if self.udev.as_ref().map(|udev| udev.blanked).unwrap_or(false) {
             return;
         }
+        // One fade/ghost snapshot for the whole round: advanced here, once,
+        // before any output is built — not inside `frame_for`, which runs per
+        // output and per capture and set the global flag from a screencopy.
+        self.advance_fades();
         // Nested has no crtcs; that backend redraws continuously and takes
         // what it needs from the same shared frame description.
         if all {

@@ -343,6 +343,153 @@ fn footprint_reaches_output(
 }
 
 impl ViewportState {
+    /// Advance every time-based fade and ghost exactly once, for the round
+    /// about to be presented, and snapshot the eased values every
+    /// `frame_for` build in the round reads.
+    ///
+    /// This used to live inside `frame_for`, which runs once per output and
+    /// once per screencopy/portal build, so one presented round sampled
+    /// `Instant::now()` N times (each head's fade at a slightly different
+    /// instant), pruned popups against the output being built (restarting
+    /// the other heads' fades), and set the global `needs_render` — so one
+    /// head's fade, or a capture build, recomposited the whole desk.
+    ///
+    /// Called only where a frame is presented: `render_if_needed` (the DRM
+    /// round), `udev::render`/`on_vblank`'s round, the winit redraw, and the
+    /// headless tick before it services captures. Capture builds
+    /// (`render_output_into`, `read_output_pixels_with`, `desk_elements`)
+    /// never call it; they read the last presented round's snapshot, which is
+    /// empty — targets, fully drawn — before the first round.
+    ///
+    /// Dirties only the outputs a still-animating fade is visible on
+    /// (`mark_output_dirty`), and arms the frame clock, so an idle desk with
+    /// a fading window keeps presenting at the refresh rate until the fade
+    /// settles — without asking every head to recomposite for one head's fade.
+    pub(crate) fn advance_fades(&mut self) {
+        use smithay::desktop::PopupManager;
+        use smithay::reexports::wayland_server::Resource as _;
+        use smithay::wayland::seat::WaylandFocus as _;
+
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        // Outputs a still-animating fade is visible on, collected first:
+        // `mark_output_dirty` needs `&mut self`, and the walks below borrow
+        // the views immutably.
+        let mut dirty: Vec<Output> = Vec::new();
+        let note = |output: &Output, dirty: &mut Vec<Output>| {
+            if !dirty.iter().any(|seen| seen == output) {
+                dirty.push(output.clone());
+            }
+        };
+
+        // Expire spent ghosts once, before any output samples them.
+        self.expire_ghosts();
+
+        let focused = self.focused;
+        let opacity_policy = self.config.opacity.as_ref();
+        let motion = self.config.motion.as_ref();
+        let mut dim: std::collections::HashMap<u32, f32> = Default::default();
+        let mut dim_in_flight = false;
+        if self.fades.dim_active(motion) {
+            for view in self.views.iter() {
+                let target = effective_opacity(
+                    view.opacity,
+                    view.rule_opacity,
+                    view.id == focused,
+                    view.wants_fullscreen(),
+                    opacity_policy,
+                );
+                let (opacity, animating) = self.fades.animated_dim_opacity(view.id, target, motion);
+                if animating {
+                    dim_in_flight = true;
+                    for output in self.space.outputs_for_element(&view.window) {
+                        note(&output, &mut dirty);
+                    }
+                }
+                dim.insert(view.id, opacity);
+            }
+            // Every live view is in the map just built, so anything else left
+            // in the tracker belongs to a window that is gone.
+            self.fades.prune_dim(|id| dim.contains_key(&id));
+        }
+
+        let mut popups: std::collections::HashMap<u32, f32> = Default::default();
+        let mut popups_in_flight = false;
+        if self.fades.popups_active(motion) {
+            // The live set is every view's popups: the fade map is global
+            // state, advanced once here rather than against one output.
+            let mut live_popups: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            for view in self.views.iter() {
+                let Some(surface) = view.window.wl_surface() else {
+                    continue;
+                };
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    live_popups.insert(popup.wl_surface().id().protocol_id());
+                }
+            }
+            for view in self.views.iter() {
+                let Some(surface) = view.window.wl_surface() else {
+                    continue;
+                };
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    let id = popup.wl_surface().id().protocol_id();
+                    let (alpha, animating) = self.fades.popup_fade_alpha(id, motion);
+                    if animating {
+                        popups_in_flight = true;
+                        for output in self.space.outputs_for_element(&view.window) {
+                            note(&output, &mut dirty);
+                        }
+                    }
+                    if alpha < 1.0 {
+                        popups.insert(id, alpha);
+                    }
+                }
+            }
+            self.fades.prune_popups(|id| live_popups.contains(&id));
+        }
+
+        // Ghosts still fading (or closes still awaiting a snapshot) keep
+        // their outputs presenting.
+        if !self.ghosts.is_empty() || !self.closing_views.is_empty() {
+            for output in &outputs {
+                let Some(geometry) = self.space.output_geometry(output) else {
+                    continue;
+                };
+                let ghost_hit = self.ghosts.iter().any(|ghost| {
+                    geometry.overlaps(
+                        smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
+                            ghost.location.to_i32_round(),
+                            ghost.size,
+                        ),
+                    )
+                });
+                let closing_hit = self.closing_views.iter().any(|closing| {
+                    geometry.overlaps(
+                        smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
+                            (closing.box_.x, closing.box_.y).into(),
+                            (closing.box_.width, closing.box_.height).into(),
+                        ),
+                    )
+                });
+                if ghost_hit || closing_hit {
+                    note(output, &mut dirty);
+                }
+            }
+        }
+
+        self.fade_snapshot = crate::fade::FadeSnapshot { dim, popups };
+
+        if dim_in_flight
+            || popups_in_flight
+            || !self.ghosts.is_empty()
+            || !self.closing_views.is_empty()
+        {
+            self.arm_frame_clock();
+            for output in dirty {
+                self.mark_output_dirty(&output);
+            }
+        }
+    }
+
     pub fn frame_for(&mut self, output: &Output) -> crate::render::Frame {
         use smithay::wayland::seat::WaylandFocus as _;
         use smithay::wayland::shell::wlr_layer::Layer;
@@ -422,47 +569,26 @@ impl ViewportState {
         // raised went to the back. Two windows that never overlap look
         // identical either way, which is why a tiling desktop hid this and a
         // floating or maximised window over a tiled one did not.
-        // fadeDim: ease each window's opacity toward its target, worked out
-        // here before the window walk below — that walk borrows the state
-        // immutably and so cannot advance a fade (which mutates it) inside
-        // itself. The walk reads the result back by view id.
         //
-        // With motion off (or a zero-length fadeDim) and no fade in flight,
-        // the eased value *is* the target, so the map stays empty and the walk
-        // reads `effective_opacity` itself rather than filling a map of
-        // identities once per output per frame.
+        // fadeDim: the eased opacities were sampled once for this presented
+        // round by `advance_fades` — see `fade_snapshot`. This builder only
+        // reads them: it runs once per output and once per capture build, so
+        // advancing here sampled the clock N times per round, restarted the
+        // other heads' popup fades by pruning against one output, and set
+        // the global `needs_render` from a screencopy build.
         let focused = self.focused;
         let opacity_policy = self.config.opacity.as_ref();
-        let mut dim_opacities: std::collections::HashMap<u32, f32> = Default::default();
+        let dim_opacities = &self.fade_snapshot.dim;
         // Whether this frame still owes the next one a fade step: a dim ease
         // or popup arrival still running, recorded beside the ghost list
         // below and carried on the `Frame` for the presenting backend to
-        // pace. The two `anim_needs_render` answers above the ghost build
-        // feed it, beside the `needs_render` they already set.
-        let mut fade_in_flight = false;
-        if self.fades.dim_active(self.config.motion.as_ref()) {
-            let motion = self.config.motion.as_ref();
-            let fades = &mut self.fades;
-            let needs_render = &mut self.needs_render;
-            self.views.iter().for_each(|v| {
-                let target = effective_opacity(
-                    v.opacity,
-                    v.rule_opacity,
-                    v.id == focused,
-                    v.wants_fullscreen(),
-                    opacity_policy,
-                );
-                let (opacity, anim_needs_render) = fades.animated_dim_opacity(v.id, target, motion);
-                if anim_needs_render {
-                    *needs_render = true;
-                    fade_in_flight = true;
-                }
-                dim_opacities.insert(v.id, opacity);
-            });
-            // Every live view is in the map just built, so anything else left
-            // in the tracker belongs to a window that is gone.
-            self.fades.prune_dim(|id| dim_opacities.contains_key(&id));
-        }
+        // pace. `advance_fades` advanced those once for the presented round,
+        // so the builder asks the tracker whether another step is owed
+        // rather than advancing anything itself — that is the whole point of
+        // the snapshot.
+        let mut fade_in_flight = self
+            .fades
+            .any_in_flight(self.config.motion.as_ref(), std::time::Instant::now());
         let windows: Vec<_> = self
             .space
             .elements()
@@ -956,58 +1082,21 @@ impl ViewportState {
             .collect();
 
         // Closing windows fading over their last frame, on this output only.
-        // A ghost still drawing, or a close still queued for the snapshot this
-        // frame's pass is about to take, owes the next frame a step as much as
-        // a dim ease does — and on a still desk nothing else will ask for it.
+        // Sampled from the ghosts the presented round is keeping — expiry
+        // happened once in `advance_fades`, before any output was built, so
+        // this only projects the survivors onto this output. A ghost still
+        // drawing, or a close still queued for the snapshot this frame's pass
+        // is about to take, owes the next frame a step as much as a dim ease
+        // does — and on a still desk nothing else will ask for it.
         let ghosts = self.ghosts_for(output_geometry, scale);
         if !ghosts.is_empty() || self.fade_in_flight() {
             fade_in_flight = true;
         }
 
-        // fadePopups: time each popup's fade-in, keyed by the surface id the
-        // renderer looks it up by, and forget the fades of popups that are
-        // gone so the map does not grow with every popup ever opened.
-        //
-        // Both halves skip when no popup fade can be in flight — motion off, or
-        // a zero-length fadePopups with nothing left in the map. Then every
-        // popup is fully drawn (the renderer reads a missing key as 1.0), so
-        // the live-set walk over every view's popups and the per-popup scan
-        // would only reproduce the identity an empty map already holds.
-        let mut popup_alphas = std::collections::HashMap::new();
-        if self.fades.popups_active(self.config.motion.as_ref()) {
-            use smithay::desktop::PopupManager;
-            use smithay::reexports::wayland_server::Resource as _;
-            use smithay::wayland::seat::WaylandFocus as _;
-            // The live set is every view's popups, not just this output's: the
-            // fade map is global state, and this builder runs once per output.
-            // Pruning against this output alone threw away the other monitors'
-            // popup fades every frame, restarting each fade at alpha 0 forever
-            // — a menu that never appears on a multi-monitor desk.
-            let live_popups: std::collections::HashSet<u32> = self
-                .views
-                .iter()
-                .filter_map(|view| view.window.wl_surface())
-                .flat_map(|surface| PopupManager::popups_for_surface(&surface))
-                .map(|(popup, _)| popup.wl_surface().id().protocol_id())
-                .collect();
-            let motion = self.config.motion.as_ref();
-            for frame in &windows {
-                if let Some(surface) = frame.window.wl_surface() {
-                    for (popup, _) in PopupManager::popups_for_surface(&surface) {
-                        let id = popup.wl_surface().id().protocol_id();
-                        let (alpha, needs_render) = self.fades.popup_fade_alpha(id, motion);
-                        if needs_render {
-                            self.needs_render = true;
-                            fade_in_flight = true;
-                        }
-                        if alpha < 1.0 {
-                            popup_alphas.insert(id, alpha);
-                        }
-                    }
-                }
-            }
-            self.fades.prune_popups(|id| live_popups.contains(&id));
-        }
+        // fadePopups: the alphas sampled once for this presented round by
+        // `advance_fades` — see `fade_snapshot`. A popup not listed is fully
+        // drawn, which is also the answer before the first presented round.
+        let popup_alphas = self.fade_snapshot.popups.clone();
 
         crate::render::Frame {
             layers_above,
@@ -1421,6 +1510,105 @@ mod frame_tests {
         assert!(
             !footprint_reaches_output(footprint, (1 << 30, 0).into(), layout, output),
             "a popup 2^32 left of the output must not wrap onto it"
+        );
+    }
+
+    /// Fade and ghost state is global and time-based: it must be advanced
+    /// once per presented round, not once per `frame_for` build.
+    ///
+    /// `frame_for` runs per output and for every screencopy/portal build, so
+    /// advancing there sampled `Instant::now()` N times per round, pruned
+    /// against one output (restarting other heads' popup fades), and set the
+    /// global `needs_render` from a capture build — turning one head's fade
+    /// into an all-output recomposite. The snapshot taken by
+    /// `advance_fades` is what every build in the round reads instead, and
+    /// only the presented round dirties (scoped, via `mark_output_dirty`).
+    ///
+    /// A `ViewportState` cannot be built in a unit test, so — like the cursor
+    /// deadline invariant in `cursor.rs` — this is checked against the sources.
+    #[test]
+    fn fade_and_ghost_state_advances_once_per_presented_frame_not_per_build() {
+        let source = include_str!("render_frame.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let start = source
+            .find("pub fn frame_for(")
+            .expect("frame_for in the source");
+        let rest = &source[start..];
+        let frame_for = &rest[..rest
+            .find("\n    /// The pointer image")
+            .expect("cursor_for")];
+
+        assert!(
+            !frame_for.contains("animated_dim_opacity"),
+            "frame_for must not advance fadeDim — it runs per output and per capture"
+        );
+        assert!(
+            !frame_for.contains("popup_fade_alpha"),
+            "frame_for must not advance fadePopups — it runs per output and per capture"
+        );
+        assert!(
+            !frame_for.contains("expire_ghosts"),
+            "frame_for must not expire ghosts — ghosts_for sampling does that, once per round"
+        );
+        assert!(
+            !frame_for.contains("self.needs_render"),
+            "building a frame must not set the global render flag — \
+             a screencopy build sets it and recomposites the desk"
+        );
+        assert!(
+            frame_for.contains("fade_snapshot"),
+            "frame_for must read the snapshot the presented round took"
+        );
+
+        // The one place that advances: once per round, pruning against the
+        // whole desk, and dirtying only the outputs a fade is visible on.
+        let advance = source
+            .find("fn advance_fades(")
+            .expect("advance_fades in the source");
+        let rest = &source[advance..];
+        let advance = &rest[..rest.find("\n    pub fn frame_for(").expect("frame_for")];
+        assert!(advance.contains("animated_dim_opacity"));
+        assert!(advance.contains("popup_fade_alpha"));
+        assert!(advance.contains("expire_ghosts"));
+        assert!(
+            !advance.contains("self.needs_render"),
+            "advancing fades must dirty scoped outputs, never the global flag"
+        );
+        assert!(
+            advance.contains("mark_output_dirty"),
+            "an in-flight fade dirties only the outputs it is drawn on"
+        );
+
+        // And the presentation entry points are where it is taken: the DRM
+        // render round, the nested redraw, and the headless tick. Capture
+        // builds never take it.
+        let clock = include_str!("frame_clock.rs");
+        let clock = clock.split("#[cfg(test)]").next().unwrap_or(clock);
+        let start = clock
+            .find("pub fn render_if_needed(")
+            .expect("render_if_needed");
+        let rest = &clock[start..];
+        let render_if_needed = &rest[..rest.find("\n    /// Send unthrottled").expect("the end")];
+        assert!(
+            render_if_needed.contains("advance_fades()"),
+            "the presented round must snapshot fades before building any output"
+        );
+        assert!(
+            !include_str!("capture.rs").contains("advance_fades()"),
+            "a capture build must not advance the desktop's fades"
+        );
+        assert!(
+            include_str!("../udev.rs").contains("advance_fades()"),
+            "the DRM presented round (render / vblank) must snapshot fades"
+        );
+        assert!(
+            include_str!("../winit.rs").contains("advance_fades()"),
+            "the nested presented redraw must snapshot fades"
+        );
+        assert!(
+            include_str!("../headless.rs").contains("advance_fades()"),
+            "the headless tick must snapshot fades before servicing captures"
         );
     }
 }
