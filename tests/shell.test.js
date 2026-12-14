@@ -1233,10 +1233,12 @@ if (sessionTest) {
       globalThis.__shell.notificationDndForTest === true);
     emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
-    /* One contract with the compositor's checker (item 4): a duplicate
-     * top-level `version`/`workspaces` key, or a non-integer version token,
-     * is refused here exactly as `check_layout` refuses to write it — even
-     * though `JSON.parse` alone would read them as version 1. */
+    /* The version header is shared with the compositor's checker (item 4): a
+     * duplicate top-level `version` key, or a non-integer version token, is
+     * refused here exactly as `check_layout` refuses to write it — even
+     * though `JSON.parse` alone would read them as version 1. The duplicate
+     * `workspaces` case below is this restore's own rule: the checker does
+     * not read that key, but the trees come from it. */
     {
       const plant = (state) => {
         globalThis.__shell.views.clear();

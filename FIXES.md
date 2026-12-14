@@ -1077,3 +1077,7 @@ against a real client. Base `e1b95a6d`.
   unknown keys survive a rewrite untouched. Pinned by
   `session::tests::session_recovery_refuses_a_document_without_the_keys_the_restore_reads`,
   which fails on the unmodified check (`{}` saved) and passes on the fix.
+  *(D6 later narrowed the compositor's half to the `version` header alone —
+  `check_layout` neither requires nor reads `workspaces`, which is the shell's
+  to refuse on restore; the test is now
+  `session_recovery_refuses_a_document_without_a_version_header`.)*

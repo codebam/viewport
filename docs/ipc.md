@@ -176,7 +176,7 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `shell.overview` | `active` |
 | `shell.overlay` | `rects[]` of `x`, `y`, `width`, `height`, optional `passthrough`, `keep_focus`, optional `blur` — everywhere the shell has drawn something that belongs above the windows. Sent whole; an empty list means nothing does. `blur: true` asks the compositor to blur the windows behind that rectangle the way a client's `ext-background-effect-v1` request would, for the pieces of the page that are meant to be glass; drawn only where the renderer can run the effect. See [Drawing in front of the windows](#drawing-in-front-of-the-windows) |
 | `screencast.rect` | `x`, `y`, `width`, `height` — the older single-rectangle form of `shell.overlay`, still accepted; a zero size means nothing is above the windows |
-| `session.save` | `state` (opaque string, but a complete JSON object whose top-level `version` is `1` and whose `workspaces` is an object — an empty, truncated, or header-less blob is refused, answered with an `error` naming the reason, and the previous layout kept) |
+| `session.save` | `state` (opaque string, but a complete JSON object carrying a top-level `version` of `1` — an empty, truncated, or header-less blob is refused, answered with an `error` naming the reason, and the previous layout kept. Everything below `version`, `workspaces` included, is the shell's and is not inspected here) |
 | `session.query` | — |
 | `session.lock` | — lock the session now, which is the one thing the `lock` binding, the idle deadline and the lid all do. What locking *means* is the compositor's answer, not this message's: `idle.lock_command` if the config names one, the shell's own lock screen if it does not. Not a `power.action` verb, because those three go to logind and this one does not |
 | `session.lock.drawn` | `generation` — the shell has painted the lock screen for that lock. The compositor draws no part of the shell's buffer on a locked screen until this has arrived *and* a further frame has landed after it; send it from a double `requestAnimationFrame` so the frame it refers to has really been submitted. Sent early it costs nothing (the frame requirement still holds); not sent at all is a black screen for as long as that lasts, which is the safe direction and the point |
@@ -673,10 +673,14 @@ is how a desktop starts empty. Its contents are the shell's own format: the
 compositor stores and returns the blob without
 interpreting it, because the layout model belongs to the shell and the
 compositor should not gain an opinion about workspaces just to store them. It
-does insist the blob be a complete JSON object, which is the one thing every
-version of the format has in common: an empty or truncated document is not a
-layout, and a save carrying one is refused with the previous layout kept,
-rather than writing over the last good arrangement.
+does insist the blob be a complete JSON object carrying a top-level `version`
+of `1` — the header every version of the format has in common, and the one
+thing a page that never built a layout cannot fake. `workspaces` and everything
+under it is neither required nor read here; a blob whose workspace tree the
+shell will not restore is refused by the shell when it reads the file back. An
+empty, truncated, header-less or wrong-version document is not a layout, and a
+save carrying one is refused with the previous layout kept, rather than writing
+over the last good arrangement.
 
 Restoring only happens into an empty session — restoring over windows that are
 already open would move them somewhere they were never asked to be — and the
