@@ -3,7 +3,7 @@
 // Tablet tool and touchscreen event handlers, absolute coordinate mapping,
 // and touch/tip focus routing.
 
-use smithay::backend::input::{InputBackend, InputTime};
+use smithay::backend::input::{ButtonState, InputBackend, InputTime};
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait as _};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER};
@@ -130,19 +130,30 @@ impl ViewportState {
         let time = event.time();
         match event.tip_state() {
             smithay::backend::input::TabletToolTipState::Down => {
-                tool.down(
-                    self,
-                    &smithay::input::tablet::tool::DownEvent { serial, time },
-                );
-                // The tip landing is the click; the keyboard comes
-                // with it, by the same route a finger's does.
-                let at = self
-                    .seat
-                    .get_pointer()
-                    .map(|pointer| pointer.current_location());
-                if let Some(at) = at {
-                    let under = self.surface_under(at);
-                    self.focus_touch_target(under.as_ref(), at, serial);
+                // The tip landing is a click, and nothing is clicked behind a
+                // lock screen. A pointer button is aimed again by
+                // `surface_under`, which answers with the lock surface and
+                // nothing else; a tool's tip goes to the focus the tool last
+                // reported, which is a window the lock screen now covers, and
+                // nothing here can re-aim it. Dropped rather than handed to
+                // the wrong client. A lift still goes through: it ends a tip
+                // that landed before the lock, and swallowing it would leave
+                // the client believing the pen is still down.
+                if !self.locked {
+                    tool.down(
+                        self,
+                        &smithay::input::tablet::tool::DownEvent { serial, time },
+                    );
+                    // The tip landing is the click; the keyboard comes
+                    // with it, by the same route a finger's does.
+                    let at = self
+                        .seat
+                        .get_pointer()
+                        .map(|pointer| pointer.current_location());
+                    if let Some(at) = at {
+                        let under = self.surface_under(at);
+                        self.focus_touch_target(under.as_ref(), at, serial);
+                    }
                 }
             }
             smithay::backend::input::TabletToolTipState::Up => tool.up(
@@ -165,15 +176,23 @@ impl ViewportState {
             return;
         };
         let time = event.time();
-        tool.button(
-            self,
-            &smithay::input::tablet::tool::ButtonEvent {
-                serial: SERIAL_COUNTER.next_serial(),
-                button: event.button(),
-                state: event.button_state(),
-                time,
-            },
-        );
+        // A button on the pen is a click, and it goes to the tool's last
+        // reported focus like the tip does — a window a lock screen now
+        // covers, with nothing here able to re-aim it. A press is dropped
+        // behind a lock; a release still goes through, because swallowing it
+        // would leave the client believing a button pressed before the lock
+        // is still down.
+        if !(self.locked && event.button_state() == ButtonState::Pressed) {
+            tool.button(
+                self,
+                &smithay::input::tablet::tool::ButtonEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    button: event.button(),
+                    state: event.button_state(),
+                    time,
+                },
+            );
+        }
         tool.frame(self, time);
     }
 
@@ -344,12 +363,43 @@ impl ViewportState {
     /// happen next, because from the window's side there is no difference:
     /// input arrived, and it is the one it went to. One opinion, then, not
     /// three that can drift.
+    ///
+    /// The opinion is the press path's (`on_pointer_button`), not a second
+    /// one. A finger is a click with no cursor, so every rule a click is held
+    /// to applies: a layer surface takes the keyboard only when it declared
+    /// `OnDemand` or `Exclusive`, and a tap on one that declared `None` — a
+    /// wallpaper, a passive decoration — leaves the keyboard where it is;
+    /// the same table is [`click_focus_target`]. An X11 override-redirect
+    /// window is in the `Space` but is no view: a menu asks for the keys and
+    /// takes them, a tooltip asks for nothing and gets nothing
+    /// ([`crate::keyboard_focus::X11Keyboard`], through
+    /// `KeyboardFocus::for_popup`). With none of those under it, the tap
+    /// landed on the shell page, and that is what takes the keyboard.
+    ///
+    /// Nothing takes the keyboard behind a lock screen, exactly as the click
+    /// path's focus block is behind `!self.locked`. The lock surface is
+    /// focused when the lock goes up (`focus_lock_shell`) and again when a
+    /// shell under one restarts, so a tap while locked has nothing to resolve
+    /// — and resolving one is harmful: `surface_under` answers a locked,
+    /// shell-owned session with the shell's whole buffer, so every tap would
+    /// re-focus the page and tell the desk no view holds the keyboard.
     pub(super) fn focus_touch_target(
         &mut self,
         under: Option<&(WlSurface, Point<f64, Logical>)>,
         at: Point<f64, Logical>,
         serial: Serial,
     ) {
+        // Nothing takes the keyboard behind a lock screen, exactly as the click
+        // path's focus block is behind `!self.locked`. The lock surface is
+        // focused when the lock goes up (`focus_lock_shell`) and again when a
+        // shell under one restarts, so a tap while locked has nothing to
+        // resolve — and resolving one is harmful: `surface_under` answers a
+        // locked, shell-owned session with the shell's whole buffer, so every
+        // tap would re-focus the page and tell the desk no view holds the
+        // keyboard.
+        if self.locked {
+            return;
+        }
         // A press on one of the shell's own keep-focus overlays — the
         // on-screen keyboard — leaves the keyboard where it is. Its keys are
         // typed into whatever holds the keyboard now (`osk.key` reaches the
@@ -365,6 +415,51 @@ impl ViewportState {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        // The surface a role is announced on. A popup's parent, so an xdg
+        // popup focuses the window it belongs to — and a menu hanging off a
+        // bar is decided by the bar's own declaration, which is how the click
+        // path's `layer_hit_at` reads it too.
+        let owner = crate::handlers::compositor::owning_root_surface(surface);
+
+        // A layer surface only takes the keyboard if it asked for it. Left
+        // ungated, a tap on a wallpaper client or a passive decoration stole
+        // the keyboard from whatever was being typed into.
+        if let Some(interactivity) = self.layer_interactivity_of(&owner) {
+            use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+
+            if !matches!(
+                interactivity,
+                KeyboardInteractivity::OnDemand | KeyboardInteractivity::Exclusive
+            ) {
+                return;
+            }
+            self.activate_view(NO_VIEW);
+            keyboard.set_focus(self, Some(owner.into()), serial);
+            if self.focused != NO_VIEW {
+                self.notify_focus(NO_VIEW);
+            }
+            // A launcher that takes the keyboard is the desk being used, and
+            // a window's pointer capture belongs to the window that had it.
+            // Left alone, the capture keeps the cursor hidden and every tap
+            // aimed at a window behind the launcher — which is why
+            // `focus_layer_if_exclusive` and the click path release it here
+            // too.
+            self.release_any_capture();
+            return;
+        }
+
+        // An X11 override-redirect window is in the `Space` but is no view, so
+        // the view lookup below cannot name it — and focusing it as a bare
+        // Wayland surface skips the X server entirely and gave a tooltip the
+        // keyboard it never asked for. `for_popup` is the answer the click
+        // path gives: a menu takes the keys, a tooltip gets nothing.
+        if let Some(window) = self.override_redirect_window_of(&owner) {
+            if let Some(focus) = crate::keyboard_focus::KeyboardFocus::for_popup(&window) {
+                keyboard.set_focus(self, Some(focus), serial);
+            }
+            return;
+        }
+
         // Through the view rather than the surface, as the click path does:
         // an X11 window focused as a bare surface gets `wl_keyboard.enter`
         // and no `SetInputFocus`, so the X server stays at `PointerRoot` and
@@ -379,11 +474,10 @@ impl ViewportState {
         // `notify_focus` activates the view and tells the shell; called
         // unconditionally so a repeated tap on the already-focused window
         // still re-sends through `activate_view` as the click path can.
-        let owning_root = crate::handlers::compositor::owning_root_surface(surface);
         let root = crate::handlers::compositor::root_surface(surface);
         let view = self
             .views
-            .find_by_surface(&owning_root)
+            .find_by_surface(&owner)
             .or_else(|| self.views.find_by_surface(&root));
         let focus = view
             .and_then(|view| crate::keyboard_focus::KeyboardFocus::for_window(&view.window))
@@ -395,6 +489,43 @@ impl ViewportState {
         }
         keyboard.set_focus(self, Some(focus), serial);
         self.notify_focus(id);
+    }
+
+    /// The declared `KeyboardInteractivity` of the layer surface rooted at
+    /// `surface`, or `None` when `surface` is not a layer surface.
+    ///
+    /// Matched by surface rather than by position: the surface a touch landed
+    /// on may be a popup hanging off a bar, and the bar is what declared how
+    /// much of the keyboard it wants.
+    fn layer_interactivity_of(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<smithay::wayland::shell::wlr_layer::KeyboardInteractivity> {
+        self.space.outputs().find_map(|output| {
+            smithay::desktop::layer_map_for_output(output)
+                .layers()
+                .find(|layer| layer.wl_surface() == surface)
+                .map(|layer| layer.cached_state().keyboard_interactivity)
+        })
+    }
+
+    /// The X11 override-redirect window that draws through `surface`, if any.
+    ///
+    /// Such a window sits in the `Space` but is no view — the shell never laid
+    /// it out and no view id names it — so it is not reachable through
+    /// `Views`. It is the one kind whose claim to the keyboard is a question
+    /// ([`crate::keyboard_focus::X11Keyboard`]), which is why the caller needs
+    /// to find it rather than treat it as the shell.
+    fn override_redirect_window_of(&self, surface: &WlSurface) -> Option<smithay::desktop::Window> {
+        self.space
+            .elements()
+            .find(|window| {
+                window
+                    .x11_surface()
+                    .and_then(|x11| x11.wl_surface())
+                    .is_some_and(|wl| &wl == surface)
+            })
+            .cloned()
     }
 }
 
@@ -518,5 +649,224 @@ mod tests {
         let nan_point = tablet_to_layout(two_outputs(), f64::NAN, f64::INFINITY);
         assert!(nan_point.x.is_finite() && nan_point.y.is_finite());
         assert_eq!(nan_point, Point::new(0.0, 1080.0));
+    }
+
+    /// What a tap does to the keyboard, driven against a real desk.
+    ///
+    /// The rules are pure decisions, but which surface a tap lands on is not:
+    /// the hit test walks the layer maps, the window stack and the shell in
+    /// one order, and a test of a copy of that order would only be testing
+    /// its own copy.
+    mod touch_focus {
+        use super::*;
+        use crate::handlers::test_client::{make_shm_buffer, Harness};
+        use crate::views::NO_VIEW;
+        use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer as ClientLayer;
+        use wayland_protocols_wlr::layer_shell::v1::client::{
+            zwlr_layer_surface_v1,
+            zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
+        };
+
+        /// A 300x40 panel against the top-left corner, with the keyboard
+        /// declaration it was handed, answering the compositor's surface.
+        fn map_panel(
+            h: &mut Harness,
+            namespace: &str,
+            interactivity: KeyboardInteractivity,
+        ) -> WlSurface {
+            let qh = h.queue.handle();
+            let compositor = h.client.compositor.clone().expect("compositor");
+            let layer_shell = h.client.layer_shell.clone().expect("layer shell");
+            let shm = h.client.shm.clone().expect("shm");
+
+            let surface = compositor.create_surface(&qh, ());
+            let layer = layer_shell.get_layer_surface(
+                &surface,
+                None,
+                ClientLayer::Top,
+                namespace.to_owned(),
+                &qh,
+                (),
+            );
+            layer.set_anchor(Anchor::Top | Anchor::Left);
+            layer.set_size(300, 40);
+            layer.set_keyboard_interactivity(interactivity);
+            surface.commit();
+            h.pump();
+
+            let serial = h
+                .client
+                .layer_configure_serials
+                .pop()
+                .expect("initial layer configure");
+            let (width, height) = h.client.layer_sizes.pop().expect("configured layer size");
+            layer.ack_configure(serial);
+            let buffer = make_shm_buffer(
+                &shm,
+                &qh,
+                width.max(1) as i32,
+                height.max(1) as i32,
+                namespace,
+            );
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            h.pump();
+
+            smithay::desktop::layer_map_for_output(&h._output)
+                .layers()
+                .find(|layer| layer.namespace() == namespace)
+                .expect("mapped layer")
+                .wl_surface()
+                .clone()
+        }
+
+        /// Put a mapped window at `x`, top-aligned.
+        fn place(h: &mut Harness, id: u32, x: i32) {
+            h.state.handle_request(viewport_ipc::Request::ViewLayout(
+                viewport_ipc::request::ViewLayout {
+                    id,
+                    box_: viewport_ipc::geometry::PartialBox {
+                        x: Some(x),
+                        y: Some(0),
+                        width: Some(400),
+                        height: Some(300),
+                    },
+                    scale: None,
+                    clip: None,
+                    frame: None,
+                    floating: false,
+                    square: false,
+                },
+            ));
+            h.pump();
+        }
+
+        /// A window mapped at `x` and holding the keyboard.
+        fn focused_window(h: &mut Harness, tag: &str, x: i32) -> u32 {
+            let (id, ..) = h.create_and_map(400, 300, tag);
+            h.pump();
+            // Placed, or the window is mapped but not in the `Space` and a hit
+            // test finds nothing where it is drawn.
+            place(h, id, x);
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id });
+            h.pump();
+            assert_eq!(
+                h.state.focused, id,
+                "the window has to hold the keyboard first"
+            );
+            id
+        }
+
+        /// The view the seat's keyboard focus resolves to, when it resolves to
+        /// one at all.
+        fn held_view(h: &Harness) -> Option<u32> {
+            let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+            keyboard
+                .current_focus()
+                .and_then(|focus| h.state.views.find_by_surface(focus.surface()))
+                .map(|view| view.id)
+        }
+
+        #[test]
+        fn a_tap_on_a_passive_panel_leaves_the_keyboard_where_it_is() {
+            let mut h = Harness::new("touch-passive");
+            let id = focused_window(&mut h, "touch-passive", 0);
+
+            // A wallpaper-shaped client over the window: a layer surface that
+            // declared it wants no part of the keyboard.
+            let panel = map_panel(
+                &mut h,
+                "passive",
+                zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            );
+            let at = Point::from((100.0, 15.0));
+            let under = h.state.surface_under(at);
+            assert!(
+                under.as_ref().is_some_and(|(surface, _)| surface == &panel),
+                "the hit test has to find the passive panel for this to test the rule"
+            );
+
+            h.state
+                .focus_touch_target(under.as_ref(), at, SERIAL_COUNTER.next_serial());
+
+            assert_eq!(
+                h.state.focused, id,
+                "a tap on a KeyboardInteractivity::None panel took the keyboard"
+            );
+            assert_eq!(
+                held_view(&h),
+                Some(id),
+                "the keyboard moved off the window behind the panel"
+            );
+        }
+
+        #[test]
+        fn a_tap_on_an_interactive_panel_takes_the_keyboard() {
+            let mut h = Harness::new("touch-launcher");
+            focused_window(&mut h, "touch-launcher", 0);
+
+            let panel = map_panel(
+                &mut h,
+                "launcher",
+                zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
+            );
+            let at = Point::from((100.0, 15.0));
+            let under = h.state.surface_under(at);
+            assert!(under.as_ref().is_some_and(|(surface, _)| surface == &panel));
+
+            h.state
+                .focus_touch_target(under.as_ref(), at, SERIAL_COUNTER.next_serial());
+
+            assert_eq!(
+                h.state.focused, NO_VIEW,
+                "a panel holding the keyboard is no view focused"
+            );
+            let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+            let held = keyboard
+                .current_focus()
+                .map(|focus| focus.surface().clone());
+            assert_eq!(
+                held,
+                Some(panel),
+                "an OnDemand panel asked for the keyboard on a tap"
+            );
+        }
+
+        #[test]
+        fn a_tap_does_not_move_the_keyboard_behind_a_lock_screen() {
+            let mut h = Harness::new("touch-locked");
+            let held = focused_window(&mut h, "touch-locked", 0);
+            // A second window to tap on. If a locked tap resolved at all it
+            // would land here, so the keys moving is the visible half of the
+            // bug rather than a focus that happened to be the same one.
+            let (other, ..) = h.create_and_map(400, 300, "touch-locked-other");
+            h.pump();
+            place(&mut h, other, 400);
+
+            let at = Point::from((600.0, 150.0));
+            let under = h.state.surface_under(at).expect("window under the tap");
+            assert_ne!(
+                h.state.focused, other,
+                "the tapped window must not be the focused one for this to test the lock"
+            );
+
+            // What the tap would focus while unlocked. Behind a lock it is not
+            // looked at at all: the lock surface is where the keyboard already
+            // is, and a window under the lock screen is not a focus target.
+            h.state.locked = true;
+            h.state
+                .focus_touch_target(Some(&under), at, SERIAL_COUNTER.next_serial());
+
+            assert_eq!(
+                h.state.focused, held,
+                "a tap behind a lock screen moved the keyboard"
+            );
+            assert_eq!(
+                held_view(&h),
+                Some(held),
+                "the keyboard left the window behind the lock screen"
+            );
+        }
     }
 }
