@@ -95,61 +95,28 @@ impl XwmHandler for ViewportState {
     /// XWayland `Error` event is startup-only), so this is the one place the
     /// seat's X-owned offers can be cleared — left standing, they advertise
     /// mime types nobody can answer and swallow pastes into a dead
-    /// connection. The dead window manager and display number go with them:
+    /// connection, EOF for the rest of the session or until something else
+    /// is copied. Both selections the X side could hold are cleared, but
+    /// only where the X side still owns them (`x11_may_retract`): clearing
+    /// a History offer the user picked just before the crash would take
+    /// away a clipboard the bridge's death has nothing to do with. The
+    /// recorded offer for a cleared selection goes too, for the same reason
+    /// `cleared_selection` records `None`: a restarted Xwayland must not be
+    /// told, through `announce_selection_to_xwayland`, about offers whose
+    /// owner is gone — and a History offer still standing keeps its record
+    /// for the same reason. When the clipboard offer is the one cleared,
+    /// its paste mark ends with it (`offer_ended`); a standing History
+    /// offer keeps its mark. There is nobody to announce to here, so unlike
+    /// `retract_clipboard`'s retraction this does not call
+    /// `new_selection(None)` on the dying bridge — clearing the seat and
+    /// the record is the whole withdrawal.
+    ///
+    /// The dead window manager and display number go with them:
     /// `self.xwm` would otherwise keep answering `Some` for calls that can
     /// only fail, and `child_display_env` would keep handing children a
     /// DISPLAY that points at nothing. A restarted Xwayland re-announces
     /// through `announce_selection_to_xwayland` as usual, and clips nothing
     /// it cannot serve.
-    fn disconnected(&mut self, _xwm: XwmId) {
-        use smithay::wayland::selection::data_device::{
-            clear_data_device_selection, current_data_device_selection_userdata,
-        };
-        use smithay::wayland::selection::primary_selection::{
-            clear_primary_selection, current_primary_selection_userdata,
-        };
-
-        let dh = self.display_handle.clone();
-        let holder = crate::clipboard::Holder::of(
-            current_data_device_selection_userdata(&self.seat).as_deref(),
-        );
-        if super::selection::x11_may_retract(holder) {
-            clear_data_device_selection(&dh, &self.seat);
-        }
-        let holder =
-            crate::clipboard::Holder::of(current_primary_selection_userdata(&self.seat).as_deref());
-        if super::selection::x11_may_retract(holder) {
-            clear_primary_selection(&dh, &self.seat);
-        }
-        self.clipboard.offer_ended();
-        self.selection_offers
-            .record(SelectionTarget::Clipboard, None);
-        self.selection_offers.record(SelectionTarget::Primary, None);
-        self.xwm = None;
-        self.xdisplay = None;
-    }
-
-    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {
-        // Nothing yet. As with xdg-shell, a window with no buffer has no title
-        // and no size worth telling the shell about.
-    }
-
-    /// The window manager has lost its connection to the X server.
-    ///
-    /// The selections it was the bridge for have to go with it. Left standing,
-    /// the seat keeps advertising the X client's offer and every Wayland
-    /// paste goes to `XwmHandler::send_selection` on a window manager that
-    /// cannot answer — EOF for the rest of the session, or until something
-    /// else is copied. So both selections the X side could hold are cleared,
-    /// but only where the X side still owns them (`x11_may_retract`): clearing
-    /// a History offer the user picked just before the crash would take away
-    /// a clipboard the bridge's death has nothing to do with. The recorded
-    /// offers go too, for the same reason `cleared_selection` records `None`:
-    /// a restarted Xwayland must not be told, through
-    /// `announce_selection_to_xwayland`, about offers whose owner is gone.
-    /// There is nobody to announce to here, so unlike `retract_clipboard`'s
-    /// retraction this does not call `new_selection(None)` on the dying
-    /// bridge — clearing the seat and the record is the whole withdrawal.
     fn disconnected(&mut self, _xwm: XwmId) {
         use smithay::wayland::selection::data_device::{
             clear_data_device_selection, current_data_device_selection_userdata,
@@ -165,6 +132,7 @@ impl XwmHandler for ViewportState {
             );
             if super::selection::x11_may_retract(holder) {
                 clear_data_device_selection(&dh, &self.seat);
+                self.clipboard.offer_ended();
                 self.selection_offers
                     .record(SelectionTarget::Clipboard, None);
             }
@@ -178,6 +146,13 @@ impl XwmHandler for ViewportState {
                 self.selection_offers.record(SelectionTarget::Primary, None);
             }
         }
+        self.xwm = None;
+        self.xdisplay = None;
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {
+        // Nothing yet. As with xdg-shell, a window with no buffer has no title
+        // and no size worth telling the shell about.
     }
 
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
