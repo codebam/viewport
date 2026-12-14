@@ -986,9 +986,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             if let Some(action) = action.as_deref() {
                 state.notifications.invoke_action(id, action);
             }
-            state
-                .notifications
-                .closed(id, crate::notification::CloseReason::Dismissed);
+            state.notification_ended(id, crate::notification::CloseReason::Dismissed);
             // Acted on is finished with. A message whose button has been
             // pressed — a mail opened, an update started — is not something
             // to go back to later, which is what the centre is for.
@@ -1001,14 +999,10 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             }
         }
         Request::NotificationDismiss { id } => {
-            state
-                .notifications
-                .closed(id, crate::notification::CloseReason::Dismissed);
+            state.notification_ended(id, crate::notification::CloseReason::Dismissed);
         }
         Request::NotificationExpire { id } => {
-            state
-                .notifications
-                .closed(id, crate::notification::CloseReason::Expired);
+            state.notification_ended(id, crate::notification::CloseReason::Expired);
         }
 
         // The centre. Kept by the compositor rather than by the page, because

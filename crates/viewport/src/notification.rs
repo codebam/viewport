@@ -149,12 +149,45 @@ impl Default for Notifications {
     }
 }
 
+/// How long any single call on the notification connection may run.
+///
+/// zbus's default is no bound at all, so a bus daemon that stopped answering
+/// left the calling thread waiting for an answer that never came. This is the
+/// bound every other worker's connection sets (see `crate::dbus`), and it is
+/// what eventually collects a thread [`SIGNAL_TIMEOUT`] walked away from.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long the event loop waits for the bus to take one signal.
+///
+/// A signal is written, not answered — an honest session bus takes it in
+/// microseconds — so this only bounds how long a wedged one may hold the
+/// compositor's own thread. Both signals go out from the event loop
+/// (`ViewportState`'s request handling), where a stall is a dropped frame.
+const SIGNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long startup waits for the bus before giving up on notifications.
+///
+/// Connecting, serving the interface and claiming the name are round trips to
+/// the daemon, and [`Notifications::start`] is called on the compositor's own
+/// thread on its way into the event loop: a daemon that cannot answer in this
+/// long costs the session its notifications, not its desktop.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Notifications {
     /// Claim the bus name and start serving.
     ///
     /// A failure here is not fatal: a session with no D-Bus, or one where mako
     /// already holds the name, still has a working compositor — it just has no
     /// notifications, which is what it had a moment ago anyway.
+    ///
+    /// The work happens on a thread of its own and this waits for it with a
+    /// stopwatch. Every step is a round trip to the bus daemon — connecting,
+    /// serving the interface, claiming the name — and this is called on the
+    /// compositor's own thread, on its way into the event loop: a daemon that
+    /// stopped answering would have kept the desk black until it recovered.
+    /// A run that loses the race gets no notifications; the thread it walked
+    /// away from drops the connection when its closure ends, which gives the
+    /// name back. See `crate::dbus_util::with_deadline`.
     pub fn start(
         &mut self,
         sender: smithay::reexports::calloop::channel::SyncSender<Message>,
@@ -163,39 +196,64 @@ impl Notifications {
     ) -> anyhow::Result<()> {
         let next = self.next.clone();
         let owners = self.owners.clone();
-        let server = Server {
-            sender,
-            next: next.clone(),
-            owners,
-            default_sound: self.default_sound.clone(),
-            retained: self.retained.clone(),
-            // A headless run, or one with no sound server, gets no sounds and
-            // every other part of a notification unchanged; see
-            // `sound::Player::for_run`.
-            player: crate::sound::Player::for_run(headless),
-        };
+        let default_sound = self.default_sound.clone();
+        let retained = self.retained.clone();
 
-        let connection = crate::dbus::sync::connection::Builder::session()
-            .serve_at("/org/freedesktop/Notifications", server)
-            .build_blocking()?;
+        let built = crate::dbus_util::with_deadline(
+            START_TIMEOUT,
+            "notifications-bus",
+            move || -> anyhow::Result<crate::dbus::sync::Connection> {
+                let server = Server {
+                    sender,
+                    next,
+                    owners,
+                    default_sound,
+                    retained,
+                    // A headless run, or one with no sound server, gets no
+                    // sounds and every other part of a notification unchanged;
+                    // see `sound::Player::for_run`.
+                    player: crate::sound::Player::for_run(headless),
+                };
 
-        // The name, asked for with flags of our own rather than the
-        // builder's `.name()`, which uses zbus's defaults. See
-        // `crate::dbus::name_flags`: the compositor queues for this name and
-        // never takes it, so a notification daemon somebody starts wins and
-        // the compositor gets it back when that daemon exits.
-        // Asked for at all only by the session's own compositor — see
-        // `crate::dbus::may_claim`, the rule this obeys like every other name.
-        if crate::dbus::may_claim(session_compositor) {
-            let reply =
-                connection.take_name("org.freedesktop.Notifications", crate::dbus::name_flags());
-            crate::dbus::log_name_reply("org.freedesktop.Notifications", reply);
-        } else {
-            crate::dbus::log_name_skipped("org.freedesktop.Notifications");
+                let connection = crate::dbus::sync::connection::Builder::session()
+                    .method_timeout(CALL_TIMEOUT)
+                    .serve_at("/org/freedesktop/Notifications", server)
+                    .build_blocking()?;
+
+                // The name, asked for with flags of our own rather than the
+                // builder's `.name()`, which uses zbus's defaults. See
+                // `crate::dbus::name_flags`: the compositor queues for this
+                // name and never takes it, so a notification daemon somebody
+                // starts wins and the compositor gets it back when that daemon
+                // exits.
+                // Asked for at all only by the session's own compositor — see
+                // `crate::dbus::may_claim`, the rule this obeys like every
+                // other name.
+                if crate::dbus::may_claim(session_compositor) {
+                    let reply = connection
+                        .take_name("org.freedesktop.Notifications", crate::dbus::name_flags());
+                    crate::dbus::log_name_reply("org.freedesktop.Notifications", reply);
+                } else {
+                    crate::dbus::log_name_skipped("org.freedesktop.Notifications");
+                }
+
+                Ok(connection)
+            },
+        );
+
+        match built {
+            Some(Ok(connection)) => {
+                self.outbound = Some(connection);
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            // The stopwatch expired. The session gets on without
+            // notifications rather than waiting for a bus that is not
+            // answering.
+            None => Err(anyhow::anyhow!(
+                "the session bus did not answer within {START_TIMEOUT:?}"
+            )),
         }
-
-        self.outbound = Some(connection);
-        Ok(())
     }
 
     /// The owner map, for the history to prune evictions from.
@@ -233,25 +291,27 @@ impl Notifications {
     /// broadcast to every connection would let any program on the bus learn
     /// which buttons somebody presses.
     pub fn invoke_action(&self, id: u32, action: &str) {
-        self.emit_to_owner(id, "ActionInvoked", &(id, action));
+        self.emit_to_owner(id, "ActionInvoked", (id, action.to_owned()));
     }
 
     /// Tell the sender its notification is gone, and why.
     ///
-    /// The owner row is deliberately *not* dropped here any more. This is the
-    /// popup half of the lifecycle — an expiry, a dismissal, an action taken —
-    /// and every one of those leaves the notification in the centre, which is
-    /// what the centre is for. Dropping the owner turned an id whose record
-    /// was still live into an unowned one: any process on the bus could then
-    /// close it, its `ActionInvoked` fell back to broadcasting to every
-    /// connection (the invariant `invoke_action`'s own comment states), and
-    /// the owner's `replaces_id` stopped resolving and stacked duplicates.
+    /// The owner row is deliberately *not* dropped here. This is the popup
+    /// half of the lifecycle — an expiry, a dismissal, an action taken — and
+    /// every one of those leaves the notification in the centre, which is what
+    /// the centre is for. Dropping the owner turned an id whose record was
+    /// still live into an unowned one: any process on the bus could then close
+    /// it, its `ActionInvoked` fell back to broadcasting to every connection
+    /// (the invariant `invoke_action`'s own comment states), and the owner's
+    /// `replaces_id` stopped resolving and stacked duplicates.
     ///
-    /// The rows leave when the record does — `History::forget`, `clear` and
-    /// the eviction in `trim` — plus the safety net in `notify` for ids that
-    /// never reached a history at all (a zero limit, or no map wired).
+    /// The rows leave when the id is finished everywhere: with the record, in
+    /// `History::forget`, `clear` and the eviction in `trim` — for ids whose
+    /// popup is already gone — and with the popup, in `History::popup_ended`,
+    /// for ids the centre no longer holds. For a shell that never draws what
+    /// it is sent, the safety net in `notify` catches the row.
     pub fn closed(&self, id: u32, reason: CloseReason) {
-        self.emit_to_owner(id, "NotificationClosed", &(id, reason as u32));
+        self.emit_to_owner(id, "NotificationClosed", (id, reason as u32));
     }
 
     /// Emit one of the interface's signals, addressed to the notification's
@@ -264,11 +324,11 @@ impl Notifications {
     /// learn which buttons somebody presses is exactly what that invariant
     /// forbids. Dropping is the fail-closed answer; the owner is the only
     /// connection that could have acted on it anyway.
-    fn emit_to_owner<T: serde::Serialize + zbus::DynamicType>(
+    fn emit_to_owner<T: serde::Serialize + zbus::DynamicType + Send + 'static>(
         &self,
         id: u32,
         signal: &str,
-        body: &T,
+        body: T,
     ) {
         let destination = crate::dbus_util::lock_unpoisoned(&self.owners)
             .get(&id)
@@ -277,26 +337,43 @@ impl Notifications {
             tracing::debug!("dropping {signal} for notification {id}: its owner is unknown");
             return;
         };
-        self.emit(Some(&destination), signal, body);
+        self.emit(Some(destination), signal, body);
     }
 
-    fn emit<T: serde::Serialize + zbus::DynamicType>(
+    fn emit<T: serde::Serialize + zbus::DynamicType + Send + 'static>(
         &self,
-        destination: Option<&str>,
+        destination: Option<String>,
         signal: &str,
-        body: &T,
+        body: T,
     ) {
         let Some(connection) = self.outbound.as_ref() else {
             return;
         };
-        if let Err(e) = connection.emit_blocking(
-            destination,
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            signal,
-            body,
-        ) {
-            tracing::warn!("could not emit {signal}: {e}");
+        // Handed to a thread with a stopwatch rather than emitted here. Both
+        // callers run on the compositor's own event loop, and a bus daemon
+        // that has stopped reading its socket would hold the frame until it
+        // started again. A signal is written rather than answered, so an
+        // honest bus never gets near the deadline; see
+        // `crate::dbus_util::with_deadline` for the thread's fate when a
+        // wedged one does.
+        let connection = connection.clone();
+        let signal_name = signal.to_owned();
+        let emitted =
+            crate::dbus_util::with_deadline(SIGNAL_TIMEOUT, "notification-signal", move || {
+                connection.emit_blocking(
+                    destination.as_deref(),
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    signal_name.as_str(),
+                    &body,
+                )
+            });
+        match emitted {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::warn!("could not emit {signal}: {e}"),
+            None => tracing::warn!(
+                "could not emit {signal}: the bus did not take it within {SIGNAL_TIMEOUT:?}"
+            ),
         }
     }
 }
@@ -353,7 +430,40 @@ fn resolve_id(
             "notification replaces_id {replaces_id} is not this sender's; allocating fresh"
         );
     }
-    next.fetch_add(1, Ordering::Relaxed)
+    // Zero is the protocol's "allocate me one", never an id of its own: a
+    // sender handed it back would be holding a handle that means "give me a
+    // fresh one". Nor is an id anybody still holds fresh. The counter is a
+    // `u32` and wraps past `u32::MAX`, and a fresh id that landed back on a
+    // live one would be two notifications under one handle — dismissing
+    // either closes the other, which is the failure the accounting above
+    // exists to prevent. The wrap skips both.
+    loop {
+        let id = next.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && !owners.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Put an id's owner row back the way it was before a refused delivery.
+///
+/// `recorded` is what [`Server::notify`] wrote into the map: `None` when the
+/// sender had no unique name to record, `Some(previous)` when it wrote a row —
+/// where `previous` is what was there before, which for a replacement is the
+/// same owner's earlier row and for a fresh id is nothing at all.
+fn restore_owner(owners: &Mutex<HashMap<u32, String>>, id: u32, recorded: Option<Option<String>>) {
+    let Some(previous) = recorded else {
+        return;
+    };
+    let mut owners = crate::dbus_util::lock_unpoisoned(owners);
+    match previous {
+        Some(previous) => {
+            owners.insert(id, previous);
+        }
+        None => {
+            owners.remove(&id);
+        }
+    }
 }
 
 /// Whether this caller may close this id.
@@ -416,13 +526,42 @@ impl Server {
             actions.truncate(MAX_ACTIONS * 2);
         }
 
-        // The id is resolved against the owner map as it is, recovering a
-        // poisoned lock (`lock_unpoisoned`) rather than trusting a
-        // `replaces_id` the map never vouched for: a poisoned mutex is a
-        // panic elsewhere, not a reason to hand the handle to a stranger.
-        let id = {
-            let owners = crate::dbus_util::lock_unpoisoned(&self.owners);
-            resolve_id(&self.next, &owners, replaces_id, sender.as_deref())
+        // The id is resolved against the owner map as it is, and the owner row
+        // recorded in the same critical section: a row written after this
+        // resolution could not be the row the resolution saw, and a row
+        // written after the delivery below would be one the compositor was
+        // already free to use the id without — see `notify`'s delivery
+        // comment.
+        //
+        // The lock is recovered when poisoned (`lock_unpoisoned`) rather than
+        // trusting a `replaces_id` the map never vouched for: a poisoned mutex
+        // is a panic elsewhere, not a reason to hand the handle to a stranger.
+        let (id, recorded) = {
+            let mut owners = crate::dbus_util::lock_unpoisoned(&self.owners);
+            let id = resolve_id(&self.next, &owners, replaces_id, sender.as_deref());
+            // An id with no known owner stays unowned rather than owned by an
+            // empty string: an unknown owner is one anybody may close, and
+            // that is what it always was. `recorded` is what this id's row was
+            // before — `None` for a fresh id — so a refused delivery can put
+            // the map back exactly as it found it.
+            let recorded = sender
+                .as_ref()
+                .map(|sender| owners.insert(id, sender.clone()));
+            // A safety net, not the working rule. The history drops an
+            // evicted entry's owner row (`History::trim`), every close path
+            // drops its own, and a popup that outlives its entry drops its row
+            // when it ends (`History::popup_ended`); this only catches rows
+            // whose id left the centre while its popup never reported an end —
+            // a shell that drew nothing, a zero-limit history, no owner map
+            // wired at all. Ids are monotonic, so the smallest are the oldest.
+            if owners.len() > MAX_OWNERS * 2 {
+                let mut ids: Vec<u32> = owners.keys().copied().collect();
+                ids.sort_unstable();
+                for old in ids.into_iter().take(owners.len() - MAX_OWNERS) {
+                    owners.remove(&old);
+                }
+            }
+            (id, recorded)
         };
 
         let notification = Notification {
@@ -437,35 +576,20 @@ impl Server {
             at: now(),
         };
 
-        // Delivery first, side effects after: the owner row and the sound
-        // are only worth recording for a notification the compositor
-        // actually took. On `Full`/`Disconnected` the sender is told it was
-        // refused, and nothing has been recorded or played for it to clean
-        // up — the history never records a refused entry, so an owner row
-        // taken here would leak until the `MAX_OWNERS` safety net reaped it.
+        // Delivered with the owner row already in place, and the row put back
+        // if the handoff is refused. The compositor is another thread: the
+        // moment `try_send` wakes it, it may draw the popup, have the user act
+        // on it, and emit `ActionInvoked`/`NotificationClosed` or drop the
+        // entry — every one of those consults this map. Recording the owner
+        // after the send left a window in which each of them saw the id
+        // unowned: the signals were dropped, and a `forget` that ran before
+        // the insert left a row behind for a record that no longer existed.
+        //
+        // A refused notification leaves nothing recorded: the history never
+        // records a refused entry, so a row taken here would leak until the
+        // `MAX_OWNERS` safety net reaped it.
         match self.sender.try_send(Message::Add(Box::new(notification))) {
             Ok(()) => {
-                // An id with no known owner stays unowned rather than owned
-                // by an empty string: an unknown owner is one anybody may
-                // close, and that is what it always was.
-                if let Some(sender) = &sender {
-                    let mut owners = crate::dbus_util::lock_unpoisoned(&self.owners);
-                    owners.insert(id, sender.clone());
-                    // A safety net, not the working rule. The history drops
-                    // an evicted entry's owner (`History::forget_owners`), and
-                    // every close path drops its own; this only catches that
-                    // when the history has no owner map wired or an id that
-                    // never entered it at all (a zero history limit). Ids are
-                    // monotonic, so the smallest are the oldest.
-                    if owners.len() > MAX_OWNERS * 2 {
-                        let mut ids: Vec<u32> = owners.keys().copied().collect();
-                        ids.sort_unstable();
-                        for old in ids.into_iter().take(owners.len() - MAX_OWNERS) {
-                            owners.remove(&old);
-                        }
-                    }
-                }
-
                 // Before the notification goes to the shell, not after: the
                 // shell is a web page being drawn and this is a queueing call
                 // that does not wait for playback, so putting it first is the
@@ -487,28 +611,34 @@ impl Server {
 
                 Ok(id)
             }
-            // The desktop is behind. Telling the sender is the specification's
-            // own answer for a notification that was not taken, and it is the
-            // only one that does not grow this process on a client's request.
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    "notification {id} refused: {MAX_PENDING_NOTIFICATIONS} are already \
-                     waiting for the desktop"
-                );
-                Err(zbus::fdo::Error::Failed(
-                    "too many notifications are waiting for the desktop".to_owned(),
-                ))
-            }
-            // The compositor side dropped the channel: the shell is gone or
-            // going. The sender is told, and the log says why a notification
-            // that was accepted never appeared.
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                tracing::error!(
-                    "notification {id} could not be delivered: the compositor side is gone"
-                );
-                Err(zbus::fdo::Error::Failed(
-                    "the notification could not be delivered to the compositor".to_owned(),
-                ))
+            Err(error) => {
+                restore_owner(&self.owners, id, recorded);
+                match error {
+                    // The desktop is behind. Telling the sender is the
+                    // specification's own answer for a notification that was
+                    // not taken, and it is the only one that does not grow
+                    // this process on a client's request.
+                    std::sync::mpsc::TrySendError::Full(_) => {
+                        tracing::warn!(
+                            "notification {id} refused: {MAX_PENDING_NOTIFICATIONS} are already \
+                             waiting for the desktop"
+                        );
+                        Err(zbus::fdo::Error::Failed(
+                            "too many notifications are waiting for the desktop".to_owned(),
+                        ))
+                    }
+                    // The compositor side dropped the channel: the shell is
+                    // gone or going. The sender is told, and the log says why
+                    // a notification that was accepted never appeared.
+                    std::sync::mpsc::TrySendError::Disconnected(_) => {
+                        tracing::error!(
+                            "notification {id} could not be delivered: the compositor side is gone"
+                        );
+                        Err(zbus::fdo::Error::Failed(
+                            "the notification could not be delivered to the compositor".to_owned(),
+                        ))
+                    }
+                }
             }
         }
     }
@@ -683,11 +813,28 @@ pub struct History {
     /// The service's owner map, once the event loop has wired it.
     ///
     /// An id leaves the centre when it is evicted, not only when the user
-    /// dismisses it — a shell that never draws, a persistent notification, a
+    /// forgets it — a shell that never draws, a persistent notification, a
     /// flood that pushes an old id out. The owner has no other signal for that
     /// case, so eviction is where the row goes with the entry; without it a
     /// sender that only ever sends grows the map for the session.
+    ///
+    /// But only once the popup is gone too. A flood can evict the record of a
+    /// notification that is still on screen — a critical one never expires,
+    /// and the shell draws it until the user dismisses it — and an id whose
+    /// popup is still up is still the sender's: its `ActionInvoked` and
+    /// `NotificationClosed` are addressed through this row, and a stranger's
+    /// `CloseNotification` is refused because of it. See [`Self::ended`].
     owners: Option<Arc<Mutex<HashMap<u32, String>>>>,
+    /// Ids whose popup is gone while the centre still holds their record.
+    ///
+    /// Exactly the ids in `entries` whose `notification.dismiss`/`expire`
+    /// (or an action, which finishes a notification outright) has been seen.
+    /// Their owner row has nothing left to serve but the centre record, so it
+    /// leaves with it. Every other id is either still on screen — the row
+    /// must survive eviction, see [`Self::owners`] — or gone from both, which
+    /// [`Self::popup_ended`] settles on the spot. Membership is kept a subset
+    /// of `entries`, so this is bounded by the history limit.
+    ended: std::collections::HashSet<u32>,
 }
 
 impl Default for History {
@@ -696,6 +843,7 @@ impl Default for History {
             entries: Vec::new(),
             limit: DEFAULT_HISTORY,
             owners: None,
+            ended: std::collections::HashSet::new(),
         }
     }
 }
@@ -727,7 +875,11 @@ impl History {
         self.owners = Some(owners);
     }
 
-    /// Drop the owners of entries that just left the history.
+    /// Drop the owners of ids that are finished.
+    ///
+    /// The map comes from the event loop that owns both halves; until it is
+    /// wired, nothing is dropped here and the count safety in `Server::notify`
+    /// bounds it instead.
     fn forget_owners(&self, ids: &[u32]) {
         let Some(owners) = self.owners.as_ref() else {
             return;
@@ -741,6 +893,26 @@ impl History {
         }
     }
 
+    /// Let go of ids that have just left the centre.
+    ///
+    /// An id whose popup has already gone is finished — neither the centre nor
+    /// the screen has anything left to route — so its owner row leaves with
+    /// it. An id whose popup is still up does not: the popup is the sender's
+    /// until it ends, and [`Self::popup_ended`] drops the row then. That is
+    /// the whole reason ownership is tracked separately from the entry, and
+    /// what a flood of notifications used to get wrong.
+    fn release(&mut self, ids: &[u32]) {
+        let mut finished: Vec<u32> = Vec::new();
+        for id in ids {
+            // `ended` holds only ids in `entries` (see the field), so an id
+            // that is not in it here is one whose popup is still live.
+            if self.ended.remove(id) {
+                finished.push(*id);
+            }
+        }
+        self.forget_owners(&finished);
+    }
+
     /// Record one, and say whether anything changed.
     ///
     /// A replacement — a sender reusing its own id for a progress bar, a chat
@@ -752,6 +924,10 @@ impl History {
             return false;
         }
         self.entries.retain(|kept| kept.id != notification.id);
+        // A popup that comes back — a replacement of an id that had already
+        // gone — is live again, so the row must not be released with the
+        // entry it replaces.
+        self.ended.remove(&notification.id);
         self.entries.insert(0, notification.clone());
         self.trim();
         true
@@ -760,22 +936,30 @@ impl History {
     /// Drop one, and say whether it was there.
     ///
     /// The owner row goes with the entry, the way an eviction's does in
-    /// `trim`. Leaving it made a notification the centre no longer holds keep
-    /// an owner the next `Notify` from the same sender would replace into a
-    /// live slot — and an owner of nothing is a row that only the safety net
-    /// in `notify` would ever have reaped.
+    /// `trim`, once the popup is gone — the same rule, for the same reason:
+    /// the centre no longer holds the id, so the only thing that could still
+    /// need the row is a popup still on screen, and there are none of those
+    /// once `popup_ended` has been seen. Leaving the row made a notification
+    /// the centre no longer holds keep an owner the next `Notify` from the
+    /// same sender would replace into a live slot — and an owner of nothing is
+    /// a row that only the safety net in `notify` would ever have reaped.
     pub fn forget(&mut self, id: u32) -> bool {
         let before = self.entries.len();
         self.entries.retain(|kept| kept.id != id);
         let gone = self.entries.len() != before;
-        // Always, not only when an entry was there: `forget` is also how a
-        // finished id's owner row is reaped when no entry ever reached the
-        // history behind it — a zero limit, or one already evicted. Leaving
-        // the row is how the map grows for the session, which is why the
-        // already-forgotten `forget` in the centre has
-        // `forget_owners(&[id])` unconditional rather than conditional on
-        // the entry having existed (see `forgetting_twice...` test).
-        self.forget_owners(&[id]);
+        if gone {
+            self.release(&[id]);
+        } else {
+            // No entry to have held the id's owner row: `forget` is also how a
+            // finished id's row is reaped when no entry ever reached the
+            // history behind it — a zero limit, or one already evicted.
+            // Leaving the row is how the map grows for the session, which is
+            // why the already-forgotten `forget` in the centre reaps
+            // unconditionally rather than only when an entry existed (see
+            // `forgetting_twice...` test).
+            self.forget_owners(&[id]);
+            self.ended.remove(&id);
+        }
         gone
     }
 
@@ -785,9 +969,29 @@ impl History {
         if had {
             let ids: Vec<u32> = self.entries.iter().map(|kept| kept.id).collect();
             self.entries.clear();
-            self.forget_owners(&ids);
+            self.release(&ids);
         }
         had
+    }
+
+    /// Note that an id's popup is gone — dismissed, expired, or acted on.
+    ///
+    /// Called once per popup, after the sender has been told (`closed`), and
+    /// it is the other half of eviction's rule: an id whose record is still in
+    /// the centre keeps its owner row (the centre is the record of it, and
+    /// that is what `replaces_id` and the close refusal serve), and one that
+    /// is not finished anywhere — the flood that pushed it out of the centre
+    /// was the last place it lived — loses the row here, where it used to leak
+    /// until the `MAX_OWNERS` net. An id whose entry is still in the centre is
+    /// remembered as ended, so that `forget`, `clear` or a later eviction can
+    /// release its row at last.
+    pub fn popup_ended(&mut self, id: u32) {
+        if self.entries.iter().any(|kept| kept.id == id) {
+            self.ended.insert(id);
+            return;
+        }
+        // Nothing left anywhere: no popup and no record.
+        self.forget_owners(&[id]);
     }
 
     fn trim(&mut self) {
@@ -806,11 +1010,24 @@ impl History {
             bytes -= notification_bytes(&oldest);
             evicted.push(oldest.id);
         }
-        self.forget_owners(&evicted);
+        self.release(&evicted);
     }
 }
 
 impl crate::state::ViewportState {
+    /// Tell a notification's sender its popup is gone, and why.
+    ///
+    /// The one call every popup end goes through, because the order of its two
+    /// halves is the point: `closed` addresses its signal *through* the owner
+    /// row, so the row must still be there when it runs, and the history may
+    /// only let go of it afterwards — see `History::popup_ended`, which keeps
+    /// the row while the centre holds the record and drops it once nothing
+    /// does.
+    pub fn notification_ended(&mut self, id: u32, reason: CloseReason) {
+        self.notifications.closed(id, reason);
+        self.notification_history.popup_ended(id);
+    }
+
     /// Send the centre what it is drawing.
     ///
     /// Pushed on every change rather than polled, which is what
@@ -960,6 +1177,9 @@ mod tests {
     /// An evicted entry is no longer tracked, so its owner row has to go
     /// with it; leaving it is how the map grows for a session that keeps
     /// sending and how a later broadcast goes to the whole bus.
+    ///
+    /// The popup has already gone here — a message that expired on its own,
+    /// which is the ordinary way an entry ages out of the centre.
     #[test]
     fn an_evicted_entry_takes_its_owner_with_it() {
         let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -969,13 +1189,78 @@ mod tests {
         let mut history = History::default();
         history.set_limit(2);
         history.share_owners(owners.clone());
-        history.record(&kept(1, "one"));
-        history.record(&kept(2, "two"));
-        history.record(&kept(3, "three"));
+        for id in 1..=3 {
+            history.record(&kept(id, "x"));
+            history.popup_ended(id);
+        }
 
         let owners = owners.lock().unwrap();
         assert!(!owners.contains_key(&1), "the evicted id's owner must go");
         assert!(owners.contains_key(&2) && owners.contains_key(&3));
+    }
+
+    /// The other half, and the bug a flood used to cause: an entry can leave
+    /// the centre while its popup is still on screen — a critical one never
+    /// expires, and the shell draws it until the user dismisses it — and the
+    /// id is still the sender's. Its `ActionInvoked`/`NotificationClosed` are
+    /// addressed through the owner row, and a stranger's close is refused
+    /// because of it, so the row has to outlive the record.
+    #[test]
+    fn an_evicted_entry_whose_popup_is_still_up_keeps_its_owner() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut history = History::default();
+        history.set_limit(2);
+        history.share_owners(owners.clone());
+        for id in 1..=3u32 {
+            owners.lock().unwrap().insert(id, format!(":1.{id}"));
+            history.record(&kept(id, "x"));
+        }
+
+        // Id 1 is out of the centre; its popup has not ended.
+        let owners_now = owners.lock().unwrap();
+        assert!(
+            owners_now.contains_key(&1),
+            "a popup still on screen keeps its owner row after eviction"
+        );
+        assert!(
+            !may_close(&owners_now, 1, Some(":1.99")),
+            "and a stranger still may not close it"
+        );
+        assert_eq!(
+            resolve_id(&AtomicU32::new(4), &owners_now, 1, Some(":1.1")),
+            1,
+            "its owner still replaces it in place"
+        );
+        drop(owners_now);
+
+        // The popup ends later. Now nothing holds the id any more — the
+        // record left the centre first — so the row goes with it.
+        history.popup_ended(1);
+        assert!(
+            !owners.lock().unwrap().contains_key(&1),
+            "the row leaves when the popup does, and not before"
+        );
+    }
+
+    /// A popup that ends while the centre still holds its record keeps the
+    /// row, and a later eviction releases it — the entry is what holds the
+    /// ownership while the id is displayed anywhere.
+    #[test]
+    fn a_popup_that_ends_before_its_entry_keeps_the_row_until_the_entry_goes() {
+        let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        owners.lock().unwrap().insert(1, ":1.2".to_owned());
+        owners.lock().unwrap().insert(2, ":1.3".to_owned());
+        let mut history = History::default();
+        history.set_limit(1);
+        history.share_owners(owners.clone());
+        for id in 1..=2u32 {
+            history.record(&kept(id, "x"));
+            history.popup_ended(id);
+        }
+        // The limit of one evicted id 1 as id 2 arrived; id 2 is still in the
+        // centre, and its row stays.
+        assert!(owners.lock().unwrap().contains_key(&2));
+        assert!(!owners.lock().unwrap().contains_key(&1));
     }
 
     #[test]
@@ -1014,6 +1299,8 @@ mod tests {
         history.share_owners(owners.clone());
         for id in 1..=3u32 {
             history.record(&kept(id, "x"));
+            // Every popup has expired; the records are what the centre holds.
+            history.popup_ended(id);
         }
         history.set_limit(1);
         let ids: Vec<u32> = history.entries().iter().map(|n| n.id).collect();
@@ -1085,19 +1372,24 @@ mod tests {
         assert_eq!(resolve_id(&next, &owners, 1, Some(":1.42")), 1);
     }
 
-    /// And the other end: a notification taken out of the centre takes its
-    /// owner row with it. `forget` and `clear` used to leave the rows, which
-    /// the eviction path (`trim`) pruned but these two did not.
+    /// And the other end: a notification that is finished and out of the
+    /// centre takes its owner row with it. `forget` and `clear` used to leave
+    /// the rows, which the eviction path (`trim`) pruned but these two did
+    /// not — and, now, only for ids that are finished: whose popup has ended
+    /// as well (see `an_evicted_entry_whose_popup_is_still_up_keeps_its_owner`
+    /// for the other side of that rule).
     #[test]
-    fn a_notification_taken_out_of_the_centre_takes_its_owner_with_it() {
+    fn a_finished_notification_taken_out_of_the_centre_takes_its_owner_with_it() {
         let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
         owners.lock().unwrap().insert(1, ":1.2".to_owned());
         owners.lock().unwrap().insert(2, ":1.3".to_owned());
 
         let mut history = History::default();
         history.share_owners(owners.clone());
-        history.record(&kept(1, "one"));
-        history.record(&kept(2, "two"));
+        for id in 1..=2u32 {
+            history.record(&kept(id, "x"));
+            history.popup_ended(id);
+        }
 
         assert!(history.forget(1));
         assert!(
@@ -1126,6 +1418,7 @@ mod tests {
         for id in 1..=total {
             owners.lock().unwrap().insert(id, format!(":1.{id}"));
             history.record(&kept(id, "x"));
+            history.popup_ended(id);
         }
         assert_eq!(history.entries().len(), MAX_HISTORY_ENTRIES);
         let owners = owners.lock().unwrap();
@@ -1148,6 +1441,7 @@ mod tests {
             let mut notification = kept(id, "x");
             notification.body = "y".repeat(MAX_BODY);
             assert!(history.record(&notification));
+            history.popup_ended(id);
         }
         assert_eq!(
             history.entries().first().map(|n| n.id),
@@ -1161,8 +1455,11 @@ mod tests {
         assert!(owners.contains_key(&200), "the newest owner stays");
     }
 
-    /// Turning the centre off takes every owner it held with it, not only
-    /// the entries: a zero limit is still a history of nothing.
+    /// Turning the centre off takes every owner it held with it — once the
+    /// popups have gone, which is the rule everywhere else. A popup still on
+    /// screen is still the sender's, even though the centre keeps no record
+    /// of it, so the row is released when the popup ends rather than when the
+    /// limit is lowered.
     #[test]
     fn a_zero_limit_takes_every_owner_it_held_with_it() {
         let owners: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1176,7 +1473,15 @@ mod tests {
         }
         history.set_limit(0);
         assert!(history.entries().is_empty());
-        assert!(owners.lock().unwrap().is_empty(), "no entry, no owner row");
+        assert_eq!(
+            owners.lock().unwrap().len(),
+            3,
+            "the popups are still on screen, so their ids are still theirs"
+        );
+        for id in 1..=3u32 {
+            history.popup_ended(id);
+        }
+        assert!(owners.lock().unwrap().is_empty(), "no popup, no row");
     }
 
     /// `forget` is idempotent, and it is also the "this id is finished"
@@ -1193,6 +1498,7 @@ mod tests {
         let mut history = History::default();
         history.share_owners(owners.clone());
         history.record(&kept(1, "one"));
+        history.popup_ended(1);
         assert!(history.forget(1));
         assert!(!history.forget(1), "twice is not an error");
         assert!(!history.forget(999), "an id nobody holds");
@@ -1205,11 +1511,11 @@ mod tests {
         );
     }
 
-    /// After eviction an id routes nothing: with its owner row gone,
-    /// `invoke_action`/`closed` drop the signal instead of broadcasting
-    /// it, its old owner's `replaces_id` is a fresh allocation rather than
-    /// a resurrection of the evicted slot, and it is closable by anyone
-    /// again — while an id still in the centre keeps all three.
+    /// After eviction an id whose popup has gone routes nothing: with its
+    /// owner row gone, `invoke_action`/`closed` drop the signal instead of
+    /// broadcasting it, its old owner's `replaces_id` is a fresh allocation
+    /// rather than a resurrection of the evicted slot, and it is closable by
+    /// anyone again — while an id still in the centre keeps all three.
     #[test]
     fn an_evicted_id_routes_nothing_and_replaces_nothing() {
         let notifications = Notifications::default();
@@ -1223,6 +1529,7 @@ mod tests {
                 .unwrap()
                 .insert(id, format!(":1.{id}"));
             history.record(&kept(id, "x"));
+            history.popup_ended(id);
         }
         let owners = notifications.owners.lock().unwrap();
         assert!(!owners.contains_key(&1), "the evicted id's owner row goes");
@@ -1285,6 +1592,7 @@ mod tests {
         let mut history = History::default();
         history.share_owners(owners.clone());
         history.record(&kept(1, "one"));
+        history.popup_ended(1);
         assert!(history.forget(1));
         assert!(
             !crate::dbus_util::lock_unpoisoned(&owners).contains_key(&1),
@@ -1293,9 +1601,9 @@ mod tests {
     }
 
     /// The order the close and action handlers take: tell the sender
-    /// first, forget after. `closed` does not take the owner row itself,
-    /// and `forget` does — reversed, the signal would find no owner and
-    /// be dropped instead of delivered.
+    /// first, then note the popup gone, then forget. `closed` does not take
+    /// the owner row itself, and `popup_ended`/`forget` do — reversed, the
+    /// signal would find no owner and be dropped instead of delivered.
     #[test]
     fn closed_reports_while_the_owner_is_still_there_then_forget_takes_it() {
         let notifications = Notifications::default();
@@ -1311,6 +1619,13 @@ mod tests {
         assert!(
             notifications.owners.lock().unwrap().contains_key(&1),
             "closing itself takes no owner row"
+        );
+        // The popup is gone, but the centre still holds the record: the row
+        // stays for that, and only the `forget` below lets it go.
+        history.popup_ended(1);
+        assert!(
+            notifications.owners.lock().unwrap().contains_key(&1),
+            "the popup ending alone takes no row while the centre holds it"
         );
         assert!(history.forget(1));
         assert!(
@@ -1450,6 +1765,102 @@ mod tests {
         );
     }
 
+    /// A refused notification leaves no owner row behind. The row goes in
+    /// before the delivery now, so the refusal has to put the map back: a row
+    /// left for an id the compositor never heard of is one only the
+    /// `MAX_OWNERS` safety net would ever reap.
+    #[test]
+    fn a_refused_notification_leaves_no_owner_row() {
+        let (server, _channel) = server_with_capacity(1);
+        assert_eq!(notify_as(&server, 0, Some(":1.2")), 1);
+        let refused = server.notify(
+            "test".to_owned(),
+            0,
+            String::new(),
+            "summary".to_owned(),
+            String::new(),
+            Vec::new(),
+            HashMap::new(),
+            -1,
+            header(Some(":1.3")),
+        );
+        assert!(refused.is_err(), "the second add has to be refused");
+        let owners = server.owners.lock().unwrap();
+        assert!(!owners.contains_key(&2), "the refused id owns nothing");
+        assert_eq!(
+            owners.get(&1).map(String::as_str),
+            Some(":1.2"),
+            "and the delivered one is untouched"
+        );
+    }
+
+    /// A refused replacement keeps the row the replacement was going to
+    /// overwrite: the id belongs to its owner either way, and the failed
+    /// `Notify` changed nothing about the notification already on screen.
+    #[test]
+    fn a_refused_replacement_keeps_the_owner_it_had() {
+        let (server, _channel) = server_with_capacity(1);
+        assert_eq!(notify_as(&server, 0, Some(":1.2")), 1);
+        // The queue is full, so this replacement never reaches the compositor.
+        let refused = server.notify(
+            "test".to_owned(),
+            1,
+            String::new(),
+            "updated".to_owned(),
+            String::new(),
+            Vec::new(),
+            HashMap::new(),
+            -1,
+            header(Some(":1.2")),
+        );
+        assert!(refused.is_err(), "the replacement has to be refused");
+        assert_eq!(
+            server.owners.lock().unwrap().get(&1).map(String::as_str),
+            Some(":1.2"),
+            "the owner of the id is exactly who it was before the refusal"
+        );
+    }
+
+    /// The owner row is in place before the compositor can see the
+    /// notification at all.
+    ///
+    /// This is the race the delivery order fixes: the compositor is another
+    /// thread, and it may draw the popup, have the user act on it, and emit
+    /// `ActionInvoked`/`NotificationClosed` the instant the message is in the
+    /// channel. Every one of those reads this map, so the row has to be there
+    /// first — it is, because the insert happens-before the send that the
+    /// receiver's `recv` synchronises with.
+    #[test]
+    fn the_owner_row_is_in_place_before_the_notification_is_delivered() {
+        let (server, channel) = server();
+        let owners = server.owners.clone();
+        let seen = std::thread::spawn(move || {
+            let mut seen: Vec<(u32, bool)> = Vec::new();
+            while let Ok(message) = channel.recv() {
+                let Message::Add(notification) = message else {
+                    continue;
+                };
+                let owned =
+                    crate::dbus_util::lock_unpoisoned(&owners).contains_key(&notification.id);
+                seen.push((notification.id, owned));
+                if seen.len() == 2 {
+                    break;
+                }
+            }
+            seen
+        });
+
+        assert_eq!(notify_as(&server, 0, Some(":1.2")), 1);
+        assert_eq!(notify_as(&server, 1, Some(":1.2")), 1);
+
+        let seen = seen.join().expect("the receiver thread");
+        assert_eq!(
+            seen,
+            vec![(1, true), (1, true)],
+            "each delivery arrived with its owner already recorded"
+        );
+    }
+
     #[test]
     fn a_replaced_notification_keeps_its_id() {
         let (server, _channel) = server();
@@ -1466,6 +1877,27 @@ mod tests {
         assert_eq!(notify(&server, 7), 7);
         let fresh = notify(&server, 0);
         assert!(fresh > 7, "the counter should be past 7, not at {fresh}");
+    }
+
+    /// The counter wraps, and the id after `u32::MAX` must be neither zero —
+    /// the protocol's "allocate me one", which a sender would read as no
+    /// handle at all — nor one that is still live, which would be two
+    /// notifications under one handle.
+    #[test]
+    fn a_wrapped_counter_skips_zero_and_every_id_still_held() {
+        let mut owners = HashMap::new();
+        owners.insert(1u32, ":1.1".to_owned());
+        let next = AtomicU32::new(u32::MAX);
+        assert_eq!(
+            resolve_id(&next, &owners, 0, None),
+            u32::MAX,
+            "the last id of the cycle is a real one"
+        );
+        assert_eq!(
+            resolve_id(&next, &owners, 0, None),
+            2,
+            "the wrap skipped zero and the live id 1"
+        );
     }
 
     #[test]
