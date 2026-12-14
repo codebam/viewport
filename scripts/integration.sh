@@ -140,6 +140,9 @@ fi
 # like a release build.
 run integration-runner "$root/tests/integration-runner.test.sh"
 run ipc-trust-release "$root/tests/ipc-trust-release.test.sh"
+# The name in VIRTUAL_MONITORS_NAME is a root-owned path under configfs, and a
+# failed `up` has to put back what it had made. Neither needs a compositor.
+run virtual-monitors "$root/tests/virtual-monitors.test.sh"
 
 run capture-tiling "$root/tests/capture.test.sh" \
 	"$VIEWPORT" "$work/paint-client" "$work/capture-client" tiling

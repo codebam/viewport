@@ -40,10 +40,93 @@ else
 fi
 
 DEVICE=${VIRTUAL_MONITORS_NAME:-bench}
+# The name is one path segment under configfs, and every operation below builds
+# a root-owned path out of it. A slash or a `..` would move that path out of the
+# vkms directory — `up` would mkdir and `down` would rmdir wherever it pointed —
+# and `..` even passes the `test -d` guard in up() before anything is created.
+# Letters, digits, dot, underscore and hyphen are enough for a name and cannot
+# leave the directory.
+case $DEVICE in
+    . | .. | *[!A-Za-z0-9._-]*)
+        echo "VIRTUAL_MONITORS_NAME has to be a plain name of letters, digits," >&2
+        echo "'.', '_' and '-', and '$DEVICE' is not one." >&2
+        exit 2
+        ;;
+esac
 CONFIGFS=/sys/kernel/config/vkms/$DEVICE
 RULE=/run/udev/rules.d/99-vkms-seat.rules
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+
+# What up() has made, one flag per step, so a failure part-way through can put
+# the machine back the way it was found. Set as each step succeeds and cleared
+# when up() finishes: cleanup() below undoes exactly the steps left set here.
+up_device=
+up_rule=
+up_module=
+
+# Everything configfs holds for this device, innermost first — symlinks before
+# the directories they point into, because configfs refuses to remove anything
+# still referenced. Shared by down() and by up()'s rollback: a device directory
+# left half-built is not merely untidy, it is the state up() refuses to start
+# from ("$DEVICE already exists"), so a failure must not leave one behind.
+remove_device() {
+    local failed=0
+    as_root test -d "$CONFIGFS" || return 0
+    write "$CONFIGFS/enabled" 0 || true
+    local i
+    for (( i = 0; i < 8; i++ )); do
+        as_root rm -f "$CONFIGFS/planes/plane$i/possible_crtcs/crtc$i" 2>/dev/null || true
+        as_root rm -f "$CONFIGFS/encoders/encoder$i/possible_crtcs/crtc$i" 2>/dev/null || true
+        as_root rm -f "$CONFIGFS/connectors/connector$i/possible_encoders/encoder$i" 2>/dev/null || true
+    done
+    for (( i = 0; i < 8; i++ )); do
+        as_root test -e "$CONFIGFS/connectors/connector$i" && \
+            { as_root rmdir "$CONFIGFS/connectors/connector$i" || failed=1; }
+        as_root test -e "$CONFIGFS/encoders/encoder$i" && \
+            { as_root rmdir "$CONFIGFS/encoders/encoder$i" || failed=1; }
+        as_root test -e "$CONFIGFS/crtcs/crtc$i" && \
+            { as_root rmdir "$CONFIGFS/crtcs/crtc$i" || failed=1; }
+        as_root test -e "$CONFIGFS/planes/plane$i" && \
+            { as_root rmdir "$CONFIGFS/planes/plane$i" || failed=1; }
+    done
+    as_root test -e "$CONFIGFS" && \
+        { as_root rmdir "$CONFIGFS" || failed=1; }
+    return "$failed"
+}
+
+# Undo up(), and only what up() did: a step it never reached is skipped, so a
+# failure at the first one does not unload a module the machine already had, and
+# one at the last does not leave a seat rule behind for a card that will never
+# appear.
+rollback_up() {
+    if [ -n "$up_device" ]; then
+        remove_device || true
+        up_device=
+    fi
+    if [ -n "$up_rule" ]; then
+        as_root rm -f "$RULE" || true
+        as_root udevadm control --reload >/dev/null 2>&1 || true
+        up_rule=
+    fi
+    if [ -n "$up_module" ]; then
+        as_root modprobe -r vkms >/dev/null 2>&1 || true
+        up_module=
+    fi
+}
+
+# Runs on every exit, including the one set -e takes when a root command fails
+# and the one a Ctrl-C takes: anything half-made goes, then the scratch
+# directory. The status is kept so a failure still reads as a failure.
+cleanup() {
+    local status=$?
+    if [ -n "$up_device$up_rule$up_module" ]; then
+        echo "up: failed part-way through; undoing what it had made." >&2
+        rollback_up || true
+    fi
+    rm -rf "$tmp"
+    exit "$status"
+}
+trap cleanup EXIT
 
 # configfs takes a value from a file, and a shell redirect into a root-owned
 # path needs the redirect itself to be root. Writing a temporary file and
@@ -84,7 +167,16 @@ up() {
         exit 2
     fi
 
+    # Only a module this run loads is unloaded again by a rollback: if vkms was
+    # already there, its devices are not ours to take away.
+    local module_was_loaded=
+    if [ -d /sys/module/vkms ]; then
+        module_was_loaded=1
+    fi
     as_root modprobe vkms
+    if [ -z "$module_was_loaded" ]; then
+        up_module=1
+    fi
     # The module makes one screen of its own on load — `create_default_dev` —
     # which is not the one this configures and is left alone. Anything wanting
     # only the configured ones can load with create_default_dev=0.
@@ -101,6 +193,7 @@ up() {
     fi
 
     as_root mkdir "$CONFIGFS"
+    up_device=1
 
     # One CRTC, one encoder, one connector and one plane per screen, wired
     # together. Each piece is a directory and each wiring a symlink; the shape
@@ -143,6 +236,7 @@ ACTION!="remove", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DEVPATH=="*/faux/*", \
   TAG+="seat", TAG+="master-of-seat", ENV{ID_FOR_SEAT}="drm-$kernel", ENV{ID_SEAT}="seat0"
 EOF
     as_root cp "$tmp/rule" "$RULE"
+    up_rule=1
     as_root udevadm control --reload
 
     write "$CONFIGFS/enabled" 1
@@ -183,6 +277,9 @@ That also means the fifo/commit-timing pacing path cannot be exercised here:
 it is Mesa's Vulkan present mode that uses wp_fifo_v1, and a GLES client paces
 off frame callbacks instead. Frame-pacing work needs real monitors.
 NOTES
+    # Reached only when all of the above worked, so there is nothing for the
+    # exit trap to undo.
+    up_device= up_rule= up_module=
 }
 
 # ---------------------------------------------------------------------------
@@ -198,29 +295,7 @@ unplug() { write "$CONFIGFS/connectors/connector${1:-0}/status" 2; echo "connect
 
 down() {
     local failed=0
-    if as_root test -d "$CONFIGFS"; then
-        write "$CONFIGFS/enabled" 0 || true
-        # Symlinks before directories, innermost first: configfs refuses to
-        # remove anything still referenced.
-        local i
-        for (( i = 0; i < 8; i++ )); do
-            as_root rm -f "$CONFIGFS/planes/plane$i/possible_crtcs/crtc$i" 2>/dev/null || true
-            as_root rm -f "$CONFIGFS/encoders/encoder$i/possible_crtcs/crtc$i" 2>/dev/null || true
-            as_root rm -f "$CONFIGFS/connectors/connector$i/possible_encoders/encoder$i" 2>/dev/null || true
-        done
-        for (( i = 0; i < 8; i++ )); do
-            as_root test -e "$CONFIGFS/connectors/connector$i" && \
-                { as_root rmdir "$CONFIGFS/connectors/connector$i" || failed=1; }
-            as_root test -e "$CONFIGFS/encoders/encoder$i" && \
-                { as_root rmdir "$CONFIGFS/encoders/encoder$i" || failed=1; }
-            as_root test -e "$CONFIGFS/crtcs/crtc$i" && \
-                { as_root rmdir "$CONFIGFS/crtcs/crtc$i" || failed=1; }
-            as_root test -e "$CONFIGFS/planes/plane$i" && \
-                { as_root rmdir "$CONFIGFS/planes/plane$i" || failed=1; }
-        done
-        as_root test -e "$CONFIGFS" && \
-            { as_root rmdir "$CONFIGFS" || failed=1; }
-    fi
+    remove_device || failed=1
 
     as_root rm -f "$RULE"
     as_root udevadm control --reload 2>/dev/null || true
