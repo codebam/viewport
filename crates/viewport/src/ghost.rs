@@ -254,6 +254,20 @@ pub const GHOST_BUDGET_BYTES: usize = 64 << 20;
 /// on the count axis either.
 pub const GHOST_MAX: usize = 16;
 
+/// The pixel bytes a layout box pins at four bytes a pixel: the figure both
+/// the kept-frame budget above and the closing-queue bound
+/// (`state::ghost::trim_closing_views`) read, so the two count the same
+/// thing.
+///
+/// In saturating `usize` arithmetic, so a hostile `view.layout` box cannot
+/// overflow it on any target: the same wide-edge discipline as
+/// `views::clip_covers`, for the same reason.
+pub fn closing_box_bytes(box_: viewport_ipc::geometry::Box) -> usize {
+    (box_.width.max(0) as usize)
+        .saturating_mul(box_.height.max(0) as usize)
+        .saturating_mul(4)
+}
+
 /// How many of the oldest kept frames in `sizes` (oldest first) have to go for
 /// the rest to fit `budget` bytes and `max` entries. The newest is always kept.
 pub fn ghosts_to_evict(sizes: &[usize], budget: usize, max: usize) -> usize {
@@ -289,6 +303,14 @@ pub struct Ghost {
     /// Stable for the ghost's life, so the damage tracker follows one element
     /// rather than a fresh one each frame.
     pub id: Id,
+    /// When the window closed: the instant the fade is owed from.
+    ///
+    /// The photograph is taken on a later render pass — `snapshot_closing_views`
+    /// spreads a burst of closes over frames — so dating the fade from the
+    /// photograph gave a window that closed while the pass was busy a full
+    /// extra fade, and one whose motion already ran out while waiting for its
+    /// turn a fresh one. The state layer hands the close time in at
+    /// construction (`ClosingView::queued_at`); tests construct at `now`.
     pub started: Instant,
     pub motion: GhostMotion,
     /// How far a slide carries the ghost, in logical pixels, signed toward the
@@ -307,13 +329,22 @@ pub struct Sample {
 }
 
 impl Ghost {
-    pub fn new(
+    /// A ghost of a window that closed at `started`.
+    ///
+    /// The fade clock runs from the close, not from the photograph: the
+    /// snapshot can land frames after the close (a burst of closes is
+    /// spread over passes), and dating the fade from the photograph would
+    /// show a window that has already been gone for most of its motion at
+    /// full opacity for a whole extra fade. `started` is the close time
+    /// the state layer recorded when the close was queued.
+    pub fn new_at(
         pixels: &[u8],
         size: Size<i32, Physical>,
         location: Point<f64, Logical>,
         drawn: Size<i32, Logical>,
         motion: GhostMotion,
         slide_dx: f64,
+        started: Instant,
     ) -> Self {
         let buffer = MemoryRenderBuffer::from_slice(
             pixels,
@@ -330,10 +361,30 @@ impl Ghost {
             src: Rectangle::from_size((size.w as f64, size.h as f64).into()),
             bytes: (size.w.max(0) as usize) * (size.h.max(0) as usize) * 4,
             id: Id::new(),
-            started: Instant::now(),
+            started,
             motion,
             slide_dx,
         }
+    }
+
+    /// A ghost whose window closed now.
+    pub fn new(
+        pixels: &[u8],
+        size: Size<i32, Physical>,
+        location: Point<f64, Logical>,
+        drawn: Size<i32, Logical>,
+        motion: GhostMotion,
+        slide_dx: f64,
+    ) -> Self {
+        Self::new_at(
+            pixels,
+            size,
+            location,
+            drawn,
+            motion,
+            slide_dx,
+            Instant::now(),
+        )
     }
 
     /// The ghost at `elapsed`, or `None` once the fade is over. A zero
@@ -460,36 +511,59 @@ mod tests {
         assert!(at(500).is_none());
     }
 
-    /// Probe (temporary): where does a ghost's fade clock start?
+    /// A window photographed a second after it closed is halfway through a
+    /// two-second fade, not at its start: the fade clock runs from the
+    /// close (`started`), which `new_at` takes explicitly, not from the
+    /// photograph. The state layer passes `ClosingView::queued_at`; this
+    /// is that handoff, pinned.
     #[test]
-    fn probe_where_the_fade_clock_starts() {
+    fn the_fade_clock_runs_from_the_close_not_the_photograph() {
         let motion = GhostMotion {
             duration: Duration::from_secs(2),
             style: OutStyle::Fade,
             curve: Curve::Linear,
         };
-        // In production the window closed a second before the render pass that
-        // photographs it (`ClosingView::queued_at`), which is the instant the
-        // fade is owed from.
         let closed = Instant::now() - Duration::from_secs(1);
-        let ghost = Ghost::new(
+        let ghost = Ghost::new_at(
             &[0; 4],
             (1, 1).into(),
             (0.0, 0.0).into(),
             (1, 1).into(),
             motion,
             0.0,
+            closed,
+        );
+        assert_eq!(
+            ghost.started, closed,
+            "the clock is the close time handed in"
         );
         let elapsed = ghost.started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "a second has already run: {elapsed:?}"
+        );
         let alpha = ghost.sample(elapsed).expect("a 2s fade is live").alpha;
-        eprintln!(
-            "PROBE: close was {:?} ago; ghost.started is {:?} old; alpha now {alpha:.3}",
-            closed.elapsed(),
-            elapsed
+        assert!(
+            (alpha - 0.5).abs() < 0.05,
+            "half the fade is gone by close+1s: alpha {alpha:.3}"
+        );
+
+        // And a close whose motion already ran out while waiting for its
+        // photograph turn is spent the moment it is taken, not given a
+        // fresh fade: `snapshot_closing_views` drops it before this, but the
+        // sampled state is the same one `expire_ghosts` reads.
+        let spent = Ghost::new_at(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+            Instant::now() - Duration::from_secs(3),
         );
         assert!(
-            elapsed < Duration::from_millis(50),
-            "the ghost's clock starts when it is photographed, not when the window closed"
+            spent.sample(spent.started.elapsed()).is_none(),
+            "a ghost photographed past its motion draws nothing"
         );
     }
 
@@ -730,6 +804,33 @@ mod tests {
             0.0,
         );
         assert_eq!(ghost.bytes, 32 * 8 * 4);
+    }
+
+    /// A queued close reports the box it will pin once photographed, in the
+    /// same four-bytes-a-pixel arithmetic the kept frame uses, so the queue
+    /// bound and the ghost bound count the same thing. The box is the
+    /// view's, which is what `defer_close_for_fade` stamps; the figure
+    /// itself is pinned beside the queue it bounds, in `state/ghost.rs`.
+    #[test]
+    fn a_queued_close_reports_the_bytes_its_box_will_pin() {
+        let box_ = viewport_ipc::geometry::Box {
+            x: 10,
+            y: 20,
+            width: 200,
+            height: 150,
+        };
+        assert_eq!(closing_box_bytes(box_), 200 * 150 * 4);
+        // A hostile box cannot overflow the figure the budget reads.
+        let huge = viewport_ipc::geometry::Box {
+            x: 0,
+            y: 0,
+            width: i32::MAX,
+            height: i32::MAX,
+        };
+        assert_eq!(
+            closing_box_bytes(huge),
+            (i32::MAX as usize) * (i32::MAX as usize) * 4
+        );
     }
 
     /// The cap a burst of closes runs into: the oldest kept frames go first,

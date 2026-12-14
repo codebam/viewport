@@ -35,6 +35,15 @@ pub struct ClosingView {
     pub box_: viewport_ipc::geometry::Box,
     pub capture_allowed: bool,
     pub queued_at: std::time::Instant,
+    /// The pixel bytes this entry will pin once photographed: the box at
+    /// four bytes a pixel (`crate::ghost::closing_box_bytes`), which is
+    /// what `Ghost::bytes` counts for the kept frame. The queue is bounded
+    /// by the same count and byte budget as the ghosts it feeds (see
+    /// `trim_closing_views`), and this is the figure that budget reads —
+    /// the queue holds `Window` clones pinning dead surfaces and their
+    /// buffers, so an unbounded queue is unbounded memory held open by
+    /// closes nobody has photographed yet.
+    pub bytes: usize,
 }
 
 impl ViewportState {
@@ -87,14 +96,50 @@ impl ViewportState {
             box_: view.box_,
             capture_allowed: view.capture_allowed,
             queued_at: std::time::Instant::now(),
+            // The box the ghost is drawn at, in the same four-bytes-a-pixel
+            // arithmetic `Ghost::bytes` uses for the kept frame: the queue
+            // is bounded on the picture it will pin, not on the (small)
+            // metadata it holds now.
+            bytes: crate::ghost::closing_box_bytes(view.box_),
         };
         if let Some(existing) = self.closing_views.iter_mut().find(|c| c.id == id) {
             *existing = entry;
         } else {
             self.closing_views.push(entry);
         }
+        self.trim_closing_views();
         self.needs_render = true;
         true
+    }
+
+    /// Bound the closing queue by the same count and byte budget as the
+    /// ghosts it feeds, oldest (earliest-queued) first.
+    ///
+    /// `defer_close_for_fade` holds a `Window` clone per queued close, which
+    /// pins its dead surface and buffers, and the queue drains two
+    /// photographs a pass — so a burst of closes bigger than the ghost budget
+    /// held that memory hostage past the ghost cap round 1 set, waiting for
+    /// passes that take two at a time. The newest entry is always kept, the
+    /// way `ghosts_to_evict` keeps the newest ghost: a single close still
+    /// fades. The bytes figure is the box the ghost will pin (`ClosingView::
+    /// bytes`), the same accounting the kept frames use.
+    fn trim_closing_views(&mut self) {
+        let sizes: Vec<usize> = self
+            .closing_views
+            .iter()
+            .map(|closing| closing.bytes)
+            .collect();
+        let evict = crate::ghost::ghosts_to_evict(
+            &sizes,
+            crate::ghost::GHOST_BUDGET_BYTES,
+            crate::ghost::GHOST_MAX,
+        );
+        if evict > 0 {
+            tracing::debug!(
+                "windowsOut: dropping {evict} queued close(s) to stay inside the ghost budget"
+            );
+            self.closing_views.drain(..evict);
+        }
     }
 
     /// Photograph every closing view owed a snapshot and turn each into a
@@ -139,6 +184,11 @@ impl ViewportState {
                 continue;
             }
             taken += 1;
+            // The fade clock runs from the close (`queued_at`), not from
+            // this photograph: a burst spreads over passes, and dating the
+            // ghost from now would hand the last close in the burst a full
+            // extra fade and one whose motion already ran out while waiting
+            // for its turn a fresh one.
             if self.snapshot_one_ghost::<R, B>(closing, motion, renderer) {
                 added = true;
             }
@@ -195,8 +245,14 @@ impl ViewportState {
             renderer,
             |pixels, size| {
                 if size.w > 0 && size.h > 0 {
-                    ghost = Some(crate::ghost::Ghost::new(
-                        pixels, size, location, drawn, motion, slide_dx,
+                    ghost = Some(crate::ghost::Ghost::new_at(
+                        pixels,
+                        size,
+                        location,
+                        drawn,
+                        motion,
+                        slide_dx,
+                        closing.queued_at,
                     ));
                 }
                 Ok(())
@@ -1466,6 +1522,97 @@ mod tests {
             kept,
             ids[4..].to_vec(),
             "the oldest closes went first, the newest is kept"
+        );
+    }
+
+    /// The queue that feeds the ghosts is bounded by the same budget, and
+    /// `defer_close_for_fade` is where the bound is applied: each entry holds
+    /// a `Window` clone pinning its dead surface and buffers, and the queue
+    /// drains two photographs a pass, so an unbounded queue held that memory
+    /// hostage past the cap on the kept frames. The newest close stays, the
+    /// way the newest ghost does — a single close still fades.
+    ///
+    /// Two axes. The count cap goes through real closes: GHOST_MAX+4 mapped
+    /// windows closing one by one leave the queue at the cap, oldest gone
+    /// first, so the eligibility gate stays in the loop for the axis a
+    /// client can actually reach. The byte cap cannot be reached that way —
+    /// a 64 MiB box cannot be laid out on the unit output — so it forges
+    /// entries at the figure `trim_closing_views` reads and trims directly.
+    #[test]
+    fn a_burst_of_closes_bounds_the_queue_that_feeds_them() {
+        let mut h = Harness::new("closing-bound");
+        fade_motion(&mut h);
+        let mut clients = Vec::new();
+        let mut ids = Vec::new();
+        for n in 0..crate::ghost::GHOST_MAX + 4 {
+            // `create_and_map` already lays the window out at its buffer
+            // size (100x80, a positive box), which is all eligibility needs.
+            let (id, surface, xdg_surface, toplevel, buffer) =
+                h.create_and_map(100, 80, &format!("closing-bound-{n}"));
+            clients.push((surface, xdg_surface, toplevel, buffer));
+            ids.push(id);
+        }
+        for (_, _, toplevel, _) in &clients {
+            toplevel.destroy();
+        }
+        h.pump();
+
+        assert_eq!(
+            h.state.closing_views.len(),
+            crate::ghost::GHOST_MAX,
+            "the closing queue is capped at the ghost count"
+        );
+        let queued: Vec<u32> = h.state.closing_views.iter().map(|c| c.id).collect();
+        assert_eq!(
+            queued,
+            ids[4..].to_vec(),
+            "the oldest queued closes went first, the newest is kept"
+        );
+        drop(clients);
+
+        // The byte axis: the budget is on the picture each entry will pin
+        // (its box at four bytes a pixel), so two entries whose boxes exceed
+        // it keep only the newest — the same accounting `Ghost::bytes` uses
+        // for the kept frames.
+        let mut h = Harness::new("closing-bytes");
+        fade_motion(&mut h);
+        let (id, surface, xdg_surface, toplevel, buffer) =
+            h.create_and_map(100, 80, "closing-bytes");
+        let window = h.state.views.get(id).expect("view").window.clone();
+        drop((surface, xdg_surface, toplevel, buffer));
+
+        let entry = |id: u32, gb: usize| ClosingView {
+            id,
+            window: window.clone(),
+            box_: viewport_ipc::geometry::Box {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 150,
+            },
+            capture_allowed: true,
+            queued_at: std::time::Instant::now(),
+            bytes: gb << 30,
+        };
+        h.state.closing_views.push(entry(id, 40));
+        h.state.trim_closing_views();
+        assert_eq!(
+            h.state.closing_views.len(),
+            1,
+            "a single over-budget close is kept: it is the newest"
+        );
+        h.state.closing_views.push(entry(id + 1, 40));
+        h.state.trim_closing_views();
+        assert_eq!(
+            h.state.closing_views.len(),
+            1,
+            "the older over-budget close went: the queue stays inside the \
+             byte budget the ghosts are bounded by"
+        );
+        assert_eq!(
+            h.state.closing_views[0].id,
+            id + 1,
+            "the newest queued close is the one kept"
         );
     }
 
