@@ -92,6 +92,17 @@ type GoneOutput = (
 
 type Manager = DrmOutputManager<GbmAllocator<DrmDeviceFd>, Exporter, Feedback, DrmDeviceFd>;
 
+/// How long a refused `use_vrr` backs off before `update_output_vrr` asks
+/// again.
+///
+/// `update_output_vrr` runs once per output per frame, and a panel that
+/// cannot do VRR refuses every time, so without a backoff the failed DRM
+/// call is paid at refresh rate for the whole session. Five seconds costs
+/// nothing in healing — a mode change, an enable toggle, a new VRR policy
+/// or an unplug each clear the backoff beside `output_vrr_wanted` — and
+/// turns the per-frame tax into one failed call per backoff.
+pub const VRR_REFUSAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One CRTC being driven.
 pub struct Surface {
     pub output: Output,
@@ -158,6 +169,20 @@ pub struct Surface {
     /// that gets through. It lives on the surface, so a replugged panel starts
     /// clean without a name-keyed map to reap.
     pub vrr_refused: Option<bool>,
+    /// When a refused `use_vrr` may be asked again, or `None` when no refusal
+    /// is backing off.
+    ///
+    /// The refusal is deliberately not recorded in `output_vrr_wanted` (that
+    /// map means "already in force"), so without a backoff a panel that
+    /// cannot do VRR pays a failed DRM call once per output per frame for
+    /// the rest of the session. This is that clock: `update_output_vrr`
+    /// asks, the refusal stamps `now + VRR_REFUSAL_BACKOFF` here, and the
+    /// next frames skip the call until it passes. Any change to the state
+    /// the refusal was measured under — a mode set, an enable toggle, a new
+    /// VRR policy, an unplug — clears it beside `output_vrr_wanted`, so the
+    /// heal is prompt exactly when the world changed. A replugged panel
+    /// builds a fresh `Surface` with this `None`.
+    pub vrr_retry_at: Option<std::time::Instant>,
     /// Whether this output is switched on.
     ///
     /// A client can turn a monitor off through wlr-output-management — kanshi
@@ -1714,6 +1739,7 @@ impl ViewportState {
                             refuses_tearing: false,
                             refused_under: None,
                             vrr_refused: None,
+                            vrr_retry_at: None,
                             enabled: true,
                             pending: false,
                             queued_at: None,

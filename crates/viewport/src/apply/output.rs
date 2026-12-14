@@ -493,6 +493,19 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
             return;
         }
         state.set_output_enabled(&output, enabled);
+        // The returning head, symmetrical with the disable branch above —
+        // and the same tail the management path runs (`apply_output_configuration`
+        // ends in `remap_placed_views` for both directions, because a window
+        // is in the space at the rectangle the shell gave it and the shell
+        // never re-sends an unchanged one). Without this, placed views stayed
+        // where the disable left them: their elements still in the space (an
+        // unmapped output detaches the output, not the windows on it), but
+        // never re-mapped at their boxes, restacked, or re-announced to the
+        // foreign-toplevel lists — the shell drew their frames on the
+        // returning head while the windows sat unmapped on it. The skip at
+        // `output_configure_matches_live` already covers the config that names
+        // nothing different; this is about the one that changed the power.
+        state.remap_placed_views();
     }
 
     if let Some(mode) = config.vrr.or(config.adaptive_sync.map(|enabled| {
@@ -706,6 +719,56 @@ mod tests {
             x,
             y: None,
         }
+    }
+
+    /// Re-enabling a head through `output.configure` re-places placed views,
+    /// the way disabling does and the management path does.
+    ///
+    /// A window is in the space at the rectangle the shell gave it, and the
+    /// shell never re-sends an unchanged one — so a head that comes back
+    /// through this path left every placed view where the disable put it:
+    /// never re-mapped at its box, never restacked, never re-announced to the
+    /// foreign-toplevel lists, while the shell drew its frame on the returning
+    /// head anyway. The disable branch remaps, and
+    /// `apply_output_configuration` remaps for both directions; the enable
+    /// branch only called `set_output_enabled`.
+    ///
+    /// No elements are in the space to observe in this fixture, so — like the
+    /// CRTC-path guard below — this pins both branches in the source. The
+    /// disable branch's re-placement is the control: it has to still be
+    /// there, so the enable assertion cannot pass because remapping stopped
+    /// happening at all.
+    #[test]
+    fn re_enabling_an_output_through_output_configure_replaces_its_views() {
+        let source = include_str!("output.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = &rest[..end];
+
+        let enables = body
+            .find("state.set_output_enabled(&output, enabled);")
+            .expect("the enable branch");
+        assert!(
+            body[..enables].contains("state.remap_placed_views();"),
+            "the disable branch's re-placement is the control: it has to still be there"
+        );
+        let tail = &body[enables..];
+        let remapped = tail
+            .find("state.remap_placed_views();")
+            .expect("the enable branch remaps");
+        // In the enable branch itself — before the mode tail that runs for
+        // every applied configuration — not somewhere further down.
+        let mode_tail = tail
+            .find("if let Some(mode) = config.vrr")
+            .expect("the mode tail after the enabled branch");
+        assert!(
+            remapped < mode_tail,
+            "the re-placement belongs to the enable, before the mode tail"
+        );
     }
 
     /// `999x999@0` names no modeline: the output never advertised that size,

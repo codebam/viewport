@@ -126,7 +126,7 @@ impl ViewportState {
                 continue;
             }
             fullscreen |=
-                view.wants_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
+                view.is_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
             // The same answer the tree walk in `View::content_type` gives,
             // cached on the view when the commit that could change it arrived
             // (`notify_content_change`). Walking here instead locked every
@@ -156,6 +156,22 @@ impl ViewportState {
             self.output_vrr_effective.insert(name, false);
             return;
         };
+        // A refusal that was already asked under settles the question until
+        // the backoff runs out: a panel that cannot do VRR is not helped by
+        // being asked again at refresh rate, and the failed DRM call is
+        // paid once per backoff instead of once per frame. The guard below
+        // still refuses to record a refused request in `output_vrr_wanted`
+        // (it would read as "already in force" and never ask again), so
+        // the retry still happens — just on a clock. The backoff lives on
+        // the surface, so a mode change, an enable toggle or a replugged
+        // panel (each clears or rebuilds the surface) clears it with the
+        // state that measured it.
+        if surface
+            .vrr_retry_at
+            .is_some_and(|at| at > std::time::Instant::now())
+        {
+            return;
+        }
         match surface
             .drm_output
             .with_compositor(|compositor| compositor.use_vrr(wanted))
@@ -167,6 +183,7 @@ impl ViewportState {
                 self.output_vrr_effective.insert(name.clone(), effective);
                 self.output_vrr_wanted.insert(name.clone(), wanted);
                 surface.vrr_refused = None;
+                surface.vrr_retry_at = None;
                 surface.clear_tearing_refusal();
                 tracing::info!("{name}: VRR {}", if effective { "on" } else { "off" });
             }
@@ -178,10 +195,15 @@ impl ViewportState {
                 // transient `use_vrr` the last thing the session ever asked of
                 // the panel — nothing reached the hardware, and nothing asked
                 // again, so adaptive sync stayed wherever it happened to be.
-                // Leaving the map alone means the next frame asks again, which
-                // is also how it heals once whatever the commit was refused
-                // under changes. Only the refusal is remembered, so retrying
-                // every frame does not write a line every frame.
+                // Leaving the map alone means the request is asked again —
+                // but on the backoff clock above, not next frame: a panel
+                // that cannot do VRR at all paid a failed DRM call per output
+                // per frame (this runs from the frame loop), and the backoff
+                // is what heals it once whatever the commit was refused under
+                // changes without paying that. Only the refusal is remembered,
+                // so retrying does not write a line per attempt.
+                surface.vrr_retry_at =
+                    Some(std::time::Instant::now() + crate::udev::VRR_REFUSAL_BACKOFF);
                 if surface.vrr_refused != Some(wanted) {
                     surface.vrr_refused = Some(wanted);
                     tracing::debug!("VRR unavailable on {name}: {e}");
@@ -437,6 +459,13 @@ impl ViewportState {
         // what kept one panel's policy on another panel's screen.
         self.output_vrr.remove(name);
         self.output_vrr_wanted.remove(name);
+        if let Some(udev) = self.udev.as_mut() {
+            for surface in udev.surfaces_mut() {
+                if surface.output.name() == name {
+                    surface.vrr_retry_at = None;
+                }
+            }
+        }
         self.output_vrr_effective.remove(name);
         self.output_mirrors.remove(name);
         self.promote_mirrors_and_repair_active(name);
@@ -584,6 +613,13 @@ impl ViewportState {
             if let Some(vrr) = change.vrr_policy() {
                 self.output_vrr.insert(output.name(), vrr);
                 self.output_vrr_wanted.remove(&output.name());
+                if let Some(surface) = self
+                    .udev
+                    .as_mut()
+                    .and_then(|udev| udev.surfaces_mut().find(|s| s.output == output))
+                {
+                    surface.vrr_retry_at = None;
+                }
             }
             // `wlr-randr` and the display panel of a settings app arrange
             // monitors through here rather than through `output.configure`, and
@@ -692,6 +728,13 @@ impl ViewportState {
     /// landed while the panel scans the old mode.
     pub(crate) fn set_output_mode(&mut self, output: &Output, mode: smithay::output::Mode) -> bool {
         self.output_vrr_wanted.remove(&output.name());
+        if let Some(surface) = self
+            .udev
+            .as_mut()
+            .and_then(|udev| udev.surfaces_mut().find(|s| s.output == *output))
+        {
+            surface.vrr_retry_at = None;
+        }
         if !self.program_output_mode(output, mode) {
             return false;
         }
@@ -824,6 +867,13 @@ impl ViewportState {
             return;
         }
         self.output_vrr_wanted.remove(&output.name());
+        if let Some(surface) = self
+            .udev
+            .as_mut()
+            .and_then(|udev| udev.surfaces_mut().find(|s| s.output == *output))
+        {
+            surface.vrr_retry_at = None;
+        }
 
         if let Some(headless) = self.headless.as_mut() {
             if enabled {
@@ -1966,6 +2016,11 @@ mod output_mode_tests {
             "a request that got through has to clear the refusal it was logged under, or a \
              later refusal of the same value goes unreported"
         );
+        assert!(
+            accepted.contains("surface.vrr_retry_at = None;"),
+            "a request that got through has to clear the backoff, or the next refusal \
+             would be skipped until a clock nobody set has run out"
+        );
 
         let refused = block_at(
             &body,
@@ -1984,8 +2039,54 @@ mod output_mode_tests {
              does not write a log line every frame"
         );
         assert!(
+            refused.contains("surface.vrr_retry_at ="),
+            "a refused request has to stamp the backoff: without it a panel that cannot do \
+             VRR is asked every frame for the rest of the session"
+        );
+        assert!(
+            refused.contains("VRR_REFUSAL_BACKOFF"),
+            "the backoff is the shared constant, so the refusal does not carry a second \
+             private clock"
+        );
+        assert!(
             refused.contains("tracing::debug!"),
             "the surface cannot do this is worth a line in the log, once"
+        );
+    }
+
+    /// A refused `use_vrr` used to be retried on the very next frame, and
+    /// `update_output_vrr` runs once per output per frame — so a panel that
+    /// cannot do VRR paid a failed DRM call at refresh rate for the whole
+    /// session. The refusal now stamps a backoff clock on the surface and
+    /// the frame path skips the call until it passes; the refusal is still
+    /// not recorded as applied (see the test above), it is just asked on a
+    /// clock instead of every frame. A DRM rig cannot be built here, so
+    /// this pins the skip guard and the clock-clear beside every
+    /// `output_vrr_wanted` removal in the source.
+    #[test]
+    fn a_refused_vrr_request_backs_off_until_the_state_it_was_measured_under_changes() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = strip_line_comments(source);
+
+        assert!(
+            body.contains("surface.vrr_retry_at")
+                && body.contains(".is_some_and(|at| at > std::time::Instant::now())"),
+            "the frame path has to skip a refusal that is still backing off, or the \
+             failed DRM call is paid every frame"
+        );
+
+        // Every place that drops the applied-request record for a head is a
+        // change to the state its refusal was measured under — a modeset,
+        // an enable toggle, a new VRR policy, an unplug — and each has to
+        // clear the backoff beside it, or a refusal measured under the old
+        // state would outlive it for up to the backoff.
+        let clears = body.matches("surface.vrr_retry_at = None;").count();
+        assert!(
+            clears >= 4,
+            "every output_vrr_wanted removal for a head must clear its backoff too: \
+             found {clears} clears, want at least the acceptance, the mode, the \
+             enable and the policy paths"
         );
     }
 
@@ -1993,7 +2094,11 @@ mod output_mode_tests {
     /// answers with is worked out by the commit (`notify_content_change`), so
     /// the frame path must read the cached value instead of locking every node
     /// of every window's surface tree again for an answer that only a commit
-    /// can move.
+    /// can move. And the fullscreen half must read the *acknowledged* state
+    /// (`is_fullscreen`), not the pending request (`wants_fullscreen`): VRR
+    /// follows what is drawn, and the pending bit is set from the moment a
+    /// client asks — while the window is still the size it was, on the output
+    /// it was on — which is the same split auto-HDR was fixed to read.
     #[test]
     fn the_per_frame_vrr_answer_reads_the_cached_content_type() {
         let source = include_str!("outputs.rs");
@@ -2009,6 +2114,17 @@ mod output_mode_tests {
         assert!(
             !body.contains("with_surface_tree_downward"),
             "desired_vrr must not walk a surface tree once per output per frame"
+        );
+        assert!(
+            body.contains("view.is_fullscreen()"),
+            "desired_vrr must read the acknowledged fullscreen state, the state \
+             being drawn — not the pending request"
+        );
+        assert!(
+            !body.contains("view.wants_fullscreen()"),
+            "desired_vrr must not follow the pending fullscreen request: the bit \
+             is set while the window is still drawn at its old size on its old \
+             output, and stays set until an un-fullscreen configure is acked"
         );
     }
 

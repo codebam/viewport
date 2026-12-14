@@ -1374,3 +1374,124 @@ fn game_content_type_on_a_desynced_subsurface_reaches_the_view_cache_and_vrr() {
         "game-or-video VRR must follow a content type the subsurface declared"
     );
 }
+
+/// `desired_vrr` under the `Fullscreen` policy follows the *acknowledged*
+/// fullscreen state — what is drawn — not the pending request.
+///
+/// The pending bit (`wants_fullscreen`) is set from the moment the
+/// compositor decides, while the window is still drawn at its tiled size on
+/// its old output; the acknowledged bit (`is_fullscreen`) is set only when
+/// the client commits the configure that made it fullscreen. Auto-HDR was
+/// already fixed to read the acknowledged one; VRR read the pending one, so
+/// asking for fullscreen turned adaptive sync on for a window that was not
+/// fullscreen yet — and, once a fullscreen window was asked to leave, kept
+/// it on until the leave was acked. This is the same pair of facts the
+/// auto-HDR test above pins, read through `desired_vrr`.
+#[test]
+fn fullscreen_vrr_follows_the_acknowledged_state_not_the_pending_request() {
+    let mut h = Harness::new("vrr-fs-ack");
+    let (id, surface, xdg_surface, _toplevel, _buffer) = h.create_and_map(120, 90, "vrr-fs-ack");
+    h.layout(id, 400, 300, false);
+    h.pump();
+    h.state.output_vrr.insert(
+        "UNIT-1".to_owned(),
+        viewport_ipc::event::VrrMode::Fullscreen,
+    );
+
+    let view = h.state.views.get(id).expect("view");
+    assert!(!view.wants_fullscreen() && !view.is_fullscreen());
+    assert!(
+        !h.state.desired_vrr(&h._output),
+        "nothing fullscreen, nothing asked: no VRR"
+    );
+
+    // Asked, decided and configured — but the client has acknowledged
+    // nothing, and the window is still drawn at its tiled 400x300 (which does
+    // not cover the 1920x1080 output). VRR must not follow the request.
+    h.client.configure_serials.clear();
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFullscreen {
+            id,
+            fullscreen: true,
+        });
+    h.pump();
+    let view = h.state.views.get(id).expect("view");
+    assert!(view.wants_fullscreen(), "the compositor has decided");
+    assert!(!view.is_fullscreen(), "the client has acknowledged nothing");
+    assert!(
+        !h.state.desired_vrr(&h._output),
+        "a pending fullscreen request must not turn VRR on for a window still \
+         drawn tiled"
+    );
+
+    // The ack arrives, a real client commits a full-size buffer in answer
+    // to the fullscreen configure, and the shell lays the window over the
+    // whole output: now the acknowledged state is fullscreen and the
+    // window's own geometry covers the head, so VRR follows what is drawn.
+    // (`desired_vrr`'s "covers" test reads `element_geometry`, the client's
+    // surface size — the surface has to actually be full-size.)
+    let serial = h
+        .client
+        .configure_serials
+        .pop()
+        .expect("fullscreen configure");
+    xdg_surface.ack_configure(serial);
+    let qh = h.queue.handle();
+    let shm = h.client.shm.as_ref().expect("shm").clone();
+    let big = make_shm_buffer(&shm, &qh, 1920, 1080, "vrr-fs-big");
+    surface.attach(Some(&big), 0, 0);
+    surface.commit();
+    h.pump();
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(0),
+                y: Some(0),
+                width: Some(1920),
+                height: Some(1080),
+            },
+            scale: None,
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+    // `handle_request` may defer the placement to the end of an IPC batch;
+    // settle it the way a real batch closes, so the space geometry below is
+    // the laid-out one and not the tiled one the window still wears.
+    h.state.settle();
+    h.pump();
+    let view = h.state.views.get(id).expect("view");
+    assert!(
+        view.is_fullscreen(),
+        "acknowledged fullscreen after the ack"
+    );
+    assert!(
+        h.state.desired_vrr(&h._output),
+        "acknowledged fullscreen covering the head must ask for VRR"
+    );
+
+    // Asked to leave: the pending bit clears at once, but the window is
+    // still drawn fullscreen until the leave configure is acked, so VRR
+    // must stay on — it follows what is drawn, not the request either way.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFullscreen {
+            id,
+            fullscreen: false,
+        });
+    h.pump();
+    let view = h.state.views.get(id).expect("view");
+    assert!(!view.wants_fullscreen(), "the leave has been decided");
+    assert!(
+        view.is_fullscreen(),
+        "and not yet acknowledged: still drawn fullscreen"
+    );
+    assert!(
+        h.state.desired_vrr(&h._output),
+        "a pending un-fullscreen must not drop VRR while the window is still \
+         drawn fullscreen"
+    );
+}

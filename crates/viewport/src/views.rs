@@ -811,10 +811,40 @@ impl Views {
         }
     }
 
+    /// Hand out the next id, stepping past `NO_VIEW` and saturating at the
+    /// top rather than wrapping onto the sentinel.
+    ///
+    /// `insert` used to bump `next_id` with a bare `+= 1`, which in a debug
+    /// build overflow-panics at `u32::MAX` and in a release build wraps to 0:
+    /// after four billion windows the next one would be handed the no-focus
+    /// sentinel and announced as a window the shell reads as "focus left every
+    /// client", then collide with each subsequent wrap. Saturating at
+    /// `u32::MAX` reuses the top id instead — the smaller failure by far, and
+    /// the same answer the color-management identity counter gives. The
+    /// counter is only ever handed out here, so this is the one place the
+    /// wrap would happen; taking the id from &mut self keeps the borrow
+    /// local to this function.
+    fn take_id(&mut self) -> u32 {
+        let id = self.next_id;
+        // `saturating_add` alone would hand `u32::MAX` and then keep handing
+        // it — one reuse, which is the accepted failure. `NO_VIEW` (0) is the
+        // value that must never leave here: it is stepped past below, in case
+        // this counter were ever seeded there, and the release-wrap case is
+        // gone by construction once the increment saturates.
+        self.next_id = self.next_id.saturating_add(1);
+        if self.next_id == NO_VIEW {
+            self.next_id = 1;
+        }
+        if id == NO_VIEW {
+            1
+        } else {
+            id
+        }
+    }
+
     pub fn insert(&mut self, window: Window, process: Option<ProcessIdentity>) -> u32 {
         // Onto the end, so no position the surface index has cached moves.
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.take_id();
         self.views.push(View {
             last_mismatch: None,
             id,
@@ -1165,9 +1195,35 @@ mod tests {
         assert_ne!(NO_VIEW, 1);
         assert_eq!(views.next_id, 1);
         // insert() needs a real Window, which needs a client, so the id
-        // sequence is checked directly rather than through it.
-        views.next_id += 1;
-        assert_eq!(views.next_id, 2);
+        // sequence is checked through take_id(), which is the whole of what
+        // insert() does with the counter.
+        assert_eq!(views.take_id(), 1);
+        assert_eq!(views.take_id(), 2);
+        assert_eq!(views.next_id, 3);
+    }
+
+    #[test]
+    fn ids_never_wrap_onto_the_no_view_sentinel() {
+        // The old counter did a bare `+= 1`: in a debug build that panics at
+        // u32::MAX, and in a release build it wraps to 0 — handing the next
+        // window the "focus left every client" sentinel as its id, and
+        // reusing every value's meaning after that. Saturating reuses the top
+        // id instead, which is the smaller failure and unreachable outside
+        // four billion windows in one session.
+        let mut views = Views::new();
+        views.next_id = u32::MAX - 1;
+        assert_eq!(views.take_id(), u32::MAX - 1);
+        assert_eq!(views.next_id, u32::MAX);
+        assert_eq!(views.take_id(), u32::MAX);
+        assert_eq!(views.next_id, u32::MAX, "the counter saturates at the top");
+        assert_eq!(views.take_id(), u32::MAX);
+        assert_ne!(views.take_id(), NO_VIEW);
+
+        // And a counter seeded on the sentinel hands out 1, never 0.
+        let mut seeded = Views::new();
+        seeded.next_id = NO_VIEW;
+        assert_eq!(seeded.take_id(), 1);
+        assert_eq!(seeded.next_id, 1);
     }
 
     #[test]
