@@ -609,6 +609,40 @@ function inboundWorkspaceRef(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+/* One notification's `actions` as its readers may see it: a list of rows the
+   popup and the centre draw and click. A row with no string `key` to name an
+   action or a (string) `label` to draw is dropped — a null row threw reading
+   `.key` off it, and a numeric one drew a button that sent back `undefined`
+   as the action. A non-array `actions` reads as no actions rather than
+   refusing the whole notification: the readers do `(actions ?? []).filter`
+   which throws on a string, and a notification with no buttons is still one
+   worth showing. Mirrors the radio-row rebuild below. */
+function inboundNotificationActions(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((action) => action && typeof action === 'object'
+      && !Array.isArray(action) && typeof action.key === 'string')
+    .map((action) => ({
+      ...action,
+      label: typeof action.label === 'string' ? action.label : '',
+    }));
+}
+
+/* One notification as its readers may see it: `urgency` snapped into the
+   three values that mean something (0 low, 1 normal, 2 critical — the only
+   ones with styling, and anything at or above 2 never expires, so 255 was a
+   permanent, unstyled popup), and `actions` rebuilt row by row. A
+   notification that is not an object at all is not one the page can draw. */
+function inboundNotification(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const urgency = inboundAmount(value.urgency, 0, 2);
+  return {
+    ...value,
+    urgency: urgency === null ? 1 : urgency,
+    actions: inboundNotificationActions(value.actions),
+  };
+}
+
 /* The message as the handlers may see it, or null when it is not one the page
  * can act on. A type this does not name is passed straight through: whether
  * the shell handles it is the dispatch's question, and the dispatch ignores
@@ -724,7 +758,21 @@ function sanitizeInbound(message) {
 
     case 'notification.add': {
       const id = inboundId(message.id);
-      return id === null ? null : { ...message, id };
+      if (id === null) return null;
+      /* The popup is drawn from this message, so its members are validated
+         here — the shape error that used to lose the popup: `actions`
+         arrived as anything but an array, and every reader after this did
+         `(actions ?? []).filter(...)` on it, which threw (a string has no
+         filter) and left no popup at all. A bad row is dropped and the
+         rest of the action list survives typed, the way the radio
+         snapshots below rebuild each row; a bad `actions` member itself
+         reads as no actions, which is still a notification worth showing.
+         `urgency` is snapped into 0..2 for the same reason: only those
+         three have styling, and anything at or above 2 never expires, so a
+         value like 255 was a permanent, unstyled popup.
+         `notification.history` entries carry exactly this shape and are
+         cleaned the same way in their own case below. */
+      return { ...inboundNotification(message), id };
     }
 
     /* The output list is what the desktop is built from: a message without one
@@ -764,8 +812,25 @@ function sanitizeInbound(message) {
     }
 
     case 'clipboard.history':
-    case 'notification.history':
       return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
+
+    /* History entries are shaped exactly like a `notification.add`, so they
+       are cleaned the same way: a non-array `actions` member used to reach
+       the centre's rows and throw there, taking the whole list with it, and
+       an urgency past critical styled nothing. A non-array `entries`
+       refuses the message whole (the centre keeps the last history), and a
+       row that is not an object at all is dropped rather than left to throw
+       on the next read of its fields. */
+    case 'notification.history': {
+      if (!inboundOptional(message, 'entries', Array.isArray)) return null;
+      if (!Array.isArray(message.entries)) return message;
+      return {
+        ...message,
+        entries: message.entries
+          .map(inboundNotification)
+          .filter((entry) => entry !== null),
+      };
+    }
 
     case 'launcher.list': {
       if (!inboundOptional(message, 'apps', Array.isArray)) return null;
