@@ -368,11 +368,31 @@ pub struct Device {
     pub lease_offered: std::collections::HashSet<connector::Handle>,
 }
 
+/// A lease handed to a client, with the card that issued it.
+///
+/// Kept with its node because the id alone does not name a lease: the kernel
+/// numbers lease ids per device — `drmModeCreateLease` hands the number out
+/// from the card that creates the lease — so two cards driving a headset each
+/// have a lease called 1. Every callback the protocol gives us names the node
+/// as well, and every question the connector scan asks is about one card, so
+/// the node is what scopes a lease to the hardware it was carved out of.
+pub struct ActiveLease {
+    /// The card the lease was created on.
+    pub node: DrmNode,
+    /// The lease itself. Dropping it revokes it.
+    pub lease: smithay::wayland::drm_lease::DrmLease,
+}
+
 /// Everything the DRM backend holds.
 pub struct Udev {
-    /// Leases handed out. Dropping one revokes it, so they are kept here for
-    /// as long as the client holds them.
-    pub leases: Vec<smithay::wayland::drm_lease::DrmLease>,
+    /// Leases handed out, each with the card that issued it. Dropping one
+    /// revokes it, so they are kept here for as long as the client holds them.
+    ///
+    /// One list for the session, tagged per entry rather than kept per
+    /// `Device`: a lease's lifetime is the client's, not the device slot's, and
+    /// the slot a card leaves behind when it goes (`online = false`) is not
+    /// dropped — so a lease must not be either. See [`Udev::leases_on`].
+    pub leases: Vec<ActiveLease>,
     pub session: LibSeatSession,
     /// Every GPU being driven. `devices[0]` is the one the shell and the
     /// clients are told about — where buffers are allocated by default — and
@@ -527,6 +547,25 @@ impl Udev {
     /// Every output's id, for iterating without holding a borrow.
     pub fn ids(&self) -> Vec<OutputId> {
         self.outputs().map(|(id, _)| id).collect()
+    }
+
+    /// The leases the card at `node` issued.
+    ///
+    /// Scoped to the card because a lease *is* a card: the connector, CRTC and
+    /// plane handles inside one only mean something on the device that issued
+    /// them, and the kernel numbers lease ids per device, so two cards can each
+    /// hand out a lease called 1. Every caller asks about one card — is this
+    /// connector leased, which CRTCs are already handed out, did this card's
+    /// lease just end — and none of them wants the other GPU's leases.
+    pub fn leases_on(
+        &self,
+        node: DrmNode,
+    ) -> impl Iterator<Item = &smithay::wayland::drm_lease::DrmLease> {
+        let dev = node.dev_id();
+        self.leases
+            .iter()
+            .filter(move |entry| entry.node.dev_id() == dev)
+            .map(|entry| &entry.lease)
     }
 
     /// Find which output drives a given smithay `Output`.
@@ -1470,7 +1509,8 @@ impl ViewportState {
             // compositing. It is offered for lease instead, and a client that
             // knows how to drive it takes the whole connector.
             if leasable.contains(&connector.handle()) {
-                // Offered once per card, and never while some lease holds it.
+                // Offered once per card, and never while a lease on this card
+                // holds it.
                 //
                 // This function runs on udev Changed, on install and reopen and
                 // after the driver settles, and the offer used to go out every
@@ -1483,14 +1523,15 @@ impl ViewportState {
                 //
                 // The record is per card — a connector handle is only unique
                 // within the card that issued it — and lives as long as the
-                // card's lease global. "Currently leased" is asked of the
-                // session's live leases by handle; with two cards a coincident
-                // handle number can over-match, which only ever suppresses an
-                // offer and never makes one, and smithay's own dedupe would
-                // refuse the re-add anyway.
+                // card's lease global. "Currently leased" is asked of this
+                // card's live leases by handle, and of no other card's: a
+                // handle is unique only on the device that issued it, so
+                // walking every card's leases let a leased headset on the
+                // second GPU suppress the offer of a monitor on the first that
+                // merely wore the same handle number.
+                let card = udev.devices[index].node;
                 let leased = udev
-                    .leases
-                    .iter()
+                    .leases_on(card)
                     .flat_map(|lease| lease.connectors())
                     .any(|leased| *leased == connector.handle());
                 let device = &mut udev.devices[index];
