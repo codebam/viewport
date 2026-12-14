@@ -415,7 +415,10 @@ s.sendall(json.dumps(
 A member of the wrong type refuses the whole message: serde cannot apply
 part of a body, so nothing in it reaches a handler and the `error` names the
 type and says which member did not fit — `view.focus: invalid type: string
-"seven", expected u32`. Absence is the only thing that takes a documented
+"seven", expected u32`. That complaint is truncated to 512 bytes plus `…`
+when the value it quotes is longer, so the reply and the log line carry what
+was wrong and with what, not a member-sized echo of the body.
+Absence is the only thing that takes a documented
 default. An unknown message type, or one whose `type` is missing or not a
 string, is answered with an `error` — to the socket client that sent it, or to
 the page when it came from there. An unknown type is named in that `error`'s
