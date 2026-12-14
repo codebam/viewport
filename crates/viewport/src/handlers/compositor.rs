@@ -141,7 +141,31 @@ fn sanitize_viewports_before_commit(surface: &WlSurface) {
                         .data_map
                         .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
                         .and_then(|data| {
-                            data.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()
+                            let state = data.lock().unwrap_or_else(|e| e.into_inner());
+                            // No new buffer, but this commit may carry a new
+                            // `buffer_scale`/`buffer_transform` (in `attrs`,
+                            // already applied). The size the renderer state
+                            // remembers is the previous commit's — computed
+                            // with the old scale and transform — so reading
+                            // `buffer_size()` here validates a viewport
+                            // against yesterday's bounds and lets a source
+                            // rect the new transform puts out of buffer
+                            // through. Recompute from the attached buffer's
+                            // own dimensions under the new scale/transform;
+                            // the remembered size is only the fallback for
+                            // a buffer whose dimensions cannot be asked for.
+                            state
+                                .buffer()
+                                .and_then(|buffer| {
+                                    smithay::backend::renderer::buffer_dimensions(buffer)
+                                })
+                                .map(|dims| {
+                                    dims.to_logical(
+                                        attrs.buffer_scale,
+                                        smithay::utils::Transform::from(attrs.buffer_transform),
+                                    )
+                                })
+                                .or_else(|| state.buffer_size())
                         }),
                 }
             };
@@ -221,6 +245,12 @@ impl CompositorHandler for ViewportState {
         });
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
             let mut acquire = None;
+            // This commit replaces the attached buffer with something no
+            // dmabuf fence describes: a fresh SHM buffer, or a null buffer
+            // unmapping the surface. Distinguished from `buffer == None`
+            // below, where the previous buffer (and any point carried for
+            // it) is still the one on screen.
+            let mut replaced_without_dmabuf = false;
             let dmabuf = with_states(surface, |states| {
                 let mut attributes = states.cached_state.get::<SurfaceAttributes>();
                 if matches!(
@@ -242,14 +272,31 @@ impl CompositorHandler for ViewportState {
                 );
                 match attributes.pending().buffer.as_ref() {
                     Some(BufferAssignment::NewBuffer(buffer)) => {
-                        smithay::wayland::dmabuf::get_dmabuf(buffer).cloned().ok()
+                        let dmabuf = smithay::wayland::dmabuf::get_dmabuf(buffer).cloned().ok();
+                        if dmabuf.is_none() {
+                            replaced_without_dmabuf = true;
+                        }
+                        dmabuf
                     }
-                    _ => None,
+                    Some(BufferAssignment::Removed) => {
+                        replaced_without_dmabuf = true;
+                        None
+                    }
+                    None => None,
                 }
             });
             // Shared memory is written by the CPU and is finished by the time
-            // the commit arrives; there is nothing to wait for.
+            // the commit arrives, and a null buffer unmaps the surface: there
+            // is nothing to wait for, and neither is described by the point
+            // an earlier dmabuf commit carried for this surface. Left in
+            // place, that stale point held capture back behind work this
+            // surface no longer has on screen, until the surface died. A
+            // commit carrying no buffer assignment keeps the previous
+            // buffer and its point, and is left untouched here.
             let Some(dmabuf) = dmabuf else {
+                if replaced_without_dmabuf {
+                    state.carried_acquire_points.remove(&surface.id());
+                }
                 return;
             };
             let Some(client) = surface.client() else {
@@ -296,28 +343,37 @@ impl CompositorHandler for ViewportState {
                     // Keyed by surface, and replaced each commit: a fast client
                     // cannot grow this map, and the newest point on a timeline
                     // subsumes the older ones. It is still bounded, because a
-                    // client can commit many surfaces at once. Make room
-                    // before the newest point goes in, so the entry that
-                    // describes the work just queued is the one that survives.
-                    if state.carried_acquire_points.len() >= MAX_CARRIED_ACQUIRE_POINTS {
-                        trim_carried_acquire_points(
-                            &mut state.carried_acquire_points,
-                            MAX_CARRIED_ACQUIRE_POINTS - 1,
-                            |point| {
-                                !matches!(
-                                    point.timeline().query_signalled_point(),
-                                    Ok(latest) if latest >= point.point()
-                                )
-                            },
-                        );
-                    }
-                    state.carried_acquire_points.insert(surface.id(), acquire);
+                    // client can commit many surfaces at once. Making room is
+                    // `insert_carried_acquire_point`'s job: it trims only
+                    // ahead of a key that grows the map, and gives up a
+                    // signalled point before a live one.
+                    insert_carried_acquire_point(
+                        &mut state.carried_acquire_points,
+                        MAX_CARRIED_ACQUIRE_POINTS,
+                        surface.id(),
+                        acquire,
+                        |point| {
+                            matches!(
+                                point.timeline().query_signalled_point(),
+                                Ok(latest) if latest >= point.point()
+                            )
+                        },
+                    );
                     return;
                 }
             }
 
             // No explicit point, so the buffer's own fence — which is what a
-            // GL client relies on and what was missing here entirely.
+            // GL client relies on and what was missing here entirely. This
+            // commit supersedes whatever an earlier commit carried for this
+            // surface: the readiness of the buffer now going on screen is
+            // the dmabuf fence blocked on below, not that older point, so
+            // the carried entry goes rather than holding capture back
+            // behind work it no longer describes until the surface dies.
+            // (The blocked-explicit path above returns without reaching
+            // here; its commit is held until its point signals, which
+            // subsumes the carried one on the same timeline.)
+            state.carried_acquire_points.remove(&surface.id());
             if let Ok((blocker, source)) =
                 dmabuf.generate_blocker(smithay::reexports::calloop::Interest::READ)
             {
@@ -458,9 +514,11 @@ impl ViewportState {
         self.notice_fullscreen_commit(surface);
         // A layer surface has no size until it is arranged, and will not
         // paint until it has been configured. `layer_commit` answers whether
-        // the surface is the layer root: a layer map's TOPLEVEL lookup can
-        // only ever match that surface, so a popup or subsurface commit does
-        // not need the scan behind `focus_layer_if_exclusive`.
+        // the surface is the buffered layer root: a layer map's TOPLEVEL
+        // lookup can only ever match that surface, and a root that just
+        // unmapped must not be handed the keyboard back. So a popup or
+        // subsurface commit does not need the scan behind
+        // `focus_layer_if_exclusive`.
         if self.layer_commit(surface) {
             self.focus_layer_if_exclusive(surface);
         }
@@ -837,23 +895,32 @@ impl ShmHandler for ViewportState {
 /// a guard, and an unbounded guard is its own denial of service.
 const MAX_CARRIED_ACQUIRE_POINTS: usize = 64;
 
-/// Keep `points` at `limit`, dropping an unsignalled entry first.
+/// Keep `points` at `limit`, dropping a signalled entry first.
 ///
-/// The newest entry is the one just inserted and is the one most likely to
-/// describe work still ahead of a capture, so an old pending point is the
-/// right thing to give up. The predicate is passed in so this stays testable
-/// without a DRM device.
+/// A signalled point is a dead entry: its fence has fired, so no capture
+/// needs to hold back behind it (the capture path drops such entries on
+/// sight), and giving its slot up loses nothing. A pending point is the
+/// opposite — it is the live hazard the whole carried-points map exists
+/// for, the GPU work a capture readback must not queue behind. Dropping
+/// pending entries ahead of signalled ones therefore threw away the
+/// entries still doing work to keep the ones already done, and let a
+/// capture proceed unsynchronised past a fence that was still ahead of
+/// it. Only when every entry is pending does the trim give up a live
+/// point, which is what keeps a client committing never-signalling
+/// fences from pinning the map — and capture — forever; the newest point
+/// is inserted after the trim, so it is never that victim. The predicate
+/// is passed in so this stays testable without a DRM device.
 fn trim_carried_acquire_points<K, V>(
     points: &mut HashMap<K, V>,
     limit: usize,
-    is_pending: impl Fn(&V) -> bool,
+    is_signalled: impl Fn(&V) -> bool,
 ) where
     K: Eq + Hash + Clone,
 {
     while points.len() > limit {
         let victim = points
             .iter()
-            .find(|(_, point)| is_pending(point))
+            .find(|(_, point)| is_signalled(point))
             .map(|(id, _)| id.clone())
             .or_else(|| points.keys().next().cloned());
         let Some(victim) = victim else {
@@ -863,25 +930,56 @@ fn trim_carried_acquire_points<K, V>(
     }
 }
 
+/// Insert `value` under `key`, keeping the map within `limit` entries.
+///
+/// Room is made only when the key is new: replacing a surface's own point
+/// grows nothing, so trimming ahead of it evicted some other surface's
+/// entry to make space nobody needed. The trim itself is
+/// `trim_carried_acquire_points` to `limit - 1`, so the map holds at most
+/// `limit` once the new entry is in — and the entry just inserted, the
+/// one describing the work just queued, is never the victim.
+fn insert_carried_acquire_point<K, V>(
+    points: &mut HashMap<K, V>,
+    limit: usize,
+    key: K,
+    value: V,
+    is_signalled: impl Fn(&V) -> bool,
+) where
+    K: Eq + Hash + Clone,
+{
+    if !points.contains_key(&key) && points.len() >= limit {
+        trim_carried_acquire_points(points, limit.saturating_sub(1), is_signalled);
+    }
+    points.insert(key, value);
+}
+
 #[cfg(test)]
 mod carried_acquire_tests {
-    use super::trim_carried_acquire_points;
+    use super::{insert_carried_acquire_point, trim_carried_acquire_points};
     use std::collections::HashMap;
 
+    /// `true` once the fence has signalled: the entry is dead weight.
+    fn signalled(point: &bool) -> bool {
+        *point
+    }
+
     #[test]
-    fn the_cap_drops_a_pending_point_before_a_signalled_one() {
+    fn the_cap_drops_a_signalled_point_before_a_pending_one() {
         let mut points = HashMap::new();
-        points.insert(1u32, false); // signalled: not a capture hazard
-        points.insert(2u32, true); // pending: the wedge this bound is for
+        points.insert(1u32, true); // signalled: no capture waits behind it
+        points.insert(2u32, false); // pending: the live hazard
 
         // Make room the way the commit path does, before inserting the newest
         // point, so the point just committed is never the one dropped.
-        trim_carried_acquire_points(&mut points, 1, |pending| *pending);
-        points.insert(3u32, true);
+        trim_carried_acquire_points(&mut points, 1, signalled);
+        points.insert(3u32, false);
 
         assert_eq!(points.len(), 2);
-        assert!(!points.contains_key(&2), "the pending entry goes first");
-        assert!(points.contains_key(&1));
+        assert!(
+            !points.contains_key(&1),
+            "the signalled entry goes first: it describes no work ahead"
+        );
+        assert!(points.contains_key(&2), "the pending entry survives");
         assert!(points.contains_key(&3));
     }
 
@@ -889,9 +987,64 @@ mod carried_acquire_tests {
     fn the_cap_still_fits_the_newest_point_when_everything_is_pending() {
         let mut points = HashMap::new();
         for id in 1..=3u32 {
-            points.insert(id, true);
+            points.insert(id, false);
         }
-        trim_carried_acquire_points(&mut points, 2, |pending| *pending);
+        trim_carried_acquire_points(&mut points, 2, signalled);
         assert_eq!(points.len(), 2);
+    }
+
+    #[test]
+    fn replacing_a_surfaces_point_at_the_cap_evicts_nobody() {
+        let mut points = HashMap::new();
+        points.insert(1u32, true);
+        points.insert(2u32, false);
+
+        // The map is at its cap of 2 and this insert only replaces key 2:
+        // nothing grows, so no other surface loses its point to make room.
+        insert_carried_acquire_point(&mut points, 2, 2u32, false, signalled);
+
+        assert_eq!(points.len(), 2);
+        assert!(points.contains_key(&1));
+        assert!(points.contains_key(&2));
+    }
+
+    #[test]
+    fn a_new_key_at_the_cap_makes_room_by_dropping_the_signalled_point() {
+        let mut points = HashMap::new();
+        points.insert(1u32, true);
+        points.insert(2u32, false);
+
+        insert_carried_acquire_point(&mut points, 2, 3u32, false, signalled);
+
+        assert_eq!(points.len(), 2);
+        assert!(!points.contains_key(&1), "the signalled entry goes first");
+        assert!(points.contains_key(&2), "the pending entry survives");
+        assert!(points.contains_key(&3), "and the newest point is in");
+    }
+
+    #[test]
+    fn shm_null_and_implicit_commits_drop_the_carried_point() {
+        // The pre-commit hook is the only place this can be observed without
+        // a DRM device to mint a real `DrmSyncPoint` with (the harness is
+        // SHM-only), so pin the three removals in the hook's source: the
+        // SHM/null replacement branch, and the implicit-fence fall-through.
+        let source = include_str!("compositor.rs");
+        let start = source
+            .find("add_pre_commit_hook::<Self, _>")
+            .expect("the pre-commit hook registration");
+        let hook = source[start..]
+            .split("fn commit(")
+            .next()
+            .expect("the pre-commit hook");
+        assert!(
+            hook.contains("replaced_without_dmabuf"),
+            "the hook distinguishes a buffer replacement from a bufferless commit"
+        );
+        assert_eq!(
+            hook.matches("state.carried_acquire_points.remove(&surface.id());")
+                .count(),
+            2,
+            "one removal for SHM/null replacements, one for the implicit fence"
+        );
     }
 }

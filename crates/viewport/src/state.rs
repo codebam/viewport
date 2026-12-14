@@ -1185,9 +1185,13 @@ pub struct ViewportState {
     /// there is already GPU work ahead of any capture service, so capture is
     /// held back until the point signals. Keyed by the committing surface so a
     /// fast client replaces instead of accumulating; a destroyed surface's
-    /// entry is forgotten (it can never commit again) and the map is bounded
-    /// on insert by evicting the oldest point that has not signalled, so a
-    /// client that only ever creates surfaces cannot pin capture forever.
+    /// entry is forgotten (it can never commit again), a commit that puts a
+    /// buffer no fence describes on screen (SHM, null, or a dmabuf on its
+    /// implicit fence) drops it too, and the map is bounded on insert by
+    /// giving up a point whose fence has already signalled before a live
+    /// one — a signalled point is a dead entry no capture needs to wait
+    /// behind — so a client that only ever creates surfaces cannot pin
+    /// capture forever.
     pub carried_acquire_points:
         std::collections::HashMap<ObjectId, smithay::wayland::drm_syncobj::DrmSyncPoint>,
     /// A capture retry tick is armed. Only one may be outstanding, so a gate

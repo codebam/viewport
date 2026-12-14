@@ -191,10 +191,13 @@ impl ViewportState {
 
     /// Size a layer surface and send its configure, once it has committed.
     ///
-    /// Returns whether the committing surface was the root layer surface, i.e.
-    /// the owning surface of a layer. Only that surface can be found by a
-    /// TOPLEVEL layer lookup, so the commit handler can skip the
-    /// keyboard-interactivity scan for popups and subsurfaces.
+    /// Returns whether the committing surface is the root layer surface
+    /// *with a buffer attached* — the only surface a TOPLEVEL layer lookup
+    /// can find, and the only state in which it may take the keyboard, so
+    /// the commit handler can skip the keyboard-interactivity scan for
+    /// popups, subsurfaces, and a root that has just unmapped (or not yet
+    /// painted): none of those is visible, and handing the keyboard to one
+    /// is focus on an invisible surface.
     ///
     /// Called from the commit handler: a layer surface has no size until it
     /// has been arranged, and it will not paint until it has been configured.
@@ -282,7 +285,11 @@ impl ViewportState {
         if changed || pointer_stack_changed {
             let _ = self.refresh_pointer_focus();
         }
-        is_root
+        // Not merely `is_root`: a root whose buffer just went away has
+        // just had its focus cleared above, and answering true here sent
+        // the caller straight back into `focus_layer_if_exclusive` to
+        // hand the keyboard to the invisible surface again.
+        is_root && has_buffer
     }
 
     /// Give a layer surface the keyboard if it asked for it.
@@ -299,6 +306,16 @@ impl ViewportState {
         // keyboard; a layer that commits behind it stays unfocused until the
         // session unlocks.
         if self.locked {
+            return;
+        }
+
+        // An unbuffered surface is not on screen yet: the initial commit
+        // that earns a layer its configure, and the commit that unmaps it,
+        // both ask for exclusive interactivity while nothing is drawn.
+        // The keyboard belongs to a surface that is actually painted.
+        let has_buffer =
+            with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
+        if !has_buffer {
             return;
         }
 
@@ -324,6 +341,37 @@ impl ViewportState {
                 .map(|focus| focus.is_surface(surface))
                 .unwrap_or(false);
             if already {
+                return;
+            }
+            // Nor from another exclusive layer surface: two launchers
+            // committing in turn would otherwise ping-pong the keyboard
+            // on every commit either of them made, each repaint taking
+            // the keys from the other for no user's reason. Whoever
+            // holds it keeps it until a press or an unmap moves it; an
+            // ordinary window, by contrast, is exactly what an exclusive
+            // layer exists to take the keyboard from.
+            let other_exclusive_holds = keyboard.current_focus().is_some_and(|focus| {
+                !focus.is_surface(surface) && {
+                    let holder = focus.surface().clone();
+                    let mut root = holder.clone();
+                    let mut owner = crate::layer::owner(&root);
+                    while owner.is_none() {
+                        match get_parent(&root) {
+                            Some(parent) => {
+                                root = parent;
+                                owner = crate::layer::owner(&root);
+                            }
+                            None => break,
+                        }
+                    }
+                    owner.is_some_and(|(_, layer)| {
+                        layer.wl_surface() != surface
+                            && layer.cached_state().keyboard_interactivity
+                                == KeyboardInteractivity::Exclusive
+                    })
+                }
+            });
+            if other_exclusive_holds {
                 return;
             }
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -694,5 +742,157 @@ mod tests {
 
         popup_surface.destroy();
         assert!(h.try_pump().is_ok());
+    }
+
+    fn keyboard_focus_surface(h: &Harness) -> Option<ServerSurface> {
+        h.state
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .map(|focus| focus.surface().clone())
+    }
+
+    /// Create an exclusive layer surface and make its initial (unbuffered)
+    /// commit, which is what earns it a configure.
+    fn create_exclusive_layer(
+        h: &mut Harness,
+        namespace: &str,
+    ) -> (
+        zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        wl_surface::WlSurface,
+    ) {
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.clone().expect("compositor");
+        let layer_shell = h.client.layer_shell.clone().expect("layer shell");
+
+        let surface = compositor.create_surface(&qh, ());
+        let layer = layer_shell.get_layer_surface(
+            &surface,
+            None,
+            ClientLayer::Top,
+            namespace.to_owned(),
+            &qh,
+            (),
+        );
+        layer.set_anchor(Anchor::Top | Anchor::Left);
+        layer.set_exclusive_zone(0);
+        layer.set_size(200, 100);
+        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        surface.commit();
+        h.pump();
+        (layer, surface)
+    }
+
+    /// Answer the pending configure and paint: the first commit at which the
+    /// surface is actually on screen.
+    fn paint_exclusive_layer(
+        h: &mut Harness,
+        layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        surface: &wl_surface::WlSurface,
+        namespace: &str,
+    ) {
+        let qh = h.queue.handle();
+        let shm = h.client.shm.clone().expect("shm");
+        let serial = h
+            .client
+            .layer_configure_serials
+            .pop()
+            .expect("initial layer configure");
+        let (configured_width, configured_height) =
+            h.client.layer_sizes.pop().expect("configured layer size");
+        layer.ack_configure(serial);
+        let buffer = make_shm_buffer(
+            &shm,
+            &qh,
+            configured_width as i32,
+            configured_height as i32,
+            namespace,
+        );
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        h.pump();
+    }
+
+    #[test]
+    fn an_unbuffered_exclusive_layer_does_not_take_the_keyboard() {
+        let mut h = Harness::new("exclusive-unbuffered");
+        let webview_id = h.create_and_map(200, 200, "exclusive-unbuffered-window").0;
+        h.state
+            .handle_request(viewport_ipc::Request::ViewFocus { id: webview_id });
+        let webview = h.state.views.get(webview_id).unwrap().surface().unwrap();
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&webview),
+            "the window holds the keyboard to start with"
+        );
+
+        // The initial commit asks for exclusive interactivity before a
+        // buffer exists. Nothing is drawn yet, so the keyboard stays put;
+        // it moves only once the surface has actually painted.
+        let (layer, surface) = create_exclusive_layer(&mut h, "exclusive-unbuffered-layer");
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&webview),
+            "an unbuffered exclusive layer must not steal focus from the window"
+        );
+
+        paint_exclusive_layer(&mut h, &layer, &surface, "exclusive-unbuffered-layer");
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&server_surface(&h, "exclusive-unbuffered-layer")),
+            "once painted, the exclusive layer takes the keyboard"
+        );
+    }
+
+    #[test]
+    fn two_exclusive_layers_do_not_ping_pong_the_keyboard() {
+        let mut h = Harness::new("exclusive-pingpong");
+
+        let (layer_a, surface_a) = create_exclusive_layer(&mut h, "launcher-a");
+        paint_exclusive_layer(&mut h, &layer_a, &surface_a, "launcher-a");
+        let a = server_surface(&h, "launcher-a");
+        assert_eq!(keyboard_focus_surface(&h).as_ref(), Some(&a));
+
+        // A second exclusive layer painting must not take the keyboard from
+        // the first, nor hand it back on its next repaint: whoever holds it
+        // keeps it until a press or an unmap moves it.
+        let (layer_b, surface_b) = create_exclusive_layer(&mut h, "launcher-b");
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&a),
+            "the second launcher's unbuffered commit leaves focus alone"
+        );
+        paint_exclusive_layer(&mut h, &layer_b, &surface_b, "launcher-b");
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&a),
+            "the second launcher's first paint does not steal the keyboard"
+        );
+        surface_a.commit();
+        h.pump();
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&a),
+            "and a repaint by the holder does not hand it over either"
+        );
+
+        // When the holder unmaps, focus is released rather than passed to
+        // the other launcher behind its back; the other launcher takes it
+        // on its own next commit, while it is still painted.
+        surface_a.attach(None, 0, 0);
+        surface_a.commit();
+        h.pump();
+        assert_eq!(
+            keyboard_focus_surface(&h),
+            None,
+            "unmapping the holder releases the keyboard"
+        );
+        surface_b.commit();
+        h.pump();
+        assert_eq!(
+            keyboard_focus_surface(&h).as_ref(),
+            Some(&server_surface(&h, "launcher-b")),
+            "with the keyboard free, the painted launcher takes it on commit"
+        );
     }
 }
