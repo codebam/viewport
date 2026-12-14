@@ -31,7 +31,8 @@ without breaking one.
 
 The message vocabulary in `crates/viewport-ipc` — as of 0.12.0, 114
 `Request` variants and 46 `Event` variants, 156 distinct wire names
-(`session.lock`, `session.unlock`, `shell.command` and `tray.menu.closed` travel both ways) — on both transports: the page bridge
+(`session.lock`, `session.unlock`, `shell.command` and `tray.menu.closed`
+travel both ways) — on both transports: the page bridge
 and the control socket, which speak the same set. The wire names, the
 field names, the field meanings and the documented defaults are the
 contract. `docs/ipc.md` is its reference; the MIT licence on
