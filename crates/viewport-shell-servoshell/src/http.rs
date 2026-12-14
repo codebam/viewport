@@ -425,6 +425,23 @@ fn handle_events(stream: &TcpStream, bridge: &Bridge, target: &str, keep: bool) 
     let fresh = query_value(target, "fresh").as_deref() == Some("1");
     let (next, items) = bridge.queue.since(after, fresh);
     if items.is_empty() {
+        // The compositor socket is closed and there is nothing left to hand
+        // over. A 204 here would be a tight keep-alive loop: the injected
+        // pump reads a 204 as "nothing yet" and asks again immediately, until
+        // the browser dies with this process. Refuse the poll instead — the
+        // non-JSON error body rejects `response.json()` in the page and sends
+        // it down its 250ms backoff — and close the connection rather than
+        // keep it for the next spin.
+        if bridge.queue.is_closed() {
+            respond(
+                stream,
+                503,
+                "text/plain",
+                "the compositor bridge is closed",
+                false,
+            )?;
+            return Ok(Flow::Close);
+        }
         // A mark past the end of the log is answered with that end as a
         // body rather than as a 204: a 204 carries no mark, so the poller
         // would retry its impossible `after` for ever, one timeout at a
@@ -552,6 +569,7 @@ fn respond(
         400 => "Bad Request",
         403 => "Forbidden",
         413 => "Content Too Large",
+        503 => "Service Unavailable",
         _ => "Not Found",
     };
     let mut head = format!(
@@ -1113,6 +1131,32 @@ mod tests {
         let answer = request(bridge.port, "GET /events?after=0", "");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("one"), "{answer}");
+    }
+
+    /// Once the compositor socket is closed the poll is refused on a closing
+    /// connection, not answered with a 204 on a kept one.
+    ///
+    /// A 204 makes the injected pump ask again immediately, which would spin
+    /// this server until the browser dies. Events that were already queued
+    /// before the close are still delivered; only the empty poll is refused.
+    #[test]
+    fn a_poll_after_the_queue_closed_is_refused_instead_of_spinning() {
+        let bridge = TestBridge::start();
+        bridge
+            .queue
+            .push(Item::Event(r#"{"type":"last"}"#.to_owned()));
+        bridge.queue.close();
+
+        let answer = request(bridge.port, "GET /events?after=0", "");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("last"), "{answer}");
+
+        let answer = request(bridge.port, "GET /events?after=1", "");
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        assert!(
+            answer.contains("Connection: close"),
+            "the connection to a closed bridge must not be kept: {answer}"
+        );
     }
 
     /// A body that ends early: the peer promised more bytes than it sent and

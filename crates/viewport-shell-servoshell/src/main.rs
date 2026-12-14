@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use viewport_shell_bridge::{extra_args_env, init_tracing, random_hex, Line, Options};
 
 use crate::http::{serve, Bridge};
@@ -167,23 +167,38 @@ fn main() -> Result<()> {
     let scripts = ScriptDir::write(&bridge_script(port, &bridge.token))?;
     let mut child = start(&options, scripts.path())?;
 
-    let status = loop {
+    let (status, asked_to_stop) = loop {
         if let Some(status) = child.try_wait().context("waiting for servoshell")? {
-            break status;
+            break (status, false);
         }
         if queue.is_closed() {
             tracing::info!("the compositor closed the socket; stopping servoshell");
-            break stop(&mut child)?;
+            break (stop(&mut child)?, true);
         }
         if STOPPING.load(Ordering::Relaxed) {
             tracing::info!("asked to stop; stopping servoshell");
-            break stop(&mut child)?;
+            break (stop(&mut child)?, true);
         }
         std::thread::sleep(CHILD_POLL);
     };
 
     tracing::info!("servoshell exited: {status}");
+    if child_failed(&status, asked_to_stop) {
+        return Err(anyhow!("servoshell exited abnormally: {status}"));
+    }
     Ok(())
+}
+
+/// Whether a finished servoshell means the shell failed.
+///
+/// A stop this process asked for — the compositor closed the control socket,
+/// or a stop signal arrived — is the ordinary end of a session, whatever exit
+/// or signal status it leaves behind. A child that ended on its own without
+/// success crashed or refused to run, and must not be reported to the
+/// compositor as a clean exit: this process's status is how it tells a shell
+/// that finished from one that died.
+fn child_failed(status: &std::process::ExitStatus, asked_to_stop: bool) -> bool {
+    !asked_to_stop && !status.success()
 }
 
 /// Stop servoshell, and wait for it.
@@ -255,5 +270,24 @@ mod tests {
         );
         assert_eq!(first.len(), 32);
         assert_ne!(first, second);
+    }
+
+    /// A child that dies on its own without success is a failed shell; a stop
+    /// this process asked for is the ordinary end of a session and exits 0.
+    #[test]
+    fn an_abnormal_child_exit_is_a_failure_but_a_requested_stop_is_not() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let ok = std::process::ExitStatus::from_raw(0);
+        let failed = std::process::ExitStatus::from_raw(3 << 8);
+        let crashed = std::process::ExitStatus::from_raw(libc::SIGSEGV);
+        let terminated = std::process::ExitStatus::from_raw(libc::SIGTERM);
+
+        assert!(!child_failed(&ok, false));
+        assert!(child_failed(&failed, false));
+        assert!(child_failed(&crashed, false));
+        // The SIGTERM `stop` sent is not the shell failing.
+        assert!(!child_failed(&terminated, true));
+        assert!(!child_failed(&failed, true));
     }
 }

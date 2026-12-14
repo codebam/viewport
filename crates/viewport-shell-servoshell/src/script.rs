@@ -22,8 +22,11 @@ pub(crate) struct ScriptDir(PathBuf);
 
 impl ScriptDir {
     pub(crate) fn write(script: &str) -> Result<Self> {
-        let dir = private_dir("viewport-shell-servoshell")?;
-        let path = dir.join("viewport-bridge.js");
+        // Wrap the directory in the RAII handle as soon as it exists: a failed
+        // `open` or `write_all` below drops `dir` on the way out, removing the
+        // directory and any partial file instead of leaking it under /tmp.
+        let dir = Self(private_dir("viewport-shell-servoshell")?);
+        let path = dir.path().join("viewport-bridge.js");
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -31,8 +34,8 @@ impl ScriptDir {
             .open(&path)
             .with_context(|| format!("creating {}", path.display()))?;
         file.write_all(script.as_bytes())
-            .with_context(|| format!("writing the bridge script into {}", dir.display()))?;
-        Ok(Self(dir))
+            .with_context(|| format!("writing the bridge script into {}", dir.path().display()))?;
+        Ok(dir)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -232,6 +235,24 @@ mod tests {
         assert!(
             script.contains("fresh = 0"),
             "a page that never stops calling itself new is never reloaded again"
+        );
+    }
+
+    /// The directory is owned by the handle for its whole life, so it is
+    /// removed on drop and would be removed on a failed write too.
+    #[test]
+    fn a_script_dir_owns_its_directory_until_dropped() {
+        let dir = ScriptDir::write("// bridge").expect("a script directory");
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir(), "{path:?}");
+        assert_eq!(
+            std::fs::read_to_string(path.join("viewport-bridge.js")).expect("the script"),
+            "// bridge"
+        );
+        drop(dir);
+        assert!(
+            !path.exists(),
+            "the script directory was left behind: {path:?}"
         );
     }
 }

@@ -81,6 +81,7 @@ extern "C" {
         destroy: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
         flags: u32,
     ) -> u64;
+    fn g_signal_handler_disconnect(instance: *mut c_void, handler_id: u64);
     fn g_error_free(error: *mut GError);
     fn g_free(pointer: *mut c_void);
 
@@ -236,9 +237,16 @@ pub struct WebView {
     /// string ready to hand back to WebKit. [`WebView::reload`] returns to it
     /// when the document on screen is not one on the allowed shell origin.
     shell_uri: std::cell::RefCell<Option<CString>>,
-    // Kept alive as long as the signal handler can fire.
-    _messages: Box<MessageContext>,
-    _crash: Box<Box<dyn CrashSink>>,
+    /// The GObject signal handlers connected on `manager` and `view`, as
+    /// returned by `g_signal_connect_data`.
+    ///
+    /// Each handler's data is a Rust `Box` owned by the signal connection
+    /// through a destroy notifier (`drop_message_context` /
+    /// `drop_crash_sink`). Disconnecting both in [`Drop`] frees that data and
+    /// leaves nothing for WebKit to emit into if it still holds a reference to
+    /// either object.
+    script_handler: u64,
+    terminated_handler: u64,
     // The display must outlive the view.
     //
     // `Rc` and not `Arc`: `Display` wraps a raw WPE pointer and is neither
@@ -270,16 +278,15 @@ impl WebView {
             return Err(anyhow!(message));
         }
 
-        let mut messages = Box::new(MessageContext {
+        let messages = Box::new(MessageContext {
             // Double-boxed so the trait object is one thin pointer that
             // survives being cast through `void *`.
             sink: Box::new(sink),
             view: std::ptr::null_mut(),
         });
-        let user = &mut *messages as *mut MessageContext as *mut c_void;
-
-        let mut crash = Box::new(crash);
-        let crash_user = &mut *crash as *mut Box<dyn CrashSink> as *mut c_void;
+        // Kept as a Box until the signal that owns it is connected, so the
+        // early error paths below simply drop it.
+        let crash = Box::new(crash);
 
         // SAFETY: every call below is a plain GObject function on objects
         // this owns, with arguments that outlive the call.
@@ -335,16 +342,25 @@ impl WebView {
             webkit_user_script_unref(guard);
 
             // Detailed signal: only messages for our handler name.
+            //
+            // The handler data is a `Box` whose ownership passes to the signal
+            // connection: `drop_message_context` is its destroy notifier, so
+            // it is freed exactly once when the handler is disconnected (in
+            // `WebView::drop`) or the manager is finalised. Keeping it as a
+            // `Box` in `WebView` would leave a Rust reference aliasing the raw
+            // pointer C holds, and leaving the handler connected past this
+            // struct would let WebKit emit into freed memory.
             let signal = CString::new("script-message-received::viewport").unwrap();
-            g_signal_connect_data(
+            let messages = Box::into_raw(messages);
+            let script_handler = g_signal_connect_data(
                 manager,
                 signal.as_ptr(),
                 Some(std::mem::transmute::<
                     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
                     unsafe extern "C" fn(),
                 >(on_script_message)),
-                user,
-                None,
+                messages.cast(),
+                Some(drop_message_context),
                 0,
             );
 
@@ -372,27 +388,36 @@ impl WebView {
             g_value_unset(&mut manager_value);
 
             if view.is_null() {
+                // The manager's unref finalises it (nothing else holds a
+                // reference yet), which disconnects the signal and runs the
+                // destroy notifier that frees `messages`.
                 g_object_unref(manager);
                 return Err(anyhow!("the web view could not be created"));
             }
 
             // The signal handler is connected already, but cannot fire until
             // the page exists; point it at the view before that is possible.
-            messages.view = view;
+            // Writing through the raw pointer the signal owns leaves no Rust
+            // reference aliasing it.
+            (*messages).view = view;
 
             // Connected on the view rather than the content manager, because
             // this is the view's signal — and only once the view exists, which
             // is why it is here and not up with the message handler.
+            //
+            // As with the message handler, the signal connection owns the
+            // `Box<Box<dyn CrashSink>>` through its destroy notifier.
             let terminated = CString::new("web-process-terminated").unwrap();
-            g_signal_connect_data(
+            let crash = Box::into_raw(crash);
+            let terminated_handler = g_signal_connect_data(
                 view,
                 terminated.as_ptr(),
                 Some(std::mem::transmute::<
                     unsafe extern "C" fn(*mut c_void, u32, *mut c_void),
                     unsafe extern "C" fn(),
                 >(on_web_process_terminated)),
-                crash_user,
-                None,
+                crash.cast(),
+                Some(drop_crash_sink),
                 0,
             );
 
@@ -407,8 +432,8 @@ impl WebView {
                 view,
                 manager,
                 shell_uri: std::cell::RefCell::new(None),
-                _messages: messages,
-                _crash: crash,
+                script_handler,
+                terminated_handler,
                 _display: display,
             })
         }
@@ -574,8 +599,18 @@ impl WebView {
 
 impl Drop for WebView {
     fn drop(&mut self) {
-        // SAFETY: both were referenced on construction and are dropped once.
+        // SAFETY: both handlers were connected in `new` on objects this still
+        // holds a reference to, and are disconnected once. Disconnecting runs
+        // the signal's destroy notifier, freeing the Rust state behind it, so
+        // nothing can be emitted into it afterwards. The unrefs release the
+        // references taken at construction.
         unsafe {
+            if self.script_handler != 0 {
+                g_signal_handler_disconnect(self.manager, self.script_handler);
+            }
+            if self.terminated_handler != 0 {
+                g_signal_handler_disconnect(self.view, self.terminated_handler);
+            }
             g_object_unref(self.view);
             g_object_unref(self.manager);
         }
@@ -597,6 +632,28 @@ unsafe fn current_main_uri(view: *mut c_void) -> Option<String> {
     Some(CStr::from_ptr(uri).to_string_lossy().into_owned())
 }
 
+/// Frees the `MessageContext` owned by a script-message signal connection.
+///
+/// Passed as `g_signal_connect_data`'s destroy notifier: GLib runs it when the
+/// handler is disconnected — in [`WebView::drop`], or when its manager is
+/// finalised — so the box stays alive for every possible emission and is freed
+/// exactly once.
+unsafe extern "C" fn drop_message_context(data: *mut c_void, _closure: *mut c_void) {
+    if !data.is_null() {
+        drop(Box::from_raw(data as *mut MessageContext));
+    }
+}
+
+/// Frees the `CrashSink` owned by a `web-process-terminated` connection.
+///
+/// The counterpart of [`drop_message_context`] for the crash signal's
+/// double-boxed trait object.
+unsafe extern "C" fn drop_crash_sink(data: *mut c_void, _closure: *mut c_void) {
+    if !data.is_null() {
+        drop(Box::from_raw(data as *mut Box<dyn CrashSink>));
+    }
+}
+
 /// The `script-message-received` handler.
 ///
 /// WebKit does not say which frame sent the message, so the subframe guard
@@ -614,11 +671,14 @@ unsafe extern "C" fn on_script_message(
 
     // A panic must not unwind into C.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let messages = &mut *(user as *mut MessageContext);
-        if messages.view.is_null() {
+        // The signal connection owns this box; access it through the raw
+        // pointer GLib handed back rather than materialising a Rust reference
+        // to it (no `Box` in `WebView` aliases it any more).
+        let messages = user.cast::<MessageContext>();
+        if (*messages).view.is_null() {
             return;
         }
-        let allowed = current_main_uri(messages.view)
+        let allowed = current_main_uri((*messages).view)
             .as_deref()
             .map(viewport_ipc::js::shell_url_allowed)
             .unwrap_or(false);
@@ -647,7 +707,7 @@ unsafe extern "C" fn on_script_message(
         }
 
         if let Ok(json) = CStr::from_ptr(text).to_str() {
-            messages.sink.message(json);
+            (*messages).sink.message(json);
         }
         g_free(text as *mut c_void);
     }));
@@ -662,8 +722,10 @@ unsafe extern "C" fn on_web_process_terminated(_view: *mut c_void, reason: u32, 
     // A panic must not unwind into C — and this one runs while WebKit is
     // already handling a death, which is the worst place to add a second.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let sink = &mut *(user as *mut Box<dyn CrashSink>);
-        sink.terminated(Termination::from_raw(reason));
+        // The signal connection owns this box; access it through the raw
+        // pointer GLib handed back rather than materialising a Rust reference.
+        let sink = user.cast::<Box<dyn CrashSink>>();
+        (*sink).terminated(Termination::from_raw(reason));
     }));
 }
 
@@ -769,5 +831,53 @@ mod tests {
             unsafe { take_error(std::ptr::null_mut(), "wpe_display_connect failed") },
             "wpe_display_connect failed"
         );
+    }
+
+    struct DropCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl MessageSink for DropCounter {
+        fn message(&mut self, _json: &str) {}
+    }
+
+    impl CrashSink for DropCounter {
+        fn terminated(&mut self, _reason: Termination) {}
+    }
+
+    /// The signal destroy notifiers free the boxed handler state exactly once
+    /// — the state stays alive for every emission and is not leaked — and
+    /// tolerate the null data pointer GLib may pass.
+    #[test]
+    fn the_signal_destroy_notifiers_free_their_handler_state() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let context = Box::into_raw(Box::new(MessageContext {
+            sink: Box::new(Box::new(DropCounter(drops.clone()))),
+            view: std::ptr::null_mut(),
+        }));
+        // SAFETY: `context` came from `Box::into_raw` above and has not been
+        // freed; the second argument is the unused GClosure.
+        unsafe { drop_message_context(context.cast(), std::ptr::null_mut()) };
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let crash = Box::into_raw(Box::new(
+            Box::new(DropCounter(drops.clone())) as Box<dyn CrashSink>
+        ));
+        // SAFETY: `crash` came from `Box::into_raw` above and has not been
+        // freed.
+        unsafe { drop_crash_sink(crash.cast(), std::ptr::null_mut()) };
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // SAFETY: the notifiers check for a null data pointer first.
+        unsafe {
+            drop_message_context(std::ptr::null_mut(), std::ptr::null_mut());
+            drop_crash_sink(std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }
