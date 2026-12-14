@@ -28,6 +28,14 @@ pub struct Account {
 
 pub enum Message {
     Usage(Vec<Usage>),
+    /// The answer to one `view.query`'s replay request. `client` is the
+    /// asker's connection id (0 for the in-process shell, which is answered
+    /// by broadcast); the event loop routes it to that client alone, so a
+    /// query from one socket client does not replay AI usage to the shell.
+    Replay {
+        usage: Vec<Usage>,
+        client: u64,
+    },
     Auth {
         state: &'static str,
         url: Option<String>,
@@ -85,8 +93,15 @@ impl AiUsage {
     }
 
     pub fn replay(&self) {
+        self.replay_to(0);
+    }
+
+    /// Ask the worker to replay the last sample to one client's `view.query`
+    /// answer (client 0 broadcasts, as the in-process shell has no socket of
+    /// its own).
+    pub fn replay_to(&self, client: u64) {
         if let Some(worker) = &self.worker {
-            let _ = worker.send(Command::Replay);
+            let _ = worker.send(Command::Replay(client));
         }
     }
 }
@@ -111,7 +126,7 @@ pub fn account(widget: &crate::config::BarWidgetConfig) -> Option<Account> {
 
 enum Command {
     Configure(Vec<Account>),
-    Replay,
+    Replay(u64),
     LoginOpenai,
     LoginFinished(Result<(), String>),
 }
@@ -154,8 +169,14 @@ fn worker(
                 accounts = next;
                 true
             }
-            Ok(Command::Replay) => {
-                if events.send(Message::Usage(last.clone())).is_err() {
+            Ok(Command::Replay(client)) => {
+                if events
+                    .send(Message::Replay {
+                        usage: last.clone(),
+                        client,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 continue;

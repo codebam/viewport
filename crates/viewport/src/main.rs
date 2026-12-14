@@ -996,6 +996,9 @@ fn run() -> Result<()> {
                     crate::ai_usage::Message::Usage(usage) => {
                         state.notify(&viewport_ipc::Event::AiUsage { usage });
                     }
+                    crate::ai_usage::Message::Replay { usage, client } => {
+                        state.answer(client, &viewport_ipc::Event::AiUsage { usage });
+                    }
                     crate::ai_usage::Message::Auth {
                         state: auth_state,
                         url,

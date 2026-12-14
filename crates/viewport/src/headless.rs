@@ -60,6 +60,18 @@ pub struct Headless {
     renderer: Option<GlesRenderer>,
 }
 
+impl Headless {
+    /// The mode every virtual output this subsystem creates is given.
+    ///
+    /// The caller that checks whether another virtual output fits in the
+    /// layout needs the size `add` is about to program, not whatever mode an
+    /// existing virtual head has since been configured to — and it needs it
+    /// even before the first virtual head exists.
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+}
+
 /// Open a renderer that needs neither a display nor a device node.
 ///
 /// GLES, and not the Vulkan renderer this compositor draws with everywhere

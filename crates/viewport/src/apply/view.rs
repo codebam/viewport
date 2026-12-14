@@ -485,6 +485,7 @@ pub(super) fn view_layout(
         configure_size((resolved.box_.width, resolved.box_.height), view.min_size());
 
     state.last_layout = Some(std::time::Instant::now());
+    let overview = state.overview;
     let view = state.views.get_mut(layout.id).expect("just looked it up");
     // Whether this layout moves the window: the screen a fullscreen view covers
     // is decided from this rectangle, so a window carried to another monitor —
@@ -507,6 +508,7 @@ pub(super) fn view_layout(
     view.box_ = resolved.box_;
     view.scale = resolved.scale;
     view.clip = resolved.clip;
+    view.overview_scaled = overview;
     // Absent means there is nothing of this window's frame that has to be
     // drawn above anything, which is every tiled window. Bounded, because
     // the frame build subtracts the output's origin from it in raw `i32`

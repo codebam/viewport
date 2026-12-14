@@ -153,11 +153,30 @@ SUB_OUT="$WORK/subscribe.jsonl"
 SUB_PID=$!
 sleep 0.5
 
-# `view.query` replays screencast.active (false with no streams).
-msg -t view.query >/dev/null 2>&1
-sleep 0.5
+# `view.query` replays screencast.active (false with no streams). A query is
+# answered on the asking connection alone and carries more events than the CLI
+# prints, so read the whole reply on a raw socket of its own.
+QUERY_OUT=$(
+python3 - "$SOCKET" <<'PY'
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+sock.sendall(b'{"type":"view.query"}\n')
+sock.settimeout(0.5)
+chunks = []
+try:
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+except socket.timeout:
+    pass
+sys.stdout.write(b"".join(chunks).decode("utf-8", "replace"))
+PY
+)
 check "view.query replays screencast.active false with no streams" yes \
-	"$(grep '"type":"screencast.active"' "$SUB_OUT" | tail -1 | grep -q '"active":false' && echo yes || echo no)"
+	"$(printf '%s' "$QUERY_OUT" | grep '\"type\":\"screencast.active\"' | tail -1 | grep -q '\"active\":false' && echo yes || echo no)"
 
 # --- session.save / session.query -----------------------------------------
 # The state is opaque below its header, but it has to be a complete JSON

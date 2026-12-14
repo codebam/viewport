@@ -68,6 +68,29 @@ impl ViewportState {
         self.post(event);
     }
 
+    /// Answer one client alone, rather than broadcasting to everything
+    /// listening.
+    ///
+    /// A query is one client asking a question; its answer belongs on that
+    /// connection and nowhere else. Broadcasting it through [`Self::notify`]
+    /// let any same-user client that `reads_only` lets ask make the
+    /// compositor replay the whole config and window list, or a history, to
+    /// the desktop shell and every other subscriber as often as it liked.
+    /// Client zero is the in-process shell and has no socket connection of
+    /// its own, so its answer still goes through `notify`. Private events
+    /// stay private: an untrusted socket client is not sent one even when it
+    /// asks for it by name, matching the broadcast filter in
+    /// `Ipc::broadcast`.
+    pub fn answer(&mut self, client: u64, event: &Event) {
+        if client == 0 {
+            self.notify(event);
+        } else if event.is_private() && !self.client_is_trusted(client) {
+            tracing::debug!("not answering untrusted client {client} with a private event");
+        } else {
+            self.ipc.send_to(client, event);
+        }
+    }
+
     /// Send the newest coalesced gesture update, if one is waiting.
     ///
     /// Live touchpad gestures replace one IPC event per libinput report with

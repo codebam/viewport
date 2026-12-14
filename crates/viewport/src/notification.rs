@@ -1043,10 +1043,22 @@ impl crate::state::ViewportState {
     /// only while the centre is open, and a message on a notification is not
     /// a message on a timer.
     pub fn publish_notification_history(&mut self) {
-        let event = viewport_ipc::Event::NotificationHistory {
-            entries: self.notification_history.entries().to_vec(),
-        };
+        let event = self.notification_history_event();
         self.notify(&event);
+    }
+
+    /// Answer one `notification.list` asker with the history, on its own
+    /// connection instead of broadcasting it to the shell and every
+    /// subscriber.
+    pub fn answer_notification_history(&mut self, client: u64) {
+        let event = self.notification_history_event();
+        self.answer(client, &event);
+    }
+
+    fn notification_history_event(&self) -> viewport_ipc::Event {
+        viewport_ipc::Event::NotificationHistory {
+            entries: self.notification_history.entries().to_vec(),
+        }
     }
 }
 

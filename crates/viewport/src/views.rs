@@ -201,6 +201,15 @@ pub struct View {
     pub capture_redaction_id: smithay::backend::renderer::element::Id,
     pub scale: f64,
     pub clip: Option<Box>,
+    /// Whether the last `view.layout` was applied while the overview was up.
+    ///
+    /// The overview draws every visible window as a scaled thumbnail, clipped
+    /// to its cell and without its lifted frame. Leaving the overview has to
+    /// undo that for the views it actually laid out; a window that was hidden
+    /// through the overview (minimized, another tab, a scratchpad) kept its
+    /// ordinary clip, frame and scale and must not have them stripped. Set by
+    /// `view_layout`, consumed by `ShellOverview { active: false }`.
+    pub overview_scaled: bool,
     /// What the client calls this window, from xdg-toplevel-tag.
     ///
     /// An application's own name for one of its windows — a scratchpad, a
@@ -718,6 +727,7 @@ impl View {
         }
         self.scale = 1.0;
         self.clip = None;
+        self.overview_scaled = false;
         self.content.clear();
         self.frame = None;
         self.floating = false;
@@ -877,6 +887,7 @@ impl Views {
             capture_redaction_id: smithay::backend::renderer::element::Id::new(),
             scale: 1.0,
             clip: None,
+            overview_scaled: false,
             tag: None,
             content: "none".to_owned(),
             frame: None,

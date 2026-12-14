@@ -151,19 +151,12 @@ start_viewport() {
 
 # The history, as the shell would be handed it.
 #
-# Watched rather than replied to: the compositor answers `clipboard.query` by
-# sending the history to everything on the socket, which is what a shell wants
-# and what a subscriber sees.
+# A query is answered on the asking connection alone — a bystander is not sent
+# someone else's history — so the CLI that asks is also the one that prints
+# the answer.
 history_json() {
-	"$viewport" msg --socket "$socket" --timeout 0 -t subscribe clipboard.history \
-		>"$workdir/history.json" 2>&1 &
-	local watcher=$!
-	sleep 0.3
-	"$viewport" msg --socket "$socket" -t clipboard.query >/dev/null 2>&1
-	sleep 0.4
-	kill "$watcher" 2>/dev/null
-	wait "$watcher" 2>/dev/null
-	grep '"clipboard.history"' "$workdir/history.json" | tail -1
+	"$viewport" msg --socket "$socket" -t clipboard.query 2>/dev/null |
+		grep '"clipboard.history"' | tail -1
 }
 
 # The tray is off in both runs: this test is about selections, and a watcher
