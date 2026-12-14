@@ -27,6 +27,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 
 use crate::dbus::sync::EmitSignalExt as _;
 use crate::dbus::sync::NameRequestExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -242,16 +243,20 @@ impl Notifications {
         );
 
         match built {
-            Some(Ok(connection)) => {
+            Deadline::Answered(Ok(connection)) => {
                 self.outbound = Some(connection);
                 Ok(())
             }
-            Some(Err(e)) => Err(e),
+            Deadline::Answered(Err(e)) => Err(e),
             // The stopwatch expired. The session gets on without
             // notifications rather than waiting for a bus that is not
             // answering.
-            None => Err(anyhow::anyhow!(
+            Deadline::Expired => Err(anyhow::anyhow!(
                 "the session bus did not answer within {START_TIMEOUT:?}"
+            )),
+            // Not the bus failing to answer: no thread could be made to ask.
+            Deadline::Unspawned(error) => Err(anyhow::anyhow!(
+                "the session bus could not be asked: no deadline thread: {error}"
             )),
         }
     }
@@ -369,10 +374,13 @@ impl Notifications {
                 )
             });
         match emitted {
-            Some(Ok(())) => {}
-            Some(Err(e)) => tracing::warn!("could not emit {signal}: {e}"),
-            None => tracing::warn!(
+            Deadline::Answered(Ok(())) => {}
+            Deadline::Answered(Err(e)) => tracing::warn!("could not emit {signal}: {e}"),
+            Deadline::Expired => tracing::warn!(
                 "could not emit {signal}: the bus did not take it within {SIGNAL_TIMEOUT:?}"
+            ),
+            Deadline::Unspawned(error) => tracing::warn!(
+                "could not emit {signal}: could not be asked: no deadline thread: {error}"
             ),
         }
     }
