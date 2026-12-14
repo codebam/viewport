@@ -897,6 +897,11 @@ impl Views {
         // match is on the id and not on `find_by_surface`.
         if let Some(x11) = view.window.x11_surface() {
             let parent = x11.is_transient_for()?;
+            // An X11 client may name itself its own transient parent; that
+            // is the absence of a parent, not a dialog of itself.
+            if parent == x11.window_id() {
+                return None;
+            }
             return self
                 .views
                 .iter()

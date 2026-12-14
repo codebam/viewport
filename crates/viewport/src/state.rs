@@ -5626,6 +5626,7 @@ impl ViewportState {
     /// messages, and a window can close before the next `settle`. Removing its
     /// foreign-toplevel state is the close path's job, not this one's.
     fn sync_foreign_outputs_for(&mut self, ids: &[u32]) {
+        let mut updates = Vec::with_capacity(ids.len());
         for &id in ids {
             let Some(view) = self.views.get(id).filter(|view| view.mapped) else {
                 // It closed or unmapped before this ran; its output list went with it.
@@ -5646,9 +5647,12 @@ impl ViewportState {
             if self.space.element_geometry(&window).is_none() {
                 continue;
             }
-            let outputs = self.space.outputs_for_element(&window);
-            self.foreign_management_state.set_outputs(id, outputs);
+            updates.push((id, self.space.outputs_for_element(&window)));
         }
+        // One prune for the lot, and one scan of the changed windows' handles:
+        // this runs on every layout change, and pruning per view made the
+        // pass quadratic in windows times handles.
+        self.foreign_management_state.sync_outputs(updates);
     }
 
     pub fn notify_focus(&mut self, id: u32) {

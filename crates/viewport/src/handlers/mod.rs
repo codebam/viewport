@@ -99,7 +99,27 @@ impl smithay::input::tablet::TabletSeatHandler for ViewportState {
     }
 }
 
-impl OutputHandler for ViewportState {}
+impl OutputHandler for ViewportState {
+    /// A client bound a `wl_output` after its foreign-toplevel handles
+    /// already exist.
+    ///
+    /// Publication and every move announce through
+    /// `Output::client_outputs(client)`, which is empty for a client that
+    /// has not bound the output yet — so the handle never got its
+    /// `output_enter`, and a later move would send `output_leave` with no
+    /// enter behind it. Smithay calls this after the geometry, modes and
+    /// (for version 4) name and description have gone out on the new
+    /// `wl_output`, and the instance is already in the output's list —
+    /// which is why the re-announce can name it directly.
+    fn output_bound(
+        &mut self,
+        output: smithay::output::Output,
+        wl_output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    ) {
+        self.foreign_management_state
+            .announce_outputs_for(&output, &wl_output);
+    }
+}
 
 /// An input method's own surfaces: the candidate list a Japanese or Chinese
 /// method draws while a word is being composed.

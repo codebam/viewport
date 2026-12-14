@@ -371,6 +371,18 @@ impl ViewportState {
     /// Repair topology after unplug. A surviving sink is promoted to the old
     /// source's logical position; other sinks follow it.
     pub fn output_removed(&mut self, name: &str) {
+        // Resolve the dead `Output` while the head's records still name it:
+        // `promote_mirrors_and_repair_active` and the callers have already
+        // taken the global and unmapped the space, but the foreign list
+        // keeps its own `Vec<Output>` per window, and it is the only place
+        // that still knows which `Output` this name stood for. A window the
+        // shell has not placed (or has put away) is skipped by
+        // `sync_foreign_outputs`, so without this it keeps telling
+        // late-binding managers it sits on an unplugged monitor — and the
+        // dead `Output` stays retained by this state for the session.
+        if let Some(output) = self.foreign_management_state.toplevel_outputs_by_name(name) {
+            self.foreign_management_state.output_gone(&output);
+        }
         // A monitor plugged back in is a new head as far as the first-request
         // rule is concerned; its old name must not make the first request a
         // no-op.
