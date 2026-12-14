@@ -99,8 +99,8 @@ desktop can die without taking the session with it, and the same binary is a
 control client: `viewport msg -t quit` from a second TTY stops the session even
 when the first one is stuck. `-- --exit-after 30` puts a deadline on a trial
 run. The one honest exception is `wpe`, where the engine runs in-process and
-cannot crash independently. `--debug` mirrors the page console into the
-compositor log. See [Debugging](debugging.md).
+cannot crash independently. `VIEWPORT_LOG=debug` mirrors the page console into
+the compositor log. See [Debugging](debugging.md).
 
 **Can any web page just drive the compositor?**
 No. The privileged bridge is installed only in the page's top frame, and the
@@ -148,9 +148,9 @@ kept in the compositor rather than a daemon beside it is recorded in the
 > The compositor is a separate program from the page on the default backend,
 > and the `viewport` binary doubles as a control client, so `viewport msg -t
 > quit` from another TTY gets you out even with the desktop wedged. There's a
-> `--debug` flag that mirrors the page console to the compositor log, and
-> `-- --exit-after 30` for a trial run. The in-process WPE backend is the one
-> case where the shell and compositor share a fate.
+> `VIEWPORT_LOG=debug` environment variable that mirrors the page console to
+> the compositor log, and `-- --exit-after 30` for a trial run. The in-process
+> WPE backend is the one case where the shell and compositor share a fate.
 
 ## Try it
 

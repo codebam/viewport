@@ -57,16 +57,33 @@ skip_or_fail() {
 if ! command -v dbus-run-session >/dev/null; then
 	skip_or_fail "no dbus-run-session to hold the private bus"
 fi
-if [ ! -f /etc/dbus-1/session.conf ]; then
-	skip_or_fail "no /etc/dbus-1/session.conf for the private bus to start from"
+# tests/private-session.conf rather than the host's /etc/dbus-1/session.conf:
+# the system session config includes the service directories, so a name this
+# compositor is about to claim can be auto-activated away from under it, and a
+# minimal container has no /etc/dbus-1/session.conf at all. The file is part of
+# the tree, so its absence is a broken checkout rather than a missing package.
+bus_config=$(cd "$(dirname "$0")" && pwd)/private-session.conf
+if [ ! -f "$bus_config" ]; then
+	echo "missing private bus configuration: $bus_config" >&2
+	exit 2
 fi
 if ! command -v gdbus >/dev/null; then
 	skip_or_fail "no gdbus to call the interface with"
 fi
 
+# The two deadline checks need a connection that stays open, so they need the
+# holder example; nothing else in this suite does. Without it the interface
+# checks still run, but under strict mode a suite that ran only half of its
+# checks is exactly the green run strict mode exists to prevent, so it fails
+# here rather than at the end.
+if [ ! -x "$holder" ] && strict_tests; then
+	echo "FAIL: no inhibit-holder to run the deadline checks with" >&2
+	exit 1
+fi
+
 if [ "${VIEWPORT_INHIBIT_TEST_BUS:-}" != yes ]; then
 	export VIEWPORT_INHIBIT_TEST_BUS=yes
-	exec dbus-run-session -- "$0" "$viewport" "$holder"
+	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$holder"
 fi
 
 workdir=$(mktemp -d)
@@ -219,6 +236,9 @@ if [ -x "$holder" ]; then
 		"$(grep -q "blanking" "$blanklog" && echo yes || echo no)"
 	log=$blanklog
 else
+	# Under strict mode this case was already a failure before the compositor
+	# started; the message stays for a workstation run, where half a suite is
+	# better than none.
 	echo "skipping the deadline checks: no inhibit-holder to run them with"
 fi
 
