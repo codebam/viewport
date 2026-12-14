@@ -93,6 +93,17 @@ const BLUR_DOWNSAMPLE: i32 = 4;
 const BLUR_SOURCE_PADDING: i32 = BLUR_DOWNSAMPLE * 4;
 const MAX_REGION_OPERATIONS: usize = 256;
 const MAX_RESOLVED_RECTS: usize = 1024;
+/// Total rectangle subtractions one region may cost before it is abandoned.
+///
+/// [`MAX_RESOLVED_RECTS`] bounds how many fragments a region *ends* with, not
+/// the work spent getting there: every `Add` subtracts all existing fragments
+/// from the new rectangle one at a time, and a run of overlapping adds
+/// re-fragments a near-limit result over and over. A commit inside both the
+/// operation and fragment limits could still cost tens of millions of
+/// subtractions and allocations on the main thread; this is the ceiling that
+/// makes the cost of a commit predictable. A region that needs more is
+/// dropped, which draws nothing, exactly as the other limits do.
+const MAX_REGION_WORK: usize = 1 << 16;
 const MAX_BLUR_TEXTURE_DIMENSION: i32 = 4096;
 const MAX_BLUR_TEXTURE_PIXELS: i64 = 4 * 1024 * 1024;
 const MAX_BACKGROUND_EFFECTS_PER_FRAME: usize = 64;
@@ -497,6 +508,19 @@ struct VulkanEffectCache {
     damage: Vec<Rectangle<i32, Physical>>,
 }
 
+impl VulkanEffectCache {
+    /// Drop everything the capture owns except the damage buffer, which is a
+    /// per-frame scratch allocation the draws reuse. Called when the capture
+    /// size changes and when it is refused outright, so a later capture cannot
+    /// inherit an image of the wrong size.
+    fn reset(&mut self) {
+        self.target = None;
+        self.image = None;
+        self.size = None;
+        self.captured = None;
+    }
+}
+
 impl BackgroundEffectRenderElement {
     /// A blur region of the shell, which is a buffer and not a client.
     ///
@@ -627,22 +651,39 @@ impl BackgroundEffectRenderElement {
                 .is_some_and(|texture| texture.size() != size)
             {
                 cache.texture = None;
-                cache.captured = None;
             }
-            if cache.texture.is_none() {
-                let mut renderer = frame.renderer();
-                cache.texture = Some(renderer.as_mut().create_buffer(Fourcc::Abgr8888, size)?);
-            }
+            // This capture replaces the picture the last draw sampled. Keeping
+            // it when the blit below fails would draw a backdrop the
+            // framebuffer no longer holds — stale pixels, and worse than the
+            // flat surface the failed capture is entitled to leave behind.
+            cache.captured = None;
             size
         };
-        // A cloned handle and no borrow of the cache: `blit_to` and the wait
-        // below draw through the frame, and a re-entrant draw or capture of
-        // this element while the cache is borrowed is a `BorrowMutError`
-        // panic on the render thread. The Vulkan twin drops its borrow before
-        // the GPU work for exactly this reason. (`frame.wait` can also block
-        // the CPU when the fence fallback runs, which must not happen with
-        // anything borrowed either.)
-        let mut texture = cache.borrow().texture.clone().expect("created above");
+        // A cloned handle and no borrow of the cache: `create_buffer`
+        // allocates on the GL context, and `blit_to` and the wait below draw
+        // through the frame. A re-entrant draw or capture of this element
+        // while the cache is borrowed is a `BorrowMutError` panic on the
+        // render thread. The Vulkan twin drops its borrow before the GPU work
+        // for exactly this reason. (`frame.wait` can also block the CPU when
+        // the fence fallback runs, which must not happen with anything
+        // borrowed either.) `GlesTexture` is a shared handle, so the clone
+        // below is the same texture, not a copy.
+        //
+        // The clone is taken in its own statement: a `match` on a `borrow()`
+        // temporary keeps the guard alive through the arms, which is the
+        // borrow this path exists to drop.
+        let existing = { cache.borrow().texture.clone() };
+        let mut texture = match existing {
+            Some(texture) => texture,
+            None => {
+                let mut renderer = frame.renderer();
+                let created: GlesTexture =
+                    renderer.as_mut().create_buffer(Fourcc::Abgr8888, size)?;
+                drop(renderer);
+                cache.borrow_mut().texture = Some(created.clone());
+                created
+            }
+        };
         let mut renderer = frame.renderer();
         let mut target = renderer.as_mut().bind(&mut texture)?;
         drop(renderer);
@@ -775,43 +816,71 @@ impl BackgroundEffectRenderElement {
         ));
         let source_size = frame.transformation().transform_size(source_size);
         let cache = cache.get_or_insert::<RefCell<VulkanEffectCache>, _>(Default::default);
-        let mut cache = cache.borrow_mut();
-        let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
-            cache.target = None;
-            cache.image = None;
-            cache.size = None;
+        let size = {
+            let mut cache = cache.borrow_mut();
+            let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
+                cache.reset();
+                return Ok(());
+            };
+            if cache.size != Some(size) {
+                cache.reset();
+            }
+            // The capture below is about to replace the picture the last draw
+            // sampled. Leaving it in place when the capture fails would draw
+            // a backdrop this frame no longer holds.
             cache.captured = None;
-            return Ok(());
+            size
         };
-        if cache.size != Some(size) {
-            cache.target = None;
-            cache.image = None;
-            cache.size = None;
-            cache.captured = None;
-        }
-        if cache.target.is_none() {
-            // Scoped rather than `drop`: the guard borrows the frame, and the
-            // borrow has to end before `capture_to` borrows it again.
-            let target = {
+
+        // Neither `create_buffer` nor `capture_to` runs with the cache
+        // borrowed: both need the frame's renderer mutably, and a re-entrant
+        // capture or draw of this element while the borrow is alive is a
+        // `BorrowMutError` panic on the render thread. A blocking
+        // `capture_to` — it waits on the GPU — must not hold it either. The
+        // target is taken out of the cache for the duration and handed back
+        // below, so its allocation still survives between frames. Taken in its
+        // own statement, because a `match` on a `borrow_mut()` temporary keeps
+        // the guard alive through the arms.
+        let existing = { cache.borrow_mut().target.take() };
+        let mut target: Dmabuf = match existing {
+            Some(target) => target,
+            None => {
+                // The renderer guard borrows the frame, and it is dropped at
+                // the end of this arm — before `capture_to` borrows the frame
+                // again for the copy.
                 let mut renderer = frame.renderer();
                 renderer.as_mut().create_buffer(Fourcc::Abgr8888, size)?
-            };
-            cache.target = Some(target);
-        }
-
-        let target = cache.target.as_mut().expect("created above");
-        let image = frame.capture_to(
-            target,
+            }
+        };
+        let transform = frame.transformation();
+        let image = match frame.capture_to(
+            &mut target,
             transformed,
             Rectangle::from_size((size.w, size.h).into()),
             TextureFilter::Linear,
-        )?;
-        cache.image = Some(image);
-        cache.size = Some(size);
-        cache.captured = Some(CapturedFramebuffer {
-            dst: clamped,
-            transform: frame.transformation(),
-        });
+        ) {
+            Ok(image) => image,
+            Err(error) => {
+                // The allocation is sound and worth keeping; the pixels are
+                // not, and nothing may be drawn from a capture that did not
+                // happen.
+                let mut cache = cache.borrow_mut();
+                cache.target = Some(target);
+                cache.image = None;
+                cache.captured = None;
+                return Err(error);
+            }
+        };
+        {
+            let mut cache = cache.borrow_mut();
+            cache.target = Some(target);
+            cache.image = Some(image);
+            cache.size = Some(size);
+            cache.captured = Some(CapturedFramebuffer {
+                dst: clamped,
+                transform,
+            });
+        }
         Ok(())
     }
 
@@ -1084,10 +1153,20 @@ fn committed_region(states: &SurfaceData) -> Option<RegionAttributes> {
 
 /// Resolve ordered region add/subtract operations into disjoint rectangles.
 fn resolve_region(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical>> {
+    resolve_region_within(region, MAX_REGION_WORK)
+}
+
+/// [`resolve_region`] with an explicit work budget, so a test can prove the
+/// budget — and not some other limit — is what refuses an expensive commit.
+fn resolve_region_within(
+    region: &RegionAttributes,
+    work_budget: usize,
+) -> Vec<Rectangle<i32, Logical>> {
     if region.rects.len() > MAX_REGION_OPERATIONS {
         return Vec::new();
     }
     let mut resolved = Vec::new();
+    let mut work = 0usize;
     for (kind, rect) in &region.rects {
         if rect.is_empty() {
             continue;
@@ -1096,21 +1175,37 @@ fn resolve_region(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical>> {
             RectangleKind::Add => {
                 let mut added = vec![*rect];
                 for existing in &resolved {
-                    added = added
-                        .into_iter()
-                        .flat_map(|part| subtract(part, *existing))
-                        .collect();
+                    // Charged per fragment the add still holds: that is the
+                    // multiplication the old code did implicitly, one whole
+                    // `Vec` per existing rectangle.
+                    work = work.saturating_add(added.len());
+                    if work > work_budget {
+                        return Vec::new();
+                    }
+                    let mut next = Vec::with_capacity(added.len());
+                    for part in added.drain(..) {
+                        next.extend(subtract(part, *existing));
+                    }
+                    added = next;
                     if added.len() > MAX_RESOLVED_RECTS {
                         return Vec::new();
+                    }
+                    if added.is_empty() {
+                        break;
                     }
                 }
                 resolved.extend(added);
             }
             RectangleKind::Subtract => {
-                resolved = resolved
-                    .into_iter()
-                    .flat_map(|part| subtract(part, *rect))
-                    .collect();
+                work = work.saturating_add(resolved.len());
+                if work > work_budget {
+                    return Vec::new();
+                }
+                let mut next = Vec::with_capacity(resolved.len());
+                for part in resolved.drain(..) {
+                    next.extend(subtract(part, *rect));
+                }
+                resolved = next;
             }
         }
         if resolved.len() > MAX_RESOLVED_RECTS {
@@ -1199,13 +1294,16 @@ impl ExtBackgroundEffectHandler for ViewportState {
 
 impl ViewportState {
     /// Publish the protocol only after this GLES context can execute its blur.
+    ///
+    /// The shader is per EGL context, so it is compiled for whichever renderer
+    /// is passed even when the global is already published: a second GPU, a
+    /// context rebuilt after a reset, or a surfaceless renderer brought up
+    /// later would otherwise have no `BlurProgram`, and every effect drawn
+    /// through it would silently do nothing while `capture` still blitted.
     pub fn advertise_background_effects(
         &mut self,
         renderer: &mut GlesRenderer,
     ) -> anyhow::Result<()> {
-        if self.background_effect_state.is_some() {
-            return Ok(());
-        }
         anyhow::ensure!(
             renderer.capabilities().contains(&GlesCapability::Blit),
             "OpenGL ES 3 framebuffer blits are unavailable"
@@ -1226,6 +1324,9 @@ impl ViewportState {
                 .egl_context()
                 .user_data()
                 .insert_if_missing_threadsafe(|| BlurProgram(program));
+        }
+        if self.background_effect_state.is_some() {
+            return Ok(());
         }
         self.background_effect_state =
             Some(BackgroundEffectState::new::<Self>(&self.display_handle));
@@ -1318,6 +1419,47 @@ mod tests {
         }
         assert!(fragmented.rects.len() <= MAX_REGION_OPERATIONS);
         assert!(resolve_region(&fragmented).is_empty());
+    }
+
+    /// The fragment limit counts what a region ends with, not what it costs to
+    /// get there. A staircase of overlapping adds grows a bounded number of
+    /// pieces — this one ends with 765, inside `MAX_RESOLVED_RECTS` — but
+    /// resolving it means subtracting the whole accumulated set once per add:
+    /// ~99k subtractions, past the work budget. Without the budget a single
+    /// valid commit could buy tens of millions of them on the main thread.
+    #[test]
+    fn region_work_is_bounded_separately_from_its_fragment_count() {
+        let staircase = RegionAttributes {
+            rects: (0..MAX_REGION_OPERATIONS)
+                .map(|at| {
+                    let at = at as i32;
+                    (RectangleKind::Add, rect(at * 24, at * 24, 64, 64))
+                })
+                .collect(),
+        };
+        // Inside the operation and fragment limits: with an unbounded budget
+        // it resolves to a staircase rather than being refused.
+        let unbounded = resolve_region_within(&staircase, usize::MAX);
+        assert!(!unbounded.is_empty());
+        assert!(unbounded.len() <= MAX_RESOLVED_RECTS);
+
+        // The shipped budget refuses it instead of doing the work.
+        assert!(resolve_region(&staircase).is_empty());
+
+        // And the budget itself is what refuses: the same two-add region
+        // resolves under a realistic budget and not under a one-subtraction
+        // one.
+        let two_adds = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, rect(0, 0, 10, 10)),
+                (RectangleKind::Add, rect(5, 0, 10, 10)),
+            ],
+        };
+        assert_eq!(
+            area(&resolve_region_within(&two_adds, MAX_REGION_WORK)),
+            150
+        );
+        assert!(resolve_region_within(&two_adds, 0).is_empty());
     }
 
     #[test]
@@ -1482,6 +1624,49 @@ mod tests {
         assert!(effect
             .damage_since(Scale::from(1.0), Some(commit))
             .is_empty());
+    }
+
+    /// A surface that shrank since the commit being asked about still names
+    /// only pixels the element covers now. The history rect is in the logical
+    /// pixels of the commit that recorded it, but the mapping's scale comes
+    /// from `surface_geometry.size / surface_size` — the output scale, not the
+    /// surface's size — and both the clamp to the current surface size and the
+    /// final intersection with the current geometry cut it to the same box. So
+    /// the smaller surface is damaged whole, and nothing outside it is named.
+    #[test]
+    fn damage_from_a_larger_historical_region_stays_inside_the_current_geometry() {
+        let old_commit = CommitCounter::default();
+        let mut commit = old_commit;
+        commit.increment();
+        // The surface was 100x80 at the older commit and is 50x40 now; its
+        // geometry is the current size padded by 16 at (4, 14).
+        let history = Arc::new(vec![
+            (old_commit, Some(Arc::new(vec![rect(0, 0, 100, 80)]))),
+            (commit, Some(Arc::new(vec![rect(0, 0, 10, 10)]))),
+        ]);
+        let effect = BackgroundEffectRenderElement {
+            id: Id::new(),
+            commit,
+            geometry: Rectangle::new((4, 14).into(), (82, 72).into()),
+            alpha: 1.0,
+            regions: vec![Rectangle::new((16, 16).into(), (10, 10).into())],
+            history,
+            surface_size: Size::from((50, 40)),
+            surface_geometry: Rectangle::new((20, 30).into(), (50, 40).into()),
+        };
+
+        let damage: Vec<_> = effect
+            .damage_since(Scale::from(1.0), Some(old_commit))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            damage,
+            vec![
+                Rectangle::new((16, 16).into(), (50, 40).into()),
+                Rectangle::new((16, 16).into(), (10, 10).into()),
+            ],
+            "the old, larger region is clipped to what the surface covers now"
+        );
     }
 
     /// When the commit asked about is not in the history — too many changes
