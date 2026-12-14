@@ -480,11 +480,34 @@ impl ViewportState {
     /// what brings the retry around; the bool keeps one render that services
     /// many outputs from arming one timer per output.
     fn arm_capture_retry(&mut self) {
+        self.arm_retry_for(self.frame_interval());
+    }
+
+    /// Ask for a pass that can take another screenshot request.
+    ///
+    /// The one-shot wakeup above is paced for the fence gate, which waits for
+    /// the next frame. A screenshot waiting for a slot waits for a writer
+    /// thread to finish encoding instead — tens of milliseconds, not one —
+    /// and asking for a frame every frame until then would redraw the whole
+    /// desktop for nothing. A hundred milliseconds drains a burst in a
+    /// handful of passes and costs ten redraws a second in the worst case, a
+    /// writer that never returns. Well inside `SCREENSHOT_TIMEOUT` either
+    /// way, and the same timer carries it: whichever of the two asks first
+    /// sets the flag and the earlier wakeup serves both.
+    fn arm_screenshot_retry(&mut self) {
+        let delay = self
+            .frame_interval()
+            .max(std::time::Duration::from_millis(100));
+        self.arm_retry_for(delay);
+    }
+
+    /// Wake the loop once, after `delay`, to try capture again.
+    fn arm_retry_for(&mut self, delay: std::time::Duration) {
         if self.capture_retry_armed {
             return;
         }
 
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(self.frame_interval());
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
         let inserted = self
             .loop_handle
             .insert_source(timer, |_, _, state: &mut Self| {
@@ -1186,13 +1209,23 @@ impl ViewportState {
         let room = MAX_SCREENSHOT_ENCODERS
             .saturating_sub(LIVE_ENCODERS.load(std::sync::atomic::Ordering::Relaxed));
         if room == 0 {
+            // Every encoder slot is held by an earlier request's writer
+            // thread, and that thread cannot wake this loop when it finishes.
+            // A desk at rest draws nothing more on its own, so the requests
+            // left queued here would sit out `SCREENSHOT_TIMEOUT` and be
+            // answered failed for want of a frame that a later pass would
+            // have had room for. Ask for that pass instead; the retry timer
+            // keeps one wakeup outstanding however many outputs skip here.
+            if self.screenshot_waits_on_pass_of(output) {
+                self.arm_screenshot_retry();
+            }
             return;
         }
         let mut mine = Vec::new();
         let mut leftover = Vec::new();
+        let mut ours_left = 0usize;
         for request in std::mem::take(&mut self.pending_screenshots) {
-            let ours = request.output.as_ref() == Some(output)
-                || (request.output.is_none() && self.space.outputs().next() == Some(output));
+            let ours = self.screenshot_waits_on_pass(&request, output);
             // Locked or no longer servable at this serving moment: answer it
             // with the named failure rather than reading pixels back. The
             // read-back composites a locked session black (`render.rs`'s
@@ -1213,6 +1246,12 @@ impl ViewportState {
             if ours && mine.len() < room {
                 mine.push(request);
             } else {
+                if ours {
+                    // This pass's share is full: the request is owed the
+                    // next one, which nothing on a still desktop would draw.
+                    // Counted so the tail can ask for it.
+                    ours_left += 1;
+                }
                 leftover.push(request);
             }
         }
@@ -1386,6 +1425,16 @@ impl ViewportState {
             // timer. Without this the requeue would wait out the deadline
             // on a still screen.
             self.needs_render = true;
+        }
+        if ours_left > 0 {
+            // Requests this pass had no room for, and the slot they are
+            // waiting on belongs to a writer thread that cannot wake this
+            // loop when it finishes. On a desk at rest nothing else draws, so
+            // without this they would sit out `SCREENSHOT_TIMEOUT` and be
+            // answered failed for want of a frame a later pass had room
+            // for. Same retry the exhausted-budget arm above arms; the timer
+            // keeps one outstanding across outputs and passes.
+            self.arm_screenshot_retry();
         }
     }
 
@@ -1646,18 +1695,41 @@ impl ViewportState {
     /// told `Stopped` rather than left waiting on a `ready` that no render
     /// pass will send.
     ///
+    /// A window frame is not decided by which head it was on when that head
+    /// has already left the space: the window is not the head's, and the shell
+    /// re-lays-out a window the head was showing onto whatever remains. So the
+    /// window arm answers only what no pass can ever serve — a desktop with no
+    /// head left in it — and leaves the rest to the tick and to the surviving
+    /// head's pass, exactly as leaving it to this drop would have.
+    ///
     /// `pub(crate)` for the same reason `drop_pending_copies_for` is: the
     /// heads leaving the space live outside this module.
     pub(crate) fn drop_pending_capture_frames_for(&mut self, output: &Output) {
         if self.pending_capture_frames.is_empty() {
             return;
         }
+        // The head has already left the space at every unplug, GPU-gone and
+        // disable call site (the unmap comes first — see `finish_unplugged`),
+        // so the space cannot say which windows were on it any more. It is
+        // also not the question for a window: the shell re-lays-out one that
+        // was on the head that left onto whatever remains, and that head's
+        // pass serves the frame. What answers a window frame is whether any
+        // pass is left that can serve it — the same rule the housekeeping
+        // tick applies, asked here so the client does not sit out the tick
+        // for it.
+        let no_head_left = self.space.outputs().next().is_none();
         let before = self.pending_capture_frames.len();
         let mut live = Vec::with_capacity(before);
         for pending in std::mem::take(&mut self.pending_capture_frames) {
             let waited_on_output = match &pending.target {
                 CaptureTarget::Output(frame_output) => frame_output == output,
-                CaptureTarget::Window(id) => self.window_is_on(*id, output),
+                CaptureTarget::Window(id) => {
+                    // Either this head is still in the space (the power-off
+                    // path, which does not unmap) and the window is on it, or
+                    // no head is left at all — and then no pass will ever
+                    // draw the frame, wherever the shell would put the window.
+                    no_head_left || self.window_is_on(*id, output)
+                }
             };
             if waited_on_output && !self.capture_target_servable(&pending.target) {
                 pending.frame.fail(
@@ -1675,6 +1747,35 @@ impl ViewportState {
                 output.name()
             );
         }
+    }
+
+    /// Whether the serving pass for `output` is the one that will take
+    /// `request` out of the queue.
+    ///
+    /// A request that named a head waits on that head's pass. One that named
+    /// none is served by the first head in the space, and by no other, so it
+    /// is that head's pass and nobody else's. Both the drain and the overflow
+    /// retry ask this, so they cannot disagree about whose request is waiting
+    /// — an output that armed a retry for a request it will never serve would
+    /// spin the loop for as long as the screen that owns it is not drawn.
+    fn screenshot_waits_on_pass(
+        &self,
+        request: &crate::screenshot::PendingScreenshot,
+        output: &Output,
+    ) -> bool {
+        request.output.as_ref() == Some(output)
+            || (request.output.is_none() && self.space.outputs().next() == Some(output))
+    }
+
+    /// Whether any queued request is waiting on the pass for `output`.
+    ///
+    /// The overflow answer in [`Self::service_portal_screenshots`] runs before
+    /// the queue is drained, so it cannot ask per request it has already
+    /// taken; this is the same predicate over the queue as it stands.
+    fn screenshot_waits_on_pass_of(&self, output: &Output) -> bool {
+        self.pending_screenshots
+            .iter()
+            .any(|request| self.screenshot_waits_on_pass(request, output))
     }
 
     /// Whether [`Self::service_portal_screenshots`] can still serve a request.
@@ -1763,10 +1864,13 @@ impl ViewportState {
     /// Drop portal screenshot requests waiting on one output.
     ///
     /// A request that named no output is served by the first output in the
-    /// space, so it waits on this one when this is that first output. Dropping
-    /// the request closes its reply channel, which the portal maps to a failed
-    /// reply — the same answer the client would get from a render that could
-    /// not read the screen.
+    /// space, so it follows that head rather than being tied to a name: when
+    /// the head it was waiting on is unmapped the next one becomes first and
+    /// the request waits on that one instead. Only a space left with no head
+    /// in it has nothing to hand the request to, and that is the case this
+    /// answers. Dropping the request closes its reply channel, which the
+    /// portal maps to a failed reply — the same answer the client would get
+    /// from a render that could not read the screen.
     ///
     /// `pub(crate)` rather than `pub(super)` because the heads leaving the
     /// desktop live outside this module: the DRM scan, the GPU-gone path and
@@ -1779,8 +1883,18 @@ impl ViewportState {
         }
         let before = self.pending_screenshots.len();
         self.pending_screenshots.retain(|request| {
-            let waits_on_output = request.output.as_ref() == Some(output)
-                || (request.output.is_none() && self.space.outputs().next() == Some(output));
+            let waits_on_output = match &request.output {
+                Some(named) => named == output,
+                // Whichever head is first serves it, so the drop is this
+                // head's business while it still is that first head (the
+                // power-off path, which does not unmap) — and nobody's once
+                // the space has no head left, which is the state the unmap
+                // callers leave behind.
+                None => match self.space.outputs().next() {
+                    Some(first) => first == output,
+                    None => true,
+                },
+            };
             !waits_on_output
         });
         if self.pending_screenshots.len() != before {
@@ -1893,10 +2007,10 @@ impl ViewportState {
                 Ok(()) => {
                     tracing::debug!("image capture: a frame of view {id}");
                     let now = monotonic_now();
-                    // Normal, unlike an output. A window is not rotated by the
-                    // screen it happens to be on — `read_window_pixels` draws
-                    // it upright — so telling a client the screen's transform
-                    // would have it turn an already-upright picture.
+                    // Normal, like an output: the window is drawn upright at
+                    // its own size, and a window is not rotated by the screen
+                    // it happens to be on, so telling a client the screen's
+                    // transform would have it turn an already-upright picture.
                     frame.success(smithay::utils::Transform::Normal, None, now);
                 }
                 Err(e) => {
@@ -1949,15 +2063,21 @@ impl ViewportState {
                     // Debug, not info: a recorder asks sixty times a second.
                     tracing::debug!("image capture: a frame of {}", frame_output.name());
                     let now = monotonic_now();
-                    // The output's own transform, not Normal. The copy is
-                    // composited the way the output is composited, so a client
-                    // that is told Normal on a rotated or flipped monitor
-                    // writes out an upside-down picture — which is exactly
-                    // what the nested backend, whose output is flipped,
-                    // produced.
+                    // Normal, not the output's transform. Both paths that
+                    // composite an output — `render_elements_into_dmabuf` for
+                    // a dmabuf and `read_elements_pixels_with` for shared
+                    // memory — render the frame at
+                    // `transform_size(mode.size)` with `Transform::Normal`, so
+                    // the pixels in the client's buffer are the picture the
+                    // monitor shows, upright: the rotation is already in the
+                    // size the frame was negotiated at, not left for the
+                    // consumer. Reporting the output's transform here has the
+                    // client turn a picture that was never turned — a rotated
+                    // or flipped monitor came out of a recorder sideways or
+                    // upside down.
                     //
                     // No damage: composited fresh, so the whole thing is new.
-                    frame.success(frame_output.current_transform(), None, now);
+                    frame.success(smithay::utils::Transform::Normal, None, now);
                 }
                 Err(e) => {
                     tracing::warn!("image capture failed: {e}");
@@ -2842,6 +2962,10 @@ mod portal_screenshot_tests {
 
     /// A request that named no head is served by the first one in the space,
     /// and by no other: it follows the first head, not a head of its own.
+    ///
+    /// This is the shape the power-off path has — the head is still in the
+    /// space, only unlit — so the request that the first head's pass would
+    /// have served has nobody to hand it to when that head stops being drawn.
     #[test]
     fn a_request_that_named_no_head_follows_the_first_one() {
         let mut state = harness_state();
@@ -2876,6 +3000,46 @@ mod portal_screenshot_tests {
         assert!(
             state.pending_screenshots.is_empty(),
             "it waits on the first head, so that head going away answers it"
+        );
+        assert!(answer.is_closed());
+    }
+
+    /// What every unplug call site actually does: the head is unmapped first
+    /// and the drop runs afterwards. A request that named no head follows the
+    /// head that is first *then* — so losing one head while another remains
+    /// leaves it waiting on the surviving one, and only a space with no head
+    /// left has nothing to serve it and is answered at once rather than on
+    /// the tick.
+    #[test]
+    fn an_unnamed_request_survives_a_head_leaving_until_no_head_is_left() {
+        let mut state = harness_state();
+        let going = head("UNIT-1");
+        let staying = head("UNIT-2");
+        state.map_output_at(&going, (0, 0));
+        state.map_output_at(&staying, (1920, 0));
+
+        let (queued, answer) = request(None);
+        state.pending_screenshots.push(queued);
+
+        state.space.unmap_output(&going);
+        state.drop_pending_screenshots_for(&going);
+        assert_eq!(
+            state.pending_screenshots.len(),
+            1,
+            "the next head is first now, and its pass is the one that serves it"
+        );
+        assert!(!answer.is_closed(), "so its portal call keeps waiting");
+        assert_eq!(
+            state.space.outputs().next().map(Output::name).as_deref(),
+            Some("UNIT-2"),
+            "the surviving head took the serving seat"
+        );
+
+        state.space.unmap_output(&staying);
+        state.drop_pending_screenshots_for(&staying);
+        assert!(
+            state.pending_screenshots.is_empty(),
+            "no head is left to draw it, so it is answered now, not by the tick"
         );
         assert!(answer.is_closed());
     }
@@ -3408,6 +3572,110 @@ mod capture_queue_tests {
         assert!(
             copy_out.contains("capture_region_servable"),
             "copy_output_into revalidates its region before compositing"
+        );
+    }
+
+    /// Both paths that composite an output render the frame at
+    /// `transform_size(mode.size)` with `Transform::Normal`, so the client's
+    /// buffer holds the picture the monitor shows, already upright — the
+    /// rotation is in the size the frame was negotiated at, not left for the
+    /// consumer. The success event therefore has to say `Normal`: reporting
+    /// the output's transform has a recorder turn a picture that was never
+    /// turned, which is a sideways or upside-down recording of a rotated or
+    /// flipped monitor. Pinned at the source because driving
+    /// `service_image_capture` needs a renderer and a live capture session.
+    #[test]
+    fn an_image_capture_reports_the_transform_its_buffer_is_in() {
+        let source = include_str!("capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        // The two composite paths draw upright, into a framebuffer the caller
+        // sized for the output's transform (the helper takes that size as an
+        // argument — the rotation is in the size, not in the draw).
+        for marker in [
+            "fn render_elements_into_dmabuf",
+            "fn read_elements_pixels_with",
+        ] {
+            let body = function_body(source, marker);
+            assert!(
+                body.contains("Transform::Normal"),
+                "{marker} composites upright: the buffer is in the shown orientation"
+            );
+        }
+        for marker in ["fn render_output_into", "fn read_output_pixels_with"] {
+            let body = function_body(source, marker);
+            assert!(
+                body.contains("transform_size"),
+                "{marker} sizes its buffer for the output's transform, so its content is \
+                 already the displayed picture"
+            );
+        }
+
+        let image = function_body(source, "fn service_image_capture");
+        assert!(
+            image.contains("frame.success(smithay::utils::Transform::Normal"),
+            "an output frame is upright, so Normal is the transform that describes it"
+        );
+        assert!(
+            !image.contains("frame.success(frame_output.current_transform()"),
+            "the output's transform would double-transform an upright buffer"
+        );
+    }
+
+    /// The drop sites run after the head has left the space
+    /// (`every_unplug_site_drops_all_three_capture_queues`), so
+    /// `space.output_geometry` of that head is already `None` and
+    /// `window_is_on` answers false for every window on it. A window frame
+    /// therefore cannot be decided by the space any more — it is answered
+    /// here only when no head is left to draw it, and the shell's re-layout
+    /// onto a surviving head plus the tick handle the rest. Pinned at the
+    /// source: a queued frame needs a live capture session, which a unit test
+    /// cannot build.
+    #[test]
+    fn the_frame_drop_answers_a_window_only_when_no_head_is_left() {
+        let source = include_str!("capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = function_body(source, "fn drop_pending_capture_frames_for");
+        assert!(
+            body.contains("let no_head_left = self.space.outputs().next().is_none()"),
+            "the drop has to ask the space as it stands, not as it was before the unmap"
+        );
+        assert!(
+            body.contains("no_head_left || self.window_is_on(*id, output)"),
+            "a window frame is answered with no head left, and otherwise left to the \
+             surviving head's pass — `window_is_on` alone is false for the head that left"
+        );
+    }
+
+    /// A pass that runs out of encoder slots, or whose share of the queue is
+    /// full, leaves requests this same screen is owed. The writer thread that
+    /// holds a slot cannot wake the event loop when it finishes, and a desk at
+    /// rest draws nothing more — so without a retry the leftovers sit through
+    /// `SCREENSHOT_TIMEOUT` and are answered failed for want of a frame a
+    /// later pass had room for. Pinned at the source, because driving the pass
+    /// needs a renderer and a live screenshot queue.
+    #[test]
+    fn a_pass_that_leaves_screenshots_queued_asks_for_the_next_one() {
+        let source = include_str!("capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = function_body(source, "fn service_portal_screenshots");
+        assert!(
+            body.contains("if room == 0 {")
+                && body[body.find("if room == 0 {").expect("the budget arm")..]
+                    .contains("arm_screenshot_retry()"),
+            "an exhausted encoder budget has to ask for the pass that will have a slot"
+        );
+        assert!(
+            body.contains("let mut ours_left = 0usize;")
+                && body.contains("if ours_left > 0 {")
+                && body.contains("self.arm_screenshot_retry();"),
+            "and so does a share of the queue that filled before this screen's requests \
+             were all taken"
+        );
+        assert!(
+            body.contains("self.screenshot_waits_on_pass(&request, output)"),
+            "the drain and the retry have to agree on whose request is waiting, or an \
+             output arms a retry for a request another screen's pass owns"
         );
     }
 }
