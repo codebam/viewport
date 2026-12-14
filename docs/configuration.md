@@ -467,7 +467,10 @@ Ten more flags are written the same way, anywhere before the key:
 
 - `release+` fires on the key coming up rather than going down — Hyprland's
   `bindr`. The two halves do not shadow each other, so the same chord can do
-  one thing on press and another on release.
+  one thing on press and another on release. A release binding cannot take a
+  release the client saw go down: the action still runs, but the key-up is
+  given back, or the client's key stays latched and repeats. A release binding
+  on a press the compositor already kept takes its key-up with it.
 - `non_consuming+` (also spelled `transparent+`) runs the action and still
   lets the key through to the focused client or the shell — Hyprland's
   `bindn`/`bindt`. The same for a mouse button or a wheel notch.
@@ -475,9 +478,10 @@ Ten more flags are written the same way, anywhere before the key:
   — Hyprland's `auto_consuming`. The key is consumed when the dispatcher has
   something to act on, and given back to the client when it does not: a
   `close` or `focus` with no focused window reaches the application instead of
-  being swallowed by a no-op. Whether the action can act is read from the state
-  when the chord matches, because the action itself runs after the keyboard
-  filter returns.
+  being swallowed by a no-op. When it is given back nothing is run — the key
+  and the dispatcher must not both act on one chord. Whether the action can act
+  is read from the state when the chord matches, because the action itself runs
+  after the keyboard filter returns.
 - `ignore_mods+` matches whatever modifiers are held, named or not — Hyprland's
   `bindi`. `ignore_mods+q=close` fires on plain `q`, on `Shift+q` and on
   `Mod4+q` alike, which is what makes it different from leaving the modifiers

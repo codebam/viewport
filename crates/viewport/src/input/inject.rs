@@ -8,7 +8,7 @@ use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::SERIAL_COUNTER;
 
-use super::{finish_key_hold, shortcut, take_suppressed, web_key, Action};
+use super::{shortcut, take_suppressed, web_key, Action};
 use crate::state::ViewportState;
 
 /// The protocol slot a scripted touch names.
@@ -190,14 +190,9 @@ impl ViewportState {
                 let unmodified = unmodified_sym.raw();
                 // A hold this press armed ends with it, whichever way the
                 // release arrives, and a global shortcut is told the key came
-                // up.
-                finish_key_hold(
-                    unmodified,
-                    &mut state.long_press_pending,
-                    &mut state.repeating_held,
-                    &mut state.shortcuts_held,
-                    &mut state.shortcuts_to_announce,
-                );
+                // up. The timer goes with it: `ViewportState::finish_key_hold`
+                // is the tables *and* the armed source.
+                state.finish_key_hold(unmodified);
                 if !take_suppressed(&mut state.suppressed_keys, unmodified_sym) {
                     // Nobody took the press, so the client that has it now is
                     // the client that saw it: an ordinary release.
@@ -292,13 +287,7 @@ impl ViewportState {
         codes.sort_unstable();
         codes.dedup();
         for code in codes {
-            finish_key_hold(
-                code,
-                &mut self.long_press_pending,
-                &mut self.repeating_held,
-                &mut self.shortcuts_held,
-                &mut self.shortcuts_to_announce,
-            );
+            self.finish_key_hold(code);
         }
 
         // What the page was given is released to it by the keycode the press
