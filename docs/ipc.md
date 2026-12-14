@@ -712,48 +712,31 @@ clients to resize would be refused about as often as it was honoured, and
 slow when it wasn't. `view.layout` carries the window's real size plus a
 `scale`, and the compositor scales the buffers the client already produced.
 
-The scale has to be re-applied once per frame, before compositing.
-`wlr_scene_surface` recomputes each buffer's destination size from its surface
-on every commit, so a window with live content snaps back to full size the
-moment it paints. Doing it per commit is not enough either: a client that
-paints through subsurfaces — Firefox — commits on surfaces the toplevel has no
-listener for, so its content stayed full size while simpler windows shrank.
-Once a frame catches every case, and the write is skipped when the value already
-matches, so it does not damage the scene by itself.
+The scale is a transform on the render element rather than a property written
+into the client's surface: `render.rs` wraps the cropped window element in
+Smithay's `RescaleRenderElement` about the window's own corner, rebuilt from
+the frame's data every frame. A client commit therefore cannot undo it — the
+commit replaces the buffer the element draws and the transform applies to
+whatever is there — and a window painting through subsurfaces scales with its
+toplevel, because the element is the whole surface tree.
 
-Crop and scale are applied together, in that order, every time. They are not
-independent — the scale is computed from what the crop left — so applying them
-at different moments lets a client commit land in between, leaving a
-destination that describes the whole window and a source that describes the
-strip which survived the crop. The strip is then stretched to fill it. The
-scale is also cleared on every window when the overview closes rather than
-waiting for the shell to send each one a new rect: a window whose rect has not
-changed gets no message, and an idle window never repaints, so it kept the
-overview's size until something made it draw again.
+Crop and scale are composed in that order, crop first, because the shell sends
+the clip in the window's own unscaled coordinates: that is the only space the
+client's buffer means anything in. A hit test inverts the same transform with
+`unscale_about` in `state.rs`, so a click on a miniature is asked about the
+point the client would have been at full size.
 
-What gets scaled is the buffer's *destination size*, because whatever wlroots
-last put there already accounts for the surface's buffer scale, its transform,
-any viewport it set, and the crop. Computing from the buffer's own dimensions
-gets all of that wrong — most visibly for a client that renders at 2x and says
-so, which then draws at double size.
+The stored scale is also cleared on every window when the overview closes
+rather than waiting for the shell to send each one a new rect: a window whose
+rect has not changed gets no message, and an idle window never repaints, so it
+would keep the overview's size until something made it draw again.
 
-It cannot simply be read back each frame either: wlroots recomputes the
-destination only when the surface commits, so in between, reading it returns
-what this code last wrote and multiplying again shrinks the window a little
-further every frame. Each buffer's unscaled size is remembered alongside the
-value written from it — if the destination still matches what was written the
-remembered size still stands, and if it has changed then wlroots recomputed it
-and the new value is the unscaled one.
-
-Two consequences worth knowing. Only the offsets *between* buffers are left
-unscaled, so a client painting through subsurfaces — a browser compositing
-video, mostly — shows those parts misplaced while shrunk; it is exact again the
-moment the scale returns to 1. And input is routed to the shell for the duration
-(`shell.overview`), because a click on a miniature means "take me there" rather
-than reaching the client underneath. That routing is also what makes dragging
-possible: press a window and release it over another thumbnail to move it to
-that workspace, or release it where it started to go there. The overview stays
-open after a move, so several windows can be arranged in one visit.
+Input is routed to the shell for the duration (`shell.overview`), because a
+click on a miniature means "take me there" rather than reaching the client
+underneath. That routing is also what makes dragging possible: press a window
+and release it over another thumbnail to move it to that workspace, or release
+it where it started to go there. The overview stays open after a move, so
+several windows can be arranged in one visit.
 
 Visibility works differently while it is up. A window is normally on screen
 only if some monitor is displaying its workspace; the overview draws every

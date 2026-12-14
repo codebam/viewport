@@ -51,10 +51,11 @@ the switch actually costs.
 Three things must be true, and the failure says which is missing: the display
 has to accept BT.2020 primaries, it has to accept the PQ transfer function, and
 the renderer has to support output colour transforms. That last one is the
-likeliest limit — wlroots' Vulkan renderer supports it and its GLES2 renderer
-does not, which is another reason this compositor defaults to Vulkan. It is
-reported at startup rather than left to be discovered by a keypress that does
-nothing.
+likeliest limit — the Vulkan renderer supports it and Smithay's GLES renderer
+does not, so HDR is offered only where the renderer can convert (`hdr_capable`
+in `state/output_controls.rs`), which is another reason this compositor
+defaults to Vulkan. It is reported at startup rather than left to be
+discovered by a keypress that does nothing.
 
 Ten bits is a preference rather than a requirement. Which deep formats a plane
 accepts depends on the driver, the connector and what else is on screen, so
@@ -556,10 +557,12 @@ layout while retaining its tree place and taskbar entry; activating that entry
 restores it. The compositor owns this state, mirrors it to X11
 `_NET_WM_STATE_HIDDEN`, and publishes it through foreign-toplevel management.
 xdg-shell has no minimized state enum, so its request is answered with a
-configure while the state is carried to the shell. `wm_capabilities` advertises
-fullscreen and maximize, the capabilities xdg-shell can represent. It is sent on the initial
-commit rather than at creation, because the surface is not initialised before
-then and wlroots asserts rather than ignoring a configure scheduled too early.
+configure while the state is carried to the shell. Fullscreen and maximize are
+states xdg-shell does represent, so those are set on the toplevel and answered
+in place. A configure goes out from the commit path rather than at creation:
+the protocol has the client commit an empty surface first and the compositor
+answer with a configure, so one sent at creation would arrive before the client
+has state to apply it to.
 
 A client dragging itself by its own titlebar (`move`, `resize`) is honoured for
 both native Wayland and XWayland after its seat, initiating button, implicit
@@ -677,13 +680,13 @@ than a promise it cannot render.
 
 ## Status
 
-The architecture is grounded in the real 2.54.2 headers: the `WPEDisplay` and
-`WPEView` vfunc tables, `wpe_buffer_dma_buf_get_*`, `WebKitWebView`'s `display`
-construct property, and wlroots 0.20's `wlr_buffer_impl` and
-`wlr_scene_buffer_set_buffer_with_options`.
+The architecture is grounded in the real WPE 2.54.2 headers — the `WPEDisplay`
+and `WPEView` vfunc tables, `wpe_buffer_dma_buf_get_*`, and `WebKitWebView`'s
+`display` construct property — and in the Smithay revision `Cargo.toml` pins,
+whose renderers, `Space` and protocol objects the compositor is built on.
 
 **Built and running on real hardware** — DRM/KMS on an RX 7900 XTX (radv, Mesa
-26.1.5), dual 2560x1440, launched from a TTY via `./start.sh`. Confirmed
+26.1.5), dual 2560x1440, run from a TTY (`--drm`, or `XDG_VTNR` set). Confirmed
 working:
 
 - the web shell renders as the desktop; `xdg-shell` clients composite inside
@@ -695,20 +698,13 @@ working:
 - `grim` screenshots from inside the session
 - clean shutdown: ~1s, no assertions
 
-Earlier, nested inside sway:
-
-- Vulkan renderer initialises; GBM allocator binds `/dev/dri/renderD128`
-- `WPEDisplay` hands WebKit that same render node, and WebKit's frames arrive
-  as `WPEBufferDMABuf` and composite through `wlr_scene` — the shell's HTML is
-  visibly rendered as the desktop
-- an `xdg-shell` client (`foot`) maps, is reported over IPC as
-  `{"type":"view.added","id":1,"title":"foot","app_id":"foot"}`, and is
-  composited inside the frame the shell drew for it
-- the UNIX control socket serves `output.layout` with real mode data
-
-Also verified: `wlr_scene` reports `Direct scan-out enabled` for the shell
-buffer when no client overlays it, and keybindings parse and reject bad input
-with precise errors.
+The headless integration suites cover the rest without a display: an
+`xdg-shell` client maps and its `view.added` carries the output and the
+`app_id` the shell reads (`tests/view-ipc.test.sh`), a `view.layout` lands in
+the compositor, the UNIX control socket serves `output.layout` with real mode
+data (`tests/config-output-ipc.test.sh`), and the shell's frames arrive as
+DMA-BUFs and composite through the same renderer as the clients. Keybindings
+parse and reject bad input with precise errors.
 
 ### Protocols
 

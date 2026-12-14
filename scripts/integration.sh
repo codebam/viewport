@@ -179,6 +179,22 @@ run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 # the caller can skip the suite without hiding why; a machine with no cargo
 # at all is not an error, it is the documented skip case strict_skip owns.
 # The example binary keeps its usual path either way.
+#
+# That path is where cargo was told to build, which is not necessarily this
+# checkout: the agent environment exports a shared CARGO_TARGET_DIR so parallel
+# worktrees do not each refill the disk (docs/worktrees.md). Looking in
+# $root/target regardless reported "no portal-frontend" for a toolchain that
+# had just built one into the shared directory, and every D-Bus example suite
+# then skipped — a failure under CI for a dependency that was present.
+target_dir=${CARGO_TARGET_DIR:-$root/target}
+# A relative CARGO_TARGET_DIR is resolved by cargo against the directory it is
+# run from, and the build below runs in $root; resolve it the same way here so
+# the check reads where the build actually wrote rather than against whatever
+# directory this script happened to be started in.
+case "$target_dir" in
+/*) ;;
+*) target_dir="$root/$target_dir" ;;
+esac
 build_example() {
 	local name=$1 example=$2
 	local dest=$3
@@ -191,7 +207,7 @@ build_example() {
 	fi
 }
 
-frontend="$root/target/debug/examples/portal-frontend"
+frontend="$target_dir/debug/examples/portal-frontend"
 build_example screencast-restore portal-frontend "$frontend" || true
 if [ -x "$frontend" ]; then
 	run screencast-restore "$root/tests/screencast-restore.test.sh" \
@@ -202,7 +218,7 @@ fi
 # The tray item is a cargo example for the same reason the frontend is: it
 # speaks D-Bus rather than Wayland. Same skip, for a run against a binary built
 # by nix on a machine with no cargo.
-tray_item="$root/target/debug/examples/tray-item"
+tray_item="$target_dir/debug/examples/tray-item"
 build_example tray tray-item "$tray_item" || true
 if [ -x "$tray_item" ]; then
 	run tray "$root/tests/tray.test.sh" "$VIEWPORT" "$tray_item"
@@ -211,7 +227,7 @@ else
 fi
 
 # The media player is a cargo example for the same reason again.
-mpris_player="$root/target/debug/examples/mpris-player"
+mpris_player="$target_dir/debug/examples/mpris-player"
 build_example mpris mpris-player "$mpris_player" || true
 if [ -x "$mpris_player" ]; then
 	run mpris "$root/tests/mpris.test.sh" "$VIEWPORT" "$mpris_player"
@@ -226,7 +242,7 @@ run appearance "$root/tests/appearance.test.sh" "$VIEWPORT"
 # cargo example for the reason the frontend and the tray item are: it speaks
 # D-Bus rather than Wayland. Without it the interface checks still run and the
 # two deadline checks — which need a connection that stays open — are skipped.
-inhibit_holder="$root/target/debug/examples/inhibit-holder"
+inhibit_holder="$target_dir/debug/examples/inhibit-holder"
 build_example inhibit inhibit-holder "$inhibit_holder" || true
 run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
 
@@ -248,7 +264,7 @@ run bench-shell-parse "$root/tests/bench-shell-parse.test.sh"
 # history read back the way the shell's centre reads it. The helper makes two
 # Notify calls on one connection so the second is allowed to replace the first;
 # two gdbus processes intentionally have different notification ownership.
-notification_sender="$root/target/debug/examples/notification-sender"
+notification_sender="$target_dir/debug/examples/notification-sender"
 build_example notification-centre notification-sender "$notification_sender" || true
 if [ -x "$notification_sender" ]; then
 	run notification-centre "$root/tests/notification-centre.test.sh" \

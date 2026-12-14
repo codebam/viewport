@@ -58,13 +58,20 @@ skip_or_fail() {
 if ! command -v dbus-run-session >/dev/null; then
 	skip_or_fail "no dbus-run-session to hold the private bus"
 fi
-if [ ! -f /etc/dbus-1/session.conf ]; then
-	skip_or_fail "no /etc/dbus-1/session.conf for the private bus to start from"
+# tests/private-session.conf rather than the host's /etc/dbus-1/session.conf:
+# the system session config includes the service directories, so a
+# media-player name can be auto-activated into the test's session, and a
+# minimal container has no /etc/dbus-1/session.conf at all. The file is part of
+# the tree, so its absence is a broken checkout rather than a missing package.
+bus_config=$(cd "$(dirname "$0")" && pwd)/private-session.conf
+if [ ! -f "$bus_config" ]; then
+	echo "missing private bus configuration: $bus_config" >&2
+	exit 2
 fi
 
 if [ "${VIEWPORT_MPRIS_TEST_BUS:-}" != yes ]; then
 	export VIEWPORT_MPRIS_TEST_BUS=yes
-	exec dbus-run-session -- "$0" "$viewport" "$player"
+	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$player"
 fi
 
 workdir=$(mktemp -d)
