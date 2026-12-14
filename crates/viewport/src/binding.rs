@@ -2508,6 +2508,85 @@ mod exit_tests {
     }
 
     #[test]
+    fn disjoint_exclusions_shadow_neither_way_and_mixed_filters_follow_coverage() {
+        // The subset test above only ever compares filters whose excluded
+        // names nest. Disjoint exclusions nest neither way: `!A` leaves
+        // device B for the binding behind it (B is excluded by `!B` but
+        // reached by `!A`), and `!B` leaves device A, so neither shadows
+        // the other. Counting either as covering left `guarantee_an_exit`
+        // reporting a way out on a device no key reaches.
+        let not_a = parse("device:!A+Mod4+q=none").unwrap();
+        let not_b = parse("device:!B+Mod4+q=exit").unwrap();
+        assert!(!shadows(&not_a, &not_b), "!A leaves B for the !B behind it");
+        assert!(!shadows(&not_b, &not_a), "!B leaves A for the !A behind it");
+
+        // `!B` in front does cover `!A+!B` behind it: every device the
+        // later binding reaches (neither A nor B) is one the earlier
+        // reaches too. The subset runs earlier-names ⊆ later-names.
+        let not_a_not_b = parse("device:!A+device:!B+Mod4+q=exit").unwrap();
+        assert!(shadows(&not_b, &not_a_not_b), "!B covers !A+!B");
+        assert!(
+            !shadows(&not_a_not_b, &not_b),
+            "!A+!B leaves B, which !B behind it never matches either — \
+             but A is left for it, so it is not covered"
+        );
+
+        // Exclusion in front, inclusion behind: the exclusion covers an
+        // included device exactly when it does not exclude that device.
+        let only_a = parse("device:A+Mod4+q=exit").unwrap();
+        assert!(!shadows(&not_a, &only_a), "!A never reaches device A");
+        assert!(shadows(&not_b, &only_a), "!B covers device:A");
+
+        // Inclusion in front never covers an exclusion behind it: the
+        // exclusion still fires on every device the inclusion did not name.
+        assert!(!shadows(&only_a, &not_a));
+        assert!(!shadows(&only_a, &not_b));
+
+        // Inclusion covers inclusion only by subset, like the exclusions.
+        let a_or_b = parse("device:A+device:B+Mod4+q=none").unwrap();
+        assert!(shadows(&a_or_b, &only_a), "A+B covers A");
+        assert!(!shadows(&only_a, &a_or_b), "A alone leaves B");
+    }
+
+    #[test]
+    fn an_exit_behind_a_disjoint_exclusion_needs_no_fallback() {
+        // `!C` in front, the exit on `!A+!B` behind it: a key on device C
+        // reaches the exit (C is neither A nor B, and `!C` excludes C), so
+        // the exit is reachable and no fallback chord is added. Asserted
+        // on the list length, not `reachable_exit`: that helper asks the
+        // device-blind matcher, where an exclusion matches unnamed input,
+        // so it would report the `!C` unbind in front as covering on every
+        // device at once — exactly the device-blindness `shadows` exists
+        // to correct.
+        let mut bindings: Vec<Binding> =
+            ["device:!C+Mod4+q=none", "device:!A+device:!B+Mod4+q=exit"]
+                .iter()
+                .filter_map(|spec| parse(spec))
+                .collect();
+        guarantee_an_exit(&mut bindings);
+        assert_eq!(
+            bindings.len(),
+            2,
+            "the exit is reached from device C, so nothing was added"
+        );
+
+        // The covering case for contrast: `!A` in front reaches every
+        // device the `!A+!B` exit behind it does, so the only exit was
+        // unreachable and the fallback is added.
+        let mut bindings: Vec<Binding> =
+            ["device:!A+Mod4+q=none", "device:!A+device:!B+Mod4+q=exit"]
+                .iter()
+                .filter_map(|spec| parse(spec))
+                .collect();
+        guarantee_an_exit(&mut bindings);
+        assert_eq!(
+            bindings.len(),
+            3,
+            "the exit behind a covering exclusion left nothing reachable"
+        );
+    }
+
+    #[test]
     fn an_exit_shadowed_on_the_fallback_chord_is_left_alone() {
         // The same shadowing, on Mod4+Shift+E itself. Nothing can be added:
         // the chord is claimed, and binding it anyway would do something the

@@ -481,7 +481,16 @@ impl ViewportState {
                 return;
             }
         }
-        if let Some(GestureState::HoldDrag { .. }) = self.gesture.take() {
+        // The arms below match on a *copy* of the state and clear it only
+        // inside the arm that owns it. A cascade of
+        // `if let … = self.gesture.take()` instead removes whatever
+        // sequence is live on the first mismatched pattern — a discrete
+        // swipe or a live swipe dies inside the hold-drag check, which
+        // is why neither ever fired or notified — and a sequence of the
+        // other kind (a running pinch, its tombstone) must survive this
+        // handler untouched for its own end.
+        if let Some(GestureState::HoldDrag { .. }) = self.gesture {
+            self.gesture = None;
             // The fingers came up: the window stays where the hand left it,
             // and the layout settles it there. A cancelled end is the same
             // code path — a drag the touchpad gave up on is still a drag
@@ -489,7 +498,8 @@ impl ViewportState {
             self.drag_end();
             return;
         }
-        if let Some(state @ GestureState::Swipe { .. }) = self.gesture.take() {
+        if let Some(state @ GestureState::Swipe { .. }) = self.gesture {
+            self.gesture = None;
             if !self.locked {
                 if let Some(action) = finish_gesture(state, &self.gestures, event.cancelled()) {
                     self.handle_action(Action::Bound(action));
@@ -497,11 +507,19 @@ impl ViewportState {
             }
             return;
         }
-        if let Some(GestureState::LiveSwipe { .. }) = self.gesture.take() {
+        if let Some(GestureState::LiveSwipe { .. }) = self.gesture {
+            self.gesture = None;
             self.notify(&viewport_ipc::Event::GestureEnd {
                 kind: viewport_ipc::GestureKind::Swipe,
                 cancelled: event.cancelled() || self.locked,
             });
+            return;
+        }
+        // Whatever is still there is not a swipe's to finish — a pinch
+        // sequence or its tombstone — and, untouched, it stays for its
+        // own end. Behind the lock nothing is forwarded either: the end
+        // is dropped like the updates were.
+        if self.locked {
             return;
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -650,7 +668,12 @@ impl ViewportState {
         if self.locked && self.gesture.is_none() {
             return;
         }
-        if let Some(state @ GestureState::Pinch { .. }) = self.gesture.take() {
+        // Copy-matched like the swipe end, for the same reason: a
+        // `take()` in the first pattern destroyed a live pinch before
+        // the arm that notifies it could ever run, and would equally
+        // destroy a running swipe, hold-drag or their tombstones.
+        if let Some(state @ GestureState::Pinch { .. }) = self.gesture {
+            self.gesture = None;
             if !self.locked {
                 if let Some(action) = finish_gesture(state, &self.gestures, event.cancelled()) {
                     self.handle_action(Action::Bound(action));
@@ -658,11 +681,17 @@ impl ViewportState {
             }
             return;
         }
-        if let Some(GestureState::LivePinch { .. }) = self.gesture.take() {
+        if let Some(GestureState::LivePinch { .. }) = self.gesture {
+            self.gesture = None;
             self.notify(&viewport_ipc::Event::GestureEnd {
                 kind: viewport_ipc::GestureKind::Pinch,
                 cancelled: event.cancelled() || self.locked,
             });
+            return;
+        }
+        // Whatever is still there is not a pinch's to finish and stays
+        // for its own end; behind the lock nothing is forwarded either.
+        if self.locked {
             return;
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -944,56 +973,539 @@ mod tests {
         );
     }
 
-    /// The end handlers peek at the tombstone instead of taking whatever
-    /// sequence is live, and `cancel_gesture` leaves nothing queued behind
-    /// a sequence it ends.
-    ///
-    /// The first is the `take()` in a pattern: it removes the matched
-    /// scrutinee whether or not the pattern matches, so every captured
-    /// swipe/pinch end threw its live state away and fell through to an
-    /// unmatched client end. The second: a coalesced update still queued
-    /// when the sequence is cancelled flushes after the cancelled end.
-    ///
-    /// Neither handler can be driven without a whole `ViewportState`, so
-    /// the invariants are read off the sources they are written in.
-    #[test]
-    fn ends_peek_for_tombstones_and_cancel_queues_nothing() {
-        let src = include_str!("gestures.rs");
-        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+    // ---- The end and cancel handlers, driven for real ----
+    //
+    // The pure-helper tests above cannot see the failure these guard: an
+    // end handler written as a cascade of `if let … = self.gesture.take()`
+    // removes *whatever* sequence is live on the first mismatched pattern
+    // and drops it, so a discrete swipe never fires its binding, a live
+    // swipe/pinch never sends its end, and a stray end of the other kind
+    // silently destroys the sequence that was actually running. Each case
+    // below puts a sequence in `state.gesture`, feeds the handler a fake
+    // end event, and reads the outcome off the state:
+    //
+    // - a fired discrete binding: the `mode swept` action lands in
+    //   `binding_mode`, the `magnify in` pinch action in the zoom;
+    // - a notified end (live/hold-drag): `notify` flushes the coalesced
+    //   `pending_gesture` before posting anything else, so a queued update
+    //   is drained by a notifying path and left queued by a silent one;
+    // - a preserved sequence: `state.gesture` still holds it, untouched,
+    //   for its own end to finish.
 
-        for end in ["fn on_gesture_swipe_end<", "fn on_gesture_pinch_end<"] {
-            let start = src.find(end).expect("a gesture end handler");
-            let body = &src[start..start + 2500];
-            let peek = body
-                .find("Some(GestureState::Tombstoned {")
-                .expect("the tombstone peeked at, not taken");
-            assert!(
-                body[..peek].contains("matches!("),
-                "{end} peeks for its tombstone before touching the state"
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct FakeDevice;
+
+    impl smithay::backend::input::Device for FakeDevice {
+        fn id(&self) -> String {
+            "fake".into()
+        }
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn has_capability(&self, _capability: smithay::backend::input::DeviceCapability) -> bool {
+            true
+        }
+        fn usb_id(&self) -> Option<(u32, u32)> {
+            None
+        }
+        fn syspath(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    struct FakeSwipeEnd {
+        cancelled: bool,
+    }
+
+    impl smithay::backend::input::Event<FakeBackend> for FakeSwipeEnd {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl smithay::backend::input::GestureEndEvent<FakeBackend> for FakeSwipeEnd {
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
+    impl smithay::backend::input::GestureSwipeEndEvent<FakeBackend> for FakeSwipeEnd {}
+
+    struct FakePinchEnd {
+        cancelled: bool,
+    }
+
+    impl smithay::backend::input::Event<FakeBackend> for FakePinchEnd {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl smithay::backend::input::GestureEndEvent<FakeBackend> for FakePinchEnd {
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
+    impl smithay::backend::input::GesturePinchEndEvent<FakeBackend> for FakePinchEnd {}
+
+    struct FakeBackend;
+
+    impl InputBackend for FakeBackend {
+        type Device = FakeDevice;
+        type KeyboardKeyEvent = smithay::backend::input::UnusedEvent;
+        type PointerAxisEvent = smithay::backend::input::UnusedEvent;
+        type PointerButtonEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionAbsoluteEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeEndEvent = FakeSwipeEnd;
+        type GesturePinchBeginEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchEndEvent = FakePinchEnd;
+        type GestureHoldBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureHoldEndEvent = smithay::backend::input::UnusedEvent;
+        type TouchDownEvent = smithay::backend::input::UnusedEvent;
+        type TouchUpEvent = smithay::backend::input::UnusedEvent;
+        type TouchMotionEvent = smithay::backend::input::UnusedEvent;
+        type TouchCancelEvent = smithay::backend::input::UnusedEvent;
+        type TouchFrameEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolAxisEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolProximityEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolTipEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolButtonEvent = smithay::backend::input::UnusedEvent;
+        type SwitchToggleEvent = smithay::backend::input::UnusedEvent;
+        type SpecialEvent = smithay::backend::input::UnusedEvent;
+    }
+
+    /// A compositor state with one swipe binding whose firing is visible
+    /// (`mode swept` sets `binding_mode`) and one pinch binding whose
+    /// firing is visible (`magnify in` raises the zoom off 1.0).
+    fn end_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.gestures = vec![
+            parse_gesture("swipe:3:left", "mode swept").unwrap(),
+            parse_gesture("pinch:2:out", "magnify in").unwrap(),
+        ];
+        state
+    }
+
+    /// Queue a coalesced update the way a live update handler does, as the
+    /// marker for whether an end path notifies: `notify` flushes it first.
+    fn queue_update(state: &mut ViewportState) {
+        state.pending_gesture = Some(viewport_ipc::Event::GestureUpdate {
+            kind: viewport_ipc::GestureKind::Swipe,
+            dx: 1.0,
+            dy: 0.0,
+            scale: None,
+            rotation: None,
+        });
+    }
+
+    #[test]
+    fn swipe_end_fires_its_binding_only_for_a_clean_unlocked_crossing() {
+        // A crossing, uncancelled, unlocked: the binding runs.
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Swipe {
+            fingers: 3,
+            dx: -200.0,
+            dy: 0.0,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.binding_mode, "swept", "the swipe binding fired");
+        assert_eq!(state.gesture, None);
+
+        // Cancelled: the touchpad gave up on it, so nothing runs.
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Swipe {
+            fingers: 3,
+            dx: -200.0,
+            dy: 0.0,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: true });
+        assert_eq!(state.binding_mode, "", "a cancelled swipe never acts");
+        assert_eq!(state.gesture, None);
+
+        // Short of the threshold: nothing runs, and the sequence is over.
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Swipe {
+            fingers: 3,
+            dx: -10.0,
+            dy: 0.0,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.binding_mode, "", "a short swipe never acts");
+        assert_eq!(state.gesture, None);
+
+        // Behind the lock: the sequence is finished silently, like its
+        // updates.
+        let mut state = end_state();
+        state.locked = true;
+        state.gesture = Some(GestureState::Swipe {
+            fingers: 3,
+            dx: -200.0,
+            dy: 0.0,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.binding_mode, "", "no binding fires while locked");
+        assert_eq!(state.gesture, None, "the sequence is still finished");
+    }
+
+    #[test]
+    fn swipe_end_notifies_for_live_and_hold_drag_sequences() {
+        // Live swipe: a GestureEnd is posted (draining the queued update
+        // ahead of it) and the sequence clears.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::LiveSwipe { dx: 5.0, dy: 0.0 });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(
+            state.pending_gesture.is_none(),
+            "the end was notified, flushing the queued update first"
+        );
+        assert_eq!(state.binding_mode, "", "a live swipe is no binding's");
+
+        // Live swipe behind the lock: still notified (as cancelled — the
+        // flag itself needs an IPC client to observe; the flush and the
+        // clear are what this state can prove).
+        let mut state = end_state();
+        state.locked = true;
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::LiveSwipe { dx: 5.0, dy: 0.0 });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(state.pending_gesture.is_none(), "the end was notified");
+
+        // Hold-drag: the fingers came up, the layout is told the drag is
+        // over (again the flush), and no binding runs for a drag that
+        // already acted on its motion.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::HoldDrag {
+            id: 7,
+            pending: (0.0, 0.0),
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(state.pending_gesture.is_none(), "the drag end was notified");
+        assert_eq!(state.binding_mode, "");
+    }
+
+    #[test]
+    fn swipe_end_swallows_its_tombstone_and_leaves_other_sequences_alone() {
+        // Its own tombstone: cleared silently — no binding, no notify, so
+        // the queued update marker is still sitting there.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::Tombstoned {
+            kind: GestureKind::Swipe,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.gesture, None, "the tombstone is cleared by its end");
+        assert!(
+            state.pending_gesture.is_some(),
+            "a swallowed end notifies nothing"
+        );
+        assert_eq!(state.binding_mode, "");
+
+        // A captured pinch running when a swipe end arrives: the pinch is
+        // not this handler's to finish. It survives untouched and its own
+        // end fires it afterwards — the `take()`-in-a-pattern failure
+        // destroyed it here and forwarded an unmatched client end instead.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::Pinch {
+            fingers: 2,
+            scale: 1.5,
+        });
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(
+            state.gesture,
+            Some(GestureState::Pinch {
+                fingers: 2,
+                scale: 1.5
+            }),
+            "the pinch sequence survives a swipe end"
+        );
+        assert!(state.pending_gesture.is_some(), "nothing was notified");
+        assert!(
+            (state.magnifier.zoom() - 1.0).abs() < f64::EPSILON,
+            "the pinch did not fire early"
+        );
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert!(
+            state.magnifier.zoom() > 1.0,
+            "…and its own end fires it: {:?}",
+            state.magnifier.zoom()
+        );
+        assert_eq!(state.gesture, None);
+
+        // A live pinch and a pinch tombstone likewise survive a swipe end.
+        for running in [
+            GestureState::LivePinch {
+                dx: 1.0,
+                dy: 2.0,
+                scale: 0.9,
+                rotation: 0.1,
+            },
+            GestureState::Tombstoned {
+                kind: GestureKind::Pinch,
+            },
+        ] {
+            let mut state = end_state();
+            queue_update(&mut state);
+            state.gesture = Some(running);
+            state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+            assert_eq!(
+                state.gesture,
+                Some(running),
+                "a swipe end leaves {running:?} for its own end"
             );
-            let first_take = body
-                .find("self.gesture.take();")
-                .expect("the tombstone taken");
-            assert!(
-                peek < first_take,
-                "{end} takes only after the peek says it is the tombstone"
-            );
+            assert!(state.pending_gesture.is_some(), "nothing was notified");
         }
 
-        let start = src
-            .find("pub(crate) fn cancel_gesture(")
-            .expect("cancel_gesture");
-        let body = &src[start..start + 2600];
+        // No sequence at all: locked or not, nothing is left behind and
+        // nothing is notified. (Unlocked, the end forwards to a pointer;
+        // a fresh test state has none, so all that can be proved here is
+        // that the state is untouched.)
+        for locked in [false, true] {
+            let mut state = end_state();
+            state.locked = locked;
+            queue_update(&mut state);
+            state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+            assert_eq!(state.gesture, None);
+            assert!(state.pending_gesture.is_some());
+        }
+    }
+
+    #[test]
+    fn pinch_end_fires_its_binding_only_for_a_clean_unlocked_crossing() {
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Pinch {
+            fingers: 2,
+            scale: 1.5,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
         assert!(
-            body.contains("self.pending_gesture = None;"),
-            "a cancelled sequence leaves no queued update to flush after its end"
+            state.magnifier.zoom() > 1.0,
+            "the pinch binding fired: {:?}",
+            state.magnifier.zoom()
         );
+        assert_eq!(state.gesture, None);
+
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Pinch {
+            fingers: 2,
+            scale: 1.5,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: true });
+        assert!(
+            (state.magnifier.zoom() - 1.0).abs() < f64::EPSILON,
+            "a cancelled pinch never acts"
+        );
+        assert_eq!(state.gesture, None);
+
+        let mut state = end_state();
+        state.gesture = Some(GestureState::Pinch {
+            fingers: 2,
+            scale: 1.1,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert!(
+            (state.magnifier.zoom() - 1.0).abs() < f64::EPSILON,
+            "a pinch short of the threshold never acts"
+        );
+        assert_eq!(state.gesture, None);
+
+        let mut state = end_state();
+        state.locked = true;
+        state.gesture = Some(GestureState::Pinch {
+            fingers: 2,
+            scale: 1.5,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert!(
+            (state.magnifier.zoom() - 1.0).abs() < f64::EPSILON,
+            "no binding fires while locked"
+        );
+        assert_eq!(state.gesture, None, "the sequence is still finished");
+    }
+
+    #[test]
+    fn pinch_end_notifies_for_live_swallow_its_tombstone_and_leaves_swipes_alone() {
+        // Live pinch: notified end (queued update flushed), sequence cleared.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::LivePinch {
+            dx: 1.0,
+            dy: 2.0,
+            scale: 0.9,
+            rotation: 0.1,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(state.pending_gesture.is_none(), "the end was notified");
+
+        // Behind the lock the live end is still the shell's (cancelled).
+        let mut state = end_state();
+        state.locked = true;
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::LivePinch {
+            dx: 1.0,
+            dy: 2.0,
+            scale: 0.9,
+            rotation: 0.1,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(state.pending_gesture.is_none(), "the end was notified");
+
+        // Its own tombstone: cleared silently.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::Tombstoned {
+            kind: GestureKind::Pinch,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(
+            state.pending_gesture.is_some(),
+            "a swallowed end notifies nothing"
+        );
+
+        // A captured swipe running when a pinch end arrives survives it,
+        // and its own end fires it afterwards.
+        let mut state = end_state();
+        queue_update(&mut state);
+        state.gesture = Some(GestureState::Swipe {
+            fingers: 3,
+            dx: -200.0,
+            dy: 0.0,
+        });
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
         assert_eq!(
-            body.matches("GestureState::Tombstoned").count(),
-            3,
-            "discrete, live and hold-drag cancellations all tombstone their \
-             trailing events"
+            state.gesture,
+            Some(GestureState::Swipe {
+                fingers: 3,
+                dx: -200.0,
+                dy: 0.0
+            }),
+            "the swipe sequence survives a pinch end"
         );
+        assert!(state.pending_gesture.is_some(), "nothing was notified");
+        assert_eq!(state.binding_mode, "", "the swipe did not fire early");
+        state.on_gesture_swipe_end(FakeSwipeEnd { cancelled: false });
+        assert_eq!(state.binding_mode, "swept", "…and its own end fires it");
+        assert_eq!(state.gesture, None);
+
+        // A live swipe, a hold-drag and a swipe tombstone likewise survive
+        // a pinch end: none of them is a pinch's to finish or destroy.
+        for running in [
+            GestureState::LiveSwipe { dx: 5.0, dy: 0.0 },
+            GestureState::HoldDrag {
+                id: 7,
+                pending: (0.0, 0.0),
+            },
+            GestureState::Tombstoned {
+                kind: GestureKind::Swipe,
+            },
+        ] {
+            let mut state = end_state();
+            queue_update(&mut state);
+            state.gesture = Some(running);
+            state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+            assert_eq!(
+                state.gesture,
+                Some(running),
+                "a pinch end leaves {running:?} for its own end"
+            );
+            assert!(state.pending_gesture.is_some(), "nothing was notified");
+        }
+
+        // No sequence behind the lock: the trailing end is dropped.
+        let mut state = end_state();
+        state.locked = true;
+        queue_update(&mut state);
+        state.on_gesture_pinch_end(FakePinchEnd { cancelled: false });
+        assert_eq!(state.gesture, None);
+        assert!(state.pending_gesture.is_some());
+    }
+
+    /// `cancel_gesture` tombstones every tracked sequence it interrupts
+    /// and leaves nothing queued behind any of them: a coalesced update
+    /// still pending when the sequence is cancelled must not flush after
+    /// the cancelled end, and a hold arm from the interrupted interaction
+    /// must not pair itself with a later swipe.
+    #[test]
+    fn cancel_gesture_tombstones_tracked_sequences_and_queues_nothing() {
+        for (running, tombstone) in [
+            (
+                GestureState::Swipe {
+                    fingers: 3,
+                    dx: -50.0,
+                    dy: 0.0,
+                },
+                GestureKind::Swipe,
+            ),
+            (
+                GestureState::Pinch {
+                    fingers: 2,
+                    scale: 1.1,
+                },
+                GestureKind::Pinch,
+            ),
+            (
+                GestureState::LiveSwipe { dx: 5.0, dy: 0.0 },
+                GestureKind::Swipe,
+            ),
+            (
+                GestureState::LivePinch {
+                    dx: 1.0,
+                    dy: 2.0,
+                    scale: 0.9,
+                    rotation: 0.1,
+                },
+                GestureKind::Pinch,
+            ),
+            (
+                GestureState::HoldDrag {
+                    id: 7,
+                    pending: (0.0, 0.0),
+                },
+                GestureKind::Swipe,
+            ),
+        ] {
+            let mut state = end_state();
+            queue_update(&mut state);
+            state.hold_arm = Some(HoldArm {
+                fingers: 3,
+                since: 100,
+            });
+            state.gesture = Some(running);
+            state.cancel_gesture();
+            assert_eq!(
+                state.gesture,
+                Some(GestureState::Tombstoned { kind: tombstone }),
+                "cancelling {running:?} tombstones it for its trailing events"
+            );
+            assert!(
+                state.pending_gesture.is_none(),
+                "cancelling {running:?} queues no update behind it"
+            );
+            assert_eq!(state.hold_arm, None, "the interrupted hold arm goes too");
+        }
     }
 
     #[test]
