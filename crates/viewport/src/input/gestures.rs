@@ -220,6 +220,11 @@ enum GestureCapture {
     Discrete,
     Live,
     Client,
+    /// Behind the lock screen: nobody gets this sequence. Not the shell
+    /// (its captures are refused while locked) and not a client either —
+    /// a begin delivered to a client whose updates and end the locked
+    /// paths then drop leaves it holding a gesture that never closes.
+    Dropped,
 }
 
 fn gesture_capture(
@@ -229,9 +234,11 @@ fn gesture_capture(
     fingers: u32,
     locked: bool,
 ) -> GestureCapture {
-    if !locked && captures_gesture(bindings, kind, fingers) {
+    if locked {
+        GestureCapture::Dropped
+    } else if captures_gesture(bindings, kind, fingers) {
         GestureCapture::Discrete
-    } else if !locked && captures_live_gesture(captures, kind, fingers) {
+    } else if captures_live_gesture(captures, kind, fingers) {
         GestureCapture::Live
     } else {
         GestureCapture::Client
@@ -363,6 +370,10 @@ impl ViewportState {
                 return;
             }
             GestureCapture::Client => {}
+            // Locked: the sequence goes nowhere. Forwarding the begin to a
+            // client here would open a gesture its locked updates and end
+            // then refuse to close.
+            GestureCapture::Dropped => return,
         }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_swipe_begin(
@@ -447,10 +458,18 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
-        if let Some(GestureState::Tombstoned {
-            kind: GestureKind::Swipe,
-        }) = self.gesture.take()
-        {
+        // Peeked, not taken: `self.gesture.take()` in the pattern would
+        // remove *whatever* sequence is live — a captured swipe, a live
+        // swipe, a hold-drag — and throw it away on the mismatch, then fall
+        // through and send the client an end for a begin it never got. The
+        // take is only for the tombstone itself.
+        if matches!(
+            self.gesture,
+            Some(GestureState::Tombstoned {
+                kind: GestureKind::Swipe
+            })
+        ) {
+            self.gesture.take();
             return;
         }
         if self.locked {
@@ -537,6 +556,8 @@ impl ViewportState {
                 return;
             }
             GestureCapture::Client => {}
+            // Locked: dropped whole, as on the swipe begin.
+            GestureCapture::Dropped => return,
         }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.gesture_pinch_begin(
@@ -615,10 +636,15 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
-        if let Some(GestureState::Tombstoned {
-            kind: GestureKind::Pinch,
-        }) = self.gesture.take()
-        {
+        // Peeked, not taken — as on the swipe end, a `take()` here would
+        // destroy the live captured/live sequence it was never meant for.
+        if matches!(
+            self.gesture,
+            Some(GestureState::Tombstoned {
+                kind: GestureKind::Pinch
+            })
+        ) {
+            self.gesture.take();
             return;
         }
         if self.locked && self.gesture.is_none() {
@@ -747,6 +773,12 @@ impl ViewportState {
         // interaction — the time between the two is what tells them apart,
         // and a stale arm would measure the wrong interval.
         self.hold_arm = None;
+        // A coalesced `GestureUpdate` queued for the next flush must not
+        // outlive the sequence it belongs to: flushed after the cancelled
+        // end, the shell would see motion for a gesture already over.
+        // Cleared before the end below is sent, so the flush inside that
+        // `notify` finds nothing to overtake it with.
+        self.pending_gesture = None;
         match self.gesture.take() {
             Some(state @ (GestureState::Swipe { .. } | GestureState::Pinch { .. })) => {
                 let kind = match state {
@@ -756,15 +788,31 @@ impl ViewportState {
                 self.gesture = Some(GestureState::Tombstoned { kind });
             }
             Some(state @ (GestureState::LiveSwipe { .. } | GestureState::LivePinch { .. })) => {
+                let kind = match state {
+                    GestureState::LiveSwipe { .. } => GestureKind::Swipe,
+                    _ => GestureKind::Pinch,
+                };
                 if let Some(event) = cancelled_live_gesture(state) {
                     self.notify(&event);
                 }
+                // Tombstoned like a discrete capture: the shell has its
+                // cancelled end, and the sequence's trailing updates must
+                // not fall through to a client that never got its begin.
+                self.gesture = Some(GestureState::Tombstoned { kind });
             }
             // A drag in progress is already the compositor's, so there is no
             // capture to tombstone — but the shell is holding a window under
             // the hand and has to be told the hand is gone, or the window
             // stays glued to a drag that will never send another delta.
-            Some(GestureState::HoldDrag { .. }) => self.drag_end(),
+            // Tombstoned as a swipe all the same, so its trailing updates
+            // are swallowed rather than forwarded as a client swipe with no
+            // begin behind it.
+            Some(GestureState::HoldDrag { .. }) => {
+                self.drag_end();
+                self.gesture = Some(GestureState::Tombstoned {
+                    kind: GestureKind::Swipe,
+                });
+            }
             _ => {}
         }
     }
@@ -858,8 +906,10 @@ mod tests {
         );
         assert_eq!(
             gesture_capture(&[], &captures, GestureKind::Swipe, 3, true),
-            GestureCapture::Client,
-            "the shell cannot capture gestures while locked"
+            GestureCapture::Dropped,
+            "while locked the sequence goes nowhere: not the shell's, and not \
+             a client's either — a client begin whose updates and end are \
+             dropped by the locked paths would never close"
         );
     }
 
@@ -891,6 +941,58 @@ mod tests {
                 dy: 0.0,
             }),
             None
+        );
+    }
+
+    /// The end handlers peek at the tombstone instead of taking whatever
+    /// sequence is live, and `cancel_gesture` leaves nothing queued behind
+    /// a sequence it ends.
+    ///
+    /// The first is the `take()` in a pattern: it removes the matched
+    /// scrutinee whether or not the pattern matches, so every captured
+    /// swipe/pinch end threw its live state away and fell through to an
+    /// unmatched client end. The second: a coalesced update still queued
+    /// when the sequence is cancelled flushes after the cancelled end.
+    ///
+    /// Neither handler can be driven without a whole `ViewportState`, so
+    /// the invariants are read off the sources they are written in.
+    #[test]
+    fn ends_peek_for_tombstones_and_cancel_queues_nothing() {
+        let src = include_str!("gestures.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        for end in ["fn on_gesture_swipe_end<", "fn on_gesture_pinch_end<"] {
+            let start = src.find(end).expect("a gesture end handler");
+            let body = &src[start..start + 2500];
+            let peek = body
+                .find("Some(GestureState::Tombstoned {")
+                .expect("the tombstone peeked at, not taken");
+            assert!(
+                body[..peek].contains("matches!("),
+                "{end} peeks for its tombstone before touching the state"
+            );
+            let first_take = body
+                .find("self.gesture.take();")
+                .expect("the tombstone taken");
+            assert!(
+                peek < first_take,
+                "{end} takes only after the peek says it is the tombstone"
+            );
+        }
+
+        let start = src
+            .find("pub(crate) fn cancel_gesture(")
+            .expect("cancel_gesture");
+        let body = &src[start..start + 2600];
+        assert!(
+            body.contains("self.pending_gesture = None;"),
+            "a cancelled sequence leaves no queued update to flush after its end"
+        );
+        assert_eq!(
+            body.matches("GestureState::Tombstoned").count(),
+            3,
+            "discrete, live and hold-drag cancellations all tombstone their \
+             trailing events"
         );
     }
 

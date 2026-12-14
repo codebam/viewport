@@ -1183,6 +1183,15 @@ impl ViewportState {
 
     /// A pointer button press or release.
     fn on_pointer_button<E: PointerButtonEvent<I>, I: InputBackend>(&mut self, event: E) {
+        // The keyboard path's floor, for the pointer: a grab installed
+        // after the lock (a popup, a drag-and-drop) would otherwise receive
+        // this button — Smithay forwards to the grab, not to the surface
+        // under the cursor — and the `refresh_pointer_focus` below is
+        // skipped for exactly that grabbed case. Released first, every
+        // locked press and release; unlocked input pays nothing.
+        if self.locked {
+            self.release_input_grabs();
+        }
         self.on_pointer_button_at(event.button_code(), event.state(), event.time());
     }
 

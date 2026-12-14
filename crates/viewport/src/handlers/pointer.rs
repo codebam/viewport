@@ -106,6 +106,19 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Viewpo
         ) {
             return;
         }
+        // A hint is a lock's parting word: only a destroyed *lock* consumes
+        // one. A confinement ending must not spend a hint a deactivated lock
+        // left stored (the PointerLeave above keeps it for exactly the lock
+        // that may still come back), or warp the cursor to it in passing.
+        if matches!(
+            removed,
+            smithay::wayland::pointer_constraints::ConstraintRemove::Destroyed(
+                smithay::wayland::pointer_constraints::PointerConstraint::Confined(_)
+            )
+        ) {
+            self.remembered_confinement = None;
+            return;
+        }
         // The lock is over, so now the hint applies: put the cursor back
         // under the crosshair the client was drawing rather than wherever it
         // was pinned when the lock started (`src/pointer.c:104`).
@@ -128,13 +141,9 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Viewpo
         // already deactivated — could otherwise overwrite the one hint the
         // compositor stores and, through `pin_cursor_to_hint`, teleport the
         // cursor at any moment from a window nobody is using. The protocol
-        // only gives a hint to a lock that holds the pointer.
-        let active = smithay::wayland::pointer_constraints::with_pointer_constraint(
-            surface,
-            pointer,
-            |constraint| constraint.is_some_and(|constraint| constraint.is_active()),
-        );
-        if !active {
+        // only gives a hint to a lock that holds the pointer, so an active
+        // *confinement* on the same surface is not enough either.
+        if !active_locked_pointer(surface, pointer) {
             tracing::trace!("pointer: ignoring a cursor hint for an inactive constraint");
             return;
         }
@@ -293,6 +302,15 @@ impl ViewportState {
         surface: &WlSurface,
         pointer: &smithay::input::pointer::PointerHandle<Self>,
     ) {
+        // Pinning moves the cursor, so it needs the same proof the hint
+        // needed to be stored: this surface holds an active *lock* on this
+        // pointer right now. `new_constraint` reaches here straight after
+        // activating whatever was asked for, confinement included, and a
+        // confinement activating must not warp the cursor to a hint some
+        // earlier lock left behind.
+        if !active_locked_pointer(surface, pointer) {
+            return;
+        }
         let Some(location) = self.cursor_position_hint.as_ref().and_then(|(hinted, at)| {
             if hinted == surface {
                 Some(*at)
@@ -458,6 +476,27 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
     }
 }
 
+/// Whether `surface` currently holds an active pointer *lock* on `pointer`.
+///
+/// The one proof every cursor warp in this file needs. A hint request
+/// arrives through a locked-pointer object Smithay built, but nothing in
+/// that arrival says the lock was ever activated — activation is this
+/// compositor's policy, and refusal or deactivation leaves the object
+/// readable while the pointer is free. An active confinement is a different
+/// object with a different promise (the cursor may move, inside a region),
+/// so it does not count.
+fn active_locked_pointer(
+    surface: &WlSurface,
+    pointer: &smithay::input::pointer::PointerHandle<ViewportState>,
+) -> bool {
+    use smithay::wayland::pointer_constraints::PointerConstraint;
+    smithay::wayland::pointer_constraints::with_pointer_constraint(surface, pointer, |constraint| {
+        constraint.is_some_and(|constraint| {
+            matches!(*constraint, PointerConstraint::Locked(_)) && constraint.is_active()
+        })
+    })
+}
+
 /// Whether a newly requested pointer constraint may be activated now.
 ///
 /// The protocol leaves activation to the compositor's policy; this one
@@ -504,6 +543,51 @@ mod constraint_policy_tests {
         assert!(
             !may_activate_constraint(false, false, true, true, false),
             "the pointer must be inside the constraint's region"
+        );
+    }
+
+    /// A cursor hint warps the pointer, so both places that can move it —
+    /// storing/pinning a hint on arrival, and pinning at activation — must
+    /// first prove the surface holds an active *lock*, not merely some
+    /// constraint. A `ViewportState` cannot be built in a unit test, so the
+    /// invariant is read off the sources it is written in, like the
+    /// lock-gate walks elsewhere.
+    #[test]
+    fn a_hint_is_only_honoured_under_an_active_lock() {
+        let src = include_str!("pointer.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let helper = src
+            .find("fn active_locked_pointer(")
+            .expect("the lock proof");
+        let helper_body = &src[helper..helper + 700];
+        assert!(
+            helper_body.contains("PointerConstraint::Locked(_)")
+                && helper_body.contains("is_active()"),
+            "only an active lock counts — an active confinement does not"
+        );
+
+        let pin = src.find("fn pin_cursor_to_hint(").expect("the pin");
+        let pin_body = &src[pin..pin + 1200];
+        assert!(
+            pin_body.contains("active_locked_pointer(surface, pointer)"),
+            "pinning must ask for the lock proof before it warps"
+        );
+        assert!(
+            pin_body
+                .find("active_locked_pointer(surface, pointer)")
+                .unwrap()
+                < pin_body.find("pointer.set_location(at)").unwrap(),
+            "the proof comes before the warp"
+        );
+
+        let hint = src
+            .find("fn cursor_position_hint(")
+            .expect("the hint handler");
+        let hint_body = &src[hint..hint + 900];
+        assert!(
+            hint_body.contains("active_locked_pointer(surface, pointer)"),
+            "a hint for an inactive constraint is refused before it is stored"
         );
     }
 }

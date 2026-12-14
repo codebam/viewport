@@ -229,7 +229,10 @@ impl ViewportState {
     /// menu and makes Smithay ignore a later `set_focus`; a lock that only
     /// moved focus would leave the password going into whatever menu was
     /// open. Pointer grabs are dropped for the same reason — a drag holding
-    /// the pointer would keep clicks away from the lock screen. The caller
+    /// the pointer would keep clicks away from the lock screen. Touch grabs
+    /// too: a touch drag-and-drop grab forwards the whole touch stream, so
+    /// leaving it standing would hand the lock screen's fingers to the
+    /// dragging client. The caller
     /// sets focus again afterwards, so the focus a grab restores on the way
     /// out is immediately replaced.
     ///
@@ -250,6 +253,9 @@ impl ViewportState {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             let time = smithay::backend::input::InputTime::now();
             pointer.unset_grab(self, serial, time);
+        }
+        if let Some(touch) = self.seat.get_touch() {
+            touch.unset_grab(self);
         }
         self.finish_pointer_drag();
     }
@@ -612,6 +618,26 @@ mod lock_power_tests {
     fn an_unlocked_session_owns_nothing() {
         assert!(!shell_owns_lock(false, true));
         assert!(!shell_lock_message_applies(false, true, 7, 7));
+    }
+
+    /// Releasing the grabs at lock covers the touch seat too.
+    ///
+    /// A touch drag-and-drop grab forwards downs, motion and the drop to
+    /// its source client. The lock paths unset the keyboard and pointer
+    /// grabs and left that one standing, so a finger down at the lock
+    /// screen went to whichever client had been dragging when it fell.
+    #[test]
+    fn releasing_the_grabs_at_lock_covers_touch() {
+        let power = include_str!("lock_power.rs");
+        let power = power.split("#[cfg(test)]").next().unwrap_or(power);
+        let start = power
+            .find("pub(crate) fn release_input_grabs(")
+            .expect("release_input_grabs");
+        let body = &power[start..start + 900];
+        assert!(
+            body.contains("touch.unset_grab(self)"),
+            "the touch grab is released with the keyboard and pointer ones"
+        );
     }
 
     #[test]

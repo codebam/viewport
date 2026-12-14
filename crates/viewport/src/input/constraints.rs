@@ -573,10 +573,16 @@ impl ViewportState {
             // rebuild window resolves to no confinement at all — which used
             // to hand a confined cursor a free move and let it cross onto
             // the next monitor at the output edge.
+            // The region itself is part of the identity, not only its
+            // anchor: a client that recommits a different region on the
+            // same surface, at the same origin and scale, must supersede
+            // the remembered one — otherwise the rebuild-window fallback
+            // below keeps confining to the box the client just replaced.
             let remembered = self.remembered_confinement.as_ref().is_some_and(|rem| {
                 rem.surface == *surface
                     && rem.origin == *screen_origin
                     && (rem.scale - *scale).abs() < f64::EPSILON
+                    && rem.region.as_slice() == region.as_slice()
             });
             if !remembered {
                 // Which window the region belongs to, so a later motion can
@@ -758,6 +764,26 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// A recommitted region on the same surface supersedes the remembered
+    /// one: the memory's identity includes the rectangles, not only the
+    /// anchor they hang from. Without the region in the check, a client
+    /// that shrank its confinement kept the old, larger box as the
+    /// rebuild-window fallback.
+    #[test]
+    fn a_recommitted_region_replaces_the_remembered_one() {
+        let src = include_str!("constraints.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("let remembered = self.remembered_confinement")
+            .expect("the remembered-confinement check");
+        let body = &src[start..start + 700];
+        assert!(
+            body.contains("rem.region.as_slice() == region.as_slice()"),
+            "the remembered check must compare the region, not only surface, \
+             origin and scale"
+        );
     }
 
     /// "This surface, minus this hole" is a legal confinement region, and it

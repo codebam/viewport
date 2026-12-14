@@ -346,8 +346,9 @@ impl SelectionHandler for ViewportState {
         // second), and a picker paste in between made the capture fail
         // outright against the compositor's own offer. `source` is moved in
         // whole — it is the clone the handler was given and this is its one
-        // use. (The session cannot be locked here: the guard at the top of
-        // this handler already refused every announcement, capture included.)
+        // use. The lock can still fall between this turn and the idle, so
+        // the refusal lives in `capture_clipboard` itself, which is where
+        // the read actually starts.
         self.loop_handle
             .insert_idle(move |state| state.capture_clipboard(mime, source));
     }
@@ -445,6 +446,17 @@ impl WaylandDndGrabHandler for ViewportState {
         serial: Serial,
         type_: GrabType,
     ) {
+        // Behind the lock screen no drag starts. A grab taken here would
+        // receive the pointer/touch stream the lock screen is owed — the
+        // lock paths release every grab, but nothing released them again
+        // after this one, and a DnD grab forwards motion and the drop
+        // itself to its source client. Cancelling the source is the
+        // protocol's own "no": the dragging client is told it is over
+        // rather than left waiting on a grab that never comes.
+        if self.locked {
+            source.cancel();
+            return;
+        }
         match type_ {
             GrabType::Pointer => {
                 let Some(pointer) = seat.get_pointer() else {
@@ -796,6 +808,33 @@ mod tests {
         assert!(
             body.contains("set_grab"),
             "and a drag that can start takes the grab, which is what a cancel releases"
+        );
+    }
+
+    /// Behind the lock screen a drag request is cancelled before either
+    /// grab is taken: the lock paths release every grab on the way in, but
+    /// a grab installed *after* them — this hook had no locked check at
+    /// all — would receive the lock screen's pointer or touch stream.
+    #[test]
+    fn a_drag_requested_while_locked_never_takes_a_grab() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("fn dnd_requested").expect("the drag request hook");
+        let end = src[start..]
+            .find("fn primary_selection_state")
+            .expect("the next handler after it");
+        let body = &src[start..start + end];
+
+        let locked = body.find("if self.locked").expect("the locked refusal");
+        let grab = body.find("GrabType::Pointer").expect("the grab arms");
+        assert!(
+            locked < grab,
+            "the lock refusal comes before either grab is taken"
+        );
+        let refusal = &body[locked..grab];
+        assert!(
+            refusal.contains("source.cancel()"),
+            "a refused drag cancels its source rather than stranding it"
         );
     }
 

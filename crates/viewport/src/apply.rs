@@ -155,6 +155,13 @@ fn moves_focus(request: &Request) -> bool {
 /// item or a notification's button does on the host — while the user is
 /// looking at a lock screen and believes none of it can happen.
 ///
+/// Pasting from the clipboard history and forgetting entries are in the same
+/// family, though they move no window: a paste offers a remembered text as
+/// the selection — announced to Xwayland and to a remote desktop session
+/// behind the lock — and a forget destroys history nobody unlocked the
+/// session to touch. The lock screen's own password box is the shell page's
+/// DOM, not a selection paste, so neither is owed a path in.
+///
 /// `power.action`'s suspend, reboot and poweroff are deliberately *not* here,
 /// though they end the session further than `quit` does. A lock screen must
 /// offer the user those: the machine is theirs to walk away from or switch
@@ -184,6 +191,8 @@ fn acts_while_locked(request: &Request) -> bool {
             | Request::NotificationAction { .. }
             | Request::ExtensionsReload { .. }
             | Request::ConfigExtensions { .. }
+            | Request::ClipboardPaste { .. }
+            | Request::ClipboardForget { .. }
     )
 }
 
@@ -1572,6 +1581,18 @@ mod tests {
         }));
     }
 
+    /// Pasting a history entry offers it as the selection — announced to
+    /// Xwayland and to a remote desktop session — and forgetting destroys
+    /// entries. Both were carried out behind the lock screen because the
+    /// allow list called them harmless bookkeeping; "at most owns the
+    /// selection" is acting on the session. Asked of the predicate itself.
+    #[test]
+    fn clipboard_paste_and_forget_act_while_locked() {
+        assert!(acts_while_locked(&Request::ClipboardPaste { id: 1 }));
+        assert!(acts_while_locked(&Request::ClipboardForget { id: None }));
+        assert!(acts_while_locked(&Request::ClipboardForget { id: Some(1) }));
+    }
+
     /// `shell.overview` drops the seat keyboard exactly as `shell.focus`
     /// does and was missing from `moves_focus`, so the in-flight keystroke
     /// landed nowhere instead of on the lock screen. Behavioural, for the
@@ -1722,11 +1743,6 @@ mod tests {
             &["NotificationDismiss", "NotificationExpire", "NotificationForget"],
             "ends or forgets an entry in the compositor's own notification list and tells the \
              sender the popup went; it starts nothing",
-        ),
-        (
-            &["ClipboardPaste", "ClipboardForget"],
-            "moves entries in the compositor's own history; it runs nothing and at most owns the \
-             selection",
         ),
         (
             &["MprisControl", "PowerProfile", "PowerAction", "NetworkScan", "NetworkConnect",

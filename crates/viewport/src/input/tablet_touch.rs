@@ -310,6 +310,13 @@ impl ViewportState {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
         }
+        // The pointer button's floor, for touch: a grab installed after
+        // the lock (a touch drag-and-drop) receives the down before the
+        // surface under the finger is ever asked. Released first, so the
+        // finger lands on the lock screen it was aimed at.
+        if self.locked {
+            self.release_input_grabs();
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -346,6 +353,11 @@ impl ViewportState {
     ) {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
+        }
+        // As on the down: a touch grab still standing behind the lock
+        // would be fed this motion instead of the lock surface.
+        if self.locked {
+            self.release_input_grabs();
         }
         let Some(touch) = self.seat.get_touch() else {
             return;

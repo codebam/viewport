@@ -21,7 +21,12 @@ impl ViewportState {
         mime: String,
         source: smithay::wayland::selection::SelectionSource,
     ) {
-        if !self.clipboard.enabled() {
+        // Asked for on an idle, so the lock can have fallen between the
+        // copy and this turn on the loop. The guard in `new_selection`
+        // only covered the announcement; without this one the read still
+        // asked the client for its text and put it in the history behind
+        // the lock screen.
+        if self.locked || !self.clipboard.enabled() {
             return;
         }
         // A pipe: the client fills the write end, a thread reads this one.
@@ -53,11 +58,12 @@ impl ViewportState {
     /// like `capture_clipboard`, so the X side has finished taking the
     /// selection before it is asked for its data.
     pub fn capture_x11_clipboard(&mut self, mime: String) {
-        // Nothing is read for a history that is off. The claim itself still
+        // Nothing is read for a history that is off, or behind the lock
+        // screen. The claim itself still
         // stands — the X client owns the selection and a Wayland paste reads
         // through it — but there is no reason to fetch the bytes into memory
         // nobody asked to keep.
-        if !self.clipboard.enabled() {
+        if self.locked || !self.clipboard.enabled() {
             return;
         }
         let (read, write) = match smithay::reexports::rustix::pipe::pipe() {
@@ -133,6 +139,14 @@ impl ViewportState {
     /// session that was holding it, so a remote paste reads this entry rather
     /// than the selection that session copied.
     pub fn offer_clipboard(&mut self) {
+        // Offering announces the entry to Xwayland and to a remote desktop
+        // session as well as to the seat. Behind the lock screen none of
+        // that may move: `ClipboardPaste` is refused there at the IPC gate,
+        // and this is the same refusal at the point the announcement is
+        // made, for the remote-desk path that reaches here another way.
+        if self.locked {
+            return;
+        }
         use smithay::wayland::selection::data_device::set_data_device_selection;
         let dh = self.display_handle.clone();
         let mimes = crate::clipboard::offered_mimes();
@@ -440,6 +454,49 @@ impl ViewportState {
 
 #[cfg(test)]
 mod tests {
+    /// A deferred capture re-asks at the turn it runs, not only at the copy.
+    ///
+    /// Both capture entry points are reached on an idle after the
+    /// announcement, and the lock can fall in between: `capture_clipboard`
+    /// asked only whether the history was enabled, so the read still went
+    /// out and the text landed in memory behind the lock screen. The
+    /// completion side has the same shape on a longer fuse — the reader
+    /// thread started before the lock, and what it came back with was
+    /// recorded and broadcast to the shell by the handler in `main.rs`
+    /// without asking either.
+    ///
+    /// A `ViewportState` cannot be built in a unit test, so the guards are
+    /// read off the three places they live.
+    #[test]
+    fn a_capture_that_finishes_behind_the_lock_is_never_recorded() {
+        let src = include_str!("clipboard_launcher.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for entry in ["pub fn capture_clipboard(", "pub fn capture_x11_clipboard("] {
+            let start = src.find(entry).expect("a capture entry point");
+            let body = &src[start..start + 900];
+            assert!(
+                body.contains("self.locked || !self.clipboard.enabled()"),
+                "{entry} must refuse a read that reaches it while locked"
+            );
+        }
+
+        let main = include_str!("../main.rs");
+        let start = main
+            .find("Message::Copied(text)")
+            .expect("the clipboard completion handler");
+        let body = &main[start..start + 1200];
+        let refused = body
+            .find("if state.locked")
+            .expect("the completion refusal");
+        let recorded = body
+            .find("state.clipboard.record(text)")
+            .expect("the recording");
+        assert!(
+            refused < recorded,
+            "a copy that completed behind the lock screen is dropped, not recorded"
+        );
+    }
+
     /// Delivering a selection to Xwayland never waits for a reply.
     ///
     /// The flush this replaced did up to three synchronous `reply()`

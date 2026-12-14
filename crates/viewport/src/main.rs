@@ -1092,6 +1092,15 @@ fn run() -> Result<()> {
                 let Event::Msg(crate::clipboard::Message::Copied(text)) = event else {
                     return;
                 };
+                // The read started before the lock, on another thread, and
+                // finished behind it. Recording it would put a copy made
+                // just before the lock into the history — and broadcast its
+                // preview to the shell — while the person believes the
+                // session is sealed. Dropped, like a capture that only
+                // *starts* behind the lock (`capture_clipboard`).
+                if state.locked {
+                    return;
+                }
                 if state.clipboard.record(text) {
                     state.notify_clipboard();
                 }
