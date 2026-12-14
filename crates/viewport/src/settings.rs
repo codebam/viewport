@@ -554,6 +554,22 @@ pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
     // find out what the panel decided, and to delete a line out of when they
     // want the config file to win again; one long line would make both of
     // those worse for no gain anybody can measure on a file this size.
+    // Refuse to persist what the readers refuse to take back: the IPC
+    // setters and `load` both bound the retained Values, and a save that
+    // wrote one whole would only fail — or be ignored — at the next start.
+    for (key, value) in [
+        ("theme", overlay.theme.as_ref()),
+        ("rules", overlay.rules.as_ref()),
+        ("layer_rules", overlay.layer_rules.as_ref()),
+        ("workspaces", overlay.workspaces.as_ref()),
+        ("wallpaper_options", overlay.wallpaper_options.as_ref()),
+    ] {
+        if let Some(value) = value {
+            if let Some(message) = viewport_ipc::request::config_value_error(value) {
+                return Err(anyhow::anyhow!("{}: {key}: {message}", path.display()));
+            }
+        }
+    }
     let mut text = serde_json::to_string_pretty(overlay)
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     text.push('\n');
@@ -636,9 +652,32 @@ fn create_private_temp(path: &Path) -> std::io::Result<std::fs::File> {
 /// Read the overlay written by [`save`], if it is there.
 pub fn load(path: &Path) -> anyhow::Result<Option<Overlay>> {
     match read_bounded(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(text) => {
+            let overlay: Overlay = serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+            // The whole-file cap in `read_bounded` still lets one retained
+            // `Value` — theme, rules, layer_rules, workspaces or
+            // wallpaper_options — run to ~1 MiB and
+            // then be cloned, broadcast and re-saved whole. Hold each to the
+            // same parse-time bound the IPC requests and the config file take
+            // (`viewport_ipc::request::config_value_error`), so an overlay
+            // written by an older or hostile writer cannot smuggle the cost
+            // back in through the file that is read at every startup.
+            for (key, value) in [
+                ("theme", overlay.theme.as_ref()),
+                ("rules", overlay.rules.as_ref()),
+                ("layer_rules", overlay.layer_rules.as_ref()),
+                ("workspaces", overlay.workspaces.as_ref()),
+                ("wallpaper_options", overlay.wallpaper_options.as_ref()),
+            ] {
+                if let Some(value) = value {
+                    if let Some(message) = viewport_ipc::request::config_value_error(value) {
+                        return Err(anyhow::anyhow!("{}: {key}: {message}", path.display()));
+                    }
+                }
+            }
+            Ok(Some(overlay))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
     }
@@ -1958,6 +1997,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_overlay_value_over_the_cap_is_refused_on_load_and_save() {
+        // The overlay file is read at every startup and reload and feeds the
+        // same retained Values the socket setters bound. Its whole-file cap
+        // still let one value run to ~1 MiB; each retained value now takes
+        // the IPC bound on the way in, and `save` refuses to write what
+        // `load` would refuse to read back.
+        let big = serde_json::Value::String(
+            "x".repeat(viewport_ipc::request::MAX_CONFIG_VALUE_BYTES + 1),
+        );
+        for key in [
+            "theme",
+            "rules",
+            "layer_rules",
+            "workspaces",
+            "wallpaper_options",
+        ] {
+            let mut overlay = Overlay::default();
+            match key {
+                "theme" => overlay.theme = Some(big.clone()),
+                "rules" => overlay.rules = Some(big.clone()),
+                "layer_rules" => overlay.layer_rules = Some(big.clone()),
+                "workspaces" => overlay.workspaces = Some(big.clone()),
+                _ => overlay.wallpaper_options = Some(big.clone()),
+            }
+            let dir = std::env::temp_dir()
+                .join(format!("viewport-overlay-cap-{key}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let file = dir.join("viewport/settings.json");
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, serde_json::to_string(&overlay).expect("serialise"))
+                .expect("overlay file");
+            let error = load(&file)
+                .expect_err("must refuse oversized overlay")
+                .to_string();
+            assert!(error.contains(key), "{key}: {error}");
+            let error = save(&file, &overlay)
+                .expect_err("must refuse oversized save")
+                .to_string();
+            assert!(error.contains(key), "{key}: {error}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
