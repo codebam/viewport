@@ -43,10 +43,10 @@ FROM ${ARCH_BASE}
 # packaging/Containerfile, because this image is built from the base
 # rather than from that one — it is a check image and does not want makepkg.
 RUN pacman -Syu --noconfirm --disable-sandbox --needed \
-      base-devel git rust cargo pkgconf clang \
-      wayland wayland-protocols libxkbcommon pixman libdrm libinput seatd \
+      base-devel git rust pkgconf clang \
+      wayland wayland-protocols libxkbcommon libdrm libinput seatd \
       systemd-libs mesa libglvnd vulkan-icd-loader vulkan-headers \
-      wpewebkit glib2 json-glib libxcb xcb-util-wm pipewire shared-mime-info \
+      wpewebkit glib2 libxcb pipewire shared-mime-info \
  && pacman -Scc --noconfirm
 
 # And the rest of the workspace: viewport-shell-gtk links gtk4 and
