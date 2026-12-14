@@ -1040,18 +1040,15 @@ mod tests {
     ///
     /// A headless pair is the whole fixture: `output_is_enabled` is the
     /// headless `disabled` set, two virtual outputs carry the matching mode
-    /// `configure_mirror` requires, and the global map is the same fact the
-    /// udev path keeps on its surface.
+    /// `configure_mirror` requires, and the globals are read from the one
+    /// registry both backends share.
     #[test]
     fn a_mirror_sinks_power_is_refused_until_the_mirror_is_detached() {
         fn globals(state: &ViewportState) -> std::collections::HashMap<String, usize> {
             // Only the names matter here; the ids are what `remove_global`
             // needs and are not this test's business.
             state
-                .headless
-                .as_ref()
-                .expect("headless")
-                .globals
+                .output_globals
                 .keys()
                 .map(|name| (name.clone(), 0usize))
                 .collect()

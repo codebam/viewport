@@ -971,15 +971,6 @@ impl ViewportState {
         self.output_mirrors
             .retain(|sink, source| !gone_names.contains(sink) && !gone_names.contains(source));
         for (crtc, output) in gone {
-            let global = self
-                .udev
-                .as_mut()
-                .and_then(|udev| udev.devices.get_mut(index))
-                .and_then(|device| device.surfaces.get_mut(&crtc))
-                .and_then(|surface| surface.global.take());
-            if let Some(global) = global {
-                self.display_handle.remove_global::<Self>(global);
-            }
             if let Some(udev) = self.udev.as_mut() {
                 if let Some(device) = udev.devices.get_mut(index) {
                     device.surfaces.remove(&crtc);

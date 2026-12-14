@@ -13,7 +13,7 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction};
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_server::backend::{
-    ClientData, ClientId, DisconnectReason, ObjectId,
+    ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource as _};
@@ -52,7 +52,7 @@ pub(crate) use capture::capture_expected_size;
 pub(crate) use config_apply::input_event_map;
 pub(crate) use frame_barriers::live_surfaces;
 pub(crate) use lock_power::lock_frame_has_landed;
-pub(crate) use outputs::{IccBakeResult, IccLoaded};
+pub(crate) use outputs::{install_output_global, remove_output_global, IccBakeResult, IccLoaded};
 pub use shell_lifecycle::ClientState;
 
 /// Where an asset shipped with the compositor lives.
@@ -333,6 +333,26 @@ pub struct ViewportState {
     pub output_memory: std::collections::HashMap<String, RememberedOutput>,
     /// Physical mirror sinks keyed by sink connector, naming direct sources.
     pub output_mirrors: std::collections::HashMap<String, String>,
+    /// The `wl_output` global each head owns, by output name — the only record
+    /// of whether a head has one.
+    ///
+    /// One registry for both backends, rather than one map each. Each backend
+    /// used to keep its own (the udev surface's `global` field, the headless
+    /// `globals` map) and answer only for its own heads, so a question asked of
+    /// one got half the state as its answer: `needs_global` in
+    /// `set_output_enabled` read "the udev surface has no global *or* the
+    /// headless map does not know this name", and the second half is true for
+    /// every DRM head as soon as any virtual output exists. Re-enabling such a
+    /// head therefore created a second global over the one its surface already
+    /// held, and the creation overwrote the only reference to the first — which
+    /// was then advertised for the rest of the session with nothing left that
+    /// could withdraw it.
+    ///
+    /// Keyed by name because that is what both backends agree on and what every
+    /// teardown path has in hand. Written only through
+    /// [`install_output_global`], which destroys before it creates, and cleared
+    /// only through [`remove_output_global`].
+    pub output_globals: std::collections::HashMap<String, GlobalId>,
     /// Which outputs have had an `output.configure` applied since they appeared.
     ///
     /// The first request for a head is not a no-op however well it matches the
@@ -1278,6 +1298,9 @@ pub struct ViewportState {
     /// The next token handed to a cube. Never reused, so replacing a profile
     /// with an identical one is still a different cube to the renderer.
     pub next_icc_cube_token: u64,
+    /// The next generation a cube bake is started under. Never reused, for the
+    /// reason in `icc_bakes`.
+    pub next_icc_bake_generation: u64,
     /// What each output's ICC profile was when it was last applied: the file
     /// contents behind the calibration ramp and the cube in `icc_cubes`.
     ///
@@ -1294,10 +1317,17 @@ pub struct ViewportState {
     pub icc_loaded: std::collections::HashMap<String, crate::state::IccLoaded>,
     /// Cube bakes in flight, by output name: the generation each was started
     /// under, so a result that lands after the profile was unloaded or
-    /// replaced is dropped instead of installed over the new state. The
-    /// generation rises on every `unload_output_icc` and every new bake; a
-    /// result carries the generation it was sent with and is installed only
-    /// while the map still expects that bake.
+    /// replaced is dropped instead of installed over the new state.
+    ///
+    /// A name is present only while a bake for it is expected, and its
+    /// generation is minted from `next_icc_bake_generation` — never from the
+    /// entry it replaces. Deriving it from the map (`get(name) + 1`) made the
+    /// number fall back to 1 as soon as the entry was removed, so load A (1),
+    /// unload, load B (1) left the first bake's result matching the second
+    /// load's expectation: a cube baked from a profile that had been replaced,
+    /// installed under the new one's name. A counter that only ever counts up
+    /// makes that impossible by construction, and an absent entry is then the
+    /// whole tombstone — no generation to match, so no result installs.
     pub icc_bakes: std::collections::HashMap<String, u64>,
     /// The channel a cube-bake worker answers on, taken at construction and
     /// cloned into each spawn. `None` only before `attach_icc_bakes` runs
@@ -2082,6 +2112,7 @@ impl ViewportState {
             input_config: std::collections::HashMap::new(),
             output_memory: std::collections::HashMap::new(),
             output_mirrors: std::collections::HashMap::new(),
+            output_globals: std::collections::HashMap::new(),
             output_configure_applied: std::collections::HashSet::new(),
             output_vrr: std::collections::HashMap::new(),
             output_vrr_effective: std::collections::HashMap::new(),
@@ -2298,6 +2329,7 @@ impl ViewportState {
             cm_sdr_eotf: viewport_vulkan::color::SdrEotf::Srgb,
             icc_cubes: std::collections::HashMap::new(),
             next_icc_cube_token: 1,
+            next_icc_bake_generation: 1,
             icc_loaded: std::collections::HashMap::new(),
             icc_bakes: std::collections::HashMap::new(),
             icc_bake_sender: None,
