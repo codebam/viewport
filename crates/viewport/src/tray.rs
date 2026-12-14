@@ -266,6 +266,10 @@ pub struct Tray {
     /// wide names are asked for only by that one; see `crate::dbus::may_claim`.
     /// Set in `attach`, before anything can be enabled.
     session_compositor: bool,
+    /// The icon theme last asked for, kept like `enabled` so one configured
+    /// before the worker starts is replayed to it rather than dropped by
+    /// `send` and silently replaced by the worker's default `hicolor`.
+    icon_theme: Option<String>,
 }
 
 impl Tray {
@@ -319,13 +323,29 @@ impl Tray {
             // fail here, and a bus that never answers is reported through the
             // events channel like any other empty tray.
             self.worker = Some(start(events, self.session_compositor));
+            // A theme configured before the worker existed was only being
+            // remembered, so replay it now — ahead of the `Enable` below, so
+            // the first fetch already resolves against it.
+            self.send_stored_icon_theme();
         }
         self.send(Command::Enable(enabled));
     }
 
     /// Which icon theme names are resolved against, from the configuration.
-    pub fn set_icon_theme(&self, theme: String) {
+    ///
+    /// Remembered as well as sent, like `enabled` before `attach`: before
+    /// the worker starts `send` has nowhere to put the command, and a theme
+    /// configured in that window would otherwise be lost to the default.
+    pub fn set_icon_theme(&mut self, theme: String) {
+        self.icon_theme = Some(theme.clone());
         self.send(Command::IconTheme(theme));
+    }
+
+    /// Replay the remembered icon theme to a just-started worker.
+    fn send_stored_icon_theme(&self) {
+        if let Some(theme) = self.icon_theme.clone() {
+            self.send(Command::IconTheme(theme));
+        }
     }
 
     /// A click on an item, forwarded to whoever owns it.
@@ -388,24 +408,83 @@ enum Admission {
     Full,
 }
 
-/// One entry in the watcher's registry.
+/// The typed identity of one tray item: the bus name it registered under
+/// and the object path it published at.
 ///
-/// Tracks the exposed item key (`<service><path>`) alongside the registering
-/// connection's unique D-Bus name (`owner`) and object `path`. D-Bus signals
-/// always carry the unique bus name in `header.sender()`, never a well-known
-/// name such as `org.kde.StatusNotifierItem-<pid>-<id>`, so matching signals
-/// against `owner` + `path` is what keeps well-known-name (Qt/KDE) tray items
-/// updating after initial registration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RegisteredItem {
-    key: String,
-    owner: String,
+/// This is the only form internal identity takes. The joined string the
+/// shell sees (`<service><path>`, in `tray.update` ids and echoed back by
+/// activate/menu/scroll commands) is an opaque boundary spelling, produced
+/// by [`ItemKey::exposed`] and recovered only at that boundary by
+/// [`ItemKey::decode_exposed`] — never by splitting an internally joined
+/// string. The encoding is lossless because a bus name never contains `/`
+/// and an object path always starts with one, so the first slash is the
+/// boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ItemKey {
+    /// The name the item registered under: a well-known bus name for a
+    /// name-form registration, the sender's unique name (`:1.42`) for a
+    /// path-form one.
+    service: String,
+    /// The validated object path the item lives at.
     path: String,
 }
 
+impl ItemKey {
+    fn new(service: &str, path: &str) -> Self {
+        Self {
+            service: service.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    /// The shell/IPC spelling of this key, and the one
+    /// `RegisteredStatusNotifierItems` answers with.
+    fn exposed(&self) -> String {
+        format!("{}{}", self.service, self.path)
+    }
+
+    /// Recover a key from its exposed spelling, at the shell boundary
+    /// only — an id the shell sends back in an activate/menu/scroll
+    /// command. Anything that is not `<bus name><object path>` is not a
+    /// key this tray issued.
+    fn decode_exposed(exposed: &str) -> Option<Self> {
+        let (service, path) = exposed.split_once('/')?;
+        if service.is_empty() || path.len() > MAX_PATH {
+            return None;
+        }
+        // Rebuild the path with its leading slash for validation.
+        let path = format!("/{path}");
+        zbus::ObjectPath::try_from(path.as_str()).ok()?;
+        Some(Self {
+            service: service.to_owned(),
+            path,
+        })
+    }
+}
+
+impl std::fmt::Display for ItemKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.exposed())
+    }
+}
+
+/// One entry in the watcher's registry.
+///
+/// Tracks the typed item key alongside the registering connection's unique
+/// D-Bus name (`owner`). D-Bus signals always carry the unique bus name in
+/// `header.sender()`, never a well-known name such as
+/// `org.kde.StatusNotifierItem-<pid>-<id>`, so matching signals against
+/// `owner` + the key's path is what keeps well-known-name (Qt/KDE) tray
+/// items updating after initial registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegisteredItem {
+    key: ItemKey,
+    owner: String,
+}
+
 impl RegisteredItem {
-    fn service(&self) -> Option<&str> {
-        self.key.split_once('/').map(|(service, _)| service)
+    fn service(&self) -> &str {
+        &self.key.service
     }
 }
 
@@ -415,12 +494,10 @@ impl RegisteredItem {
 /// A repeat of a key it already holds is admitted even at either bound: the
 /// row is the connection's own, and refusing the repeat would leave a peer
 /// that filled its share unable to refresh what it holds.
-fn admit(items: &mut Vec<RegisteredItem>, key: &str, owner: &str, path: &str) -> Admission {
-    if let Some(existing) = items.iter_mut().find(|item| item.key == key) {
+fn admit(items: &mut Vec<RegisteredItem>, key: &ItemKey, owner: &str) -> Admission {
+    if let Some(existing) = items.iter_mut().find(|item| item.key == *key) {
         existing.owner.clear();
         existing.owner.push_str(owner);
-        existing.path.clear();
-        existing.path.push_str(path);
         Admission::Known
     } else if items.iter().filter(|item| item.owner == owner).count() >= MAX_ITEMS_PER_OWNER {
         Admission::OwnerFull
@@ -428,21 +505,41 @@ fn admit(items: &mut Vec<RegisteredItem>, key: &str, owner: &str, path: &str) ->
         Admission::Full
     } else {
         items.push(RegisteredItem {
-            key: key.to_owned(),
+            key: key.clone(),
             owner: owner.to_owned(),
-            path: path.to_owned(),
         });
         Admission::Added
     }
 }
 
 /// Find every registered item key owned by `sender` at `path`.
-fn matching_signal_keys(items: &[RegisteredItem], sender: &str, path: &str) -> Vec<String> {
+fn matching_signal_keys(items: &[RegisteredItem], sender: &str, path: &str) -> Vec<ItemKey> {
     items
         .iter()
-        .filter(|item| item.owner == sender && item.path == path)
+        .filter(|item| item.owner == sender && item.key.path == path)
         .map(|item| item.key.clone())
         .collect()
+}
+
+/// Remap a well-known item name to the unique name that now owns it.
+///
+/// A `NameOwnerChanged` with a non-empty new owner for a name an item
+/// registered under is an owner transfer, not a disappearance: the item
+/// lives on under its new connection, so signal matching must follow the
+/// new unique name. Returns whether any row changed.
+fn transfer_owner(items: &mut [RegisteredItem], name: &str, new_owner: &str) -> bool {
+    if name.is_empty() || new_owner.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for item in items.iter_mut().filter(|item| item.key.service == name) {
+        if item.owner != new_owner {
+            item.owner.clear();
+            item.owner.push_str(new_owner);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The path half of a registration: the sender's unique name and the object
@@ -451,12 +548,12 @@ fn matching_signal_keys(items: &[RegisteredItem], sender: &str, path: &str) -> V
 /// The bus-name half needs an async ownership check and is handled by the
 /// caller. This is the pure part — the shape and the size — so a registration
 /// whose argument is not an object path is refused before anything stores it.
-fn path_registration(sender: &str, service: &str) -> Option<(String, String)> {
+fn path_registration(sender: &str, service: &str) -> Option<ItemKey> {
     if sender.is_empty() || service.len() > MAX_PATH {
         return None;
     }
     zbus::ObjectPath::try_from(service).ok()?;
-    Some((sender.to_owned(), service.to_owned()))
+    Some(ItemKey::new(sender, service))
 }
 
 /// One queued change per item key; the value is whether it must be forced.
@@ -465,7 +562,15 @@ fn path_registration(sender: &str, service: &str) -> Option<(String, String)> {
 /// gives an unresponsive item another chance; a signal does not. When a
 /// registration arrives behind a signal already waiting, the waiting entry is
 /// upgraded rather than a second command queued.
-type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<String, bool>>>;
+type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<ItemKey, bool>>>;
+
+/// The gate the watcher registration path consults before it records
+/// anything: shared with the worker, which opens it in `claim` and closes
+/// it in `release`. A registration that arrives while the tray is disabled
+/// is refused without being recorded, so the registry can never hold a row
+/// the worker then drops the registration for — the race that stranded
+/// items permanently invisible.
+type EnabledGate = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// Whether a signal-driven refresh is still inside [`MIN_REFRESH_INTERVAL`]
 /// of the last one. A pure decision over the stamp, so it can be pinned
@@ -480,7 +585,7 @@ fn refresh_throttled(last: &Option<std::time::Instant>) -> bool {
 fn queue_item_change(
     pending: &PendingItems,
     commands: &mpsc::Sender<Command>,
-    key: String,
+    key: ItemKey,
     force: bool,
 ) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,7 +609,7 @@ fn queue_item_change(
 }
 
 /// Take a key out of the pending set; the value is whether it was forced.
-fn take_item_change(pending: &PendingItems, key: &str) -> bool {
+fn take_item_change(pending: &PendingItems, key: &ItemKey) -> bool {
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -514,7 +619,7 @@ fn take_item_change(pending: &PendingItems, key: &str) -> bool {
 
 /// The worker's view of a change: the force the command carried, or the one a
 /// later registration upgraded the waiting entry with.
-fn take_item_force(pending: &PendingItems, key: &str, force: bool) -> bool {
+fn take_item_force(pending: &PendingItems, key: &ItemKey, force: bool) -> bool {
     take_item_change(pending, key) || force
 }
 
@@ -522,14 +627,13 @@ fn take_item_force(pending: &PendingItems, key: &str, force: bool) -> bool {
 enum Command {
     /// An application registered itself, or re-registered after a restart.
     Register {
-        service: String,
-        path: String,
+        key: ItemKey,
     },
     /// One item changed: a signal saying so, or a re-registration. `force` is
     /// the re-registration, which is the one event that gives an item marked
     /// unresponsive another chance.
     ItemChanged {
-        key: String,
+        key: ItemKey,
         force: bool,
     },
     /// A bus name went away. Every item owned by it goes with it, which is the
@@ -566,10 +670,15 @@ enum Command {
     /// change elsewhere on the bus costs nothing. See
     /// [`Worker::refresh_open_menu`].
     ///
-    /// Which item's menu changed, as `tray.update` names it — the key is
-    /// built from the signal's sender and path, which is the item's own.
+    /// Which item's menu changed, as separate typed fields: the signal's
+    /// sender (always a unique name such as `:1.42`) and the menu object
+    /// path it carried. The worker resolves the pair against its registry
+    /// and open menus — a well-known-name registration matches its
+    /// unique-name signals through its recorded `owner` — rather than
+    /// recovering identity from a joined string.
     LayoutUpdated {
-        key: String,
+        sender: String,
+        menu_path: String,
     },
     Enable(bool),
     IconTheme(String),
@@ -627,6 +736,12 @@ fn start(
     // One queued change per item key, shared with the signal feed so a burst
     // from one item is one command rather than one per message.
     let pending: PendingItems = std::sync::Arc::default();
+    // The enabled gate shared with the watcher: the watcher is served as
+    // soon as the connection is built, before the worker has processed
+    // `Enable`, so it must refuse — without recording — any registration
+    // that arrives while the tray is off. The worker opens the gate in
+    // `claim` and closes it in `release`.
+    let enabled_gate: EnabledGate = std::sync::Arc::default();
 
     let (worker_events, worker_commands) = (events.clone(), commands.clone());
     let spawned = std::thread::Builder::new()
@@ -642,7 +757,7 @@ fn start(
                     Watcher {
                         commands: worker_commands.clone(),
                         items: items.clone(),
-                        pending: pending.clone(),
+                        enabled: enabled_gate.clone(),
                     },
                 )
                 .build_blocking()
@@ -710,8 +825,16 @@ fn start(
                             return;
                         };
                         // An empty new owner is the name being given up, which
-                        // for a unique name means the process is gone.
+                        // for a unique name means the process is gone. A
+                        // non-empty one is a transfer: the name an item
+                        // registered under has a new connection behind it, so
+                        // signal matching follows the new unique name instead
+                        // of the row being dropped or left pointing at the
+                        // dead owner.
                         if !new.is_empty() {
+                            if let Ok(mut items) = pump_items.lock() {
+                                transfer_owner(&mut items, &name, &new);
+                            }
                             return;
                         }
                         // Only a name an item was actually registered under is
@@ -721,11 +844,7 @@ fn start(
                         // as it cares to.
                         let known = pump_items
                             .lock()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .any(|item| item.service() == Some(name.as_str()))
-                            })
+                            .map(|items| items.iter().any(|item| item.service() == name.as_str()))
                             .unwrap_or(false);
                         if known {
                             let _ = commands.send(Command::NameLost(name));
@@ -758,18 +877,20 @@ fn start(
                     format!("type='signal',interface='{MENU}',member='LayoutUpdated'"),
                     move |message, commands| {
                         let header = message.header();
-                        let (Some(sender), Some(_path)) = (header.sender(), header.path()) else {
+                        let (Some(sender), Some(menu_path)) = (header.sender(), header.path())
+                        else {
                             return;
                         };
-                        // The item key is the sender and the *item's* path,
-                        // which is not the path this signal carries — that is
-                        // the menu object's. What is wanted is the item the
-                        // menu belongs to, and `matching_signal_keys` cannot
-                        // name it from the sender alone without the registry.
-                        // The worker resolves sender + menu path against its
-                        // open menus, which is why the command carries both.
+                        // The path this signal carries is the menu object's,
+                        // not the item's, and the sender is the item's unique
+                        // name — which for a well-known-name registration is
+                        // not the name the item was registered under. Neither
+                        // half alone names the item, so both travel as
+                        // separate typed fields and the worker resolves them
+                        // against its registry and open menus.
                         let _ = commands.send(Command::LayoutUpdated {
-                            key: format!("{sender}:{}", _path.as_str()),
+                            sender: sender.as_str().to_owned(),
+                            menu_path: menu_path.as_str().to_owned(),
                         });
                     },
                 ) {
@@ -783,6 +904,7 @@ fn start(
                 items,
                 pending,
                 session_compositor,
+                enabled_gate,
             )
             .run(&inbox);
         });
@@ -819,7 +941,7 @@ fn sweep_orphans(
         };
         items
             .iter()
-            .filter_map(|item| item.service().map(str::to_owned))
+            .map(|item| item.service().to_owned())
             .collect::<Vec<_>>()
     };
     let mut gone = Vec::new();
@@ -835,16 +957,6 @@ fn sweep_orphans(
     gone
 }
 
-/// How an item is named in a message to the shell, and in the registry.
-///
-/// The bus name and the object path, joined. Both halves are needed — one
-/// application may publish several items, and two applications may publish one
-/// each at the same path — and neither is meaningful to the shell, which sends
-/// it back as an opaque key.
-fn key(service: &str, path: &str) -> String {
-    format!("{service}{path}")
-}
-
 /// The object on the bus. Every method here is answered on zbus's executor,
 /// and none of them does anything but record or forward.
 struct Watcher {
@@ -856,9 +968,9 @@ struct Watcher {
     /// that a name the worker watches die is pruned from it instead of being
     /// reported until the session ends.
     items: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
-    /// Shared with the signal feed so a re-registration coalesces with a
-    /// signal already queued for the same item.
-    pending: PendingItems,
+    /// The shared enabled gate: a registration is only recorded while the
+    /// tray is on. See [`EnabledGate`].
+    enabled: EnabledGate,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
@@ -877,7 +989,17 @@ impl Watcher {
         #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
     ) {
         let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        let (service, path) = if service.starts_with('/') {
+        // Admission only while enabled, judged before anything is recorded:
+        // the watcher is served before the worker processes `Enable`, and a
+        // registration recorded in that window would race the worker's
+        // disabled arm and strand the item in the registry with no entry.
+        // Refused here means refused without recording, mimicking a tray
+        // that is not there yet at all.
+        if !self.enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::debug!("tray: refusing {sender}'s registration while disabled");
+            return;
+        }
+        let key = if service.starts_with('/') {
             // The path form names an object the sender owns, so the argument
             // has to be an object path rather than any string starting with a
             // slash, and it has to be bounded before it becomes a registry row
@@ -908,28 +1030,28 @@ impl Watcher {
                     return;
                 }
             }
-            (service, DEFAULT_PATH.to_owned())
+            ItemKey::new(&service, DEFAULT_PATH)
         };
-        if service.is_empty() {
+        if key.service.is_empty() {
             return;
         }
 
-        let key = key(&service, &path);
         let admission = match self.items.lock() {
-            Ok(mut items) => admit(&mut items, &key, &sender, &path),
+            Ok(mut items) => admit(&mut items, &key, &sender),
             // A poisoned registry cannot answer `RegisteredStatusNotifierItems`
             // honestly; refusing the registration is the safe side of that.
             Err(_) => return,
         };
         match admission {
-            Admission::Added => {
-                let _ = self.commands.send(Command::Register { service, path });
-            }
-            Admission::Known => {
-                // A re-registration: the item may have been marked
-                // unresponsive, so this forces a fetch — but as one coalesced
-                // command, because a peer is free to repeat it in a loop.
-                queue_item_change(&self.pending, &self.commands, key.clone(), true);
+            // Both the first registration and a re-registration go through
+            // `Register`, the full fetch: for a known item the worker
+            // refreshes (forced, so an unresponsive item gets its second
+            // chance), and for one recorded without an entry — the race
+            // where the first `Register` was dropped while disabled — it
+            // creates the missing entry instead of stranding the item on a
+            // refresh that has nothing to refresh.
+            Admission::Added | Admission::Known => {
+                let _ = self.commands.send(Command::Register { key: key.clone() });
             }
             Admission::OwnerFull => {
                 // Not an error on the peer's part that anything here can fix,
@@ -946,7 +1068,8 @@ impl Watcher {
                 return;
             }
         }
-        let _ = Self::status_notifier_item_registered(&emitter, &key).await;
+        let exposed = key.exposed();
+        let _ = Self::status_notifier_item_registered(&emitter, &exposed).await;
     }
 
     /// A host announcing itself. This compositor is the only host it needs,
@@ -964,7 +1087,7 @@ impl Watcher {
     fn registered_status_notifier_items(&self) -> Vec<String> {
         self.items
             .lock()
-            .map(|items| items.iter().map(|item| item.key.clone()).collect())
+            .map(|items| items.iter().map(|item| item.key.exposed()).collect())
             .unwrap_or_default()
     }
 
@@ -1001,8 +1124,10 @@ impl Watcher {
 
 /// One tray item, as the worker tracks it.
 struct Entry {
-    service: String,
-    path: String,
+    /// The typed identity of the item: the name it registered under and
+    /// the path it published at. The exposed spelling in `item.id` is
+    /// derived from this at the shell boundary.
+    key: ItemKey,
     /// The `com.canonical.dbusmenu` object this item points at, where it has
     /// one that answered a layout. `None` for an item with no menu, and for
     /// one whose menu could not be read — both mean the same thing here:
@@ -1355,6 +1480,15 @@ struct Worker {
     theme: String,
     /// Whether the names are currently held.
     enabled: bool,
+    /// The watcher's half of [`Self::enabled`]: opened in `claim`, closed
+    /// in `release`, so a registration is only recorded while the tray is
+    /// on. See [`EnabledGate`].
+    enabled_gate: EnabledGate,
+    /// The emitter for watcher signals on this connection, owned so the
+    /// worker can announce unregistrations it initiates itself (an owner
+    /// dying, the tray being released) — the genuine article, bound to
+    /// this connection and the watcher's path, not a stand-in.
+    watcher_emitter: zbus::object_server::SignalEmitter<'static>,
     /// Whether this compositor is the session's own, and so may hold the
     /// wide names at all. See `crate::dbus::may_claim`.
     session_compositor: bool,
@@ -1379,7 +1513,12 @@ impl Worker {
         registry: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
         pending: PendingItems,
         session_compositor: bool,
+        enabled_gate: EnabledGate,
     ) -> Self {
+        // `WATCHER_PATH` is a constant valid object path, so this cannot
+        // fail; the emitter is purely local — no round trip is made here.
+        let watcher_emitter = zbus::object_server::SignalEmitter::new(&connection, WATCHER_PATH)
+            .expect("the watcher path is a valid object path");
         Self {
             connection,
             events,
@@ -1393,6 +1532,8 @@ impl Worker {
             // in either case; this is the theme searched before it.
             theme: "hicolor".to_owned(),
             enabled: false,
+            enabled_gate,
+            watcher_emitter: watcher_emitter.to_owned(),
             session_compositor,
             open_menus: Vec::new(),
         }
@@ -1416,55 +1557,13 @@ impl Worker {
                 // Before the disabled arm: the pending slot has to come back
                 // out even while the tray is off, or the first signal after it
                 // is enabled would be the last one ever queued.
-                Command::ItemChanged { key, force } => {
-                    let force = take_item_force(&self.pending, &key, force);
-                    if self.enabled {
-                        if let Some(index) = self.index_of(&key) {
-                            // Forced only when a registration said so: a
-                            // signal from an item is not evidence it has
-                            // recovered, and an unresponsive one would be
-                            // re-asked on every signal it fails to send —
-                            // which is to say, never.
-                            //
-                            // Inside [`MIN_REFRESH_INTERVAL`] of the last
-                            // refresh the fetch is deferred rather than
-                            // dropped: re-queued through the coalescing slot
-                            // so the last change in the burst is read when
-                            // the interval passes, instead of one snapshot
-                            // per signal. The worker is single-threaded, so
-                            // the re-queue at once would spin; it sleeps
-                            // out the remainder first.
-                            if !force && refresh_throttled(&self.entries[index].last_refresh) {
-                                let wait = MIN_REFRESH_INTERVAL.saturating_sub(
-                                    self.entries[index]
-                                        .last_refresh
-                                        .map(|at| at.elapsed())
-                                        .unwrap_or_default(),
-                                );
-                                if wait > std::time::Duration::ZERO {
-                                    std::thread::sleep(wait);
-                                }
-                                // Re-check: the item may have gone, or been
-                                // refreshed by a forced registration meanwhile.
-                                if let Some(fresh) = self.index_of(&key) {
-                                    if !refresh_throttled(&self.entries[fresh].last_refresh) {
-                                        self.refresh_at(fresh, force);
-                                        self.publish();
-                                    }
-                                }
-                            } else {
-                                self.refresh_at(index, force);
-                                self.publish();
-                            }
-                        }
-                    }
-                }
+                Command::ItemChanged { key, force } => self.item_changed(&key, force),
                 // Everything below is a no-op while the tray is off. A
                 // registration cannot arrive then — the name is not held — but
                 // a signal from an item registered before it was turned off
                 // can.
                 _ if !self.enabled => {}
-                Command::Register { service, path } => self.register(service, path),
+                Command::Register { key } => self.register(key),
                 Command::NameLost(name) => self.drop_owner(&name),
                 Command::Activate { id, button, x, y } => {
                     // What the specification calls the two clicks, plus the
@@ -1510,7 +1609,9 @@ impl Worker {
                     self.forget_menu(&id);
                 }
                 Command::MenuKey { id, key, item } => self.menu_key(&id, &key, item),
-                Command::LayoutUpdated { key } => self.refresh_open_menu(&key),
+                Command::LayoutUpdated { sender, menu_path } => {
+                    self.refresh_open_menu(&sender, &menu_path)
+                }
                 Command::MenuClosed { id } => {
                     // Closing is reported against the root, because that is
                     // what was opened, and every submenu still open is closed
@@ -1534,6 +1635,66 @@ impl Worker {
         }
     }
 
+    /// One item changed: a signal, or a forced re-registration behind a
+    /// signal already waiting.
+    ///
+    /// The pending slot is taken out even while the tray is off (the call
+    /// site is before the disabled arm), or the first signal after enabling
+    /// would be the last one ever queued.
+    ///
+    /// A forced change for an item with no entry creates the entry — the
+    /// belt to the watcher's braces: a re-registration that finds the
+    /// registry row but no entry (the first `Register` dropped while
+    /// disabled) must not be answered with a refresh of nothing. An
+    /// unforced signal for a missing entry still creates nothing: only
+    /// registered items queue signals, so a missing entry here is a race
+    /// already handled, not a new item.
+    fn item_changed(&mut self, key: &ItemKey, force: bool) {
+        let force = take_item_force(&self.pending, key, force);
+        if !self.enabled {
+            return;
+        }
+        let Some(index) = self.index_of_key(key) else {
+            if force {
+                self.register(key.clone());
+            }
+            return;
+        };
+        // Forced only when a registration said so: a signal from an item is
+        // not evidence it has recovered, and an unresponsive one would be
+        // re-asked on every signal it fails to send — which is to say,
+        // never.
+        //
+        // Inside [`MIN_REFRESH_INTERVAL`] of the last refresh the fetch is
+        // deferred rather than dropped: re-queued through the coalescing
+        // slot so the last change in the burst is read when the interval
+        // passes, instead of one snapshot per signal. The worker is
+        // single-threaded, so the re-queue at once would spin; it sleeps
+        // out the remainder first.
+        if !force && refresh_throttled(&self.entries[index].last_refresh) {
+            let wait = MIN_REFRESH_INTERVAL.saturating_sub(
+                self.entries[index]
+                    .last_refresh
+                    .map(|at| at.elapsed())
+                    .unwrap_or_default(),
+            );
+            if wait > std::time::Duration::ZERO {
+                std::thread::sleep(wait);
+            }
+            // Re-check: the item may have gone, or been refreshed by a
+            // forced registration meanwhile.
+            if let Some(fresh) = self.index_of_key(key) {
+                if !refresh_throttled(&self.entries[fresh].last_refresh) {
+                    self.refresh_at(fresh, force);
+                    self.publish();
+                }
+            }
+        } else {
+            self.refresh_at(index, force);
+            self.publish();
+        }
+    }
+
     /// Ask for the names, and tell the session a host has appeared.
     ///
     /// Both names, and both matter. Applications look for the watcher; some of
@@ -1545,6 +1706,12 @@ impl Worker {
         if self.enabled {
             return;
         }
+        // Open the watcher's gate first: from here on a registration is
+        // recorded, and its `Register` queues behind this `Enable` in the
+        // same inbox, so it is handled with the tray on rather than dropped
+        // or refused in the window while the names are being taken.
+        self.enabled_gate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
         for name in [WATCHER_NAME.to_owned(), host] {
             // Only the session's own compositor holds the wide names — see
@@ -1576,6 +1743,16 @@ impl Worker {
     fn release(&mut self) {
         if !self.enabled {
             return;
+        }
+        // Close the watcher's gate, and announce every item going, while
+        // the watcher name is still held — an unregistered announced after
+        // the name is given back would arrive from this connection's unique
+        // name, which nobody watching the watcher is listening for.
+        self.enabled_gate
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let dropped: Vec<ItemKey> = self.entries.iter().map(|entry| entry.key.clone()).collect();
+        for key in &dropped {
+            self.emit_item_unregistered(key);
         }
         let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
         for name in [WATCHER_NAME.to_owned(), host] {
@@ -1618,13 +1795,19 @@ impl Worker {
         self.publish();
     }
 
-    fn index_of(&self, key: &str) -> Option<usize> {
-        self.entries.iter().position(|entry| entry.item.id == key)
+    /// The entry for a shell-facing id. This is the boundary decode: the
+    /// shell sends back the exposed spelling in `tray.update`, and only
+    /// here is it turned back into a typed key.
+    fn index_of(&self, id: &str) -> Option<usize> {
+        ItemKey::decode_exposed(id).and_then(|key| self.index_of_key(&key))
     }
 
-    fn register(&mut self, service: String, path: String) {
-        let key = key(&service, &path);
-        if let Some(index) = self.index_of(&key) {
+    fn index_of_key(&self, key: &ItemKey) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.key == *key)
+    }
+
+    fn register(&mut self, key: ItemKey) {
+        if let Some(index) = self.index_of_key(&key) {
             // A re-registration, which is what an application that restarted
             // its own item sends. Fetch what it looks like now rather than
             // adding it twice — and force it, because a fresh registration is
@@ -1639,13 +1822,12 @@ impl Worker {
             return;
         } else {
             self.entries.push(Entry {
-                service,
-                path,
+                key: key.clone(),
                 menu: None,
                 unresponsive: false,
                 last_refresh: None,
                 item: TrayItem {
-                    id: key,
+                    id: key.exposed(),
                     title: String::new(),
                     status: "active".to_owned(),
                     icon: String::new(),
@@ -1667,12 +1849,13 @@ impl Worker {
     /// so a well-known name being released removes the item registered under
     /// it, and the unique name vanishing removes the rest.
     ///
-    /// The watcher's registry is pruned with the same rule. Its keys are the
-    /// service and path joined, and the path half always starts with `/` while
-    /// a bus name never contains one, so the service is whatever stands before
-    /// the first slash — the same field `entries` is matched on, which is what
-    /// keeps the property an application reads and the tray the shell draws
-    /// in agreement.
+    /// The watcher's registry is pruned with the same rule — its rows carry
+    /// the same typed key, whose service is the same field `entries` is
+    /// matched on, which is what keeps the property an application reads
+    /// and the tray the shell draws in agreement. Every item dropped this
+    /// way is announced with `StatusNotifierItemUnregistered` once it is
+    /// out of both lists, so a listener that re-reads the registry does
+    /// not see it still listed.
     fn drop_owner(&mut self, name: &str) {
         // An application that dies mid-menu never gets to say its menu is
         // gone; told now, while the entry can still name the menu object,
@@ -1682,7 +1865,8 @@ impl Worker {
             .entries
             .iter()
             .filter(|entry| {
-                entry.service == name && self.open_menus.iter().any(|menu| menu.id == entry.item.id)
+                entry.key.service == name
+                    && self.open_menus.iter().any(|menu| menu.id == entry.item.id)
             })
             .map(|entry| entry.item.id.clone())
             .collect();
@@ -1690,19 +1874,46 @@ impl Worker {
             self.forget_menu(id);
         }
 
+        // What is being dropped, from the entries and from any registry
+        // row whose entry never existed (or already went): the watcher
+        // owes its listeners one unregistered per item, whoever notices
+        // the drop.
+        let mut dropped: Vec<ItemKey> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.key.service == name)
+            .map(|entry| entry.key.clone())
+            .collect();
+        if let Ok(items) = self.registry.lock() {
+            for item in items.iter().filter(|item| item.service() == name) {
+                if !dropped.contains(&item.key) {
+                    dropped.push(item.key.clone());
+                }
+            }
+        }
+
         let before = self.entries.len();
-        self.entries.retain(|entry| entry.service != name);
+        self.entries.retain(|entry| entry.key.service != name);
         if let Ok(mut items) = self.registry.lock() {
-            items.retain(|item| match item.service() {
-                Some(service) => service != name,
-                // A key with no path half cannot have come from `register`,
-                // which always appends one. Nobody to match it against, so it
-                // stays — pruning on a guess is how live items get lost.
-                None => true,
-            });
+            items.retain(|item| item.service() != name);
+        }
+        for key in &dropped {
+            self.emit_item_unregistered(key);
         }
         if self.entries.len() != before {
             self.publish();
+        }
+    }
+
+    /// Announce one item unregistered on the watcher interface, from the
+    /// emitter this worker owns for its connection.
+    fn emit_item_unregistered(&self, key: &ItemKey) {
+        let exposed = key.exposed();
+        if let Err(e) = crate::dbus::sync::block_on(Watcher::status_notifier_item_unregistered(
+            &self.watcher_emitter,
+            &exposed,
+        )) {
+            tracing::debug!("tray: could not announce {exposed} unregistered: {e}");
         }
     }
 
@@ -1803,7 +2014,7 @@ impl Worker {
     fn fetch(&self, index: usize) -> Answer {
         let (service, path) = {
             let entry = &self.entries[index];
-            (entry.service.clone(), entry.path.clone())
+            (entry.key.service.clone(), entry.key.path.clone())
         };
         // Building a proxy is local — no round trip — so failing here says
         // nothing about whether the item is answering.
@@ -1869,7 +2080,7 @@ impl Worker {
         }
         let (service, menu) = {
             let entry = &self.entries[index];
-            (entry.service.clone(), entry.menu.clone())
+            (entry.key.service.clone(), entry.menu.clone())
         };
         let Some(menu) = menu else { return };
         let Some(proxy) = self.menu_proxy(&service, &menu) else {
@@ -1956,11 +2167,14 @@ impl Worker {
     /// Re-fetch an open menu whose layout changed, and draw it again where
     /// it already is.
     ///
-    /// `key` is the signal's sender and menu path joined (`{sender}:{path}`),
-    /// which is not an item key — the path is the menu object's, not the
-    /// item's. Matched against the menus this worker has open, whose service
-    /// and path are both recorded: a layout change for a menu that is not
-    /// open is nothing, and costs only the match.
+    /// `sender` is the signal's unique bus name and `menu_path` the menu
+    /// object it named — neither is the item's identity on its own. A
+    /// well-known-name registration's open menu is recorded under the
+    /// well-known name, which `sender` never is, so the pair is resolved
+    /// through the registry row whose `owner` is `sender` (its service is
+    /// the name the menu was opened under) and the entry whose menu path
+    /// is `menu_path` — see [`Self::layout_menu_id`]. A layout change for a
+    /// menu that is not open is nothing, and costs only the match.
     ///
     /// The redraw replaces the rows in place, and the bookkeeping of the
     /// open menu — its highlight and levels — is kept across the redraw for
@@ -1970,24 +2184,56 @@ impl Worker {
     /// before pushing the redrawn one, which would close those levels; the
     /// highlight and levels are therefore saved here and restored onto the
     /// redrawn menu.
-    fn refresh_open_menu(&mut self, key: &str) {
-        let Some((sender, path)) = key.split_once(':') else {
+    fn refresh_open_menu(&mut self, sender: &str, menu_path: &str) {
+        let Some(id) = self.layout_menu_id(sender, menu_path) else {
             return;
         };
-        let Some(menu) = self
-            .open_menus
-            .iter()
-            .find(|open| open.service == sender && open.path == path)
-        else {
+        let Some(menu) = self.open_menus.iter().find(|open| open.id == id) else {
             return;
         };
-        let (id, x, y) = (menu.id.clone(), menu.x, menu.y);
+        let (x, y) = (menu.x, menu.y);
         let (highlight, levels) = (menu.highlight, menu.levels.clone());
         self.open_menu(&id, x, y);
         if let Some(redrawn) = self.open_menus.iter_mut().find(|open| open.id == id) {
             redrawn.highlight = highlight;
             redrawn.levels = levels;
         }
+    }
+
+    /// The open menu a layout signal belongs to, as the shell names it.
+    ///
+    /// The candidate services are those the registry records for `sender`
+    /// as `owner`, plus `sender` itself — the last covers a path-form
+    /// registration, whose service is the sender's unique name. Each
+    /// candidate is matched against the entry that points at `menu_path`
+    /// and that entry's open menu, so at most one menu is ever named.
+    fn layout_menu_id(&self, sender: &str, menu_path: &str) -> Option<String> {
+        let mut services: Vec<String> = Vec::new();
+        if let Ok(items) = self.registry.lock() {
+            for item in items.iter().filter(|item| item.owner == sender) {
+                if !services.contains(&item.key.service) {
+                    services.push(item.key.service.clone());
+                }
+            }
+        }
+        if !services.iter().any(|service| service == sender) {
+            services.push(sender.to_owned());
+        }
+        for service in &services {
+            let Some(entry) = self.entries.iter().find(|entry| {
+                &entry.key.service == service && entry.menu.as_deref() == Some(menu_path)
+            }) else {
+                continue;
+            };
+            if let Some(open) = self
+                .open_menus
+                .iter()
+                .find(|open| open.id == entry.item.id && open.path == menu_path)
+            {
+                return Some(open.id.clone());
+            }
+        }
+        None
     }
 
     /// A key pressed while a menu is open.
@@ -2058,7 +2304,7 @@ impl Worker {
         };
         let (service, menu) = {
             let entry = &self.entries[index];
-            (entry.service.clone(), entry.menu.clone())
+            (entry.key.service.clone(), entry.menu.clone())
         };
         let Some(menu) = menu else { return };
         let Some(proxy) = self.menu_proxy(&service, &menu) else {
@@ -2147,7 +2393,7 @@ impl Worker {
             return;
         };
         let entry = &self.entries[index];
-        let Some(proxy) = self.proxy(&entry.service.clone(), &entry.path.clone()) else {
+        let Some(proxy) = self.proxy(&entry.key.service.clone(), &entry.key.path.clone()) else {
             return;
         };
         if let Err(e) = proxy.notify(method, body) {
@@ -2916,16 +3162,38 @@ mod tests {
 
     /// The key is both halves, because neither is unique on its own: one
     /// application may publish several items, and two may publish one each at
-    /// the same well-known path.
+    /// the same well-known path. Its exposed spelling round-trips through
+    /// the boundary decode — `:1.42` senders included — while a spelling
+    /// that is not `<bus name><object path>` decodes to nothing.
     #[test]
     fn an_item_is_named_by_its_owner_and_its_path() {
+        let key = ItemKey::new(":1.42", "/StatusNotifierItem");
+        assert_eq!(key.exposed(), ":1.42/StatusNotifierItem");
         assert_eq!(
-            key(":1.42", "/StatusNotifierItem"),
-            ":1.42/StatusNotifierItem"
+            ItemKey::decode_exposed(&key.exposed()),
+            Some(key.clone()),
+            "the exposed spelling recovers the typed key"
+        );
+        let nested = ItemKey::new(":1.42", "/org/ayatana/NotificationItem/a");
+        assert_eq!(
+            ItemKey::decode_exposed(&nested.exposed()),
+            Some(nested),
+            "a nested path survives the round trip"
         );
         assert_ne!(
-            key(":1.42", "/org/ayatana/NotificationItem/a"),
-            key(":1.42", "/org/ayatana/NotificationItem/b")
+            ItemKey::new(":1.42", "/org/ayatana/NotificationItem/a"),
+            ItemKey::new(":1.42", "/org/ayatana/NotificationItem/b")
+        );
+        assert_eq!(ItemKey::decode_exposed(":1.42"), None, "no path half");
+        assert_eq!(
+            ItemKey::decode_exposed("/StatusNotifierItem"),
+            None,
+            "no name half"
+        );
+        assert_eq!(
+            ItemKey::decode_exposed(":1.42/not a path"),
+            None,
+            "a path half that is not an object path"
         );
     }
 
@@ -3109,17 +3377,17 @@ mod tests {
         for n in 0..MAX_ITEMS {
             let owner = format!(":1.{n}");
             assert_eq!(
-                admit(&mut items, &format!("{owner}/item"), &owner, "/item"),
+                admit(&mut items, &ItemKey::new(&owner, "/item"), &owner),
                 Admission::Added,
                 "row {n}"
             );
         }
         assert_eq!(
-            admit(&mut items, ":1.0/item", ":1.0", "/item"),
+            admit(&mut items, &ItemKey::new(":1.0", "/item"), ":1.0"),
             Admission::Known
         );
         assert_eq!(
-            admit(&mut items, ":1.999/item", ":1.999", "/item"),
+            admit(&mut items, &ItemKey::new(":1.999", "/item"), ":1.999"),
             Admission::Full
         );
         assert_eq!(items.len(), MAX_ITEMS);
@@ -3133,7 +3401,7 @@ mod tests {
         let mut items = Vec::new();
         for n in 0..MAX_ITEMS {
             let path = format!("/item{n}");
-            admit(&mut items, &key(":1.7", &path), ":1.7", &path);
+            admit(&mut items, &ItemKey::new(":1.7", &path), ":1.7");
         }
         assert_eq!(
             items.len(),
@@ -3145,13 +3413,13 @@ mod tests {
         // an item that fell out of reach says it is back, so a peer at its
         // share must still be able to refresh what it holds.
         assert_eq!(
-            admit(&mut items, &key(":1.7", "/item0"), ":1.7", "/item0"),
+            admit(&mut items, &ItemKey::new(":1.7", "/item0"), ":1.7"),
             Admission::Known
         );
         // And the share one connection holds is not the tray: the next peer is
         // still admitted.
         assert_eq!(
-            admit(&mut items, &key(":1.8", "/item"), ":1.8", "/item"),
+            admit(&mut items, &ItemKey::new(":1.8", "/item"), ":1.8"),
             Admission::Added
         );
         assert_eq!(items.len(), MAX_ITEMS_PER_OWNER + 1);
@@ -3160,9 +3428,9 @@ mod tests {
     #[test]
     fn signals_from_unique_sender_resolve_well_known_tray_registrations() {
         let mut items = Vec::new();
-        let well_known_key = key("org.kde.StatusNotifierItem-100-1", DEFAULT_PATH);
+        let well_known_key = ItemKey::new("org.kde.StatusNotifierItem-100-1", DEFAULT_PATH);
         assert_eq!(
-            admit(&mut items, &well_known_key, ":1.42", DEFAULT_PATH),
+            admit(&mut items, &well_known_key, ":1.42"),
             Admission::Added
         );
         // D-Bus signals always carry the unique bus name (`:1.42`), never the
@@ -3176,6 +3444,48 @@ mod tests {
         assert!(matching_signal_keys(&items, ":1.42", "/Other").is_empty());
     }
 
+    /// A `NameOwnerChanged` handing a well-known item name to a new
+    /// connection is a transfer, not a death: the registry row follows the
+    /// new unique name, so the new owner's signals match and the old
+    /// owner's no longer do. A name nobody registered under, and an empty
+    /// new owner (a death, handled by `drop_owner`), change nothing.
+    #[test]
+    fn an_owner_transfer_remaps_signal_matching() {
+        let mut items = Vec::new();
+        let well_known_key = ItemKey::new("org.kde.StatusNotifierItem-100-1", DEFAULT_PATH);
+        admit(&mut items, &well_known_key, ":1.42");
+
+        assert!(transfer_owner(
+            &mut items,
+            "org.kde.StatusNotifierItem-100-1",
+            ":1.99"
+        ));
+        assert_eq!(
+            matching_signal_keys(&items, ":1.99", DEFAULT_PATH),
+            vec![well_known_key.clone()],
+            "the new owner's signals resolve the item"
+        );
+        assert!(
+            matching_signal_keys(&items, ":1.42", DEFAULT_PATH).is_empty(),
+            "the old owner's signals no longer do"
+        );
+
+        assert!(!transfer_owner(
+            &mut items,
+            "org.example.NeverHeardOf",
+            ":1.7"
+        ));
+        assert!(!transfer_owner(
+            &mut items,
+            "org.kde.StatusNotifierItem-100-1",
+            ""
+        ));
+        assert_eq!(
+            matching_signal_keys(&items, ":1.99", DEFAULT_PATH),
+            vec![well_known_key]
+        );
+    }
+
     /// A signal burst for one item is one command, and a registration arriving
     /// behind a signal upgrades the waiting entry rather than queueing a second
     /// one — the forced fetch is the whole point of a re-registration.
@@ -3183,11 +3493,12 @@ mod tests {
     fn per_item_changes_are_coalesced_and_keep_the_force() {
         let pending: PendingItems = std::sync::Arc::default();
         let (commands, inbox) = mpsc::channel();
-        queue_item_change(&pending, &commands, ":1.7/item".to_owned(), false);
+        let key = ItemKey::new(":1.7", "/item");
+        queue_item_change(&pending, &commands, key.clone(), false);
         // The command was already sent when this arrives; the upgrade lives
         // in the pending map until the worker takes it.
-        queue_item_change(&pending, &commands, ":1.7/item".to_owned(), true);
-        queue_item_change(&pending, &commands, ":1.7/item".to_owned(), false);
+        queue_item_change(&pending, &commands, key.clone(), true);
+        queue_item_change(&pending, &commands, key.clone(), false);
         assert!(
             matches!(
                 inbox.try_recv(),
@@ -3199,12 +3510,12 @@ mod tests {
         // What the worker does when it handles the command: the stored bit
         // carries the registration that arrived after the send.
         assert!(
-            take_item_force(&pending, ":1.7/item", false),
+            take_item_force(&pending, &key, false),
             "a registration behind a signal must still force the fetch"
         );
         // And the next signal queues again rather than being eaten by a stale
         // slot.
-        queue_item_change(&pending, &commands, ":1.7/item".to_owned(), false);
+        queue_item_change(&pending, &commands, key, false);
         assert!(matches!(
             inbox.try_recv(),
             Ok(Command::ItemChanged { force: false, .. })
@@ -3916,15 +4227,21 @@ mod tests {
             .build_blocking()
             .expect("a reader on the test bus");
         let (events, channel) = smithay::reexports::calloop::channel::channel();
-        let mut worker = Worker::new(connection, events, Arc::default(), Arc::default(), false);
+        let mut worker = Worker::new(
+            connection,
+            events,
+            Arc::default(),
+            Arc::default(),
+            false,
+            Arc::default(),
+        );
         worker.entries.push(Entry {
-            service,
-            path: DEFAULT_PATH.to_owned(),
+            key: ItemKey::new(&service, DEFAULT_PATH),
             menu: None,
             unresponsive: false,
             last_refresh: None,
             item: TrayItem {
-                id: "test-item".to_owned(),
+                id: ItemKey::new(&service, DEFAULT_PATH).exposed(),
                 title: String::new(),
                 status: "active".to_owned(),
                 icon: String::new(),
@@ -4121,6 +4438,7 @@ mod tests {
                     // A bus of one's own is one where this instance is the
                     // desktop, and the names are this test's to hold.
                     true,
+                    Arc::default(),
                 ),
                 registry,
                 channel,
@@ -4142,17 +4460,17 @@ mod tests {
         }
     }
 
-    /// One item, as `register` leaves it before the first fetch: the key is the
-    /// name and the path joined, which is the only name the shell sends back.
+    /// One item, as `register` leaves it before the first fetch: the typed
+    /// key carries both halves, and its exposed spelling is the only name
+    /// the shell sends back.
     fn entry(service: &str, path: &str) -> Entry {
         Entry {
-            service: service.to_owned(),
-            path: path.to_owned(),
+            key: ItemKey::new(service, path),
             menu: None,
             unresponsive: false,
             last_refresh: None,
             item: TrayItem {
-                id: key(service, path),
+                id: ItemKey::new(service, path).exposed(),
                 title: String::new(),
                 status: "active".to_owned(),
                 icon: String::new(),
@@ -4257,7 +4575,7 @@ mod tests {
             .push(entry(":1.7", "/StatusNotifierItem"));
         fixture.worker.entries[0].menu = Some("/MenuBar".to_owned());
         fixture.worker.open_menus.push(OpenMenu::new(
-            &key(":1.7", "/StatusNotifierItem"),
+            &ItemKey::new(":1.7", "/StatusNotifierItem").exposed(),
             ":1.7".to_owned(),
             "/MenuBar".to_owned(),
         ));
@@ -4271,9 +4589,8 @@ mod tests {
             .lock()
             .expect("the registry")
             .push(RegisteredItem {
-                key: key(":1.7", "/StatusNotifierItem"),
+                key: ItemKey::new(":1.7", "/StatusNotifierItem"),
                 owner: ":1.7".to_owned(),
-                path: "/StatusNotifierItem".to_owned(),
             });
         fixture.worker.publish();
         assert_eq!(fixture.last_published().len(), 1);
@@ -4315,10 +4632,8 @@ mod tests {
     }
 
     /// An application that dies takes its items with it: every entry under the
-    /// name goes, the registry is pruned by the same rule — the service is
-    /// whatever stands before the first slash of the key — and the shell is told
-    /// once. A key with no path half has no service to match, so it stays:
-    /// pruning on a guess is how live items get lost.
+    /// name goes, the registry is pruned by the same rule, and the shell is
+    /// told once. Another owner's row stays.
     #[test]
     fn dropping_an_owner_removes_its_items_and_its_registry_rows() {
         let bus = bus_or_panic();
@@ -4330,12 +4645,11 @@ mod tests {
         fixture.worker.entries.push(entry(":1.4", "/item"));
         {
             let mut registry = fixture.registry.lock().expect("the registry");
-            admit(&mut registry, ":1.3/item", ":1.3", "/item");
-            admit(&mut registry, ":1.4/item", ":1.4", "/item");
+            admit(&mut registry, &ItemKey::new(":1.3", "/item"), ":1.3");
+            admit(&mut registry, &ItemKey::new(":1.4", "/item"), ":1.4");
             registry.push(RegisteredItem {
-                key: ":1.9".to_owned(),
+                key: ItemKey::new(":1.9", "/item"),
                 owner: ":1.9".to_owned(),
-                path: "/item".to_owned(),
             });
         }
         fixture.worker.publish();
@@ -4351,10 +4665,10 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec![key(":1.4", "/item")],
+            vec![ItemKey::new(":1.4", "/item").exposed()],
             "only the dead owner's item went"
         );
-        let keys: Vec<String> = fixture
+        let keys: Vec<ItemKey> = fixture
             .registry
             .lock()
             .expect("the registry")
@@ -4363,17 +4677,394 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec![key(":1.4", "/item"), ":1.9".to_owned()],
-            "the dead owner's row went; a key with no path half has no service to match"
+            vec![ItemKey::new(":1.4", "/item"), ItemKey::new(":1.9", "/item")],
+            "the dead owner's row went; the other owners' rows stayed"
         );
         let published = fixture.last_published();
         assert_eq!(published.len(), 1, "the shell is told once");
-        assert_eq!(published[0].id, key(":1.4", "/item"));
+        assert_eq!(published[0].id, ItemKey::new(":1.4", "/item").exposed());
 
         fixture.worker.drop_owner(":1.99");
         assert!(
             fixture.published_nothing(),
             "a name nobody registered under is not a tray update"
+        );
+    }
+
+    /// A theme configured before the worker starts is remembered rather
+    /// than sent into the void, and replayed to the worker when it starts.
+    #[test]
+    fn a_theme_configured_before_start_is_replayed_to_the_worker() {
+        let (tx, rx) = mpsc::channel();
+        let mut tray = Tray::default();
+
+        tray.set_icon_theme("Papirus".to_owned());
+        assert_eq!(tray.icon_theme.as_deref(), Some("Papirus"));
+        assert!(
+            rx.try_recv().is_err(),
+            "nowhere to send it before the worker exists"
+        );
+
+        tray.worker = Some(tx);
+        tray.send_stored_icon_theme();
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::IconTheme(theme)) if theme == "Papirus"),
+            "the remembered theme is replayed at start"
+        );
+
+        // And once a worker is there, a new theme is both stored and sent.
+        tray.set_icon_theme("Adwaita".to_owned());
+        assert_eq!(tray.icon_theme.as_deref(), Some("Adwaita"));
+        assert!(matches!(rx.try_recv(), Ok(Command::IconTheme(theme)) if theme == "Adwaita"));
+    }
+
+    /// The registration race, both halves: a row the registry holds with
+    /// no entry behind it (the first `Register` dropped while disabled)
+    /// gets its entry from the re-registration that follows enabling,
+    /// whether that arrives as a full `Register` or as a forced change.
+    #[test]
+    fn a_known_reregistration_creates_the_entry_it_never_got() {
+        let bus = bus_or_panic();
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        let key = ItemKey::new(":1.42", "/StatusNotifierItem");
+        {
+            let mut registry = fixture.registry.lock().expect("the registry");
+            admit(&mut registry, &key, ":1.42");
+        }
+        assert!(
+            fixture.worker.entries.is_empty(),
+            "the stranded state: recorded, but no entry"
+        );
+
+        fixture.worker.register(key.clone());
+
+        assert_eq!(fixture.worker.entries.len(), 1, "the entry is created");
+        assert_eq!(fixture.worker.entries[0].key, key);
+        let published = fixture.last_published();
+        assert_eq!(published.len(), 1, "and published");
+        assert_eq!(published[0].id, key.exposed());
+
+        // The forced-change path creates it too, while an unforced signal
+        // for a missing entry still creates nothing.
+        let other = ItemKey::new(":1.43", "/StatusNotifierItem");
+        fixture.worker.item_changed(&other, false);
+        assert_eq!(
+            fixture.worker.entries.len(),
+            1,
+            "a signal alone creates nothing"
+        );
+        fixture.worker.item_changed(&other, true);
+        assert_eq!(
+            fixture.worker.entries.len(),
+            2,
+            "a forced change creates it"
+        );
+        let published = fixture.last_published();
+        assert_eq!(published.len(), 2);
+    }
+
+    /// While the watcher gate is closed a registration is refused without
+    /// recording anything or queueing a command; once the tray is enabled
+    /// the same registration is admitted, and a repeat registration
+    /// (Known) queues the full `Register` fetch again rather than a mere
+    /// refresh — so the item appears either way.
+    #[test]
+    fn a_registration_while_disabled_is_refused_without_recording() {
+        use crate::dbus::sync::ProxyExt as _;
+
+        let bus = bus_or_panic();
+        let (commands, inbox) = mpsc::channel();
+        let items = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate: EnabledGate = Arc::default();
+        let serving = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .serve_at(
+                WATCHER_PATH,
+                Watcher {
+                    commands,
+                    items: items.clone(),
+                    enabled: gate.clone(),
+                },
+            )
+            .build_blocking()
+            .expect("the watcher on the test bus");
+        let serving_name = serving.unique_name().expect("a unique name").to_string();
+        let client = bus.connection();
+        let client_name = client.unique_name().expect("a unique name").to_string();
+        let proxy = crate::dbus::sync::proxy::Builder::new(&client)
+            .destination(serving_name)
+            .path(WATCHER_PATH.to_owned())
+            .interface(WATCHER_NAME)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build_blocking()
+            .expect("a proxy onto the watcher");
+        let register =
+            || proxy.method::<_, ()>("RegisterStatusNotifierItem", &("/StatusNotifierItem",));
+
+        register().expect("a registration while disabled still answers");
+        assert!(
+            items.lock().expect("the registry").is_empty(),
+            "nothing is recorded while disabled"
+        );
+        assert!(
+            inbox.try_recv().is_err(),
+            "and no Register is queued for the worker"
+        );
+
+        // Enable, and the same registration is admitted and fetched.
+        gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        register().expect("a registration once enabled");
+        let key = ItemKey::new(&client_name, "/StatusNotifierItem");
+        {
+            let items = items.lock().expect("the registry");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].key, key);
+            assert_eq!(items[0].owner, client_name);
+        }
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Register { key: got }) if got == key),
+            "the enabled registration queues its fetch"
+        );
+
+        // A repeat is Known — and still queues the full fetch, so an item
+        // whose first fetch was dropped gets its entry rather than a
+        // refresh of nothing.
+        register().expect("a re-registration");
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Register { key: got }) if got == key),
+            "a known re-registration queues the full Register fetch"
+        );
+        assert_eq!(
+            items.lock().expect("the registry").len(),
+            1,
+            "still one registry row"
+        );
+
+        // …and that fetch makes the item appear.
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        fixture.worker.register(key.clone());
+        assert_eq!(fixture.worker.entries.len(), 1, "the entry is created");
+        let published = fixture.last_published();
+        assert_eq!(published.len(), 1, "and published");
+        assert_eq!(published[0].id, key.exposed());
+    }
+
+    /// A `com.canonical.dbusmenu` object counting its layout fetches, at
+    /// the one menu path both items in the layout test share.
+    struct TestDbusMenu {
+        layouts: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl TestDbusMenu {
+        fn about_to_show(&self, _item: i32) -> bool {
+            true
+        }
+
+        fn get_layout(&self, _item: i32, _depth: i32, _properties: Vec<String>) -> (u32, MenuNode) {
+            self.layouts.fetch_add(1, Ordering::SeqCst);
+            (
+                1,
+                (0, HashMap::new(), vec![menu_node(7, "Open", Vec::new())]),
+            )
+        }
+
+        fn event(&self, _item: i32, _name: String, _data: zbus::OwnedVariant, _timestamp: u32) {}
+    }
+
+    /// Serve a counting menu under a well-known item name. The connection
+    /// is returned because dropping it takes the name off the bus.
+    fn publish_menu(
+        bus: &Bus,
+        name: &str,
+        layouts: Arc<AtomicUsize>,
+    ) -> crate::dbus::sync::Connection {
+        crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .name(name.to_owned())
+            .serve_at("/MenuBar", TestDbusMenu { layouts })
+            .build_blocking()
+            .expect("the menu's connection")
+    }
+
+    /// Finding 1, end to end: a `LayoutUpdated` from a unique-name sender
+    /// (`:1.N`, the only kind there is) for a well-known-name registration
+    /// refreshes exactly that item's open menu — its layout is re-fetched
+    /// and redrawn, its highlight and levels kept — while another item's
+    /// open menu at the same menu path is untouched, and an unknown
+    /// sender refreshes nothing.
+    #[test]
+    fn a_layout_update_from_a_unique_sender_refreshes_exactly_its_open_menu() {
+        let bus = bus_or_panic();
+        let layouts_a = Arc::new(AtomicUsize::new(0));
+        let layouts_b = Arc::new(AtomicUsize::new(0));
+        let serving_a = publish_menu(&bus, "org.kde.StatusNotifierItem-100-1", layouts_a.clone());
+        let serving_b = publish_menu(&bus, "org.kde.StatusNotifierItem-100-2", layouts_b.clone());
+        let owner_a = serving_a.unique_name().expect("a unique name").to_string();
+        let owner_b = serving_b.unique_name().expect("a unique name").to_string();
+
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        let key_a = ItemKey::new("org.kde.StatusNotifierItem-100-1", DEFAULT_PATH);
+        let key_b = ItemKey::new("org.kde.StatusNotifierItem-100-2", DEFAULT_PATH);
+        for (index, (service, owner)) in [
+            ("org.kde.StatusNotifierItem-100-1", owner_a.as_str()),
+            ("org.kde.StatusNotifierItem-100-2", owner_b.as_str()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            fixture.worker.entries.push(entry(service, DEFAULT_PATH));
+            fixture.worker.entries[index].menu = Some("/MenuBar".to_owned());
+            let mut registry = fixture.registry.lock().expect("the registry");
+            admit(&mut registry, &ItemKey::new(service, DEFAULT_PATH), owner);
+        }
+        let mut menu_a = OpenMenu::at(
+            &key_a.exposed(),
+            key_a.service.clone(),
+            "/MenuBar".to_owned(),
+            10,
+            20,
+        );
+        menu_a.highlight = Some(4);
+        menu_a.levels = vec![5];
+        fixture.worker.open_menus.push(menu_a);
+        let mut menu_b = OpenMenu::at(
+            &key_b.exposed(),
+            key_b.service.clone(),
+            "/MenuBar".to_owned(),
+            30,
+            40,
+        );
+        menu_b.highlight = Some(9);
+        fixture.worker.open_menus.push(menu_b);
+
+        // The resolution itself names exactly one menu, and only for a
+        // sender that owns a registration at that menu path.
+        assert_eq!(
+            fixture.worker.layout_menu_id(&owner_a, "/MenuBar"),
+            Some(key_a.exposed())
+        );
+        assert_eq!(
+            fixture.worker.layout_menu_id(&owner_b, "/MenuBar"),
+            Some(key_b.exposed())
+        );
+        assert_eq!(fixture.worker.layout_menu_id(":1.999", "/MenuBar"), None);
+        assert_eq!(fixture.worker.layout_menu_id(&owner_a, "/Other"), None);
+
+        fixture.worker.refresh_open_menu(&owner_a, "/MenuBar");
+
+        assert_eq!(layouts_a.load(Ordering::SeqCst), 1, "A's layout re-fetched");
+        assert_eq!(
+            layouts_b.load(Ordering::SeqCst),
+            0,
+            "B's menu at the same path is untouched"
+        );
+        match fixture.channel.try_recv() {
+            Ok(Message::Menu { id, items, .. }) => {
+                assert_eq!(id, key_a.exposed(), "the redrawn menu is A's");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].label, "Open");
+            }
+            Ok(other) => panic!("the shell was sent {other:?}"),
+            Err(e) => panic!("the shell was sent no menu: {e}"),
+        }
+        assert!(
+            fixture.channel.try_recv().is_err(),
+            "exactly one menu is redrawn"
+        );
+
+        assert_eq!(fixture.worker.open_menus.len(), 2, "both menus still open");
+        let redrawn = fixture
+            .worker
+            .open_menus
+            .iter()
+            .find(|menu| menu.id == key_a.exposed())
+            .expect("A's menu");
+        assert_eq!(
+            redrawn.highlight,
+            Some(4),
+            "A's highlight kept across the redraw"
+        );
+        assert_eq!(redrawn.levels, vec![5], "and its open levels");
+        let untouched = fixture
+            .worker
+            .open_menus
+            .iter()
+            .find(|menu| menu.id == key_b.exposed())
+            .expect("B's menu");
+        assert_eq!(untouched.highlight, Some(9), "B's bookkeeping untouched");
+
+        fixture.worker.refresh_open_menu(":1.999", "/MenuBar");
+        assert_eq!(
+            layouts_a.load(Ordering::SeqCst),
+            1,
+            "an unknown sender fetches nothing"
+        );
+        assert_eq!(layouts_b.load(Ordering::SeqCst), 0);
+        assert!(fixture.channel.try_recv().is_err(), "and redraws nothing");
+    }
+
+    /// Dropping an owner announces each of its items unregistered on the
+    /// watcher interface — from the worker's own emitter, since the worker
+    /// is what drops them — and no other item's.
+    #[test]
+    fn dropping_an_owner_announces_the_item_unregistered() {
+        let bus = bus_or_panic();
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        fixture.worker.entries.push(entry(":1.3", "/item"));
+        fixture.worker.entries.push(entry(":1.4", "/item"));
+        {
+            let mut registry = fixture.registry.lock().expect("the registry");
+            admit(&mut registry, &ItemKey::new(":1.3", "/item"), ":1.3");
+            admit(&mut registry, &ItemKey::new(":1.4", "/item"), ":1.4");
+        }
+
+        let (commands, _inbox) = mpsc::channel();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard_by_listener = heard.clone();
+        pump_signals(
+            fixture.worker.connection.clone(),
+            commands,
+            format!(
+                "type='signal',interface='{WATCHER_NAME}',member='StatusNotifierItemUnregistered'"
+            ),
+            move |message, _commands| {
+                let service = message
+                    .body()
+                    .deserialize::<(String,)>()
+                    .map(|(service,)| service)
+                    .or_else(|_| message.body().deserialize::<String>())
+                    .ok();
+                if let Some(service) = service {
+                    heard_by_listener
+                        .lock()
+                        .expect("what was heard")
+                        .push(service);
+                }
+            },
+        )
+        .expect("the unregistered listener");
+
+        fixture.worker.drop_owner(":1.3");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while heard.lock().expect("what was heard").is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            *heard.lock().expect("what was heard"),
+            vec![ItemKey::new(":1.3", "/item").exposed()],
+            "the dropped item is announced"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            heard.lock().expect("what was heard").len(),
+            1,
+            "and only the dropped item"
         );
     }
 
@@ -4396,7 +5087,7 @@ mod tests {
 
         fixture
             .worker
-            .register("org.example.TrayItem".to_owned(), DEFAULT_PATH.to_owned());
+            .register(ItemKey::new("org.example.TrayItem", DEFAULT_PATH));
 
         assert_eq!(fixture.worker.entries.len(), 1);
         let entry = &fixture.worker.entries[0];
@@ -4490,14 +5181,12 @@ mod tests {
         {
             let mut items = registry.lock().expect("the registry");
             items.push(RegisteredItem {
-                key: key("org.example.Live", DEFAULT_PATH),
+                key: ItemKey::new("org.example.Live", DEFAULT_PATH),
                 owner: ":1.3".to_owned(),
-                path: DEFAULT_PATH.to_owned(),
             });
             items.push(RegisteredItem {
-                key: key("org.example.Gone", DEFAULT_PATH),
+                key: ItemKey::new("org.example.Gone", DEFAULT_PATH),
                 owner: ":1.4".to_owned(),
-                path: DEFAULT_PATH.to_owned(),
             });
         }
         let _live = publish_item(
