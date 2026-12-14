@@ -219,12 +219,23 @@ impl smithay::wayland::drm_lease::DrmLeaseHandler for ViewportState {
         // handles and comparing them by value reserves whichever unrelated
         // CRTC happens to share a number on this one. The same scoping
         // `scan_device` applies to its own CRTC search.
-        let mut taken: std::collections::HashSet<_> = udev
-            .ids()
-            .into_iter()
-            .filter(|id| id.device == index)
-            .map(|id| id.crtc)
-            .collect();
+        //
+        // The CRTCs a client already holds under a lease on this card are
+        // excluded too. The kernel would refuse to hand one out twice —
+        // `claim_plane` cannot take a plane the lease owns — but the request
+        // would then be built and rejected at `build()` time with nothing said
+        // about why, instead of a CRTC being chosen that actually is free. The
+        // handles a lease holds are the card's own, the same numbers a fresh
+        // request on this card is offered, so the exclusion is per handle on
+        // this device like everything else here.
+        let mut taken = unavailable_crtcs(
+            udev.ids()
+                .into_iter()
+                .filter(|id| id.device == index)
+                .map(|id| id.crtc),
+            udev.leases_on(node)
+                .flat_map(|lease| lease.crtcs().copied()),
+        );
         let device = udev.devices[index].manager.device();
         let mut builder = DrmLeaseBuilder::new(device);
         let Ok(resources) = device.resource_handles() else {
@@ -269,21 +280,69 @@ impl smithay::wayland::drm_lease::DrmLeaseHandler for ViewportState {
 
     fn new_active_lease(
         &mut self,
-        _node: smithay::backend::drm::DrmNode,
+        node: smithay::backend::drm::DrmNode,
         lease: smithay::wayland::drm_lease::DrmLease,
     ) {
-        tracing::info!("a drm lease is active: {}", lease.id());
+        // Kept with the card that issued it: the id is only unique on that
+        // card, and the client's lease has to outlive the request that made it,
+        // so this is the one reference that keeps it alive (dropping it revokes
+        // it). See [`crate::udev::ActiveLease`].
+        tracing::info!("a drm lease is active on {node:?}: {}", lease.id());
         if let Some(udev) = self.udev.as_mut() {
-            udev.leases.push(lease);
+            udev.leases.push(crate::udev::ActiveLease { node, lease });
         }
     }
 
-    fn lease_destroyed(&mut self, _node: smithay::backend::drm::DrmNode, lease_id: u32) {
-        tracing::info!("a drm lease ended: {lease_id}");
+    fn lease_destroyed(&mut self, node: smithay::backend::drm::DrmNode, lease_id: u32) {
+        tracing::info!("a drm lease ended on {node:?}: {lease_id}");
         if let Some(udev) = self.udev.as_mut() {
-            udev.leases.retain(|lease| lease.id() != lease_id);
+            // Both halves of the identity, because the id is only unique on the
+            // card that issued it: the kernel numbers lease ids per device, so
+            // two cards driving a headset each have a lease called 1 and
+            // matching on the id alone ended (and so revoked) the other card's
+            // lease, leaving that client with a revoked fd and no hardware.
+            let dev = node.dev_id();
+            udev.leases.retain(|entry| {
+                !lease_ended_by(dev, lease_id, entry.node.dev_id(), entry.lease.id())
+            });
         }
     }
+}
+
+/// Whether a `lease_destroyed` callback — which names a lease by id and the
+/// card that issued it — is about the lease a stored entry holds.
+///
+/// Both halves, because the kernel numbers lease ids per device: two cards
+/// driving a headset each have a lease called 1, and matching on the id alone
+/// ends the other card's lease instead of this one. The device numbers are
+/// compared rather than the nodes because the node the protocol carries is the
+/// one the global was made with, which is the same device and not necessarily
+/// the same `DrmNode` value — see the `dev_id` match in `drm_lease_state`.
+///
+/// Scalar arguments so the rule can be tested: a `DrmLease` needs a real DRM
+/// device to make one, and so does a `DrmNode`.
+fn lease_ended_by(node: u64, lease_id: u32, issued_dev: u64, issued_id: u32) -> bool {
+    node == issued_dev && lease_id == issued_id
+}
+
+/// The CRTCs a lease request may not be given: the ones this compositor is
+/// already scanning out, and the ones a client already holds under a lease on
+/// the same card.
+///
+/// Both are unavailable for the same reason — somebody else is driving that
+/// CRTC — but only the first is visible to the scan that keeps `devices`
+/// up to date. A leased CRTC has no surface here: it was handed over whole,
+/// and the compositor stopped touching it. Left out of the set, a second
+/// request on the same card would pick it and be refused at `create_lease`
+/// time instead of from the free CRTCs that remained.
+///
+/// Generic in the handle so the rule can be tested: `crtc::Handle` needs a
+/// DRM device to make one.
+fn unavailable_crtcs<C: Copy + Eq + std::hash::Hash>(
+    scanning: impl IntoIterator<Item = C>,
+    leased: impl IntoIterator<Item = C>,
+) -> std::collections::HashSet<C> {
+    scanning.into_iter().chain(leased).collect()
 }
 
 /// Pick the first candidate CRTC not in `taken` that has a claimable primary
@@ -370,5 +429,46 @@ mod lease_fallback_tests {
         // No free CRTCs remain.
         let third = claim_lease_crtc([0, 1, 2, 3], &mut taken, try_claim);
         assert_eq!(third, None);
+    }
+
+    /// A CRTC a client already drives under a lease has no surface here — the
+    /// compositor stopped touching it when it was handed over — so the scan
+    /// that collects the desktop's CRTCs does not see it. A second request on
+    /// the same card has to be told to leave it alone anyway, or it picks the
+    /// leased CRTC and the whole `create_lease` fails instead of using a free
+    /// one.
+    #[test]
+    fn a_crtc_already_leased_is_not_offered_to_another_request() {
+        let mut taken = unavailable_crtcs([0u32, 1], [2u32]);
+        assert_eq!(
+            taken,
+            std::collections::HashSet::from([0, 1, 2]),
+            "the leased CRTC must be in the unavailable set, not only the scanning ones"
+        );
+
+        let claim = |crtc: u32| Some((crtc, ()));
+        assert_eq!(
+            claim_lease_crtc([0u32, 1, 2, 3], &mut taken, claim),
+            Some((3u32, 3u32, ())),
+            "a leased CRTC must be skipped like one that is scanning out"
+        );
+    }
+
+    /// A lease id is unique only on the card that issued it — the kernel
+    /// numbers them per device — so a callback ending lease 1 on the second GPU
+    /// must leave lease 1 on the first alone. Matching on the id alone dropped
+    /// the other card's `DrmLease`, which revokes it: that client lost its
+    /// hardware to a teardown on a GPU it never touched.
+    #[test]
+    fn a_lease_ends_only_on_the_card_that_issued_it() {
+        assert!(lease_ended_by(1, 7, 1, 7), "the same lease on its own card");
+        assert!(
+            !lease_ended_by(2, 7, 1, 7),
+            "the same id on another card is a different lease"
+        );
+        assert!(
+            !lease_ended_by(1, 8, 1, 7),
+            "another lease on the same card is a different lease"
+        );
     }
 }
