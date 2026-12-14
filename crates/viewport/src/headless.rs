@@ -381,6 +381,8 @@ pub fn remove(state: &mut ViewportState, name: Option<&str>) -> bool {
     // tick — the same answer as an unplugged monitor, see `finish_unplugged`
     // in `udev.rs`.
     state.drop_pending_screenshots_for(&output);
+    state.drop_pending_copies_for(&output);
+    state.drop_pending_capture_frames_for(&output);
     if let Some(global) = state
         .headless
         .as_mut()

@@ -1883,7 +1883,16 @@ impl ViewportState {
             // application waits on a screen that is already gone. After the
             // unmap on purpose — a request that named no head is served by
             // whichever head is still first in the space.
+            //
+            // The other two capture queues get the same answer, for the
+            // same reason: a screencopy or image-capture frame waiting on
+            // this head has no render pass left to serve it, and leaving it
+            // to the tick pinned the client's buffer a second longer for a
+            // screen that is already gone. This is the power-off path's
+            // three drops, at the moment the head leaves the space.
             self.drop_pending_screenshots_for(&output);
+            self.drop_pending_copies_for(&output);
+            self.drop_pending_capture_frames_for(&output);
             self.output_removed(&output.name());
 
             // Whatever named this screen has to stop naming it.

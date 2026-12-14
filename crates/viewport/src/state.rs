@@ -48,6 +48,7 @@ mod render_frame;
 mod screencast;
 mod shell_lifecycle;
 
+pub(crate) use capture::capture_expected_size;
 pub(crate) use config_apply::input_event_map;
 pub(crate) use frame_barriers::live_surfaces;
 pub(crate) use lock_power::lock_frame_has_landed;
@@ -183,6 +184,28 @@ pub struct PendingCopy {
     /// Whether the client used `copy_with_damage`, and so expects a damage
     /// event before `ready`.
     pub with_damage: bool,
+    /// When the copy was queued, so the housekeeping tick can expire it
+    /// (see `crate::screenshot::SCREENSHOT_TIMEOUT`). Without it a copy held
+    /// behind a fence that never signals waited on no pass and pinned its
+    /// buffer for the rest of the session.
+    pub queued_at: std::time::Instant,
+}
+
+/// What an `ext-image-copy-capture` frame is waiting on, and since when.
+///
+/// Carried beside the `Frame` itself — the protocol object cannot grow a
+/// field of its own — so the housekeeping tick can expire a frame held
+/// behind a fence that never signals, exactly as it expires a
+/// [`PendingCopy`] (see `queued_at` there and
+/// `crate::screenshot::SCREENSHOT_TIMEOUT`). `queued_at` is when the frame
+/// was queued; `expected_size` is the source size the session's buffer
+/// constraints negotiated at queue time, for the serve-time mode check
+/// (`ViewportState::capture_expected_size`).
+pub struct PendingCaptureFrame {
+    pub target: CaptureTarget,
+    pub frame: smithay::wayland::image_copy_capture::Frame,
+    pub queued_at: std::time::Instant,
+    pub expected_size: Option<smithay::utils::Size<i32, smithay::utils::Physical>>,
 }
 
 /// What starting a share put in motion, and what its answer is made of.
@@ -1115,7 +1138,7 @@ pub struct ViewportState {
     )>,
     /// Capture frames waiting for the renderer, exactly as screencopy's are:
     /// the copy happens where the renderer is, which is inside a backend.
-    pub pending_capture_frames: Vec<(CaptureTarget, smithay::wayland::image_copy_capture::Frame)>,
+    pub pending_capture_frames: Vec<PendingCaptureFrame>,
     /// Acquire points this compositor has handed to the renderer/KMS and not
     /// yet seen signal.
     ///
@@ -5971,7 +5994,7 @@ fn shm_blit_layout(
 /// past a legal offset, and a large-but-legal geometry can still end beyond
 /// `len` once padding is counted. All the arithmetic is checked; nothing
 /// here may overflow into a passing answer.
-fn shm_blit_dest(
+pub(crate) fn shm_buffer_geometry(
     data_offset: i32,
     data_stride: i32,
     len: usize,
@@ -6003,6 +6026,23 @@ fn shm_blit_dest(
         ));
     }
     Ok((offset, stride))
+}
+
+/// [`shm_buffer_geometry`] as the serve-time blit names it: the checked
+/// destination for one copy of `rows` rows of `row` bytes.
+///
+/// Kept as its own name because the blit's refusals read as the copy's
+/// refusals; the queue-time checks in `screencopy.rs` and
+/// `handlers/capture.rs` call [`shm_buffer_geometry`] directly so a doomed
+/// buffer fails before a full composite is spent on it.
+fn shm_blit_dest(
+    data_offset: i32,
+    data_stride: i32,
+    len: usize,
+    row: usize,
+    rows: usize,
+) -> Result<(usize, usize), String> {
+    shm_buffer_geometry(data_offset, data_stride, len, row, rows)
 }
 
 /// How much of a window sits on one screen, in square logical pixels.
@@ -7062,6 +7102,26 @@ mod tests {
         // The largest signed values cannot overflow `usize`, but a mapping
         // that claims to hold them is refused all the same.
         assert!(shm_blit_dest(i32::MAX, i32::MAX, 1 << 20, 16, 2).is_err());
+    }
+
+    /// The queue-time checks in `screencopy.rs` and `handlers/capture.rs`
+    /// call the same far-edge computation the blit does, as
+    /// `shm_buffer_geometry`: a buffer declared at the frame's size in a
+    /// pool one row short, or shifted a row into a pool the frame's
+    /// packing overflows, is refused there — before a composite is spent
+    /// on it — rather than only at serve time. (Smithay's `create_buffer`
+    /// rejects most of these shapes first with a protocol error; what
+    /// reaches the queue check is a buffer sized to stale constraints,
+    /// which is the `ext-image-copy-capture` case. The computation is
+    /// pinned here either way, so the two call sites cannot drift apart.)
+    #[test]
+    fn the_queue_time_geometry_check_refuses_a_short_mapping() {
+        // 16x2 at 4 bytes a pixel: row 16, stride 16, pool one row short.
+        assert!(shm_buffer_geometry(0, 16, 16, 16, 2).is_err());
+        // Shifted a row in: the last row ends a row past the pool.
+        assert!(shm_buffer_geometry(16, 16, 32, 16, 2).is_err());
+        // Exactly the frame in exactly the pool still fits.
+        assert_eq!(shm_buffer_geometry(0, 16, 32, 16, 2), Ok((0, 16)));
     }
 
     /// Screenshot files are created fail-if-exists, so their names have to

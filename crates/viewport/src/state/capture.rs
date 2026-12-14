@@ -48,6 +48,62 @@ impl CaptureError {
     }
 }
 
+/// How long a queued screencopy or image-capture frame may wait for a render
+/// pass before the housekeeping tick (and the capture gate, which runs on the
+/// render path) gives up on it.
+///
+/// The same ten seconds a portal screenshot waits (`SCREENSHOT_TIMEOUT` in
+/// `screenshot.rs`), for the same reason: a pass stalled behind a fence that
+/// never signals, or an output that is never drawn, must not hold the client
+/// waiting — or pin its buffer, and with screencopy the capture pool — for
+/// the rest of the session. Expiry answers `failed` (screencopy) /
+/// `Unknown` (image-copy, a retryable runtime error rather than a source
+/// that went away) instead of silence.
+pub(super) const CAPTURE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `region` still lies wholly on an output of `mode_size`.
+///
+/// A screencopy region is frozen when the client asks, against the mode the
+/// output then had; a modeset or rotation between queueing and serving can
+/// leave it describing pixels that are no longer there. Serving it anyway
+/// copies a wrong sub-rectangle (or fails only after a full composite), so
+/// the serve paths revalidate against the current mode first and fail the
+/// frame from the stale rect rather than reading it. The additions are in
+/// `i64`: `loc + size` can overflow `i32` on exactly the extremes a client
+/// is free to send.
+fn capture_region_servable(
+    region: smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+    mode_size: smithay::utils::Size<i32, smithay::utils::Physical>,
+) -> bool {
+    region.size.w > 0
+        && region.size.h > 0
+        && region.loc.x >= 0
+        && region.loc.y >= 0
+        && region.loc.x as i64 + region.size.w as i64 <= mode_size.w as i64
+        && region.loc.y as i64 + region.size.h as i64 <= mode_size.h as i64
+}
+
+/// Whether a capture negotiated at `expected` size can still be served at
+/// `current`.
+///
+/// `expected` is the source size recorded when the frame was queued; a
+/// modeset, rotation or window resize since then means the client's buffer
+/// was sized for a picture this compositor will no longer compose, so the
+/// frame fails `BufferConstraints` rather than copying a wrong-sized
+/// sub-rectangle. `None` on either side: an unknown expectation (nothing was
+/// recorded) imposes nothing, but a known expectation against a source with
+/// no current size has nothing to serve.
+fn capture_expected_size_matches(
+    expected: Option<smithay::utils::Size<i32, smithay::utils::Physical>>,
+    current: Option<smithay::utils::Size<i32, smithay::utils::Physical>>,
+) -> bool {
+    match (expected, current) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(expected), Some(current)) => expected.w == current.w && expected.h == current.h,
+    }
+}
+
 /// Shared renderer capabilities needed to build capture element trees.
 pub trait CaptureRenderer:
     Renderer
@@ -290,6 +346,26 @@ impl Drop for ScreenshotPublish {
     }
 }
 
+/// The source size an image-copy frame negotiated when it was queued.
+///
+/// For an output that is the transformed current mode; for a window its
+/// live space geometry. `None` when the source has no current size — the
+/// window is gone or not capturable, or the output has no mode — which the
+/// serve path reads as "nothing was recorded" and does not gate on.
+pub(crate) fn capture_expected_size(
+    state: &ViewportState,
+    target: &CaptureTarget,
+) -> Option<smithay::utils::Size<i32, smithay::utils::Physical>> {
+    match target {
+        CaptureTarget::Output(output) => output
+            .current_mode()
+            .map(|mode| output.current_transform().transform_size(mode.size)),
+        CaptureTarget::Window(id) => state
+            .window_capture_geometry(*id)
+            .map(|geometry| (geometry.size.w, geometry.size.h).into()),
+    }
+}
+
 impl ViewportState {
     /// Whether a capture is waiting for pixels this compositor still has to
     /// composite and read back.
@@ -337,6 +413,60 @@ impl ViewportState {
         });
         if self.carried_acquire_points.is_empty() {
             return true;
+        }
+
+        // The deadline is the other way out of this gate. The retry above
+        // wakes the loop a frame at a time for a fence that does signal;
+        // without an expiry, one that never will signs the same refusal on
+        // every pass and holds every queued copy — and the capture pool —
+        // for the session. Expire the overdue queues here, on the render
+        // path that meets the stall, rather than leaving the answers to the
+        // housekeeping tick alone: the tick re-expires the same entries, so
+        // a tick that races this one finds them already answered and does
+        // nothing twice.
+        let now = std::time::Instant::now();
+        let mut expired_copies = 0usize;
+        self.pending_copies.retain(|copy| {
+            if now.saturating_duration_since(copy.queued_at) >= CAPTURE_QUEUE_TIMEOUT {
+                if copy.frame.is_alive() {
+                    // Said rather than dropped in silence: the client is
+                    // waiting on `ready` and this is the protocol's word
+                    // for "this copy will not be served".
+                    copy.frame.failed();
+                }
+                expired_copies += 1;
+                false
+            } else {
+                true
+            }
+        });
+        let mut expired_frames = 0usize;
+        let mut live_frames = Vec::with_capacity(self.pending_capture_frames.len());
+        for pending in std::mem::take(&mut self.pending_capture_frames) {
+            if now.saturating_duration_since(pending.queued_at) >= CAPTURE_QUEUE_TIMEOUT {
+                // `Unknown`, not `Stopped`: the source is still there; it
+                // is the wait that ran out, and the client may retry.
+                pending.frame.fail(
+                    smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
+                );
+                expired_frames += 1;
+            } else {
+                live_frames.push(pending);
+            }
+        }
+        self.pending_capture_frames = live_frames;
+        if expired_copies > 0 || expired_frames > 0 {
+            tracing::warn!(
+                "capture: expired {expired_copies} screencopy request(s) and \
+                 {expired_frames} image-capture frame(s) that waited \
+                 {CAPTURE_QUEUE_TIMEOUT:?} behind a fence that never signalled"
+            );
+            // Answering the expired entries may have drained the queues;
+            // if nothing is left waiting on pixels the gate is open again
+            // for this pass.
+            if !self.capture_wants_fences_blocked() {
+                return true;
+            }
         }
 
         self.arm_capture_retry();
@@ -923,18 +1053,110 @@ impl ViewportState {
                 true
             }
         });
+        if mine.is_empty() {
+            return;
+        }
 
+        // The mode the copies were frozen against may have changed since
+        // they queued (a modeset or rotation between ask and serve). A copy
+        // whose region no longer lies on the output would be read back from
+        // the wrong pixels — or composed in full only to fail on the blit —
+        // so it is failed from the stale rect, before any compositing.
+        // `detail` names the size the check ran against so the log can tell
+        // a modeset from a rotation.
+        let mode_size = output
+            .current_mode()
+            .map(|mode| output.current_transform().transform_size(mode.size));
+        let mut servable: Vec<PendingCopy> = Vec::with_capacity(mine.len());
         for copy in mine {
-            // The client went away between asking and being served, which is
-            // ordinary: a screenshot tool that was killed mid-copy.
-            if !copy.frame.is_alive() {
+            let still_servable =
+                mode_size.is_some_and(|size| capture_region_servable(copy.region, size));
+            if !still_servable {
+                if copy.frame.is_alive() {
+                    tracing::warn!(
+                        "screencopy of {} failed: its region {}x{} at ({},{}) no longer \
+                         lies on the output's current mode ({mode_size:?})",
+                        output.name(),
+                        copy.region.size.w,
+                        copy.region.size.h,
+                        copy.region.loc.x,
+                        copy.region.loc.y,
+                    );
+                    copy.frame.failed();
+                }
                 continue;
             }
-            match self.copy_one(output, &copy, renderer) {
-                Ok(()) => crate::screencopy::finish(&copy.frame, copy.region, copy.with_damage),
-                Err(e) => {
-                    tracing::warn!("screencopy failed: {e}");
-                    copy.frame.failed();
+            servable.push(copy);
+        }
+        if servable.is_empty() {
+            return;
+        }
+
+        // One composite per service pass, shared by every queued copy on
+        // this output: `frame_for` + `build_capture` are the full-screen
+        // work, and two copies in one pass differ at most in the region and
+        // in whether the pointer is drawn. Group by `overlay_cursor` so the
+        // pointer variant is never shared across the line. The readback
+        // itself stays per-copy — each copy has its own rect and its own
+        // client buffer — but it reads from the one set of elements. A
+        // client that has gone away between asking and being served is
+        // ordinary (a screenshot tool killed mid-copy) and is skipped, as
+        // before.
+        let source = self.mirror_source(output);
+        for overlay_cursor in [false, true] {
+            let group: Vec<&PendingCopy> = servable
+                .iter()
+                .filter(|copy| copy.overlay_cursor == overlay_cursor && copy.frame.is_alive())
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let mut frame = self.frame_for(&source);
+            if !overlay_cursor {
+                frame.cursor = crate::render::Cursor::Hidden;
+            }
+            let elements = crate::render::build_capture(&frame, renderer);
+            tracing::debug!(
+                "capture of {}: {} element(s), {} window(s), shell {}",
+                output.name(),
+                elements.len(),
+                frame.windows.len(),
+                if frame.shell.is_some() { "yes" } else { "no" }
+            );
+            let (size, _) = match mode_size {
+                Some(size) => (size, ()),
+                None => {
+                    // Unreachable: an empty `servable` returned above and a
+                    // copy only lands there with a mode. Kept total rather
+                    // than unwrapped: a panic here is a compositor down.
+                    for copy in group {
+                        copy.frame.failed();
+                    }
+                    continue;
+                }
+            };
+            for copy in group {
+                let read_rect = smithay::utils::Rectangle::new(
+                    (copy.region.loc.x, copy.region.loc.y).into(),
+                    (copy.region.size.w, copy.region.size.h).into(),
+                );
+                let result = self.read_elements_pixels_with(
+                    &elements,
+                    ReadSpec {
+                        render_size: size,
+                        read_rect,
+                        scale: output.current_scale().fractional_scale(),
+                        what: "the copy",
+                    },
+                    renderer,
+                    |pixels, pixel_size| blit_shm(&copy.buffer, pixels, pixel_size, "the copy"),
+                );
+                match result {
+                    Ok(()) => crate::screencopy::finish(&copy.frame, copy.region, copy.with_damage),
+                    Err(e) => {
+                        tracing::warn!("screencopy failed: {e}");
+                        copy.frame.failed();
+                    }
                 }
             }
         }
@@ -1206,10 +1428,21 @@ impl ViewportState {
     /// by it, and sat here holding its `wl_buffer` and whatever shared memory
     /// is behind it for the rest of the session. This is the same sweep the
     /// housekeeping tick gives everything else that outlives its owner.
+    ///
+    /// The tick also ages requests out, exactly as it ages portal
+    /// screenshots: an output that is drawn but cannot be serviced because
+    /// a carried fence never signals (`capture_service_ready` holds it back)
+    /// leaves every request behind it on the vector, each holding its
+    /// client's buffer and blocking `release_capture_scratch`. Past
+    /// [`CAPTURE_QUEUE_TIMEOUT`] the request is failed instead. The gate
+    /// itself expires the same entries on the render path
+    /// (`capture_service_ready`); whichever meets them first answers, and
+    /// the other finds nothing left to answer twice.
     pub fn reap_pending_copies(&mut self) {
         if self.pending_copies.is_empty() {
             return;
         }
+        let now = std::time::Instant::now();
         // An output that is still in the space can still be powered down:
         // udev skips a blanked screen before the service pass, so "in the
         // space" is not the same as "will be drawn".
@@ -1220,7 +1453,18 @@ impl ViewportState {
             .cloned()
             .collect();
         let before = self.pending_copies.len();
+        let mut expired = 0usize;
         self.pending_copies.retain(|copy| {
+            // The deadline first, for the same reason the portal sweep puts
+            // it first: an expired request is dropped whatever its output
+            // is doing, so the account below does not call it unservable.
+            if now.saturating_duration_since(copy.queued_at) >= CAPTURE_QUEUE_TIMEOUT {
+                if copy.frame.is_alive() {
+                    copy.frame.failed();
+                }
+                expired += 1;
+                return false;
+            }
             if !copy.frame.is_alive() {
                 return false;
             }
@@ -1233,10 +1477,15 @@ impl ViewportState {
             }
             true
         });
-        if self.pending_copies.len() != before {
+        if expired > 0 {
+            tracing::warn!(
+                "answered {expired} screencopy request(s) failed after {CAPTURE_QUEUE_TIMEOUT:?} without a frame"
+            );
+        }
+        if self.pending_copies.len() + expired != before {
             tracing::debug!(
                 "reaped {} screencopy request(s) whose output or client is gone",
-                before - self.pending_copies.len()
+                before - self.pending_copies.len() - expired
             );
         }
     }
@@ -1288,6 +1537,12 @@ impl ViewportState {
     /// refused to free the capture pool because the queue was non-empty.
     /// Failing the `Frame` is what the protocol asks for when a source goes
     /// away mid-capture.
+    ///
+    /// The tick ages frames out too, on the same deadline as screencopies
+    /// ([`CAPTURE_QUEUE_TIMEOUT`]): a frame held behind a fence that never
+    /// signals is still servable in principle, but nothing reaches it, and
+    /// the answer it gets once the wait runs out is `Unknown` — the retryable
+    /// kind — rather than `Stopped`, which promises the source is gone.
     pub fn reap_pending_capture_frames(&mut self) {
         // The housekeeping tick calls this every second, and the target check
         // below walks the output list; the queue being empty is the ordinary
@@ -1295,9 +1550,26 @@ impl ViewportState {
         if self.pending_capture_frames.is_empty() {
             return;
         }
+        let now = std::time::Instant::now();
         let before = self.pending_capture_frames.len();
+        let mut expired = 0usize;
         let mut live = Vec::with_capacity(before);
-        for (target, frame) in std::mem::take(&mut self.pending_capture_frames) {
+        for pending in std::mem::take(&mut self.pending_capture_frames) {
+            let PendingCaptureFrame {
+                target,
+                frame,
+                queued_at,
+                expected_size,
+            } = pending;
+            // The deadline first: a frame that has waited out its time is
+            // dropped whatever its target is doing.
+            if now.saturating_duration_since(queued_at) >= CAPTURE_QUEUE_TIMEOUT {
+                frame.fail(
+                    smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
+                );
+                expired += 1;
+                continue;
+            }
             // A frame held here pins the client's `wl_buffer` and keeps
             // `release_capture_scratch` from letting the capture pool go, so
             // neither can be held for a pass that will never come.
@@ -1310,14 +1582,24 @@ impl ViewportState {
                     smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Stopped,
                 );
             } else {
-                live.push((target, frame));
+                live.push(PendingCaptureFrame {
+                    target,
+                    frame,
+                    queued_at,
+                    expected_size,
+                });
             }
         }
         self.pending_capture_frames = live;
-        if self.pending_capture_frames.len() != before {
+        if expired > 0 {
+            tracing::warn!(
+                "answered {expired} image-capture frame(s) failed after {CAPTURE_QUEUE_TIMEOUT:?} without a frame"
+            );
+        }
+        if self.pending_capture_frames.len() + expired != before {
             tracing::debug!(
                 "reaped {} image-capture frame(s) whose source is gone",
-                before - self.pending_capture_frames.len()
+                before - self.pending_capture_frames.len() - expired
             );
         }
     }
@@ -1326,7 +1608,14 @@ impl ViewportState {
     ///
     /// The half of [`Self::reap_pending_copies`] that runs the moment an
     /// output goes away rather than a second later.
-    pub(super) fn drop_pending_copies_for(&mut self, output: &Output) {
+    ///
+    /// `pub(crate)` rather than `pub(super)` because the heads leaving the
+    /// desktop live outside this module — the DRM scan, the GPU-gone path,
+    /// the virtual-output removal, disabling and mirroring each take their
+    /// head out of the space and call this, so the copy is answered then
+    /// rather than on the next housekeeping tick. See
+    /// `drop_pending_screenshots_for`.
+    pub(crate) fn drop_pending_copies_for(&mut self, output: &Output) {
         let before = self.pending_copies.len();
         self.pending_copies.retain(|copy| {
             if copy.output != *output {
@@ -1356,23 +1645,26 @@ impl ViewportState {
     /// so only frames no remaining output can serve are failed; the client is
     /// told `Stopped` rather than left waiting on a `ready` that no render
     /// pass will send.
-    pub(super) fn drop_pending_capture_frames_for(&mut self, output: &Output) {
+    ///
+    /// `pub(crate)` for the same reason `drop_pending_copies_for` is: the
+    /// heads leaving the space live outside this module.
+    pub(crate) fn drop_pending_capture_frames_for(&mut self, output: &Output) {
         if self.pending_capture_frames.is_empty() {
             return;
         }
         let before = self.pending_capture_frames.len();
         let mut live = Vec::with_capacity(before);
-        for (target, frame) in std::mem::take(&mut self.pending_capture_frames) {
-            let waited_on_output = match &target {
+        for pending in std::mem::take(&mut self.pending_capture_frames) {
+            let waited_on_output = match &pending.target {
                 CaptureTarget::Output(frame_output) => frame_output == output,
                 CaptureTarget::Window(id) => self.window_is_on(*id, output),
             };
-            if waited_on_output && !self.capture_target_servable(&target) {
-                frame.fail(
+            if waited_on_output && !self.capture_target_servable(&pending.target) {
+                pending.frame.fail(
                     smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Stopped,
                 );
             } else {
-                live.push((target, frame));
+                live.push(pending);
             }
         }
         self.pending_capture_frames = live;
@@ -1548,29 +1840,50 @@ impl ViewportState {
         // either drawn twice or never.
         let mut mine = Vec::new();
         let mut rest = Vec::new();
-        for (target, frame) in std::mem::take(&mut self.pending_capture_frames) {
-            let ours = match &target {
+        for pending in std::mem::take(&mut self.pending_capture_frames) {
+            let ours = match &pending.target {
                 CaptureTarget::Output(frame_output) => frame_output == output,
                 CaptureTarget::Window(id) => self.window_is_on(*id, output),
             };
             if ours {
-                mine.push((target, frame));
+                mine.push(pending);
             } else {
-                rest.push((target, frame));
+                rest.push(pending);
             }
         }
         self.pending_capture_frames = rest;
 
         let mut windows = Vec::new();
         let mut outputs = Vec::new();
-        for (target, frame) in mine {
-            match target {
-                CaptureTarget::Output(frame_output) => outputs.push((frame_output, frame)),
-                CaptureTarget::Window(id) => windows.push((id, frame)),
+        for pending in mine {
+            match &pending.target {
+                CaptureTarget::Output(frame_output) => {
+                    outputs.push((frame_output.clone(), pending))
+                }
+                CaptureTarget::Window(id) => windows.push((*id, pending)),
             }
         }
 
-        for (id, frame) in windows {
+        for (id, pending) in windows {
+            let frame = pending.frame;
+            // The size the frame negotiated when it queued may no longer be
+            // the window's size (a resize between ask and serve). Serving
+            // anyway would composite a wrong-sized picture into a buffer
+            // sized for the old one, so the frame fails its constraints
+            // before anything is drawn.
+            if !capture_expected_size_matches(
+                pending.expected_size,
+                self.window_capture_geometry(id)
+                    .map(|geometry| (geometry.size.w, geometry.size.h).into()),
+            ) {
+                tracing::warn!(
+                    "image capture of view {id} failed: the window's size changed since the frame was queued"
+                );
+                frame.fail(
+                    smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+                );
+                continue;
+            }
             let buffer = frame.buffer();
             let result = match smithay::wayland::dmabuf::get_dmabuf(&buffer) {
                 Ok(dmabuf) => self.render_window_into(id, dmabuf.clone(), renderer),
@@ -1593,11 +1906,26 @@ impl ViewportState {
             }
         }
 
-        for (frame_output, frame) in outputs {
-            let size = frame_output
+        for (frame_output, pending) in outputs {
+            let frame = pending.frame;
+            // The size recomputed here is the one the frame is served at;
+            // if the output modeset or rotated since the frame queued, it
+            // is no longer the size the client's buffer was negotiated for,
+            // so the frame fails its constraints before the composite.
+            let current_size = frame_output
                 .current_mode()
-                .map(|mode| frame_output.current_transform().transform_size(mode.size))
-                .unwrap_or_default();
+                .map(|mode| frame_output.current_transform().transform_size(mode.size));
+            if !capture_expected_size_matches(pending.expected_size, current_size) {
+                tracing::warn!(
+                    "image capture of {} failed: the output's mode changed since the frame was queued",
+                    frame_output.name()
+                );
+                frame.fail(
+                    smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+                );
+                continue;
+            }
+            let size = current_size.unwrap_or_default();
             let region = smithay::utils::Rectangle::from_size((size.w, size.h).into());
             let buffer = frame.buffer();
             // The cursor is a separate session in this protocol — a client
@@ -1905,27 +2233,6 @@ impl ViewportState {
         )
     }
 
-    fn copy_one<R, B>(
-        &mut self,
-        output: &Output,
-        copy: &PendingCopy,
-        renderer: &mut R,
-    ) -> Result<(), CaptureError>
-    where
-        R: OffscreenCaptureRenderer<B>,
-        B: 'static,
-        <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
-        <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
-    {
-        self.copy_output_into::<R, B>(
-            output,
-            copy.region,
-            copy.overlay_cursor,
-            &copy.buffer,
-            renderer,
-        )
-    }
-
     /// Composite `output` and write `region` of it into a client's shared
     /// memory buffer.
     ///
@@ -1945,6 +2252,18 @@ impl ViewportState {
         <R as smithay::backend::renderer::RendererSuper>::TextureId: Clone + Send + Sync + 'static,
         <R as smithay::backend::renderer::RendererSuper>::Error: Send + Sync + 'static,
     {
+        // The region is revalidated against the current mode before any
+        // compositing: a modeset or rotation since the copy queued can
+        // leave it describing pixels that are no longer there.
+        let mode_size = output
+            .current_mode()
+            .map(|mode| output.current_transform().transform_size(mode.size))
+            .ok_or(CaptureError::Stopped("the output has no mode"))?;
+        if !capture_region_servable(region, mode_size) {
+            return Err(CaptureError::Stopped(
+                "the copy's region no longer lies on the output",
+            ));
+        }
         // Straight from the readback mapping into the client's own memory.
         // Reading the pixels into a fresh `Vec` first and copying that into
         // the buffer afterwards was a second full-frame memcpy per copy.
@@ -2696,5 +3015,401 @@ mod portal_screenshot_tests {
                  request that named no head has to see the head that is left"
             );
         }
+    }
+}
+
+/// Behavioural tests for the screencopy and image-copy queues: reaping,
+/// expiry, servability, the fence gate, and the mode-change revalidation
+/// the serve paths apply before compositing. The portal-screenshot
+/// equivalents above pin the harness shape; these pin the other two
+/// queues the same way, so the teardown and staleness seams cannot
+/// regress in silence.
+///
+/// What cannot be driven here: a queued `PendingCopy` needs a live
+/// `ZwlrScreencopyFrameV1` protocol object, and a queued image-copy
+/// `Frame` needs a live session — neither exists without a client on a
+/// socketpair, and building one around `ViewportState` is exactly what
+/// the screencopy wire tests in `screencopy.rs` and the image-copy wire
+/// tests in `handlers/capture.rs` do. So the queue mechanics that need
+/// no protocol object (expiry deadlines, region and size revalidation,
+/// the fence gate's empty-queue answer, the immediate-drop sites) are
+/// pinned here, and the wire paths pin the rest.
+#[cfg(test)]
+mod capture_queue_tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    use smithay::utils::Transform;
+
+    fn harness_state() -> ViewportState {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        ViewportState::new(&mut event_loop, display, None, false).expect("state")
+    }
+
+    fn head(name: &str) -> Output {
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Viewport".to_owned(),
+                model: "Unit".to_owned(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        output
+    }
+
+    fn set_mode(output: &Output, size: (i32, i32), transform: Transform) {
+        let mode = Mode {
+            size: size.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), Some(transform), None, None);
+    }
+
+    fn size(w: i32, h: i32) -> smithay::utils::Size<i32, smithay::utils::Physical> {
+        (w, h).into()
+    }
+
+    fn rect(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        smithay::utils::Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// A region frozen against one mode is served only while it still
+    /// lies on the output: a modeset to a smaller mode, or a rotation
+    /// that swaps the axes, strands it — and serving it would copy a
+    /// wrong sub-rectangle (or fail only after a full composite).
+    #[test]
+    fn a_frozen_region_is_servable_only_on_the_mode_it_was_taken_against() {
+        let mode = size(1920, 1080);
+        assert!(
+            capture_region_servable(rect(0, 0, 1920, 1080), mode),
+            "the whole output"
+        );
+        assert!(
+            capture_region_servable(rect(100, 100, 800, 600), mode),
+            "inside it"
+        );
+        assert!(
+            capture_region_servable(rect(1120, 480, 800, 600), mode),
+            "exactly to the far edge"
+        );
+        assert!(
+            !capture_region_servable(rect(0, 0, 1920, 1080), size(1280, 720)),
+            "a smaller mode after a modeset"
+        );
+        assert!(
+            !capture_region_servable(rect(0, 0, 1920, 1080), size(1080, 1920)),
+            "the same panel rotated"
+        );
+        assert!(
+            !capture_region_servable(rect(1200, 0, 800, 600), mode),
+            "past the far edge"
+        );
+        assert!(
+            !capture_region_servable(rect(-1, 0, 100, 100), mode),
+            "a negative origin"
+        );
+        assert!(
+            !capture_region_servable(rect(0, 0, 0, 100), mode),
+            "an empty region"
+        );
+        // Wire extremes must not wrap into a passing answer.
+        assert!(!capture_region_servable(
+            rect(i32::MAX, 0, i32::MAX, 10),
+            mode
+        ));
+    }
+
+    /// The negotiated size is revalidated the same way: a modeset or
+    /// rotation between queueing and serving changes the source size,
+    /// and the client's buffer was sized for the old one.
+    #[test]
+    fn a_negotiated_size_matches_only_the_mode_it_was_taken_against() {
+        assert!(
+            capture_expected_size_matches(None, None),
+            "nothing recorded, nothing gated"
+        );
+        assert!(capture_expected_size_matches(None, Some(size(1920, 1080))));
+        assert!(
+            !capture_expected_size_matches(Some(size(1920, 1080)), None),
+            "a known expectation against a sizeless source has nothing to serve"
+        );
+        assert!(capture_expected_size_matches(
+            Some(size(1920, 1080)),
+            Some(size(1920, 1080))
+        ));
+        assert!(
+            !capture_expected_size_matches(Some(size(1920, 1080)), Some(size(1280, 720))),
+            "a modeset since queueing"
+        );
+        assert!(
+            !capture_expected_size_matches(Some(size(1920, 1080)), Some(size(1080, 1920))),
+            "a rotation since queueing"
+        );
+    }
+
+    /// `capture_expected_size` reads the live mode (transform applied)
+    /// for an output and the live space geometry for a window; a source
+    /// with no current size records nothing.
+    #[test]
+    fn the_recorded_size_follows_the_live_mode_and_window() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        state.map_output_at(&output, (0, 0));
+
+        let target = CaptureTarget::Output(output.clone());
+        assert_eq!(
+            capture_expected_size(&state, &target),
+            Some(size(1920, 1080)),
+            "the transformed current mode"
+        );
+
+        set_mode(&output, (1920, 1080), Transform::_90);
+        assert_eq!(
+            capture_expected_size(&state, &target),
+            Some(size(1080, 1920)),
+            "a rotation swaps the negotiated size"
+        );
+
+        // A window id with no view records nothing.
+        let gone = CaptureTarget::Window(9999);
+        assert_eq!(capture_expected_size(&state, &gone), None);
+    }
+
+    /// The image-copy servability seam: an output target is servable
+    /// while the head is in the space (and powered — a head no `udev`
+    /// knows about reads as powered, which is the harness case); once
+    /// the head leaves the space no pass can serve it.
+    #[test]
+    fn an_output_target_is_servable_while_its_head_is_in_the_space() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        let target = CaptureTarget::Output(output.clone());
+
+        assert!(
+            !state.capture_target_servable(&target),
+            "not yet in the space: no pass will draw it"
+        );
+
+        state.map_output_at(&output, (0, 0));
+        assert!(
+            state.capture_target_servable(&target),
+            "mapped and powered: a pass will draw it"
+        );
+
+        state.space.unmap_output(&output);
+        assert!(
+            !state.capture_target_servable(&target),
+            "unplugged: the frame has nowhere left to run"
+        );
+    }
+
+    /// A window target with no view is never servable — the window
+    /// closed, or never existed.
+    #[test]
+    fn a_window_target_without_a_view_is_never_servable() {
+        let state = harness_state();
+        assert!(!state.capture_target_servable(&CaptureTarget::Window(9999)));
+    }
+
+    /// The fence gate with nothing waiting on pixels is open without
+    /// touching the carried-points map — the ordinary, hot case.
+    #[test]
+    fn the_fence_gate_is_open_when_nothing_is_waiting() {
+        let mut state = harness_state();
+        assert!(!state.capture_wants_fences_blocked());
+        assert!(
+            state.capture_service_ready(),
+            "nothing queued: capture runs"
+        );
+        assert!(!state.capture_retry_armed, "and no retry is armed");
+    }
+
+    /// The expiry arithmetic the gate and both reaps share: fresh is
+    /// fresh, the deadline itself is expired, and the account of an
+    /// expired screencopy follows the portal sweep's (deadline first,
+    /// so an expired request is never also counted unservable).
+    #[test]
+    fn queue_expiry_lapses_exactly_at_the_deadline() {
+        let queued_at = std::time::Instant::now();
+        let fresh = queued_at + CAPTURE_QUEUE_TIMEOUT - std::time::Duration::from_millis(1);
+        let lapsed = queued_at + CAPTURE_QUEUE_TIMEOUT;
+        assert!(fresh.saturating_duration_since(queued_at) < CAPTURE_QUEUE_TIMEOUT);
+        assert!(lapsed.saturating_duration_since(queued_at) >= CAPTURE_QUEUE_TIMEOUT);
+        assert_eq!(
+            CAPTURE_QUEUE_TIMEOUT,
+            crate::screenshot::SCREENSHOT_TIMEOUT,
+            "both capture queues wait the same ten seconds the portal does"
+        );
+    }
+
+    /// The empty queues reap to nothing, on every tick, without
+    /// touching the space — the ordinary case the housekeeping tick
+    /// pays for it on.
+    #[test]
+    fn empty_queues_reap_to_nothing() {
+        let mut state = harness_state();
+        state.reap_pending_copies();
+        state.reap_pending_capture_frames();
+        assert!(state.pending_copies.is_empty());
+        assert!(state.pending_capture_frames.is_empty());
+    }
+
+    /// The item of `source` whose signature contains `marker`, up to the
+    /// next item at the same level. A source guard rather than a
+    /// behavioural one: the unplug sites are backend-shaped (a DRM scan,
+    /// a GPU that has just gone, a head being disabled) and cannot be
+    /// driven from a unit test, so what is pinned is that each one drops
+    /// *all three* capture queues where it takes the head out of the
+    /// space — the power-off path's answer, at the moment the head
+    /// leaves, rather than a second later on the housekeeping tick.
+    /// Mirrors `portal_screenshot_tests::function_body`.
+    fn function_body<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} is gone from the source"));
+        let rest = &source[start..];
+        let end = [
+            "\n    fn ",
+            "\n    pub fn ",
+            "\nfn ",
+            "\npub fn ",
+            "\nimpl ",
+            "\nmod ",
+        ]
+        .iter()
+        .filter_map(|next| rest.find(next))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn assert_drops_all_three(source: &str, marker: &str) {
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = function_body(source, marker);
+        let unmapped = body.find("space.unmap_output").unwrap_or_else(|| {
+            panic!("{marker} no longer unmaps its head; this guard needs moving")
+        });
+        for dropper in [
+            "drop_pending_screenshots_for",
+            "drop_pending_copies_for",
+            "drop_pending_capture_frames_for",
+        ] {
+            let dropped = body.find(dropper).unwrap_or_else(|| {
+                panic!(
+                    "{marker} takes the head out of the space without dropping                      {dropper}: those clients wait out the housekeeping tick"
+                )
+            });
+            assert!(
+                dropped > unmapped,
+                "{marker} must drop {dropper} after the head leaves the space"
+            );
+        }
+    }
+
+    /// Every way a head leaves the desktop — unplug, GPU loss, virtual
+    /// removal — answers all three capture queues at once, matching
+    /// the power-off path.
+    #[test]
+    fn every_unplug_site_drops_all_three_capture_queues() {
+        assert_drops_all_three(include_str!("../udev.rs"), "fn finish_unplugged");
+        assert_drops_all_three(include_str!("../recovery.rs"), "fn drop_device_outputs");
+        assert_drops_all_three(include_str!("../headless.rs"), "pub fn remove");
+    }
+
+    /// Disabling a head and mirroring a sink take the head out of the
+    /// space the same way; both already dropped screencopies and now
+    /// drop image-capture frames too. (Neither drops portal
+    /// screenshots: a disabled head can come back and be drawn again,
+    /// and the tick's servability sweep answers the rest.)
+    #[test]
+    fn disable_and_mirror_drop_their_capture_frames() {
+        let outputs = include_str!("outputs.rs");
+        let outputs = outputs.split("#[cfg(test)]").next().unwrap_or(outputs);
+        for marker in ["fn set_output_enabled", "fn configure_mirror"] {
+            let body = function_body(outputs, marker);
+            assert!(
+                body.contains("drop_pending_capture_frames_for"),
+                "{marker} must drop image-capture frames when the head leaves the space"
+            );
+            assert!(
+                body.contains("drop_pending_copies_for"),
+                "{marker} must drop screencopies when the head leaves the space"
+            );
+        }
+    }
+
+    /// One composite per service pass: the screencopy serve groups by
+    /// `overlay_cursor` and builds the output's elements once per
+    /// group, instead of recompositing per copy. Pinned at the source
+    /// because driving `service_screencopy` needs a renderer.
+    #[test]
+    fn service_screencopy_composites_once_per_pass() {
+        let source = include_str!("capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let body = function_body(source, "fn service_screencopy");
+        assert!(
+            body.contains("build_capture"),
+            "the serve builds capture elements"
+        );
+        assert!(
+            body.contains("overlay_cursor"),
+            "grouped by overlay_cursor, so the pointer variant is never shared"
+        );
+        assert!(
+            !body.contains("copy_one"),
+            "no per-copy composite remains in the serve path"
+        );
+        assert!(
+            body.matches("self.frame_for").count() == 1,
+            "frame_for runs once per pass (per cursor group), not once per copy"
+        );
+    }
+
+    /// Both serve paths revalidate against the current mode before
+    /// compositing: the screencopy region and the image-copy negotiated
+    /// size. Pinned at the source for the same renderer reason.
+    #[test]
+    fn both_serve_paths_revalidate_against_the_current_mode() {
+        let source = include_str!("capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let screencopy = function_body(source, "fn service_screencopy");
+        assert!(
+            screencopy.contains("capture_region_servable"),
+            "screencopy revalidates its frozen region before compositing"
+        );
+
+        let image = function_body(source, "fn service_image_capture");
+        assert!(
+            image.contains("capture_expected_size_matches"),
+            "image-copy revalidates its negotiated size before compositing"
+        );
+
+        let copy_out = function_body(source, "fn copy_output_into");
+        assert!(
+            copy_out.contains("capture_region_servable"),
+            "copy_output_into revalidates its region before compositing"
+        );
     }
 }

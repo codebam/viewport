@@ -314,9 +314,9 @@ where
         // client was offered in its `buffer` event, so anything smaller — or
         // not shared memory at all, which this protocol never serves — is a
         // failed frame now, not a queued one. Checked on the buffer's own
-        // geometry: a buffer at the right size but with a tight stride or a
-        // far offset is caught by the blit's own bounds at serve time, and
-        // fails the frame there rather than aborting.
+        // geometry: width, height, offset, stride and the far edge of the
+        // mapping (see `buffer_fits_region`), so the refusal happens here
+        // rather than after a full composite.
         if let Err(e) = buffer_fits_region(&buffer, data.region.size) {
             tracing::warn!("screencopy failed: {e}");
             frame.failed();
@@ -344,20 +344,36 @@ where
 /// that a handler which never validates would serve as `ready` over
 /// unwritten pixels. The mapping's length is not the geometry: a pool can
 /// back a buffer smaller than the frame while the pool itself is large, so
-/// the width and height the client declared are what is checked. Offset,
-/// stride and the far edge of the mapping are the blit's bounds to enforce
-/// at serve time (`shm_blit_dest` in `state.rs`); they fail the frame there
-/// rather than aborting, and checking the geometry here keeps this to the
-/// one refusal possible before any work is queued.
+/// the width and height the client declared are what is checked.
+///
+/// The whole geometry, not just the size: `offset` and `stride` are the
+/// client's own `create_buffer` arguments and are signed on the wire, so a
+/// buffer at the right size but with a tight stride or a far offset is
+/// checked here too — the same far-edge computation the serve-time blit
+/// makes (`shm_blit_dest` in `state.rs`, sharing `shm_buffer_geometry`).
+/// Smithay's `create_buffer` validation refuses most of those shapes
+/// first (a protocol error rather than a buffer this check sees), and a
+/// pool can only grow, so in practice this far-edge half is defence in
+/// depth: it pins the queue-time contract to the same computation the
+/// blit trusts for the writes, so a future change to either validation
+/// cannot quietly reopen the gap. The live case it catches unchanged is
+/// the image-copy one — a buffer sized to stale session constraints —
+/// which `handlers/capture.rs` checks the same way.
 fn buffer_fits_region(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     region: Size<i32, Physical>,
 ) -> Result<(), String> {
-    smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, _len, data| {
+    smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, len, data| {
         if data.width < region.w || data.height < region.h {
             return Err(format!(
                 "the client's buffer is {}x{} and the copy is {}x{}",
                 data.width, data.height, region.w, region.h
+            ));
+        }
+        if crate::state::shm_buffer_geometry(data.offset, data.stride, len, region.w as usize * 4, region.h as usize).is_err() {
+            return Err(format!(
+                "the client's buffer geometry (offset {}, stride {}, {}-byte mapping) cannot hold a {}x{} copy",
+                data.offset, data.stride, len, region.w, region.h
             ));
         }
         Ok(())
