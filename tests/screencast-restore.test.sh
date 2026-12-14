@@ -260,6 +260,34 @@ check "it is still a monitor" 1 "$(field "$workdir/restore.out" source_type)"
 check "it is the same monitor" "$first_name" \
 	"$(shared_name "$workdir/first.log")"
 
+# ---------------------------------------------------------------------------
+# A monitor token offered to an application that asked only for a window. The
+# token is ours — the restore just above, on this same compositor, succeeded,
+# which is what makes the count below a proof rather than a coincidence — and
+# the monitor is there; what is missing is the application's consent to being
+# handed one. This has to run before the restart below: after it, the token
+# names no row at all, and the count staying at one would prove nothing about
+# the types check, because an unknown token is refused before types are ever
+# looked at.
+#
+# The checks on the frontend's own output keep this from being vacuous in the
+# other direction: a request that never left, or arrived without the token,
+# also leaves the count at one, and that would be a green line about a call
+# that never happened. The recall line is the positive half — a token this
+# compositor does not hold is dropped without reaching the types check at all,
+# so "it was here and still not restored" is only provable when that line is
+# there.
+# ---------------------------------------------------------------------------
+"$frontend" --restore "$workdir/token.bin" --types 2 >"$workdir/window.out" 2>&1
+check "the window request presented the token" yes \
+	"$(field "$workdir/window.out" sent_restore_data)"
+check "and the compositor answered it" 1 \
+	"$(grep -c "^response=" "$workdir/window.out")"
+check "the token was recalled and then refused" 1 \
+	"$(grep -c "which is not here, so asking" "$workdir/first.log")"
+check "a window request is not answered with the remembered monitor" 1 \
+	"$(grep -c "as the application asked" "$workdir/first.log")"
+
 # Across a compositor restart the opaque token names no row. Asking again is
 # the security property: the restore blob does not carry a forgeable source.
 stop_viewport
@@ -288,22 +316,10 @@ check "the compositor said whose it was" 1 \
 	"$(grep -c "ignoring restore data from gnome" "$workdir/third.log")"
 
 # ---------------------------------------------------------------------------
-# A monitor token offered to an application that asked only for a window. The
-# token is ours and the monitor is there; what is missing is the application's
-# consent to being handed one.
-# ---------------------------------------------------------------------------
-stop_viewport
-start_viewport "$workdir/fourth.log"
-
-"$frontend" --restore "$workdir/token.bin" --types 2 >"$workdir/window.out" 2>&1
-check "a window request is not answered with the remembered monitor" 0 \
-	"$(grep -c "as the application asked" "$workdir/fourth.log")"
-
-# ---------------------------------------------------------------------------
 # An application that does not want to be remembered is not remembered.
 # ---------------------------------------------------------------------------
 stop_viewport
-start_viewport "$workdir/fifth.log"
+start_viewport "$workdir/fourth.log"
 
 "$frontend" --persist 0 >"$workdir/transient.out" 2>&1
 check "a transient share started" 0 $?
