@@ -195,6 +195,50 @@ fn own_executable() -> Option<PathBuf> {
         .and_then(|exe| std::fs::canonicalize(exe).ok())
 }
 
+/// Resolve `VIEWPORT_IPC_TRUST_EXE` for the control socket.
+///
+/// The build profile is a parameter rather than a `cfg!` read here so the
+/// refusal path is executable under `cargo test` (always a debug build)
+/// instead of compiled out: "a release build ignores the variable" is a
+/// security property, and a `cfg!` branch no test can reach is not evidence
+/// of one. [`Ipc::new`] passes `cfg!(debug_assertions)`, so the shipped
+/// behaviour is unchanged — a release binary still trusts nothing it was
+/// named.
+///
+/// The refusal is logged when the variable is set, because from outside the
+/// process silence is indistinguishable from a debug build that honoured it.
+/// scripts/integration.sh's trust-dependent suites read that line and skip
+/// (77) against a release build with the reason named, instead of failing at
+/// their first privileged request as if the compositor were broken. See
+/// docs/ipc.md § Control-socket trust.
+fn configured_trust_exe(value: Option<std::ffi::OsString>, debug_build: bool) -> Option<PathBuf> {
+    if !debug_build {
+        if let Some(path) = value {
+            tracing::warn!(
+                "VIEWPORT_IPC_TRUST_EXE={}: refused — release builds never trust an \
+                 extra executable on the control socket; build a debug binary to use it",
+                std::path::Path::new(&path).display()
+            );
+        }
+        return None;
+    }
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    match std::fs::canonicalize(&path) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            tracing::debug!(
+                "VIEWPORT_IPC_TRUST_EXE={}: could not canonicalize: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 pub struct Ipc {
     path: PathBuf,
     /// This process's own executable, canonicalized once.
@@ -426,26 +470,10 @@ impl Ipc {
         // as trusted. Release builds refuse the variable outright — the
         // trust classification must not acquire an environment-variable
         // escape hatch when it ships.
-        let trust_exe = if cfg!(debug_assertions) {
-            match std::env::var_os("VIEWPORT_IPC_TRUST_EXE") {
-                Some(path) => {
-                    let path = PathBuf::from(path);
-                    match std::fs::canonicalize(&path) {
-                        Ok(path) => Some(path),
-                        Err(e) => {
-                            tracing::debug!(
-                                "VIEWPORT_IPC_TRUST_EXE={}: could not canonicalize: {e}",
-                                path.display()
-                            );
-                            None
-                        }
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        let trust_exe = configured_trust_exe(
+            std::env::var_os("VIEWPORT_IPC_TRUST_EXE"),
+            cfg!(debug_assertions),
+        );
         if let Some(path) = &trust_exe {
             tracing::warn!(
                 "VIEWPORT_IPC_TRUST_EXE={}: trusting that executable on the control \
@@ -1982,5 +2010,43 @@ mod tests {
         assert!(ipc.executable_is_trusted(Some(me.as_path())));
         drop(ipc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release build refuses `VIEWPORT_IPC_TRUST_EXE` even when it names a
+    /// real executable, and the same path is honoured by a debug build. This
+    /// is the property the integration suites skip on (see
+    /// scripts/integration.sh and tests/ipc-trust-release.test.sh), exercised
+    /// here rather than only compiled out: a debug test binary would never
+    /// reach the release branch otherwise.
+    #[test]
+    fn a_release_build_refuses_the_configured_extra_executable() {
+        let Some(me) = own_executable() else {
+            panic!("the test binary's executable must resolve");
+        };
+        assert_eq!(
+            configured_trust_exe(Some(me.clone().into_os_string()), false),
+            None,
+            "a release build trusted an executable named by the variable"
+        );
+        assert_eq!(
+            configured_trust_exe(Some(me.clone().into_os_string()), true),
+            Some(me),
+            "a debug build did not trust a real path the caller named"
+        );
+    }
+
+    /// The variable is trusted only when it names a file that resolves: an
+    /// empty value or a path that is not there leaves no client trusted.
+    #[test]
+    fn an_unresolvable_extra_executable_is_not_trusted() {
+        assert_eq!(
+            configured_trust_exe(Some(std::ffi::OsString::new()), true),
+            None
+        );
+        assert_eq!(
+            configured_trust_exe(Some("/nonexistent/ipc-trust".into()), true),
+            None
+        );
+        assert_eq!(configured_trust_exe(None, true), None);
     }
 }

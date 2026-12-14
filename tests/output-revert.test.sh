@@ -27,6 +27,11 @@ if [ ! -x "$VIEWPORT" ]; then
 fi
 VIEWPORT=$(realpath "$VIEWPORT")
 
+# The shared check for whether this compositor honoured the debug-only trust
+# variable this suite sets below.
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/tests/support/ipc-trust.sh"
+
 WORK=$(mktemp -d /tmp/vp-XXXXXX)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
@@ -64,8 +69,10 @@ export XDG_RUNTIME_DIR="$WORK"
 export VIEWPORT_OUTPUT_REVERT_SECS=2.5
 # The control socket treats a same-UID process as untrusted unless it is
 # the shell the compositor started or the binary itself. This test drives
-# the socket from python3, so name that executable as trusted (debug only),
-# exactly as output-order.test.sh does.
+# the socket from python3, so name that executable as trusted, exactly as
+# output-order.test.sh does. Debug builds honour the variable; a release
+# build refuses it, and require_ipc_trust_exe below skips (77) with the
+# reason named.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
 printf '{ "layout": "tiling" }\n' >"$WORK/config.json"
@@ -86,6 +93,11 @@ if [ -z "$SOCKET" ]; then
 	exit 2
 fi
 echo "ok   the compositor is up, socket at $SOCKET"
+
+# A release build refuses VIEWPORT_IPC_TRUST_EXE, and the messages this suite
+# sends are privileged. Skip with the debug build named rather than report
+# the refusal as a compositor bug.
+require_ipc_trust_exe "$LOG"
 
 # One python process holds the socket across both cases (the compositor
 # closes a client on hangup before reading, so send-then-close drops the
