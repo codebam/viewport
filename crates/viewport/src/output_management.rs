@@ -2113,7 +2113,13 @@ mod tests {
     /// accepted while the pair no longer matched — the invariant was only
     /// re-checked if somebody later re-ran `configure_mirror`. A change that
     /// breaks the match on either member is refused whole here, and one that
-    /// keeps the match (both members moved together) is accepted.
+    /// leaves the pair matching is accepted.
+    ///
+    /// The sink cannot be given a mode of its own (`a_position_or_mode_naming_
+    /// a_mirror_sink_is_refused` pins the earlier guard that refuses it), so
+    /// "both members moved together" is not reachable as a pair of mode
+    /// changes: the match-preserving case here is the one the guard does let
+    /// through — a scale naming the sink that already agrees with its source.
     #[test]
     fn a_configuration_that_breaks_the_mirror_match_is_refused() {
         let mut sink = head("DP-2", true, 1920, 0);
@@ -2151,20 +2157,15 @@ mod tests {
             "changing only the source's scale breaks the match"
         );
 
-        // Both members to the same new mode: the match is kept.
-        let mut both_source = wanting("eDP-1");
-        both_source.mode = Some(OutputMode {
-            size: (1280, 720).into(),
-            refresh: 60_000,
-        });
-        let mut both_sink = wanting("DP-2");
-        both_sink.mode = Some(OutputMode {
-            size: (1280, 720).into(),
-            refresh: 60_000,
-        });
+        // A change that keeps the match is accepted. A mode naming the sink
+        // is refused by the no-rectangle guard above, so the reachable
+        // match-preserving change is a scale that already agrees with the
+        // source.
+        let mut sink_same_scale = wanting("DP-2");
+        sink_same_scale.scale = Some(1.0);
         assert!(
-            validate(&heads, &[both_source, both_sink]),
-            "moving both members of the pair together keeps the match"
+            validate(&heads, &[sink_same_scale]),
+            "a change that leaves the sink and source matching is accepted"
         );
 
         // And a configuration that touches neither member's shape is still
