@@ -127,8 +127,11 @@ fn monotonic_now() -> std::time::Duration {
 /// driving the Screenshot portal in a loop would otherwise leave one thread
 /// and one whole frame per call on the heap, and the portal's promises never
 /// expire. Four is far more than a desktop serves at once, and a request
-/// past the budget is refused outright rather than queued behind them: the
-/// portal hears a failure instead of holding a request nothing would answer.
+/// past the budget waits for a later pass rather than being refused: the
+/// queue it waits in is already bounded by `MAX_PENDING_SCREENSHOTS` and
+/// every entry in it expires at `SCREENSHOT_TIMEOUT`, so a burst the queue
+/// admitted is served a few slots at a time instead of the overflow being
+/// failed by the first pass that drains the queue.
 const MAX_SCREENSHOT_ENCODERS: usize = 4;
 
 /// The live screenshot encoders, counted against [`MAX_SCREENSHOT_ENCODERS`].
@@ -949,28 +952,68 @@ impl ViewportState {
             return;
         }
 
+        // Only this pass's share of the queue comes out of it: the budget of
+        // live encoders at once, counted before the drain so an overflow
+        // waits for a later pass instead of being failed by this one. The
+        // rest stays queued — bounded by `MAX_PENDING_SCREENSHOTS` at the
+        // door and expired at `SCREENSHOT_TIMEOUT` by the tick — and the
+        // next pass that draws this output serves the next share. A pass
+        // that took them all out would fail every one past the cap on the
+        // spot, for a burst the queue admitted and the deadline could
+        // still have served.
+        let room = MAX_SCREENSHOT_ENCODERS
+            .saturating_sub(LIVE_ENCODERS.load(std::sync::atomic::Ordering::Relaxed));
+        if room == 0 {
+            return;
+        }
         let mut mine = Vec::new();
-        self.pending_screenshots.retain(|req| {
-            if req.output.as_ref() == Some(output)
-                || (req.output.is_none() && self.space.outputs().next() == Some(output))
-            {
-                mine.push(req.reply.clone());
-                false
-            } else {
-                true
+        let mut leftover = Vec::new();
+        for request in std::mem::take(&mut self.pending_screenshots) {
+            let ours = request.output.as_ref() == Some(output)
+                || (request.output.is_none() && self.space.outputs().next() == Some(output));
+            // Locked or no longer servable at this serving moment: answer it
+            // with the named failure rather than reading pixels back. The
+            // read-back composites a locked session black (`render.rs`'s
+            // capture arm) and would answer SUCCESS with a black PNG for a
+            // request queued unlocked and serviced after the lock — the
+            // exact leak the queue-time lock check exists to refuse. The
+            // reply is the same named failure the queue-time check sends,
+            // so the interface's `portal_response` reports it failed with
+            // its reason, never cancelled.
+            if ours && (self.locked || !self.screenshot_request_servable(&request)) {
+                let _ = request.reply.try_send(Err(if self.locked {
+                    "the session is locked".to_owned()
+                } else {
+                    "the output is no longer available for a screenshot".to_owned()
+                }));
+                continue;
             }
-        });
+            if ours && mine.len() < room {
+                mine.push(request);
+            } else {
+                leftover.push(request);
+            }
+        }
+        self.pending_screenshots = leftover;
 
-        for reply in mine {
-            // The budget is taken before the pixels are read, not after: a
-            // request past the cap must not cost a full-screen read-back only
-            // to be dropped at the spawn. Refused rather than queued — the
-            // portal hears the failure now instead of waiting on a backlog
-            // that drains at encode speed. See `EncoderSlot`.
+        // A slot barged between the count above and the acquire below puts
+        // its request back on the front of the queue for the next pass
+        // rather than failing it — see the acquire site.
+        let mut requeued: Vec<crate::screenshot::PendingScreenshot> = Vec::new();
+        for request in mine {
+            let reply = request.reply.clone();
+            // The budget here is the pass's share, counted before the drain
+            // above; the slot itself is still taken before the pixels are
+            // read, not after, so a request in this share never costs a
+            // full-screen read-back it will not get to encode. A slot that
+            // will not come — one taken between the count and now — requeues
+            // the request for a later pass rather than failing it: the pass
+            // that counted the room already owed it service, and the next
+            // pass is what the tick's deadline leaves room for. See
+            // `EncoderSlot`. (The `unspawned` clone below still carries this
+            // reply after the spawn, so a failed spawn is answered there.)
             let Some(slot) = EncoderSlot::acquire() else {
-                let _ = reply.try_send(Err(format!(
-                    "the compositor is already encoding {MAX_SCREENSHOT_ENCODERS} screenshots"
-                )));
+                requeued.push(request);
                 continue;
             };
             let mode = output
@@ -1111,6 +1154,16 @@ impl ViewportState {
                     let _ = reply.try_send(Err(e.to_string()));
                 }
             }
+        }
+        if !requeued.is_empty() {
+            // Ahead of the leftover it was drained from: it was queued first,
+            // and the pass that counted room for it already owed it service.
+            self.pending_screenshots.splice(0..0, requeued);
+            // A desktop at rest would not draw again to give it that pass,
+            // so ask for one — the same reason the capture retry arms a
+            // timer. Without this the requeue would wait out the deadline
+            // on a still screen.
+            self.needs_render = true;
         }
     }
 
@@ -1339,8 +1392,14 @@ impl ViewportState {
     /// compositor does not have. A request that named no output is served by
     /// the first output in the space and by no other, which is the same first
     /// one that has to still exist and be powered for it to be answerable.
+    ///
+    /// The session being locked is the fourth leg: a request queued before
+    /// the lock must not be served after it (see
+    /// `service_portal_screenshots`'s own recheck, which sends the named
+    /// failure rather than closing the channel), so it is unservable here
+    /// too and the tick accounts it as dropped, never as served.
     fn screenshot_request_servable(&self, request: &crate::screenshot::PendingScreenshot) -> bool {
-        if request.window_id.is_some() {
+        if request.window_id.is_some() || self.locked {
             return false;
         }
         match &request.output {
@@ -1439,6 +1498,25 @@ impl ViewportState {
                 output.name()
             );
         }
+    }
+
+    /// Drop every pending portal screenshot request, for any output.
+    ///
+    /// A session-wide blank takes every output off at once, so the
+    /// per-output [`Self::drop_pending_screenshots_for`] has nothing to key
+    /// on: the request it waits on is whichever head happens to be first,
+    /// and a blank strands all of them behind a serving pass that skips
+    /// blanked outputs. Dropping closes the reply channel, which the portal
+    /// maps to a failed reply — the same answer the tick would give a
+    /// second later through `output_powered`, without making the caller
+    /// wait out that second for news the blank already knows.
+    pub(crate) fn drop_all_pending_screenshots(&mut self) {
+        if self.pending_screenshots.is_empty() {
+            return;
+        }
+        let before = self.pending_screenshots.len();
+        self.pending_screenshots.clear();
+        tracing::debug!("dropped {before} portal screenshot request(s) for a session-wide blank");
     }
 
     /// Serve every capture frame waiting on `output`.
@@ -2481,6 +2559,55 @@ mod portal_screenshot_tests {
             "it waits on the first head, so that head going away answers it"
         );
         assert!(answer.is_closed());
+    }
+
+    /// The pass that services a queued request rechecks the lock at the
+    /// serving moment, not only at queue time: a request queued unlocked is
+    /// answered with the named locked failure rather than read back into a
+    /// black PNG + SUCCESS, and the servability sweep agrees it is gone
+    /// the moment the session locks (`screenshot_request_servable`'s lock
+    /// leg). The service call itself needs a renderer this harness has no
+    /// way to drive, so what is pinned here is the shared predicate both
+    /// halves ask — `service_portal_screenshots` recurses through it for
+    /// the locked recheck, and the tick through it for the sweep.
+    #[test]
+    fn a_request_queued_before_the_lock_is_unservable_after_it() {
+        let mut state = harness_state();
+        let output = head("UNIT-1");
+        state.map_output_at(&output, (0, 0));
+
+        let (queued, answer) = request(Some(&output));
+        state.pending_screenshots.push(queued);
+
+        assert!(
+            !state.locked
+                && state
+                    .pending_screenshots
+                    .first()
+                    .is_some_and(|request| state.screenshot_request_servable(request)),
+            "unlocked and mapped, the request is answerable"
+        );
+
+        // The session locks between the ask and the pass that would serve
+        // it — `lock_with_shell` / the external lock handler both land here.
+        state.locked = true;
+
+        assert!(
+            !state
+                .pending_screenshots
+                .first()
+                .is_some_and(|request| state.screenshot_request_servable(request)),
+            "the lock makes a queued-unlocked request unservable, never a black success"
+        );
+        state.reap_pending_screenshots();
+        assert!(
+            state.pending_screenshots.is_empty(),
+            "the sweep drops it rather than leaving it to be read back black"
+        );
+        assert!(
+            matches!(answer.try_recv(), Err(async_channel::TryRecvError::Closed)),
+            "dropping closes the channel, which the interface maps to a failed call"
+        );
     }
 
     /// The portal path here has no window arm, so a request that named a

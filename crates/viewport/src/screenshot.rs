@@ -830,8 +830,13 @@ pub(crate) fn remove_orphaned_screenshot_temps() -> usize {
         return 0;
     };
     let dir = screenshot_dir(&base);
+    // Vetted exactly as the write path vets it (`ensure_screenshot_dir`):
+    // a symlink, a non-directory, or a foreign-owned /
+    // group-or-other-reachable leaf planted over the shared temp fallback
+    // is refused rather than swept through. Missing is still simply
+    // nothing to do — and still not created here.
     match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(meta) if vet_screenshot_leaf(&dir, &meta).is_ok() => {}
         _ => return 0,
     }
     sweep_orphaned_temps_in(&dir, ORPHANED_TEMP_GRACE)
@@ -1663,11 +1668,14 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// An error the compositor reports reads as a cancellation on the wire.
-    /// This is the interface's existing mapping, pinned so that a change to
-    /// either outcome is deliberate rather than accidental.
+    /// An error the compositor reports reads as a failure on the wire.
+    /// This is `portal_response`'s mapping, pinned so that a change to
+    /// either outcome is deliberate rather than accidental: a named reason
+    /// is not a user cancellation (there is no picker to cancel through),
+    /// so it carries `RESPONSE_FAILED`, the same as the sibling
+    /// `a_failed_capture_reports_failed_and_not_cancelled` pins.
     #[test]
-    fn a_capture_the_compositor_could_not_take_is_a_cancellation() {
+    fn a_capture_the_compositor_could_not_take_is_a_failure() {
         let (interface, channel) = interface(Some(":1.42"));
         let refused = compositor(
             channel,
@@ -1677,7 +1685,7 @@ mod tests {
         let (code, results) = call(&interface, Some(":1.42"), HashMap::new());
         refused.join().expect("the compositor side answered");
 
-        assert_eq!(code, RESPONSE_CANCELLED);
+        assert_eq!(code, RESPONSE_FAILED);
         assert!(results.is_empty());
     }
 

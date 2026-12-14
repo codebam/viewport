@@ -289,6 +289,7 @@ impl ViewportState {
                 self.active_output = Some(source_name.to_owned());
             }
             self.drop_pending_copies_for(sink);
+            self.drop_pending_screenshots_for(sink);
             if let Some(global) = self
                 .udev
                 .as_mut()
@@ -890,6 +891,7 @@ impl ViewportState {
             // housekeeping tick finds them. The tick still covers this; this
             // is just not making the client wait a second for the news.
             self.drop_pending_copies_for(output);
+            self.drop_pending_screenshots_for(output);
             self.promote_mirrors_and_repair_active(&output.name());
         }
 
@@ -1731,6 +1733,11 @@ mod output_mode_tests {
         assert!(
             body.contains("self.promote_mirrors_and_repair_active("),
             "set_output_enabled must promote mirrors and move active_output off a disabled head"
+        );
+        assert!(
+            body.contains("drop_pending_screenshots_for("),
+            "set_output_enabled must answer portal screenshots waiting on the \
+             disabled head now, not on the next housekeeping tick"
         );
         assert!(
             !body.contains("output_removed"),
