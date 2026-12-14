@@ -137,6 +137,118 @@ impl OutboundSink for crate::Sender {
     }
 }
 
+/// What losing a DevTools message costs, as the recovery obligations it
+/// leaves behind.
+///
+/// The transport drops a message when its channel to the main loop is full —
+/// it has to keep draining the browser's pipe, or a browser blocked writing
+/// stops reading commands. Most of what a page sends is replaceable: another
+/// console line, another binding call, another subframe navigation. A handful
+/// of messages are not, and dropping one of them silently is what wedges the
+/// shell: nothing else asks for it, so the state it moves stays where it was
+/// for the life of the session.
+///
+/// Each bit is one such state and the way back from losing it. The bits are a
+/// set because one dropped message can leave more than one obligation, and
+/// because several can be dropped before the main loop gets to look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loss(u8);
+
+impl Loss {
+    /// Nothing was lost that the browser will not say again.
+    pub const NOTHING: Self = Self(0);
+    /// Frame bookkeeping: the frame tree, a top-frame navigation, or the
+    /// clearing of the execution contexts. Events are held until a fresh
+    /// `Page.getFrameTree` names the document again.
+    pub const FRAME_STATE: Self = Self(1);
+    /// `Page.loadEventFired`: the one event that opens the load gate. Only the
+    /// page's own `document.readyState` can say whether that document loaded,
+    /// so the loss is answered with a probe — and a reload when it turns out
+    /// the load event was the only announcement left.
+    pub const LOAD_EVENT: Self = Self(2);
+    /// `Runtime.executionContextCreated`: the context the bridge speaks
+    /// through. `Runtime.enable` reports every context that exists, which is
+    /// the only way to ask for the announcement again.
+    pub const CONTEXT: Self = Self(4);
+    /// `Target.detachedFromTarget`: the page session this machine was
+    /// attached to is gone, and every command to it will be refused. The
+    /// browser still holds the page; it has to be attached afresh.
+    pub const DETACH: Self = Self(8);
+    /// `Target.targetCreated` for a page: the announcement that asks for the
+    /// first attach. Chromium does not announce a page that already exists,
+    /// so the loss is answered by asking the browser what it holds.
+    pub const PAGE_ANNOUNCEMENT: Self = Self(16);
+    /// A reply. Only one of them is worth asking for again — see
+    /// [`CdpSession::handle_dropped_reply`].
+    pub const REPLY: Self = Self(32);
+
+    /// The empty set, for a reader that has nothing to report.
+    pub const fn none() -> Self {
+        Self::NOTHING
+    }
+
+    /// Whether nothing irreplaceable was lost.
+    pub const fn is_nothing(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every obligation in `other` is in this set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// This set and `other`, for two losses reported before the loop looked.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The set as the bits the transport's flag carries.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The set a transport's flag holds.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+}
+
+/// What dropping `message` costs, if anything.
+///
+/// [`DocumentGuard::is_guard_critical`] is the document-state half of this —
+/// the messages that move the frame the origin policy is checked against.
+/// The rest are the lifecycle messages whose loss is just as permanent: the
+/// load event nothing repeats, the execution context announcement that names
+/// the context the bridge speaks through, and the two target messages that
+/// are the only way into a page session. Everything else a page can flood is
+/// checked against the guard when it is delivered, so dropping it cannot grant
+/// anything.
+pub fn loss_of(message: &Value) -> Loss {
+    match message.get("method").and_then(Value::as_str) {
+        Some("Page.loadEventFired") => return Loss::LOAD_EVENT,
+        Some("Runtime.executionContextCreated") => return Loss::CONTEXT,
+        Some("Target.detachedFromTarget") => return Loss::DETACH,
+        // A non-page target — a service worker, an iframe target — is not
+        // something the shell attaches to, and Chromium announces those
+        // repeatedly. Only the page announcement is the way into the desktop.
+        Some("Target.targetCreated") => {
+            return if page_target(message).is_some() {
+                Loss::PAGE_ANNOUNCEMENT
+            } else {
+                Loss::NOTHING
+            };
+        }
+        _ => {}
+    }
+    if DocumentGuard::is_guard_critical(message) {
+        return Loss::FRAME_STATE;
+    }
+    if is_reply(message) {
+        return Loss::REPLY;
+    }
+    Loss::NOTHING
+}
+
 /// State machine for one DevTools-driven shell session.
 ///
 /// Tracks target attachment, document origin/load gating, pre-load event
@@ -503,9 +615,14 @@ impl CdpSession {
         // will not deliver `Page.loadEventFired` again, so nothing else would
         // ever open the gate; the reload is what produces a document the shim
         // was in place for.
+        //
+        // A gate that is already open needs nothing: the probe is also asked
+        // again after a lost load event or a re-announced execution context,
+        // and a document that is loaded and admitted must not be reloaded just
+        // because it is loaded.
         if answered_id.is_some() && answered_id == self.ready_probe {
             self.ready_probe = None;
-            if ready_state_missed_bridge(&message) {
+            if !self.ready && ready_state_missed_bridge(&message) {
                 tracing::info!(
                     "the page had already loaded before the bridge was installed; reloading it"
                 );
@@ -541,13 +658,12 @@ impl CdpSession {
             // The session id is stored only once the bridge is in: a write
             // that fails part-way through `install_bridge` spends the id on
             // a half-installed page, and keeping it would evaluate the
-            // desktop into a document with no binding. The error still
-            // reaches the caller, and the exhaustion is what lets it arm
-            // recovery instead of waiting for a pipe that may not end.
-            if let Err(error) = self.install_bridge(sink, &id) {
-                self.exhausted = true;
-                return Err(error);
-            }
+            // desktop into a document with no binding. The error reaches the
+            // caller, and a `CdpSink` that refuses a write is a pipe that has
+            // ended: the driver treats it as the transport going away — which
+            // restarts the browser and asks for the page again — rather than
+            // as an answer this session has to wait out.
+            self.install_bridge(sink, &id)?;
             self.exhausted = false;
             self.session = Some(id);
             if self.pending_reload {
@@ -645,6 +761,105 @@ impl CdpSession {
             }
         }
         Ok(())
+    }
+
+    /// Recover from DevTools messages the transport had to drop.
+    ///
+    /// Each obligation in `loss` names state only the lost message could have
+    /// moved, and the question only the browser can answer about it. They are
+    /// handled in the order the state they move arrives in a session: the
+    /// document's frame first, then the context the bridge speaks through,
+    /// then the load event that admits events into it, then the attachment
+    /// itself.
+    ///
+    /// A lost frame-tree reply is the common case — it is guard-critical, so
+    /// the transport reports it — and the way back is the same ask that was
+    /// lost, not a reload: the document the reply would have described is
+    /// still the one on screen.
+    pub fn handle_loss(&mut self, sink: &mut impl CdpSink, loss: Loss) -> Result<()> {
+        if loss.contains(Loss::FRAME_STATE) {
+            self.handle_stale_guard(sink)?;
+        }
+        if loss.contains(Loss::CONTEXT) {
+            tracing::warn!(
+                "an execution context announcement was dropped; asking the browser for its \
+                 contexts again"
+            );
+            self.reannounce_contexts(sink)?;
+            // The re-announced context may replace the one the guard holds,
+            // which closes the load gate — and the document's own load event
+            // already fired, so the probe is what says whether it has to be
+            // replaced by a reload.
+            self.ask_document_state(sink)?;
+        }
+        if loss.contains(Loss::LOAD_EVENT) {
+            // The load event is the only thing that opens the gate. What the
+            // document's `readyState` says decides whether it is still
+            // coming (`loading`) or was the announcement that was lost.
+            self.ask_document_state(sink)?;
+        }
+        if loss.contains(Loss::DETACH) && self.session.is_some() {
+            // Every command to a detached session is refused, and nothing
+            // else will ask for the page again: the browser holds it, so ask
+            // what targets it still has and attach afresh.
+            tracing::warn!("the page detach was dropped; re-attaching the page");
+            self.handle_detach(sink, None)?;
+        }
+        if loss.contains(Loss::PAGE_ANNOUNCEMENT)
+            && self.session.is_none()
+            && self.attach.is_none()
+            && self.get_targets.is_none()
+        {
+            // The announcement that asks for the first attach. Chromium does
+            // not repeat one for a page that already exists, so the browser
+            // is asked what it holds instead.
+            tracing::warn!("a page announcement was dropped; asking the browser for its targets");
+            self.ask_for_targets(sink, 1)?;
+        }
+        if loss.contains(Loss::REPLY) {
+            self.handle_dropped_reply(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Ask the browser to report its execution contexts again.
+    ///
+    /// `Runtime.enable` reports every context that exists as it enables, so
+    /// re-sending it is what asks for an announcement that was dropped —
+    /// sending it once was enough the first time, and nothing else repeats
+    /// `executionContextCreated` for a live document.
+    fn reannounce_contexts(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        let Some(session) = self.session.clone() else {
+            // Nothing is attached; the install's own `Runtime.enable` is the
+            // one that will report them.
+            return Ok(());
+        };
+        Self::call_session(
+            &mut self.commands,
+            sink,
+            &session,
+            "Runtime.enable",
+            json!({}),
+        )
+    }
+
+    /// Ask the page what its document's `readyState` is, when a load event
+    /// that would have said so was lost.
+    ///
+    /// The answer is the same one `install_bridge` asks for, and it is
+    /// answered by the reply handler: `loading` means the load event is still
+    /// ahead, and anything later means it already happened and only a reload
+    /// can produce another.
+    fn ask_document_state(&mut self, sink: &mut impl CdpSink) -> Result<()> {
+        // One probe, one reply: asking again would leave the first answer
+        // answered into a record that no longer waits for it.
+        if self.ready_probe.is_some() {
+            return Ok(());
+        }
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        self.probe_document(sink, &session)
     }
 
     /// A reply to one of our commands was dropped before the session saw it.
@@ -1349,16 +1564,21 @@ mod tests {
         assert!(!session.attach_exhausted());
     }
 
-    /// A failed `install_bridge` is the same terminal state as an exhausted
-    /// attach, and it is the one nobody could see: the attach reply was taken
-    /// (`attach` cleared, `session` not yet stored) and a pipe write failed
-    /// part-way through Page.enable / Runtime.addBinding / the shim evaluate.
-    /// The caller gets the error — it always did — but the next transport
-    /// loss is not a failed attempt either, so without a flag the session
-    /// sits cleared with no page and no timer. A FailingCdp sink is the
-    /// failed write.
+    /// A failed `install_bridge` is the transport ending mid-install: the
+    /// attach reply was taken (`attach` cleared, `session` not yet stored) and
+    /// a pipe write failed part-way through Page.enable / Runtime.addBinding /
+    /// the shim evaluate.
+    ///
+    /// The caller gets the error — a `CdpSink` that refuses a write is a pipe
+    /// that has ended, and the driver answers it with `Shell::lost` rather
+    /// than by exiting — and the half-installed page is not kept: the session
+    /// id was spent on a document with no binding, and evaluating the desktop
+    /// into it would be worse than waiting for the next attach. That next
+    /// attach is what the restarted browser announces, which is why the
+    /// session is left in the state a startup is in rather than flagged as
+    /// exhausted: nothing here waits for an announcement that will not come.
     #[test]
-    fn a_failed_install_bridge_leaves_the_attach_exhausted() {
+    fn a_failed_install_bridge_keeps_no_half_installed_page() {
         let out = MockOutbound::default();
         let mut session = CdpSession::new();
 
@@ -1376,18 +1596,349 @@ mod tests {
         assert_eq!(session.session, None, "the half-installed page is not kept");
         assert!(session.attach.is_none());
         assert!(
-            session.attach_exhausted(),
-            "an install the pipe would not take is an attach that will not come back"
+            !session.attach_exhausted(),
+            "the driver restarts the browser on this error; an exhaustion would \
+             only be another wait on top of that"
         );
 
-        // Success clears it, and a later failure on the drain road — a
-        // refused evaluate mid-drain — does not set it: that session is
-        // attached and the events requeue.
+        // A later attach installs cleanly.
         let mut cdp = MockCdp::default();
         session
             .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S2"}}))
             .expect("a later attach installs cleanly");
-        assert!(!session.attach_exhausted(), "success clears the exhaustion");
+        assert_eq!(session.session.as_deref(), Some("S2"));
+        assert!(!session.attach_exhausted());
+    }
+
+    /// What the transport may drop without a recovery obligation, and what it
+    /// may not: the four lifecycle messages and the frame bookkeeping each
+    /// move state nothing else in the session asks for again.
+    #[test]
+    fn a_dropped_message_is_classified_by_what_only_it_can_move() {
+        assert_eq!(
+            loss_of(&json!({"method": "Page.loadEventFired"})),
+            Loss::LOAD_EVENT
+        );
+        assert_eq!(
+            loss_of(&json!({"method": "Runtime.executionContextCreated", "params": {}})),
+            Loss::CONTEXT,
+            "the context the bridge speaks through"
+        );
+        assert_eq!(
+            loss_of(&json!({
+                "method": "Target.detachedFromTarget",
+                "params": {"sessionId": "S1"},
+            })),
+            Loss::DETACH
+        );
+        assert_eq!(
+            loss_of(&page_created("T1")),
+            Loss::PAGE_ANNOUNCEMENT,
+            "the announcement that asks for the first attach"
+        );
+        assert_eq!(
+            loss_of(&json!({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {"targetId": "W1", "type": "service_worker"}},
+            })),
+            Loss::NOTHING,
+            "a target the shell never attaches to is announced again"
+        );
+        assert_eq!(
+            loss_of(&frame_tree_msg("file:///shell/index.html")),
+            Loss::FRAME_STATE
+        );
+        assert_eq!(
+            loss_of(&json!({
+                "method": "Page.frameNavigated",
+                "params": {"frame": {"id": "main", "url": "file:///shell/index.html"}},
+            })),
+            Loss::FRAME_STATE
+        );
+        assert_eq!(
+            loss_of(&json!({"method": "Runtime.executionContextsCleared"})),
+            Loss::FRAME_STATE
+        );
+        assert_eq!(loss_of(&json!({"id": 7, "result": {}})), Loss::REPLY);
+        assert_eq!(
+            loss_of(&json!({"method": "Runtime.consoleAPICalled", "params": {}})),
+            Loss::NOTHING,
+            "a page's own chatter is not a loss the shell has to answer"
+        );
+        assert_eq!(
+            loss_of(&json!({
+                "method": "Runtime.bindingCalled",
+                "params": {"name": viewport_ipc::js::BINDING, "payload": "{}"},
+            })),
+            Loss::NOTHING
+        );
+
+        // Several drops before the loop looks are one set, and the set says
+        // which obligations it holds.
+        let both = Loss::FRAME_STATE.union(Loss::REPLY);
+        assert!(both.contains(Loss::REPLY));
+        assert!(both.contains(Loss::FRAME_STATE));
+        assert!(!both.contains(Loss::LOAD_EVENT));
+        assert_eq!(Loss::from_bits(both.bits()), both);
+        assert!(Loss::none().is_nothing());
+    }
+
+    /// The lost load event is the one whose recovery has to ask the document:
+    /// `Page.loadEventFired` is what opens the gate, and a document that has
+    /// already loaded will never send it again.
+    #[test]
+    fn a_lost_load_event_is_answered_by_the_documents_own_state() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        session
+            .handle_cdp(&mut cdp, &out, json!({"result": {"sessionId": "S1"}}))
+            .expect("attach");
+        // The install's own probe is answered first: this test is about the
+        // load event that never arrived, not about the install.
+        let install_probe = session.ready_probe.expect("the install probe");
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": install_probe, "result": {"result": {"type": "string", "value": "loading"}}}),
+            )
+            .expect("probe answer");
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("context");
+        assert!(!session.ready, "the load event never arrived");
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::LOAD_EVENT)
+            .expect("the loss");
+        assert_eq!(
+            cdp.methods(),
+            ["Runtime.evaluate"],
+            "the page is asked what state its document is in"
+        );
+        assert_eq!(
+            cdp.evaluated_expressions(),
+            ["document.readyState"],
+            "the question install_bridge already knows how to read"
+        );
+        let probe = session.ready_probe.expect("a recovery probe is out");
+
+        // `complete` is the load event that was lost: only a reload produces
+        // a document that announces it again.
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": probe, "result": {"result": {"type": "string", "value": "complete"}}}),
+            )
+            .expect("probe answer");
+        assert_eq!(cdp.methods(), ["Page.reload"]);
+        assert!(!session.ready, "the reloaded document has not loaded yet");
+    }
+
+    /// A page still loading is not a page to reload: the load event this
+    /// session is waiting for is still ahead of it.
+    #[test]
+    fn a_lost_load_event_on_a_page_still_loading_waits_for_it() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = settled_session(&mut cdp, &out);
+        // The gate is shut for a document that has not loaded, whatever else
+        // the fixture says.
+        session.doc.gate.reload_requested();
+        session.ready = false;
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::LOAD_EVENT)
+            .expect("the loss");
+        let probe = session.ready_probe.expect("a recovery probe is out");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": probe, "result": {"result": {"type": "string", "value": "loading"}}}),
+            )
+            .expect("probe answer");
+        assert!(
+            cdp.sent.is_empty(),
+            "the load event is still coming; nothing has to be replaced"
+        );
+
+        // …and it arrives, which is the whole of the recovery.
+        session
+            .handle_cdp(&mut cdp, &out, json!({"method": "Page.loadEventFired"}))
+            .expect("load");
+        assert!(session.ready);
+    }
+
+    /// The common loss is a frame-tree reply, and it must not cost a reload:
+    /// the ask that was lost is asked again, and the loaded document it
+    /// describes stays where it is.
+    #[test]
+    fn a_lost_frame_tree_reply_is_asked_again_without_a_reload() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = settled_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::FRAME_STATE)
+            .expect("the loss");
+        assert_eq!(
+            cdp.methods(),
+            ["Page.getFrameTree"],
+            "the ask that was lost, and nothing else"
+        );
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, frame_tree_msg("file:///shell/index.html"))
+            .expect("frame tree");
+        assert!(
+            session.ready,
+            "the loaded document's gate reopens on the fresh frame tree"
+        );
+        assert!(
+            cdp.sent.is_empty(),
+            "a dropped frame-tree reply is not a reason to reload the shell"
+        );
+    }
+
+    /// `Runtime.executionContextCreated` is the only announcement of the
+    /// context the bridge speaks through, and `Runtime.enable` is the only
+    /// thing that reports the contexts that exist.
+    #[test]
+    fn a_lost_context_announcement_asks_for_the_contexts_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = settled_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::CONTEXT)
+            .expect("the loss");
+        assert_eq!(
+            cdp.methods(),
+            ["Runtime.enable", "Runtime.evaluate"],
+            "the contexts are asked for again, and the document's state is asked \
+             about the gate the announcement may close"
+        );
+        let probe = session.ready_probe.expect("a recovery probe is out");
+
+        // The re-announcement names the context the guard already holds: the
+        // gate stays open and the answer costs nothing.
+        cdp.sent.clear();
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(1))
+            .expect("the re-announced context");
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": probe, "result": {"result": {"type": "string", "value": "complete"}}}),
+            )
+            .expect("probe answer");
+        assert!(session.ready);
+        assert!(
+            cdp.sent.is_empty(),
+            "the document was already loaded and admitted; nothing is reloaded"
+        );
+
+        // A re-announcement that replaces the main context closes the gate,
+        // and then the probe's answer is what recovers it.
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::CONTEXT)
+            .expect("the second loss");
+        session
+            .handle_cdp(&mut cdp, &out, main_context_msg(2))
+            .expect("a replacing context");
+        assert!(
+            !session.ready,
+            "a replaced context closes the gate until the document loads again"
+        );
+        let probe = session.ready_probe.expect("a second probe is out");
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({"id": probe, "result": {"result": {"type": "string", "value": "complete"}}}),
+            )
+            .expect("probe answer");
+        assert_eq!(
+            cdp.methods(),
+            ["Page.reload"],
+            "the load event that would reopen the gate already fired"
+        );
+    }
+
+    /// A detach nothing else repeats: the page session is gone, the browser
+    /// still holds the page, and the only way back is to ask what it holds.
+    #[test]
+    fn a_lost_detach_asks_for_the_targets_and_attaches_again() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = settled_session(&mut cdp, &out);
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::DETACH)
+            .expect("the loss");
+        assert_eq!(cdp.methods(), ["Target.getTargets"]);
+        assert_eq!(session.session, None, "the dead session is forgotten");
+        let ask = cdp.sent[0]["id"].as_i64().expect("the ask id");
+
+        cdp.sent.clear();
+        session
+            .handle_cdp(
+                &mut cdp,
+                &out,
+                json!({
+                    "id": ask,
+                    "result": {"targetInfos": [{"targetId": "T1", "type": "page"}]},
+                }),
+            )
+            .expect("the targets");
+        assert_eq!(cdp.methods(), ["Target.attachToTarget"]);
+        assert_eq!(cdp.sent[0]["params"]["targetId"], "T1");
+    }
+
+    /// A page announcement is what asks for the first attach, and Chromium
+    /// does not repeat one for a page that already exists — so a dropped one
+    /// is answered by asking, and only while there is nothing attached.
+    #[test]
+    fn a_lost_page_announcement_asks_the_browser_what_it_holds() {
+        let mut cdp = MockCdp::default();
+        let out = MockOutbound::default();
+        let mut session = CdpSession::new();
+
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::PAGE_ANNOUNCEMENT)
+            .expect("the loss");
+        assert_eq!(cdp.methods(), ["Target.getTargets"]);
+
+        // Attached: an announcement for another target is not news, and the
+        // recovery must not take the live page down.
+        let mut cdp = MockCdp::default();
+        let mut session = settled_session(&mut cdp, &out);
+        cdp.sent.clear();
+        session
+            .handle_loss(&mut cdp, Loss::PAGE_ANNOUNCEMENT)
+            .expect("the loss");
+        assert!(cdp.sent.is_empty());
+        assert_eq!(session.session.as_deref(), Some("S1"));
     }
 
     /// A reply the transport dropped never reaches the session, so the attach
@@ -2071,6 +2622,14 @@ mod tests {
             .handle_cdp(cdp, out, json!({"method": "Page.loadEventFired"}))
             .expect("load");
         assert!(session.ready, "the fixture shell document is loaded");
+        session
+    }
+
+    /// [`ready_session`] with the install's readiness probe answered, so a
+    /// recovery probe is not mistaken for one that is already outstanding.
+    fn settled_session(cdp: &mut MockCdp, out: &MockOutbound) -> CdpSession {
+        let mut session = ready_session(cdp, out);
+        session.ready_probe = None;
         session
     }
 

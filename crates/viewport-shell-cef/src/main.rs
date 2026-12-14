@@ -21,7 +21,6 @@
 // returns a code. Everything below that line runs in the browser process only.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +30,8 @@ use cef::{args::Args, rc::*, *};
 use serde_json::{json, Value};
 
 use viewport_shell_bridge::{
-    extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir,
+    env_flag, extra_args_env, init_tracing, DocumentGuard, EventQueue, Line, Options, PrivateDir,
+    DEFAULT_QUEUE_BYTES,
 };
 
 /// The compositor, for the DevTools observer to hand messages to.
@@ -47,7 +47,15 @@ static OUT: OnceLock<viewport_shell_bridge::Sender> = OnceLock::new();
 /// against a page that does not exist is dropped on the floor. A ceiling is
 /// what keeps that from being a second copy of everything the desktop does
 /// when the page never arrives at all.
-static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+///
+/// The ceiling is the shared one (`viewport_shell_bridge::EventQueue`): a
+/// message count *and* a byte budget, because a `view.layout` is a few hundred
+/// bytes while `session.restore` is as large as the shell's own state — 512 of
+/// one is a few hundred kilobytes and 512 of the other is gigabytes. It also
+/// counts what it had to shed, which is reported when the page finally takes
+/// what is left: a queue that drops silently is a desktop that silently loses
+/// events.
+static QUEUE: Mutex<EventQueue> = Mutex::new(EventQueue::new(QUEUE_LIMIT));
 
 /// The document the bridge speaks to: which frame and context may talk, and
 /// whether queued events may be evaluated into it yet.
@@ -84,11 +92,26 @@ static PENDING_RELOAD: AtomicBool = AtomicBool::new(false);
 /// applies to messages in flight too.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of event JSON in those tasks, for the same reason as the count.
+///
+/// A count of 512 is a memory bound only if the messages are small:
+/// `session.restore` carries the shell's whole state, and one of those costs
+/// more than every `view.layout` in flight put together.
+static IN_FLIGHT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// Whether a dropped `Deliver` task has been logged already.
 static TASK_DROP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a refused page-to-compositor message has already been logged.
 static DROP_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a compositor event refused before the page could take it has
+/// already been logged.
+///
+/// Kept apart from [`DROP_WARNED`], which reports the opposite direction of
+/// loss: a page's own chatter must not silence the warning that the desktop's
+/// events are being thrown away.
+static EVENT_DROP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// How many events may wait for a page that never arrives.
 const QUEUE_LIMIT: usize = 512;
@@ -223,12 +246,16 @@ fn main() -> Result<()> {
     //   --enable-logging=stderr   or Chromium logs to a file nobody looks in,
     //                             and a CHECK failure reads as SIGTRAP and
     //                             nothing else.
+    //
+    // `VIEWPORT_CHROMIUM_GPU_PROCESS=1` asks for the separate GPU process
+    // instead, which the chromium backend documents; `=0` means the switch is
+    // off, the same as everywhere else in this environment.
     let mut extra = vec![
         "--ozone-platform=wayland",
         "--no-sandbox",
         "--enable-logging=stderr",
     ];
-    if std::env::var_os("VIEWPORT_CHROMIUM_GPU_PROCESS").is_none() {
+    if !env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS") {
         extra.push("--in-process-gpu");
     }
     extra.extend(requested.iter().map(String::as_str));
@@ -390,7 +417,11 @@ wrap_browser_process_handler! {
             // The window gets the same treatment in `on_window_created`: the
             // browser view painting nothing only reveals whatever the Views
             // window paints, which is opaque as well.
-            let behind = std::env::var_os("VIEWPORT_SHELL_TRANSPARENT").is_some();
+            //
+            // `0` means off, which is how the compositor spells its own
+            // switches: read by presence, `VIEWPORT_SHELL_TRANSPARENT=0` asked
+            // for an opaque shell and got a transparent one.
+            let behind = env_flag("VIEWPORT_SHELL_TRANSPARENT");
             let settings = BrowserSettings {
                 background_color: if behind { 0 } else { BrowserSettings::default().background_color },
                 ..Default::default()
@@ -445,8 +476,8 @@ wrap_window_delegate! {
             // Views window — and any one of them left opaque is a wallpaper
             // nobody can see. The document is the shell's own CSS, the browser
             // view is `BrowserSettings::background_color` above, and this is
-            // the third.
-            if std::env::var_os("VIEWPORT_SHELL_TRANSPARENT").is_some() {
+            // the third. `0` means off, as in `on_context_initialized`.
+            if env_flag("VIEWPORT_SHELL_TRANSPARENT") {
                 child.set_background_color(0);
                 window.set_background_color(0);
             }
@@ -715,10 +746,18 @@ fn next_id() -> i64 {
 /// Post one event to CEF's UI thread, bounded like the queue it feeds.
 ///
 /// `enqueue` only runs once a `Deliver` task is on the UI thread; CEF's task
-/// queue is unbounded, so the ceiling has to be here, before `post_task`.
+/// queue is unbounded, so the ceiling has to be here, before `post_task` — on
+/// both the count and the bytes, because a queue of 512 references to whole
+/// documents costs what the documents cost.
 fn post_deliver(json: String) {
-    if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= QUEUE_LIMIT {
+    let size = json.len();
+    let in_flight = IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    let bytes = IN_FLIGHT_BYTES
+        .fetch_add(size, Ordering::AcqRel)
+        .saturating_add(size);
+    if in_flight >= QUEUE_LIMIT || bytes > DEFAULT_QUEUE_BYTES {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        IN_FLIGHT_BYTES.fetch_sub(size, Ordering::AcqRel);
         if !TASK_DROP_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!("the shell's incoming task queue is full; dropping a message");
         }
@@ -727,6 +766,7 @@ fn post_deliver(json: String) {
     let mut task = Deliver::new(json);
     if post_task(ThreadId::UI, Some(&mut task)) == 0 {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        IN_FLIGHT_BYTES.fetch_sub(size, Ordering::AcqRel);
         if !TASK_DROP_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!("CEF refused the shell's incoming task queue; dropping a message");
         }
@@ -734,13 +774,72 @@ fn post_deliver(json: String) {
 }
 
 /// Park an event until the page can take it, bounded like the gtk shell's
-/// queue: past the limit, the oldest goes.
+/// queue: past the message count or the byte budget, the oldest goes.
 fn enqueue(json: String) {
     if let Ok(mut queue) = QUEUE.lock() {
-        if queue.len() >= QUEUE_LIMIT {
-            queue.pop_front();
+        queue.push(json);
+    }
+}
+
+/// Take everything the queue holds, reporting what its bound had to shed while
+/// the page was not there to take it.
+///
+/// The count is spoken once, when the page can finally receive something: a
+/// desktop behind a document that never loads sheds hundreds of a second, and
+/// every line would be the same line.
+fn take_queued() -> Vec<String> {
+    let Ok(mut queue) = QUEUE.lock() else {
+        return Vec::new();
+    };
+    let waiting: Vec<String> = queue.drain().collect();
+    let dropped = queue.take_dropped();
+    if dropped > 0 {
+        tracing::warn!(
+            "the page loaded after {dropped} queued compositor event(s) had been dropped"
+        );
+    }
+    waiting
+}
+
+/// Throw the queue away, counting what it held and what it had already shed.
+///
+/// The last moment either is accounted for: a shell that left the allowed
+/// origin has no later drain to report them from.
+fn discard_queued() -> usize {
+    QUEUE
+        .lock()
+        .map(|mut queue| {
+            let discarded = queue.len().saturating_add(queue.take_dropped());
+            queue.clear();
+            discarded
+        })
+        .unwrap_or(0)
+}
+
+/// Hand the queue to the page, or throw it away.
+///
+/// Called at both moments the gate's answer is settled: the document's load
+/// event, and a `Page.getFrameTree` reply that beat it. `present` is whether
+/// there is a browser to evaluate into — both observer callbacks can fire
+/// before `BROWSER` is set — and `ready`/`url_known` are the gate's answers,
+/// read under one lock and released here.
+fn settle_queue(browser: Option<&mut Browser>, present: bool, ready: bool, url_known: bool) {
+    if present && ready {
+        let waiting = take_queued();
+        if let Some(browser) = browser {
+            for json in waiting {
+                evaluate(browser, &viewport_ipc::js::dispatch(&json));
+            }
         }
-        queue.push_back(json);
+    } else if url_known {
+        // The URL is known and the gate is shut: the shell left the allowed
+        // origin, so the queue goes — the chromium backend's drop branch.
+        let discarded = discard_queued();
+        if discarded > 0 {
+            tracing::warn!(
+                "dropping {discarded} queued compositor event(s): the shell left the allowed origin"
+            );
+        }
     }
 }
 
@@ -846,34 +945,7 @@ wrap_dev_tools_message_observer! {
                 // `install_bridge` no longer drains at all, so without this
                 // every event sent across a reload stayed in the queue for
                 // ever.
-                if present && ready {
-                    let waiting: Vec<String> = QUEUE
-                        .lock()
-                        .map(|mut queue| queue.drain(..).collect())
-                        .unwrap_or_default();
-                    if let Some(browser) = browser {
-                        for json in waiting {
-                            evaluate(browser, &viewport_ipc::js::dispatch(&json));
-                        }
-                    }
-                } else if url_known {
-                    // The URL is known and the gate is shut: the shell left
-                    // the allowed origin, so the queue goes — the chromium
-                    // backend's drop branch.
-                    let dropped = QUEUE
-                        .lock()
-                        .map(|mut queue| {
-                            let dropped = queue.len();
-                            queue.clear();
-                            dropped
-                        })
-                        .unwrap_or(0);
-                    if dropped > 0 {
-                        tracing::warn!(
-                            "dropping queued compositor events: the shell left the allowed origin"
-                        );
-                    }
-                }
+                settle_queue(browser, present, ready, url_known);
                 return;
             }
             if method.as_deref() != Some("Runtime.bindingCalled") {
@@ -988,31 +1060,7 @@ wrap_dev_tools_message_observer! {
             // If `Page.loadEventFired` beat `Page.getFrameTree`, the gate opens
             // right here; drain queued events now so later Deliver tasks cannot
             // overtake them (matching Chromium's `sync_ready_and_drain`).
-            if present && ready {
-                let waiting: Vec<String> = QUEUE
-                    .lock()
-                    .map(|mut queue| queue.drain(..).collect())
-                    .unwrap_or_default();
-                if let Some(browser) = browser {
-                    for json in waiting {
-                        evaluate(browser, &viewport_ipc::js::dispatch(&json));
-                    }
-                }
-            } else if url_known {
-                let dropped = QUEUE
-                    .lock()
-                    .map(|mut queue| {
-                        let dropped = queue.len();
-                        queue.clear();
-                        dropped
-                    })
-                    .unwrap_or(0);
-                if dropped > 0 {
-                    tracing::warn!(
-                        "dropping queued compositor events: the shell left the allowed origin"
-                    );
-                }
-            }
+            settle_queue(browser, present, ready, url_known);
         }
     }
 }
@@ -1026,6 +1074,7 @@ wrap_task! {
         /// On the UI thread, where the browser may be touched.
         fn execute(&self) {
             IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            IN_FLIGHT_BYTES.fetch_sub(self.json.len(), Ordering::AcqRel);
             BROWSER.with(|slot| {
                 let slot = slot.borrow();
                 let Some(browser) = slot.as_ref() else {
@@ -1061,11 +1110,27 @@ wrap_task! {
                     }));
                     return;
                 }
-                let ready = DOCUMENT.lock().map(|doc| doc.gate.ready()).unwrap_or(false);
+                let (ready, allowed) = DOCUMENT
+                    .lock()
+                    .map(|doc| (doc.gate.ready(), doc.guard.events_allowed()))
+                    .unwrap_or((false, false));
                 if ready {
                     evaluate(browser, &viewport_ipc::js::dispatch(&self.json));
-                } else {
+                } else if allowed {
                     enqueue(self.json.clone());
+                } else {
+                    // The document navigated away from an origin the bridge
+                    // may speak to. Queuing the desktop's events for it is
+                    // what accumulated them behind a remote page: nothing is
+                    // going to drain them into *this* document, and the page
+                    // that replaces it will never see them.
+                    if !EVENT_DROP_WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            "dropping a compositor event: the shell left the allowed origin; \
+                             set {}=1 to allow a remote shell",
+                            viewport_ipc::js::ALLOW_REMOTE_SHELL_ENV
+                        );
+                    }
                 }
             });
         }
