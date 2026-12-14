@@ -76,6 +76,11 @@ jobs:
   shell:
     name: Shell logic
     runs-on: ubuntu-latest
+    # Bounded, like every job below: without this a hung step burns the
+    # runner to the 360-minute GitHub default with nothing saying which
+    # step hung. The shell suites are node-only and finish in well under
+    # a minute; 15 is headroom, not an expectation.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -135,6 +140,12 @@ jobs:
   rust:
     name: Rust rewrite
     runs-on: ubuntu-latest
+    # See `shell`: bounded so a hung build or test fails as this job
+    # instead of at the 360-minute default. 60 covers the fmt/clippy/test
+    # step, the Wayland integration step (each suite inside it is also
+    # wrapped in a per-suite `timeout` by scripts/integration.sh) and the
+    # packaged build, with room for a cold cache.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -245,6 +256,8 @@ jobs:
   excluded-crates:
     name: Excluded crates
     runs-on: ubuntu-latest
+    # See `shell`. 45 covers the two cargo-deny steps plus the CEF build.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -386,6 +399,9 @@ jobs:
   asan:
     name: Rust under ASan
     runs-on: ubuntu-latest
+    # See `shell`. 60 covers the -Zbuild-std recompile of std that is most
+    # of this job's wall clock.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

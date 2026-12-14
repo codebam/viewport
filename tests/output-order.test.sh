@@ -41,7 +41,9 @@ trap cleanup EXIT
 
 unset WAYLAND_DISPLAY
 unset DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$WORK/runtime"
+chmod 700 "$WORK/runtime"
+export XDG_RUNTIME_DIR="$WORK/runtime"
 export WLR_BACKENDS=headless
 export WLR_RENDERER=${VP_RENDERER:-vulkan}
 

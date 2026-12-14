@@ -107,18 +107,51 @@ case "${CI:-}" in
 ""|0|false) ;;
 *) export VIEWPORT_STRICT_TESTS=1 ;;
 esac
+# The one definition of strict, mirroring tests/view-ipc.test.sh so every
+# suite this script and any suite run standalone agree: an explicit
+# VIEWPORT_STRICT_TESTS, or CI itself, makes a missing dependency a failure.
+strict_tests() {
+	case "${VIEWPORT_STRICT_TESTS:-}" in
+	""|0|false) ;;
+	*) return 0 ;;
+	esac
+	case "${CI:-}" in
+	""|0|false) return 1 ;;
+	*) return 0 ;;
+	esac
+}
 run() {
 	local name=$1
 	shift
 	echo "=== $name"
 	local status=0
-	"$@" || status=$?
+	# Bound every suite: a hung compositor or client must fail as this
+	# suite (GNU timeout exits 124, which reads as FAIL below) with its
+	# name attached, not burn the job-level timeout-minutes unattributed.
+	# Override with VIEWPORT_TEST_TIMEOUT, a GNU timeout duration (120s,
+	# 5m, ...). No timeout binary, no wrapping — the suite still runs.
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 10s "${VIEWPORT_TEST_TIMEOUT:-120s}" "$@" || status=$?
+	else
+		"$@" || status=$?
+	fi
 	# 77 is the automake convention a test uses to say it could not run at
-	# all, which is not the same as a failure and must not read as one.
+	# all. Outside strict mode that is a skip; under VIEWPORT_STRICT_TESTS
+	# or CI it is a failure — a green run over suites that never ran is the
+	# thing strict mode exists to prevent. The one exemption is a deliberate
+	# opt-out already in effect, VIEWPORT_RULE_TEST_SKIP_SHELL:
+	# window-rule-blur skips under it because a hosted runner cannot run the
+	# real shell at all, which is a known environment limit rather than a
+	# missing package this shell could simply install.
 	if [ "$status" -eq 0 ]; then
 		echo "=== $name: pass"
 	elif [ "$status" -eq 77 ]; then
-		echo "=== $name: skipped"
+		if strict_tests && [ -z "${VIEWPORT_RULE_TEST_SKIP_SHELL:-}" ]; then
+			echo "=== $name: FAIL (skipped under VIEWPORT_STRICT_TESTS/CI — a dependency this run required was missing)" >&2
+			failed=1
+		else
+			echo "=== $name: skipped"
+		fi
 	else
 		echo "=== $name: FAIL" >&2
 		failed=1
@@ -153,22 +186,40 @@ run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 # The screencast frontend is Rust — it speaks D-Bus rather than Wayland, so it
 # is a cargo example beside the compositor's own crate rather than one more
 # client compiled by hand up there. Skipped rather than failed where there is
+# no toolchain: this suite also runs against a binary built by nix on a machine
+# that has no cargo at all. A build that runs and fails is different, and is
+# reported as a failure rather than falling through to the skip — swallowing
+# it with `|| true` turned a broken example into a green run over a suite
+# that never ran, which is the same hole strict mode below exists to close.
 strict_skip() {
 	local name=$1 reason=$2
-	if [ "${VIEWPORT_STRICT_TESTS:-0}" = "1" ]; then
-		echo "=== $name: FAIL ($reason under VIEWPORT_STRICT_TESTS=1)" >&2
+	if strict_tests; then
+		echo "=== $name: FAIL ($reason under VIEWPORT_STRICT_TESTS/CI)" >&2
 		failed=1
 	else
 		echo "=== $name: skipped, $reason"
 	fi
 }
 
-# no toolchain: this suite also runs against a binary built by nix on a machine
-# that has no cargo at all.
+# Build a cargo example the suites below drive. Returns non-zero (and records
+# the failure under the suite's name) when cargo ran and the build failed, so
+# the caller can skip the suite without hiding why; a machine with no cargo
+# at all is not an error, it is the documented skip case strict_skip owns.
+# The example binary keeps its usual path either way.
+build_example() {
+	local name=$1 example=$2
+	local dest=$3
+	[ -x "$dest" ] && return 0
+	command -v cargo >/dev/null || return 0
+	if ! (cd "$root" && cargo build -p viewport --example "$example"); then
+		echo "=== $name: FAIL (cargo build --example $example failed)" >&2
+		failed=1
+		return 1
+	fi
+}
+
 frontend="$root/target/debug/examples/portal-frontend"
-if [ ! -x "$frontend" ] && command -v cargo >/dev/null; then
-	(cd "$root" && cargo build -p viewport --example portal-frontend) || true
-fi
+build_example screencast-restore portal-frontend "$frontend" || true
 if [ -x "$frontend" ]; then
 	run screencast-restore "$root/tests/screencast-restore.test.sh" \
 		"$VIEWPORT" "$frontend" "$work/paint-client"
@@ -179,9 +230,7 @@ fi
 # speaks D-Bus rather than Wayland. Same skip, for a run against a binary built
 # by nix on a machine with no cargo.
 tray_item="$root/target/debug/examples/tray-item"
-if [ ! -x "$tray_item" ] && command -v cargo >/dev/null; then
-	(cd "$root" && cargo build -p viewport --example tray-item) || true
-fi
+build_example tray tray-item "$tray_item" || true
 if [ -x "$tray_item" ]; then
 	run tray "$root/tests/tray.test.sh" "$VIEWPORT" "$tray_item"
 else
@@ -190,9 +239,7 @@ fi
 
 # The media player is a cargo example for the same reason again.
 mpris_player="$root/target/debug/examples/mpris-player"
-if [ ! -x "$mpris_player" ] && command -v cargo >/dev/null; then
-	(cd "$root" && cargo build -p viewport --example mpris-player) || true
-fi
+build_example mpris mpris-player "$mpris_player" || true
 if [ -x "$mpris_player" ]; then
 	run mpris "$root/tests/mpris.test.sh" "$VIEWPORT" "$mpris_player"
 else
@@ -207,9 +254,7 @@ run appearance "$root/tests/appearance.test.sh" "$VIEWPORT"
 # D-Bus rather than Wayland. Without it the interface checks still run and the
 # two deadline checks — which need a connection that stays open — are skipped.
 inhibit_holder="$root/target/debug/examples/inhibit-holder"
-if [ ! -x "$inhibit_holder" ] && command -v cargo >/dev/null; then
-	(cd "$root" && cargo build -p viewport --example inhibit-holder) || true
-fi
+build_example inhibit inhibit-holder "$inhibit_holder" || true
 run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
 
 # Needs wl-copy and wl-paste, and skips (77) without them.
@@ -231,9 +276,7 @@ run bench-shell-parse "$root/tests/bench-shell-parse.test.sh"
 # Notify calls on one connection so the second is allowed to replace the first;
 # two gdbus processes intentionally have different notification ownership.
 notification_sender="$root/target/debug/examples/notification-sender"
-if [ ! -x "$notification_sender" ] && command -v cargo >/dev/null; then
-	(cd "$root" && cargo build -p viewport --example notification-sender) || true
-fi
+build_example notification-centre notification-sender "$notification_sender" || true
 if [ -x "$notification_sender" ]; then
 	run notification-centre "$root/tests/notification-centre.test.sh" \
 		"$VIEWPORT" "$notification_sender"

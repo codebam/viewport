@@ -49,9 +49,35 @@ done
 viewport=$(realpath "$viewport")
 sender=$(realpath "$sender")
 
-if ! command -v dbus-run-session >/dev/null; then
-	echo "SKIP: no dbus-run-session to hold the private bus"
+
+strict_tests() {
+	case "${VIEWPORT_STRICT_TESTS:-}" in
+	""|0|false) ;;
+	*) return 0 ;;
+	esac
+	case "${CI:-}" in
+	""|0|false) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# A dependency this suite cannot run without. Outside strict mode that is
+# the automake skip (77) a machine without the package has always had;
+# under VIEWPORT_STRICT_TESTS or CI it is a failure, because a green run
+# over a suite that never ran is exactly what strict mode exists to
+# prevent. Mirrors tests/view-ipc.test.sh, the one suite that already
+# enforced this. VIEWPORT_STRICT_TESTS=0 forces the old skip under CI.
+skip_or_fail() {
+	if strict_tests; then
+		echo "FAIL: $1" >&2
+		exit 1
+	fi
+	echo "SKIP: $1"
 	exit 77
+}
+
+if ! command -v dbus-run-session >/dev/null; then
+	skip_or_fail "no dbus-run-session to hold the private bus"
 fi
 bus_config=$(cd "$(dirname "$0")" && pwd)/private-session.conf
 if [ ! -f "$bus_config" ]; then
@@ -59,8 +85,7 @@ if [ ! -f "$bus_config" ]; then
 	exit 2
 fi
 if ! command -v gdbus >/dev/null; then
-	echo "SKIP: no gdbus to send the notification with"
-	exit 77
+	skip_or_fail "no gdbus to send the notification with"
 fi
 # gdbus sends both Notify and CloseNotification (see the stranger-refusal
 # check); the sender example sends and closes on one connection.

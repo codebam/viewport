@@ -46,7 +46,9 @@ trap cleanup EXIT INT TERM
 printf '{ "layout": "tiling" }\n' >"$workdir/config.json"
 
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$workdir/runtime"
+chmod 700 "$workdir/runtime"
+export XDG_RUNTIME_DIR="$workdir/runtime"
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 
 "$viewport" --headless --config "$workdir/config.json" \

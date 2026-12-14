@@ -24,14 +24,42 @@ if [ ! -x "$viewport" ]; then
 	exit 2
 fi
 
-if ! pkg-config --exists x11; then
-	echo "SKIP: no libX11 to build the X client against"
+
+strict_tests() {
+	case "${VIEWPORT_STRICT_TESTS:-}" in
+	""|0|false) ;;
+	*) return 0 ;;
+	esac
+	case "${CI:-}" in
+	""|0|false) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# A dependency this suite cannot run without. Outside strict mode that is
+# the automake skip (77) a machine without the package has always had;
+# under VIEWPORT_STRICT_TESTS or CI it is a failure, because a green run
+# over a suite that never ran is exactly what strict mode exists to
+# prevent. Mirrors tests/view-ipc.test.sh, the one suite that already
+# enforced this. VIEWPORT_STRICT_TESTS=0 forces the old skip under CI.
+# Capability probes further down (an X server without an extension, a bus
+# with no portal frontend) stay plain 77s: they describe the machine, not
+# a package this shell is missing.
+skip_or_fail() {
+	if strict_tests; then
+		echo "FAIL: $1" >&2
+		exit 1
+	fi
+	echo "SKIP: $1"
 	exit 77
+}
+
+if ! pkg-config --exists x11; then
+	skip_or_fail "no libX11 to build the X client against"
 fi
 
 if ! command -v Xwayland >/dev/null 2>&1; then
-	echo "SKIP: no Xwayland for the compositor to spawn"
-	exit 77
+	skip_or_fail "no Xwayland for the compositor to spawn"
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)

@@ -43,7 +43,9 @@ cleanup() {
 trap cleanup EXIT
 
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$WORK/runtime"
+chmod 700 "$WORK/runtime"
+export XDG_RUNTIME_DIR="$WORK/runtime"
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 
 # Keep this run independent of a developer's idle.lock_command. The last

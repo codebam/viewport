@@ -22,10 +22,35 @@ if [ ! -x "$viewport" ]; then
 fi
 viewport=$(realpath "$viewport")
 
+strict_tests() {
+	case "${VIEWPORT_STRICT_TESTS:-}" in
+	""|0|false) ;;
+	*) return 0 ;;
+	esac
+	case "${CI:-}" in
+	""|0|false) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# A dependency this suite cannot run without. Outside strict mode that is
+# the automake skip (77) a machine without the package has always had;
+# under VIEWPORT_STRICT_TESTS or CI it is a failure, because a green run
+# over a suite that never ran is exactly what strict mode exists to
+# prevent. Mirrors tests/view-ipc.test.sh, the one suite that already
+# enforced this. VIEWPORT_STRICT_TESTS=0 forces the old skip under CI.
+skip_or_fail() {
+	if strict_tests; then
+		echo "FAIL: $1" >&2
+		exit 1
+	fi
+	echo "SKIP: $1"
+	exit 77
+}
+
 for tool in wl-copy wl-paste; do
 	if ! command -v "$tool" >/dev/null; then
-		echo "SKIP: no $tool to offer a selection with"
-		exit 77
+		skip_or_fail "no $tool to offer a selection with"
 	fi
 done
 

@@ -50,7 +50,9 @@ trap cleanup EXIT
 # renderer is left alone — pixman has no DRM fd, and the web engine needs one
 # to share buffers, so forcing it here stops the compositor before it starts.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$WORK/runtime"
+chmod 700 "$WORK/runtime"
+export XDG_RUNTIME_DIR="$WORK/runtime"
 
 # The placement trace is debug-level, and the wait below needs it: without a
 # line to watch there is no telling the fallback tiler has done its work.

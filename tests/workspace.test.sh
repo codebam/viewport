@@ -34,7 +34,9 @@ trap cleanup EXIT
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the one the developer is sitting in.
 unset WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$WORK/runtime"
+chmod 700 "$WORK/runtime"
+export XDG_RUNTIME_DIR="$WORK/runtime"
 
 # The control socket treats a same-UID process as untrusted unless it is the
 # shell this compositor started or the compositor binary itself. This test
