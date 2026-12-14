@@ -1464,6 +1464,15 @@ pub struct ViewportState {
     /// so reverting an unconfirmed change does not leave a previously untouched
     /// monitor marked as touched.
     pub output_revert_prior_touched: Option<std::collections::HashSet<String>>,
+    /// Mirror topology captured alongside [`Self::output_revert`].
+    ///
+    /// `heads()` (and so the snapshot) never names a mirror sink — a sink has
+    /// no rectangle of its own and is not a head — so nothing else records
+    /// which sinks were mirroring what when the change was armed. Without
+    /// this an unconfirmed mirror change cannot be undone: detaching the
+    /// sink maps it back as an ordinary output and nothing ever puts it
+    /// back behind its source. Set and cleared with `output_revert`.
+    pub output_revert_mirrors: Option<std::collections::HashMap<String, String>>,
     /// One-shot deadline timer for reverting unconfirmed output changes.
     pub output_revert_timer: crate::timer::DeadlineTimer<Self>,
     /// One-shot deadline timer for the lock delay's black phase.
@@ -2280,6 +2289,7 @@ impl ViewportState {
             output_config_replay: false,
             output_revert: None,
             output_revert_prior_touched: None,
+            output_revert_mirrors: None,
             output_revert_timer: crate::timer::DeadlineTimer::new(
                 "output revert",
                 Self::output_revert_tick,
@@ -3766,6 +3776,13 @@ impl ViewportState {
                 .map(|head| head.as_change())
                 .collect();
             self.output_revert_prior_touched = Some(self.output_settings_touched.clone());
+            // The heads above never name a mirror sink (`heads()` filters
+            // them out: a sink is not a head), so the topology has to be
+            // snapshotted alongside them or an unconfirmed mirror change
+            // cannot be undone — `apply_output_configuration` never touches
+            // `output_mirrors`, and the tick below restores what is recorded
+            // here.
+            self.output_revert_mirrors = Some(self.output_mirrors.clone());
             self.output_revert = Some(before);
         }
 
@@ -3800,6 +3817,36 @@ impl ViewportState {
         if !self.apply_output_configuration(&before, false) {
             tracing::error!("could not put the monitors back; leaving them as they are");
         }
+        // The heads just restored never name a mirror sink, so the topology
+        // snapshotted by `arm_output_revert` is put back here: sinks that
+        // were mirroring when the change went unconfirmed go back behind
+        // their source, and sinks created by the unconfirmed change are
+        // detached (which maps them back as ordinary heads). `configure_mirror`
+        // refuses a sink whose mode/scale no longer matches its source, and
+        // one that is gone — a removal leaves no sink to restore, and a mode
+        // refused by the CRTC above can leave a pair unmirrorable — so each
+        // entry is best-effort and logged rather than fatal: the desk is
+        // already back where it was for every non-mirror head.
+        if let Some(want) = self.output_revert_mirrors.take() {
+            let sinks: Vec<String> = self
+                .physical_outputs()
+                .into_iter()
+                .map(|output| output.name())
+                .filter(|name| {
+                    self.output_mirrors.get(name) != want.get(name)
+                        || !self.output_mirrors.contains_key(name) != !want.contains_key(name)
+                })
+                .collect();
+            for name in sinks {
+                let Some(sink) = self.any_output_by_name(&name) else {
+                    continue;
+                };
+                let source = want.get(&name).map(String::as_str);
+                if let Err(e) = self.configure_mirror(&sink, source) {
+                    tracing::warn!("revert: could not restore mirror topology for {name}: {e}");
+                }
+            }
+        }
         self.advertise_outputs();
         self.notify_output_layout();
         self.needs_render = true;
@@ -3812,6 +3859,7 @@ impl ViewportState {
     /// ways for the two to disagree.
     pub fn confirm_output_revert(&mut self) {
         self.output_revert_prior_touched = None;
+        self.output_revert_mirrors = None;
         if let Some(confirmed) = self.output_revert.take() {
             for change in confirmed {
                 if self.output_settings_touched.contains(&change.name) {
@@ -3905,6 +3953,87 @@ impl ViewportState {
     /// Run before [`Self::apply_output_config`], so a file that names a
     /// position still has the last word.
     pub fn restore_output_layout(&mut self) {
+        // Heads whose remembered entry was rejected whole-layout (below) are
+        // dropped from the memory at the end of the check, so the desk is
+        // not stuck refusing every later restore for a stale entry nobody
+        // can repair from inside the compositor.
+        let mut rejected: Vec<String> = Vec::new();
+        // The whole remembered layout is judged before anything is replayed:
+        // replaying head by head through `output.configure` applies each
+        // entry on its own terms, so one stale entry (a coordinate or a
+        // scale that deserialized unchecked from settings/config) left a
+        // half-restored desk while its siblings moved. The rectangles the
+        // outputs are already in, and the ones the memory would put them in,
+        // are bounded together here — a head whose remembered rectangle is
+        // the one it already has needs no replay, and a head with no entry
+        // yet is recorded where it landed, as before.
+        {
+            use crate::output_management::{
+                layout_extent, layout_extent_ok, layout_rect_ok, logical_size, output_scale_ok,
+            };
+            let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+            let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut bad = false;
+            for output in &outputs {
+                let name = output.name();
+                let Some(want) = self.output_memory.get(&name) else {
+                    continue;
+                };
+                // A mode the display does not advertise is filtered out below
+                // and the head keeps its current one, so the rectangle that
+                // would be validated is the one at the mode it would
+                // actually be driven at.
+                let mode_size = want
+                    .mode
+                    .filter(|mode| {
+                        output.modes().into_iter().any(|candidate| {
+                            candidate.size == mode.size && candidate.refresh == mode.refresh
+                        })
+                    })
+                    .or_else(|| output.current_mode())
+                    .map(|mode| mode.size);
+                let size =
+                    mode_size.and_then(|size| logical_size(size, want.transform, want.scale));
+                let (x, y) = (want.x, want.y);
+                match size {
+                    Some(size)
+                        if output_scale_ok(want.scale) && layout_rect_ok(x, y, size.w, size.h) =>
+                    {
+                        rects.push((x, y, size.w, size.h));
+                    }
+                    _ => {
+                        tracing::warn!(
+                            "{name}: remembered {},{} at scale {} is outside the accepted layout; skipping the restore",
+                            want.x,
+                            want.y,
+                            want.scale
+                        );
+                        bad = true;
+                        rejected.push(name.clone());
+                    }
+                }
+            }
+            if bad {
+                // Nothing replayed; the rejected entries are dropped so the
+                // beside-heads are not held hostage forever and the next
+                // restore (after the next deliberate arrangement rewrites
+                // the memory) proceeds for the heads that are sound.
+                for name in &rejected {
+                    self.output_memory.remove(name);
+                }
+                return;
+            }
+            if let Some(extent) = layout_extent(rects) {
+                if !layout_extent_ok(extent) {
+                    tracing::warn!(
+                        "the remembered layout spans {}x{}, larger than one frame; skipping the restore",
+                        extent.0,
+                        extent.1
+                    );
+                    return;
+                }
+            }
+        }
         let was_replay = std::mem::replace(&mut self.output_config_replay, true);
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in outputs {
@@ -4766,16 +4895,19 @@ impl ViewportState {
             .map(|output| {
                 let scene = self.mirror_source(&output);
                 let geometry = self.space.output_geometry(&scene).unwrap_or_else(|| {
+                    // Ceiling, as `logical_size` computes it and as
+                    // `Space::output_geometry` will place this head when it
+                    // is mapped: at a fractional scale the rounded size
+                    // disagrees with the rectangle the layout ends up using
+                    // by a pixel (1920 at 1.75 is 1098 logical, not 1097).
                     let size = output
                         .current_mode()
-                        .map(|mode| output.current_transform().transform_size(mode.size))
-                        .map(|size| {
-                            let scale = output.current_scale().fractional_scale();
-                            (
-                                (f64::from(size.w) / scale).round() as i32,
-                                (f64::from(size.h) / scale).round() as i32,
+                        .and_then(|mode| {
+                            crate::output_management::logical_size(
+                                mode.size,
+                                output.current_transform(),
+                                output.current_scale().fractional_scale(),
                             )
-                                .into()
                         })
                         .unwrap_or_default();
                     Rectangle::new(Point::default(), size)
@@ -6920,5 +7052,185 @@ mod tests {
                 "{file}: no shell_frames reset found; has the reset moved?"
             );
         }
+    }
+
+    /// An unconfirmed mirror change has to be undoable. `heads()` never
+    /// names a sink, so arming the revert snapshots the topology beside the
+    /// heads, and the tick puts it back through `configure_mirror` — tested
+    /// end to end on a headless pair: mirror the sink, arm, detach, let the
+    /// deadline run, and the sink is behind its source again.
+    #[test]
+    fn an_unconfirmed_mirror_change_is_undone_by_the_revert() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let source = crate::headless::add(&mut state).expect("source output");
+        let sink = crate::headless::add(&mut state).expect("sink output");
+        let sink_output = state.any_output_by_name(&sink).expect("sink output");
+
+        // The change going unconfirmed: the sink starts out an ordinary
+        // head, the panel mirrors it, nobody confirms, the twelve seconds
+        // run out.
+        state.arm_output_revert();
+        assert_eq!(
+            state.output_revert_mirrors,
+            Some(std::collections::HashMap::new()),
+            "arming snapshots the topology (no mirrors yet) beside the heads"
+        );
+        state
+            .configure_mirror(&sink_output, Some(&source))
+            .expect("two identical virtual heads mirror");
+        assert_eq!(state.output_mirrors.get(&sink), Some(&source));
+        assert!(state.space.output_geometry(&sink_output).is_none());
+
+        state.output_revert_tick();
+
+        assert!(
+            state.output_mirrors.is_empty(),
+            "the snapshot had no sink, so the tick detaches the unconfirmed mirror"
+        );
+        assert!(
+            state.space.output_geometry(&sink_output).is_some(),
+            "detaching maps the sink back as an ordinary head"
+        );
+        assert!(state.output_revert.is_none() && state.output_revert_mirrors.is_none());
+
+        // And the other direction: mirrored when armed, detached while
+        // unconfirmed, mirrored again when the deadline runs.
+        state
+            .configure_mirror(&sink_output, Some(&source))
+            .expect("mirror again for the second half");
+        state.arm_output_revert();
+        state
+            .configure_mirror(&sink_output, None)
+            .expect("detach while unconfirmed");
+        assert!(state.output_mirrors.is_empty());
+        state.output_revert_tick();
+        assert_eq!(
+            state.output_mirrors.get(&sink),
+            Some(&source),
+            "a sink that was mirroring when the revert was armed goes back behind its source"
+        );
+        assert!(state.space.output_geometry(&sink_output).is_none());
+    }
+
+    /// A head that is not in `Space` (disabled, or a sink whose source is
+    /// dark) is sized by the fallback in `output_infos`. That fallback has
+    /// to ceiling, as `logical_size` and `Space::output_geometry` do: at
+    /// 1.75, 1920 physical pixels are 1097.14… logical and the layout is
+    /// given 1098, so a rounded 1097 reported a head 1px smaller than the
+    /// rectangle it would be placed at.
+    #[test]
+    fn a_disabled_heads_reported_size_matches_the_layouts_ceiling() {
+        use smithay::output::{Mode, Scale};
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("a virtual head");
+        let output = state.any_output_by_name(&name).expect("the head");
+        output.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 60_000,
+            }),
+            Some(smithay::utils::Transform::Normal),
+            Some(Scale::Fractional(1.75)),
+            None,
+        );
+        // Off: unmapped, so the size comes from the fallback.
+        state.set_output_enabled(&output, false);
+        assert!(state.space.output_geometry(&output).is_none());
+
+        let info = state
+            .output_infos(None)
+            .into_iter()
+            .find(|info| info.name == name)
+            .expect("the disabled head is still reported");
+        assert_eq!(
+            (info.width, info.height),
+            (1098, 618),
+            "the fallback must ceiling like Space does (1920/1.75 \
+             rounds to 1097, ceilings to 1098)"
+        );
+    }
+
+    /// The remembered layout is validated whole before any head is replayed:
+    /// one stale entry (an unchecked coordinate or scale from settings) used
+    /// to leave the desk half-restored while its siblings moved. The check
+    /// refuses the whole restore, drops the rejected entries, and leaves
+    /// every head where it was.
+    #[test]
+    fn a_bad_remembered_entry_blocks_the_whole_restore_until_dropped() {
+        use crate::output_management::MAX_LAYOUT_COORD;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let first = crate::headless::add(&mut state).expect("first head");
+        let second = crate::headless::add(&mut state).expect("second head");
+        let second_output = state.any_output_by_name(&second).expect("second head");
+        assert_eq!(
+            state.space.output_geometry(&second_output).map(|g| g.loc.x),
+            Some(1920),
+            "the second virtual head lands to the right of the first"
+        );
+
+        // The first head's remembered entry is stale (past the bound); the
+        // second's would move it. Neither may move.
+        state.output_memory.insert(
+            first.clone(),
+            RememberedOutput {
+                x: MAX_LAYOUT_COORD - 100,
+                y: 0,
+                transform: smithay::utils::Transform::Normal,
+                scale: 1.0,
+                mode: None,
+            },
+        );
+        state.output_memory.insert(
+            second.clone(),
+            RememberedOutput {
+                x: 0,
+                y: 0,
+                transform: smithay::utils::Transform::Normal,
+                scale: 1.0,
+                mode: None,
+            },
+        );
+
+        state.restore_output_layout();
+
+        assert_eq!(
+            state.space.output_geometry(&second_output).map(|g| g.loc.x),
+            Some(1920),
+            "a rejected remembered layout moves nothing, not even the sound heads"
+        );
+        assert!(
+            !state.output_memory.contains_key(&first),
+            "the rejected entry is dropped, so the next restore is not \
+             held hostage by a stale coordinate"
+        );
+        assert!(
+            state.output_memory.contains_key(&second),
+            "the sound entry is kept for the next restore"
+        );
+
+        // And with the bad entry gone the sound one replays.
+        state.restore_output_layout();
+        assert_eq!(
+            state.space.output_geometry(&second_output).map(|g| g.loc.x),
+            Some(0),
+            "once the bad entry is dropped the sound head restores"
+        );
     }
 }

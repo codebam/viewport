@@ -1390,6 +1390,13 @@ pub(crate) fn validate_output_configuration(
     // be pushed past it by a change to another, and the pointer clamp is only
     // safe when every rectangle is.
     let mut projected: Vec<(String, i32, i32, i32, i32)> = Vec::new();
+    // Current rectangles outside the bound, remembered rather than refused
+    // at once: a configuration that disables or repairs the head carrying
+    // the bad rectangle has to be allowed to pass, or a desk with one stale
+    // entry can be fixed only through the shell IPC path that never runs
+    // this check. The verdict is taken at the end, against the projected
+    // layout the configuration would leave behind.
+    let mut bad_current: Vec<String> = Vec::new();
     for head in heads.iter().filter(|head| head.enabled && !head.mirrored) {
         // No mode, no `Space::output_geometry` and so nothing the pointer
         // clamp can be given; there is no extent to validate yet.
@@ -1401,7 +1408,8 @@ pub(crate) fn validate_output_configuration(
                 "{}: the current layout is outside the accepted bound",
                 head.name
             );
-            return false;
+            bad_current.push(head.name.clone());
+            continue;
         }
         projected.push((
             head.name.clone(),
@@ -1422,6 +1430,25 @@ pub(crate) fn validate_output_configuration(
         } else {
             still_on.remove(&change.name);
             projected.retain(|entry| entry.0 != change.name);
+        }
+
+        // A mirror sink has no rectangle of its own: it follows its source,
+        // so a position or a mode naming the sink is not a layout anybody can
+        // honour — `apply_output_configuration` would union the sink into
+        // `Space` as an independent head at the named position, breaking the
+        // no-rectangle invariant `output.configure` already enforces for the
+        // same request (`a mirror sink has no independent logical position`).
+        // Detaching the mirror is the way to give the head a position or a
+        // mode of its own. Turning the sink off is not refused here: a
+        // disabled sink is lit dark, and re-enabling it returns to mirroring
+        // (`set_output_enabled` maps nothing for a head still in
+        // `output_mirrors`), so neither breaks the invariant.
+        if head.mirrored && change.enabled && (change.position.is_some() || change.mode.is_some()) {
+            tracing::warn!(
+                "{}: a mirror sink has no independent position or mode; detach the mirror first",
+                change.name
+            );
+            return false;
         }
 
         if let Some(position) = change.position {
@@ -1470,6 +1497,10 @@ pub(crate) fn validate_output_configuration(
         }
 
         if !change.enabled {
+            // Disabling takes the head out of the projected layout, bad
+            // rectangle and all — the repair the current-layout check exists
+            // to allow.
+            bad_current.retain(|name| name != &change.name);
             continue;
         }
 
@@ -1478,10 +1509,26 @@ pub(crate) fn validate_output_configuration(
         let Some((width, height)) = projected_size(head, Some(change)) else {
             continue;
         };
+        // This change leaves a rectangle for the head: inside the bound
+        // (checked just below) it repairs a currently out-of-bound head,
+        // outside it refuses the configuration whole. Naming the head
+        // without moving it reuses its current position, which for a bad
+        // head is the bad rectangle itself — so it refuses below, and is
+        // only taken out of `bad_current` after that check passes.
+        let repairs = bad_current.contains(&change.name);
         let (x, y) = if let Some(position) = change.position {
             (position.x, position.y)
         } else if let Some(existing) = projected.iter().find(|entry| entry.0 == change.name) {
             (existing.1, existing.2)
+        } else if head.enabled {
+            // Already mapped, so it stays where it is: the current position
+            // is the rectangle the change leaves, not the place a returning
+            // head would be put. (A currently out-of-bound head reaches here
+            // because it never entered `projected`; reusing its position is
+            // what makes a no-repair change to it refuse below rather than
+            // validate against a different, legal rectangle while apply
+            // leaves the bad one standing.)
+            (head.position.x, head.position.y)
         } else if let Some(remembered) = remembered.get(&change.name) {
             // `set_output_enabled` puts a returning output back where it was
             // remembered first; validate the position it will store.
@@ -1511,6 +1558,13 @@ pub(crate) fn validate_output_configuration(
         } else {
             projected.push((change.name.clone(), x, y, width, height));
         }
+        // The rectangle this change leaves for a currently out-of-bound head
+        // is inside the bound (checked just above), so the head is repaired
+        // — whether it named a new position or simply kept the one it had,
+        // which could not have passed the check above from its old place.
+        if repairs {
+            bad_current.retain(|name| name != &change.name);
+        }
     }
 
     // The rectangles are each inside the pointer bound; the desk they make
@@ -1522,6 +1576,16 @@ pub(crate) fn validate_output_configuration(
     //
     // No extent at all is not a refusal: a head that is on without a mode
     // has no rectangle yet, and it is validated when it gets one.
+    // A configuration that disables or repairs every currently out-of-bound
+    // head may pass; one that leaves a bad rectangle standing has not fixed
+    // the layout it was judged against, and is refused the same way it was
+    // before the repairs were allowed through. (Every head left in
+    // `bad_current` still stands there: disabling and repairing above both
+    // take the name out, so what remains was never touched by a change.)
+    if !bad_current.is_empty() {
+        return false;
+    }
+
     if let Some(extent) = layout_extent(
         projected
             .iter()
@@ -1806,7 +1870,7 @@ mod tests {
         );
     }
 
-    /// A head that is already outside the bound is refused before any change is
+    /// A head already outside the bound is refused before any change is
     /// read, so a client cannot move a broken layout into place one head at a
     /// time.
     #[test]
@@ -1818,6 +1882,93 @@ mod tests {
         assert!(
             !validate(&heads, &[wanting("eDP-1")]),
             "the layout as it stands has to be inside the bound before a change is judged"
+        );
+    }
+
+    /// The exception the trap above used to forbid: a configuration that
+    /// disables the out-of-bound head, or repairs it by naming a position
+    /// inside the bound, passes — the desk it leaves behind is the one that
+    /// is judged. One that leaves the bad rectangle standing is still
+    /// refused, whether it names the bad head innocuously or not at all.
+    #[test]
+    fn a_configuration_that_disables_or_repairs_the_out_of_bound_head_passes() {
+        let heads = [
+            head("eDP-1", true, 0, 0),
+            head("DP-1", true, MAX_LAYOUT_COORD - 100, 0),
+        ];
+
+        let mut off = wanting("DP-1");
+        off.enabled = false;
+        assert!(
+            validate(&heads, &[off.clone()]),
+            "disabling the head carrying the bad rectangle leaves a legal desk"
+        );
+
+        let mut repair = wanting("DP-1");
+        repair.position = Some(Point::from((1920, 0)));
+        assert!(
+            validate(&heads, &[repair]),
+            "naming a legal position for the bad head repairs it"
+        );
+
+        // Leaving it standing is refused both ways: named without a repair,
+        // and not named at all.
+        assert!(
+            !validate(&heads, &[wanting("DP-1")]),
+            "naming the bad head without repairing it still leaves a bad rectangle"
+        );
+        assert!(
+            !validate(&heads, &[wanting("eDP-1")]),
+            "a configuration that does not touch the bad head leaves the bad layout standing"
+        );
+
+        // And disabling it while leaving nothing on is the turn-everything-off
+        // refusal, not the repair: the still-on guard still applies.
+        let solo = [head("DP-1", true, MAX_LAYOUT_COORD - 100, 0)];
+        let mut solo_off = wanting("DP-1");
+        solo_off.enabled = false;
+        assert!(
+            !validate(&solo, &[solo_off]),
+            "disabling the only head is refused for leaving nothing on, repairs or not"
+        );
+    }
+
+    /// A position or a mode naming a mirror sink is not a layout anybody can
+    /// honour: the sink follows its source, and honouring it would map the
+    /// sink into `Space` as an independent rectangle — the invariant
+    /// `output.configure` already enforces (`a mirror sink has no independent
+    /// logical position`). Power is the sink's own in the management path: a
+    /// disabled sink is lit dark and re-enabling returns to mirroring, so
+    /// neither breaks the invariant and neither is refused.
+    #[test]
+    fn a_position_or_mode_naming_a_mirror_sink_is_refused() {
+        let mut sink = head("DP-2", true, 0, 0);
+        sink.mirrored = true;
+        let heads = [head("eDP-1", true, 0, 0), sink];
+
+        let mut positioned = wanting("DP-2");
+        positioned.position = Some(Point::from((1920, 0)));
+        assert!(
+            !validate(&heads, &[positioned]),
+            "a mirror sink has no independent position to name"
+        );
+
+        let mut moded = wanting("DP-2");
+        moded.mode = Some(hd());
+        assert!(
+            !validate(&heads, &[moded]),
+            "a mirror sink follows its source's mode, so naming one is refused"
+        );
+
+        let mut off = wanting("DP-2");
+        off.enabled = false;
+        assert!(
+            validate(&heads, &[off]),
+            "turning a sink off is its own power and leaves the source lit"
+        );
+        assert!(
+            validate(&heads, &[wanting("DP-2")]),
+            "naming the sink with no geometry to change is a no-op, not a rectangle"
         );
     }
 

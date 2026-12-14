@@ -537,7 +537,32 @@ pub(super) fn output_configure(state: &mut ViewportState, config: OutputConfigur
         output.change_current_state(None, transform, scale, None);
     }
     if let Some(mode) = mode {
-        state.set_output_mode(&output, mode);
+        // The CRTC is the last word on a mode, and `set_output_mode` says
+        // whether it took it. Discarding that answer marked the refused
+        // mode preferred and recorded the head as configured below, so the
+        // failed modeset reported success and was never retried — unlike
+        // `apply_output_configuration`, which fails the whole configuration.
+        // A refusal here rejects the request instead: the mode is not made
+        // preferred, the head is not recorded as configured, and the
+        // clients are told through the rejection rather than a layout that
+        // never landed. The transform/scale above have already moved the
+        // description; that is the same partial application the management
+        // path leaves behind a refused mode, and the next request retries
+        // from the mode the panel is actually scanning.
+        if !state.set_output_mode(&output, mode) {
+            reject(
+                state,
+                "output.configure",
+                &format!(
+                    "{}: the display refused the mode {}x{}@{}",
+                    output.name(),
+                    mode.size.w,
+                    mode.size.h,
+                    mode.refresh
+                ),
+            );
+            return;
+        }
         output.set_preferred(mode);
     }
 
@@ -1031,6 +1056,56 @@ mod tests {
         assert!(
             !state.output_is_enabled(&sink_output),
             "a detached head's power is its own and must still be honoured"
+        );
+    }
+
+    /// A refused CRTC mode must not be made preferred, must not be recorded
+    /// as configured, and must not report success — the shell path used to
+    /// discard `set_output_mode`'s answer, so `set_preferred` and
+    /// `output_configure_applied` recorded a mode the panel never scanned.
+    ///
+    /// Programming cannot run without a DRM rig in a unit test (the modal
+    /// comment in `output_configure_programs_a_mode_through_the_shared_crtc_path`
+    /// says why), so the wiring is pinned on the source, with comments
+    /// stripped so prose quoting the lines cannot satisfy it: the answer is
+    /// inspected, the refusal rejects and returns before either record, and
+    /// `set_preferred` runs only after it.
+    #[test]
+    fn a_refused_mode_is_rejected_not_made_preferred_or_recorded() {
+        fn strip_line_comments(source: &str) -> String {
+            source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let source = include_str!("output.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn output_configure(state: &mut ViewportState, config: OutputConfigure) {")
+            .expect("output_configure in output.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// ").expect("the end of output_configure");
+        let body = strip_line_comments(&rest[..end]);
+
+        let refused = body
+            .find("if !state.set_output_mode(&output, mode)")
+            .expect("the CRTC answer must be inspected, not discarded");
+        let preferred = body
+            .find("output.set_preferred(mode);")
+            .expect("the mode becomes preferred after a successful programme");
+        let recorded = body
+            .rfind("output_configure_applied.insert(config.name.clone());")
+            .expect("the head is recorded as configured at the tail");
+        assert!(
+            refused < preferred && preferred < recorded,
+            "the refusal must reject and return before the mode is made preferred \
+             and before the head is recorded as configured"
+        );
+        let block = &body[refused..preferred];
+        assert!(
+            block.contains("reject(") && block.contains("return;"),
+            "a refused mode rejects the request rather than reporting the layout landed"
         );
     }
 }
