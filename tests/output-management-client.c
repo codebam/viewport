@@ -24,6 +24,8 @@
  */
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,24 +43,64 @@ struct state {
 	bool head_seen;
 	uint32_t serial;
 	bool done;
+	bool config_done;
 	uint32_t config_result; /* 0 none, 1 succeeded, 2 failed, 3 cancelled */
 };
 
 /* Dispatch until `flag` is set, with a deadline so a compositor that never
- * answers fails the test instead of hanging it. */
+ * answers fails the test instead of hanging it. Polls with the time left
+ * rather than blocking in wl_display_dispatch, whose deadline check would
+ * never run on a quiet socket, and dispatches events already queued from
+ * the last read first, which a bare dispatch would block past. */
 static int dispatch_until(struct wl_display *display, bool *flag, int timeout_ms)
 {
 	struct timespec start;
 	clock_gettime(CLOCK_MONOTONIC, &start);
+
+	/* Events may already be queued from the last read. */
+	if (wl_display_dispatch_pending(display) < 0) {
+		return -1;
+	}
+	if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+		return -1;
+	}
+
 	while (!*flag) {
-		if (wl_display_dispatch(display) < 0) {
-			return -1;
-		}
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
 			+ (now.tv_nsec - start.tv_nsec) / 1000000;
-		if (elapsed_ms > timeout_ms) {
+		long remain = timeout_ms - elapsed_ms;
+		if (remain <= 0) {
+			return -1;
+		}
+
+		if (wl_display_prepare_read(display) != 0) {
+			if (wl_display_dispatch_pending(display) < 0) {
+				return -1;
+			}
+			continue;
+		}
+		struct pollfd pfd = {
+			.fd = wl_display_get_fd(display),
+			.events = POLLIN,
+		};
+		int ready = poll(&pfd, 1, (int)remain);
+		if (ready < 0) {
+			wl_display_cancel_read(display);
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		if (ready == 0) {
+			wl_display_cancel_read(display);
+			return -1;
+		}
+		if (wl_display_read_events(display) < 0) {
+			return -1;
+		}
+		if (wl_display_dispatch_pending(display) < 0) {
 			return -1;
 		}
 	}
@@ -71,6 +113,7 @@ static void handle_config_succeeded(void *data,
 	struct state *state = data;
 	(void)configuration;
 	state->config_result = 1;
+	state->config_done = true;
 }
 
 static void handle_config_failed(void *data,
@@ -79,6 +122,7 @@ static void handle_config_failed(void *data,
 	struct state *state = data;
 	(void)configuration;
 	state->config_result = 2;
+	state->config_done = true;
 }
 
 static void handle_config_cancelled(void *data,
@@ -87,6 +131,7 @@ static void handle_config_cancelled(void *data,
 	struct state *state = data;
 	(void)configuration;
 	state->config_result = 3;
+	state->config_done = true;
 }
 
 static const struct zwlr_output_configuration_v1_listener config_listener = {
@@ -101,6 +146,7 @@ static int configure(struct wl_display *display, struct state *state,
 	bool test_only)
 {
 	state->config_result = 0;
+	state->config_done = false;
 
 	struct zwlr_output_configuration_v1 *config =
 		zwlr_output_manager_v1_create_configuration(state->manager,
@@ -121,23 +167,15 @@ static int configure(struct wl_display *display, struct state *state,
 		zwlr_output_configuration_v1_apply(config);
 	}
 
-	/* Loop the ordinary way: `succeeded`/`failed`/`cancelled` is the
-	 * compositor's answer and it must arrive within the deadline. */
-	struct timespec start;
-	clock_gettime(CLOCK_MONOTONIC, &start);
-	while (state->config_result == 0) {
-		if (wl_display_dispatch(display) < 0) {
+	/* `succeeded`/`failed`/`cancelled` is the compositor's answer and it
+	 * must arrive within the deadline. */
+	if (dispatch_until(display, &state->config_done, 5000) < 0) {
+		if (wl_display_get_error(display) != 0) {
 			fprintf(stderr, "disconnected waiting for the answer\n");
-			return 1;
-		}
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
-			+ (now.tv_nsec - start.tv_nsec) / 1000000;
-		if (elapsed_ms > 5000) {
+		} else {
 			fprintf(stderr, "no answer to the configuration\n");
-			return 1;
 		}
+		return 1;
 	}
 
 	if (state->config_result == 2) {
