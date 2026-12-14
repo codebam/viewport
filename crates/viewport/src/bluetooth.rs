@@ -29,6 +29,7 @@ use crate::dbus::sync::ObjectServerExt as _;
 use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -717,26 +718,37 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // other half: it bounds every call made afterwards, so a thread
             // abandoned by the deadline below ends by itself instead of
             // leaking one per wedged read.
-            let connection =
-                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-connect", || {
+            let connection = match crate::dbus_util::with_deadline(
+                BUS_TIMEOUT,
+                "bluetooth-connect",
+                || {
                     crate::dbus::sync::connection::Builder::system()
                         .method_timeout(CALL_TIMEOUT)
                         .build_blocking()
-                }) {
-                    Some(Ok(connection)) => connection,
-                    Some(Err(e)) => {
-                        tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
-                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                        return;
-                    }
-                    None => {
-                        tracing::warn!(
-                            "bluetooth: the system bus did not answer within {BUS_TIMEOUT:?}"
-                        );
-                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                        return;
-                    }
-                };
+                },
+            ) {
+                Deadline::Answered(Ok(connection)) => connection,
+                Deadline::Answered(Err(e)) => {
+                    tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
+                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                    return;
+                }
+                Deadline::Expired => {
+                    tracing::warn!(
+                        "bluetooth: the system bus did not answer within {BUS_TIMEOUT:?}"
+                    );
+                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                    return;
+                }
+                // Not the bus's failure: no thread could be made to ask.
+                Deadline::Unspawned(error) => {
+                    tracing::warn!(
+                        "bluetooth: the system bus could not be asked: no deadline thread: {error}"
+                    );
+                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                    return;
+                }
+            };
 
             // Two rules rather than one. A property that changed — a device
             // that connected, an adapter that was powered on — arrives as
@@ -1132,11 +1144,17 @@ impl Worker {
             proxy.method::<(), Objects>("GetManagedObjects", &()).ok()
         });
         match answered {
-            Some(Some(objects)) => Some(objects),
-            Some(None) => None,
-            None => {
+            Deadline::Answered(Some(objects)) => Some(objects),
+            Deadline::Answered(None) => None,
+            Deadline::Expired => {
                 tracing::warn!(
                     "bluetooth: GetManagedObjects did not answer within {BUS_TIMEOUT:?}"
+                );
+                None
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "bluetooth: GetManagedObjects could not be asked: no deadline thread: {error}"
                 );
                 None
             }
@@ -1164,9 +1182,12 @@ impl Worker {
         let what = what.to_owned();
         match crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-call", move || io(connection))
         {
-            Some(result) => result,
-            None => Err(format!(
+            Deadline::Answered(result) => result,
+            Deadline::Expired => Err(format!(
                 "bluetooth: {what} did not answer within {BUS_TIMEOUT:?}"
+            )),
+            Deadline::Unspawned(error) => Err(format!(
+                "bluetooth: {what} could not be asked: no deadline thread: {error}"
             )),
         }
     }
@@ -1419,9 +1440,12 @@ impl Worker {
                     },
                 );
                 let result = match answered {
-                    Some(result) => result,
-                    None => Err(format!(
+                    Deadline::Answered(result) => result,
+                    Deadline::Expired => Err(format!(
                         "bluetooth: Pair did not answer within {LONG_CALL_TIMEOUT:?}"
+                    )),
+                    Deadline::Unspawned(error) => Err(format!(
+                        "bluetooth: Pair could not be asked: no deadline thread: {error}"
                     )),
                 };
                 // Whatever BlueZ decided, this pairing is over: the agent
@@ -1475,9 +1499,12 @@ impl Worker {
                         device.method::<(), ()>("Connect", &()).map_err(complaint)
                     },
                 ) {
-                    Some(result) => result,
-                    None => Err(format!(
+                    Deadline::Answered(result) => result,
+                    Deadline::Expired => Err(format!(
                         "bluetooth: Connect did not answer within {LONG_CALL_TIMEOUT:?}"
+                    )),
+                    Deadline::Unspawned(error) => Err(format!(
+                        "bluetooth: Connect could not be asked: no deadline thread: {error}"
                     )),
                 }
             }
@@ -1671,10 +1698,16 @@ impl Worker {
             .ok()
         });
         match answered {
-            Some(owner) => owner,
-            None => {
+            Deadline::Answered(owner) => owner,
+            Deadline::Expired => {
                 tracing::warn!(
                     "bluetooth: naming org.bluez's owner did not answer within {BUS_TIMEOUT:?}"
+                );
+                None
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "bluetooth: naming org.bluez's owner could not be asked: no deadline thread: {error}"
                 );
                 None
             }

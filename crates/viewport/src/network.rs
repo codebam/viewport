@@ -27,6 +27,7 @@
 use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -264,26 +265,36 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // with nothing in the log to say so. `method_timeout` is the other
             // half: it is what bounds the calls made after this one, so a
             // thread abandoned by the deadline above ends by itself.
-            let connection =
-                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-connect", || {
+            let connection = match crate::dbus_util::with_deadline(
+                BUS_TIMEOUT,
+                "network-connect",
+                || {
                     crate::dbus::sync::connection::Builder::system()
                         .method_timeout(CALL_TIMEOUT)
                         .build_blocking()
-                }) {
-                    Some(Ok(connection)) => connection,
-                    Some(Err(e)) => {
-                        tracing::warn!("network: NetworkManager is unavailable: {e:#}");
-                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                        return;
-                    }
-                    None => {
-                        tracing::warn!(
-                            "network: the system bus did not answer within {BUS_TIMEOUT:?}"
-                        );
-                        let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
-                        return;
-                    }
-                };
+                },
+            ) {
+                Deadline::Answered(Ok(connection)) => connection,
+                Deadline::Answered(Err(e)) => {
+                    tracing::warn!("network: NetworkManager is unavailable: {e:#}");
+                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                    return;
+                }
+                Deadline::Expired => {
+                    tracing::warn!("network: the system bus did not answer within {BUS_TIMEOUT:?}");
+                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                    return;
+                }
+                // A thread this process could not start is not the bus
+                // failing to answer, and the log must not say it was.
+                Deadline::Unspawned(error) => {
+                    tracing::warn!(
+                        "network: the system bus could not be asked: no deadline thread: {error}"
+                    );
+                    let _ = worker_events.send(Message::Snapshot(NetworkSnapshot::default()));
+                    return;
+                }
+            };
 
             // One match rule for the whole daemon rather than one per object.
             // The manager's properties, each device's, each access point's and
@@ -561,11 +572,20 @@ impl Worker {
             let snapshot = read_snapshot(&connection, &mut cache, error);
             (snapshot, cache)
         });
-        let Some((snapshot, cache)) = answered else {
-            tracing::warn!(
-                "network: the bus did not answer within {BUS_TIMEOUT:?}; keeping the last snapshot"
-            );
-            return self.last.clone();
+        let (snapshot, cache) = match answered {
+            Deadline::Answered(answered) => answered,
+            Deadline::Expired => {
+                tracing::warn!(
+                    "network: the bus did not answer within {BUS_TIMEOUT:?}; keeping the last snapshot"
+                );
+                return self.last.clone();
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "network: the bus could not be asked: no deadline thread: {error}; keeping the last snapshot"
+                );
+                return self.last.clone();
+            }
         };
         // Nothing comes back from a read that timed out, which leaves the
         // caches as they were rather than half-filled.
@@ -590,7 +610,7 @@ impl Worker {
             scan_now(&connection)
         });
         match asked {
-            Some(Some(before)) => {
+            Deadline::Answered(Some(before)) => {
                 self.cache.scan_asked = Some(ScanAsk {
                     last_seen: before,
                     at: std::time::Instant::now(),
@@ -598,9 +618,12 @@ impl Worker {
             }
             // Refused — `AlreadyScanning`, or a radio that is switched off —
             // and `scan_now` has said which at debug.
-            Some(None) => {}
-            None => {
+            Deadline::Answered(None) => {}
+            Deadline::Expired => {
                 tracing::warn!("network: a scan did not answer within {BUS_TIMEOUT:?}");
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!("network: a scan could not be asked: no deadline thread: {error}");
             }
         }
     }
