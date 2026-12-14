@@ -317,6 +317,74 @@ static int expect_killed(struct state *state, const char *what)
 	return 1;
 }
 
+/* Boundedly await the manager's `done` (5s). The advertisements may
+ * already have been dispatched by the roundtrip in main, so a bare
+ * wl_display_dispatch would block for an event that will never come;
+ * and a compositor that never sends `done` must fail, not hang. */
+static int await_manager_done(struct state *state)
+{
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+
+	/* Events may already be queued from the last read, including any
+	 * that arrived after `done` in the same batch. */
+	if (wl_display_dispatch_pending(state->display) < 0) {
+		perror("dispatching queued events");
+		return -1;
+	}
+	if (wl_display_flush(state->display) < 0 && errno != EAGAIN) {
+		perror("flushing requests");
+		return -1;
+	}
+
+	while (!state->done) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+			+ (now.tv_nsec - start.tv_nsec) / 1000000;
+		long remain = 5000 - elapsed_ms;
+		if (remain <= 0) {
+			fputs("the manager never sent done\n", stderr);
+			return -1;
+		}
+
+		if (wl_display_prepare_read(state->display) != 0) {
+			if (wl_display_dispatch_pending(state->display) < 0) {
+				perror("dispatching queued events");
+				return -1;
+			}
+			continue;
+		}
+		struct pollfd pfd = {
+			.fd = wl_display_get_fd(state->display),
+			.events = POLLIN,
+		};
+		int ready = poll(&pfd, 1, (int)remain);
+		if (ready < 0) {
+			wl_display_cancel_read(state->display);
+			if (errno == EINTR) {
+				continue;
+			}
+			perror("polling for events");
+			return -1;
+		}
+		if (ready == 0) {
+			wl_display_cancel_read(state->display);
+			fputs("the manager never sent done\n", stderr);
+			return -1;
+		}
+		if (wl_display_read_events(state->display) < 0) {
+			perror("reading events");
+			return -1;
+		}
+		if (wl_display_dispatch_pending(state->display) < 0) {
+			perror("dispatching events");
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int check_advertisements(struct state *state)
 {
 	if (!state->done) {
@@ -372,8 +440,7 @@ static int check_advertisements(struct state *state)
 
 static int mode_advertise(struct state *state)
 {
-	if (wl_display_dispatch(state->display) == -1) {
-		perror("dispatch");
+	if (await_manager_done(state) != 0) {
 		return 1;
 	}
 	if (state->manager_version < 3) {
@@ -387,8 +454,7 @@ static int mode_advertise(struct state *state)
 
 static int mode_windows(struct state *state, bool bt2100)
 {
-	if (wl_display_dispatch(state->display) == -1) {
-		perror("dispatch");
+	if (await_manager_done(state) != 0) {
 		return 1;
 	}
 	if (check_advertisements(state) != 0) {
@@ -430,8 +496,7 @@ static int mode_windows(struct state *state, bool bt2100)
 
 static int mode_parametric(struct state *state)
 {
-	if (wl_display_dispatch(state->display) == -1) {
-		perror("dispatch");
+	if (await_manager_done(state) != 0) {
 		return 1;
 	}
 	if (check_advertisements(state) != 0) {
@@ -485,8 +550,7 @@ static int mode_parametric(struct state *state)
 
 static int mode_no_information(struct state *state)
 {
-	if (wl_display_dispatch(state->display) == -1) {
-		perror("dispatch");
+	if (await_manager_done(state) != 0) {
 		return 1;
 	}
 
