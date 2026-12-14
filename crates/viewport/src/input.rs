@@ -3747,7 +3747,7 @@ mod tests {
     /// on its own.
     mod hover_focus_while_dragging {
         use crate::handlers::test_client::Harness;
-        use crate::input::BTN_LEFT;
+        use crate::input::{ShellGrab, BTN_LEFT};
         use crate::state::{DragKind, PointerDrag};
 
         /// A 400x300 window at `x`, top-aligned.
@@ -3912,7 +3912,10 @@ mod tests {
                     false,
                 ),
             );
-            h.state.shell_grabbed_buttons.push(BTN_LEFT);
+            h.state.shell_grabbed_buttons.push(ShellGrab {
+                button: BTN_LEFT,
+                press: smithay::utils::Point::from((200.0, 150.0)),
+            });
             h.state.input_bookkeeping.suppress_button(BTN_LEFT);
 
             h.state.on_session_paused();
