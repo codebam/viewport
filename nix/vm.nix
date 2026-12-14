@@ -152,7 +152,12 @@
       # this the log has a first-frame line and then nothing — a shell painting
       # four frames a second and one painting none look identical.
       export VIEWPORT_SHELL_RATE=1
-      exec ${config.programs.viewport.package}/bin/viewport 2>&1 \
+      # --config names the file the module generates from the options below
+      # and the wayland-session entry passes: without it this launch reads
+      # ~/.config/viewport/config.json — which a stateless VM has not got —
+      # and programs.viewport.terminal (foot, below) never reaches the
+      # compositor, so Mod4+Return has no terminal to open.
+      exec ${config.programs.viewport.package}/bin/viewport${lib.optionalString (!config.programs.viewport.userConfig) " --config ${config.programs.viewport.configFile}"} 2>&1 \
         | tee /tmp/xchg/viewport.log
     fi
   '';
