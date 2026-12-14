@@ -664,6 +664,15 @@ impl ViewportState {
         }
         if !reason.is_recoverable() {
             tracing::warn!("not restarting shell {page}: {reason}");
+            // Nothing is going to paint this page again, so its last buffer is
+            // not a picture of a running desktop any more — it is a photograph
+            // of one. Leaving it in `owned` keeps `shell_can_draw` reporting a
+            // live UI, which is a portal chooser sent to a page that will never
+            // answer it, and it leaves a locked session showing the last frame
+            // instead of the fail-closed black. Both go with the buffer, and
+            // the damage tracker repaints what it covered.
+            self.shells[page].owned = None;
+            self.needs_render = true;
             return;
         }
 
@@ -856,6 +865,50 @@ impl ViewportState {
                 });
                 self.focus_lock_shell();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shell_restart_tests {
+    /// Both ways of giving up on a page leave nothing that can paint it again,
+    /// so its last buffer is a photograph of a desktop rather than a desktop:
+    /// `shell_can_draw` reads `owned` and would send a portal chooser to it,
+    /// and a locked session would keep showing the frame where the fail-closed
+    /// black belongs. The restart path needs a live engine (and a `Dmabuf`
+    /// only WebKit can produce), so both branches are pinned on the source.
+    #[test]
+    fn every_give_up_path_drops_the_last_frame_and_asks_for_a_repaint() {
+        let source = include_str!("shell_lifecycle.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn restart_shell(")
+            .expect("restart_shell in the source");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        // One anchor per give-up branch: a termination nothing can recover
+        // from, and the per-page restart budget running out.
+        for anchor in ["not restarting shell {page}", "has died {count} times"] {
+            let at = body
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{anchor} in restart_shell"));
+            let tail = &body[at..];
+            let branch = &tail[..tail
+                .find("return;")
+                .unwrap_or_else(|| panic!("the give-up branch after {anchor} returns"))];
+            assert!(
+                branch.contains("self.shells[page].owned = None;"),
+                "{anchor}: a buffer no page will ever replace is not a picture of a \
+                 running desktop — shell_can_draw reads it, and the lock screen's \
+                 fail-closed black is hidden behind it"
+            );
+            assert!(
+                branch.contains("self.needs_render = true;"),
+                "{anchor}: the frame that paints over the dropped buffer has to be \
+                 asked for, or the last one stays up"
+            );
         }
     }
 }
