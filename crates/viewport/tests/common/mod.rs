@@ -76,6 +76,7 @@ impl Compositor {
             directory: None,
             awaited: None,
             trusted: true,
+            no_shell: false,
         }
     }
 
@@ -185,6 +186,7 @@ pub struct Builder {
     directory: Option<PathBuf>,
     awaited: Option<(String, Duration)>,
     trusted: bool,
+    no_shell: bool,
 }
 
 impl Builder {
@@ -229,6 +231,24 @@ impl Builder {
         self
     }
 
+    /// Start without a shell process, whatever this machine has lying around.
+    ///
+    /// The compositor starts its shell unasked (`headless::init` →
+    /// `start_shell_process`), and the shell binary is another crate's: found
+    /// beside the compositor in `target/`, or on `PATH`. Whether that binary
+    /// exists is a fact about the machine and its build history, not about
+    /// this crate — `cargo test -p viewport` does not build it — so a test
+    /// whose premise is "nothing answers `view.added`" (the layout watchdog)
+    /// passes on a clean tree and fails wherever a stale shell binary sits
+    /// next to the test compositor, with the shell answering first and the
+    /// watchdog correctly standing down. `VIEWPORT_SHELL_BIN` naming a path
+    /// that does not exist makes the lookup fail, and the compositor runs
+    /// windows-only, which is the premise stated rather than hoped for.
+    pub fn no_shell(mut self) -> Self {
+        self.no_shell = true;
+        self
+    }
+
     /// A directory this compositor is to be given, and that goes when it does.
     pub fn owning(mut self, directory: PathBuf) -> Self {
         self.directory = Some(directory);
@@ -256,6 +276,7 @@ impl Builder {
             directory,
             awaited,
             trusted,
+            no_shell,
         } = self;
         let pid = std::process::id();
 
@@ -275,6 +296,12 @@ impl Builder {
             .stderr(Stdio::from(stderr));
         for (key, value) in &env {
             command.env(key, value);
+        }
+        // After the caller's own environment, so `no_shell()` wins over a
+        // `VIEWPORT_SHELL_BIN` it also set: the two cannot both be the point
+        // of one compositor.
+        if no_shell {
+            command.env("VIEWPORT_SHELL_BIN", "/nonexistent");
         }
         // The security model treats every raw control-socket peer as an
         // untrusted same-UID process. This harness *is* the compositor's own

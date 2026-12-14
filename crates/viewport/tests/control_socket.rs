@@ -1115,7 +1115,13 @@ fn a_layer_shell_client_is_configured_with_a_real_size() {
 /// black screen with a working keyboard and no way to find out why.
 #[test]
 fn an_unanswered_window_is_laid_out_anyway() {
-    let compositor = Compositor::start("watchdog");
+    // `no_shell()` is what makes the next line true on every machine: the
+    // compositor starts its shell unasked, and a shell binary beside the
+    // test compositor (another crate's, left by an earlier full build) would
+    // answer `view.added` itself — correctly, and with a layout of its own —
+    // leaving the watchdog stood down and this test measuring the shell
+    // instead of the rescue. See `Builder::no_shell`.
+    let compositor = Compositor::builder("watchdog").no_shell().start();
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a wayland display");
