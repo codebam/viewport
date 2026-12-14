@@ -6,8 +6,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Transform;
 
+/// A private payload as `Event`'s `Debug` prints it: serialised, with every key
+/// in [`super::PRIVATE_PAYLOADS`] replaced by `<secret>`.
+///
+/// The structs below can be logged on their own — a notification while it is
+/// taken off the bus, an AI usage row — and `Event`'s `Debug` cannot reach one
+/// printed directly. Redacting them here against the same key list is what
+/// keeps the two from drifting apart. `None` is the one way this can fail
+/// (`ai.usage`'s floats are the wire's own numbers, but a NaN cannot be
+/// serialised), and nothing is printed for it either way.
+fn redacted<Value: Serialize>(value: &Value) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(value).ok()?;
+    crate::request::redact_secrets(&mut value, super::PRIVATE_PAYLOADS);
+    Some(value)
+}
+
 /// Normalized result from one AI provider's usage endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiUsage {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +41,19 @@ pub struct AiUsage {
     pub secondary_reset: Option<String>,
 }
 
+/// Written by hand rather than derived: `is_private` keeps this row off the
+/// broadcast channel, and the numbers and reset times are no more for the log
+/// than they are for another process of this user. The provider stays — it
+/// names the row — and everything the provider measured is redacted.
+impl std::fmt::Debug for AiUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match redacted(self) {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("<ai-usage>"),
+        }
+    }
+}
+
 /// One mount's usage, as `mounts` in a `status.update` sample.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MountUsage {
@@ -34,7 +62,7 @@ pub struct MountUsage {
     pub total: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
     pub id: u32,
     pub app_name: String,
@@ -62,6 +90,22 @@ pub struct Notification {
     /// draws as no time rather than as 1970.
     #[serde(default)]
     pub at: u64,
+}
+
+/// Written by hand for the same reason `ClipboardEntry`'s is: `summary` and
+/// `body` are the whole of what the notification says, and a log that printed
+/// them verbatim is a log of other people's messages. `Event`'s `Debug`
+/// redacts them inside `notification.add` and `notification.history`, but it
+/// cannot reach a notification logged directly, which is what the compositor's
+/// own notification handling would do. `id`, `app_name` and the rest stay —
+/// they say which application spoke, not what it said.
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match redacted(self) {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("<notification>"),
+        }
+    }
 }
 
 /// One entry in the system tray.

@@ -626,17 +626,20 @@ impl Event {
 /// derived `Debug` printed every field of it. Six of its variants are kept off
 /// the broadcast channel because a process running as this user is not
 /// entitled to their contents (see [`Event::is_private`]) — clipboard text,
-/// notification summaries and bodies, the saved session, and an AI login's
-/// verification URL and one-time device code. A `tracing::debug!` put all of
-/// that into the journal, which is a file every process on the machine can
-/// read.
+/// notification summaries and bodies, the saved session, an AI login's
+/// verification URL, one-time device code and failure message, and what an AI
+/// account has left of its plan. A `tracing::debug!` put all of that into the
+/// journal, which is a file every process on the machine can read.
 ///
 /// This serialises the event and prints the wire message, so what a log line
 /// shows is what the shell was sent, with the values under
 /// [`PRIVATE_PAYLOADS`] replaced by `<secret>`. Walking the serialised
 /// message rather than the struct covers a payload nested inside a list —
-/// `clipboard.history`'s entries — and applies the same rule to a variant
-/// added later.
+/// `clipboard.history`'s entries, `ai.usage`'s rows — and applies the same
+/// rule to a variant added later. The payload structs that can also be logged
+/// on their own redact themselves against the same key list
+/// (`snapshots::AiUsage`, `snapshots::Notification`), because this `Debug`
+/// cannot reach a notification printed directly.
 impl std::fmt::Debug for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match serde_json::to_value(self) {
@@ -663,12 +666,41 @@ impl std::fmt::Debug for Event {
 /// The keys under which a private event carries something that is not for
 /// every process on the machine.
 ///
-/// `text` is a clipboard entry, `summary` and `body` a notification, and `url`
-/// and `code` the address and one-time device code of an interactive AI login.
-/// The code is a bearer credential for the account until it is redeemed, so it
-/// is the field that must not reach a log at all. Named by key rather than by
-/// variant so a payload nested in a list is covered by the same list.
-const PRIVATE_PAYLOADS: &[&str] = &["text", "summary", "body", "url", "code"];
+/// `text` is a clipboard entry, `summary` and `body` a notification, and
+/// `url`, `code` and `message` an interactive AI login's verification address,
+/// its one-time device code, and the provider's explanation of why the last
+/// attempt failed — which can name the account it tried to log in. The code is
+/// a bearer credential for the account until it is redeemed, so it is the
+/// field that must not reach a log at all. `primary`, `secondary`, `remaining`,
+/// `primary_seconds`, `secondary_seconds`, `primary_reset` and
+/// `secondary_reset` are what an AI account has left of its plan and when the
+/// window refills, which is the account's business rather than the machine's.
+///
+/// Named by key rather than by variant so a payload nested in a list is
+/// covered by the same list, and shared with the payload structs that redact
+/// themselves (`snapshots::AiUsage`, `snapshots::Notification`) so a log line
+/// from `Event`'s `Debug` and one from a struct's say the same thing.
+const PRIVATE_PAYLOADS: &[&str] = &[
+    // A clipboard entry's text.
+    "text",
+    // A notification's summary and body.
+    "summary",
+    "body",
+    // An interactive AI login's verification address, device code, and failure
+    // text.
+    "url",
+    "code",
+    "message",
+    // What an AI account has left of its plan, in the provider's own units and
+    // in seconds, and when each window resets.
+    "primary",
+    "secondary",
+    "remaining",
+    "primary_seconds",
+    "secondary_seconds",
+    "primary_reset",
+    "secondary_reset",
+];
 
 /// Where a user shell extension mounts in the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

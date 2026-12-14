@@ -102,9 +102,10 @@ impl std::fmt::Debug for Request {
 /// — by variant, like `Event` below — the saved session on `session.save` and
 /// the host command line on `shell.exec`, and `Event` for the payloads its
 /// `is_private` keeps off the broadcast channel (clipboard text, notification
-/// bodies, the saved session, an AI login's device code). Walking the
-/// *serialised* message rather than the struct is what covers a secret nested
-/// inside a list — `clipboard.history`'s entries — with the same rule as a
+/// bodies, the saved session, an AI login's device code and failure text, and
+/// an AI account's usage and reset times). Walking the *serialised* message
+/// rather than the struct is what covers a secret nested inside a list —
+/// `clipboard.history`'s entries, `ai.usage`'s rows — with the same rule as a
 /// field on the variant.
 pub(crate) fn redact_secrets(value: &mut serde_json::Value, secret: &[&str]) {
     match value {
