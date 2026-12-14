@@ -182,8 +182,8 @@ impl ViewportState {
             //
             // Taken, because a barrier left in place is found again on the next
             // round, already signalled, and reported as nothing released —
-            // which is what `QUIET` counts, and enough of those stop the clock
-            // under a client that is still waiting.
+            // which is what the quiet stretch measures, and enough of those
+            // stop the clock under a client that is still waiting.
             //
             // Current only, because pending is where the pre-commit hook looks
             // for the barrier to hand the *next* commit, and it skips blocking
@@ -287,8 +287,8 @@ impl ViewportState {
     /// commit timer cannot: Smithay keeps its deadlines private and offers no
     /// way to ask whether any are left. So a surface that has ever used one
     /// counts as waiting, and `arm_barrier_tick` stops re-arming after a
-    /// stretch of ticks that release nothing — the next commit starts the
-    /// clock again, which is the only moment a new deadline can appear.
+    /// stretch of wall time that releases nothing — the next commit starts
+    /// the clock again, which is the only moment a new deadline can appear.
     pub fn barriers_outstanding(&self) -> bool {
         use smithay::wayland::commit_timing::CommitTimerBarrierStateUserData;
         use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState};
@@ -544,11 +544,20 @@ impl ViewportState {
         // demanded here. Asking anyway drew every output at the refresh rate
         // for as long as one client used the protocol, which on a second
         // monitor with nothing on it is pure heat.
+        //
+        // The quiet stretch is elapsed wall time, not a tick count: the tick
+        // is armed at the fastest output's period, so sixty ticks is a
+        // second at 60 Hz and a quarter of one at 240 Hz. Stamping the last
+        // release (and the first empty round, for a clock armed with nothing
+        // ever released) keeps the stretch a second at every rate.
         if released {
-            self.barrier_quiet = 0;
-        } else {
-            self.barrier_quiet = self.barrier_quiet.saturating_add(1);
+            self.barrier_quiet_since = Some(std::time::Instant::now());
+        } else if self.barrier_quiet_since.is_none() {
+            self.barrier_quiet_since = Some(std::time::Instant::now());
         }
+        let quiet_done = self
+            .barrier_quiet_since
+            .is_some_and(|since| since.elapsed() >= Self::QUIET);
         // A tick that has released nothing for a second is a tick nobody
         // needs: the deadlines that could not be seen have all passed, or
         // there were none. A commit is the only thing that can make a new one,
@@ -558,14 +567,14 @@ impl ViewportState {
         // commit-timing, whose deadlines Smithay keeps private so an empty
         // round cannot be told from a finished one — but fifo *can* be seen,
         // and a fifo client's blocked commit never reaches `commit()` to arm
-        // this again. Letting the count stop the clock under one is how a
+        // this again. Letting the stretch stop the clock under one is how a
         // terminal ends up waiting on a compositor that has stopped looking.
         //
         // The quiet stretch is also where the monotonic flag is given up.
         // `barrier_ever_armed` makes `barriers_outstanding` answer yes
         // without walking, so on its own the clock would re-arm forever
         // after the last fifo client exits — every round releasing nothing,
-        // the quiet count climbing, and the second clause above still true.
+        // the quiet stretch elapsing, and the second clause above still true.
         // Clearing the flag here costs one walk per quiet stretch, and that
         // walk is the one the check below already runs: if it finds a
         // surface still asking, it re-arms the flag and the clock keeps
@@ -573,7 +582,7 @@ impl ViewportState {
         // asking any more — the clock stops and the next commit re-arms
         // it by walking again. A client between commits whose state still
         // asks is found by that walk, so nothing still waiting is stranded.
-        if self.barrier_quiet < Self::QUIET {
+        if !quiet_done {
             self.arm_barrier_tick();
         } else {
             self.barrier_ever_armed.set(false);
@@ -1014,5 +1023,49 @@ mod barrier_walk_tests {
                 "barriers_outstanding does not look at {needle}"
             );
         }
+    }
+
+    /// The quiet stretch is a second of wall time, however fast the fastest
+    /// output is.
+    ///
+    /// The barrier tick is armed at the fastest output's period
+    /// (`arm_barrier_tick` → `frame_interval`), so a stretch counted in
+    /// ticks is a second at 60 Hz and a quarter of one at 240 Hz — the
+    /// clock stopped after ~250 ms of empty rounds on a 240 Hz desk.
+    /// `QUIET` is a `Duration` and the stretch is stamped with an
+    /// `Instant`, so the number of ticks in it no longer matters. Asserted
+    /// against the source, because a `ViewportState` cannot be built in a
+    /// unit test.
+    #[test]
+    fn the_barrier_quiet_stretch_is_elapsed_time_not_ticks() {
+        let barriers = include_str!("frame_barriers.rs");
+        let barriers = barriers.split("#[cfg(test)]").next().unwrap_or(barriers);
+        let tick = barriers
+            .find("pub(super) fn release_barriers")
+            .expect("release_barriers in the source");
+        let tick = &barriers[tick..];
+
+        assert!(
+            tick.contains("self.barrier_quiet_since"),
+            "the quiet stretch must be stamped with an instant"
+        );
+        assert!(
+            tick.contains("since.elapsed() >= Self::QUIET"),
+            "the stretch must be judged by elapsed wall time"
+        );
+        assert!(
+            !tick.contains("barrier_quiet.saturating_add"),
+            "the quiet stretch must not be counted in ticks"
+        );
+        assert!(
+            !tick.contains("self.barrier_quiet < Self::QUIET"),
+            "the stop decision must not compare a tick count"
+        );
+
+        let config = include_str!("config_apply.rs");
+        assert!(
+            config.contains("const QUIET: std::time::Duration"),
+            "QUIET must be a duration, not a number of ticks"
+        );
     }
 }
