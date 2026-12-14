@@ -1965,23 +1965,11 @@ mod tests {
             (path("/org/bluez/hci1"), adapter_row("dongle", false, false)),
             (
                 path("/org/bluez/hci0/dev_on_first"),
-                listed_on(
-                    "11:11:11:11:11:11",
-                    "first",
-                    true,
-                    false,
-                    "/org/bluez/hci0",
-                ),
+                listed_on("11:11:11:11:11:11", "first", true, false, "/org/bluez/hci0"),
             ),
             (
                 path("/org/bluez/hci1/dev_on_second"),
-                listed_on(
-                    "22:22:22:22:22:22",
-                    "second",
-                    true,
-                    true,
-                    "/org/bluez/hci1",
-                ),
+                listed_on("22:22:22:22:22:22", "second", true, true, "/org/bluez/hci1"),
             ),
             (
                 path("/org/bluez/hci0/dev_unparented"),
@@ -3312,10 +3300,7 @@ mod tests {
                     ("Adapter", v_object_path("/org/bluez/hci0")),
                     ("Paired", v_flag(self.paired.load(Ordering::Relaxed))),
                     ("Trusted", v_flag(self.trusted.load(Ordering::Relaxed))),
-                    (
-                        "Connected",
-                        v_flag(self.connected.load(Ordering::Relaxed)),
-                    ),
+                    ("Connected", v_flag(self.connected.load(Ordering::Relaxed))),
                 ],
             )
         }
@@ -3403,7 +3388,10 @@ mod tests {
 
     impl AdapterState {
         fn note(&self, call: &str) {
-            self.calls.lock().expect("the call log").push(call.to_owned());
+            self.calls
+                .lock()
+                .expect("the call log")
+                .push(call.to_owned());
         }
 
         /// The device calls, in the order they arrived on the bus.
