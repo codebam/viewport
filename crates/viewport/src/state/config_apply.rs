@@ -598,6 +598,25 @@ impl ViewportState {
                 // the layout still hears about the change.
                 self.output_configure_applied.remove(&name);
             }
+            // A head the new block does not name at all has lost its ICC
+            // profile the same way a head that stops naming the `icc` key has
+            // (`apply_output_config` unloads those): the profile was loaded
+            // on the file's word, and a block that no longer names the head
+            // must not leave its calibration — ramp and cube — installed and
+            // re-applied on every VT restore. Only a head that was named
+            // before and is named no longer; a head never in the block never
+            // had a profile to unload.
+            let dropped_icc: Vec<String> = self
+                .output_config
+                .iter()
+                .filter(|(name, previous)| {
+                    previous.icc.is_some() && !file.outputs.contains_key(*name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in dropped_icc {
+                self.unload_output_icc(&name);
+            }
             self.output_config = file.outputs;
             // Carried out here too, and not left for the next hotplug: the
             // block is otherwise applied only where an output arrives, and a

@@ -147,7 +147,61 @@ pub(super) fn finite_clamp(value: f64) -> f64 {
     }
 }
 
-/// What to send a monitor so that an sRGB picture looks like sRGB.
+/// A display transform parsed from a profile, before its cube is baked.
+///
+/// Split from [`DisplayTransform`] so the parse and the bake can happen on
+/// different threads: parsing is cheap (tag tables, curve samples), and
+/// baking the 33³ cube — above all the inverted-LUT solve — is the part
+/// that can stall the event loop for seconds. `load_output_icc` parses on
+/// the loop (so its warnings land with the reload that asked for them),
+/// hands the parsed transform to a worker, and installs the finished cube
+/// when the worker answers. See `state/outputs.rs`.
+pub struct ParsedTransform {
+    kind: Kind,
+    /// sRGB encoded → PCS XYZ D50.
+    srgb_to_pcs: Mat3,
+}
+
+impl ParsedTransform {
+    /// Bake the 33³ cube. The expensive half: every voxel through
+    /// [`Self::map`], and for an inverted LUT every voxel through a Newton
+    /// solve with a bounded-bisection fallback.
+    pub fn bake(self) -> DisplayTransform {
+        let mut transform = DisplayTransform {
+            kind: self.kind,
+            srgb_to_pcs: self.srgb_to_pcs,
+            lut: Vec::new(),
+        };
+        transform.lut = transform.bake();
+        transform
+    }
+
+    /// The transform itself: an sRGB encoded colour in, the display's encoded
+    /// colour out. Out-of-gamut colours are clipped, which is what a screen
+    /// with no room for them can do.
+    pub fn map(&self, srgb: [f64; 3]) -> [f64; 3] {
+        map_kind(&self.kind, self.srgb_to_pcs, srgb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The baked cube
+// ---------------------------------------------------------------------------
+
+/// The display transform with its cube baked: what the renderer samples.
+///
+/// Produced by [`ParsedTransform::bake`] (on a worker) or by
+/// [`DisplayTransform::for_profile`] (which parses and bakes in one call,
+/// for tests and any caller with no loop to protect).
+pub struct DisplayTransform {
+    kind: Kind,
+    /// sRGB encoded → PCS XYZ D50.
+    srgb_to_pcs: Mat3,
+    /// `r + g*N + b*N²` entries, each `[r, g, b, 1.0]`, display encoded.
+    lut: Vec<[f32; 4]>,
+}
+
+/// The ways a display profile can say what the panel does.
 ///
 /// A matrix-shaper display profile is three primaries (rXYZ, gXYZ, bXYZ, as PCS
 /// XYZ relative to D50) and three transfer curves (rTRC, gTRC, bTRC, device
@@ -159,9 +213,7 @@ pub(super) fn finite_clamp(value: f64) -> f64 {
 /// at bake time — output curves inverted, the 3D CLUT solved by Newton on the
 /// tetrahedral interpolant with bounded bisection as the fallback, input curves
 /// and matrices inverted, and out-of-gamut PCS clamped deterministically to the
-/// device gamut boundary. Both `XYZ ` and `Lab ` PCS are read. Either way,
-/// `lut` is that function sampled on a cube, which is the form the renderer can
-/// upload as a 3D texture.
+/// device gamut boundary. Both `XYZ ` and `Lab ` PCS are read.
 ///
 /// The matrix description is tried first, so a profile that carries both keeps
 /// the transform it shipped with; the LUT is what a profile with no primaries
@@ -169,15 +221,6 @@ pub(super) fn finite_clamp(value: f64) -> f64 {
 /// any present tag this cannot read whole, and any curve, matrix or CLUT whose
 /// inverse is not well-defined — a profile that cannot be understood is not a
 /// reason to guess a transform, and the log names the rule that refused it.
-pub struct DisplayTransform {
-    kind: Kind,
-    /// sRGB encoded → PCS XYZ D50.
-    srgb_to_pcs: Mat3,
-    /// `r + g*N + b*N²` entries, each `[r, g, b, 1.0]`, display encoded.
-    lut: Vec<[f32; 4]>,
-}
-
-/// The ways a display profile can say what the panel does.
 enum Kind {
     /// Three primaries and three transfer curves, read backwards.
     Matrix {
@@ -193,13 +236,106 @@ enum Kind {
 }
 
 impl DisplayTransform {
-    /// Read a display profile: matrix-shaper first, then a PCS → device LUT,
-    /// then an inverted device → PCS LUT. Anything else logs the rule that
-    /// refused it and returns `None`: a profile that cannot be understood is
-    /// not a reason to guess a transform.
+    /// Read a display profile and bake its cube: matrix-shaper first, then a
+    /// PCS → device LUT, then an inverted device → PCS LUT. Anything else
+    /// logs the rule that refused it and returns `None`: a profile that
+    /// cannot be understood is not a reason to guess a transform.
+    ///
+    /// For callers with no event loop to protect (tests, tools); the
+    /// compositor's own load path parses with
+    /// [`ParsedTransform::for_profile`] and bakes on a worker.
+    #[allow(dead_code)]
+    pub fn for_profile(profile: &[u8]) -> Option<Self> {
+        match ParsedTransform::parse(profile) {
+            Ok(parsed) => Some(parsed.bake()),
+            Err(reason) => {
+                tracing::debug!("ICC display transform refused: {reason}");
+                None
+            }
+        }
+    }
+
+    /// The transform itself: an sRGB encoded colour in, the display's encoded
+    /// colour out. Out-of-gamut colours are clipped, which is what a screen
+    /// with no room for them can do.
+    pub fn map(&self, srgb: [f64; 3]) -> [f64; 3] {
+        map_kind(&self.kind, self.srgb_to_pcs, srgb)
+    }
+
+    /// The transform on a cube, in the form a 3D texture wants: r varies
+    /// fastest, then g, then b, and alpha is full because the cube is colour.
+    pub fn lut(&self) -> &[[f32; 4]] {
+        &self.lut
+    }
+
+    fn bake(&self) -> Vec<[f32; 4]> {
+        let n = LUT_SIZE;
+        let step = 1.0 / (n - 1) as f64;
+        let mut lut = Vec::with_capacity(n * n * n);
+        for blue in 0..n {
+            for green in 0..n {
+                for red in 0..n {
+                    let mapped =
+                        self.map([red as f64 * step, green as f64 * step, blue as f64 * step]);
+                    lut.push([mapped[0] as f32, mapped[1] as f32, mapped[2] as f32, 1.0]);
+                }
+            }
+        }
+        lut
+    }
+}
+
+/// One sRGB colour through a parsed kind: the body both `ParsedTransform`
+/// and `DisplayTransform` share, so the bake and a direct `map` cannot
+/// drift apart.
+fn map_kind(kind: &Kind, srgb_to_pcs: Mat3, srgb: [f64; 3]) -> [f64; 3] {
+    let linear = [
+        srgb_decode(srgb[0]),
+        srgb_decode(srgb[1]),
+        srgb_decode(srgb[2]),
+    ];
+    let pcs = mul_vec(&srgb_to_pcs, &linear);
+    match kind {
+        Kind::Matrix { decode, from_pcs } => {
+            let device = mul_vec(from_pcs, &pcs);
+            let mut out = [0.0; 3];
+            for (channel, value) in out.iter_mut().enumerate() {
+                // `finite_clamp`, not `clamp`: f64::clamp passes NaN
+                // through — a NaN channel in is a NaN channel out,
+                // which samples as a black pixel. The LUT paths below
+                // already clamp this way at their stage boundaries.
+                *value = finite_clamp(decode[channel].invert(finite_clamp(device[channel])));
+            }
+            out
+        }
+        Kind::Lut(pipeline) => {
+            // The table itself does the gamut mapping its intent
+            // describes; the screen clips what is left.
+            let encoded_pcs = pipeline.pcs_encoding.encode(pcs);
+            let device = pipeline.eval(encoded_pcs);
+            [
+                finite_clamp(device[0]),
+                finite_clamp(device[1]),
+                finite_clamp(device[2]),
+            ]
+        }
+        Kind::InvertedLut(pipeline) => {
+            let encoded_pcs = pipeline.pcs_encoding.encode(pcs);
+            let device = pipeline.eval(encoded_pcs);
+            [
+                finite_clamp(device[0]),
+                finite_clamp(device[1]),
+                finite_clamp(device[2]),
+            ]
+        }
+    }
+}
+
+impl ParsedTransform {
+    /// Parse a display profile's transform, without baking its cube.
     pub fn for_profile(profile: &[u8]) -> Option<Self> {
         match Self::parse(profile) {
-            Ok(transform) => Some(transform),
+            Ok(parsed) => Some(parsed),
             Err(reason) => {
                 tracing::debug!("ICC display transform refused: {reason}");
                 None
@@ -230,13 +366,10 @@ impl DisplayTransform {
             Some(kind) => kind,
             None => Self::lut_kind(profile, pcs)?,
         };
-        let mut transform = Self {
+        Ok(Self {
             kind,
             srgb_to_pcs: multiply(&BRADFORD_D65_TO_D50, &SRGB_TO_XYZ_D65),
-            lut: Vec::new(),
-        };
-        transform.lut = transform.bake();
-        Ok(transform)
+        })
     }
 
     fn matrix_kind(profile: &[u8]) -> Result<Option<Kind>, &'static str> {
@@ -322,74 +455,6 @@ impl DisplayTransform {
             }
         }
         Err("profile carries no complete matrix-shaper, B2A/B2D, or A2B/D2B transform")
-    }
-
-    /// The transform itself: an sRGB encoded colour in, the display's encoded
-    /// colour out. Out-of-gamut colours are clipped, which is what a screen
-    /// with no room for them can do.
-    pub fn map(&self, srgb: [f64; 3]) -> [f64; 3] {
-        let linear = [
-            srgb_decode(srgb[0]),
-            srgb_decode(srgb[1]),
-            srgb_decode(srgb[2]),
-        ];
-        let pcs = mul_vec(&self.srgb_to_pcs, &linear);
-        match &self.kind {
-            Kind::Matrix { decode, from_pcs } => {
-                let device = mul_vec(from_pcs, &pcs);
-                let mut out = [0.0; 3];
-                for (channel, value) in out.iter_mut().enumerate() {
-                    // `finite_clamp`, not `clamp`: f64::clamp passes NaN
-                    // through — a NaN channel in is a NaN channel out,
-                    // which samples as a black pixel. The LUT paths below
-                    // already clamp this way at their stage boundaries.
-                    *value = finite_clamp(decode[channel].invert(finite_clamp(device[channel])));
-                }
-                out
-            }
-            Kind::Lut(pipeline) => {
-                // The table itself does the gamut mapping its intent
-                // describes; the screen clips what is left.
-                let encoded_pcs = pipeline.pcs_encoding.encode(pcs);
-                let device = pipeline.eval(encoded_pcs);
-                [
-                    finite_clamp(device[0]),
-                    finite_clamp(device[1]),
-                    finite_clamp(device[2]),
-                ]
-            }
-            Kind::InvertedLut(pipeline) => {
-                let encoded_pcs = pipeline.pcs_encoding.encode(pcs);
-                let device = pipeline.eval(encoded_pcs);
-                [
-                    finite_clamp(device[0]),
-                    finite_clamp(device[1]),
-                    finite_clamp(device[2]),
-                ]
-            }
-        }
-    }
-
-    /// The transform on a cube, in the form a 3D texture wants: r varies
-    /// fastest, then g, then b, and alpha is full because the cube is colour.
-    pub fn lut(&self) -> &[[f32; 4]] {
-        &self.lut
-    }
-
-    fn bake(&self) -> Vec<[f32; 4]> {
-        let n = LUT_SIZE;
-        let step = 1.0 / (n - 1) as f64;
-        let mut lut = Vec::with_capacity(n * n * n);
-        for blue in 0..n {
-            for green in 0..n {
-                for red in 0..n {
-                    let mapped =
-                        self.map([red as f64 * step, green as f64 * step, blue as f64 * step]);
-                    lut.push([mapped[0] as f32, mapped[1] as f32, mapped[2] as f32, 1.0]);
-                }
-            }
-        }
-        lut
     }
 }
 
