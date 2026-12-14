@@ -490,16 +490,38 @@ fn is_session_bus(bus_address: &str) -> bool {
 
 /// What zbus's session-bus builder will connect to: `DBUS_SESSION_BUS_ADDRESS`
 /// if the environment names one, else the logind socket under
-/// `XDG_RUNTIME_DIR`, which is the same fallback the builder takes.
+/// `XDG_RUNTIME_DIR`, which is the same fallback the builder takes — and, when
+/// that directory is unset too, the `/run/user/UID` default the builder also
+/// takes.
 fn session_bus_address() -> String {
-    match std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+    session_bus_address_from(
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        unsafe { libc::geteuid() },
+    )
+}
+
+/// [`session_bus_address`], with the environment and effective uid passed in so
+/// the fallback is tested without touching the environment of the process
+/// running the tests.
+///
+/// The fallback has to be spelled as a real address — `unix:path=` and all —
+/// because [`is_session_bus`] parses addresses: a bare path reads as no session
+/// bus at all, which is the bypass the fallback exists to close.
+fn session_bus_address_from(
+    dbus_session_bus_address: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    euid: u32,
+) -> String {
+    match dbus_session_bus_address {
         Some(address) => address.to_string_lossy().into_owned(),
-        None => format!(
-            "{}/bus",
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .unwrap_or_default()
-                .to_string_lossy()
-        ),
+        None => {
+            let runtime_dir = match xdg_runtime_dir {
+                Some(dir) => dir.to_string_lossy().into_owned(),
+                None => format!("/run/user/{euid}"),
+            };
+            format!("unix:path={runtime_dir}/bus")
+        }
     }
 }
 
@@ -598,5 +620,45 @@ mod tests {
         assert!(!is_session_bus("unix:path=/run/user/1000/wayland-1"));
         assert!(!is_session_bus("unix:path=/tmp/dbus-abc"));
         assert!(!is_session_bus("unix:abstract=/tmp/dbus-abc"));
+    }
+
+    /// With `DBUS_SESSION_BUS_ADDRESS` unset — a nested or headless run
+    /// launched outside a desktop session — the builder's fallback is the
+    /// logind socket, so it must be recognised as the session bus too:
+    /// otherwise the guard above never fires on exactly the runs it exists
+    /// for, and they claim session-wide names from a desktop they cannot see.
+    ///
+    /// The fallback is an address like any other, `unix:path=` and all,
+    /// which is what [`is_session_bus`] parses; a bare path is not an
+    /// address and reads as no session bus at all.
+    #[test]
+    fn the_xdg_fallback_is_recognised_as_the_session_bus() {
+        use std::ffi::OsStr;
+
+        let fallback = session_bus_address_from(None, Some(OsStr::new("/run/user/1000")), 1000);
+        assert_eq!(fallback, "unix:path=/run/user/1000/bus");
+        assert!(is_session_bus(&fallback));
+        assert!(!serves(false, &fallback));
+        assert!(serves(true, &fallback));
+
+        // No `XDG_RUNTIME_DIR` either: the builder still reaches logind's
+        // socket, at the uid-named default, so the guard must recognise that
+        // too — a run with the whole environment stripped is the headless case
+        // this guard exists for.
+        let by_uid = session_bus_address_from(None, None, 1000);
+        assert_eq!(by_uid, "unix:path=/run/user/1000/bus");
+        assert!(is_session_bus(&by_uid));
+        assert!(!serves(false, &by_uid));
+
+        // An address the environment does name wins over the fallback, and
+        // is still the only thing that decides: a private bus named there
+        // stays claimable even under the session's runtime directory.
+        let named = session_bus_address_from(
+            Some(OsStr::new("unix:path=/tmp/dbus-abc")),
+            Some(OsStr::new("/run/user/1000")),
+            1000,
+        );
+        assert_eq!(named, "unix:path=/tmp/dbus-abc");
+        assert!(serves(false, &named));
     }
 }
