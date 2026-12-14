@@ -345,12 +345,14 @@ impl ParsedTransform {
 
     fn parse(profile: &[u8]) -> Result<Self, &'static str> {
         // One header gate for the whole file (`binary::header_ok`): length,
-        // the `acsp` signature, an RGB device space, and a PCS this reader
-        // understands. The tag-count check below is the per-file half of it.
+        // the `acsp` signature, the `mntr` profile class at a known version,
+        // an RGB device space, and a PCS this reader understands. The
+        // tag-count check below is the per-file half of it.
         // `pcs` is read below only after this passes, so the slice is safe.
         if !header_ok(profile) {
             return Err(
-                "header too short, missing 'acsp' signature, non-RGB device space, or unsupported PCS",
+                "header too short, missing 'acsp' signature, non-mntr profile class or \
+                 unknown version, non-RGB device space, or unsupported PCS",
             );
         }
         let count = be_u32(&profile[128..132]) as usize;
@@ -407,6 +409,28 @@ impl ParsedTransform {
         let r = xyz_tag(slices[0]).ok_or("rXYZ tag cannot be read whole")?;
         let g = xyz_tag(slices[1]).ok_or("gXYZ tag cannot be read whole")?;
         let b = xyz_tag(slices[2]).ok_or("bXYZ tag cannot be read whole")?;
+        // A primary is an XYZ triple a real phosphor could emit: every
+        // component finite and within the PCS range the tag encodes (the
+        // D50 media white is [0.9642, 1.0, 0.8249], REC2020's bluest primary
+        // sits at Z 0.80, and Rec. 709's red has the most negative component
+        // anyone ships, Z -0.00192). A negative Y or a component far above
+        // media white is a corrupt tag, not a wide gamut: `xyz_tag` reads
+        // S15Fixed16 happily, the singularity check below only asks for an
+        // invertible determinant, and inverting -3000× white would bake a
+        // garbage cube over the parametric path instead of refusing.
+        const PRIMARY_MIN: f64 = -0.05;
+        const PRIMARY_MAX: f64 = 2.0;
+        for primary in [r, g, b] {
+            if primary
+                .iter()
+                .any(|c| !c.is_finite() || !(PRIMARY_MIN..=PRIMARY_MAX).contains(c))
+            {
+                return Err("matrix-shaper primaries are outside the plausible PCS range");
+            }
+            if primary[1] <= 0.0 {
+                return Err("matrix-shaper primaries have a non-positive Y (luminance)");
+            }
+        }
         let to_pcs = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
         let from_pcs = invert(&to_pcs).ok_or("matrix-shaper primaries matrix is singular")?;
         let decode = [
@@ -1037,6 +1061,40 @@ pub(super) mod transform_tests {
         // A profile whose primaries have no inverse.
         let singular = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         assert!(DisplayTransform::for_profile(&profile(&singular, &srgb_curve())).is_none());
+
+        // Primaries a phosphor cannot emit — a negative component, a
+        // component far above media white, a zero-luminance primary —
+        // however invertible the matrix they form: these used to pass the
+        // singularity check and bake a garbage cube over the parametric
+        // path. Written as full matrices so the determinant is non-zero
+        // and only the sanity check can refuse them.
+        let negative = [
+            [-0.5, SRGB_D50[0][1], SRGB_D50[0][2]],
+            [0.222_504_5, SRGB_D50[1][1], SRGB_D50[1][2]],
+            [0.013_932_2, SRGB_D50[2][1], SRGB_D50[2][2]],
+        ];
+        assert!(
+            DisplayTransform::for_profile(&profile(&negative, &srgb_curve())).is_none(),
+            "a negative primary component must be refused"
+        );
+        let huge = [
+            [3000.0, SRGB_D50[0][1], SRGB_D50[0][2]],
+            [SRGB_D50[1][0], SRGB_D50[1][1], SRGB_D50[1][2]],
+            [SRGB_D50[2][0], SRGB_D50[2][1], SRGB_D50[2][2]],
+        ];
+        assert!(
+            DisplayTransform::for_profile(&profile(&huge, &srgb_curve())).is_none(),
+            "an implausibly large primary must be refused"
+        );
+        let dark = [
+            [SRGB_D50[0][0], 0.0, SRGB_D50[0][2]],
+            [SRGB_D50[1][0], 0.0, SRGB_D50[1][2]],
+            [SRGB_D50[2][0], 0.0, SRGB_D50[2][2]],
+        ];
+        assert!(
+            DisplayTransform::for_profile(&profile(&dark, &srgb_curve())).is_none(),
+            "a zero-luminance primary must be refused"
+        );
     }
 
     /// The six corrupt-header shapes this reader must fail safe on, each
@@ -1117,13 +1175,31 @@ pub(super) mod transform_tests {
         bad_para.extend_from_slice(&[0u8; 28]);
         assert!(DisplayTransform::for_profile(&profile(&SRGB_D50, &bad_para)).is_none());
 
-        // A non-RGB device space, however honest the tags behind it.
+        // A device space this reader does not consume, a profile class
+        // other than `mntr`, an unknown version, a missing `acsp`, and an
+        // unsupported PCS — however honest the tags behind them.
         for device in [b"CMYK", b"GRAY", b"Lab ", b"XYZ "] {
             let mut lying = good.clone();
             lying[16..20].copy_from_slice(device);
             assert!(
                 DisplayTransform::for_profile(&lying).is_none(),
                 "a {device:?} device space must be refused"
+            );
+        }
+        for class in [b"scnr", b"prtr", b"link", b"    "] {
+            let mut lying = good.clone();
+            lying[12..16].copy_from_slice(class);
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "a {class:?} profile class must be refused"
+            );
+        }
+        for major in [0u8, 1, 3, 5, 0xFF] {
+            let mut lying = good.clone();
+            lying[8] = major;
+            assert!(
+                DisplayTransform::for_profile(&lying).is_none(),
+                "version major {major} must be refused"
             );
         }
         // And a missing `acsp` signature, and an unsupported PCS.

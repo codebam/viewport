@@ -559,6 +559,31 @@ impl ViewportState {
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
+            // The stale-ICC reap beside the mirror/VRR ones: an output whose
+            // profile was named before and is not named by the new file —
+            // the key removed, or emptied (which the loader normalizes to
+            // absent) — must lose the calibration and cube the old profile
+            // stored. Without this nothing on a later reload notices: the
+            // per-output pass below only loads profiles the file still
+            // names, so the old calibration would stay in force forever.
+            // Outputs the new file does not mention at all are left alone,
+            // like the mirror/VRR reaps: the block replaces only the heads
+            // it names.
+            let stale_icc: Vec<String> = self
+                .output_config
+                .iter()
+                .filter(|(name, previous)| {
+                    previous.icc.is_some()
+                        && file
+                            .outputs
+                            .get(*name)
+                            .is_some_and(|next| next.icc.is_none())
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in stale_icc {
+                self.clear_output_icc(&name);
+            }
             for name in stale_mirrors {
                 if let Some(output) = self.any_output_by_name(&name) {
                     // Only clear the first-application flag once the detach
@@ -1803,6 +1828,119 @@ mod lid_reload_tests {
         assert_eq!(
             lid_after_file(Some("nap"), LidAction::Blank, Some("blank".to_owned())),
             (LidAction::Blank, Some("blank".to_owned()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod icc_reload_tests {
+    /// Which names a reload has to reap the ICC calibration for: a head
+    /// whose previous config named a profile and whose new config names
+    /// none — the `icc` key removed, or emptied (the loader normalizes an
+    /// empty value to absent). Still-named, never-named and
+    /// not-mentioned-at-all heads are left alone, exactly as the
+    /// mirror/VRR reaps leave theirs. Free function over the config maps
+    /// because `ViewportState` cannot be built in a unit test.
+    fn stale_icc_names(
+        previous: &std::collections::HashMap<String, crate::config::OutputConfig>,
+        next: &std::collections::HashMap<String, crate::config::OutputConfig>,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = previous
+            .iter()
+            .filter(|(name, prior)| {
+                prior.icc.is_some()
+                    && next
+                        .get(*name)
+                        .is_some_and(|following| following.icc.is_none())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn config_with(icc: Option<&str>) -> crate::config::OutputConfig {
+        crate::config::OutputConfig {
+            icc: icc.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reload_that_un_names_a_profile_reaps_its_calibration() {
+        let mut previous = std::collections::HashMap::new();
+        previous.insert("DP-1".to_owned(), config_with(Some("/p/dp.icc")));
+        previous.insert("HDMI-A-1".to_owned(), config_with(Some("/p/hdmi.icc")));
+        previous.insert("eDP-1".to_owned(), config_with(None));
+
+        let mut next = std::collections::HashMap::new();
+        // DP-1: the key is gone.
+        next.insert("DP-1".to_owned(), config_with(None));
+        // HDMI-A-1: still named.
+        next.insert("HDMI-A-1".to_owned(), config_with(Some("/p/hdmi.icc")));
+        // eDP-1: was never named, is not named now.
+        next.insert("eDP-1".to_owned(), config_with(None));
+        // DP-2: not mentioned before, named now — nothing to reap.
+        next.insert("DP-2".to_owned(), config_with(Some("/p/dp2.icc")));
+
+        assert_eq!(stale_icc_names(&previous, &next), vec!["DP-1"]);
+    }
+
+    #[test]
+    fn a_head_the_new_file_does_not_mention_is_left_alone() {
+        // Like the mirror/VRR reaps: the outputs block replaces only the
+        // heads it names. A previous profile on a head the new file omits
+        // entirely is not reaped by this pass — `apply_output_config`'s
+        // no-profile arm is what withdraws it when that head is next
+        // applied.
+        let mut previous = std::collections::HashMap::new();
+        previous.insert("DP-1".to_owned(), config_with(Some("/p/dp.icc")));
+        let next = std::collections::HashMap::new();
+        assert!(stale_icc_names(&previous, &next).is_empty());
+    }
+
+    /// The reap in `load_config` has to run the withdrawal, in the same
+    /// place and shape as the mirror/VRR ones it sits beside, and the
+    /// decision itself must keep the previous-named / now-unnamed shape —
+    /// not a blanket clear of every head's calibration on every reload,
+    /// which would throw away a profile a reload did not touch. Pinned on
+    /// the source, whole-line comments stripped: prose quoting the code
+    /// must not satisfy it.
+    #[test]
+    fn the_reload_reap_withdraws_a_stale_profile() {
+        let source = include_str!("config_apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = strip(source);
+
+        let stale = body
+            .find("let stale_icc: Vec<String> = self")
+            .expect("the stale-ICC reap in load_config");
+        let reap = &body[stale..];
+        let detach = reap
+            .find("for name in stale_mirrors")
+            .expect("the mirror reap beside the ICC one");
+        let decision = &reap[..detach];
+        assert!(
+            decision.contains("previous.icc.is_some()"),
+            "only a head whose previous config named a profile is reaped"
+        );
+        assert!(
+            decision.contains("next.icc.is_none()"),
+            "only a head the new file leaves unnamed is reaped"
+        );
+        assert!(
+            reap[..reap
+                .find("self.output_config = file.outputs;")
+                .expect("the outputs assignment in load_config")]
+                .contains("self.clear_output_icc(&name);"),
+            "the reap must withdraw the stored calibration and cube before \
+             the new block replaces the old one"
         );
     }
 }

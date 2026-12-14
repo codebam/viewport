@@ -145,6 +145,8 @@ mod tests {
     fn profile(signature: &[u8; 4], tag: &[u8]) -> Vec<u8> {
         let offset = 132 + 12;
         let mut bytes = vec![0u8; offset];
+        bytes[8] = 4;
+        bytes[12..16].copy_from_slice(b"mntr");
         bytes[16..20].copy_from_slice(b"RGB ");
         bytes[20..24].copy_from_slice(b"XYZ ");
         bytes[36..40].copy_from_slice(b"acsp");

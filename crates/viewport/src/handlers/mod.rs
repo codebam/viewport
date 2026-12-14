@@ -326,6 +326,10 @@ impl crate::gamma::GammaControlHandler for ViewportState {
         &mut self.gamma_state
     }
 
+    fn session_locked(&mut self) -> bool {
+        self.locked
+    }
+
     fn gamma_size(&mut self, output: &smithay::output::Output) -> Option<u32> {
         self.output_gamma_size(output)
     }
