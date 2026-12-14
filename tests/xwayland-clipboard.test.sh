@@ -270,9 +270,9 @@ place_view "$view_id"
 "$viewport" msg --socket "$socket" -t view.focus --id "$view_id" >/dev/null 2>&1
 
 wait "$client_pid"
-x_pasted=$(cat "$workdir/x-paste.out")
 x_status=$?
 client_pid=
+x_pasted=$(cat "$workdir/x-paste.out")
 if [ "$x_status" -ne 0 ]; then
 	echo "FAIL: the X11 client could not paste — $(cat "$workdir/client.err")" >&2
 	failures=$((failures + 1))
