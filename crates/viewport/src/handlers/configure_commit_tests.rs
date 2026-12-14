@@ -1374,3 +1374,73 @@ fn game_content_type_on_a_desynced_subsurface_reaches_the_view_cache_and_vrr() {
         "game-or-video VRR must follow a content type the subsurface declared"
     );
 }
+
+/// `desired_vrr` follows the fullscreen a window is *drawing*, not the one
+/// the compositor has decided on. `wants_fullscreen` is true from the moment
+/// a request lands — while the window is still drawing at whatever size it
+/// had — so VRR keyed on it followed a request the client had not yet
+/// acknowledged, contrary to the drawn-state rule `View::is_fullscreen`
+/// documents and `auto_hdr` follows. The window here is already drawn over
+/// the whole output (as a maximized window is), so the rectangle condition
+/// holds throughout and only the acked state differs: no VRR while the
+/// request is pending, VRR once the ack commit lands.
+#[test]
+fn desired_vrr_follows_the_acknowledged_fullscreen_not_the_pending_request() {
+    let mut h = Harness::new("vrr-fs-ack");
+    let (id, surface, xdg_surface, _toplevel, _buffer) = h.create_and_map(1920, 1080, "vrr-fs-ack");
+    // Over the whole output, the way a maximized window already is when
+    // fullscreen is requested on it.
+    let window = h.state.views.get(id).expect("view").window.clone();
+    h.state.space.map_element(window, (0, 0), false);
+    h.state.output_vrr.insert(
+        "UNIT-1".to_owned(),
+        viewport_ipc::event::VrrMode::Fullscreen,
+    );
+    h.pump();
+    assert!(
+        !h.state.desired_vrr(&h._output),
+        "no fullscreen state at all must not ask for VRR"
+    );
+
+    // Decided and configured, but nothing acknowledged yet: the pending
+    // answer says fullscreen, the drawn state does not, and the rectangle
+    // already covers the output — so the old reader fired here.
+    h.client.configure_serials.clear();
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFullscreen {
+            id,
+            fullscreen: true,
+        });
+    h.pump();
+    let view = h.state.views.get(id).expect("view");
+    assert!(
+        view.wants_fullscreen(),
+        "the compositor has decided on fullscreen"
+    );
+    assert!(
+        !view.is_fullscreen(),
+        "the client has acknowledged nothing: the window is not drawing fullscreen"
+    );
+    assert!(
+        !h.state.desired_vrr(&h._output),
+        "VRR must not follow a fullscreen request the client has not drawn in"
+    );
+
+    // The ack arrives with a commit, and now the drawn state is fullscreen.
+    let serial = h
+        .client
+        .configure_serials
+        .pop()
+        .expect("fullscreen configure");
+    xdg_surface.ack_configure(serial);
+    surface.commit();
+    h.pump();
+    assert!(
+        h.state.views.get(id).expect("view").is_fullscreen(),
+        "the acknowledged state is fullscreen after the ack commit"
+    );
+    assert!(
+        h.state.desired_vrr(&h._output),
+        "fullscreen-mode VRR must follow the acknowledged fullscreen"
+    );
+}

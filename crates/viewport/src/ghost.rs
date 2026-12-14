@@ -315,6 +315,37 @@ impl Ghost {
         motion: GhostMotion,
         slide_dx: f64,
     ) -> Self {
+        Self::new_at(
+            pixels,
+            size,
+            location,
+            drawn,
+            motion,
+            slide_dx,
+            Instant::now(),
+        )
+    }
+
+    /// A ghost whose fade started at `started` — the instant its window
+    /// closed — rather than at the instant it was photographed.
+    ///
+    /// A snapshot can be taken frames after the close (a burst of closes is
+    /// spread over passes, and a pass can be delayed), so starting the fade
+    /// at the photograph stretches the close past the motion duration the
+    /// user configured. The snapshot still only ever fades for the remainder
+    /// of that duration, which is what `ClosingView::queued_at` has always
+    /// bounded: a close already spent by the time its photograph is taken is
+    /// never queued, and one photographed part-way through is already spent
+    /// in part.
+    pub fn new_at(
+        pixels: &[u8],
+        size: Size<i32, Physical>,
+        location: Point<f64, Logical>,
+        drawn: Size<i32, Logical>,
+        motion: GhostMotion,
+        slide_dx: f64,
+        started: Instant,
+    ) -> Self {
         let buffer = MemoryRenderBuffer::from_slice(
             pixels,
             Fourcc::Xrgb8888,
@@ -330,7 +361,7 @@ impl Ghost {
             src: Rectangle::from_size((size.w as f64, size.h as f64).into()),
             bytes: (size.w.max(0) as usize) * (size.h.max(0) as usize) * 4,
             id: Id::new(),
-            started: Instant::now(),
+            started,
             motion,
             slide_dx,
         }
@@ -472,13 +503,14 @@ mod tests {
         // photographs it (`ClosingView::queued_at`), which is the instant the
         // fade is owed from.
         let closed = Instant::now() - Duration::from_secs(1);
-        let ghost = Ghost::new(
+        let ghost = Ghost::new_at(
             &[0; 4],
             (1, 1).into(),
             (0.0, 0.0).into(),
             (1, 1).into(),
             motion,
             0.0,
+            closed,
         );
         let elapsed = ghost.started.elapsed();
         let alpha = ghost.sample(elapsed).expect("a 2s fade is live").alpha;
@@ -488,8 +520,13 @@ mod tests {
             elapsed
         );
         assert!(
-            elapsed < Duration::from_millis(50),
-            "the ghost's clock starts when it is photographed, not when the window closed"
+            elapsed >= Duration::from_millis(900),
+            "the ghost's clock must start when the window closed, not when it was photographed: \
+             it was {elapsed:?} old"
+        );
+        assert!(
+            (alpha - 0.5).abs() < 0.05,
+            "a 2s fade photographed 1s after the close must already be half spent: alpha {alpha:.3}"
         );
     }
 

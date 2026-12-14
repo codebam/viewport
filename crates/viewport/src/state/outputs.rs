@@ -126,7 +126,7 @@ impl ViewportState {
                 continue;
             }
             fullscreen |=
-                view.wants_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
+                view.is_fullscreen() && geometry.is_some_and(|area| layout.contains_rect(area));
             // The same answer the tree walk in `View::content_type` gives,
             // cached on the view when the commit that could change it arrived
             // (`notify_content_change`). Walking here instead locked every
@@ -532,6 +532,7 @@ impl ViewportState {
                     &output,
                     self.output_is_enabled(&output),
                     self.output_mirrors.contains_key(&output.name()),
+                    self.output_mirrors.get(&output.name()).cloned(),
                     self.space
                         .output_geometry(&output)
                         .map(|geometry| geometry.loc)
@@ -570,6 +571,14 @@ impl ViewportState {
             if let Some(mode) = change.mode {
                 if !self.set_output_mode(&output, mode) {
                     programmed = false;
+                    // The CRTC is still scanning the old mode. Nothing else
+                    // in this change may be described to clients as if the
+                    // new shape had landed: a scale, transform, position or
+                    // VRR policy applied on top of a refused mode would tell
+                    // clients a layout the panel is not producing. The
+                    // configuration has already failed; leave this head as it
+                    // was and let the re-advertisement below say so.
+                    continue;
                 }
             }
             if change.transform.is_some() || change.scale.is_some() {
@@ -1510,6 +1519,22 @@ mod output_mode_tests {
             body.contains("\n        programmed\n    }"),
             "apply_output_configuration must return the programming result, not unconditional success"
         );
+        // And nothing else in that change may be applied on top of a refused
+        // mode: the scale/transform, position and VRR lines below the modeset
+        // would describe a shape the CRTC is not scanning. The refused arm
+        // has to leave the change before any of them runs.
+        let refused = &body[body
+            .find("if !self.set_output_mode(&output, mode)")
+            .expect("the modeset refusal in apply_output_configuration")..];
+        assert!(
+            refused.contains("continue;")
+                && refused.find("continue;").unwrap()
+                    < refused
+                        .find("change.transform")
+                        .expect("the transform application in apply_output_configuration"),
+            "a refused mode must stop the rest of that change (scale/transform, \
+             position, VRR) instead of describing a layout the panel is not producing"
+        );
     }
 
     /// The other half of the stale-control bug: `output_removed` cleaned the
@@ -1552,6 +1577,14 @@ mod output_mode_tests {
             body.contains("self.output_vrr_wanted.remove(name)")
                 && body.contains("self.output_vrr_effective.remove(name)"),
             "output_removed must drop the VRR bookkeeping for the name too"
+        );
+        assert!(
+            body.contains("self.gamma_ramps.remove(name)")
+                && body.contains("self.gamma_vcgt.remove(name)")
+                && body.contains("self.icc_cubes.remove(name)"),
+            "output_removed must drop the dead head's client gamma ramp, its ICC \
+             calibration ramp and its colour cube: a replugged panel under the \
+             same name must not inherit the previous panel's calibration"
         );
     }
 

@@ -700,11 +700,21 @@ impl View {
         self.acked_fullscreen = false;
         self.visible = true;
         self.minimized = false;
-        // Preserve an explicit capture policy across null-buffer unmap/remap so
-        // a window revoked via `view.capture false` cannot leak into captures
-        // on remap before the shell re-asserts its rule.
+        // Fail closed across a null-buffer unmap/remap. An explicit capture
+        // policy survives: a window revoked via `view.capture false` cannot
+        // leak into captures on remap before the shell re-asserts its rule.
+        // An unresolved window (no rule has answered yet — the shell is still
+        // starting, or has not spoken for this window) also goes to false:
+        // remap re-derives the answer from the rules (`mapped_with_buffer`
+        // runs `initially_allows_capture` for an unresolved view), and until
+        // that runs an allowed capture here would include the window before
+        // the derivation has had its say — exactly the window a
+        // `capture: false` rule may be about to name. The derivation restores
+        // an allowed capture on remap for a window no rule denies, so this
+        // window is only ever darker until its own remap, never permanently
+        // denied.
         if !self.capture_resolved {
-            self.capture_allowed = true;
+            self.capture_allowed = false;
         }
         self.scale = 1.0;
         self.clip = None;
@@ -1192,5 +1202,48 @@ mod tests {
         let identity = ProcessIdentity::for_pid(pid).expect("this process is in procfs");
         assert_eq!(identity.pid, pid);
         assert_eq!(identity.start_time, process_stat(pid).unwrap().start_time);
+    }
+
+    /// A null-buffer unmap must fail closed on capture for a view whose
+    /// policy nobody has resolved yet, and preserve an explicit one.
+    ///
+    /// `reset_for_unmap` used to reset an unresolved view to
+    /// `capture_allowed = true`: the next map re-derives the answer from the
+    /// rules, but between the unmap and that derivation a capture could
+    /// include a window a `capture: false` rule is about to name. An
+    /// explicitly resolved policy (the shell's, or a `view.capture`) is the
+    /// other half: it survives the unmap untouched either way, because
+    /// re-deriving on remap would undo a permission — or a denial — somebody
+    /// already granted. A bare `View` cannot be built outside `Views::insert`
+    /// (the unmap path reaches it through a live window), so the two arms are
+    /// pinned on the source the way the other reset guards in this crate are:
+    /// comments stripped, so prose quoting either arm cannot satisfy it.
+    #[test]
+    fn reset_for_unmap_fails_closed_for_unresolved_and_preserves_resolved_capture() {
+        let source = include_str!("views.rs");
+        let start = source
+            .find("pub fn reset_for_unmap(")
+            .expect("reset_for_unmap in views.rs");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    /// Where a key was last found")
+            .unwrap_or(rest.len());
+        let body: String = rest[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("if !self.capture_resolved"),
+            "the capture reset has to be gated on whether a policy was resolved"
+        );
+        assert!(
+            body.contains("self.capture_allowed = false;"),
+            "an unresolved view must fail closed across the unmap"
+        );
+        assert!(
+            !body.contains(&format!("self.capture_allowed = {}", "true;")),
+            "no arm of the reset may open capture back up"
+        );
     }
 }

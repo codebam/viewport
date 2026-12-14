@@ -195,8 +195,14 @@ impl ViewportState {
             renderer,
             |pixels, size| {
                 if size.w > 0 && size.h > 0 {
-                    ghost = Some(crate::ghost::Ghost::new(
-                        pixels, size, location, drawn, motion, slide_dx,
+                    ghost = Some(crate::ghost::Ghost::new_at(
+                        pixels,
+                        size,
+                        location,
+                        drawn,
+                        motion,
+                        slide_dx,
+                        closing.queued_at,
                     ));
                 }
                 Ok(())
