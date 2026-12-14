@@ -899,9 +899,7 @@ fn run() -> Result<()> {
                         // bar finishing, a chat client clearing a message it
                         // has shown) waits forever for. The specification
                         // requires the report, with reason 3.
-                        state
-                            .notifications
-                            .closed(id, crate::notification::CloseReason::ByRequest);
+                        state.notification_ended(id, crate::notification::CloseReason::ByRequest);
                         if state.notification_history.forget(id) {
                             state.publish_notification_history();
                         }
