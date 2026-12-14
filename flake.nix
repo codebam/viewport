@@ -1847,7 +1847,24 @@
                 chromiumBin = cfg.chromiumBinary;
               });
 
-            environment.systemPackages = [ cfg.package ];
+            # The session, and the gdb the stall capture insists on.
+            #
+            # scripts/stall-watch.py runs exactly /run/current-system/sw/bin/gdb
+            # and refuses anything else — the lookup it replaced took the first
+            # executable of /home/*/.nix-profile/bin/gdb, which is a directory
+            # its owner can replace, and that lookup used to end in a root
+            # process exec'ing it. Naming a fixed path is only a fix if the
+            # path exists, and on a host that has never had a debugger
+            # installed it does not: the capture then refuses with "no gdb at
+            # ..." instead of taking a backtrace. So the module that installs
+            # the unit installs the gdb it runs.
+            #
+            # gdb's closure is a few hundred MB and is the largest single thing
+            # this module adds. That is the price of not executing a binary out
+            # of somebody's home; a host that would rather name its own gdb can
+            # replace the list (`lib.mkForce [ cfg.package myGdb ]`) and the
+            # capture will still ask for the fixed path.
+            environment.systemPackages = [ cfg.package pkgs.gdb ];
 
             # The config-rendering options are a no-op in userConfig mode;
             # say so rather than let a setting silently not reach the session.
@@ -1877,6 +1894,56 @@
             services.seatd.enable = true;
             security.polkit.enable = true;
             hardware.graphics.enable = true;
+
+            # The stall capture, and the only place its privilege lives.
+            #
+            # scripts/stall-watch.py attaches gdb to the compositor and takes
+            # every thread's backtrace when the event loop stops answering.
+            # That needs CAP_SYS_PTRACE while kernel.yama.ptrace_scope is
+            # non-zero, which is the default — but it does not need root, and
+            # giving it root was the defect: the script then resolved gdb out
+            # of /home/*/.nix-profile (a directory its owner can replace),
+            # accepted a control socket from world-writable /tmp, and wrote the
+            # result into that socket owner's home through a symlink-following
+            # open().
+            #
+            # The capability goes here instead of into a sysctl. The unit runs
+            # as the socket's owner (`User=%i`), carries that one capability as
+            # an ambient set, and can write nothing outside its own
+            # StateDirectory= — which is where the capture file goes, so the
+            # backtrace lands in a directory that user owns and nobody else
+            # can read. kernel.yama.ptrace_scope is deliberately untouched:
+            # zero would weaken ptrace protection for every process on the
+            # host, a much larger grant than one backtrace needs.
+            #
+            # Nothing starts this on its own. It is a diagnostic someone asks
+            # for, so the template is installed and never enabled; the script
+            # starts one instance per user (`viewport-stall-capture@codebam`)
+            # and tails what it writes.
+            systemd.services."viewport-stall-capture@" = {
+              description = "Capture backtraces from a stalled Viewport event loop (%i)";
+              serviceConfig = {
+                Type = "simple";
+                User = "%i";
+                ExecStart = "${pkgs.python3}/bin/python3 ${./scripts/stall-watch.py} --inside-unit";
+                AmbientCapabilities = [ "CAP_SYS_PTRACE" ];
+                # Everything but the one capability the attach needs is
+                # dropped, so this process can ptrace and do almost nothing
+                # else: no setuid or setgid files, no writing outside its own
+                # state directory, no new privileges for gdb.
+                CapabilityBoundingSet = [ "CAP_SYS_PTRACE" ];
+                NoNewPrivileges = true;
+                ProtectSystem = "strict";
+                ProtectHome = "read-only";
+                PrivateTmp = true;
+                RestrictSUIDSGID = true;
+                StateDirectory = "viewport-stall-capture/%i";
+                StateDirectoryMode = "0700";
+                # The script names gdb by absolute path; PATH is still set
+                # because gdb looks up its own helpers and debuginfod by name.
+                Environment = [ "PATH=/run/current-system/sw/bin" ];
+              };
+            };
 
             # The built-in lock screen's PAM policy. The authenticator
             # (crates/viewport/src/lock.rs) prefers a service named after the
