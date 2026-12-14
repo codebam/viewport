@@ -76,23 +76,75 @@ pub fn with_deadline<T: Send + 'static>(
 /// spends its time blocked on method calls that can take seconds — pairing,
 /// associating with an access point — and a signal that arrives during one of
 /// those must not be dropped.
+///
+/// The feed's end is reported, not swallowed. The stream yields an error or
+/// simply ends when the bus connection goes away, and a reader that flattened
+/// the errors away and then fell off the end of its loop left no trace: the
+/// worker it fed went on answering commands over a dead connection — every
+/// read failing into the same unavailable snapshot — with nothing in the log
+/// to say the signals had stopped. So an error stops the feed, the end of the
+/// stream is said out loud, and `ended` is called either way. What a caller
+/// does with that is its own to decide — the Bluetooth worker ends, so the
+/// compositor's next command starts another on a fresh connection — and a
+/// caller with nothing to decide passes a no-op and at least gets the log
+/// lines.
 pub fn pump<C: Send + 'static>(
     connection: crate::dbus::sync::Connection,
     commands: mpsc::Sender<C>,
     thread: &str,
     rule: String,
     handle: fn(&zbus::Message, &mpsc::Sender<C>),
+    ended: fn(&mpsc::Sender<C>),
 ) -> anyhow::Result<()> {
     let rule = zbus::MatchRule::try_from(rule.as_str())?.to_owned();
     let messages = crate::dbus::sync::MessageIterator::for_match_rule(rule, &connection, None)?;
+    let thread = thread.to_owned();
     std::thread::Builder::new()
-        .name(thread.to_owned())
+        .name(thread.clone())
         .spawn(move || {
-            for message in messages.flatten() {
-                handle(&message, &commands);
-            }
+            drive(
+                &thread,
+                messages,
+                |message| handle(message, &commands),
+                || ended(&commands),
+            )
         })?;
     Ok(())
+}
+
+/// Read one signal feed to its end, handing each message over and reporting
+/// the end however it came.
+///
+/// Split from [`pump`] so the stopping rules are tested without a bus: the
+/// messages are handed over in order, the first error is logged and stops the
+/// feed — an error here is the connection going away rather than one bad
+/// message to skip past, which is why they are not flattened away — a clean
+/// end is logged too, and `ended` runs exactly once, on error and on clean
+/// end alike. `feed` is only for the log lines, which name the thread whose
+/// feed it was.
+fn drive<T, E, I>(feed: &str, messages: I, mut handle: impl FnMut(&T), ended: impl FnOnce())
+where
+    I: IntoIterator<Item = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let mut failed = false;
+    for message in messages {
+        match message {
+            Ok(message) => handle(&message),
+            Err(error) => {
+                tracing::warn!("{feed}: the signal feed failed: {error}");
+                failed = true;
+                break;
+            }
+        }
+    }
+    // Said here rather than only at the error: a stream that ends cleanly —
+    // the connection closed under it — is the common way a bus goes away,
+    // and silence here is what made a dead feed look like a quiet one.
+    if !failed {
+        tracing::warn!("{feed}: the signal feed ended");
+    }
+    ended();
 }
 
 /// The half of a bus error that was written for a person.
@@ -133,6 +185,7 @@ pub fn complaint<E: Into<zbus::Error>>(error: E) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     #[test]
@@ -162,5 +215,61 @@ mod tests {
 
         let other = zbus::Error::Unsupported;
         assert_eq!(complaint(other), zbus::Error::Unsupported.to_string());
+    }
+
+    /// A feed hands its messages over in order and calls `ended` exactly
+    /// once when it runs out, so a worker whose signals died is told, not
+    /// left believing the bus is quiet.
+    #[test]
+    fn a_feed_reports_its_end_once() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reported = feed_seen(&seen, [Ok(1), Ok(2)]);
+        assert_eq!(*seen.lock().expect("seen"), [1, 2]);
+        assert_eq!(reported.load(Ordering::SeqCst), true);
+    }
+
+    /// The first error stops the feed rather than being skipped past, and
+    /// `ended` still runs once: an error here is the connection going away,
+    /// and a message after it would be handed over by a stream that has
+    /// already failed.
+    #[test]
+    fn a_feed_stops_at_its_first_error_and_still_reports() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reported = feed_seen(&seen, [Ok(1), Err("the bus went away"), Ok(2)]);
+        assert_eq!(*seen.lock().expect("seen"), [1]);
+        assert_eq!(reported.load(Ordering::SeqCst), true);
+    }
+
+    /// An empty feed — the connection closing under the stream before
+    /// anything arrives — hands over nothing and still reports its end,
+    /// which is the dead-bus case a flattened loop used to end on in
+    /// silence.
+    #[test]
+    fn an_empty_feed_still_reports() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reported = feed_seen(&seen, []);
+        assert!(seen.lock().expect("seen").is_empty());
+        assert_eq!(reported.load(Ordering::SeqCst), true);
+    }
+
+    /// Drive one feed over `items`, collecting what was handed over and
+    /// whether the end was reported. The error is a `&str`, which is
+    /// `Display`, as a bus error is.
+    fn feed_seen(
+        seen: &std::sync::Arc<std::sync::Mutex<Vec<i32>>>,
+        items: impl IntoIterator<Item = Result<i32, &'static str>>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_flag = reported.clone();
+        let seen = seen.clone();
+        drive(
+            "test-signals",
+            items,
+            |message| seen.lock().expect("seen").push(*message),
+            move || {
+                ended_flag.store(true, Ordering::SeqCst);
+            },
+        );
+        reported
     }
 }

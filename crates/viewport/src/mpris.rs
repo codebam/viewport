@@ -319,6 +319,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 "mpris-signals",
                 format!("type='signal',interface='org.freedesktop.DBus.Properties',path='{PATH}'"),
                 |_, commands| note_refresh(commands),
+                |_| {},
             ) {
                 tracing::warn!("media controls: could not follow players: {e:#}");
             }
@@ -347,6 +348,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                     // command carries either.
                     note_owner_changed(name, commands);
                 },
+                |_| {},
             ) {
                 tracing::warn!("media controls: could not follow the bus: {e:#}");
             }
