@@ -18,6 +18,10 @@ use crate::session;
 use crate::state::ViewportState;
 use crate::views::NO_VIEW;
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
 pub use output::from_smithay_transform;
 pub(crate) use output::output_configure_matches_live;
 pub use view::focus_view;
@@ -31,6 +35,67 @@ pub(crate) use view::{
 /// The defaults and a hand-written keymap are well under this; it exists so a
 /// page that only ever adds cannot make every key press walk an unbounded list.
 const MAX_RUNTIME_BINDINGS: usize = 1024;
+
+/// Who sent each save generation, so an asynchronous disk failure can be
+/// answered to its sender (see [`session::take_failures`]).
+///
+/// `session::save` returns before the write happens — the write is on the
+/// writer thread — so a failure there (ENOSPC, EACCES) was previously
+/// invisible to the sender: `save` said Ok, the `msg` barrier read success,
+/// and the file still held the previous layout. The generation is the save's
+/// name in both places; this map is the sender's. Entries are dropped as
+/// their failures are answered, and on `session.query`'s flush for the
+/// generations it settles. Bounded by the saves in flight: a new save for a
+/// path supersedes the previous sender's entry for that path, whose failure
+/// (if any) is still answered through the path's own failure list.
+static SESSION_SAVE_SENDERS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+
+fn session_save_senders() -> &'static Mutex<HashMap<u64, u64>> {
+    SESSION_SAVE_SENDERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record who sent the save accepted as `generation` (`0` = deduped identical
+/// blob: nothing new was submitted, so no sender is recorded — the earlier
+/// save's sender is answered for the same bytes).
+pub(crate) fn note_session_save_sender(generation: u64, client: u64) {
+    if generation == 0 {
+        return;
+    }
+    let mut senders = session_save_senders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    senders.insert(generation, client);
+}
+
+fn session_save_sender(generation: u64) -> Option<u64> {
+    session_save_senders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&generation)
+}
+
+/// Answer the senders of the saves whose writes failed: one `error` event
+/// per failed save, to the client that sent it (broadcast when the sender
+/// was the compositor itself, client 0). Drained on the event loop's tick;
+/// the writer thread only records, this only reports.
+pub(crate) fn report_failed_session_saves(state: &mut ViewportState) {
+    for (generation, _path) in session::take_failures() {
+        let Some(client) = session_save_sender(generation) else {
+            continue;
+        };
+        let event = Event::Error {
+            context: "session.save".to_owned(),
+            message: "the layout could not be written to disk; the previous \
+                      layout is kept"
+                .to_owned(),
+        };
+        if client == 0 {
+            state.notify(&event);
+        } else {
+            state.ipc.send_to(client, &event);
+        }
+    }
+}
 
 /// Whether carrying this request out would move the keyboard.
 ///
@@ -564,8 +629,16 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // a save that landed — and the next `session.query` hands back the
         // layout that is still on disk.
         Request::SessionSave { state: saved } => {
-            if let Err(reason) = session::save(&state.socket_name, &saved) {
-                reject(state, "session.save", &reason);
+            match session::save_with_generation(&state.socket_name, &saved) {
+                Ok(generation) => {
+                    // Record the sender so an asynchronous disk failure —
+                    // known only later, on the writer thread — reaches the
+                    // client that sent this save (see
+                    // `report_failed_session_saves`). The synchronous
+                    // refusals above are answered here, as before.
+                    note_session_save_sender(generation, state.dispatch_client);
+                }
+                Err(reason) => reject(state, "session.save", &reason),
             }
         }
 

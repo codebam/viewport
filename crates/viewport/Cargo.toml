@@ -163,6 +163,15 @@ version = "0.10"
 default-features = false
 optional = true
 
+# The same copy of the crate smithay re-exports, named only so the
+# `signals` feature is on for it: calloop's SIGTERM/SIGINT source
+# (`smithay::reexports::calloop::signals`) is behind that feature, and
+# smithay does not enable it. Version and source are pinned by the lockfile
+# through smithay's own dependency, as with `input` above.
+[dependencies.calloop]
+version = "0.14.5"
+features = ["signals"]
+
 [dev-dependencies]
 # For `examples/workspaces.rs`, which is a client rather than the compositor:
 # what an external bar sees through ext-workspace-v1. The client crates

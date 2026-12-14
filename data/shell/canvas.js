@@ -235,8 +235,9 @@ function serialiseCanvas() {
  * them, since a workspace exists whether or not anything is on it — and the
  * places wait to be claimed by the windows as they are replayed. */
 function restoreCanvas(saved) {
-  canvasSlots = Array.isArray(saved?.places)
-    ? saved.places.filter((slot) => slot && slot.app
+  canvasSlots = (Array.isArray(saved?.places) ? saved.places : [])
+    .slice(0, MAX_SESSION_ENTRIES)
+    .filter((slot) => slot && slot.app
       && ensureWorkspace(Number(slot.workspace)) !== null
       && Number.isFinite(slot.x) && Number.isFinite(slot.y)
       && slot.width > 0 && slot.height > 0)
@@ -247,10 +248,10 @@ function restoreCanvas(saved) {
         y: clampCanvasCoord(slot.y),
         width: canvasPlacementSize(slot.width),
         height: canvasPlacementSize(slot.height),
-      }))
-    : [];
+      }));
 
-  for (const [workspace, viewport] of Object.entries(saved?.viewports ?? {})) {
+  for (const [workspace, viewport] of Object.entries(saved?.viewports ?? {})
+    .slice(0, MAX_SESSION_ENTRIES)) {
     const id = ensureWorkspace(Number(workspace));
     if (id === null) continue;
     canvasViewports.set(id, sanitizeCanvasViewport(viewport));

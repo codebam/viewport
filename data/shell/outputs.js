@@ -49,8 +49,19 @@ function startingWorkspace(name) {
 function workspaceForOutput(name) {
   const remembered = rememberedOutputWorkspaces.get(name);
   if (remembered !== undefined && hostOfWorkspace(remembered) === null) {
+    /* Consumed: the remembered desk is this record's desk now, and the map
+     * entry has done its one job. It is deleted rather than left behind —
+     * a name that comes and goes (DPMS wake) re-remembers on the way out
+     * (syncOutputs), and an entry never deleted leaks the name and, on the
+     * next restore, re-serialises a stale workspace for a monitor that has
+     * long since been given another one. */
+    rememberedOutputWorkspaces.delete(name);
     return remembered;
   }
+  /* Stale in the other direction: the remembered desk is hosted elsewhere
+   * now, so this entry can never apply again. Drop it rather than carry a
+   * name whose desk has moved on. */
+  if (remembered !== undefined) rememberedOutputWorkspaces.delete(name);
   return startingWorkspace(name);
 }
 

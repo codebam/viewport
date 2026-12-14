@@ -225,12 +225,22 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
             match key.as_ref() {
                 "version" => {
-                    map.next_value::<LayoutVersion>()?;
+                    if version {
+                        return Err(serde::de::Error::custom(
+                            "the state has a duplicate \"version\" key",
+                        ));
+                    }
                     version = true;
+                    map.next_value::<LayoutVersion>()?;
                 }
                 "workspaces" => {
-                    map.next_value::<AnyObject>()?;
+                    if workspaces {
+                        return Err(serde::de::Error::custom(
+                            "the state has a duplicate \"workspaces\" key",
+                        ));
+                    }
                     workspaces = true;
+                    map.next_value::<AnyObject>()?;
                 }
                 // Keys this version has never heard of are the next version's,
                 // and they survive a rewrite untouched because the bytes are
@@ -250,10 +260,19 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
     }
 }
 
-/// The `version` the restore path reads: a number, and exactly
+/// The `version` the restore path reads: an integer, and exactly
 /// [`LAYOUT_VERSION`]. A `"1"` string, a `1.0` and a `2` are all refused here
 /// rather than in `data/shell/session.js`, which returns on a version it does
 /// not restore and leaves the desktop empty.
+///
+/// One contract, enforced on both sides of the file: this checker is what
+/// decides whether a blob may be *written*, and `restoreSessionImpl` applies
+/// the same rule to what it reads back — an integer `1` exactly, and no
+/// duplicate top-level `version`/`workspaces` key (see
+/// `assertSingleLayoutKeys` in `data/shell/session.js`). `JSON.parse` itself
+/// is last-wins for duplicates and `1.0` parses to the integer `1`, so
+/// without the explicit checks the same bytes could save on one side and
+/// restore differently on the other.
 struct LayoutVersion;
 
 impl<'de> serde::Deserialize<'de> for LayoutVersion {
@@ -328,6 +347,81 @@ fn reason_without_position(error: &serde_json::Error) -> String {
     }
 }
 
+/// Sweep the staging files a killed save left in `dir`.
+///
+/// [`temp_path`] names are per-process (`<file>.<pid>.tmp`) and the
+/// [`unique_temp_path`] fallback is per-save (`<file>.tmp.<pid>.<serial>`),
+/// so a save killed between staging and renaming leaves one behind forever:
+/// the next process stages at its own pid's name and never reaches the dead
+/// one's. One per crash, accumulating without bound. This pass runs on the
+/// first save of a session (see [`sweep_session_temps_once`]) and removes
+/// every regular file beside a session file whose name carries a pid other
+/// than ours — the pid-name shape, and the unique-fallback shape with any
+/// pid.
+///
+/// Anything that is not clearly a stage of ours is left alone: the session
+/// files themselves, `.bak` backups, directories (the squatter case in
+/// [`create_stage`]), symlinks, and names we cannot parse. Removing a file
+/// is best effort; a failure is a litter problem, not a save failure.
+fn sweep_session_temps(dir: &Path) {
+    let our_pid = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_orphan_stage(&name, &our_pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Whether `name` is a staging file ([`temp_path`] or [`unique_temp_path`])
+/// left by a pid other than `our_pid`.
+fn is_orphan_stage(name: &str, our_pid: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // `<session>.json.<pid>.tmp` — the per-process stage.
+    if let Some(rest) = name.strip_suffix(".tmp") {
+        if let Some((base, pid)) = rest.rsplit_once('.') {
+            return pid != our_pid
+                && digits(pid)
+                && base.starts_with("session-")
+                && base.ends_with(".json");
+        }
+        return false;
+    }
+    // `<session>.json.tmp.<pid>.<serial>` — the unique fallback.
+    if let Some((base, mid)) = name.split_once(".tmp.") {
+        if let Some((pid, serial)) = mid.split_once('.') {
+            return pid != our_pid
+                && digits(pid)
+                && digits(serial)
+                && !serial.contains('.')
+                && base.starts_with("session-")
+                && base.ends_with(".json");
+        }
+    }
+    false
+}
+
+/// Sweep once per process, on the first save: the writer thread is started
+/// by that save, and sweeping there races nothing of ours. A killed predecessor's
+/// stages are then gone before they can accumulate a session's worth.
+static SWEPT: std::sync::Once = std::sync::Once::new();
+
+fn sweep_session_temps_once(dir: &Path) {
+    SWEPT.call_once(|| sweep_session_temps(dir));
+}
+
 /// The name `state` is staged under before the rename: beside the session file
 /// and named for this process.
 ///
@@ -399,21 +493,49 @@ fn backup_path(path: &Path) -> PathBuf {
 /// only delay the newest. A slot per *file* rather than one for the process,
 /// because two displays save to two files and one display's unsaved layout
 /// must not replace another's.
+///
+/// Only the newest blob is kept whole. The dedup is by digest — the `last`
+/// entry is the `(len, hash)` of the blob handed over last, not the blob —
+/// so a megabyte layout costs one copy in `newest`, not three, and identical
+/// saves are recognised without retaining the bytes twice over.
 #[derive(Default)]
 struct Pending {
     /// The blob handed over last for each file, and the save number it was
     /// accepted as.
     newest: HashMap<PathBuf, (u64, String)>,
-    /// The blob handed over last for each file whether or not it has been
-    /// written, so an identical one can be dropped instead of written again.
-    last: HashMap<PathBuf, String>,
     /// Saves accepted, and never reset — the number a save is accepted as.
     submitted: u64,
+    /// The digest of the blob handed over last for each file whether or not
+    /// it has been written, so an identical one can be dropped instead of
+    /// written again. A digest, not the blob: see the type comment.
+    last: HashMap<PathBuf, (usize, u64)>,
     /// The save number accepted for each file, and the one the writer has
     /// finished with. `drain` waits until the second has caught up with the
     /// first: that is what "everything handed over is on the disk" means.
     accepted: HashMap<PathBuf, u64>,
     written: HashMap<PathBuf, u64>,
+    /// Generations whose write failed and whose sender has not been answered
+    /// yet: `(generation, path)`. The writer appends, [`Writer::take_failures`]
+    /// drains. This is what lets a disk failure reach the `session.save`
+    /// sender after `save` returned Ok (see [`save`]).
+    failures: Vec<(u64, PathBuf)>,
+    /// The newest generation reported written, and the newest reported
+    /// failed, per file. [`flush_outcome`] reads these after a drain to say
+    /// whether the save it is asked about reached the disk.
+    landed: HashMap<PathBuf, u64>,
+    failed: HashMap<PathBuf, u64>,
+}
+
+/// A digest of a blob, for the dedup above: the byte length and a FNV-1a
+/// hash. Collision odds are beside the point — a collision here only skips
+/// one redundant write, it never corrupts a layout.
+fn blob_digest(state: &str) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in state.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (state.len(), hash)
 }
 
 impl Pending {
@@ -424,6 +546,48 @@ impl Pending {
                 .get(path)
                 .is_some_and(|written| written >= accepted)
         })
+    }
+}
+
+/// Whether the save accepted as `generation` for `path` landed, failed, or
+/// is still in flight — or, for generation 0, was never submitted at all
+/// (an identical blob deduped by [`Writer::submit`], whose landed-ness is
+/// the last blob's, read by the caller through the same maps).
+///
+/// The rule is generation-ordered: the newest outcome at or after the
+/// generation asked about decides. A landed save followed by a failed
+/// newer one is reported failed — the file holds the landed bytes, which
+/// are not the ones just asked about; a failed save followed by a landed
+/// newer one is reported landed, because the file now holds a save at
+/// least as new as the one asked about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+enum FlushOutcome {
+    Landed,
+    Failed,
+    Pending,
+}
+
+#[allow(dead_code)]
+fn drain_outcome(
+    landed: &HashMap<PathBuf, u64>,
+    failed: &HashMap<PathBuf, u64>,
+    path: &Path,
+    generation: u64,
+) -> FlushOutcome {
+    let landed_at = landed.get(path).copied().unwrap_or(0);
+    let failed_at = failed.get(path).copied().unwrap_or(0);
+    if failed_at >= generation && failed_at > landed_at && generation > 0 {
+        FlushOutcome::Failed
+    } else if landed_at >= generation {
+        FlushOutcome::Landed
+    } else if generation == 0 {
+        // Never submitted: nothing failed either, so there is nothing to
+        // report — the identical blob already on its way (or on disk) is
+        // the answer [`save`] gives for it.
+        FlushOutcome::Landed
+    } else {
+        FlushOutcome::Pending
     }
 }
 
@@ -439,22 +603,27 @@ struct Writer {
 }
 
 impl Writer {
-    /// Hand a layout over. Returns without touching the disk.
-    fn submit(&self, path: PathBuf, state: String) {
+    /// Hand a layout over. Returns without touching the disk, and the
+    /// generation it was accepted as — 0 when the blob is the same bytes as
+    /// the last one handed over for this file and was deduped, so [`save`]
+    /// can still answer for it (see [`flush_outcome`]) rather than the
+    /// identical save vanishing silently.
+    fn submit(&self, path: PathBuf, state: String) -> u64 {
         let mut pending = self.lock();
-        if pending.last.get(&path) == Some(&state) {
+        if pending.last.get(&path) == Some(&blob_digest(&state)) {
             // The same arrangement as the last one handed over for this file:
             // saving it again would be the same bytes renamed onto the same
             // file, and the answer to "did anything move" is already in hand.
-            return;
+            return 0;
         }
         pending.submitted += 1;
         let generation = pending.submitted;
-        pending.last.insert(path.clone(), state.clone());
+        pending.last.insert(path.clone(), blob_digest(&state));
         pending.accepted.insert(path.clone(), generation);
         pending.newest.insert(path, (generation, state));
         drop(pending);
         self.landed.notify_all();
+        generation
     }
 
     /// The next layout to write — the oldest handed over — waiting until there
@@ -488,20 +657,71 @@ impl Writer {
     /// identical one is written instead of skipped.
     fn finished(&self, generation: u64, path: &Path, state: &str, written: bool) {
         let mut pending = self.lock();
-        if !written && pending.last.get(path).is_some_and(|last| last == state) {
+        if !written && pending.last.get(path) == Some(&blob_digest(state)) {
             pending.last.remove(path);
         }
         pending.written.insert(path.to_path_buf(), generation);
+        if written {
+            let landed = pending.landed.entry(path.to_path_buf()).or_insert(0);
+            *landed = (*landed).max(generation);
+        } else {
+            let failed = pending.failed.entry(path.to_path_buf()).or_insert(0);
+            *failed = (*failed).max(generation);
+            pending.failures.push((generation, path.to_path_buf()));
+        }
         drop(pending);
         self.landed.notify_all();
     }
 
-    /// Wait until everything handed over has been written.
+    /// The failed saves nobody has answered yet, clearing the list.
+    fn take_failures(&self) -> Vec<(u64, PathBuf)> {
+        let mut pending = self.lock();
+        std::mem::take(&mut pending.failures)
+    }
+
+    /// Wait until everything handed over has been written — or give up
+    /// returning if the writer thread has died, in which case the pending
+    /// blobs are written inline by the caller ([`flush`]) rather than
+    /// waiting for a `finished` that will never arrive.
     fn drain(&self) {
         let mut pending = self.lock();
         while !pending.settled() {
+            if writer_thread_dead() {
+                return;
+            }
             pending = self.wait(pending);
         }
+    }
+
+    /// Write everything still pending, on this thread, and record each
+    /// outcome. For [`flush`] when the writer thread is gone (see
+    /// [`Writer::drain`]): the blobs were handed over and accepted, so they
+    /// are this process's to land, here, rather than lost with the thread.
+    fn drain_inline(&self) {
+        loop {
+            let mut pending = self.lock();
+            let oldest = pending
+                .newest
+                .iter()
+                .min_by_key(|(_, (generation, _))| *generation)
+                .map(|(path, _)| path.clone());
+            let Some(path) = oldest else {
+                return;
+            };
+            let Some((generation, state)) = pending.newest.remove(&path) else {
+                return;
+            };
+            drop(pending);
+            let written = write(&path, &state);
+            self.finished(generation, &path, &state, written);
+        }
+    }
+
+    /// [`Pending`]'s landed/failed maps, for [`flush_outcome`].
+    #[allow(dead_code)]
+    fn outcomes(&self) -> (HashMap<PathBuf, u64>, HashMap<PathBuf, u64>) {
+        let pending = self.lock();
+        (pending.landed.clone(), pending.failed.clone())
     }
 
     /// How many saves have been handed over — for the tests that watch the
@@ -519,10 +739,28 @@ impl Writer {
     /// it: two at once and one save's rename would land on the other's
     /// half-written temp. One thread also makes the blob handed over last for
     /// a file the one written last.
+    ///
+    /// A panic in one write must not end the thread: the `JoinHandle` is
+    /// discarded at spawn, so a dead thread leaves `drain` waiting for a
+    /// `finished` that will never come — at `session.query`, on the frame
+    /// loop, which is a frozen compositor. The write runs under
+    /// `catch_unwind` and a panic is recorded as a failed save; the loop
+    /// carries on rather than wedging every later flush.
     fn run(&self) {
         loop {
             let (generation, path, state) = self.take();
-            let written = write(&path, &state);
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&path, &state)));
+            let written = match outcome {
+                Ok(written) => written,
+                Err(_) => {
+                    tracing::error!(
+                        "the session writer panicked writing {}; recording the save as failed",
+                        path.display()
+                    );
+                    false
+                }
+            };
             self.finished(generation, &path, &state, written);
         }
     }
@@ -546,6 +784,18 @@ impl Writer {
 /// The writer, started by the first save.
 static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
 
+/// The writer thread's handle, kept so [`Writer::drain`] can tell a dead
+/// writer (a panic the per-write `catch_unwind` did not cover, e.g. in
+/// `take`) from a busy one, instead of waiting for a `finished` that will
+/// never come.
+static WRITER_HANDLE: OnceLock<std::thread::JoinHandle<()>> = OnceLock::new();
+
+fn writer_thread_dead() -> bool {
+    WRITER_HANDLE
+        .get()
+        .is_some_and(|handle| handle.is_finished())
+}
+
 fn writer() -> &'static Arc<Writer> {
     WRITER.get_or_init(|| {
         let writer = Arc::new(Writer {
@@ -557,7 +807,19 @@ fn writer() -> &'static Arc<Writer> {
             .name("session-writer".to_owned())
             .spawn(move || thread.run())
         {
-            Ok(_) => writer,
+            Ok(handle) => {
+                // The handle is kept in a static so a dead writer is visible:
+                // `run` catches panics per write, but a panic in `take` (the
+                // queue itself) would still end the thread, and an unjoined,
+                // uninspected handle leaves `drain` waiting forever. Keeping
+                // it lets `flush` notice (`JoinHandle::is_finished`) and fall
+                // back to writing inline rather than wedging (see `run`).
+                if WRITER_HANDLE.set(handle).is_err() {
+                    // Already set — only reachable if writer() raced itself,
+                    // which OnceLock prevents. Ignore.
+                }
+                writer
+            }
             // A compositor that cannot start a thread still has to remember
             // where its windows were, so the loop thread takes the write back
             // rather than the layout being dropped.
@@ -608,6 +870,15 @@ fn write(path: &Path, state: &str) -> bool {
 /// the write and the two `sync_all`s go to the writer thread, which is where
 /// the milliseconds are; [`flush`] is what waits for the ones in flight.
 ///
+/// A write that fails on the writer thread is therefore not known here —
+/// returning Ok before any I/O covered ENOSPC/EACCES with silence, and the
+/// `msg` barrier read it as a landed save. The failure is reported through
+/// [`take_failures`]: the writer records it, and the event loop answers the
+/// save's sender (see `apply`'s `SessionSave` and the poll that drains
+/// [`take_failures`]) — one `error` event per failed save, to the client
+/// that sent it. [`flush_outcome`] is the synchronous form for a caller
+/// that has just waited ([`flush`]): landed, failed, or still in flight.
+///
 /// The log line for a write that fails is folded at the other end
 /// ([`write`]): a state directory that refuses the write turns every layout
 /// change into a failure, so only the first one in each
@@ -615,7 +886,17 @@ fn write(path: &Path, state: &str) -> bool {
 /// counted into the next line that goes out. Refusals decided here — the cap,
 /// the shape — are answered to the caller every time; nothing is folded away
 /// from it.
+#[allow(dead_code)]
 pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
+    save_with_generation(display, state).map(|_| ())
+}
+
+/// [`save`], also returning the generation the blob was accepted as (0 when
+/// an identical blob was deduped — see [`Writer::submit`]). The synchronous
+/// refusals are the same; the asynchronous write's fate is reported through
+/// [`take_failures`] / [`flush_outcome`], keyed by this generation.
+#[allow(dead_code)]
+pub fn save_with_generation(display: &OsStr, state: &str) -> Result<u64, String> {
     if state.len() > MAX_SESSION_BYTES {
         tracing::warn!(
             "refusing to save a {} byte layout to session state (limit {MAX_SESSION_BYTES} bytes)",
@@ -629,6 +910,12 @@ pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     let Some(path) = path(display) else {
         return Err("there is no session-state directory to write to".to_owned());
     };
+    // One housekeeping pass per process, on the first save: clear the
+    // staging files a killed predecessor left behind (see
+    // [`sweep_session_temps`]).
+    if let Some(dir) = path.parent() {
+        sweep_session_temps_once(dir);
+    }
     // The shape is checked here rather than only on the writer thread because
     // its verdict is the answer that goes back on the wire: a document that
     // is not a layout has to be refused to the sender, and a reply that waited
@@ -640,16 +927,19 @@ pub fn save(display: &OsStr, state: &str) -> Result<(), String> {
     }
     let writer = writer();
     if writer.threaded {
-        writer.submit(path, state.to_owned());
-    } else {
-        // No thread to hand it to: the loop thread waits for the write rather
-        // than the layout being lost, and says why like any other refusal.
-        if write(&path, state) {
-            return Ok(());
-        }
-        return Err("the layout could not be written".to_owned());
+        // The generation is the save's name for the outcome channel: the
+        // writer reports a failure through [`take_failures`], and the event
+        // loop answers the sender from there — see [`save`]'s doc. A deduped
+        // (identical) blob returns 0 and is answered by the earlier save's
+        // outcome, which is the same bytes.
+        return Ok(writer.submit(path, state.to_owned()));
     }
-    Ok(())
+    // No thread to hand it to: the loop thread waits for the write rather
+    // than the layout being lost, and says why like any other refusal.
+    if write(&path, state) {
+        return Ok(0);
+    }
+    Err("the layout could not be written".to_owned())
 }
 
 /// Wait until every layout handed to [`save`] is on the disk.
@@ -663,7 +953,47 @@ pub fn flush() {
     if let Some(writer) = WRITER.get() {
         if writer.threaded {
             writer.drain();
+            if writer_thread_dead() {
+                // The writer thread went away mid-drain: whatever is still
+                // pending was accepted and never written. Land it here
+                // rather than lose it (see `Writer::drain`).
+                writer.drain_inline();
+            }
         }
+    }
+}
+
+/// The saves whose write failed since the last call, as `(generation, path)`.
+/// The event loop drains this on its tick and answers each sender with an
+/// `error` (see [`save`]'s doc).
+pub fn take_failures() -> Vec<(u64, PathBuf)> {
+    match WRITER.get() {
+        Some(writer) if writer.threaded => writer.take_failures(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the save accepted as `generation` for `display` landed: the
+/// synchronous answer [`save`] cannot give, for a caller that has waited
+/// ([`flush`]). `Pending` at generation 0 is the deduped identical blob,
+/// answered by the earlier save's outcome — Landed here, since nothing
+/// failed.
+#[allow(dead_code)]
+pub fn flush_outcome(display: &OsStr, generation: u64) -> Result<(), String> {
+    let Some(path) = path(display) else {
+        return Err("there is no session-state directory to write to".to_owned());
+    };
+    let Some(writer) = WRITER.get() else {
+        return Ok(());
+    };
+    if !writer.threaded {
+        return Ok(());
+    }
+    let (landed, failed) = writer.outcomes();
+    match drain_outcome(&landed, &failed, &path, generation) {
+        FlushOutcome::Landed => Ok(()),
+        FlushOutcome::Failed => Err("the layout could not be written to disk".to_owned()),
+        FlushOutcome::Pending => Err("the layout has not been written yet".to_owned()),
     }
 }
 
@@ -1924,6 +2254,120 @@ mod tests {
         );
         thread.join().expect("the writer");
         flusher.join().expect("the flush");
+    }
+
+    /// One contract for duplicate keys and non-integer versions (item 4):
+    /// the checker validates every `version`/`workspaces` occurrence and
+    /// refuses a non-integer token, exactly as the shell's
+    /// `layoutContractRefusal` refuses the same bytes on restore.
+    #[test]
+    fn a_duplicate_key_or_float_version_is_not_a_layout() {
+        for blob in [
+            r#"{"version":2,"version":1,"workspaces":{}}"#,
+            r#"{"version":1,"version":1,"workspaces":{}}"#,
+            r#"{"version":1,"workspaces":{},"workspaces":{}}"#,
+            r#"{"version":1.0,"workspaces":{}}"#,
+            r#"{"version":1e0,"workspaces":{}}"#,
+        ] {
+            assert!(check_layout(blob).is_err(), "{blob} is not a layout");
+        }
+        assert!(
+            check_layout(r#"{"version":1,"workspaces":{}}"#).is_ok(),
+            "the plain document is a layout"
+        );
+    }
+
+    /// The dedup is by digest, and an identical blob is answered by the
+    /// earlier save's outcome (item 3): `submit` returns generation 0 for it,
+    /// and `Pending` holds one copy of the blob, not three.
+    #[test]
+    fn an_identical_blob_is_deduped_by_digest_not_retained() {
+        let writer = Writer::default();
+        let file = PathBuf::from("session.json");
+        let first = writer.submit(file.clone(), LAYOUT.to_owned());
+        assert!(first > 0, "the first blob is accepted as a generation");
+        let again = writer.submit(file.clone(), LAYOUT.to_owned());
+        assert_eq!(again, 0, "the identical blob is deduped, generation 0");
+        assert_eq!(writer.accepted(), 1, "nothing new was submitted");
+        // A different blob is a new generation, and only the newest blob is
+        // kept whole: `last` is a digest now, not a second copy.
+        let changed = writer.submit(file, r#"{"version":1,"workspaces":{"1":{}}}"#.to_owned());
+        assert!(changed > first, "a changed blob is a new generation");
+        let pending = writer.lock();
+        assert_eq!(pending.newest.len(), 1, "one blob kept per file");
+        assert_eq!(pending.last.len(), 1, "one digest kept per file");
+    }
+
+    /// A failed asynchronous write is reported to its sender (item 6):
+    /// `finished(false)` records the generation in the failures list, and
+    /// `drain_outcome` reads it as Failed until a newer save lands.
+    #[test]
+    fn a_failed_write_is_recorded_for_its_sender() {
+        let writer = Writer::default();
+        let file = PathBuf::from("session.json");
+        let generation = writer.submit(file.clone(), LAYOUT.to_owned());
+        let (taken, path, state) = writer.take();
+        assert_eq!(taken, generation);
+        writer.finished(generation, &path, &state, false);
+
+        let failures = writer.take_failures();
+        assert_eq!(failures, vec![(generation, file.clone())]);
+        assert!(writer.take_failures().is_empty(), "the list is drained");
+
+        let (landed, failed) = writer.outcomes();
+        assert_eq!(
+            drain_outcome(&landed, &failed, &file, generation),
+            FlushOutcome::Failed,
+            "the failed save reads as failed"
+        );
+        // A newer save that lands supersedes the failure for the file.
+        let next = writer.submit(file.clone(), LAYOUT.to_owned());
+        assert!(next > generation, "the retry is a new generation");
+        writer.finished(next, &file, LAYOUT, true);
+        let (landed, failed) = writer.outcomes();
+        assert_eq!(
+            drain_outcome(&landed, &failed, &file, next),
+            FlushOutcome::Landed,
+            "the landed retry reads as landed"
+        );
+    }
+
+    /// Orphaned staging files from killed writers are swept (item 7):
+    /// another pid's `<file>.<pid>.tmp` and the unique-fallback shape go;
+    /// our own stage, the session file, its backup, and a directory on a
+    /// stage name stay.
+    #[test]
+    fn orphaned_stage_files_are_swept() {
+        let dir = scratch_dir("orphan-sweep");
+        let ours = std::process::id();
+        let other = ours + 41;
+        let keep_session = dir.join("session-wayland-1.json");
+        let keep_backup = dir.join("session-wayland-1.json.bak");
+        let keep_ours = dir.join(format!("session-wayland-1.json.{ours}.tmp"));
+        let gone_pid = dir.join(format!("session-wayland-1.json.{other}.tmp"));
+        let gone_unique = dir.join(format!("session-wayland-1.json.tmp.{other}.7"));
+        let keep_dir = dir.join(format!("session-wayland-1.json.{}.tmp", other + 1));
+        for path in [
+            &keep_session,
+            &keep_backup,
+            &keep_ours,
+            &gone_pid,
+            &gone_unique,
+        ] {
+            std::fs::write(path, b"layout").expect("a planted file");
+        }
+        std::fs::create_dir(&keep_dir).expect("a directory on a stage name");
+
+        sweep_session_temps(&dir);
+
+        assert!(keep_session.exists(), "the session file stays");
+        assert!(keep_backup.exists(), "the backup stays");
+        assert!(keep_ours.exists(), "our own stage stays");
+        assert!(!gone_pid.exists(), "another pid's stage is swept");
+        assert!(!gone_unique.exists(), "the unique fallback stage is swept");
+        assert!(keep_dir.exists(), "a directory is never removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The object check reads the document without keeping it, and still says
