@@ -36,7 +36,7 @@ use wayland_protocols::wp::color_management::v1::client::{
     wp_color_manager_v1::{
         self, Feature, Primaries, RenderIntent, TransferFunction, WpColorManagerV1,
     },
-    wp_image_description_creator_params_v1, wp_image_description_v1,
+    wp_image_description_creator_params_v1, wp_image_description_info_v1, wp_image_description_v1,
     wp_image_description_v1::WpImageDescriptionV1,
 };
 
@@ -47,6 +47,7 @@ enum Made {
     Scrgb,
     Bt2100,
     Parametric,
+    Hlg,
 }
 
 #[derive(Default)]
@@ -63,6 +64,13 @@ struct Client {
     ready: Vec<(Made, u64)>,
     /// The reason per description that failed, in arrival order.
     failed: Vec<(Made, String)>,
+    /// What an image description's `get_information` object said about the
+    /// primary volume: minimum, maximum, reference white.
+    info_luminances: Option<(u32, u32, u32)>,
+    /// And the range it said the description targets: minimum, maximum.
+    info_target: Option<(u32, u32)>,
+    /// The info object's `done`, which means it has said everything.
+    info_done: bool,
 }
 
 impl Client {
@@ -181,6 +189,30 @@ delegate_noop!(Client: ignore wp_color_management_surface_v1::WpColorManagementS
 delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 
+impl Dispatch<wp_image_description_info_v1::WpImageDescriptionInfoV1, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wp_image_description_info_v1::WpImageDescriptionInfoV1,
+        event: wp_image_description_info_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_image_description_info_v1::Event::Luminances {
+                min_lum,
+                max_lum,
+                reference_lum,
+            } => state.info_luminances = Some((min_lum, max_lum, reference_lum)),
+            wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
+                state.info_target = Some((min_lum, max_lum));
+            }
+            wp_image_description_info_v1::Event::Done => state.info_done = true,
+            _ => {}
+        }
+    }
+}
+
 /// A connection to the compositor under test, with the globals bound.
 fn attach(compositor: &Compositor) -> (Connection, EventQueue<Client>, Client) {
     let display = compositor
@@ -222,7 +254,10 @@ fn main() {
 
     color_management_advertises_only_what_it_honours(&client);
     color_management_wine_descriptions_arrive_ready(&mut queue, &mut client);
-    color_management_parametric_fallback_still_works(&mut queue, &mut client);
+    let hlg = color_management_parametric_fallback_still_works(&mut queue, &mut client);
+    color_management_information_arrives_with_the_roundtrip(&mut queue, &mut client, &hlg);
+    color_management_set_luminances_rejects_a_reference_below_the_minimum(&compositor);
+    color_management_mastering_metadata_is_refused(&compositor);
     color_management_set_primaries_is_refused(&mut queue, &mut client, &connection);
 }
 
@@ -325,10 +360,16 @@ fn color_management_wine_descriptions_arrive_ready(
 
 /// The path a client that cannot set custom chromaticities still has: named
 /// primaries, a named curve and explicit luminances.
+///
+/// Two descriptions, because the two things a description can say about its
+/// luminance range are different questions: PQ is absolute and its maximum is
+/// fixed by the encoding, while HLG is relative and its maximum is whatever
+/// the volume reaches — the case where reference white and maximum are not the
+/// same number. The HLG description is handed back for the information check.
 fn color_management_parametric_fallback_still_works(
     queue: &mut EventQueue<Client>,
     client: &mut Client,
-) {
+) -> WpImageDescriptionV1 {
     let manager = client.manager.clone().expect("the manager");
     let qh = queue.handle();
 
@@ -338,9 +379,24 @@ fn color_management_parametric_fallback_still_works(
     creator.set_luminances(2_000, 10_000, 203);
     let _description = creator.create(&qh, Made::Parametric);
 
+    // HLG's stated volume: a minimum of 0.005 cd/m² in the wire's
+    // ten-thousandths, a maximum of 1000, and reference white at 203. The
+    // maximum is four times reference white, which is the headroom the
+    // description has to report or a client concludes the screen cannot show
+    // the stream.
+    let hlg_creator = manager.create_parametric_creator(&qh, ());
+    hlg_creator.set_tf_named(TransferFunction::Hlg);
+    hlg_creator.set_primaries_named(Primaries::Bt2020);
+    hlg_creator.set_luminances(50, 1_000, 203);
+    let hlg = hlg_creator.create(&qh, Made::Hlg);
+
     let deadline = Instant::now() + Duration::from_secs(10);
-    while client.identity(Made::Parametric).is_none() && Instant::now() < deadline {
-        queue.roundtrip(client).expect("the parametric description");
+    while (client.identity(Made::Parametric).is_none() || client.identity(Made::Hlg).is_none())
+        && Instant::now() < deadline
+    {
+        queue
+            .roundtrip(client)
+            .expect("the parametric descriptions");
     }
     assert_eq!(
         client.failed,
@@ -352,6 +408,139 @@ fn color_management_parametric_fallback_still_works(
     assert!(
         client.identity(Made::Parametric).is_some(),
         "a description from named primaries, a named curve and luminances never became ready"
+    );
+    assert!(
+        client.identity(Made::Hlg).is_some(),
+        "an HLG description never became ready: {:?}",
+        client.ready
+    );
+    hlg
+}
+
+/// `get_information`, and the ordering a `wl_display.sync` promises.
+///
+/// The compositor answers the request inside the same dispatch, so the events
+/// are on the wire before the sync's own `done`. The second half of this check
+/// is what the request is for: the luminances the client stated are the ones
+/// the description reports, including an HLG maximum above reference white.
+fn color_management_information_arrives_with_the_roundtrip(
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    description: &WpImageDescriptionV1,
+) {
+    let qh = queue.handle();
+    let info = description.get_information(&qh, ());
+
+    // One roundtrip: the sync is flushed after the request above, and a sync
+    // is a promise that every request before it has been answered. The data
+    // events have to be here when it returns — the info object's own `done` is
+    // a destructor and the compositor sends it from an idle, which is the one
+    // event this cannot check.
+    queue.roundtrip(client).expect("the information");
+
+    let (min_lum, max_lum, reference_lum) = client.info_luminances.expect(
+        "the information object said nothing about the primary volume before the roundtrip \
+         finished: its events arrived after the sync",
+    );
+    // 0.005 cd/m² in ten-thousandths, the maximum as stated, and 203.
+    assert_eq!(
+        min_lum, 50,
+        "the stated minimum did not survive to the wire"
+    );
+    assert_eq!(
+        max_lum, 1_000,
+        "an HLG description's maximum is the volume the client named, not reference white"
+    );
+    assert_eq!(reference_lum, 203);
+
+    let (target_min, target_max) = client
+        .info_target
+        .expect("the information object never sent target_luminance");
+    assert_eq!(target_min, min_lum);
+    assert!(
+        target_max > reference_lum,
+        "an HLG description reporting a target maximum of {target_max} against a reference \
+         white of {reference_lum} tells a client there is no headroom"
+    );
+
+    // The terminator is deferred, so it is not asserted here; drop the proxy
+    // and let the compositor finish with it.
+    drop(info);
+}
+
+/// The protocol's own constraint on `set_luminances`, and the end of a
+/// connection that breaks it.
+///
+/// This needs its own connection: the protocol error closes it.
+fn color_management_set_luminances_rejects_a_reference_below_the_minimum(compositor: &Compositor) {
+    let (connection, mut queue, mut client) = attach(compositor);
+    settle(&mut queue, &mut client);
+    let manager = client.manager.clone().expect("the manager");
+    let qh = queue.handle();
+
+    let creator = manager.create_parametric_creator(&qh, ());
+    creator.set_tf_named(TransferFunction::Hlg);
+    creator.set_primaries_named(Primaries::Bt2020);
+    // A minimum of 0.2 cd/m², a maximum of 1000, and a reference white of no
+    // light at all — "less than or equal to 'min_lum'", which the protocol
+    // makes `invalid_luminance`. The old check only compared the reference
+    // white against the maximum, so this was accepted and described a
+    // reference white of 0 cd/m².
+    creator.set_luminances(2_000, 1_000, 0);
+
+    let outcome = queue.roundtrip(&mut client);
+    let Some(refused) = connection.protocol_error() else {
+        panic!(
+            "set_luminances accepted a reference white below the minimum: the roundtrip gave \
+             {outcome:?} and the connection carried no protocol error"
+        );
+    };
+    // `invalid_luminance` is 5 in `wp_image_description_creator_params_v1`.
+    assert_eq!(
+        refused.code, 5,
+        "expected the creator's invalid_luminance (5), got {refused:?}"
+    );
+    assert!(
+        refused
+            .object_interface
+            .contains("wp_image_description_creator_params_v1"),
+        "the error has to name the creator that made the request, got {refused:?}"
+    );
+}
+
+/// Mastering metadata is not advertised, so it is refused rather than accepted
+/// as a no-op.
+///
+/// `feature.set_mastering_display_primaries` is not offered — honouring it
+/// means tone mapping, which this renderer does not do — and the protocol says
+/// a request behind an unadvertised feature raises `unsupported_feature`.
+/// Accepting it silently told a client its mastering volume was in effect.
+fn color_management_mastering_metadata_is_refused(compositor: &Compositor) {
+    let (connection, mut queue, mut client) = attach(compositor);
+    settle(&mut queue, &mut client);
+    let manager = client.manager.clone().expect("the manager");
+    let qh = queue.handle();
+
+    let creator = manager.create_parametric_creator(&qh, ());
+    creator.set_mastering_luminance(50, 1_000);
+
+    let outcome = queue.roundtrip(&mut client);
+    let Some(refused) = connection.protocol_error() else {
+        panic!(
+            "set_mastering_luminance was accepted although the feature is not advertised: \
+             the roundtrip gave {outcome:?} and the connection carried no protocol error"
+        );
+    };
+    // `unsupported_feature` is 2 in `wp_image_description_creator_params_v1`.
+    assert_eq!(
+        refused.code, 2,
+        "expected the creator's unsupported_feature (2), got {refused:?}"
+    );
+    assert!(
+        refused
+            .object_interface
+            .contains("wp_image_description_creator_params_v1"),
+        "the error has to name the creator that made the request, got {refused:?}"
     );
 }
 

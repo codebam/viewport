@@ -313,13 +313,47 @@ fn feature_is_honoured(feature: Feature) -> bool {
         // `set_primaries` post `UnsupportedFeature`, and `create_icc_creator`
         // does too.
         Feature::IccV2V4 | Feature::SetPrimaries | Feature::SetTfPower => false,
-        // Mastering metadata is accepted and ignored — the renderer does not
-        // tone map — so the features that would promise it are not offered.
+        // Mastering metadata describes a target volume for tone mapping,
+        // which this renderer does not do, so the features that would promise
+        // it are not offered — and the requests behind them are refused with
+        // `unsupported_feature` rather than accepted as no-ops.
         Feature::SetMasteringDisplayPrimaries | Feature::ExtendedTargetVolume => false,
         // A feature this version of the protocol does not name: nothing here
         // honours it, so it is not advertised.
         _ => false,
     }
+}
+
+/// The primary colour volume's luminance range, in cd/m².
+///
+/// `set_luminances` states all three numbers the protocol names, and this
+/// keeps the two that describe the volume as well as the reference white:
+/// reporting a description's maximum as its reference white is what told an
+/// HLG client its stream had no headroom to aim at, because HLG's reference
+/// white and its implied maximum are not the same number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LuminanceRange {
+    /// The minimum display emission, in cd/m².
+    pub min: f32,
+    /// The primary colour volume's maximum, in cd/m².
+    pub max: f32,
+}
+
+/// Whether `set_luminances`' three arguments satisfy the protocol's own
+/// constraint: "If 'max_lum' or 'reference_lum' are less than or equal to
+/// 'min_lum', the protocol error invalid_luminance is raised."
+///
+/// The three arrive in different units — the minimum in ten-thousandths of a
+/// cd/m², the other two in whole cd/m² — so they are compared in cd/m² as
+/// f64. Scaling the whole numbers up to ten-thousandths instead overflows a
+/// u32 above about 429,000 cd/m², which a client is free to send.
+///
+/// A reference white *above* the maximum is legal and is the one ordering the
+/// check must not refuse: the protocol says reaching it "requires the
+/// extended_target_volume feature support", not that the request is invalid.
+fn luminances_are_valid(min_lum: u32, max_lum: u32, reference_lum: u32) -> bool {
+    let min_cdm2 = min_lum as f64 / 10_000.0;
+    max_lum as f64 > min_cdm2 && reference_lum as f64 > min_cdm2
 }
 
 /// Parameters accumulated by a parametric creator.
@@ -332,6 +366,8 @@ pub struct CreatorParams {
     pub primaries: Option<Primaries>,
     /// The luminance the client's white was authored against, in cd/m².
     pub reference_luminance: Option<f32>,
+    /// The range around that reference white, when the client stated one.
+    pub luminance_range: Option<LuminanceRange>,
 }
 
 // There is deliberately no "already used" flag on a parametric creator. The
@@ -446,6 +482,12 @@ pub struct ImageDescription {
     pub description: Mutex<Option<Description>>,
     /// Whether `get_information` is allowed on this object.
     pub information: Information,
+    /// The primary colour volume's range the client stated, in cd/m².
+    ///
+    /// `None` for every description this compositor mints itself — the two
+    /// Windows ones and an output's — because nothing stated a range for
+    /// those and the curve's own implied values are the truth about them.
+    pub luminances: Option<LuminanceRange>,
 }
 
 /// The identity assigned to a description, which clients use to tell whether
@@ -658,6 +700,7 @@ impl Dispatch<WpColorManagerV1, ()> for ViewportState {
                     image_description,
                     windows_scrgb_description(),
                     Information::Forbidden,
+                    None,
                     data_init,
                 );
             }
@@ -669,6 +712,7 @@ impl Dispatch<WpColorManagerV1, ()> for ViewportState {
                     image_description,
                     windows_bt2100_description(),
                     Information::Forbidden,
+                    None,
                     data_init,
                 );
             }
@@ -766,26 +810,33 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<CreatorParams>> for Viewp
                 max_lum,
                 reference_lum,
             } => {
-                if params.reference_luminance.is_some() {
+                if params.luminance_range.is_some() {
                     creator.post_error(Error::AlreadySet, "the luminances are already set");
                     return;
                 }
-                // The protocol's own constraint. Reference above maximum is
-                // not a rounding problem, it is a contradiction.
+                // The protocol's own constraint, in its own words: "If
+                // 'max_lum' or 'reference_lum' are less than or equal to
+                // 'min_lum', the protocol error invalid_luminance is raised."
                 //
-                // Saturating, because the minimum rides in ten-thousandths and
-                // the maximum in whole cd/m²: putting them in the same units
-                // overflows a u32 above about 429,000 cd/m², which is a number
-                // a client is free to send and which would otherwise panic the
-                // compositor rather than fail the request.
-                if reference_lum > max_lum || min_lum >= max_lum.saturating_mul(10_000) {
+                // What the old check compared was `reference_lum > max_lum`,
+                // which is the one ordering the protocol allows: a reference
+                // white above the volume's maximum is legal and is what the
+                // `extended_target_volume` feature is for. It also never
+                // looked at the minimum against the reference white, so
+                // `reference_lum == 0` — a reference white of no light at
+                // all — was accepted.
+                if !luminances_are_valid(min_lum, max_lum, reference_lum) {
                     creator.post_error(
                         Error::InvalidLuminance,
-                        "the reference luminance exceeds the maximum",
+                        "the maximum and the reference white must both exceed the minimum",
                     );
                     return;
                 }
                 params.reference_luminance = Some(reference_lum as f32);
+                params.luminance_range = Some(LuminanceRange {
+                    min: (min_lum as f64 / 10_000.0) as f32,
+                    max: max_lum as f32,
+                });
             }
 
             Request::SetTfPower { .. } => {
@@ -801,12 +852,31 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<CreatorParams>> for Viewp
                 );
             }
             Request::SetMasteringDisplayPrimaries { .. }
-            | Request::SetMasteringLuminance { .. }
-            | Request::SetMaxCll { .. }
-            | Request::SetMaxFall { .. } => {
-                // Mastering metadata describes the display content was graded
-                // on. It matters for tone mapping, which this renderer does
-                // not do, so accepting it would imply more than is true.
+            | Request::SetMasteringLuminance { .. } => {
+                // The protocol gates these two on
+                // `feature.set_mastering_display_primaries`: "This request can
+                // be used if the compositor advertises ... Otherwise this
+                // request raises the protocol error unsupported_feature." The
+                // feature is not advertised, because honouring it means tone
+                // mapping a target volume this renderer does not tone map, and
+                // a feature bit is a promise about what the other end of it
+                // does. Accepting the request as a no-op while refusing to
+                // advertise the feature is the mismatch a client cannot see:
+                // it gets no error, so it believes the mastering volume is in
+                // effect.
+                creator.post_error(
+                    Error::UnsupportedFeature,
+                    "mastering display metadata is not supported",
+                );
+            }
+            Request::SetMaxCll { .. } | Request::SetMaxFall { .. } => {
+                // Unlike the pair above, these carry no feature gate in the
+                // protocol — every compositor may be sent them — and they are
+                // content light levels rather than a claim about the volume.
+                // This compositor does not tone map, so there is nothing they
+                // would change; they are accepted and left out of the
+                // description rather than refused, which would take the
+                // connection of a client that is allowed to send them.
             }
 
             Request::Create { image_description } => {
@@ -832,6 +902,7 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<CreatorParams>> for Viewp
                     image_description,
                     description,
                     Information::Allowed,
+                    params.luminance_range,
                     data_init,
                 );
             }
@@ -881,19 +952,31 @@ impl Dispatch<WpImageDescriptionV1, ImageDescription> for ViewportState {
                 // what decides between the transfer function names version 2
                 // deprecated and the one that replaced them.
                 let version = info.version();
-
-                // Deferred to an idle rather than sent here, because `done` is
-                // a destructor event. Sending it inside the callback that
-                // created the object destroys it before wayland-backend has
-                // attached its user data, and wayland-backend unwraps that
-                // failure — so the compositor aborts rather than the client
-                // seeing an error. The idle runs as soon as this dispatch
-                // finishes, so the client still gets everything in the same
-                // round trip.
-                state.loop_handle.insert_idle(move |_| {
-                    describe(&info, &held, version);
-                    info.done();
-                });
+                let stated = data.luminances;
+                // The description is sent here, inside the request that asked
+                // for it, and that matters: `wl_display.sync` has its own
+                // `done` written as the backend reaches the sync request, so
+                // events deferred to an idle arrive *after* the client's
+                // roundtrip has already completed. A sync is a promise that
+                // every request before it has been answered, and a client that
+                // gets nothing back but an empty info object reads zeroes for
+                // every field.
+                describe(&info, &held, stated, version);
+                // `done` is the one event that cannot be sent from here: it is
+                // a destructor, and writing a destructor event removes the
+                // object from wayland-backend's map immediately
+                // (`Client::send_event` → `send_delete_id`), while the request
+                // machinery attaches this object's user data to that same map
+                // entry once the callback returns:
+                //
+                //     client.map.with(child_id.id, |obj| obj.data.user_data = child_data).unwrap()
+                //
+                // (wayland-backend 0.3, `rs/server_impl/common_poll.rs`.) That
+                // unwrap panics, which takes the compositor with it, so the
+                // terminator is deferred by one idle instead. The client gets
+                // the whole description before its sync and the terminator
+                // immediately after.
+                state.loop_handle.insert_idle(move |_| info.done());
             }
             wp_image_description_v1::Request::Destroy => {}
             _ => {}
@@ -1017,6 +1100,16 @@ pub const MIN_LUMINANCE: f32 = 0.2;
 /// attached.
 const PQ_PEAK: f32 = 10_000.0;
 
+/// The primary volume maximum HLG's transfer characteristic implies, in cd/m².
+///
+/// The protocol's own `transfer_function` table states it: an `hlg`
+/// description whose client set no luminances is a volume whose maximum is
+/// 1000 cd/m². It happens to be the same number `HDR_PEAK_LUMINANCE` claims
+/// for an output, for the same reason — 1000 is the level HDR10 is graded
+/// against — but it is a fact about the curve rather than about a panel, so
+/// the two are named separately.
+const HLG_PEAK_LUMINANCE: f32 = 1000.0;
+
 /// The peak this compositor claims an HDR output reaches, in cd/m².
 ///
 /// Not measured. The connector's HDR metadata blob carries zeroes for the
@@ -1047,7 +1140,12 @@ pub const HDR_PEAK_LUMINANCE: f32 = 1000.0;
 /// then never sets an image description on its surface, so the compositor
 /// decodes those PQ bytes as sRGB — lifted blacks and a white that stops at
 /// about 58%, which is the washed-out picture every video looked like.
-fn describe(info: &WpImageDescriptionInfoV1, description: &Description, version: u32) {
+fn describe(
+    info: &WpImageDescriptionInfoV1,
+    description: &Description,
+    stated: Option<LuminanceRange>,
+    version: u32,
+) {
     if let Some(named) = named_primaries(&description.primaries) {
         info.primaries_named(named);
     }
@@ -1061,7 +1159,7 @@ fn describe(info: &WpImageDescriptionInfoV1, description: &Description, version:
         info.tf_named(named);
     }
 
-    let (min_lum, max_lum, reference_lum) = luminance_args(description);
+    let (min_lum, max_lum, reference_lum) = luminance_args(description, stated);
     info.luminances(min_lum, max_lum, reference_lum);
 
     // The displayable volume, as opposed to the encodable one above.
@@ -1077,7 +1175,7 @@ fn describe(info: &WpImageDescriptionInfoV1, description: &Description, version:
     // mpv will not re-encode into PQ — so an HDR output has to report the peak
     // it actually aims at.
     info.target_primaries(rx, ry, gx, gy, bx, by, wx, wy);
-    let (target_min, target_max) = target_luminance_args(description);
+    let (target_min, target_max) = target_luminance_args(description, stated);
     info.target_luminance(target_min, target_max);
 }
 
@@ -1088,41 +1186,75 @@ fn describe(info: &WpImageDescriptionInfoV1, description: &Description, version:
 /// number while every description this sent was SDR, so their order was
 /// unobservable — and swapping them told a client its PQ reference white was
 /// 10,000 cd/m², which is a display that does not exist.
-fn luminance_args(description: &Description) -> (u32, u32, u32) {
-    /// The minimum rides in ten-thousandths; the other two are whole cd/m².
-    const MIN_LUMINANCE_SCALE: f32 = 10_000.0;
+fn luminance_args(description: &Description, stated: Option<LuminanceRange>) -> (u32, u32, u32) {
     (
-        (MIN_LUMINANCE * MIN_LUMINANCE_SCALE) as u32,
-        encodable_peak(description) as u32,
+        wire_minimum(stated),
+        encodable_peak(description, stated) as u32,
         description.reference_luminance as u32,
     )
 }
 
 /// The two arguments of `target_luminance`: minimum, then maximum.
-fn target_luminance_args(description: &Description) -> (u32, u32) {
-    let (min_lum, ..) = luminance_args(description);
-    (min_lum, displayable_peak(description) as u32)
+fn target_luminance_args(description: &Description, stated: Option<LuminanceRange>) -> (u32, u32) {
+    (
+        wire_minimum(stated),
+        displayable_peak(description, stated) as u32,
+    )
+}
+
+/// The minimum luminance in the wire's units: ten-thousandths of a cd/m².
+///
+/// Not thousandths, and not whole cd/m². Getting this wrong moves the black
+/// point a client is told about by a factor of ten, and it is the divisor in
+/// the rescale a client does to work out headroom.
+fn wire_minimum(stated: Option<LuminanceRange>) -> u32 {
+    let min = stated.map_or(MIN_LUMINANCE, |range| range.min);
+    (min * 10_000.0) as u32
 }
 
 /// The brightest value the encoding itself can carry, in cd/m².
 ///
-/// PQ is absolute and tops out at 10,000 whatever is attached; every other
-/// curve here is relative, so its maximum *is* reference white.
-fn encodable_peak(description: &Description) -> f32 {
+/// PQ is absolute and tops out at 10,000 whatever is attached; a stated
+/// maximum does not change that, and the protocol says as much: with
+/// `st2084_pq` the given `max_lum` is ignored and taken as the stated minimum
+/// plus 10,000, which lands on the same number. Everything else is relative,
+/// so its maximum is whatever the client said the volume reaches — and when
+/// the client said nothing, what the curve implies.
+fn encodable_peak(description: &Description, stated: Option<LuminanceRange>) -> f32 {
     if description.transfer.is_absolute() {
-        PQ_PEAK
-    } else {
-        description.reference_luminance
+        return PQ_PEAK;
     }
+    if let Some(range) = stated {
+        return range.max;
+    }
+    implied_peak(description)
 }
 
 /// The brightest the display this describes is claimed to reach, in cd/m².
-fn displayable_peak(description: &Description) -> f32 {
+fn displayable_peak(description: &Description, stated: Option<LuminanceRange>) -> f32 {
     if description.transfer.is_absolute() {
-        HDR_PEAK_LUMINANCE
-    } else {
-        description.reference_luminance
+        return HDR_PEAK_LUMINANCE;
     }
+    if let Some(range) = stated {
+        return range.max;
+    }
+    implied_peak(description)
+}
+
+/// The maximum a transfer characteristic implies when the client stated none.
+///
+/// HLG is the case this exists for. Its implied primary volume maximum is
+/// 1000 cd/m² — the curve exists to carry more than SDR can show, and it is
+/// what broadcast HDR is encoded with — so reporting reference white as its
+/// maximum is a description of an SDR volume under an HDR curve. A client
+/// reads the maximum against reference white to decide whether there is
+/// headroom, so that made every HLG stream arrive on a screen that looked
+/// incapable of showing it.
+fn implied_peak(description: &Description) -> f32 {
+    if description.transfer == TransferFunction::Hlg {
+        return HLG_PEAK_LUMINANCE;
+    }
+    description.reference_luminance
 }
 
 /// One CIE xy coordinate pair in the protocol's units.
@@ -1316,6 +1448,7 @@ fn send_description(
     object: New<WpImageDescriptionV1>,
     description: Description,
     information: Information,
+    luminances: Option<LuminanceRange>,
     data_init: &mut DataInit<'_, ViewportState>,
 ) -> u64 {
     let object = data_init.init(
@@ -1323,6 +1456,7 @@ fn send_description(
         ImageDescription {
             description: Mutex::new(Some(description)),
             information,
+            luminances,
         },
     );
     // Version 2 replaced `ready` with `ready2`, and a client bound at two or
@@ -1362,6 +1496,7 @@ fn send_failed_description(
             // forbidding information here only keeps the two flags from
             // disagreeing about an object that has nothing to say.
             information: Information::Forbidden,
+            luminances: None,
         },
     );
     object.failed(cause, reason.to_owned());
@@ -1410,6 +1545,7 @@ impl Dispatch<WpColorManagementOutputV1, WlOutput> for ViewportState {
                             image_description,
                             description,
                             Information::Allowed,
+                            None,
                             data_init,
                         );
                     }
@@ -1471,6 +1607,7 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, WlSurface> for ViewportState {
                     image_description,
                     description,
                     Information::Allowed,
+                    None,
                     data_init,
                 );
                 // The client now holds this description, so the next layout
@@ -1806,7 +1943,7 @@ mod tests {
         // same number for every SDR description, so the wrong order is
         // invisible until something is HDR and then says its reference white
         // is 10,000 cd/m².
-        let (min, max, reference) = luminance_args(&hdr_description());
+        let (min, max, reference) = luminance_args(&hdr_description(), None);
         assert_eq!(min, (MIN_LUMINANCE * 10_000.0) as u32);
         assert_eq!(max, PQ_PEAK as u32);
         assert_eq!(reference, hdr_description().reference_luminance as u32);
@@ -1817,7 +1954,7 @@ mod tests {
 
         // And the target pair: minimum then maximum, the panel rather than the
         // encoding.
-        let (target_min, target_max) = target_luminance_args(&hdr_description());
+        let (target_min, target_max) = target_luminance_args(&hdr_description(), None);
         assert_eq!(target_min, min);
         assert_eq!(target_max, HDR_PEAK_LUMINANCE as u32);
     }
@@ -1843,7 +1980,7 @@ mod tests {
         let description = hdr_description();
         let min = MIN_LUMINANCE;
         let reference = description.reference_luminance;
-        let target_max = displayable_peak(&description);
+        let target_max = displayable_peak(&description, None);
 
         let scale = (SDR_WHITE - HDR_BLACK) / (reference - min);
         let rescaled = (target_max - min) * scale + HDR_BLACK;
@@ -1974,7 +2111,12 @@ mod tests {
         // `feature_is_honoured` and the advertisement together, and the
         // assertions below are what makes that a decision rather than a
         // slide.
-        for refused in [Feature::SetPrimaries, Feature::SetTfPower, Feature::IccV2V4] {
+        for refused in [
+            Feature::SetPrimaries,
+            Feature::SetTfPower,
+            Feature::IccV2V4,
+            Feature::SetMasteringDisplayPrimaries,
+        ] {
             assert!(
                 !feature_is_honoured(refused),
                 "{refused:?} is listed as honoured, but the handler refuses it"
@@ -2037,13 +2179,127 @@ mod tests {
         // the panel. Sending the panel's figure as the encoding maximum would
         // tell a client its PQ values are clipped at 1000, which they are not.
         let hdr = hdr_description();
-        assert_eq!(encodable_peak(&hdr), 10_000.0);
-        assert_eq!(displayable_peak(&hdr), HDR_PEAK_LUMINANCE);
+        assert_eq!(encodable_peak(&hdr, None), 10_000.0);
+        assert_eq!(displayable_peak(&hdr, None), HDR_PEAK_LUMINANCE);
 
         // SDR has no separate volume: reference white is both.
         let sdr = Description::default();
-        assert_eq!(encodable_peak(&sdr), sdr.reference_luminance);
-        assert_eq!(displayable_peak(&sdr), sdr.reference_luminance);
+        assert_eq!(encodable_peak(&sdr, None), sdr.reference_luminance);
+        assert_eq!(displayable_peak(&sdr, None), sdr.reference_luminance);
+    }
+
+    #[test]
+    fn an_hlg_description_has_headroom_even_when_the_client_states_no_range() {
+        // HLG's implied primary volume maximum is 1000 cd/m², not reference
+        // white. Reporting reference white is what made an HLG stream arrive
+        // on a screen that looked incapable of showing it: a client compares
+        // the target maximum with reference white and equality means no
+        // headroom, which keeps it in SDR.
+        let hlg = Description {
+            transfer: TransferFunction::Hlg,
+            primaries: Primaries::BT2020,
+            ..Description::default()
+        };
+        assert_eq!(encodable_peak(&hlg, None), HLG_PEAK_LUMINANCE);
+        assert_eq!(displayable_peak(&hlg, None), HLG_PEAK_LUMINANCE);
+        assert!(
+            displayable_peak(&hlg, None) > hlg.reference_luminance,
+            "an HLG description that reports no headroom is an SDR description"
+        );
+
+        // Every SDR curve keeps the volume it always had.
+        for transfer in [
+            TransferFunction::Srgb,
+            TransferFunction::Gamma22,
+            TransferFunction::Gamma28,
+            TransferFunction::Linear,
+        ] {
+            let sdr = Description {
+                transfer,
+                ..Description::default()
+            };
+            assert_eq!(encodable_peak(&sdr, None), sdr.reference_luminance);
+        }
+    }
+
+    #[test]
+    fn a_stated_luminance_range_is_what_the_description_reports() {
+        // `set_luminances` states the volume's minimum and maximum, and
+        // discarding them was the other half of the HLG bug: a client that
+        // says its content reaches 1000 cd/m² has to be told that, not the
+        // compositor's default of reference white.
+        let hlg = Description {
+            transfer: TransferFunction::Hlg,
+            primaries: Primaries::BT2020,
+            reference_luminance: 203.0,
+        };
+        let stated = LuminanceRange {
+            min: 0.005,
+            max: 1000.0,
+        };
+
+        // The minimum travels in ten-thousandths of a cd/m².
+        let (min, max, reference) = luminance_args(&hlg, Some(stated));
+        assert_eq!(min, 50);
+        assert_eq!(max, 1000);
+        assert_eq!(reference, 203);
+
+        // And the target pair reports the volume the client named, which is
+        // what a client reads for headroom.
+        let (target_min, target_max) = target_luminance_args(&hlg, Some(stated));
+        assert_eq!(target_min, min);
+        assert_eq!(target_max, 1000);
+        assert!(target_max > reference, "the stated range has no headroom");
+
+        // A stated minimum the client set survives to the wire untouched.
+        let dim = LuminanceRange {
+            min: 0.2,
+            max: 600.0,
+        };
+        assert_eq!(luminance_args(&hlg, Some(dim)).0, 2000);
+    }
+
+    #[test]
+    fn pq_ignores_a_stated_maximum_because_its_encoding_is_absolute() {
+        // "With transfer_function.st2084_pq the given 'max_lum' value is
+        // ignored, and 'max_lum' is taken as 'min_lum' + 10000 cd/m²." A
+        // client that states 4000 for a PQ description has said nothing about
+        // the encodable maximum.
+        let pq = hdr_description();
+        let stated = LuminanceRange {
+            min: 0.005,
+            max: 4000.0,
+        };
+        assert_eq!(encodable_peak(&pq, Some(stated)), PQ_PEAK);
+        assert_eq!(displayable_peak(&pq, Some(stated)), HDR_PEAK_LUMINANCE);
+        assert_eq!(luminance_args(&pq, Some(stated)).1, PQ_PEAK as u32);
+    }
+
+    #[test]
+    fn luminances_are_validated_in_the_units_the_protocol_compares_them_in() {
+        // "If 'max_lum' or 'reference_lum' are less than or equal to
+        // 'min_lum', the protocol error invalid_luminance is raised." The
+        // minimum arrives in ten-thousandths and the other two in whole
+        // cd/m², and the old check compared the wrong pair: it refused a
+        // reference white above the maximum (which is legal) and accepted a
+        // reference white of zero.
+        //
+        // The defaults every client starts from.
+        assert!(luminances_are_valid(2_000, 80, 80));
+        // What this compositor's own descriptions state.
+        assert!(luminances_are_valid(2_000, 10_000, 203));
+        // A reference white of no light at all: 0 <= 0.2 cd/m².
+        assert!(!luminances_are_valid(2_000, 1_000, 0));
+        // The minimum above the reference white, which the old check missed.
+        assert!(!luminances_are_valid(3_000, 1_000, 0));
+        // Maximum equal to the minimum is not a range.
+        assert!(!luminances_are_valid(1_000, 0, 80));
+        assert!(!luminances_are_valid(10_000, 1, 80));
+        // A reference white above the maximum is legal, not invalid.
+        assert!(luminances_are_valid(2_000, 500, 203));
+        // A maximum that would overflow a u32 in ten-thousandths is compared
+        // in cd/m² instead.
+        assert!(luminances_are_valid(2_000, u32::MAX, 203));
     }
 
     #[test]
