@@ -66,6 +66,15 @@ harness = false
 name = "color_management"
 harness = false
 
+# A real client binds wp_color_representation_v1, attaches a buffer and then
+# declares what its pixels mean — the order every video client uses, and the
+# one where the commit carrying the declaration attaches no buffer at all.
+# harness = false for the same reason as its neighbour: the pixel-format
+# refusal ends the connection.
+[[test]]
+name = "color_representation"
+harness = false
+
 [features]
 # `input-1-28` is on by default: `drag_3fg` calls libinput 1.28's
 # three-finger-drag setter unconditionally, and a feature meant to be a
