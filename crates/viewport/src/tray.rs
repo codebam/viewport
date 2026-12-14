@@ -556,13 +556,28 @@ fn path_registration(sender: &str, service: &str) -> Option<ItemKey> {
     Some(ItemKey::new(sender, service))
 }
 
-/// One queued change per item key; the value is whether it must be forced.
+/// One queued change for an item key: whether it must be forced, and when
+/// a throttled refresh falls due.
 ///
 /// `Register` forces a fetch because a fresh registration is the one event that
 /// gives an unresponsive item another chance; a signal does not. When a
 /// registration arrives behind a signal already waiting, the waiting entry is
 /// upgraded rather than a second command queued.
-type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<ItemKey, bool>>>;
+///
+/// `due` is the coalescing timer's half: `None` while a command for the
+/// change is queued or in hand, `Some` once the worker has deferred the
+/// refresh for falling inside [`MIN_REFRESH_INTERVAL`]. The worker loop
+/// waits with `recv_timeout` until the earliest due instant and flushes
+/// what is due then, so a deferred refresh never parks the only worker
+/// thread — the sleep it replaced starved every click and menu queued
+/// behind the remainder of one item's interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingChange {
+    force: bool,
+    due: Option<std::time::Instant>,
+}
+
+type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<ItemKey, PendingChange>>>;
 
 /// The gate the watcher registration path consults before it records
 /// anything: shared with the worker, which opens it in `claim` and closes
@@ -581,46 +596,129 @@ fn refresh_throttled(last: &Option<std::time::Instant>) -> bool {
     last.is_some_and(|at| at.elapsed() < MIN_REFRESH_INTERVAL)
 }
 
+/// When a throttled refresh falls due: the last refresh plus the interval.
+/// `None` — never refreshed — has nothing to
+/// defer, which is the same shape as [`refresh_throttled`]'s answer.
+fn refresh_due(last: &Option<std::time::Instant>) -> Option<std::time::Instant> {
+    last.map(|at| at + MIN_REFRESH_INTERVAL)
+}
+
 /// Queue one item change, coalescing a burst for the same key into one command.
+///
+/// A change that finds its slot already holding a *deferred* refresh joins
+/// that refresh without queueing anything — the timer will flush it — unless
+/// it forces: a forced change bypasses the throttle, so an upgrade of a
+/// deferred slot clears its due instant and queues a command at once rather
+/// than making a registration wait out somebody else's interval.
 fn queue_item_change(
     pending: &PendingItems,
     commands: &mpsc::Sender<Command>,
     key: ItemKey,
     force: bool,
 ) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    match pending.get_mut(&key) {
-        Some(waiting) => {
-            *waiting |= force;
-            return;
-        }
-        None => {
-            // Also the ceiling on what a signal flood can hold: the worker
-            // takes one key out before it looks at the item, so this is a
-            // queue of at most one command per registered item.
-            if pending.len() >= MAX_ITEMS {
-                return;
+    let wake = {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        match pending.get_mut(&key) {
+            Some(waiting) => {
+                waiting.force |= force;
+                // A forced change behind a deferred refresh wakes the
+                // worker at once: the due instant comes out, so the
+                // queued command is the only wake-up the change needs.
+                force && waiting.due.take().is_some()
             }
-            pending.insert(key.clone(), force);
+            None => {
+                // Also the ceiling on what a signal flood can hold: the worker
+                // takes one key out before it looks at the item, so this is a
+                // queue of at most one command per registered item.
+                if pending.len() >= MAX_ITEMS {
+                    return;
+                }
+                pending.insert(key.clone(), PendingChange { force, due: None });
+                true
+            }
         }
+    };
+    if wake {
+        let _ = commands.send(Command::ItemChanged { key, force });
     }
-    drop(pending);
-    let _ = commands.send(Command::ItemChanged { key, force });
 }
 
-/// Take a key out of the pending set; the value is whether it was forced.
-fn take_item_change(pending: &PendingItems, key: &ItemKey) -> bool {
+/// Take a key out of the pending set. An absent key is an unforced change
+/// with nothing deferred — the command that named it was the only copy, and
+/// it has been taken already.
+fn take_item_change(pending: &PendingItems, key: &ItemKey) -> PendingChange {
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(key)
-        .unwrap_or(false)
+        .unwrap_or(PendingChange {
+            force: false,
+            due: None,
+        })
 }
 
 /// The worker's view of a change: the force the command carried, or the one a
 /// later registration upgraded the waiting entry with.
 fn take_item_force(pending: &PendingItems, key: &ItemKey, force: bool) -> bool {
-    take_item_change(pending, key) || force
+    take_item_change(pending, key).force || force
+}
+
+/// Put a throttled change back with the instant it falls due, without
+/// queueing a command: the worker's `recv_timeout` is the wake-up.
+///
+/// The slot was just taken by the caller, so this normally inserts. One can
+/// have reappeared meanwhile — a signal that arrived while the worker was
+/// looking at the item — and then the two coalesce into the one deferred
+/// refresh, keeping the earlier due instant; a slot with no due instant
+/// already has a command queued behind this one, so its due stays unset
+/// and that command decides afresh when it is taken.
+fn defer_item_change(pending: &PendingItems, key: &ItemKey, force: bool, due: std::time::Instant) {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    match pending.get_mut(key) {
+        Some(waiting) => {
+            waiting.force |= force;
+            if let Some(existing) = waiting.due {
+                waiting.due = Some(existing.min(due));
+            }
+        }
+        None => {
+            pending.insert(
+                key.clone(),
+                PendingChange {
+                    force,
+                    due: Some(due),
+                },
+            );
+        }
+    }
+}
+
+/// The earliest deferred refresh in the set, if any — how long the worker
+/// loop may wait before it owes the tray a flush.
+fn earliest_pending_due(pending: &PendingItems) -> Option<std::time::Instant> {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|change| change.due)
+        .min()
+}
+
+/// Take every deferred change that has fallen due by `now`, leaving the
+/// rest — commands queued, refreshes not yet due — where they were.
+fn take_due_changes(
+    pending: &PendingItems,
+    now: std::time::Instant,
+) -> Vec<(ItemKey, PendingChange)> {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    let due: Vec<ItemKey> = pending
+        .iter()
+        .filter(|(_, change)| change.due.is_some_and(|at| at <= now))
+        .map(|(key, _)| key.clone())
+        .collect();
+    due.iter()
+        .filter_map(|key| pending.remove(key).map(|change| (key.clone(), change)))
+        .collect()
 }
 
 /// What the worker thread is asked to do, by the compositor and by the bus.
@@ -946,12 +1044,24 @@ fn sweep_orphans(
     };
     let mut gone = Vec::new();
     for name in names {
-        let Ok(bus_name) = zbus::names::BusName::try_from(name.as_str()) else {
-            continue;
-        };
-        match crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, bus_name) {
-            Ok(_) => {}
-            Err(_) => gone.push(name),
+        // Under the same deadline as every other call on the bus: this
+        // runs on the startup thread before the worker exists, and a bus
+        // that answers slowly must not hold the tray's start — let alone
+        // the names it then claims — hostage to one dead item per name.
+        // A deadline expiry is not an ownerless answer, so it is left
+        // alone like a proxy that could not be built.
+        let bus = bus.clone();
+        let asked_name = name.clone();
+        let asked = with_deadline(move || {
+            let Ok(bus_name) = zbus::names::BusName::try_from(asked_name.as_str()) else {
+                return None;
+            };
+            crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, bus_name).ok()
+        });
+        match asked {
+            Some(Some(_)) => {}
+            Some(None) => gone.push(name),
+            None => {}
         }
     }
     gone
@@ -1016,15 +1126,20 @@ impl Watcher {
             // and the shell, with rows that never go away.
             // Awaited rather than blocked on: this is a method zbus is
             // dispatching, and the connection it asks only makes progress on
-            // the thread that would be waiting.
+            // the thread that would be waiting. Bounded rather than
+            // open-ended, all the same: an owner that answers inside
+            // [`ITEM_TIMEOUT`] settles the registration, and one that does
+            // not is refused exactly as a wrong owner is — a wedged bus
+            // must not park a registration (or the dispatch behind it)
+            // for as long as the connection's own timeout is.
             let Ok(proxy) = zbus::fdo::DBusProxy::new(emitter.connection()).await else {
                 return;
             };
             let Ok(name) = zbus::names::BusName::try_from(service.as_str()) else {
                 return;
             };
-            match proxy.get_name_owner(name).await {
-                Ok(owner) if owner.as_str() == sender => {}
+            match bounded_await(ITEM_TIMEOUT, proxy.get_name_owner(name)).await {
+                Some(Ok(owner)) if owner.as_str() == sender => {}
                 _ => {
                     tracing::debug!("tray: {service} is not owned by {sender}");
                     return;
@@ -1160,7 +1275,10 @@ struct Entry {
 /// arrived as — converting them is what [`pixmap_url`] does, and only once a
 /// name has actually failed — so a refresh whose name resolves pays no copy of
 /// either pixmap beyond what the answer already brought. See [`fetched_from`]
-/// and [`Worker::icon_for`].
+/// and [`Worker::icon_for`]. An over-cap list is not carried at all:
+/// [`fetched_from`] decides the caps off the borrow and only clones a variant
+/// that is within them, so a hostile property costs its deserialisation —
+/// already paid by the bus — and no second copy on top.
 struct Fetched {
     status: String,
     title: String,
@@ -1170,7 +1288,12 @@ struct Fetched {
     /// back to when it publishes no attention icon of its own. Empty when it
     /// is not in attention at all.
     plain_icon_name: String,
-    tooltip: Option<zbus::OwnedVariant>,
+    /// The tooltip's text, read off the variant in [`fetched_from`] and
+    /// truncated there. The variant itself is never carried: between its two
+    /// text fields sits a pixmap array nothing reads, and cloning the variant
+    /// to store it would copy that array — app-controlled, unbounded — for
+    /// text [`tooltip`] reads off a borrow.
+    tooltip: String,
     is_menu: bool,
     menu: Option<String>,
     /// `IconPixmap` as the `GetAll` delivered it, for the fallback in
@@ -1215,12 +1338,52 @@ fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> 
     crate::dbus_util::with_deadline(ITEM_TIMEOUT, "tray-item", io)
 }
 
+/// [`with_deadline`]'s async twin, for the one call made from zbus's own
+/// executor: the watcher's ownership check. Blocking that thread on a
+/// sync deadline would wait for a connection only that executor makes
+/// progress on, so the deadline is taken around the future instead — a
+/// timer thread wakes the poll at `timeout`, and an answer that arrives
+/// after it is an answer not received, exactly as in [`with_deadline`].
+/// The future is dropped at the deadline; the call it had in flight is
+/// collected by the connection's own method timeout, as in
+/// `crate::dbus_util::with_deadline`.
+async fn bounded_await<Fut>(timeout: std::time::Duration, fut: Fut) -> Option<Fut::Output>
+where
+    Fut: std::future::Future,
+{
+    let mut fut = Box::pin(fut);
+    let deadline = std::time::Instant::now() + timeout;
+    let waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let timer_waker = waker.clone();
+    let _ = std::thread::Builder::new()
+        .name("tray-item-deadline".to_owned())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            if let Some(wake) = timer_waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                wake.wake();
+            }
+        });
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(value));
+        }
+        *waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        if std::time::Instant::now() >= deadline {
+            std::task::Poll::Ready(None)
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Say, once, that an item stopped answering.
 ///
 /// This is the one way an item runs past its deadline — a whole
-/// [`Worker::fetch`] that never answered — and it reads the same wherever
-/// it is said: the item keeps what it published last and is not asked again
-/// until it registers anew.
+/// [`Worker::fetch`] that never answered, or a menu build the same — and
+/// it reads the same wherever it is said: the item keeps what it
+/// published last and is not asked again until it registers anew.
 fn note_unresponsive(key: &str) {
     tracing::warn!("tray item {key} stopped answering; leaving it be until it registers again");
 }
@@ -1291,20 +1454,38 @@ fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
         (text("IconName"), String::new())
     };
 
+    // Both pixmaps are carried out of the answer as
+    // the variants they arrived as, but only within the caps. The caps are
+    // decided off a borrow — the list's own length and each pixmap's `ay`
+    // length — before anything is cloned into the `Fetched`, so an oversized
+    // property is refused without the copy the caps exist to refuse; the
+    // clone that does happen is of a payload already known to be bounded.
+    // The tooltip is not carried as a variant at all, for the same reason:
+    // only its text is drawn, read off a borrow by [`tooltip`].
+    let capped_pixmap = |name: &str| -> Option<zbus::OwnedVariant> {
+        values
+            .get(name)
+            .filter(|value| pixmap_list_within_caps(value))
+            .cloned()
+    };
+
     Fetched {
         status,
         title,
         theme_path: text("IconThemePath"),
         icon_name,
         plain_icon_name,
-        tooltip: values.get("ToolTip").cloned(),
+        tooltip: values
+            .get("ToolTip")
+            .map(|value| tooltip(value))
+            .unwrap_or_default(),
         is_menu: values
             .get("ItemIsMenu")
             .and_then(|value| bool::try_from(value.clone()).ok())
             .unwrap_or(false),
         menu,
-        icon_pixmap: values.get("IconPixmap").cloned(),
-        attention_icon_pixmap: values.get("AttentionIconPixmap").cloned(),
+        icon_pixmap: capped_pixmap("IconPixmap"),
+        attention_icon_pixmap: capped_pixmap("AttentionIconPixmap"),
     }
 }
 
@@ -1540,7 +1721,31 @@ impl Worker {
     }
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
-        while let Ok(command) = inbox.recv() {
+        // The wait is the coalescing timer: with a deferred refresh
+        // outstanding the loop sleeps only until the earliest one falls
+        // due, and the expiry flushes it from here — never from a sleep
+        // inside a command, which is what used to park every click and
+        // menu queued behind one item's throttle remainder. With nothing
+        // deferred it blocks on the channel as it always has.
+        loop {
+            let command = match earliest_pending_due(&self.pending) {
+                Some(due) => {
+                    match inbox
+                        .recv_timeout(due.saturating_duration_since(std::time::Instant::now()))
+                    {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.flush_due_changes();
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match inbox.recv() {
+                    Ok(command) => command,
+                    Err(_) => break,
+                },
+            };
             match command {
                 Command::Enable(true) => self.claim(),
                 Command::Enable(false) => self.release(),
@@ -1590,7 +1795,7 @@ impl Worker {
                         _ if wants_menu => "ContextMenu",
                         _ => "Activate",
                     };
-                    self.call(&id, method, &(x, y));
+                    self.call(&id, method, (x, y));
                 }
                 Command::MenuClick { id, item } => {
                     // `clicked` is the event a chosen row sends, and the
@@ -1629,7 +1834,7 @@ impl Worker {
                     } else {
                         "vertical"
                     };
-                    self.call(&id, "Scroll", &(delta, orientation));
+                    self.call(&id, "Scroll", (delta, orientation));
                 }
             }
         }
@@ -1666,33 +1871,60 @@ impl Worker {
         // never.
         //
         // Inside [`MIN_REFRESH_INTERVAL`] of the last refresh the fetch is
-        // deferred rather than dropped: re-queued through the coalescing
-        // slot so the last change in the burst is read when the interval
-        // passes, instead of one snapshot per signal. The worker is
-        // single-threaded, so the re-queue at once would spin; it sleeps
-        // out the remainder first.
+        // deferred rather than dropped: put back in the pending slot with
+        // the instant it falls due, so the last change in the burst is
+        // read when the interval passes — one snapshot per burst, not per
+        // signal. No command is queued for it and this thread does not
+        // wait: the loop's `recv_timeout` until the due instant is the
+        // wake-up, and clicks and menus queued meanwhile are handled
+        // first. The flush re-checks existence and throttle, exactly as
+        // the deferred path used to after its sleep.
         if !force && refresh_throttled(&self.entries[index].last_refresh) {
-            let wait = MIN_REFRESH_INTERVAL.saturating_sub(
-                self.entries[index]
-                    .last_refresh
-                    .map(|at| at.elapsed())
-                    .unwrap_or_default(),
-            );
-            if wait > std::time::Duration::ZERO {
-                std::thread::sleep(wait);
-            }
-            // Re-check: the item may have gone, or been refreshed by a
-            // forced registration meanwhile.
-            if let Some(fresh) = self.index_of_key(key) {
-                if !refresh_throttled(&self.entries[fresh].last_refresh) {
-                    self.refresh_at(fresh, force);
-                    self.publish();
-                }
+            if let Some(due) = refresh_due(&self.entries[index].last_refresh) {
+                defer_item_change(&self.pending, key, force, due);
             }
         } else {
             self.refresh_at(index, force);
             self.publish();
         }
+    }
+
+    /// Flush every deferred refresh whose due instant has arrived — the
+    /// timer expiry in [`Self::run`], and the only place a deferred change
+    /// is taken without a command arriving for it. Slots come out of the
+    /// pending set here whether or not the tray is on: a disabled tray
+    /// drains them silently rather than holding a stale change for the
+    /// next enabling, and `take_due_changes` has already taken them.
+    fn flush_due_changes(&mut self) {
+        for (key, change) in take_due_changes(&self.pending, std::time::Instant::now()) {
+            self.flush_deferred(&key, change.force);
+        }
+    }
+
+    /// One deferred change, at its due instant: read the item's last
+    /// state, unless it is still throttled — a forced refresh landed
+    /// meanwhile and restarted the interval — in which case it defers
+    /// again to the new due instant instead of refreshing twice inside
+    /// one interval. A missing entry is the race the command path
+    /// handles the same way: only a forced change creates it.
+    fn flush_deferred(&mut self, key: &ItemKey, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let Some(index) = self.index_of_key(key) else {
+            if force {
+                self.register(key.clone());
+            }
+            return;
+        };
+        if !force && refresh_throttled(&self.entries[index].last_refresh) {
+            if let Some(due) = refresh_due(&self.entries[index].last_refresh) {
+                defer_item_change(&self.pending, key, force, due);
+            }
+            return;
+        }
+        self.refresh_at(index, force);
+        self.publish();
     }
 
     /// Ask for the names, and tell the session a host has appeared.
@@ -1726,10 +1958,24 @@ impl Worker {
             // tray knows more about that desktop than this does — and when it
             // exits, this gets the name rather than the session losing its
             // tray. See `crate::dbus::name_flags`.
-            let reply = self
-                .connection
-                .take_name(name.as_str(), crate::dbus::name_flags());
-            crate::dbus::log_name_reply(&name, reply);
+            //
+            // Under the deadline like every other bus wait in here: the
+            // claim runs on the worker, and a bus daemon slow to answer
+            // `RequestName` must not park every click queued behind the
+            // enable that asked for it. A claim that outlives the deadline
+            // is abandoned to the connection's own method timeout, and
+            // logged as the failure it is rather than applied blind.
+            let connection = self.connection.clone();
+            let asked = name.clone();
+            let reply = with_deadline(move || {
+                connection.take_name(asked.as_str(), crate::dbus::name_flags())
+            });
+            match reply {
+                Some(reply) => crate::dbus::log_name_reply(&name, reply),
+                None => {
+                    tracing::warn!("could not ask for {name}: past {ITEM_TIMEOUT:?}")
+                }
+            }
         }
         self.enabled = true;
     }
@@ -1756,8 +2002,17 @@ impl Worker {
         }
         let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
         for name in [WATCHER_NAME.to_owned(), host] {
-            if let Err(e) = self.connection.drop_name(name.as_str()) {
-                tracing::warn!("could not release {name}: {e}");
+            let connection = self.connection.clone();
+            let asked = name.clone();
+            let released = with_deadline(move || connection.drop_name(asked.as_str()));
+            match released {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!("could not release {name}: {e}");
+                }
+                None => {
+                    tracing::warn!("could not release {name}: past {ITEM_TIMEOUT:?}");
+                }
             }
         }
         self.enabled = false;
@@ -1909,11 +2164,25 @@ impl Worker {
     /// emitter this worker owns for its connection.
     fn emit_item_unregistered(&self, key: &ItemKey) {
         let exposed = key.exposed();
-        if let Err(e) = crate::dbus::sync::block_on(Watcher::status_notifier_item_unregistered(
-            &self.watcher_emitter,
-            &exposed,
-        )) {
-            tracing::debug!("tray: could not announce {exposed} unregistered: {e}");
+        // Under the deadline: this runs on the worker, in the middle of
+        // dropping an owner or releasing the tray, and a signal emit is
+        // a bus wait like any other — it must not park the handling of
+        // every command queued behind it.
+        let emitter = self.watcher_emitter.clone();
+        let announced = exposed.clone();
+        let sent = with_deadline(move || {
+            crate::dbus::sync::block_on(Watcher::status_notifier_item_unregistered(
+                &emitter, &announced,
+            ))
+        });
+        match sent {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::debug!("tray: could not announce {exposed} unregistered: {e}")
+            }
+            None => {
+                tracing::debug!("tray: announcing {exposed} unregistered ran past {ITEM_TIMEOUT:?}")
+            }
         }
     }
 
@@ -1970,11 +2239,9 @@ impl Worker {
         };
 
         let icon = self.icon_for(&fetched).unwrap_or_default();
-        let tooltip = fetched
-            .tooltip
-            .map(|value| tooltip(&value))
-            .unwrap_or_default();
-        let tooltip = truncate(&tooltip, MAX_TOOLTIP, "tray tooltip");
+        // The tooltip text arrives ready: `fetched_from` took it off the
+        // variant — pixmap array and all uncopied — and truncated it.
+        let tooltip = truncate(&fetched.tooltip, MAX_TOOLTIP, "tray tooltip");
 
         let entry = &mut self.entries[index];
         // It answered, which is all the evidence of recovery needed.
@@ -2075,7 +2342,7 @@ impl Worker {
             // The menu object lives in the same wedged process as the
             // properties that stopped answering; asking it for a layout is
             // four seconds of waiting for a known answer.
-            self.call(id, "ContextMenu", &(x, y));
+            self.call(&id, "ContextMenu", (x, y));
             return;
         }
         let (service, menu) = {
@@ -2127,7 +2394,18 @@ impl Worker {
                 "{id} took longer than {}s to build a menu; leaving it to its own window",
                 ITEM_TIMEOUT.as_secs()
             );
-            self.call(id, "ContextMenu", &(x, y));
+            // A menu fetch that ran past its deadline is the same evidence
+            // a property fetch past its deadline is: the application
+            // behind the menu object has stopped answering. Mark it, so
+            // the next click does not repay the full menu timeout to
+            // learn it again — the unresponsive arm above falls back to
+            // the application's own window at once, and only a
+            // re-registration revives the item, exactly as for a wedged
+            // fetch. The icon caches taken for the build are left with
+            // the thread that outlived them, as they were.
+            self.entries[index].unresponsive = true;
+            note_unresponsive(id);
+            self.call(id, "ContextMenu", (x, y));
             return;
         };
         self.icons = icons;
@@ -2140,7 +2418,7 @@ impl Worker {
                 // object does not answer may still draw its own window, which
                 // is what every tray does with an item like that.
                 tracing::debug!("{id}: no menu layout: {e}");
-                self.call(id, "ContextMenu", &(x, y));
+                self.call(id, "ContextMenu", (x, y));
                 return;
             }
         };
@@ -2153,7 +2431,13 @@ impl Worker {
         if self.open_menus.iter().any(|open| open.id == id) {
             self.forget_menu(id);
         }
-        let _ = announcing.notify("Event", &(0i32, "opened", zbus::Variant::from(0i32), 0u32));
+        // Under the deadline too: `notify` is a send on the same
+        // connection the build just proved slow, and a menu that answered
+        // its layout but wedges on the way out must not park the worker
+        // here, past the stopwatch that was the point of the build.
+        let _ = with_deadline(move || {
+            announcing.notify("Event", &(0i32, "opened", zbus::Variant::from(0i32), 0u32))
+        });
 
         let _ = self.events.send(Message::Menu {
             id: id.to_owned(),
@@ -2313,8 +2597,25 @@ impl Worker {
         // Zero for the timestamp: the specification wants the moment the user
         // acted, and what this has is a message from a page that has no clock
         // the application shares. Every implementation sends zero here.
-        if let Err(e) = proxy.notify("Event", &(item, event, zbus::Variant::from(0i32), 0u32)) {
-            tracing::debug!("{id}: menu {event} on {item} failed: {e}");
+        //
+        // Under the deadline, like the `call` this sits beside: a menu
+        // event is a send to the same application that may have stopped
+        // answering, and the worker closing menus behind it must not wait
+        // on its pleasure to queue the message.
+        let event_name = event.to_owned();
+        match with_deadline(move || {
+            proxy.notify(
+                "Event",
+                &(item, event_name, zbus::Variant::from(0i32), 0u32),
+            )
+        }) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::debug!("{id}: menu {event} on {item} failed: {e}");
+            }
+            None => {
+                tracing::debug!("{id}: menu {event} on {item} ran past {ITEM_TIMEOUT:?}");
+            }
         }
     }
 
@@ -2338,15 +2639,47 @@ impl Worker {
 
     /// An icon name resolved through the themes, cached by where the name
     /// resolved to rather than by the strings that named it.
+    ///
+    /// The resolution — the theme-directory walk behind a cache miss, the
+    /// file reads behind it — runs under [`with_deadline`], with the icon
+    /// caches taken out and put back exactly as a menu build does: an
+    /// `IconThemePath` is the item's own word for a directory tree, and
+    /// walking an untrusted one on the worker unbounded is a park the
+    /// deadline exists to refuse. A resolution that outlives it answers
+    /// as no icon, and leaves its caches with the thread it outlived —
+    /// the worker restarts with empty ones rather than maps another
+    /// thread is still writing. A cache hit resolves in the same
+    /// function, on the same thread, and returns as fast as it ever did.
     fn icon_by_name(&mut self, name: &str, theme_path: &str) -> Option<String> {
-        icon_by_name_cached(
-            &mut self.icons,
-            &mut self.icon_bytes,
-            &mut self.names,
-            &self.theme,
-            name,
-            theme_path,
-        )
+        if name.is_empty() {
+            return None;
+        }
+        let mut icons = std::mem::take(&mut self.icons);
+        let mut icon_bytes = std::mem::take(&mut self.icon_bytes);
+        let mut names = std::mem::take(&mut self.names);
+        let theme = self.theme.clone();
+        let name = name.to_owned();
+        let theme_path = theme_path.to_owned();
+        let resolved = with_deadline(move || {
+            let url = icon_by_name_cached(
+                &mut icons,
+                &mut icon_bytes,
+                &mut names,
+                &theme,
+                &name,
+                &theme_path,
+            );
+            (url, icons, icon_bytes, names)
+        });
+        match resolved {
+            Some((url, icons, icon_bytes, names)) => {
+                self.icons = icons;
+                self.icon_bytes = icon_bytes;
+                self.names = names;
+                url
+            }
+            None => None,
+        }
     }
 
     /// The icon one item's answers amount to.
@@ -2383,10 +2716,14 @@ impl Worker {
     ///
     /// A tray item's methods return nothing, and an application that has
     /// stopped answering the bus must not stall the tray: the reply is not
-    /// waited for at all.
-    fn call<B>(&self, id: &str, method: &str, body: &B)
+    /// waited for at all, and the send itself runs under
+    /// [`with_deadline`] — `notify` is a no-reply call, but it is still a
+    /// send on a connection a wedged peer can fill, and the worker is the
+    /// only thread there is. The body is taken by value so the deadline
+    /// thread owns it outright.
+    fn call<B>(&self, id: &str, method: &str, body: B)
     where
-        B: serde::Serialize + zbus::DynamicType,
+        B: serde::Serialize + zbus::DynamicType + Send + 'static,
     {
         let Some(index) = self.index_of(id) else {
             return_missing(id);
@@ -2396,11 +2733,18 @@ impl Worker {
         let Some(proxy) = self.proxy(&entry.key.service.clone(), &entry.key.path.clone()) else {
             return;
         };
-        if let Err(e) = proxy.notify(method, body) {
+        let asked_method = method.to_owned();
+        match with_deadline(move || proxy.notify(&asked_method, &body)) {
+            Some(Ok(())) => {}
             // Not a warning. Items answer `UnknownMethod` for the calls they
             // do not implement — `SecondaryActivate` especially — and a middle
             // click on one of those is not a fault.
-            tracing::debug!("{id}: {method} failed: {e}");
+            Some(Err(e)) => {
+                tracing::debug!("{id}: {method} failed: {e}");
+            }
+            None => {
+                tracing::debug!("{id}: {method} ran past {ITEM_TIMEOUT:?}");
+            }
         }
     }
 
@@ -2485,7 +2829,19 @@ fn pixmap_from_fetched(fetched: &Fetched, attention: bool) -> Option<String> {
     } else {
         fetched.icon_pixmap.as_ref()
     }?;
-    pixmap_url(variant.clone())
+    // Within caps on the borrow first — `fetched_from` already refused an
+    // over-cap list without cloning it in, and this is the same refusal a
+    // second time for any `Fetched` built another way — so the clone the
+    // conversion takes is of a bounded payload. The conversion and the
+    // downscale inside it then run under the deadline like every other
+    // wait the worker makes on an item's word: a 16 MiB ARGB payload is
+    // bounded in size, but scaling it is work an untrusted item chooses
+    // the size of.
+    if !pixmap_list_within_caps(variant) {
+        return None;
+    }
+    let variant = variant.clone();
+    with_deadline(move || pixmap_url(variant)).flatten()
 }
 
 /// Remember one resolved icon in `icons`, evicting when either cap is
@@ -2715,10 +3071,25 @@ fn menu_item_bounded(
         "",
     )
     .or_else(|| {
-        props
-            .get("icon-data")
-            .and_then(|value| <Vec<u8>>::try_from(value.clone()).ok())
-            .and_then(|bytes| crate::icon::png_data_url(&bytes))
+        // The length is decided off the borrow before anything is
+        // materialised: a PNG whose bytes alone exceed the menu icon
+        // URL budget cannot produce a URL within it, so collecting them
+        // would copy an application-controlled payload only for
+        // `png_data_url` to refuse it — and cloning the variant to own
+        // them first would make the peak twice that payload. Within the
+        // bound the bytes are read element by element off the same
+        // borrow, and `png_data_url` applies its own caps to them.
+        props.get("icon-data").and_then(|value| {
+            let array = <&zbus::Array>::try_from(value).ok()?;
+            if array.len() > crate::icon::MAX_MENU_ICON_URL {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(array.len());
+            for element in array.inner() {
+                bytes.push(u8::try_from(element).ok()?);
+            }
+            crate::icon::png_data_url(&bytes)
+        })
     });
     let icon = match found {
         Some(url) if url.len() <= walk.menu_icon_budget => {
@@ -2790,11 +3161,24 @@ impl MenuSink for MenuObject {
         // Zero for the timestamp, the same as `menu_event`: the specification
         // wants the moment the user acted, and what this has is a message from
         // a page that has no clock the application shares.
-        if let Err(e) = self
-            .proxy
-            .notify("Event", &(item, name, zbus::Variant::from(0i32), 0u32))
-        {
-            tracing::debug!("{}: menu {name} on {item} failed: {e}", self.id);
+        //
+        // Under the deadline for the same reason `menu_event` is: closing
+        // levels walks innermost-first through here, and an application
+        // that stopped answering must not park the walk — or the menu
+        // close it is part of — on its first wedged send.
+        let proxy = self.proxy.clone();
+        let name = name.to_owned();
+        let id = self.id.clone();
+        match with_deadline(move || {
+            proxy.notify("Event", &(item, name, zbus::Variant::from(0i32), 0u32))
+        }) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::debug!("{id}: menu event failed: {e}");
+            }
+            None => {
+                tracing::debug!("{id}: menu event ran past {ITEM_TIMEOUT:?}");
+            }
         }
     }
 }
@@ -2870,25 +3254,62 @@ fn return_missing(id: &str) {
 /// The two strings are read straight off the value and the pixmap array
 /// between them is never looked at: a tooltip is drawn as its text, so
 /// deserialising the array would copy an application-controlled payload only
-/// to throw it away.
+/// to throw it away. Each string is truncated as it is taken, off the
+/// borrow, so neither the join below nor the value carried out of
+/// [`fetched_from`] ever holds more than [`MAX_TOOLTIP`] of either — the
+/// variant stays where the bus put it, and nothing in it is copied at
+/// its published size.
 fn tooltip(value: &zbus::OwnedVariant) -> String {
     let Ok(message) = <&zbus::Structure>::try_from(value) else {
         return String::new();
     };
     let fields = message.fields();
     let text = |index: usize| {
-        fields
+        let raw = fields
             .get(index)
             .and_then(|field| field.downcast_ref::<&str>().ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        truncate(raw, MAX_TOOLTIP, "tray tooltip")
     };
     let (title, body) = (text(2), text(3));
     match (title.is_empty(), body.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => title.to_owned(),
-        (true, false) => body.to_owned(),
+        (false, true) => title,
+        (true, false) => body,
         (false, false) => format!("{title}\n{body}"),
     }
+}
+
+/// Whether a pixmap list, as it arrived, is within both caps — decided off
+/// a borrow, copying nothing: the count is the array's own length and the
+/// bytes are each pixmap's `ay`.
+///
+/// This is the check everything that clones or materialises a pixmap
+/// variant runs first: [`fetched_from`] before carrying one into a
+/// `Fetched`, [`pixmap_from_fetched`] before handing one to conversion,
+/// and [`pixmap_url`] before materialising the list it was given. An
+/// oversized list is refused here, on the borrow the bus already paid
+/// for, so the copy that follows is always of a bounded payload.
+fn pixmap_list_within_caps(value: &zbus::OwnedVariant) -> bool {
+    let Ok(list) = <&zbus::Array>::try_from(value) else {
+        return false;
+    };
+    if list.len() > MAX_PIXMAPS {
+        return false;
+    }
+    let mut total = 0usize;
+    for index in 0..list.len() {
+        let argb: Option<&zbus::Array> = list
+            .get::<&zbus::Structure>(index)
+            .ok()
+            .flatten()
+            .and_then(|pixmap| pixmap.fields().get(2))
+            .and_then(|argb| argb.downcast_ref().ok());
+        if let Some(argb) = argb {
+            total = total.saturating_add(argb.len());
+        }
+    }
+    total <= MAX_PIXMAP_TOTAL_BYTES
 }
 
 /// The pixmaps an item published, as a data URL.
@@ -2906,23 +3327,7 @@ fn tooltip(value: &zbus::OwnedVariant) -> String {
 /// different picture than the dimensions describe). Dimension caps and the
 /// downscale itself live in [`crate::icon::pixmap_url`].
 fn pixmap_url(value: zbus::OwnedVariant) -> Option<String> {
-    let list: &zbus::Array = (&value).try_into().ok()?;
-    if list.len() > MAX_PIXMAPS {
-        return None;
-    }
-    let mut total = 0usize;
-    for index in 0..list.len() {
-        let argb: Option<&zbus::Array> = list
-            .get::<&zbus::Structure>(index)
-            .ok()
-            .flatten()
-            .and_then(|pixmap| pixmap.fields().get(2))
-            .and_then(|argb| argb.downcast_ref().ok());
-        if let Some(argb) = argb {
-            total = total.saturating_add(argb.len());
-        }
-    }
-    if total > MAX_PIXMAP_TOTAL_BYTES {
+    if !pixmap_list_within_caps(&value) {
         return None;
     }
     let raw = <Vec<(i32, i32, Vec<u8>)>>::try_from(value).ok()?;
@@ -3303,10 +3708,7 @@ mod tests {
             fetched.icon_pixmap.is_some() && fetched.attention_icon_pixmap.is_some(),
             "both pixmaps the answer delivered are carried"
         );
-        assert_eq!(
-            tooltip(fetched.tooltip.as_ref().expect("a tooltip")),
-            "Syncing\n3 files left"
-        );
+        assert_eq!(fetched.tooltip, "Syncing\n3 files left");
         assert!(fetched.is_menu);
         assert_eq!(fetched.menu.as_deref(), Some("/MenuBar"));
     }
@@ -3322,7 +3724,7 @@ mod tests {
         assert_eq!(fetched.status, "active");
         assert_eq!(fetched.title, "");
         assert_eq!(fetched.icon_name, "");
-        assert!(fetched.tooltip.is_none());
+        assert!(fetched.tooltip.is_empty());
         assert!(!fetched.is_menu);
         assert_eq!(fetched.menu, None);
     }
@@ -3520,6 +3922,108 @@ mod tests {
             inbox.try_recv(),
             Ok(Command::ItemChanged { force: false, .. })
         ));
+    }
+
+    /// The coalescing timer's seam, without a worker: a throttled change
+    /// deferred into its slot joins a burst silently, a registration
+    /// behind it wakes the worker at once, and the flush takes exactly
+    /// what has fallen due — the burst is one deferred refresh either
+    /// way, and a forced refresh never waits out the interval.
+    #[test]
+    fn a_deferred_burst_is_one_refresh_and_a_force_wakes_it() {
+        let pending: PendingItems = std::sync::Arc::default();
+        let (commands, inbox) = mpsc::channel();
+        let key = ItemKey::new(":1.7", "/item");
+        let now = std::time::Instant::now();
+        let due = now + MIN_REFRESH_INTERVAL;
+
+        // A signal queues its command; the worker takes it, finds the
+        // refresh throttled, and defers it to the due instant.
+        queue_item_change(&pending, &commands, key.clone(), false);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::ItemChanged { force: false, .. })
+        ));
+        assert!(!take_item_force(&pending, &key, false));
+        defer_item_change(&pending, &key, false, due);
+        assert_eq!(earliest_pending_due(&pending), Some(due));
+
+        // The rest of the burst joins the deferred slot: no commands, and
+        // the due instant is the one the timer already waits on.
+        queue_item_change(&pending, &commands, key.clone(), false);
+        queue_item_change(&pending, &commands, key.clone(), false);
+        assert!(
+            inbox.try_recv().is_err(),
+            "a burst behind a deferred refresh queues nothing"
+        );
+        assert_eq!(earliest_pending_due(&pending), Some(due));
+
+        // Nothing is due before the instant, and the slot survives.
+        assert!(
+            take_due_changes(&pending, now).is_empty(),
+            "not yet due is not flushed"
+        );
+        assert_eq!(earliest_pending_due(&pending), Some(due));
+
+        // At the instant the flush takes it, once, with its slot emptied.
+        let flushed = take_due_changes(&pending, due);
+        assert_eq!(
+            flushed,
+            vec![(
+                key.clone(),
+                PendingChange {
+                    force: false,
+                    due: Some(due)
+                }
+            )],
+            "the burst flushes as the one deferred refresh"
+        );
+        assert_eq!(earliest_pending_due(&pending), None);
+
+        // Defer again, then a registration behind it: the upgrade clears
+        // the due instant and queues the forced command at once, so the
+        // throttle is bypassed rather than waited out.
+        defer_item_change(&pending, &key, false, due);
+        queue_item_change(&pending, &commands, key.clone(), true);
+        assert!(
+            matches!(
+                inbox.try_recv(),
+                Ok(Command::ItemChanged { force: true, .. })
+            ),
+            "a force behind a deferred refresh wakes the worker now"
+        );
+        assert_eq!(
+            earliest_pending_due(&pending),
+            None,
+            "and nothing is left waiting on the timer"
+        );
+        assert!(
+            take_item_force(&pending, &key, false),
+            "the flushed change still carries the force"
+        );
+    }
+
+    /// The async deadline behind the watcher's ownership check answers a
+    /// future that settles inside it and refuses one that does not —
+    /// bounded in poll time, not in however long the bus takes.
+    #[test]
+    fn an_async_call_past_its_deadline_is_refused() {
+        let ready = crate::dbus::sync::block_on(bounded_await(
+            std::time::Duration::from_secs(5),
+            std::future::ready(7u32),
+        ));
+        assert_eq!(ready, Some(7));
+
+        let started = std::time::Instant::now();
+        let wedged = crate::dbus::sync::block_on(bounded_await(
+            std::time::Duration::from_millis(20),
+            std::future::pending::<u32>(),
+        ));
+        assert_eq!(wedged, None, "past the deadline is no answer");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "and the refusal comes at the deadline, not at the call's leisure"
+        );
     }
 
     /// A signal inside [`MIN_REFRESH_INTERVAL`] of the last refresh is
@@ -3751,13 +4255,89 @@ mod tests {
             !body.contains("clone"),
             "pixmap_url must not copy the value: the caps are read off a borrow"
         );
-        let cap = body.find("MAX_PIXMAP_TOTAL_BYTES").expect("the byte cap");
+        let caps = body
+            .find("pixmap_list_within_caps")
+            .expect("the caps check, by name");
         let copy = body
             .find("<Vec<(i32, i32, Vec<u8>)>>::try_from")
             .expect("the conversion that materialises the list");
         assert!(
-            cap < copy,
+            caps < copy,
             "the caps must be decided before the list is materialised"
+        );
+        // And the caps themselves are read off the borrow, in the one
+        // helper every clone-or-materialise path runs first.
+        let helper = function_body(include_str!("tray.rs"), "fn pixmap_list_within_caps(");
+        assert!(
+            helper.contains("MAX_PIXMAPS") && helper.contains("MAX_PIXMAP_TOTAL_BYTES"),
+            "both caps are decided off the borrowed list"
+        );
+        assert!(
+            !helper.contains("clone") && !helper.contains("Vec<(i32, i32, Vec<u8>)>"),
+            "the caps helper copies nothing"
+        );
+    }
+
+    /// `fetched_from` carries a pixmap variant into the `Fetched` only
+    /// within the caps, decided off the borrow first: an over-cap list is
+    /// refused whole — count first, then bytes — and nothing of it is
+    /// cloned in, while an honest item's pixmaps arrive exactly as they
+    /// did. The tooltip's variant is never carried at all.
+    #[test]
+    fn an_over_cap_pixmap_is_refused_before_it_is_copied_in() {
+        let source = function_body(include_str!("tray.rs"), "fn fetched_from(");
+        assert!(
+            source.contains("pixmap_list_within_caps"),
+            "fetched_from decides the caps before carrying a pixmap"
+        );
+        assert!(
+            !source.contains("get(\"IconPixmap\").cloned")
+                && !source.contains("get(\"AttentionIconPixmap\").cloned")
+                && !source.contains("get(\"ToolTip\").cloned"),
+            "no pixmap or tooltip variant is cloned in uncapped"
+        );
+
+        let over_count: Vec<(i32, i32, Vec<u8>)> = (0..MAX_PIXMAPS + 1)
+            .map(|_| (1, 1, vec![0xff; 4]))
+            .collect();
+        let mut values: HashMap<String, zbus::OwnedVariant> = HashMap::new();
+        values.insert("IconPixmap".to_owned(), pixmap_variant(over_count));
+        values.insert(
+            "AttentionIconPixmap".to_owned(),
+            pixmap_variant(vec![(2, 2, vec![0xff; 16])]),
+        );
+        let fetched = fetched_from(&values);
+        assert!(
+            fetched.icon_pixmap.is_none(),
+            "past the count cap, nothing is carried in"
+        );
+        assert!(
+            fetched.attention_icon_pixmap.is_some(),
+            "a within-cap sibling is carried exactly as before"
+        );
+
+        let half = vec![0u8; MAX_PIXMAP_TOTAL_BYTES / 2];
+        let mut values: HashMap<String, zbus::OwnedVariant> = HashMap::new();
+        values.insert(
+            "IconPixmap".to_owned(),
+            pixmap_variant(vec![(1, 1, vec![0; 4])]),
+        );
+        values.insert(
+            "AttentionIconPixmap".to_owned(),
+            pixmap_variant(vec![
+                (2048, 1024, half.clone()),
+                (2048, 1024, half),
+                (1, 1, vec![0; 4]),
+            ]),
+        );
+        let fetched = fetched_from(&values);
+        assert!(
+            fetched.attention_icon_pixmap.is_none(),
+            "past the byte cap, nothing is carried in"
+        );
+        assert!(
+            fetched.icon_pixmap.is_some(),
+            "and the honest property beside it still arrives"
         );
     }
 
@@ -4850,6 +5430,40 @@ mod tests {
         assert_eq!(published[0].id, key.exposed());
     }
 
+    /// A `com.canonical.dbusmenu` object whose layout never arrives: the
+    /// menu-shaped version of [`MockItem`]'s wedged `Status`, and the only
+    /// way to earn a menu build that runs past [`ITEM_TIMEOUT`].
+    struct WedgedMenu;
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl WedgedMenu {
+        fn about_to_show(&self, _item: i32) -> bool {
+            true
+        }
+
+        async fn get_layout(
+            &self,
+            _item: i32,
+            _depth: i32,
+            _properties: Vec<String>,
+        ) -> (u32, MenuNode) {
+            std::future::pending().await
+        }
+
+        fn event(&self, _item: i32, _name: String, _data: zbus::OwnedVariant, _timestamp: u32) {}
+    }
+
+    /// Serve a menu whose layout never arrives, under `name` at the menu
+    /// path the worker's entries point at. The connection is returned
+    /// because dropping it takes the name off the bus.
+    fn publish_wedged_menu(bus: &Bus, name: &str) -> crate::dbus::sync::Connection {
+        crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .name(name.to_owned())
+            .serve_at("/MenuBar", WedgedMenu)
+            .build_blocking()
+            .expect("the wedged menu's connection")
+    }
+
     /// A `com.canonical.dbusmenu` object counting its layout fetches, at
     /// the one menu path both items in the layout test share.
     struct TestDbusMenu {
@@ -5306,5 +5920,174 @@ mod tests {
             "an icon larger than the whole cap is not worth evicting the cache for"
         );
         assert!(icons.contains_key(&kept));
+    }
+
+    /// The coalescing timer end to end on the worker: a signal inside the
+    /// interval defers instead of sleeping the worker, the flush at the
+    /// due instant reads the burst's last state, a forced change bypasses
+    /// the throttle outright, a flush that finds the item newly
+    /// re-throttled defers again rather than refreshing twice in one
+    /// interval, and a disabled tray drains the slot without refreshing.
+    #[test]
+    fn a_throttled_refresh_defers_to_the_timer_and_flushes_once() {
+        let bus = bus_or_panic();
+        let title = std::sync::Arc::new(std::sync::Mutex::new("first".to_owned()));
+        let _item = publish_item(
+            &bus,
+            "org.example.Deferred",
+            MockItem {
+                title: title.clone(),
+                wedged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        let key = ItemKey::new("org.example.Deferred", DEFAULT_PATH);
+
+        fixture.worker.register(key.clone());
+        assert_eq!(fixture.worker.entries[0].item.title, "first");
+        assert_eq!(fixture.last_published()[0].title, "first");
+
+        // A signal inside the interval: deferred, not slept out. The
+        // entry keeps what it published, nothing is sent to the shell,
+        // and the slot carries the due instant the loop waits on.
+        *title.lock().expect("the title") = "second".to_owned();
+        fixture.worker.item_changed(&key, false);
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "first",
+            "a throttled signal does not refresh"
+        );
+        assert!(fixture.published_nothing(), "and publishes nothing");
+        assert_eq!(
+            earliest_pending_due(&fixture.worker.pending),
+            refresh_due(&fixture.worker.entries[0].last_refresh),
+            "the slot is deferred to last-refresh plus the interval"
+        );
+
+        // The timer has not expired: a flush now takes nothing.
+        fixture.worker.flush_due_changes();
+        assert_eq!(fixture.worker.entries[0].item.title, "first");
+        assert!(fixture.published_nothing());
+
+        // A forced change — a re-registration — bypasses the throttle at
+        // once, slot and all, inside the same interval.
+        fixture.worker.item_changed(&key, true);
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "second",
+            "a forced refresh reads the new state immediately"
+        );
+        assert_eq!(fixture.last_published()[0].title, "second");
+        assert_eq!(
+            earliest_pending_due(&fixture.worker.pending),
+            None,
+            "the forced change leaves nothing deferred"
+        );
+
+        // Another signal inside the new interval defers again; once the
+        // interval has passed, the flush reads the burst's last state.
+        *title.lock().expect("the title") = "third".to_owned();
+        fixture.worker.item_changed(&key, false);
+        assert_eq!(fixture.worker.entries[0].item.title, "second");
+        fixture.worker.entries[0].last_refresh = Some(
+            std::time::Instant::now() - MIN_REFRESH_INTERVAL - std::time::Duration::from_secs(1),
+        );
+        defer_item_change(
+            &fixture.worker.pending,
+            &key,
+            false,
+            std::time::Instant::now(),
+        );
+        fixture.worker.flush_due_changes();
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "third",
+            "the flush reads the last state in the burst"
+        );
+        assert_eq!(fixture.last_published()[0].title, "third");
+        assert_eq!(earliest_pending_due(&fixture.worker.pending), None);
+
+        // A flush that finds the item refreshed meanwhile — still inside
+        // its new interval — re-defers to the new due instant instead of
+        // refreshing twice inside one interval.
+        *title.lock().expect("the title") = "fourth".to_owned();
+        fixture.worker.item_changed(&key, false);
+        take_item_change(&fixture.worker.pending, &key);
+        defer_item_change(
+            &fixture.worker.pending,
+            &key,
+            false,
+            std::time::Instant::now(),
+        );
+        fixture.worker.flush_due_changes();
+        assert_eq!(
+            fixture.worker.entries[0].item.title, "third",
+            "still throttled at the flush is deferred again, not dropped or read"
+        );
+        assert!(fixture.published_nothing());
+        assert_eq!(
+            earliest_pending_due(&fixture.worker.pending),
+            refresh_due(&fixture.worker.entries[0].last_refresh),
+            "to the restarted interval's due instant"
+        );
+
+        // A disabled tray drains the slot at the flush without refreshing
+        // or publishing — the pending slot never outlives its disable.
+        fixture.worker.enabled = false;
+        take_item_change(&fixture.worker.pending, &key);
+        defer_item_change(
+            &fixture.worker.pending,
+            &key,
+            false,
+            std::time::Instant::now(),
+        );
+        fixture.worker.flush_due_changes();
+        assert_eq!(fixture.worker.entries[0].item.title, "third");
+        assert!(fixture.published_nothing());
+        assert_eq!(
+            earliest_pending_due(&fixture.worker.pending),
+            None,
+            "drained, not held for the next enabling"
+        );
+    }
+
+    /// A menu build that runs past the deadline marks the item
+    /// unresponsive, with the same convention as a wedged fetch: the
+    /// first click pays the timeout once and falls back to the
+    /// application's own window, and the next click does not pay it
+    /// again — it falls back at once, because the answer is known.
+    #[test]
+    fn a_menu_build_past_the_deadline_marks_the_item_unresponsive() {
+        let bus = bus_or_panic();
+        let _menu = publish_wedged_menu(&bus, "org.example.WedgedMenu");
+        let mut fixture = Fixture::new(&bus);
+        fixture.worker.enabled = true;
+        let key = ItemKey::new("org.example.WedgedMenu", DEFAULT_PATH);
+        fixture
+            .worker
+            .entries
+            .push(entry("org.example.WedgedMenu", DEFAULT_PATH));
+        fixture.worker.entries[0].menu = Some("/MenuBar".to_owned());
+
+        let started = std::time::Instant::now();
+        fixture.worker.open_menu(&key.exposed(), 0, 0);
+        assert!(
+            started.elapsed() >= ITEM_TIMEOUT,
+            "the first click waited out the deadline"
+        );
+        assert!(
+            fixture.worker.entries[0].unresponsive,
+            "and running past it is what marks the item"
+        );
+        assert!(
+            fixture.worker.open_menus.is_empty(),
+            "no menu was built to leave open"
+        );
+
+        let started = std::time::Instant::now();
+        fixture.worker.open_menu(&key.exposed(), 0, 0);
+        assert!(
+            started.elapsed() < ITEM_TIMEOUT,
+            "the next click falls back at once instead of repaying the timeout"
+        );
+        assert!(fixture.worker.entries[0].unresponsive);
     }
 }
