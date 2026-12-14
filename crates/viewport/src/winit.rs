@@ -238,6 +238,13 @@ pub fn init(
             WinitEvent::Input(event) => state.process_local_input_event(event),
 
             WinitEvent::Redraw => {
+                // The host's answers to the shortcut-inhibition requests come
+                // in on a separate queue that nothing else dispatches; drain
+                // it once a frame so focus changes cannot grow it for the life
+                // of the session. See `crate::capture`.
+                if let Some(capture) = state.capture.as_mut() {
+                    capture.poll();
+                }
                 let size = backend.window_size();
                 if size.w <= 0 || size.h <= 0 {
                     return;

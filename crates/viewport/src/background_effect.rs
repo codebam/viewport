@@ -180,6 +180,30 @@ struct SurfaceEffect {
 }
 
 impl SurfaceEffect {
+    /// Carry the effect's committed state into a frame element.
+    ///
+    /// `force_blur` is a change in what is drawn (the whole surface rather
+    /// than the committed region), so toggling it advances the commit, and a
+    /// forced effect carries no history: the whole surface cannot be named by
+    /// what the region list drew.
+    fn frame_state(
+        &mut self,
+        force_blur: bool,
+    ) -> (
+        Id,
+        CommitCounter,
+        Option<Arc<Vec<Rectangle<i32, Logical>>>>,
+        RegionHistory,
+    ) {
+        self.set_forced(force_blur);
+        let history = if force_blur {
+            RegionHistory::default()
+        } else {
+            self.history.clone()
+        };
+        (self.id.clone(), self.commit, self.rects.clone(), history)
+    }
+
     fn register_hook(&mut self) -> bool {
         if self.hook_registered {
             false
@@ -508,6 +532,35 @@ struct VulkanEffectCache {
     damage: Vec<Rectangle<i32, Physical>>,
 }
 
+impl GlesEffectCache {
+    /// Prepare for a capture from `source_size`: returns the downsampled
+    /// target size, dropping a texture of the wrong size and any picture the
+    /// last draw sampled.
+    ///
+    /// Clearing `captured` up front is what makes a failed capture draw
+    /// nothing: the GPU work that follows can fail (`create_buffer`, `bind`,
+    /// `blit_to`, `wait`), and a picture the framebuffer no longer holds must
+    /// not be left for the draw to sample. A later successful capture sets it
+    /// again, so the failure is not sticky. `None` means the source cannot be
+    /// captured at all, and the cache is left empty.
+    fn prepare_capture(&mut self, source_size: Size<i32, Buffer>) -> Option<Size<i32, Buffer>> {
+        let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
+            self.texture = None;
+            self.captured = None;
+            return None;
+        };
+        if self
+            .texture
+            .as_ref()
+            .is_some_and(|texture| texture.size() != size)
+        {
+            self.texture = None;
+        }
+        self.captured = None;
+        Some(size)
+    }
+}
+
 impl VulkanEffectCache {
     /// Drop everything the capture owns except the damage buffer, which is a
     /// per-frame scratch allocation the draws reuse. Called when the capture
@@ -518,6 +571,28 @@ impl VulkanEffectCache {
         self.image = None;
         self.size = None;
         self.captured = None;
+    }
+
+    /// Prepare for a capture from `source_size`: returns the downsampled
+    /// target size, resetting the capture when the size changed or cannot be
+    /// captured at all, and dropping the picture the last draw sampled.
+    ///
+    /// `captured` is cleared before the GPU work starts, exactly as in
+    /// [`GlesEffectCache::prepare_capture`]: a `create_buffer` or `capture_to`
+    /// failure must draw nothing rather than the backdrop another frame
+    /// captured. The target and image survive a same-size recapture so their
+    /// allocation and import are reused; the next successful capture sets
+    /// `captured` again.
+    fn prepare_capture(&mut self, source_size: Size<i32, Buffer>) -> Option<Size<i32, Buffer>> {
+        let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
+            self.reset();
+            return None;
+        };
+        if self.size != Some(size) {
+            self.reset();
+        }
+        self.captured = None;
+        Some(size)
     }
 }
 
@@ -542,6 +617,14 @@ impl BackgroundEffectRenderElement {
         commit: CommitCounter,
         budget: &mut BackgroundEffectBudget,
     ) -> Option<Self> {
+        // A rectangle with no area draws nothing. `expand_blur_geometry`
+        // would pad it out to a 32x32 source box, so admitting it here would
+        // spend the frame's budget, capture the framebuffer and emit damage
+        // for an overlay that never puts a pixel on screen. Negative extents
+        // are just as empty and must not be expanded either.
+        if requested.size.w <= 0 || requested.size.h <= 0 {
+            return None;
+        }
         let geometry = expand_blur_geometry(requested);
         if !budget.take(geometry.size) {
             return None;
@@ -640,23 +723,9 @@ impl BackgroundEffectRenderElement {
         let cache = cache.get_or_insert::<RefCell<GlesEffectCache>, _>(Default::default);
         let size = {
             let mut cache = cache.borrow_mut();
-            let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
-                cache.texture = None;
-                cache.captured = None;
+            let Some(size) = cache.prepare_capture(source_size) else {
                 return Ok(());
             };
-            if cache
-                .texture
-                .as_ref()
-                .is_some_and(|texture| texture.size() != size)
-            {
-                cache.texture = None;
-            }
-            // This capture replaces the picture the last draw sampled. Keeping
-            // it when the blit below fails would draw a backdrop the
-            // framebuffer no longer holds — stale pixels, and worse than the
-            // flat surface the failed capture is entitled to leave behind.
-            cache.captured = None;
             size
         };
         // A cloned handle and no borrow of the cache: `create_buffer`
@@ -731,46 +800,34 @@ impl BackgroundEffectRenderElement {
             return Ok(());
         };
 
-        let mut cache = cell.borrow_mut();
-        let Some(texture) = cache.texture.clone() else {
-            return Ok(());
-        };
-        let Some(captured) = cache.captured else {
-            return Ok(());
-        };
-        let Some(clamped) = dst
-            .intersection(output)
-            .and_then(|draw| draw.intersection(captured.dst))
-        else {
-            return Ok(());
-        };
-        let clamp = Rectangle::new(clamped.loc - dst.loc, clamped.size);
-        cache.damage.clear();
-        for region in &self.regions {
-            let Some(mapped) = map_region(*region, src, dst.size) else {
-                continue;
+        let (texture, captured, clamped) = {
+            let mut cache = cell.borrow_mut();
+            let Some(texture) = cache.texture.clone() else {
+                return Ok(());
             };
-            for damaged in damage {
-                let Some(mut draw) = mapped
-                    .intersection(*damaged)
-                    .and_then(|draw| draw.intersection(clamp))
-                else {
-                    continue;
-                };
-                draw.loc -= clamp.loc;
-                cache.damage.push(draw);
+            let Some(captured) = cache.captured else {
+                return Ok(());
+            };
+            let Some(clamped) = dst
+                .intersection(output)
+                .and_then(|draw| draw.intersection(captured.dst))
+            else {
+                return Ok(());
+            };
+            let clamp = Rectangle::new(clamped.loc - dst.loc, clamped.size);
+            gather_damage(
+                &self.regions,
+                src,
+                dst.size,
+                damage,
+                clamp,
+                &mut cache.damage,
+            );
+            if cache.damage.is_empty() {
+                return Ok(());
             }
-        }
-        if cache.damage.is_empty() {
-            return Ok(());
-        }
-        // Taken rather than borrowed, as the Vulkan twin does: the frame
-        // draws through itself here, and a re-entrant draw or capture of this
-        // element would borrow the cache again while this one is alive — a
-        // `BorrowMutError` panic on the render thread. The buffer goes back
-        // to the cache afterwards so the next draw reuses its allocation.
-        let damage = std::mem::take(&mut cache.damage);
-        drop(cache);
+            (texture, captured, clamped)
+        };
 
         let size = texture.size();
         let uniforms = [Uniform::new(
@@ -778,19 +835,23 @@ impl BackgroundEffectRenderElement {
             [1.0 / size.w.max(1) as f32, 1.0 / size.h.max(1) as f32],
         )];
         let texture_src = captured_source(captured, clamped, texture.size());
-        let drawn = frame.render_texture_from_to(
-            &texture,
-            texture_src,
-            clamped,
-            &damage,
-            &[],
-            captured.transform.invert(),
-            self.alpha,
-            Some(&program.0),
-            &uniforms,
-        );
-        cell.borrow_mut().damage = damage;
-        drawn
+        with_damage_scratch(
+            &cell,
+            |cache| &mut cache.damage,
+            |damage| {
+                frame.render_texture_from_to(
+                    &texture,
+                    texture_src,
+                    clamped,
+                    damage,
+                    &[],
+                    captured.transform.invert(),
+                    self.alpha,
+                    Some(&program.0),
+                    &uniforms,
+                )
+            },
+        )
     }
 
     /// Capture the framebuffer behind the surface into a quarter-resolution
@@ -818,17 +879,9 @@ impl BackgroundEffectRenderElement {
         let cache = cache.get_or_insert::<RefCell<VulkanEffectCache>, _>(Default::default);
         let size = {
             let mut cache = cache.borrow_mut();
-            let Some((size, _)) = blur_texture_size(source_size.w, source_size.h) else {
-                cache.reset();
+            let Some(size) = cache.prepare_capture(source_size) else {
                 return Ok(());
             };
-            if cache.size != Some(size) {
-                cache.reset();
-            }
-            // The capture below is about to replace the picture the last draw
-            // sampled. Leaving it in place when the capture fails would draw
-            // a backdrop this frame no longer holds.
-            cache.captured = None;
             size
         };
 
@@ -894,56 +947,107 @@ impl BackgroundEffectRenderElement {
         damage: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), viewport_vulkan::Error> {
-        let Some(cache) = cache.and_then(|cache| cache.get::<RefCell<VulkanEffectCache>>()) else {
+        let Some(cell) = cache.and_then(|cache| cache.get::<RefCell<VulkanEffectCache>>()) else {
             return Ok(());
         };
         let output = Rectangle::from_size(frame.output_size());
 
-        let mut cache = cache.borrow_mut();
-        let Some(image) = cache.image.clone() else {
-            return Ok(());
-        };
-        let Some(captured) = cache.captured else {
-            return Ok(());
-        };
-        let Some(clamped) = dst
-            .intersection(output)
-            .and_then(|draw| draw.intersection(captured.dst))
-        else {
-            return Ok(());
-        };
-        let clamp = Rectangle::new(clamped.loc - dst.loc, clamped.size);
-        cache.damage.clear();
-        for region in &self.regions {
-            let Some(mapped) = map_region(*region, src, dst.size) else {
-                continue;
+        let (image, captured, clamped) = {
+            let mut cache = cell.borrow_mut();
+            let Some(image) = cache.image.clone() else {
+                return Ok(());
             };
-            for damaged in damage {
-                let Some(mut draw) = mapped
-                    .intersection(*damaged)
-                    .and_then(|draw| draw.intersection(clamp))
-                else {
-                    continue;
-                };
-                draw.loc -= clamp.loc;
-                cache.damage.push(draw);
+            let Some(captured) = cache.captured else {
+                return Ok(());
+            };
+            let Some(clamped) = dst
+                .intersection(output)
+                .and_then(|draw| draw.intersection(captured.dst))
+            else {
+                return Ok(());
+            };
+            let clamp = Rectangle::new(clamped.loc - dst.loc, clamped.size);
+            gather_damage(
+                &self.regions,
+                src,
+                dst.size,
+                damage,
+                clamp,
+                &mut cache.damage,
+            );
+            if cache.damage.is_empty() {
+                return Ok(());
             }
-        }
-        if cache.damage.is_empty() {
-            return Ok(());
-        }
+            (image, captured, clamped)
+        };
 
         let texture_src = captured_source(
             captured,
             clamped,
             (image.width() as i32, image.height() as i32).into(),
         );
-        // Taken rather than borrowed: the frame needs the renderer mutably and
-        // the cache is still borrowed.
-        let damage = std::mem::take(&mut cache.damage);
-        drop(cache);
-        frame.draw_background_blur(&image, texture_src, clamped, &damage, self.alpha)
+        // Taken rather than borrowed, and put back afterwards: the frame needs
+        // the renderer mutably, so no borrow may be alive while it draws, and
+        // returning the buffer to the cache lets the next frame reuse the
+        // allocation instead of reallocating it — the same contract draw_gles
+        // keeps.
+        with_damage_scratch(
+            &cell,
+            |cache| &mut cache.damage,
+            |damage| frame.draw_background_blur(&image, texture_src, clamped, damage, self.alpha),
+        )
     }
+}
+
+/// Restrict an effect's requested regions to the damage and clip of one draw,
+/// relative to the clipped rectangle, in `scratch`.
+fn gather_damage(
+    regions: &[Rectangle<i32, Buffer>],
+    src: Rectangle<f64, Buffer>,
+    dst_size: Size<i32, Physical>,
+    damage: &[Rectangle<i32, Physical>],
+    clamp: Rectangle<i32, Physical>,
+    scratch: &mut Vec<Rectangle<i32, Physical>>,
+) {
+    scratch.clear();
+    for region in regions {
+        let Some(mapped) = map_region(*region, src, dst_size) else {
+            continue;
+        };
+        for damaged in damage {
+            let Some(mut draw) = mapped
+                .intersection(*damaged)
+                .and_then(|draw| draw.intersection(clamp))
+            else {
+                continue;
+            };
+            draw.loc -= clamp.loc;
+            scratch.push(draw);
+        }
+    }
+}
+
+/// Run a draw with a cache's damage scratch taken out, and put its allocation
+/// back afterwards — whether the draw succeeded or failed.
+///
+/// Taking it out first means no borrow of the cache is alive while the frame
+/// draws through itself, so a re-entrant draw or capture of this element cannot
+/// panic with `BorrowMutError` on the render thread. The same `Vec` goes back
+/// into the cache, so the next draw reuses the allocation instead of starting
+/// empty.
+fn with_damage_scratch<C, R>(
+    cell: &RefCell<C>,
+    mut scratch: impl FnMut(&mut C) -> &mut Vec<Rectangle<i32, Physical>>,
+    draw: impl FnOnce(&[Rectangle<i32, Physical>]) -> R,
+) -> R {
+    let damage = {
+        let mut cache = cell.borrow_mut();
+        std::mem::take(scratch(&mut cache))
+    };
+    let result = draw(&damage);
+    let mut cache = cell.borrow_mut();
+    *scratch(&mut cache) = damage;
+    result
 }
 
 /// The captured texture is laid out in framebuffer-transform coordinates.
@@ -1014,15 +1118,7 @@ where
     };
     let (id, commit, rects, history) = {
         let mut data = data.0.lock().unwrap_or_else(|e| e.into_inner());
-        data.set_forced(force_blur);
-        // A forced effect draws the whole surface, which its region history
-        // cannot name — carry no history and let the damage fall back.
-        let history = if force_blur {
-            RegionHistory::default()
-        } else {
-            data.history.clone()
-        };
-        (data.id.clone(), data.commit, data.rects.clone(), history)
+        data.frame_state(force_blur)
     };
 
     let view = surface.view();
@@ -1790,6 +1886,266 @@ mod tests {
             .is_none(),
             "the fifth full-size effect is refused"
         );
+    }
+
+    #[test]
+    fn empty_shell_rectangles_are_refused_without_spending_budget() {
+        let mut budget = BackgroundEffectBudget::default();
+        for (w, h) in [(0, 0), (0, 10), (10, 0)] {
+            let requested = Rectangle::<i32, Physical>::new((20, 30).into(), (w, h).into());
+            assert!(
+                BackgroundEffectRenderElement::for_shell(
+                    Id::new(),
+                    requested,
+                    CommitCounter::default(),
+                    &mut budget,
+                )
+                .is_none(),
+                "a {w}x{h} request draws nothing and must be refused"
+            );
+        }
+        assert_eq!(
+            budget.remaining_effects, MAX_BACKGROUND_EFFECTS_PER_FRAME,
+            "a refused empty rectangle spends no effect"
+        );
+        assert_eq!(
+            budget.remaining_texture_pixels, MAX_BLUR_TEXTURE_PIXELS,
+            "a refused empty rectangle spends no texture storage"
+        );
+
+        let admitted = Rectangle::<i32, Physical>::new((20, 30).into(), (10, 10).into());
+        assert!(BackgroundEffectRenderElement::for_shell(
+            Id::new(),
+            admitted,
+            CommitCounter::default(),
+            &mut budget,
+        )
+        .is_some());
+        assert_eq!(
+            budget.remaining_effects,
+            MAX_BACKGROUND_EFFECTS_PER_FRAME - 1
+        );
+    }
+
+    #[test]
+    fn forcing_blur_and_letting_go_advances_the_commit_and_forgets_the_history() {
+        let data = SurfaceEffectData::default();
+        let mut effect = data.0.lock().unwrap();
+        let region = Some(Arc::new(vec![rect(0, 0, 20, 10)]));
+        assert!(effect.set_committed(region.clone()));
+        let committed = effect.commit;
+        assert_eq!(effect.history.len(), 1);
+
+        let (_, forced_commit, forced_rects, forced_history) = effect.frame_state(true);
+        assert_ne!(forced_commit, committed, "forcing changes what is drawn");
+        assert_eq!(forced_rects, region);
+        assert!(effect.forced);
+        assert!(
+            forced_history.is_empty(),
+            "a forced draw cannot be named by the region history"
+        );
+
+        let (_, same_commit, _, same_history) = effect.frame_state(true);
+        assert_eq!(
+            same_commit, forced_commit,
+            "repeating the same force is not new damage"
+        );
+        assert!(same_history.is_empty());
+
+        let (_, released_commit, released_rects, released_history) = effect.frame_state(false);
+        assert_ne!(
+            released_commit, forced_commit,
+            "letting go changes what is drawn again"
+        );
+        assert_eq!(released_rects, region);
+        assert!(!effect.forced);
+        assert!(
+            released_history.is_empty(),
+            "the force cleared the history, so damage falls back to the geometry"
+        );
+        assert!(effect.set_committed(Some(Arc::new(vec![rect(0, 0, 5, 5)]))));
+        assert_eq!(
+            effect.history.len(),
+            1,
+            "new commits fill the history again"
+        );
+    }
+
+    #[test]
+    fn gathered_damage_is_clipped_to_the_draw_damage_and_keeps_its_buffer() {
+        let regions = [Rectangle::<i32, Buffer>::new(
+            (20, 20).into(),
+            (40, 40).into(),
+        )];
+        let src = Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (100.0, 100.0).into());
+        let clamp = Rectangle::<i32, Physical>::new((10, 10).into(), (50, 50).into());
+        let damage = [
+            Rectangle::<i32, Physical>::new((0, 0).into(), (30, 30).into()),
+            Rectangle::<i32, Physical>::new((60, 60).into(), (10, 10).into()),
+        ];
+        let mut scratch = Vec::new();
+        gather_damage(
+            &regions,
+            src,
+            (100, 100).into(),
+            &damage,
+            clamp,
+            &mut scratch,
+        );
+        assert_eq!(
+            scratch,
+            vec![Rectangle::new((10, 10).into(), (10, 10).into())]
+        );
+        let capacity = scratch.capacity();
+        gather_damage(&[], src, (100, 100).into(), &damage, clamp, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn damage_scratch_is_returned_to_the_cache_whether_the_draw_succeeds_or_fails() {
+        let sample = Rectangle::<i32, Physical>::new((1, 2).into(), (3, 4).into());
+        let gles = RefCell::new(GlesEffectCache::default());
+        gles.borrow_mut().damage.push(sample);
+        let original = gles.borrow().damage.as_ptr();
+        let drawn = with_damage_scratch(
+            &gles,
+            |cache| &mut cache.damage,
+            |damage| {
+                assert_eq!(damage.len(), 1);
+                assert_eq!(damage[0], sample);
+                assert!(
+                    gles.try_borrow_mut().is_ok(),
+                    "the cache is not borrowed while the frame draws"
+                );
+                Ok::<_, &'static str>(7)
+            },
+        );
+        assert_eq!(drawn, Ok(7));
+        let cache = gles.borrow();
+        assert_eq!(cache.damage, vec![sample]);
+        assert_eq!(cache.damage.as_ptr(), original, "the allocation is reused");
+        drop(cache);
+
+        let vulkan = RefCell::new(VulkanEffectCache::default());
+        vulkan.borrow_mut().damage.push(sample);
+        let original = vulkan.borrow().damage.as_ptr();
+        let failed = with_damage_scratch(
+            &vulkan,
+            |cache| &mut cache.damage,
+            |damage| {
+                assert_eq!(damage.len(), 1);
+                assert_eq!(damage[0], sample);
+                assert!(
+                    vulkan.try_borrow_mut().is_ok(),
+                    "the cache is not borrowed while the frame draws"
+                );
+                Err::<(), &'static str>("draw failed")
+            },
+        );
+        assert_eq!(failed, Err("draw failed"));
+        let cache = vulkan.borrow();
+        assert_eq!(cache.damage, vec![sample]);
+        assert_eq!(
+            cache.damage.as_ptr(),
+            original,
+            "the buffer survives a failed draw, and the next draw reuses it"
+        );
+    }
+
+    #[test]
+    fn gles_capture_failure_drops_the_stale_picture_and_recovers() {
+        let mut cache = GlesEffectCache::default();
+        let dst = Rectangle::<i32, Physical>::new((0, 0).into(), (32, 32).into());
+        let picture = CapturedFramebuffer {
+            dst,
+            transform: smithay::utils::Transform::Normal,
+        };
+        cache.captured = Some(picture);
+        cache.damage.reserve(8);
+        let capacity = cache.damage.capacity();
+
+        assert_eq!(
+            cache.prepare_capture(Size::from((i32::MAX, i32::MAX))),
+            None
+        );
+        assert!(
+            cache.captured.is_none(),
+            "an uncapturable source leaves nothing to draw"
+        );
+        assert_eq!(cache.damage.capacity(), capacity);
+
+        assert_eq!(
+            cache.prepare_capture(Size::from((1, 1))),
+            Some(Size::from((1, 1)))
+        );
+        assert!(
+            cache.captured.is_none(),
+            "a new capture invalidates the previous picture before it starts"
+        );
+
+        cache.captured = Some(picture);
+        assert_eq!(
+            cache.prepare_capture(Size::from((1, 1))),
+            Some(Size::from((1, 1)))
+        );
+        assert!(
+            cache.captured.is_none(),
+            "even a same-size recapture drops the old picture until the new one completes"
+        );
+    }
+
+    #[test]
+    fn vulkan_capture_failure_drops_the_stale_picture_but_reuses_the_target() {
+        let mut cache = VulkanEffectCache::default();
+        let dst = Rectangle::<i32, Physical>::new((0, 0).into(), (32, 32).into());
+        let picture = CapturedFramebuffer {
+            dst,
+            transform: smithay::utils::Transform::Normal,
+        };
+        cache.size = Some((16, 16).into());
+        cache.captured = Some(picture);
+        cache.damage.reserve(8);
+        let capacity = cache.damage.capacity();
+
+        assert_eq!(
+            cache.prepare_capture(Size::from((64, 64))),
+            Some((16, 16).into())
+        );
+        assert!(cache.captured.is_none());
+        assert_eq!(cache.size, Some((16, 16).into()), "same-size target stays");
+        assert_eq!(cache.damage.capacity(), capacity);
+
+        assert_eq!(
+            cache.prepare_capture(Size::from((128, 128))),
+            Some((32, 32).into())
+        );
+        assert!(cache.captured.is_none());
+        assert!(cache.size.is_none(), "a new size drops the old target");
+        assert!(cache.target.is_none());
+        assert!(cache.image.is_none());
+        assert_eq!(cache.damage.capacity(), capacity);
+
+        cache.size = Some((32, 32).into());
+        cache.captured = Some(picture);
+        assert_eq!(
+            cache.prepare_capture(Size::from((128, 128))),
+            Some((32, 32).into())
+        );
+        assert!(
+            cache.captured.is_none(),
+            "a same-size recapture still drops the stale picture"
+        );
+        assert_eq!(cache.size, Some((32, 32).into()));
+
+        cache.size = Some((16, 16).into());
+        assert_eq!(
+            cache.prepare_capture(Size::from((i32::MAX, i32::MAX))),
+            None
+        );
+        assert!(cache.size.is_none());
+        assert!(cache.captured.is_none());
+        assert_eq!(cache.damage.capacity(), capacity);
     }
 }
 
