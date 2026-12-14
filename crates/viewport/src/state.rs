@@ -1376,9 +1376,6 @@ pub struct ViewportState {
     pub barrier_tick: bool,
     /// A frame-callback tick is already armed.
     pub frame_clock: bool,
-    /// When that tick is due. Kept for the log and for anything that wants to
-    /// know how far off the next invitation is.
-    pub frame_clock_at: Option<std::time::Instant>,
     /// Someone asked for a tick since the last one ran.
     ///
     /// The tick after a commit is not always the one that answers it: frame
@@ -2260,7 +2257,6 @@ impl ViewportState {
             commit_timing_state,
             barrier_tick: false,
             frame_clock: false,
-            frame_clock_at: None,
             frame_pending: false,
             cast_due: None,
             frame_timer: crate::timer::DeadlineTimer::new("frame clock", Self::frame_tick),
@@ -3697,7 +3693,12 @@ impl ViewportState {
             // data. Nothing is due and nothing should be scheduled.
             return;
         };
-        self.cursor_frame_timer.arm(&self.loop_handle, next);
+        if !self.cursor_frame_timer.arm(&self.loop_handle, next) {
+            tracing::warn!(
+                "animated cursor: the next frame in {next:?} could not be scheduled; \
+                 the spinner will stay on this frame until something else draws"
+            );
+        }
     }
 
     /// One turn of the cursor animation: draw the frame that has come due.

@@ -266,15 +266,11 @@ impl ViewportState {
         }
         let interval = self.frame_interval();
         self.frame_clock = self.frame_timer.arm(&self.loop_handle, interval);
-        self.frame_clock_at = self
-            .frame_clock
-            .then(|| std::time::Instant::now() + interval);
     }
 
     /// One turn of the frame clock: invite, draw, send.
     pub(super) fn frame_tick(&mut self) {
         self.frame_clock = false;
-        self.frame_clock_at = None;
         let asked = std::mem::take(&mut self.frame_pending);
 
         let at = self.start_time.elapsed();
