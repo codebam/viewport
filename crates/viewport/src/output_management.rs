@@ -1291,6 +1291,14 @@ pub(crate) struct HeadFacts {
     /// no independent position. It is still a screen that is scanning out, so
     /// it counts towards the session staying lit.
     pub mirrored: bool,
+    /// For a mirror sink, the head it mirrors. `None` for an ordinary head.
+    ///
+    /// Validation needs the pairing, not just that the head is a sink:
+    /// `configure_mirror` requires the sink and its source to have matching
+    /// transformed size and scale, so a configuration that moves one of them
+    /// without the other has to be refused even though the sink itself has no
+    /// rectangle to project.
+    pub mirror_source: Option<String>,
     /// Where an enabled head sits in the logical layout, out of `Space`'s
     /// geometry. Unused for a disabled head, which has no rectangle.
     pub position: Point<i32, Logical>,
@@ -1307,12 +1315,14 @@ impl HeadFacts {
         output: &Output,
         enabled: bool,
         mirrored: bool,
+        mirror_source: Option<String>,
         position: Point<i32, Logical>,
     ) -> Self {
         Self {
             name: output.name(),
             enabled,
             mirrored,
+            mirror_source,
             position,
             modes: output.modes(),
             current_mode: output.current_mode(),
@@ -1502,6 +1512,68 @@ pub(crate) fn validate_output_configuration(
             // to allow.
             bad_current.retain(|name| name != &change.name);
             continue;
+        }
+
+        // A mirror sink and its source have to stay an exact match, which is
+        // the invariant `configure_mirror` enforces when a mirror is created
+        // (matching transformed size and scale). The sink has no rectangle to
+        // project, and mirroring it is what the guard above was built to
+        // refuse on the shell path (`output.configure` refuses a mode, scale
+        // or transform change naming either member of a mirror group); on the
+        // output-management path anything that breaks the match is refused
+        // here instead, before the CRTC is touched.
+        let affects_mirror =
+            (change.mode.is_some() || change.scale.is_some() || change.transform.is_some())
+                && (head.mirrored
+                    || head.mirror_source.is_some()
+                    || heads
+                        .iter()
+                        .any(|other| other.mirror_source.as_deref() == Some(change.name.as_str())));
+        if affects_mirror {
+            let projected_pair = |fact: &HeadFacts| -> Option<(i32, i32, f64)> {
+                let change_for = changes.iter().find(|c| c.enabled && c.name == fact.name);
+                let mode = change_for.and_then(|c| c.mode).or(fact.current_mode)?;
+                let transform = change_for
+                    .and_then(|c| c.transform)
+                    .unwrap_or(fact.current_transform);
+                let scale = change_for
+                    .and_then(|c| c.scale)
+                    .unwrap_or(fact.current_scale);
+                if !output_scale_ok(scale) {
+                    return None;
+                }
+                let transformed = transform.transform_size(mode.size);
+                Some((transformed.w, transformed.h, scale))
+            };
+            let pairs: Vec<(&HeadFacts, Option<(i32, i32, f64)>)> = heads
+                .iter()
+                .filter(|fact| {
+                    fact.name == change.name
+                        || fact.mirror_source.as_deref() == Some(change.name.as_str())
+                        || (head.mirrored
+                            && head.mirror_source.as_deref() == Some(fact.name.as_str()))
+                })
+                .map(|fact| (fact, projected_pair(fact)))
+                .collect();
+            if pairs.iter().any(|(_, projected)| projected.is_none()) {
+                tracing::warn!(
+                    "{}: cannot check the mirror match for a configuration naming it",
+                    change.name
+                );
+                return false;
+            }
+            let first = pairs.first().map(|(_, projected)| *projected);
+            if pairs
+                .iter()
+                .any(|(_, projected)| *projected != first.flatten())
+            {
+                tracing::warn!(
+                    "{}: a mirror configuration must keep the sink and its source \
+                     at matching transformed mode and scale",
+                    change.name
+                );
+                return false;
+            }
         }
 
         // A head that is on without a mode has no geometry for the layout to
@@ -1775,6 +1847,7 @@ mod tests {
             name: name.to_owned(),
             enabled,
             mirrored: false,
+            mirror_source: None,
             position: Point::from((x, y)),
             modes: vec![hd()],
             current_mode: Some(hd()),
@@ -2010,6 +2083,7 @@ mod tests {
     fn a_mirror_sink_has_no_rectangle_but_still_counts_as_a_screen() {
         let mut sink = head("DP-2", true, MAX_LAYOUT_COORD, MAX_LAYOUT_COORD);
         sink.mirrored = true;
+        sink.mirror_source = Some("eDP-1".to_owned());
         let heads = [head("eDP-1", true, 0, 0), sink];
 
         assert!(
@@ -2030,6 +2104,74 @@ mod tests {
         assert!(
             !validate(&heads, &[off, sink_off]),
             "a sink that is also turned off is not a screen left on"
+        );
+    }
+
+    /// `configure_mirror` requires the sink and its source to match exactly
+    /// in transformed size and scale. Validation used to skip the sink when
+    /// projecting, so a change to the *source's* mode, scale or transform was
+    /// accepted while the pair no longer matched — the invariant was only
+    /// re-checked if somebody later re-ran `configure_mirror`. A change that
+    /// breaks the match on either member is refused whole here, and one that
+    /// keeps the match (both members moved together) is accepted.
+    #[test]
+    fn a_configuration_that_breaks_the_mirror_match_is_refused() {
+        let mut sink = head("DP-2", true, 1920, 0);
+        sink.mirrored = true;
+        sink.mirror_source = Some("eDP-1".to_owned());
+        let heads = [head("eDP-1", true, 0, 0), sink];
+
+        // A mode change naming only the source: the sink keeps the old mode.
+        let mut source_mode = wanting("eDP-1");
+        source_mode.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        assert!(
+            !validate(&heads, &[source_mode]),
+            "changing only the source's mode breaks the exact match the sink needs"
+        );
+
+        // The same, naming only the sink.
+        let mut sink_mode = wanting("DP-2");
+        sink_mode.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        assert!(
+            !validate(&heads, &[sink_mode]),
+            "changing only the sink's mode breaks the exact match too"
+        );
+
+        // A scale change naming only the source.
+        let mut source_scale = wanting("eDP-1");
+        source_scale.scale = Some(2.0);
+        assert!(
+            !validate(&heads, &[source_scale]),
+            "changing only the source's scale breaks the match"
+        );
+
+        // Both members to the same new mode: the match is kept.
+        let mut both_source = wanting("eDP-1");
+        both_source.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        let mut both_sink = wanting("DP-2");
+        both_sink.mode = Some(OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        });
+        assert!(
+            validate(&heads, &[both_source, both_sink]),
+            "moving both members of the pair together keeps the match"
+        );
+
+        // And a configuration that touches neither member's shape is still
+        // accepted — the match is only judged when it is at stake.
+        assert!(
+            validate(&heads, &[wanting("eDP-1")]),
+            "leaving the pair alone must not refuse a configuration"
         );
     }
 
