@@ -16,8 +16,8 @@ use super::*;
 /// The bytes themselves rather than a path or a timestamp: a path cannot
 /// say whether the file behind it changed, and a timestamp cannot say it
 /// did not. A profile is at most 16 MiB (the cap in `load_output_icc`), and
-/// keeping two copies per output is a few megabytes against a bake that
-/// stalls the loop for seconds.
+/// keeping two copies per output is a few megabytes — against a bake that
+/// costs seconds, off the loop but not free.
 #[derive(Debug, Clone)]
 pub struct IccLoaded {
     /// The resolved path the bytes were read from.
@@ -46,6 +46,47 @@ pub struct IccBakeResult {
     /// The installed profile this bake completes, recorded once the cube
     /// lands so the next reload can skip an unchanged file.
     pub loaded: IccLoaded,
+}
+
+/// Give `output` a `wl_output` global and record it as that name's only one,
+/// withdrawing any global the name already had.
+///
+/// A free function over the two fields rather than a `&mut self` method
+/// because `udev::scan_device` holds a borrow of `self.udev` for a whole
+/// hotplug pass and cannot take `&mut self` again inside it; the two fields
+/// this does touch are disjoint from that borrow.
+///
+/// Destroy before create, and in that order on purpose. A head can reach a
+/// create while it still has a global — a mirror sinking and detaching again, a
+/// re-enabled head, a connector that came back before its surface was dropped —
+/// and creating over the top of one leaves the first advertised to every client
+/// with nothing left that could withdraw it. Nothing may hold a `GlobalId` this
+/// function replaced.
+pub(crate) fn install_output_global(
+    display_handle: &DisplayHandle,
+    globals: &mut std::collections::HashMap<String, GlobalId>,
+    output: &Output,
+) {
+    if let Some(previous) = globals.remove(&output.name()) {
+        display_handle.remove_global::<ViewportState>(previous);
+    }
+    let global = output.create_global::<ViewportState>(display_handle);
+    globals.insert(output.name(), global);
+}
+
+/// Withdraw `name`'s `wl_output` global, if it has one.
+///
+/// The one teardown every path takes — unplug, a head that became a mirror
+/// sink, a GPU reset — so no path can leave a global recorded in one place and
+/// removed in another.
+pub(crate) fn remove_output_global(
+    display_handle: &DisplayHandle,
+    globals: &mut std::collections::HashMap<String, GlobalId>,
+    name: &str,
+) {
+    if let Some(global) = globals.remove(name) {
+        display_handle.remove_global::<ViewportState>(global);
+    }
 }
 
 impl ViewportState {
@@ -324,19 +365,12 @@ impl ViewportState {
             self.drop_pending_copies_for(sink);
             self.drop_pending_screenshots_for(sink);
             self.drop_pending_capture_frames_for(sink);
-            if let Some(global) = self
-                .udev
-                .as_mut()
-                .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == *sink))
-                .and_then(|surface| surface.global.take())
-                .or_else(|| {
-                    self.headless
-                        .as_mut()
-                        .and_then(|headless| headless.globals.remove(&sink_name))
-                })
-            {
-                self.display_handle.remove_global::<Self>(global);
-            }
+            // The sink leaves the layout, so its `wl_output` goes with it: a
+            // client that still sees the head names a screen that is no longer
+            // a screen of its own. Asked of the one registry rather than of
+            // whichever backend happens to own this head, which is what let a
+            // global survive in the other map.
+            remove_output_global(&self.display_handle, &mut self.output_globals, &sink_name);
         } else if self.output_mirrors.contains_key(&sink_name) && self.output_is_enabled(sink) {
             let source = self
                 .output_mirrors
@@ -348,15 +382,11 @@ impl ViewportState {
                 .map(|geo| (geo.loc.x.saturating_add(geo.size.w), geo.loc.y))
                 .unwrap_or_default();
             self.map_output_at(sink, location);
-            let global = sink.create_global::<Self>(&self.display_handle);
-            if let Some(surface) = self
-                .udev
-                .as_mut()
-                .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == *sink))
-            {
-                surface.global = Some(global);
-            } else if let Some(headless) = self.headless.as_mut() {
-                headless.globals.insert(sink_name.clone(), global);
+            // A sink that already has a global keeps it: re-creating it would
+            // send every client a `global` remove and a new `global` for a head
+            // that never went away.
+            if !self.output_globals.contains_key(&sink_name) {
+                install_output_global(&self.display_handle, &mut self.output_globals, sink);
             }
         }
         self.output_mirrors = wanted;
@@ -382,15 +412,8 @@ impl ViewportState {
                 .and_then(|name| self.any_output_by_name(name))
             {
                 self.map_output_at(&output, old_position.unwrap_or_default());
-                let global = output.create_global::<Self>(&self.display_handle);
-                if let Some(surface) = self
-                    .udev
-                    .as_mut()
-                    .and_then(|udev| udev.surfaces_mut().find(|surface| surface.output == output))
-                {
-                    surface.global = Some(global);
-                } else if let Some(headless) = self.headless.as_mut() {
-                    headless.globals.insert(output.name(), global);
+                if !self.output_globals.contains_key(&output.name()) {
+                    install_output_global(&self.display_handle, &mut self.output_globals, &output);
                 }
                 self.active_output = Some(output.name());
             }
@@ -412,9 +435,16 @@ impl ViewportState {
     /// Repair topology after unplug. A surviving sink is promoted to the old
     /// source's logical position; other sinks follow it.
     pub fn output_removed(&mut self, name: &str) {
+        // The head's `wl_output` goes with it, and this is where it goes: every
+        // way a head leaves the desktop — an unplug, a GPU reset, a virtual
+        // output unplugged — ends here, so one withdrawal covers all of them and
+        // none can leave a global behind for a screen that is not there. It is
+        // idempotent: a caller that already took it finds no entry, which is why
+        // the backends no longer have to carry the id around to remove it later.
+        remove_output_global(&self.display_handle, &mut self.output_globals, name);
         // Resolve the dead `Output` while the head's records still name it:
         // `promote_mirrors_and_repair_active` and the callers have already
-        // taken the global and unmapped the space, but the foreign list
+        // unmapped the space, but the foreign list
         // keeps its own `Vec<Output>` per window, and it is the only place
         // that still knows which `Output` this name stood for. A window the
         // shell has not placed (or has put away) is skipped by
@@ -926,25 +956,18 @@ impl ViewportState {
             if !self.output_mirrors.contains_key(&output.name()) {
                 self.map_output_at(output, location);
             }
-            let needs_global = self
-                .udev
-                .as_ref()
-                .and_then(|udev| udev.surfaces().find(|surface| surface.output == *output))
-                .is_some_and(|surface| surface.global.is_none())
-                || self
-                    .headless
-                    .as_ref()
-                    .is_some_and(|headless| !headless.globals.contains_key(&output.name()));
-            if needs_global && !self.output_mirrors.contains_key(&output.name()) {
-                let global = output.create_global::<Self>(&self.display_handle);
-                if let Some(surface) = self.udev.as_mut().and_then(|udev| {
-                    udev.surfaces_mut()
-                        .find(|surface| surface.output == *output)
-                }) {
-                    surface.global = Some(global);
-                } else if let Some(headless) = self.headless.as_mut() {
-                    headless.globals.insert(output.name(), global);
-                }
+            // Whether a global has to be made is one question with one answer:
+            // does the registry hold one for this name. Asked of each backend
+            // in turn it was answered from half the state — the udev arm said
+            // "this surface has none", the headless arm said "this map does not
+            // know this name", and the second is true for every DRM head the
+            // moment a virtual output exists. So a DRM head that came back with
+            // its global already in place was given a second one over the top,
+            // and the first was never withdrawn.
+            if !self.output_globals.contains_key(&output.name())
+                && !self.output_mirrors.contains_key(&output.name())
+            {
+                install_output_global(&self.display_handle, &mut self.output_globals, output);
             }
         } else {
             self.space.unmap_output(output);
@@ -1178,10 +1201,13 @@ impl ViewportState {
     /// is cheap (tag tables, curve samples), but baking the 33³ cube —
     /// above all the inverted-LUT Newton solve — can stall input and frames
     /// for seconds, with no runtime timeout to bound it. So the parsed
-    /// transform goes to a worker thread and its cube is installed when the
-    /// worker answers (see `attach_icc_bakes`); until then the previous
-    /// cube, if any, keeps rendering. A state with no channel attached
-    /// (tests) bakes inline, where there is no loop to protect.
+    /// transform goes to a worker thread that nothing here waits for, and its
+    /// cube is installed when the worker answers (see `attach_icc_bakes`);
+    /// until then the previous cube, if any, keeps rendering. A state with no
+    /// channel attached (tests), or a machine that refuses the thread, bakes
+    /// inline through the same install path: there is no one to hand the work
+    /// to, and a profile that never lands is worse than one whose bake the
+    /// loop pays for once.
     ///
     /// A profile whose bytes are the ones already installed is skipped
     /// whole: not re-parsed, not re-baked, and not re-uploaded. The record
@@ -1335,86 +1361,82 @@ impl ViewportState {
         }
         // The transform the screen needs, as opposed to the calibration ramp
         // above: a matrix-and-curve or LUT profile says how the display
-        // renders, and the renderer samples the baked cube. Parsed here —
-        // tag tables and curve samples, no cube yet — and baked on a worker,
-        // where the 33³ inverted solve cannot stall the loop.
+        // renders, and the renderer samples the baked cube. Parsed here — tag
+        // tables and curve samples, no cube yet — and baked on a worker, where
+        // the 33³ inverted solve cannot stall the loop. The worker is detached:
+        // it answers on the channel `attach_icc_bakes` installed, and the cube
+        // is installed by `install_icc_cube` on this thread when that answer
+        // arrives. Nothing here waits for the bake; until it lands the previous
+        // cube, if any, keeps rendering.
         match crate::icc::ParsedTransform::for_profile(&bytes) {
             Some(parsed) => {
                 let grey = parsed.map([0.5, 0.5, 0.5]);
                 // A fresh generation supersedes any bake still in flight for
                 // this output; its result will be dropped on arrival.
-                let generation = self.icc_bakes.get(name).copied().unwrap_or(0) + 1;
-                self.icc_bakes.insert(name.to_owned(), generation);
-                match self.icc_bake_sender.clone() {
-                    Some(sender) => {
-                        tracing::info!(
-                            "{name}: ICC colour transform baking off the event loop — \
-                             sRGB grey becomes {:.3}, {:.3}, {:.3}",
-                            grey[0],
-                            grey[1],
-                            grey[2],
-                        );
-                        let bake_name = name.to_owned();
-                        let bake_candidate = candidate.clone();
-                        if std::thread::spawn(move || {
+                let generation = self.begin_icc_bake(name);
+                tracing::info!(
+                    "{name}: ICC colour transform baking off the event loop — \
+                     sRGB grey becomes {:.3}, {:.3}, {:.3}",
+                    grey[0],
+                    grey[1],
+                    grey[2],
+                );
+                let sender = self.icc_bake_sender.clone();
+                let has_channel = sender.is_some();
+                let sent = sender.is_some_and(|sender| {
+                    let bake_name = name.to_owned();
+                    let bake_candidate = candidate.clone();
+                    // `Builder` rather than `thread::spawn`, which panics when
+                    // the OS refuses the thread. The cube is a few hundred
+                    // kilobytes and the bake is seconds of arithmetic, so a
+                    // refused spawn is handled by baking it right here below
+                    // rather than by taking the compositor down.
+                    std::thread::Builder::new()
+                        .name(format!("icc-bake-{name}"))
+                        .spawn(move || {
                             let transform = parsed.bake();
                             let cube = transform.lut().to_vec();
                             let _ = sender.send(IccBakeResult {
                                 name: bake_name,
                                 generation,
                                 cube: crate::icc::Cube {
-                                    // The token is minted on install, on the
-                                    // loop thread that owns the counter.
+                                    // The token is minted on install, on the loop
+                                    // thread that owns the counter.
                                     token: 0,
                                     samples: std::sync::Arc::new(cube),
                                 },
                                 loaded: bake_candidate,
                             });
                         })
-                        .join()
-                        .is_err()
-                        {
-                            // The spawn itself failed (no thread to be had).
-                            // The generation stays recorded, so nothing
-                            // installs, and the previous cube keeps rendering;
-                            // the next reload re-dispatches.
-                            tracing::warn!(
-                                "{name}: could not start the ICC cube bake; keeping the previous profile"
-                            );
-                            return;
-                        }
-                    }
-                    None => {
-                        // No channel attached — a test-built state with no
-                        // loop running. Bake inline: there is nobody to
-                        // stall, and the install path is the same one a
-                        // worker result takes.
-                        let transform = parsed.bake();
-                        let cube = transform.lut().to_vec();
-                        let token = self.next_icc_cube_token;
-                        self.next_icc_cube_token = self.next_icc_cube_token.saturating_add(1);
-                        tracing::info!(
-                            "{name}: ICC colour transform ready — {} cube entries, sRGB grey \
-                             becomes {:.3}, {:.3}, {:.3}",
-                            cube.len(),
-                            grey[0],
-                            grey[1],
-                            grey[2],
+                        .is_ok()
+                });
+                if !sent {
+                    // No channel attached — a test-built state with no loop
+                    // running — or a machine that would not give us a thread.
+                    // Bake inline and install through the same path a worker
+                    // result takes: there is no one to hand it to, and a profile
+                    // that never lands is a wrong colour nobody asked for. The
+                    // parse is gone with the closure, so the second half below
+                    // re-reads it; tag tables and curve samples are the cheap
+                    // part of the load.
+                    if has_channel {
+                        tracing::warn!(
+                            "{name}: could not start the ICC cube bake; baking it on the event loop"
                         );
-                        self.icc_cubes.insert(
-                            name.to_owned(),
-                            crate::icc::Cube {
-                                token,
+                    } else {
+                        tracing::debug!("{name}: no ICC bake channel; baking the cube inline");
+                    }
+                    if let Some(parsed) = crate::icc::ParsedTransform::for_profile(&bytes) {
+                        let cube = parsed.bake().lut().to_vec();
+                        self.install_icc_cube(IccBakeResult {
+                            name: name.to_owned(),
+                            generation,
+                            cube: crate::icc::Cube {
+                                token: 0,
                                 samples: std::sync::Arc::new(cube),
                             },
-                        );
-                        // The cube reaches the screen only through a frame, while
-                        // the ramp above is programmed into the CRTC and shows at
-                        // once: a reload that changed nothing but the profile would
-                        // otherwise leave the two halves of the profile in visible
-                        // disagreement on a desk with no other reason to draw.
-                        self.needs_render = true;
-                        self.icc_loaded.insert(name.to_owned(), candidate);
+                            loaded: candidate,
+                        });
                     }
                 }
             }
@@ -1439,6 +1461,25 @@ impl ViewportState {
         self.apply_effective_gamma(&output);
     }
 
+    /// Start a bake for `name` and record the generation it runs under.
+    ///
+    /// The number comes from a counter that only counts up, never from the
+    /// entry being replaced. Deriving it from the map (`get(name) + 1`) meant
+    /// the sequence load A (1) → unload → load B (1) handed B's bake the same
+    /// number A's was started under, so A's result matched B's expectation and
+    /// installed a cube baked from a profile that no longer applied. Removal
+    /// still tombstones the output — an entry is present only while a bake is
+    /// expected, and a result whose generation is not recorded is dropped — but
+    /// the numbers may not be reused, because the tombstone is only as good as
+    /// the certainty that no later load mints the number a stale result still
+    /// carries.
+    fn begin_icc_bake(&mut self, name: &str) -> u64 {
+        let generation = self.next_icc_bake_generation;
+        self.next_icc_bake_generation = self.next_icc_bake_generation.saturating_add(1);
+        self.icc_bakes.insert(name.to_owned(), generation);
+        generation
+    }
+
     /// Take an output's ICC profile off: calibration ramp, cube, and the
     /// record of what was loaded.
     ///
@@ -1452,9 +1493,10 @@ impl ViewportState {
     /// the cube goes with a frame marked, for the same reason its removal in
     /// `load_output_icc` marks one.
     ///
-    /// The bake generation still rises (the entry is dropped, and the next
-    /// bake starts above any that was in flight), so a worker result that
-    /// lands after this unload is recognised as stale and dropped.
+    /// The bake generation still rises: the entry is dropped, so nothing
+    /// installs, and the next bake draws a number from a counter that never
+    /// repeats one — so a worker result that lands after this unload cannot
+    /// match any later load's expectation and is dropped.
     pub fn unload_output_icc(&mut self, name: &str) {
         let had_ramp = self.gamma_vcgt.remove(name).is_some();
         let had_cube = self.icc_cubes.remove(name).is_some();
@@ -1481,9 +1523,10 @@ impl ViewportState {
     /// whole shape — spawn, bake, answer — lives with the load path that
     /// uses it. Each bake is its own one-shot thread (a reload is not a
     /// hot path, and a long-lived worker would need a command channel of
-    /// its own); the result carries the generation it was started under,
-    /// and `install_icc_cube` drops any result whose generation a newer
-    /// load or an unload has superseded.
+    /// its own), and the load path does not join it: the result arrives as a
+    /// channel message, is dispatched by the source below on the loop thread,
+    /// and is installed only if `icc_bakes` still expects the generation it
+    /// was started under.
     pub fn attach_icc_bakes(&mut self) {
         use smithay::reexports::calloop::channel::{channel, Event};
         let (sender, source) = channel();
@@ -1881,8 +1924,9 @@ mod output_mode_tests {
     /// half of the same profile is programmed into the CRTC and shows at
     /// once. Every cube change has to mark one:
     ///
-    /// - installing a cube — now in `install_icc_cube`, where a finished
-    ///   worker bake lands, and in the inline fallback's own insert;
+    /// - installing a cube — `install_icc_cube`, where a finished worker bake
+    ///   lands and where the inline fallback's install goes too, so the mark
+    ///   is written once and not copied beside it;
     /// - removing one when a reload's profile stops describing a transform
     ///   (the guarded removal in `load_output_icc`);
     /// - removing one when the profile file itself cannot be opened or
@@ -1901,7 +1945,7 @@ mod output_mode_tests {
         let source = include_str!("outputs.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
 
-        // The inline install inside load_output_icc, and its guarded removal.
+        // The installs and the two removals inside load_output_icc.
         let start = source
             .find("pub fn load_output_icc(")
             .expect("load_output_icc in outputs.rs");
@@ -1909,19 +1953,25 @@ mod output_mode_tests {
         let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
         let body = strip_line_comments(&rest[..end]);
 
-        let insert = body
-            .find("self.icc_cubes.insert(")
-            .expect("the inline cube install in load_output_icc");
+        // A worker's result and the inline fallback take the same install path,
+        // so the frame mark is written once, in `install_icc_cube`. A second
+        // insert here would be a second place to forget it.
+        assert!(
+            body.contains("self.install_icc_cube(IccBakeResult {"),
+            "the inline fallback must install through the one path that marks \
+             a frame"
+        );
+        assert!(
+            !body.contains("self.icc_cubes.insert("),
+            "load_output_icc must not install a cube itself: the mark that puts \
+             it on screen lives in install_icc_cube"
+        );
         let guard = body
             .find("if self.icc_cubes.remove(name).is_some()")
             .expect("the guarded stale-cube removal in load_output_icc");
         let cleared = body
             .find("if state.icc_cubes.remove(name).is_some()")
             .expect("the guarded stale-cube removal on a failed profile load");
-        assert!(
-            body[insert..guard].contains("self.needs_render = true;"),
-            "installing a cube must mark a frame: the cube only shows through a render pass"
-        );
         assert!(
             block_at(&body, guard).contains("self.needs_render = true;"),
             "removing a stale cube must mark a frame too, or a still desk keeps \
@@ -1934,10 +1984,10 @@ mod output_mode_tests {
         );
         assert_eq!(
             body.matches("needs_render = true;").count(),
-            3,
-            "the cube install, the guarded removal and the failed-load withdrawal \
-             are the three places a cube change in load_output_icc reaches \
-             the screen; a mark anywhere else is a frame nothing asked for"
+            2,
+            "the two removals are the cube changes this function makes; the \
+             install's mark is in install_icc_cube, and a mark anywhere else is \
+             a frame nothing asked for"
         );
 
         // The worker install.
@@ -2592,6 +2642,215 @@ mod output_mode_tests {
         state.unload_output_icc(&name);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bake result that lands after its profile was removed is dropped — and
+    /// stays dropped when another profile has taken its place.
+    ///
+    /// The generation is what decides it, so removing the entry is only a
+    /// tombstone while no later bake can mint the number a stale result still
+    /// carries. `icc_bakes.get(name) + 1` broke that: load A (1), unload, load
+    /// B (1) gave B's bake the number A's was started under, and A's result —
+    /// a cube baked from the profile that had been removed — installed under
+    /// B's name. The counter never repeats, so the ABA cannot happen; this
+    /// test walks both halves: the result after a removal with nothing to
+    /// replace the profile, and the result after a removal followed by a new
+    /// load.
+    #[test]
+    fn a_bake_that_lands_after_its_profile_was_removed_is_dropped() {
+        use crate::state::{IccBakeResult, IccLoaded};
+        use crate::ViewportState;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.cm_enabled = true;
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("an output");
+
+        let result = |generation: u64, grey: f32| IccBakeResult {
+            name: name.clone(),
+            generation,
+            cube: crate::icc::Cube {
+                token: 0,
+                samples: std::sync::Arc::new(vec![[grey, grey, grey, 1.0]]),
+            },
+            loaded: IccLoaded {
+                path: "/profiles/first.icc".to_owned(),
+                bytes: vec![1],
+            },
+        };
+
+        // A bake in flight, and the profile goes away with nothing replacing
+        // it: the entry is gone, so there is nothing for the result to match.
+        let first = state.begin_icc_bake(&name);
+        state.unload_output_icc(&name);
+        assert!(
+            !state.icc_bakes.contains_key(&name),
+            "the unload has to drop the in-flight expectation"
+        );
+        state.install_icc_cube(result(first, 0.25));
+        assert!(
+            !state.icc_cubes.contains_key(&name),
+            "a bake that lands after the removal must not install a cube"
+        );
+        assert!(
+            !state.icc_loaded.contains_key(&name),
+            "nor the record that would skip the next load"
+        );
+
+        // A different profile arrives, so a second bake is started. It must not
+        // be handed the first one's generation: the first result is still out
+        // there, and a reused number would let it install under this profile.
+        let second = state.begin_icc_bake(&name);
+        assert_ne!(
+            first, second,
+            "a bake generation must never be reused, or a late result from the \
+             removed profile matches the new one's expectation"
+        );
+        state.install_icc_cube(result(first, 0.25));
+        assert!(
+            !state.icc_cubes.contains_key(&name),
+            "the first profile's cube must not install under the second"
+        );
+        assert_eq!(
+            state.icc_bakes.get(&name).copied(),
+            Some(second),
+            "the newer bake is still the one this output is waiting for"
+        );
+
+        // And the bake that is actually expected installs, token minted on
+        // this thread, with its own record.
+        state.install_icc_cube(result(second, 0.75));
+        let cube = state
+            .icc_cubes
+            .get(&name)
+            .expect("the second bake installs");
+        assert_eq!(cube.samples[0][0], 0.75);
+        assert_eq!(
+            state
+                .icc_loaded
+                .get(&name)
+                .map(|loaded| loaded.path.as_str()),
+            Some("/profiles/first.icc"),
+            "the record belongs to the bake that landed"
+        );
+        assert!(
+            !state.icc_bakes.contains_key(&name),
+            "an installed bake is no longer in flight"
+        );
+    }
+
+    /// Re-enabling a head leaves exactly one `wl_output` global advertised for
+    /// it — one registry, and a replace that withdraws before it creates.
+    ///
+    /// `needs_global` used to be a disjunction over two backends' maps: the
+    /// udev surface's `global` field and the headless `globals` map. The second
+    /// arm — "the headless map does not know this name" — is true for every DRM
+    /// head as soon as any virtual output exists, so re-enabling a monitor that
+    /// still held its global created a second one and overwrote the only
+    /// reference to the first. Reading either map back cannot see that: the map
+    /// holds the newest id and says nothing about the older global still being
+    /// advertised. So this asks a real client what the server puts in its
+    /// registry — a leaked global is in that list even though nothing records it
+    /// any more.
+    #[test]
+    fn re_enabling_a_head_advertises_one_wl_output_global() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::globals::{registry_queue_init, GlobalListContents};
+        use wayland_client::protocol::wl_registry;
+        use wayland_client::{Connection, Dispatch, QueueHandle};
+
+        struct RegistryCounter;
+        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RegistryCounter {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("a virtual head");
+        let output = state.any_output_by_name(&name).expect("the head");
+        let first_global = state
+            .output_globals
+            .get(&name)
+            .cloned()
+            .expect("a head is advertised when it appears");
+
+        // Off and on again: the path that used to ask both backends and answer
+        // "no global" for a head that had one. The global it had is still
+        // there, and still the same one — a re-enable that recreated it would
+        // send every client a removal and a new advertisement for a head that
+        // never went away.
+        state.set_output_enabled(&output, false);
+        state.set_output_enabled(&output, true);
+        assert_eq!(
+            state.output_globals.get(&name),
+            Some(&first_global),
+            "the head kept its global through the power cycle"
+        );
+
+        // And the create path itself replaces rather than adds: this is what a
+        // re-enable used to reach, and a second global for one name must not
+        // survive it.
+        crate::state::install_output_global(
+            &state.display_handle,
+            &mut state.output_globals,
+            &output,
+        );
+        assert!(
+            state.output_globals.contains_key(&name),
+            "the replacement is recorded"
+        );
+
+        // What a client sees. The client blocks in its own roundtrip, so the
+        // server has to be driven from here until it has answered.
+        let socket = std::path::PathBuf::from(
+            std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR is set for a session"),
+        )
+        .join(&state.socket_name);
+        let stream = UnixStream::connect(&socket).expect("connect to the compositor's socket");
+        let client = std::thread::spawn(move || {
+            let connection = Connection::from_socket(stream).expect("client connection");
+            let (globals, _queue) =
+                registry_queue_init::<RegistryCounter>(&connection).expect("the registry");
+            globals
+                .contents()
+                .clone_list()
+                .into_iter()
+                .filter(|global| global.interface == "wl_output")
+                .count()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the compositor never answered the test client"
+            );
+            let _ = event_loop.dispatch(std::time::Duration::from_millis(5), &mut state);
+            let _ = state.display_handle.flush_clients();
+        }
+        let advertised = client.join().expect("the client thread");
+
+        assert_eq!(
+            advertised, 1,
+            "one head must be advertised as one wl_output: a second global for \
+             the same screen is still bound by clients and nothing holds its id \
+             to withdraw it"
+        );
     }
 
     /// The two reload shapes that unload, pinned on their sources (a reload

@@ -17,14 +17,13 @@
 //
 // GLES and not Vulkan, deliberately. See `renderer()`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::Transform;
 
 use crate::state::ViewportState;
@@ -39,10 +38,10 @@ pub struct Headless {
     /// where they sit, and a second size would only be a second variable in
     /// the tests that use it.
     mode: Mode,
-    /// The global each output owns, so unplugging can take it away. Dropping a
-    /// `GlobalId` does not remove the global — `DisplayHandle::remove_global`
-    /// does, and it needs the id back.
-    pub(crate) globals: HashMap<String, GlobalId>,
+    /// The virtual outputs, by name. The `wl_output` global each one owns lives
+    /// in the one registry both backends share (`ViewportState::output_globals`)
+    /// — a map here as well was the second answer to "does this head have a
+    /// global", and the two disagreed.
     pub(crate) outputs: BTreeMap<String, Output>,
     pub(crate) disabled: HashSet<String>,
     /// The number the next output gets. Only ever counts up: a name that comes
@@ -147,7 +146,6 @@ pub fn ensure_subsystem(state: &mut ViewportState) -> anyhow::Result<()> {
             size: (1920, 1080).into(),
             refresh: REFRESH,
         },
-        globals: HashMap::new(),
         outputs: BTreeMap::new(),
         disabled: HashSet::new(),
         next: 1,
@@ -308,7 +306,9 @@ pub fn add(state: &mut ViewportState) -> Option<String> {
             serial_number: "Unknown".into(),
         },
     );
-    let global = output.create_global::<ViewportState>(&state.display_handle);
+    // One registry, like the DRM path: the global is recorded under the head's
+    // name and any global that name already held is withdrawn first.
+    crate::state::install_output_global(&state.display_handle, &mut state.output_globals, &output);
     output.change_current_state(
         Some(mode),
         Some(Transform::Normal),
@@ -329,7 +329,6 @@ pub fn add(state: &mut ViewportState) -> Option<String> {
     state.space.map_output(&output, (x, 0));
 
     if let Some(headless) = state.headless.as_mut() {
-        headless.globals.insert(name.clone(), global);
         headless.outputs.insert(name.clone(), output.clone());
     }
 
@@ -365,7 +364,7 @@ pub fn remove(state: &mut ViewportState, name: Option<&str>) -> bool {
         None => state
             .space
             .outputs()
-            .filter(|o| headless.globals.contains_key(&o.name()))
+            .filter(|o| headless.outputs.contains_key(&o.name()))
             .last()
             .cloned(),
     };
@@ -375,7 +374,7 @@ pub fn remove(state: &mut ViewportState, name: Option<&str>) -> bool {
 
     // Only ours. A caller passing the name of a real output, or of something
     // else entirely, should be told no rather than have it unmapped.
-    if !headless.globals.contains_key(&output.name()) {
+    if !headless.outputs.contains_key(&output.name()) {
         return false;
     }
 
@@ -387,17 +386,13 @@ pub fn remove(state: &mut ViewportState, name: Option<&str>) -> bool {
     state.drop_pending_screenshots_for(&output);
     state.drop_pending_copies_for(&output);
     state.drop_pending_capture_frames_for(&output);
-    if let Some(global) = state
-        .headless
-        .as_mut()
-        .and_then(|headless| headless.globals.remove(&output.name()))
-    {
-        state.display_handle.remove_global::<ViewportState>(global);
-    }
     if let Some(headless) = state.headless.as_mut() {
         headless.outputs.remove(&output.name());
         headless.disabled.remove(&output.name());
     }
+    // `output_removed` withdraws the head's `wl_output` from the one registry,
+    // as it does for a DRM head that unplugged: both ways out of the desktop
+    // take the same teardown.
     state.output_removed(&output.name());
 
     tracing::info!("headless output {} unplugged", output.name());

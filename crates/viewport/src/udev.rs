@@ -83,12 +83,13 @@ type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
 /// it reached the screen.
 type Feedback = Option<smithay::desktop::utils::OutputPresentationFeedback>;
 
-/// An output that has gone since the last scan: the `Output` itself and the
-/// `wl_output` global it was advertised under.
-type GoneOutput = (
-    Output,
-    Option<smithay::reexports::wayland_server::backend::GlobalId>,
-);
+/// An output that has gone since the last scan.
+///
+/// The `wl_output` global that was advertised under it is not carried: it lives
+/// in the one registry both backends share, keyed by the head's name, and
+/// `output_removed` withdraws it. A second copy here was how a global outlived
+/// the screen it named.
+type GoneOutput = Output;
 
 type Manager = DrmOutputManager<GbmAllocator<DrmDeviceFd>, Exporter, Feedback, DrmDeviceFd>;
 
@@ -110,8 +111,6 @@ pub struct Surface {
     /// output that is already up from one that still needs a CRTC.
     pub connector: connector::Handle,
     pub drm_output: DrmOutput<GbmAllocator<DrmDeviceFd>, Exporter, Feedback, DrmDeviceFd>,
-    /// The global handed to clients, dropped when the connector goes.
-    pub(crate) global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
     /// Whether anything has been put on this output yet. Logged once, because
     /// "did it draw at all" is the first question of any bring-up and the
     /// answer was not in the log the first time.
@@ -1369,9 +1368,7 @@ impl ViewportState {
         // This pass only ever added. It collects the connected connectors,
         // skips the ones that already have a surface, and builds the rest —
         // so unplugging a screen left its `Surface` in place, its `Output` in
-        // the space, and its `wl_output` still advertised to every client. The
-        // field holding that global says "dropped when the connector goes",
-        // and nothing dropped it.
+        // the space, and its `wl_output` still advertised to every client.
         //
         // What that costs: clients keep a screen in their output list that is
         // not there, the shell keeps laying windows out on it, and the render
@@ -1397,7 +1394,7 @@ impl ViewportState {
                 .collect();
             for crtc in dead {
                 if let Some(surface) = surfaces.remove(&crtc) {
-                    gone.push((surface.output.clone(), surface.global));
+                    gone.push(surface.output.clone());
                 }
                 // `surface` drops here, and with it the `DrmOutput` that was
                 // holding the CRTC.
@@ -1593,7 +1590,15 @@ impl ViewportState {
                     serial_number: "Unknown".into(),
                 },
             );
-            let global = output.create_global::<ViewportState>(&self.display_handle);
+            // The head's `wl_output` comes from the one registry, recorded under
+            // its connector name; a name that already holds one has it withdrawn
+            // first, so a connector returning before its surface was dropped
+            // cannot leave its old global advertised.
+            crate::state::install_output_global(
+                &self.display_handle,
+                &mut self.output_globals,
+                &output,
+            );
             let output_mode = OutputMode::from(mode);
             output.change_current_state(Some(output_mode), None, None, Some((0, 0).into()));
             output.set_preferred(output_mode);
@@ -1728,7 +1733,6 @@ impl ViewportState {
                             connector: connector.handle(),
                             drm_output,
                             feedback,
-                            global: Some(global),
                             drawn: false,
                             dumped: false,
                             hdr: false,
@@ -1766,7 +1770,21 @@ impl ViewportState {
                         });
                     }
                 }
-                Err(e) => tracing::warn!("{name}: could not initialise: {e}"),
+                Err(e) => {
+                    // The head never came up, so the global made for it above
+                    // goes with it: a connector this GPU cannot initialise —
+                    // every connector on a Venus guest, and the reason the
+                    // renderer swap below exists — used to leave its
+                    // `wl_output` advertised for a screen that does not exist,
+                    // and one more on each retry. The id is in the registry, so
+                    // withdrawing it is one call.
+                    crate::state::remove_output_global(
+                        &self.display_handle,
+                        &mut self.output_globals,
+                        &name,
+                    );
+                    tracing::warn!("{name}: could not initialise: {e}");
+                }
             }
         }
 
@@ -1861,9 +1879,12 @@ impl ViewportState {
     /// Its Surface — and so its CRTC — was already dropped before the
     /// connector loop, because the `DrmOutput` dropping is what frees the CRTC
     /// for a repurposed connector. What is left is everything keyed on the
-    /// `Output` itself: the `wl_output` global clients hold, the space the
-    /// shell lays out from, the per-output state, and `active_output` if this
-    /// was the screen new windows opened on.
+    /// `Output` itself: the space the shell lays out from, the per-output
+    /// state, and `active_output` if this was the screen new windows opened on.
+    /// The `wl_output` global clients hold goes with it, withdrawn by
+    /// `output_removed` from the one registry — this pass cannot leave a phantom
+    /// monitor behind, because the id it would have to keep no longer exists to
+    /// be kept in two places and forgotten in one.
     ///
     /// Called before the OpenGL renderer swap restarts a scan, too. That pass
     /// recomputes its own `gone` from the surface map this one has already
@@ -1871,10 +1892,7 @@ impl ViewportState {
     /// at all — a phantom monitor with a live `wl_output` global for the rest
     /// of the session.
     fn finish_unplugged(&mut self, gone: Vec<GoneOutput>) {
-        for (output, global) in gone {
-            if let Some(global) = global {
-                self.display_handle.remove_global::<Self>(global);
-            }
+        for output in gone {
             self.space.unmap_output(&output);
             // A portal screenshot request names the head it wants, and the
             // render pass that would answer it runs only for a head that is
