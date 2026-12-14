@@ -270,12 +270,30 @@ pub fn art_data_url(path: &Path) -> Option<String> {
     Some(format!("data:{mime};base64,{}", base64(&bytes)))
 }
 
+/// The most one `icon-data` PNG may contribute as a `data:` URL.
+///
+/// The same budget a theme name is held to ([`MAX_ICON_URL`]): a menu row's
+/// icon arrives from the application rather than from an installed theme, but
+/// it travels in the same single `tray.menu` message and is parsed on the
+/// shell's main thread all the same. Refused here is the icon, not the row —
+/// the caller falls through to no icon, which is a state the shell already
+/// draws.
+pub const MAX_MENU_ICON_URL: usize = MAX_ICON_URL;
+
 /// Raw image bytes as a `data:` URL.
 ///
 /// For the icon a menu row carries: `com.canonical.dbusmenu` says `icon-data`
 /// is a PNG, so unlike a tray item's pixmap there is nothing to encode — the
 /// bytes are already a file, and all that is missing is the wrapper a browser
 /// wants.
+///
+/// Bounded twice over: [`MAX_FILE`] on the bytes, as before, and
+/// [`MAX_MENU_ICON_URL`] on the URL they become. The first alone let one row
+/// contribute up to ~683 KiB of base64 and a layout's worth of rows past
+/// 300 MiB in one message — past both the named-icon budget and the snapshot
+/// budget the tray snapshot is held to. The URL length alone decides here,
+/// so a PNG a few bytes over either bound is refused whole rather than
+/// truncated into something the shell cannot show.
 pub fn png_data_url(bytes: &[u8]) -> Option<String> {
     // Not a length check dressed up as a format check: an empty property is
     // how an application says it has no icon, and PNG's signature is what
@@ -283,7 +301,8 @@ pub fn png_data_url(bytes: &[u8]) -> Option<String> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() as u64 > MAX_FILE {
         return None;
     }
-    Some(format!("data:image/png;base64,{}", base64(bytes)))
+    let url = format!("data:image/png;base64,{}", base64(bytes));
+    (url.len() <= MAX_MENU_ICON_URL).then_some(url)
 }
 
 /// Every theme path that answers for `name`, best candidate first.
@@ -1081,6 +1100,18 @@ mod tests {
             .starts_with("data:image/png;base64,iVBOR"));
         assert_eq!(png_data_url(b""), None);
         assert_eq!(png_data_url(b"GIF89a"), None);
+    }
+
+    /// A menu row's `icon-data` is held to the same URL budget a theme name
+    /// is: a 512 KiB PNG passes the byte cap and would have become ~683 KiB
+    /// of base64 in one `tray.menu` message, past both the named-icon budget
+    /// and the snapshot budget the tray snapshot is held to.
+    #[test]
+    fn an_oversized_menu_icon_is_refused_by_its_url() {
+        assert_eq!(MAX_MENU_ICON_URL, MAX_ICON_URL);
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(MAX_FILE as usize, 0);
+        assert_eq!(png_data_url(&big), None, "683 KiB of base64 in one row");
     }
 
     /// An absolute path is the icon, not a name to search for.

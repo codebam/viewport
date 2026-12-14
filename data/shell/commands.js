@@ -1717,12 +1717,9 @@ function dispatchViewport(message) {
     case 'tray.update':
       /* The whole tray, every time any part of it changes; see the event's own
          note. Nothing else in a tray message can move a window, so this does
-         not relayout. */
+         not relayout. Closing a menu whose own item went away is
+         `applyTray`'s job, against the snapshot it replaces. */
       applyTray(message.items ?? []);
-      /* A tray that changed under an open menu is an application that
-         restarted, exited or changed what it is offering, and the menu on
-         screen is no longer the menu it published. */
-      closeTrayMenu();
       break;
 
     case 'notification.add':

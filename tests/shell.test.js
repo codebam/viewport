@@ -1587,6 +1587,32 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
 
   open();
+  before = sent.length;
+  emit({ type: 'tray.update', items: [
+    { id: ':1.5/StatusNotifierItem', title: 'Nextcloud', status: 'active',
+      icon: '', tooltip: '', is_menu: false },
+    { id: ':1.9/StatusNotifierItem', title: 'Steam', status: 'active',
+      icon: '', tooltip: '', is_menu: true },
+  ] });
+  check('an unrelated tray update leaves an open menu standing',
+    menu().hidden === false &&
+    !sent.slice(before).some((m) => m.type === 'tray.menu.closed'));
+
+  /* The pointer landing on a row is reported the way a keyboard move is, so
+     the application shows its help for the row under the pointer and not
+     only for the row the arrows reached. A disabled row is a dead end and
+     says nothing. */
+  before = sent.length;
+  click(rows()[0], 'mouseenter');
+  check('the pointer landing on a row reports the hover',
+    sent.slice(before).some((m) => m.type === 'tray.menu.key' &&
+      m.key === 'hover' && m.item === 1 && m.id === ':1.5/StatusNotifierItem'));
+  before = sent.length;
+  click(rows()[2], 'mouseenter');
+  check('and a disabled row says nothing about being hovered',
+    !sent.slice(before).some((m) => m.type === 'tray.menu.key'));
+
+  open();
   emit({ type: 'tray.update', items: [] });
   check('and an application that exits does not leave its menu behind',
     menu().hidden === true);
