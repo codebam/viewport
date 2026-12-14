@@ -21,10 +21,17 @@ use smithay::reexports::wayland_server::Display;
 use smithay::utils::Transform;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+    ext_image_copy_capture_session_v1,
+};
 use wayland_protocols::wp::color_management::v1::client::{
     wp_color_management_surface_v1, wp_color_manager_v1, wp_image_description_v1,
 };
@@ -74,6 +81,16 @@ pub(crate) struct TestClient {
     pub(crate) color_rep_manager:
         Option<wp_color_representation_manager_v1::WpColorRepresentationManagerV1>,
     pub(crate) content_type_manager: Option<wp_content_type_manager_v1::WpContentTypeManagerV1>,
+    pub(crate) capture_source_manager:
+        Option<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
+    pub(crate) copy_capture_manager:
+        Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
+    pub(crate) output: Option<wl_output::WlOutput>,
+    /// Buffer sizes the capture session negotiated, in arrival order.
+    pub(crate) capture_buffer_sizes: Vec<(u32, u32)>,
+    /// Frame failures by reason value, in arrival order.
+    pub(crate) capture_frame_failures: Vec<u32>,
+    pub(crate) capture_frame_ready: bool,
     pub(crate) configure_serials: Vec<u32>,
     pub(crate) decoration_modes: Vec<zxdg_toplevel_decoration_v1::Mode>,
     pub(crate) toplevel_sizes: Vec<(i32, i32)>,
@@ -143,6 +160,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                 }
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.capture_source_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.copy_capture_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -390,12 +417,69 @@ delegate_noop!(TestClient: ignore xdg_toplevel_icon_v1::XdgToplevelIconV1);
 delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(TestClient: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
+delegate_noop!(TestClient: ignore ext_image_capture_source_v1::ExtImageCaptureSourceV1);
+delegate_noop!(TestClient: ignore ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(TestClient: ignore ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1);
+delegate_noop!(TestClient: ignore wl_output::WlOutput);
+
+impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _session: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_image_copy_capture_session_v1::Event::BufferSize { width, height } = event {
+            state.capture_buffer_sizes.push((width, height));
+        }
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _frame: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                state
+                    .capture_frame_failures
+                    .push(reason.into_result().map(|r| r as u32).unwrap_or(u32::MAX));
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                state.capture_frame_ready = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn make_shm_buffer(
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<TestClient>,
     width: i32,
     height: i32,
     tag: &str,
+) -> wl_buffer::WlBuffer {
+    make_shm_buffer_format(shm, qh, width, height, tag, wl_shm::Format::Argb8888)
+}
+
+/// [`make_shm_buffer`] in a chosen format: capture protocols negotiate
+/// `Xrgb8888` only, and Smithay's capture-time validation refuses any
+/// other format before the compositor's queue check ever runs.
+pub(crate) fn make_shm_buffer_format(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<TestClient>,
+    width: i32,
+    height: i32,
+    tag: &str,
+    format: wl_shm::Format,
 ) -> wl_buffer::WlBuffer {
     let stride = width * 4;
     let len = (stride * height) as usize;
@@ -415,7 +499,7 @@ pub(crate) fn make_shm_buffer(
     file.write_all(&vec![0xffu8; len]).expect("write shm");
     file.rewind().expect("rewind shm");
     let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
-    let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, format, qh, ());
     pool.destroy();
     buffer
 }

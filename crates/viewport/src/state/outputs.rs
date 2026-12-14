@@ -323,6 +323,7 @@ impl ViewportState {
             }
             self.drop_pending_copies_for(sink);
             self.drop_pending_screenshots_for(sink);
+            self.drop_pending_capture_frames_for(sink);
             if let Some(global) = self
                 .udev
                 .as_mut()
@@ -960,8 +961,16 @@ impl ViewportState {
             // are told now rather than left holding their buffers until the
             // housekeeping tick finds them. The tick still covers this; this
             // is just not making the client wait a second for the news.
+            // Image-capture frames get the same answer for the same reason:
+            // they too are served only from a draw of this head (or, for a
+            // window, of a head it is still on — `drop_pending_capture_frames_for`
+            // keeps those). Portal screenshots are dropped here too: a
+            // request that named a head being turned off cannot be served
+            // from its next draw until it is re-enabled, so it is answered
+            // rather than left holding its buffer for the tick.
             self.drop_pending_copies_for(output);
             self.drop_pending_screenshots_for(output);
+            self.drop_pending_capture_frames_for(output);
             self.promote_mirrors_and_repair_active(&output.name());
         }
 

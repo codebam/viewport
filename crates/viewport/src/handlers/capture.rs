@@ -56,6 +56,7 @@ impl crate::screencopy::ScreencopyHandler for ViewportState {
             region: state.region,
             overlay_cursor: state.overlay_cursor,
             with_damage,
+            queued_at: std::time::Instant::now(),
         });
         // The copy happens when the output is next drawn, so something has to
         // ask for a draw. An idle desktop draws nothing, and a screenshot of
@@ -237,7 +238,7 @@ impl smithay::wayland::image_copy_capture::ImageCopyCaptureHandler for ViewportS
     /// is what `Frame`'s equality with `FrameRef` compares.
     fn frame_aborted(&mut self, frame: smithay::wayland::image_copy_capture::FrameRef) {
         self.pending_capture_frames
-            .retain(|(_, pending)| pending != &frame);
+            .retain(|pending| pending.frame != frame);
     }
 
     fn frame(
@@ -269,11 +270,70 @@ impl smithay::wayland::image_copy_capture::ImageCopyCaptureHandler for ViewportS
             );
             return;
         }
-        self.pending_capture_frames.push((target, frame));
+        // The buffer's whole geometry, checked now rather than after a full
+        // composite: Smithay has already validated width/height and format
+        // against the negotiated constraints at `capture` time, but a buffer
+        // at the right size with a tight stride, a far offset, or a pool
+        // truncated past the far edge still sailed through to the serve-time
+        // blit — which only refuses it after the output has been composited
+        // offscreen. A shared-memory buffer that cannot hold the copy fails
+        // `BufferConstraints` here; a DMA-BUF is drawn into directly and has
+        // no such geometry to check (its shape was validated against the
+        // dma constraints, and a buffer that is neither is `Unknown`, as the
+        // serve path's `Err` arm has always read it).
+        let buffer = frame.buffer();
+        let expected_size = crate::state::capture_expected_size(self, &target);
+        if let Err(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            let _ = dmabuf;
+            if let Some(size) = expected_size {
+                if !shm_buffer_fits(&buffer, size) {
+                    tracing::warn!(
+                        "image capture: refusing a frame whose buffer cannot hold {}x{}",
+                        size.w,
+                        size.h
+                    );
+                    frame.fail(
+                        smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+                    );
+                    return;
+                }
+            }
+        }
+        self.pending_capture_frames
+            .push(crate::state::PendingCaptureFrame {
+                target,
+                frame,
+                queued_at: std::time::Instant::now(),
+                expected_size,
+            });
         // An idle desktop draws nothing, and a screenshot of an idle desktop
         // is the ordinary case.
         self.needs_render = true;
     }
+}
+
+/// Whether the shared-memory `buffer` can hold a `size` copy: the same
+/// whole-geometry check the screencopy queue makes (`buffer_fits_region` in
+/// `screencopy.rs`, sharing `shm_buffer_geometry` in `state.rs`) — declared
+/// width/height, plus offset, stride and the far edge of the mapping. A
+/// buffer that is not shared memory at all cannot hold one either.
+fn shm_buffer_fits(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    size: smithay::utils::Size<i32, smithay::utils::Physical>,
+) -> bool {
+    smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, len, data| {
+        data.width >= size.w
+            && data.height >= size.h
+            && crate::state::shm_buffer_geometry(
+                data.offset,
+                data.stride,
+                len,
+                size.w.max(0) as usize * 4,
+                size.h.max(0) as usize,
+            )
+            .is_ok()
+    })
+    .unwrap_or(false)
 }
 
 /// What a capture source names, if it still exists.
@@ -298,4 +358,183 @@ fn target_of(
         .views
         .get(id)
         .map(|_| crate::state::CaptureTarget::Window(id))
+}
+
+/// Wire tests for the image-copy queue, driven over a socketpair against
+/// a real `ViewportState` through the shared test client: a frame whose
+/// buffer was sized to stale session constraints is refused at queue
+/// time, and a queued frame expires on the housekeeping deadline.
+#[cfg(test)]
+mod image_copy_wire_tests {
+    use smithay::output::Mode;
+    use smithay::utils::Transform;
+    use wayland_client::protocol::wl_shm as shm_c;
+    use wayland_protocols::ext::image_copy_capture::v1::client::{
+        ext_image_copy_capture_frame_v1 as frame_c, ext_image_copy_capture_session_v1 as session_c,
+    };
+
+    use super::super::test_client::{make_shm_buffer_format, Harness};
+
+    /// A session over the harness output, with its source kept alive by
+    /// the compositor. Returns the session proxy.
+    fn output_session(h: &mut Harness) -> session_c::ExtImageCopyCaptureSessionV1 {
+        // The harness maps its output but never advertises it: creating a
+        // `wl_output` global is a backend's job (`udev`/`headless` do it),
+        // so do it here and pump once for the client to bind it.
+        if h.client.output.is_none() {
+            let _global = h
+                ._output
+                .create_global::<crate::state::ViewportState>(&h.state.display_handle);
+            h.pump();
+        }
+        let qh = h.queue.handle();
+        let output = h.client.output.clone().expect("the harness output global");
+        let source_manager = h
+            .client
+            .capture_source_manager
+            .clone()
+            .expect("the output capture source manager");
+        let source = source_manager.create_source(&output, &qh, ());
+        let manager = h
+            .client
+            .copy_capture_manager
+            .clone()
+            .expect("the image copy capture manager");
+        let session = manager.create_session(
+            &source,
+            wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::Options::empty(),
+            &qh,
+            (),
+        );
+        h.pump();
+        session
+    }
+
+    /// Set the harness output's mode: what `capture_constraints` reads
+    /// when a session is created, and what the serve path revalidates
+    /// against when a frame is served.
+    fn set_output_mode(h: &mut Harness, width: i32, height: i32) {
+        let mode = Mode {
+            size: (width, height).into(),
+            refresh: 60_000,
+        };
+        h._output
+            .change_current_state(Some(mode), Some(Transform::Normal), None, None);
+    }
+
+    /// Create a frame on `session`, attach `width`x`height`, capture it,
+    /// and wait for the wire answer (`failed` or `ready`).
+    fn capture_with(
+        h: &mut Harness,
+        session: &session_c::ExtImageCopyCaptureSessionV1,
+        width: i32,
+        height: i32,
+    ) {
+        let qh = h.queue.handle();
+        let frame: frame_c::ExtImageCopyCaptureFrameV1 = session.create_frame(&qh, ());
+        let shm = h.client.shm.clone().expect("wl_shm");
+        let buffer =
+            make_shm_buffer_format(&shm, &qh, width, height, "imgcap", shm_c::Format::Xrgb8888);
+        frame.attach_buffer(&buffer);
+        frame.capture();
+        h.pump();
+    }
+
+    /// The mode grows between `create_session` and `capture`: the buffer
+    /// sized to the session's (now stale) constraints passes Smithay's
+    /// capture-time validation, but cannot hold the copy at the current
+    /// mode — so it is refused with `buffer_constraints` at queue time,
+    /// before any compositing, and never joins the pending queue.
+    #[test]
+    fn a_buffer_sized_to_stale_constraints_is_refused_at_queue_time() {
+        let mut h = Harness::new("ics");
+        set_output_mode(&mut h, 320, 200);
+        let session = output_session(&mut h);
+        assert!(
+            h.client.capture_buffer_sizes.contains(&(320, 200)),
+            "the session negotiated the small mode: {:?}",
+            h.client.capture_buffer_sizes
+        );
+
+        // The output modesets larger; the session's constraints are now
+        // stale (nothing re-negotiates them), and a buffer sized to them
+        // passes Smithay's validate but not this queue's geometry check.
+        set_output_mode(&mut h, 640, 400);
+        capture_with(&mut h, &session, 320, 200);
+
+        assert_eq!(
+            h.client.capture_frame_failures,
+            vec![1],
+            "buffer_constraints (1), refused at queue time"
+        );
+        assert!(
+            !h.client.capture_frame_ready,
+            "a refused frame must never claim ready"
+        );
+        assert!(
+            h.state.pending_capture_frames.is_empty(),
+            "a refused frame is never queued"
+        );
+    }
+
+    /// A buffer sized to the current mode queues normally: the frame
+    /// joins the pending queue (it is served by a render pass, which
+    /// these tests do not run), not refused.
+    #[test]
+    fn a_buffer_sized_to_the_current_mode_is_queued() {
+        let mut h = Harness::new("ico");
+        set_output_mode(&mut h, 320, 200);
+        let session = output_session(&mut h);
+        capture_with(&mut h, &session, 320, 200);
+
+        assert!(
+            h.client.capture_frame_failures.is_empty(),
+            "a well-sized buffer is not refused: {:?}",
+            h.client.capture_frame_failures
+        );
+        assert_eq!(
+            h.state.pending_capture_frames.len(),
+            1,
+            "the frame waits for its render pass"
+        );
+        assert_eq!(
+            h.state.pending_capture_frames[0].expected_size,
+            Some((320, 200).into()),
+            "the size it negotiated is recorded for the serve-time check"
+        );
+    }
+
+    /// A queued frame that outwaits the deadline — behind a fence that
+    /// never signals, or an output that is never drawn — is expired by
+    /// the housekeeping reap with the retryable `Unknown` reason, and
+    /// leaves the queue (and with it the capture pool unpinned).
+    #[test]
+    fn a_queued_frame_expires_after_the_queue_deadline() {
+        let mut h = Harness::new("ice");
+        set_output_mode(&mut h, 320, 200);
+        let session = output_session(&mut h);
+        capture_with(&mut h, &session, 320, 200);
+        assert_eq!(h.state.pending_capture_frames.len(), 1);
+
+        // Backdate the queue entry past the deadline, then run the reap
+        // the housekeeping tick runs.
+        h.state.pending_capture_frames[0].queued_at =
+            std::time::Instant::now() - crate::screenshot::SCREENSHOT_TIMEOUT;
+        h.state.reap_pending_capture_frames();
+        h.pump();
+
+        assert!(
+            h.state.pending_capture_frames.is_empty(),
+            "the expired frame leaves the queue"
+        );
+        assert_eq!(
+            h.client.capture_frame_failures,
+            vec![0],
+            "unknown (0): the wait ran out, the source is still there"
+        );
+        assert!(
+            !h.client.capture_frame_ready,
+            "an expired frame must never claim ready"
+        );
+    }
 }
