@@ -15,6 +15,7 @@
 - [Window borders](#window-borders)
 - [Motion](#motion)
 - [A window that stops responding](#a-window-that-stops-responding)
+- [A compositor that stops responding](#a-compositor-that-stops-responding)
 - [Window opacity](#window-opacity)
 - [Bar widgets](#bar-widgets)
 - [Overriding the whole bar](#overriding-the-whole-bar)
@@ -1787,6 +1788,48 @@ seconds, as a browser's main thread can — comes back to its window instead of
 being disconnected over a card the user did not get to. Only xdg windows are
 pinged — an X11 window has no such ping, so it is left alone. Set `false` to
 leave a quiet window untouched.
+
+## A compositor that stops responding
+
+The compositor's own event loop can stall for tens of seconds while the process
+stays alive, and the log cannot show it: an idle compositor writes nothing
+either, so "quiet" and "wedged" look the same. `scripts/stall-watch.py` asks the
+compositor a question instead — `output.query` on the control socket, answered
+by `output.layout` — and that round trip goes through the loop that dispatches
+input and drives repaints, so how long it takes is how long the loop was
+unavailable.
+
+When a probe goes unanswered for longer than the threshold, every thread's
+backtrace is taken while the stall is still happening. Several samples through
+one stall are worth more than one: the frame they share is the answer.
+
+```sh
+./scripts/stall-watch.py                # start the capture, and follow it
+./scripts/stall-watch.py --threshold 1.5
+./scripts/stall-watch.py --stop
+```
+
+Attaching needs `CAP_SYS_PTRACE` while `kernel.yama.ptrace_scope` is non-zero,
+which is the default — but not root, and the sysctl is left alone: zero would
+weaken ptrace protection for every process on the host, which is a much larger
+grant than one backtrace needs. The module installs
+`viewport-stall-capture@<user>.service`, a template unit that runs the same
+script as the socket's owner with that one capability in its ambient set,
+`ProtectSystem=strict`, a private `/tmp`, no new privileges and a state
+directory only that user can read. Starting it is the only privileged step, and
+the script asks `run0` for exactly one `systemctl start`; nothing else runs as
+root. gdb is `/run/current-system/sw/bin/gdb` and nothing else — no search, no
+`~/.nix-profile` — so the module installs it alongside the compositor.
+
+The capture lands in `/var/lib/viewport-stall-capture/<user>/stalls.txt`. A
+capture that cannot attach writes the reason into that file rather than leaving
+it empty, which is what an earlier version did and what read as "no stalls
+happened".
+
+`--direct` runs the capture in the calling process instead, for a host where no
+unit is installed and `ptrace_scope` is 0; it refuses root. Either way a control
+socket outside `/run/user/<uid>` is refused — a socket in `/tmp` is one any
+local user can create — and so is a capture file that is a symlink.
 
 ## Window opacity
 
