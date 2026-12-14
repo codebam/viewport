@@ -36,6 +36,59 @@ fn lid_after_file(
     }
 }
 
+/// The `hide_after_ms` a reload applies to the live cursor-hide deadline, or
+/// `None` when the reload leaves that deadline alone.
+///
+/// Absent is the whole point, for the same patch reason as the lid above: a
+/// deadline set by a runtime `config.cursor` message must survive a reload
+/// that names some neighbouring cursor field — or no cursor field at all —
+/// instead of being reset to the file default (`None`, off) on every reload,
+/// while the carried `config.cursor` block above went on advertising the
+/// runtime value. A negative value is a refusal, not a duration: it also
+/// leaves the live deadline alone, matching the warning and the prior value
+/// the carried block keeps. Zero is a deliberate off and passes through —
+/// `Hide::set_after_ms` is what maps it to no deadline.
+///
+/// A free function because `ViewportState` cannot be built in a unit test.
+fn hide_after_reload_ms(file_ms: Option<i64>) -> Option<i64> {
+    file_ms.filter(|&v| v >= 0)
+}
+
+/// The heads a reload has to reap a per-head policy for: named by the
+/// previous block, and either still named without that policy or not named
+/// by the new block at all.
+///
+/// The absent case is not the present-but-unnamed one shortened. The reload
+/// replaces the whole map (`self.output_config = file.outputs`) before it
+/// applies the new block, so a head the new block omits is forgotten there —
+/// no later reload can see its previous entry again to reap the mirror or
+/// the VRR policy it left live, which is how a dropped head stayed mirrored
+/// or VRR-pinned for the rest of the session. Counting absence as stopped
+/// naming it reaps the head on the reload that drops it, the same way the
+/// dropped-head ICC reap below unloads a profile the new block no longer
+/// names a head for. The caller only invokes this for a non-empty new
+/// block: an absent or empty `outputs` block is a patch that names nothing,
+/// and leaves the previous entries — and their live policies — alone.
+///
+/// Sorted, so the reap order (and its log lines) does not depend on hash
+/// iteration order. A free function because `ViewportState` cannot be built
+/// in a unit test.
+fn stale_output_names(
+    previous: &std::collections::HashMap<String, crate::config::OutputConfig>,
+    next: &std::collections::HashMap<String, crate::config::OutputConfig>,
+    named: impl Fn(&crate::config::OutputConfig) -> bool,
+) -> Vec<String> {
+    let mut names: Vec<String> = previous
+        .iter()
+        .filter(|(name, prior)| {
+            named(prior) && next.get(*name).is_none_or(|following| !named(following))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
 impl ViewportState {
     /// Apply a config file over the built-in defaults.
     ///
@@ -252,11 +305,20 @@ impl ViewportState {
             self.config.bar_blur = bar_blur;
         }
         if let Some(configured) = file.layer_rules {
-            // Carried whole, so the panel reads what is in force and
-            // `config.save` writes it back.
-            self.config.layer_rules = serde_json::to_value(&configured).ok();
+            // Compiled before anything changes, so a set that does not
+            // compile leaves both the live rules and the advertised ones
+            // standing — writing `config.layer_rules` first would make the
+            // panel (and `config.save`) carry rules the compositor refused
+            // while the live set kept the old ones. The advertised value is
+            // serialised into a local first only because compiling consumes
+            // `configured`; it reaches `self.config` on the Ok arm alone,
+            // the same order the runtime `config.layer_rules` message uses.
+            // Carried whole on success, so the panel reads what is in force
+            // and `config.save` writes it back.
+            let advertised = serde_json::to_value(&configured).ok();
             match crate::layer::Rules::compile(configured) {
                 Ok(rules) => {
+                    self.config.layer_rules = advertised;
                     self.layer_rules = rules;
                     self.refresh_layer_policies();
                 }
@@ -535,30 +597,19 @@ impl ViewportState {
             }
         }
         if !file.outputs.is_empty() {
-            let stale_mirrors: Vec<String> = self
-                .output_config
-                .iter()
-                .filter(|(name, previous)| {
-                    previous.mirror.is_some()
-                        && file
-                            .outputs
-                            .get(*name)
-                            .is_some_and(|next| next.mirror.is_none())
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            let stale_vrr: Vec<String> = self
-                .output_config
-                .iter()
-                .filter(|(name, previous)| {
-                    previous.vrr.is_some()
-                        && file
-                            .outputs
-                            .get(*name)
-                            .is_some_and(|next| next.vrr.is_none())
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
+            // A head whose previous entry named a mirror (or a VRR policy)
+            // and whose new entry does not — or which the new block does not
+            // name at all — has lost that policy on this reload. The dropped
+            // head counts here rather than being left alone: the assignment
+            // below replaces the whole map, so its previous entry is gone
+            // for good and no later reload could ever reap what it left
+            // live. See `stale_output_names`.
+            let stale_mirrors = stale_output_names(&self.output_config, &file.outputs, |config| {
+                config.mirror.is_some()
+            });
+            let stale_vrr = stale_output_names(&self.output_config, &file.outputs, |config| {
+                config.vrr.is_some()
+            });
             // The stale-ICC reap beside the mirror/VRR ones: an output whose
             // profile was named before and is not named by the new file —
             // the key removed, or emptied (which the loader normalizes to
@@ -566,9 +617,10 @@ impl ViewportState {
             // stored. Without this nothing on a later reload notices: the
             // per-output pass below only loads profiles the file still
             // names, so the old calibration would stay in force forever.
-            // Outputs the new file does not mention at all are left alone,
-            // like the mirror/VRR reaps: the block replaces only the heads
-            // it names.
+            // A head still named by the new file is this pass's. A head the
+            // new file does not mention at all is not: the dropped-head reap
+            // below unloads those, as `stale_output_names` above reaps a
+            // dropped head's mirror and VRR policy.
             let stale_icc: Vec<String> = self
                 .output_config
                 .iter()
@@ -616,6 +668,19 @@ impl ViewportState {
                 self.output_vrr.remove(&name);
                 self.output_vrr_wanted.remove(&name);
                 self.output_vrr_effective.remove(&name);
+                // The backoff clock on the surface was measured under the
+                // policy this head just lost. Clearing the wanted record
+                // without it would leave the frame path skipping the new
+                // (global-default) request until that clock runs out, so
+                // the retry stamp goes with the maps — the same pairing the
+                // mode, enable and unplug paths keep.
+                if let Some(udev) = self.udev.as_mut() {
+                    for surface in udev.surfaces_mut() {
+                        if surface.output.name() == name {
+                            surface.vrr_retry_at = None;
+                        }
+                    }
+                }
                 // The head now follows the global default rather than the
                 // policy it had, and the request that used to carry that news
                 // to the shell is skipped as a no-op now that the map is
@@ -758,6 +823,15 @@ impl ViewportState {
         if let Some(vrr) = file.adaptive_sync {
             self.adaptive_sync = vrr;
             self.output_vrr_wanted.clear();
+            // Clearing every head's wanted record is a change to the state
+            // every refusal was measured under, so the backoff stamps go
+            // with it — otherwise the frame path would keep skipping the
+            // re-asked global policy until each surface's clock ran out.
+            if let Some(udev) = self.udev.as_mut() {
+                for surface in udev.surfaces_mut() {
+                    surface.vrr_retry_at = None;
+                }
+            }
             self.needs_render = true;
         }
         if let Some(mode) = file.decorations.as_deref() {
@@ -922,18 +996,24 @@ impl ViewportState {
             step: self.magnifier.step(),
             max: self.magnifier.max(),
         });
-        if self.cursor_hide.set_after_ms(file.cursor.hide_after_ms) {
-            // The deadline that hid it has just been taken away, so nothing
-            // else would ever bring it back.
-            self.needs_render = true;
-        }
         // The cursor block is a patch like every other key above: a field the
         // file leaves out keeps the live value a runtime message set, rather
         // than resetting it to the file default on every reload. The carried
         // `config.cursor` block above already preserves the prior value for
-        // invalid fields; here the live state is the source of truth for
-        // absent ones. Invalid present values keep the live value too, the
-        // same refusal the carried block made.
+        // absent and invalid fields; here the live state is the source of
+        // truth for absent ones, and invalid present values keep the live
+        // value too, the same refusal the carried block made.
+        // `hide_after_reload_ms` is that guard for the deadline: absent (or
+        // negative) leaves the live deadline alone instead of clearing it to
+        // off while the carried block went on advertising an earlier value.
+        // A named zero still reaches `set_after_ms`, which maps it to off.
+        if let Some(v) = hide_after_reload_ms(file.cursor.hide_after_ms) {
+            if self.cursor_hide.set_after_ms(Some(v)) {
+                // The deadline that hid it has just been taken away, so nothing
+                // else would ever bring it back.
+                self.needs_render = true;
+            }
+        }
         if let Some(on) = file.cursor.hide_on_key_press {
             if self.cursor_hide.set_on_key_press(on) {
                 // Same again: turning the key-press rule off while the image is
@@ -1888,11 +1968,12 @@ mod icc_reload_tests {
 
     #[test]
     fn a_head_the_new_file_does_not_mention_is_left_alone() {
-        // Like the mirror/VRR reaps: the outputs block replaces only the
-        // heads it names. A previous profile on a head the new file omits
-        // entirely is not reaped by this pass — `apply_output_config`'s
-        // no-profile arm is what withdraws it when that head is next
-        // applied.
+        // Not this pass's: it reaps only a head still named by the new file
+        // that stopped naming its `icc` key. A head the new block omits
+        // entirely has its profile withdrawn by the dropped-head reap beside
+        // the mirror/VRR ones (`unload_output_icc`), which is what the
+        // replace-the-whole-map assignment below would otherwise leave
+        // installed with no entry left to notice it.
         let mut previous = std::collections::HashMap::new();
         previous.insert("DP-1".to_owned(), config_with(Some("/p/dp.icc")));
         let next = std::collections::HashMap::new();
@@ -1941,6 +2022,170 @@ mod icc_reload_tests {
                 .contains("self.clear_output_icc(&name);"),
             "the reap must withdraw the stored calibration and cube before \
              the new block replaces the old one"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reload_patch_tests {
+    use super::{hide_after_reload_ms, stale_output_names};
+
+    /// The deadline a reload applies is the file's, guarded: absent leaves
+    /// the live (runtime-set) deadline alone, a negative is refused the same
+    /// way, and a named value — zero included, as the deliberate off —
+    /// passes through. Passing the file value straight to `set_after_ms`
+    /// cleared a runtime deadline to off on every reload that omitted the
+    /// key, while the carried `config.cursor` block advertised the old one.
+    #[test]
+    fn a_reload_without_hide_after_ms_leaves_the_live_deadline_alone() {
+        assert_eq!(hide_after_reload_ms(None), None);
+        assert_eq!(hide_after_reload_ms(Some(-1)), None);
+        assert_eq!(hide_after_reload_ms(Some(0)), Some(0));
+        assert_eq!(hide_after_reload_ms(Some(2000)), Some(2000));
+
+        // And the reload path goes through the guard, not around it: the
+        // unconditional call is the bug, so it must not come back.
+        let source = include_str!("config_apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            source.contains("hide_after_reload_ms(file.cursor.hide_after_ms)"),
+            "the live deadline is set through the reload guard"
+        );
+        assert!(
+            !source.contains("set_after_ms(file.cursor.hide_after_ms)"),
+            "an absent or negative hide_after_ms must not clear the live deadline"
+        );
+    }
+
+    fn output_with(mirror: Option<&str>, vrr: bool) -> crate::config::OutputConfig {
+        crate::config::OutputConfig {
+            mirror: mirror.map(str::to_owned),
+            vrr: vrr.then_some(viewport_ipc::event::VrrMode::Always),
+            ..Default::default()
+        }
+    }
+
+    /// Which heads a reload reaps a per-head policy for: previously named,
+    /// now unnamed — including a head the new block does not name at all.
+    /// The dropped head is the regression: the reload replaces the whole
+    /// map, so leaving it out of the reap meant its mirror/VRR policy was
+    /// never withdrawn and no later reload could see the entry again.
+    #[test]
+    fn a_head_dropped_from_the_outputs_block_loses_its_mirror_and_vrr_policy() {
+        let mut previous = std::collections::HashMap::new();
+        previous.insert("DP-1".to_owned(), output_with(Some("eDP-1"), true));
+        previous.insert("HDMI-A-1".to_owned(), output_with(Some("eDP-1"), true));
+        previous.insert("eDP-1".to_owned(), output_with(None, true));
+        previous.insert("DP-2".to_owned(), output_with(None, false));
+
+        let mut next = std::collections::HashMap::new();
+        // DP-1: still named, both policies gone.
+        next.insert("DP-1".to_owned(), output_with(None, false));
+        // HDMI-A-1: dropped from the block entirely.
+        // eDP-1: still named, mirror still none, VRR still named.
+        next.insert("eDP-1".to_owned(), output_with(None, true));
+        // DP-2: still named, nothing named before or now.
+        next.insert("DP-2".to_owned(), output_with(None, false));
+
+        assert_eq!(
+            stale_output_names(&previous, &next, |config| config.mirror.is_some()),
+            vec!["DP-1", "HDMI-A-1"]
+        );
+        assert_eq!(
+            stale_output_names(&previous, &next, |config| config.vrr.is_some()),
+            vec!["DP-1", "HDMI-A-1"]
+        );
+    }
+
+    /// A refused `layer_rules` set must not overwrite the advertised
+    /// `config.layer_rules`: the panel and `config.save` read that field, so
+    /// writing it before `Rules::compile` validated the set advertised (and
+    /// persisted on save) rules the live set had refused, while
+    /// `self.layer_rules` kept the old ones. Pinned on the source, whole-line
+    /// comments stripped: prose quoting the code must not satisfy it.
+    #[test]
+    fn invalid_layer_rules_do_not_overwrite_the_advertised_set() {
+        let source = include_str!("config_apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = strip(source);
+
+        let start = body
+            .find("if let Some(configured) = file.layer_rules")
+            .expect("the layer_rules reload block");
+        let block = &body[start..];
+        let refused = block
+            .find("Err(error) =>")
+            .expect("the compile refusal arm");
+        let accepted = &block[..refused];
+        assert!(
+            accepted.contains("Ok(rules) =>")
+                && accepted.contains("self.config.layer_rules = advertised;"),
+            "the advertised set is written only on the compile Ok arm"
+        );
+        assert!(
+            accepted.find("crate::layer::Rules::compile(configured)")
+                < accepted.find("self.config.layer_rules = advertised;"),
+            "compiling comes before advertising, so a refused set changes neither"
+        );
+        let after_refused = &block[refused..];
+        let end = after_refused
+            .find("if file.rules.is_some()")
+            .expect("the end of the layer_rules block");
+        assert!(
+            !after_refused[..end].contains("self.config.layer_rules"),
+            "the refusal arm keeps the current advertised set"
+        );
+    }
+
+    /// Every VRR reload path in `apply_config` drops a head's applied-request
+    /// record (`output_vrr_wanted`), and each has to clear that surface's
+    /// refusal backoff beside it: the frame path reads the remaining stamp
+    /// as "measured under the current state" and would skip the re-asked
+    /// policy until it ran out. Pinned on the source, comments stripped.
+    #[test]
+    fn vrr_reload_paths_clear_the_refusal_backoff_beside_the_wanted_record() {
+        let source = include_str!("config_apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = strip(source);
+
+        let stale = body
+            .find("for name in stale_vrr")
+            .expect("the stale-VRR reap");
+        let stale_block = &body[stale..];
+        let stale_end = stale_block
+            .find("let dropped_icc")
+            .expect("the end of the stale-VRR reap");
+        let stale_block = &stale_block[..stale_end];
+        assert!(
+            stale_block.contains("self.output_vrr_wanted.remove(&name);")
+                && stale_block.contains("surface.vrr_retry_at = None;"),
+            "losing a head's VRR policy clears its refusal backoff with the maps"
+        );
+
+        let global = body
+            .find("if let Some(vrr) = file.adaptive_sync")
+            .expect("the global adaptive-sync reload");
+        let global_block = &body[global..];
+        let global_end = global_block
+            .find("if let Some(mode) = file.decorations.as_deref()")
+            .expect("the end of the global adaptive-sync reload");
+        let global_block = &global_block[..global_end];
+        assert!(
+            global_block.contains("self.output_vrr_wanted.clear();")
+                && global_block.contains("surface.vrr_retry_at = None;"),
+            "clearing every wanted record clears every surface's backoff with it"
         );
     }
 }
