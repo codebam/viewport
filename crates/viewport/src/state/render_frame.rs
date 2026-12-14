@@ -412,18 +412,25 @@ impl ViewportState {
             self.fades.prune_dim(|id| dim.contains_key(&id));
         }
 
-        let mut popups: std::collections::HashMap<u32, f32> = Default::default();
+        let mut popups: std::collections::HashMap<ObjectId, f32> = Default::default();
         let mut popups_in_flight = false;
         if self.fades.popups_active(motion) {
             // The live set is every view's popups: the fade map is global
             // state, advanced once here rather than against one output.
-            let mut live_popups: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            //
+            // Keyed by the surface's `ObjectId`, not its `protocol_id()`:
+            // every client numbers its objects from 1, so two clients' popups
+            // routinely share a numeric id and one would overwrite the
+            // other's fade. `ObjectId` carries the client and the object's
+            // serial, so it is unique across the desk.
+            let mut live_popups: std::collections::HashSet<ObjectId> =
+                std::collections::HashSet::new();
             for view in self.views.iter() {
                 let Some(surface) = view.window.wl_surface() else {
                     continue;
                 };
                 for (popup, _) in PopupManager::popups_for_surface(&surface) {
-                    live_popups.insert(popup.wl_surface().id().protocol_id());
+                    live_popups.insert(popup.wl_surface().id());
                 }
             }
             for view in self.views.iter() {
@@ -431,8 +438,8 @@ impl ViewportState {
                     continue;
                 };
                 for (popup, _) in PopupManager::popups_for_surface(&surface) {
-                    let id = popup.wl_surface().id().protocol_id();
-                    let (alpha, animating) = self.fades.popup_fade_alpha(id, motion);
+                    let id = popup.wl_surface().id();
+                    let (alpha, animating) = self.fades.popup_fade_alpha(id.clone(), motion);
                     if animating {
                         popups_in_flight = true;
                         for output in self.space.outputs_for_element(&view.window) {
@@ -444,7 +451,7 @@ impl ViewportState {
                     }
                 }
             }
-            self.fades.prune_popups(|id| live_popups.contains(&id));
+            self.fades.prune_popups(|id| live_popups.contains(id));
         }
 
         // Ghosts still fading (or closes still awaiting a snapshot) keep
