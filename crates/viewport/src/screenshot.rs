@@ -1668,11 +1668,12 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// An error the compositor reports reads as a failure on the wire.
-    /// This is `portal_response`'s mapping, pinned so that a change to
-    /// either outcome is deliberate rather than accidental: a named reason
-    /// is not a user cancellation (there is no picker to cancel through),
-    /// so it carries `RESPONSE_FAILED`, the same as the sibling
+    /// An error the compositor reports reads as a failure on the wire, not as
+    /// a cancellation: there is no picker behind this method for the user to
+    /// say no to, so the reason must not reach the application disguised as a
+    /// refusal. This is `portal_response`'s mapping, pinned so that a change
+    /// to either outcome is deliberate rather than accidental — a named reason
+    /// carries `RESPONSE_FAILED`, the same as the sibling
     /// `a_failed_capture_reports_failed_and_not_cancelled` pins.
     #[test]
     fn a_capture_the_compositor_could_not_take_is_a_failure() {
