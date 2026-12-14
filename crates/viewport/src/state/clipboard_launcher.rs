@@ -53,6 +53,13 @@ impl ViewportState {
     /// like `capture_clipboard`, so the X side has finished taking the
     /// selection before it is asked for its data.
     pub fn capture_x11_clipboard(&mut self, mime: String) {
+        // Nothing is read for a history that is off. The claim itself still
+        // stands — the X client owns the selection and a Wayland paste reads
+        // through it — but there is no reason to fetch the bytes into memory
+        // nobody asked to keep.
+        if !self.clipboard.enabled() {
+            return;
+        }
         let (read, write) = match smithay::reexports::rustix::pipe::pipe() {
             Ok(pair) => pair,
             Err(e) => {
@@ -61,6 +68,16 @@ impl ViewportState {
             }
         };
         self.loop_handle.insert_idle(move |state| {
+            // Asked again on the turn the read would run: the idle was posted
+            // in the frame the copy arrived, and the history can be turned off
+            // or the session locked before it gets here. A read then would put
+            // the text in memory behind a lock screen, or after the person
+            // emptied the history — and `send_selection` takes the one-shot X
+            // selection as it reads, so the next paste of it would find
+            // nothing there.
+            if state.locked || !state.clipboard.enabled() {
+                return;
+            }
             let Some(xwm) = state.xwm.as_mut() else {
                 return;
             };
