@@ -141,8 +141,10 @@ const MAX_ENTRIES: usize = 256;
 /// `candidate` joined under `base`, refusing anything that is not a plain
 /// relative path staying inside `base`: no absolute prefix, no `..`, no
 /// root/prefix component. Interior `.` components are harmless and kept.
-/// This is the textual check; symlink escapes are refused where the bytes
-/// are read (`read_image`), because there the resolved target is known.
+/// This is the textual check; the resolved-target check is [`canonical`]
+/// compared against the canonical base, done by the callers that read
+/// (`Theme::load` for the cursors directory, `read_image` for an image),
+/// because only there is the resolved path known.
 fn contained_under(base: &Path, candidate: &Path) -> Option<PathBuf> {
     if candidate.is_absolute() {
         return None;
@@ -156,9 +158,9 @@ fn contained_under(base: &Path, candidate: &Path) -> Option<PathBuf> {
     Some(base.join(candidate))
 }
 
-/// The canonical form of `path`, when it exists and canonicalizes. Tests and
-/// production reads compare canonical paths so a symlinked component in
-/// either `base` or `candidate` cannot smuggle the read outside.
+/// The canonical form of `path`, when it exists and canonicalizes. Reads
+/// compare canonical paths so a symlinked component in either `base` or
+/// `candidate` cannot smuggle the read outside.
 fn canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
@@ -182,7 +184,18 @@ impl Theme {
         // its shapes read from outside the theme directory. Refuse any
         // value that is not a plain relative path inside the root.
         let cursors = contained_under(root, Path::new(cursors))?;
-        let entries = std::fs::read_dir(&cursors).ok()?;
+        // That check is textual, so a `cursors_directory` that is itself a
+        // symlink — or sits under one — still resolves the shape reads
+        // wherever it points. Compare resolved paths, the same containment
+        // `read_image` applies to an image: a directory that canonicalizes
+        // outside the theme root is refused, one that canonicalizes inside
+        // it (a theme that links its own directory) is not.
+        let resolved_root = canonical(root)?;
+        let resolved_cursors = canonical(&cursors)?;
+        if !resolved_cursors.starts_with(&resolved_root) {
+            return None;
+        }
+        let entries = std::fs::read_dir(&resolved_cursors).ok()?;
 
         let mut shapes = Vec::new();
         for entry in entries.flatten() {
@@ -651,11 +664,37 @@ fn read_image(source: &Source, file: &str) -> Option<Vec<u8>> {
             if !target.starts_with(&base) {
                 return None;
             }
-            let metadata = std::fs::metadata(&target).ok()?;
-            if metadata.len() > MAX_IMAGE_BYTES {
+            // Read through one opened descriptor rather than stat-then-read.
+            // A stat says what the file claimed to be when it was asked; a
+            // path that is swapped for a symlink, a FIFO or a larger file
+            // between that question and `fs::read` is still read on the
+            // answer. `O_NOFOLLOW` refuses a final symlink planted after the
+            // checks above, `O_NONBLOCK` makes a FIFO swapped in for the
+            // image return from `open` instead of blocking the compositor
+            // forever, and the fstat below says what was actually opened.
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = options.open(&target).ok()?;
+            if !file.metadata().ok()?.is_file() {
                 return None;
             }
-            std::fs::read(&target).ok()
+            // The cap is enforced while reading, as the archive branch does:
+            // one byte past it is how a refusal is told from an
+            // exactly-full read.
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(MAX_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                return None;
+            }
+            Some(bytes)
         }
         Source::Archive(path) => {
             let mut archive = open_archive(path)?;
@@ -1322,6 +1361,119 @@ mod tests {
         assert!(
             theme.shape("arrow", 24).is_none(),
             "images of a symlinked shape directory must not be read"
+        );
+    }
+
+    /// `cursors_directory` is checked as text, which says nothing about where
+    /// a symlink resolves. A manifest naming a symlink to a directory outside
+    /// the theme used to pass the lexical check and read shapes from there;
+    /// the resolved directory must be inside the resolved theme root.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursors_directory_symlinked_outside_the_theme_is_refused() {
+        let scratch = Scratch::new("symlink-cursors");
+        let outside = scratch.path().join("outside");
+        unpacked_shape(
+            &outside,
+            "arrow",
+            "define_size = 24, a.png\n",
+            &[("a.png", small_png())],
+        );
+        let root = scratch.path().join("T");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("manifest.hl"),
+            "name = Edge\ncursors_directory = linked\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        assert!(
+            Theme::load(&root).is_none(),
+            "a cursors_directory resolving outside the theme must not be read"
+        );
+    }
+
+    /// The resolved check must not be broader than the escape it refuses: a
+    /// theme that links its own cursors directory (both inside the theme
+    /// root) is a theme, and still reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursors_directory_symlinked_inside_the_theme_is_read() {
+        let scratch = Scratch::new("symlink-cursors-inside");
+        let root = scratch.path().join("T");
+        let real = root.join("real-cursors");
+        unpacked_shape(
+            &real,
+            "arrow",
+            "define_size = 24, a.png\n",
+            &[("a.png", small_png())],
+        );
+        std::fs::write(
+            root.join("manifest.hl"),
+            "name = Edge\ncursors_directory = linked\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, root.join("linked")).unwrap();
+        let theme = Theme::load(&root).expect("a theme that links its own cursors directory");
+        let loaded = theme.shape("arrow", 24).expect("arrow through the link");
+        assert_eq!((loaded.width, loaded.height), (24, 24));
+    }
+
+    /// An image path that is not a regular file must be refused. A FIFO has
+    /// no bytes to stat — `metadata().len()` is 0, under every cap — and
+    /// `fs::read` on one blocks until a writer appears, which is the
+    /// compositor hanging on a theme's say-so. The read opens the file once
+    /// with `O_NONBLOCK`, checks what was opened, and refuses.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_is_not_a_regular_file_is_refused() {
+        let scratch = Scratch::new("fifo-img");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(&cursors, "arrow", "define_size = 24, a.png\n", &[]);
+        let fifo = cursors.join("arrow/a.png");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated C string naming a path inside
+        // the scratch directory; `mkfifo` has no other precondition.
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "test fifo must be created");
+        let theme = Theme::load(&root).expect("shape metadata loads");
+        assert!(
+            theme.shape("arrow", 24).is_none(),
+            "a FIFO named as an image must be refused, not opened for reading"
+        );
+    }
+
+    /// The image cap is enforced on the bytes actually read: a file past it
+    /// is refused, and one exactly at it is not refused by the length. (A
+    /// sparse file makes the oversize case cost no disk.)
+    #[test]
+    fn an_image_past_the_byte_cap_is_refused() {
+        let scratch = Scratch::new("big-img");
+        let root = scratch.path().join("T");
+        let cursors = write_manifest(&root, "hyprcursors", "");
+        unpacked_shape(&cursors, "big", "define_size = 24, a.png\n", &[]);
+        let image = cursors.join("big/a.png");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        let theme = Theme::load(&root).expect("shape metadata loads");
+        assert!(
+            theme.shape("big", 24).is_none(),
+            "an image one byte past the cap must be refused"
+        );
+        // At the cap the length is not the refusal: the bytes are not a PNG,
+        // so the decode fails, but the read itself returns them.
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES)
+            .unwrap();
+        assert_eq!(
+            read_image(&Source::Directory(cursors.join("big")), "a.png")
+                .map(|bytes| bytes.len() as u64),
+            Some(MAX_IMAGE_BYTES),
+            "a file of exactly the cap loads"
         );
     }
 
