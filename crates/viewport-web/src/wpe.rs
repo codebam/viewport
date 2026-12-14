@@ -203,8 +203,13 @@ struct SinkUser {
 /// A WPE display, subclassed in C, driving one web view.
 pub struct Display {
     inner: *mut ShimDisplay,
-    // Kept alive for as long as the display can call into it.
-    _user: Box<SinkUser>,
+    /// The callback state handed to the shim as `ShimCallbacks::user`.
+    ///
+    /// Owned through a raw pointer rather than a `Box`: the shim stores this
+    /// address for the life of the display and calls through it from C, so a
+    /// Rust `Box` would alias a pointer whose allocation it could move or
+    /// uniquely borrow. It is reclaimed in [`Drop`].
+    user: *mut SinkUser,
 }
 
 impl Display {
@@ -240,11 +245,15 @@ impl Display {
         // one thin pointer that survives being cast through `void *`, and the
         // generation rides along where the callback can stamp it on the tokens
         // it mints.
-        let mut user_data = Box::new(SinkUser {
+        //
+        // `Box::into_raw` hands the allocation to the shim: it stores this
+        // pointer and calls through it for as long as the display lives, so
+        // keeping a `Box` here would alias it. `Drop` reconstructs the `Box`
+        // to free it.
+        let user = Box::into_raw(Box::new(SinkUser {
             sink: Box::new(sink),
             generation: FrameGeneration::default(),
-        });
-        let user = &mut *user_data as *mut SinkUser as *mut c_void;
+        }));
 
         let config = ShimDisplayConfig {
             primary_node: primary.as_ptr(),
@@ -254,7 +263,7 @@ impl Display {
             n_formats: codes.len() as u32,
         };
         let callbacks = ShimCallbacks {
-            user,
+            user: user.cast(),
             render_frame: Some(render_frame),
         };
 
@@ -264,6 +273,9 @@ impl Display {
         let inner = unsafe { viewport_shim_display_new(&config, &callbacks, &mut error) };
 
         if inner.is_null() {
+            // SAFETY: the shim returned no display, so it never stored `user`;
+            // the allocation from `Box::into_raw` is ours to free.
+            unsafe { drop(Box::from_raw(user)) };
             let message = if error.is_null() {
                 "the display could not be created".to_owned()
             } else {
@@ -278,10 +290,7 @@ impl Display {
             return Err(anyhow!(message));
         }
 
-        Ok(Self {
-            inner,
-            _user: user_data,
-        })
+        Ok(Self { inner, user })
     }
 
     /// A handle to the generation its frame tokens are stamped with.
@@ -290,7 +299,10 @@ impl Display {
     /// web process dies, and the command loop drops frame commands whose token
     /// was minted before then. See [`FrameGeneration`].
     pub fn generation(&self) -> FrameGeneration {
-        self._user.generation.clone()
+        // SAFETY: `user` is owned by this display and non-null for its whole
+        // life; the shim only dereferences it on the same thread inside
+        // `render_frame`, never concurrently with this call.
+        unsafe { (*self.user).generation.clone() }
     }
 
     /// The `WPEDisplay` pointer, for handing to `webkit_web_view_new`.
@@ -386,8 +398,13 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
-        // SAFETY: called once, and nothing uses `inner` afterwards.
-        unsafe { viewport_shim_display_free(self.inner) };
+        // SAFETY: called once, and nothing uses `inner` or `user` afterwards.
+        // The display is released first so no callback can run against the
+        // sink while it is being freed.
+        unsafe {
+            viewport_shim_display_free(self.inner);
+            drop(Box::from_raw(self.user));
+        }
     }
 }
 
@@ -395,6 +412,53 @@ impl std::fmt::Debug for Display {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Display").finish_non_exhaustive()
     }
+}
+
+/// Duplicate a frame's plane fds out of the callback's borrowed `ShimFrame`.
+///
+/// Returns `None` for a frame that cannot be admitted: no planes, more planes
+/// than [`ShimFrame`] carries, a negative fd — which is not a valid
+/// `BorrowedFd` and would be immediate UB in `borrow_raw` — or a duplicate
+/// that failed. The fds are borrowed for the duration of the callback, so
+/// anything kept has to be duplicated.
+///
+/// # Safety
+///
+/// Every non-negative fd in `raw` must be valid for the duration of the C
+/// callback this runs in.
+unsafe fn duplicate_planes(raw: &ShimFrame) -> Option<Vec<Plane>> {
+    let n_planes = raw.n_planes as usize;
+    if n_planes == 0 || n_planes > raw.fds.len() {
+        tracing::error!(
+            "a frame arrived with {n_planes} planes (expected 1..={}); dropping the frame",
+            raw.fds.len()
+        );
+        return None;
+    }
+
+    let mut planes = Vec::with_capacity(n_planes);
+    for i in 0..n_planes {
+        let fd = raw.fds[i];
+        if fd < 0 {
+            tracing::error!("plane {i} of a frame has no fd ({fd}); dropping the frame");
+            return None;
+        }
+        // SAFETY: `fd` is non-negative and valid for the callback's duration;
+        // the clone is what outlives it.
+        let borrowed = std::os::fd::BorrowedFd::borrow_raw(fd);
+        match borrowed.try_clone_to_owned() {
+            Ok(fd) => planes.push(Plane {
+                fd,
+                offset: raw.offsets[i],
+                stride: raw.strides[i],
+            }),
+            Err(error) => {
+                tracing::error!("could not duplicate plane {i}'s fd: {error}; dropping the frame");
+                return None;
+            }
+        }
+    }
+    Some(planes)
 }
 
 /// The C callback. Everything unsafe about the boundary is confined here.
@@ -405,26 +469,16 @@ unsafe extern "C" fn render_frame(user: *mut c_void, frame: *const ShimFrame) ->
 
     // A panic must not cross back into C, where unwinding is undefined.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let user = &mut *(user as *mut SinkUser);
+        // The shim owns this allocation; use it through the raw pointer rather
+        // than materialising a `&mut` to the whole `SinkUser`.
+        let user = user.cast::<SinkUser>();
         let raw = &*frame;
 
-        let planes: Vec<Plane> = (0..raw.n_planes.min(4) as usize)
-            .filter_map(|i| {
-                // The fds are borrowed for the duration of the callback, so
-                // anything kept has to be duplicated.
-                let borrowed = std::os::fd::BorrowedFd::borrow_raw(raw.fds[i]);
-                borrowed.try_clone_to_owned().ok().map(|fd| Plane {
-                    fd,
-                    offset: raw.offsets[i],
-                    stride: raw.strides[i],
-                })
-            })
-            .collect();
-
-        if planes.len() != raw.n_planes.min(4) as usize {
-            tracing::error!("could not duplicate every plane fd; dropping the frame");
+        // SAFETY: `raw` is the `ShimFrame` the shim filled in for this
+        // callback, and its fds are valid only for this call.
+        let Some(planes) = duplicate_planes(raw) else {
             return false;
-        }
+        };
 
         let fence = if raw.fence_fd >= 0 {
             // Borrowed for the callback's duration, like the plane fds; the
@@ -445,7 +499,7 @@ unsafe extern "C" fn render_frame(user: *mut c_void, frame: *const ShimFrame) ->
             None
         };
 
-        user.sink.frame(
+        (*user).sink.frame(
             Frame {
                 planes,
                 format: raw.format,
@@ -459,7 +513,7 @@ unsafe extern "C" fn render_frame(user: *mut c_void, frame: *const ShimFrame) ->
                 // Stamped here, at minting: the buffer belongs to the web
                 // process running now, and the token has to say so for a later
                 // crash to be able to retire it. See `FrameGeneration`.
-                generation: user.generation.current(),
+                generation: (*user).generation.current(),
             },
         )
     }));
@@ -498,6 +552,73 @@ mod tests {
         same.bump();
         assert_ne!(generation.current(), minted);
         assert_eq!(generation.current(), same.current());
+    }
+
+    fn empty_shim_frame() -> ShimFrame {
+        ShimFrame {
+            width: 1,
+            height: 1,
+            format: 0,
+            modifier: 0,
+            n_planes: 0,
+            fds: [-1; 4],
+            offsets: [0; 4],
+            strides: [0; 4],
+            fence_fd: -1,
+            token: std::ptr::null_mut(),
+        }
+    }
+
+    /// A frame with no planes is not a frame: admitting it would hand the
+    /// compositor a buffer with nothing to sample.
+    #[test]
+    fn render_frame_refuses_a_frame_with_no_planes() {
+        let raw = empty_shim_frame();
+        // SAFETY: `empty_shim_frame` has no fds; `duplicate_planes` rejects
+        // the zero-plane frame before touching any of them.
+        assert!(unsafe { duplicate_planes(&raw) }.is_none());
+    }
+
+    /// A negative plane fd is not a borrowed fd — `BorrowedFd::borrow_raw` is
+    /// UB on it (and asserts in debug builds) — so the frame is refused before
+    /// it is constructed.
+    #[test]
+    fn render_frame_refuses_a_negative_plane_fd() {
+        let mut raw = empty_shim_frame();
+        raw.n_planes = 1;
+        // fds stays [-1; 4]: `wpe_buffer_dma_buf_get_fd` can hand back -1.
+        // SAFETY: `duplicate_planes` checks `fd >= 0` before calling
+        // `borrow_raw`.
+        assert!(unsafe { duplicate_planes(&raw) }.is_none());
+    }
+
+    /// More planes than `ShimFrame` has slots for cannot be represented; the
+    /// frame is refused rather than silently truncated to four.
+    #[test]
+    fn render_frame_refuses_more_planes_than_it_can_carry() {
+        let mut raw = empty_shim_frame();
+        raw.n_planes = 5;
+        // SAFETY: the count check runs before indexing `fds`.
+        assert!(unsafe { duplicate_planes(&raw) }.is_none());
+    }
+
+    /// A frame with a real descriptor gets it duplicated, with its plane
+    /// metadata intact.
+    #[test]
+    fn render_frame_duplicates_every_plane_fd() {
+        use std::os::fd::AsRawFd as _;
+
+        let file = std::fs::File::open("/dev/null").expect("a descriptor to duplicate");
+        let mut raw = empty_shim_frame();
+        raw.n_planes = 1;
+        raw.fds[0] = file.as_raw_fd();
+        raw.offsets[0] = 16;
+        raw.strides[0] = 64;
+        // SAFETY: `file` keeps the descriptor valid for the call.
+        let planes = unsafe { duplicate_planes(&raw) }.expect("one plane");
+        assert_eq!(planes.len(), 1);
+        assert_eq!(planes[0].offset, 16);
+        assert_eq!(planes[0].stride, 64);
     }
 
     /// Constructing a token for an acknowledgement keeps its pointer and the

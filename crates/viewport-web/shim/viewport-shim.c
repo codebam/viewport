@@ -97,7 +97,7 @@ static gboolean viewport_shim_view_render_buffer(WPEView *view,
 		.token = buffer,
 	};
 
-	if (frame.n_planes > 4) {
+	if (frame.n_planes == 0 || frame.n_planes > 4) {
 		g_set_error(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED,
 			"a buffer with %u planes, which cannot be represented",
 			frame.n_planes);
@@ -105,7 +105,13 @@ static gboolean viewport_shim_view_render_buffer(WPEView *view,
 	}
 
 	for (uint32_t i = 0; i < frame.n_planes; i++) {
-		frame.fds[i] = wpe_buffer_dma_buf_get_fd(dmabuf, i);
+		int fd = wpe_buffer_dma_buf_get_fd(dmabuf, i);
+		if (fd < 0) {
+			g_set_error(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED,
+				"dma-buf plane %u has no fd", i);
+			return FALSE;
+		}
+		frame.fds[i] = fd;
 		frame.offsets[i] = wpe_buffer_dma_buf_get_offset(dmabuf, i);
 		frame.strides[i] = wpe_buffer_dma_buf_get_stride(dmabuf, i);
 	}
@@ -151,7 +157,11 @@ struct _ViewportShimDisplay_ {
 	WPEBufferFormats *formats;
 	ViewportShimCallbacks callbacks;
 	/* The view this display minted. WPE offers no way to ask a buffer which
-	 * view produced it, and acknowledging a frame needs one. */
+	 * view produced it, and acknowledging a frame needs one. Borrowed, and
+	 * registered as a weak pointer: WebKit owns the view and may destroy it
+	 * when its WebView is dropped, which can happen before this display is
+	 * finalised. The weak pointer clears `view` when that happens so later
+	 * calls are no-ops instead of dereferencing freed memory. */
 	WPEView *view;
 };
 
@@ -177,9 +187,16 @@ static WPEView *viewport_shim_display_create_view(WPEDisplay *display)
 	ViewportShimView *view = g_object_new(VIEWPORT_TYPE_SHIM_VIEW,
 		"display", display, NULL);
 	view->callbacks = self->callbacks;
-	/* Borrowed: the view is owned by WPE, and outlives nothing this cares
-	 * about. Only the most recent one is kept — the shell is a single view. */
+	/* Borrowed: the view is owned by WPE, and tracked weakly so a view
+	 * finalised before this display clears the pointer instead of leaving a
+	 * dangling handle behind. Only the most recent one is kept — the shell
+	 * is a single view. */
+	if (self->view != NULL) {
+		g_object_remove_weak_pointer(G_OBJECT(self->view),
+			(gpointer *)&self->view);
+	}
 	self->view = WPE_VIEW(view);
+	g_object_add_weak_pointer(G_OBJECT(view), (gpointer *)&self->view);
 	return WPE_VIEW(view);
 }
 
@@ -208,6 +225,14 @@ static WPEBufferFormats *viewport_shim_display_get_preferred_buffer_formats(
 static void viewport_shim_display_dispose(GObject *object)
 {
 	ViewportShimDisplay_ *self = VIEWPORT_SHIM_DISPLAY(object);
+	/* Drop our weak-pointer registration before this struct goes away: if
+	 * the view outlives the display, its finalise would otherwise write
+	 * NULL through a pointer into freed memory. */
+	if (self->view != NULL) {
+		g_object_remove_weak_pointer(G_OBJECT(self->view),
+			(gpointer *)&self->view);
+		self->view = NULL;
+	}
 	g_clear_object(&self->formats);
 	g_clear_pointer(&self->drm_device, wpe_drm_device_unref);
 	G_OBJECT_CLASS(viewport_shim_display_parent_class)->dispose(object);
@@ -257,6 +282,18 @@ ViewportShimDisplay *viewport_shim_display_new(
 		NULL);
 	display->drm_device = wpe_drm_device_new(config->primary_node,
 		config->render_node);
+	if (display->drm_device == NULL) {
+		/* A GLib assertion inside wpe_drm_device_new is only a warning: for
+		 * an unusable node the call hands back NULL. Passing that on to
+		 * wpe_buffer_formats_builder_new would fail later with a reason
+		 * that looks nothing like this one. */
+		if (error_out != NULL) {
+			*error_out = g_strdup(
+				"could not open the DRM device for the display");
+		}
+		g_object_unref(display);
+		return NULL;
+	}
 	if (callbacks != NULL) {
 		display->callbacks = *callbacks;
 	}
