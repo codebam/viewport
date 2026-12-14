@@ -315,6 +315,17 @@ pub struct Frame {
     /// a capture must not start the desktop's animation. Only a backend that
     /// actually hands the frame to a display arms this.
     pub cursor_deadline: Option<std::time::Duration>,
+    /// Whether this frame shows a ghost or `fadeDim`/`fadePopups` ease still
+    /// in flight — a close fade mid-flight, a queued close not yet
+    /// photographed, or a dim/popup fade not yet settled.
+    ///
+    /// Carried the way `cursor_deadline` is: resolved where the fades are
+    /// sampled, applied only by a backend that actually hands the frame to a
+    /// display, so a screencopy building the same frame cannot start the
+    /// desktop's fade pacing. `true` asks that backend for one more frame in
+    /// a refresh period; it is the whole of the contract, and the timer it
+    /// arms stops itself the first frame nothing is in flight.
+    pub fade_in_flight: bool,
     /// The magnified region, when the magnifier is on and the pointer is on
     /// this output. See [`crate::magnify`] — the short version is that this
     /// changes what is drawn and changes nothing about where the pointer is.

@@ -134,6 +134,34 @@ impl FadeTracker {
     pub(crate) fn prune_popups(&mut self, mut is_live_popup: impl FnMut(u32) -> bool) {
         self.popup_fades.retain(|id, _| is_live_popup(*id));
     }
+
+    /// Whether a `fadeDim` or `fadePopups` fade is still in flight — mid-ease,
+    /// not merely present in the map.
+    ///
+    /// A settled popup keeps its entry for the life of the popup (see
+    /// `popup_fade_alpha`), and a dim entry is gone the moment it settles, so
+    /// presence is not progress: a settled popup must not keep the pacing
+    /// timer re-armed forever, and an unsettled one must not be missed because
+    /// its map entry looks settled at a glance. This is the one question the
+    /// fade pacing timer asks, answered against the same durations the
+    /// sampling above resolves.
+    pub(crate) fn any_in_flight(&self, motion: Option<&Motion>, now: Instant) -> bool {
+        let (dim_duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_dim.as_ref()));
+        if !dim_duration.is_zero()
+            && self
+                .dim_anims
+                .values()
+                .any(|fade| now.duration_since(fade.start) < dim_duration)
+        {
+            return true;
+        }
+        let (popup_duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
+        !popup_duration.is_zero()
+            && self
+                .popup_fades
+                .values()
+                .any(|start| now.duration_since(*start) < popup_duration)
+    }
 }
 
 #[cfg(test)]
@@ -487,5 +515,71 @@ mod tests {
             assert!((up.value(start, Duration::ZERO, curve) - 1.0).abs() < 1e-5);
             assert!((down.value(start, Duration::ZERO, curve) - 0.4).abs() < 1e-5);
         }
+    }
+
+    /// `any_in_flight` is the pacing timer's question, and its answer must
+    /// track the sampling, not the map's occupancy: a settled popup keeps its
+    /// entry for as long as it lives, so presence would pace a still desk for
+    /// ever, while a dim fade that has run out is gone from the map and a
+    /// live one is still in flight. Motion off is a zero duration, which is
+    /// the snap, so nothing is ever in flight under it.
+    #[test]
+    fn any_in_flight_tracks_the_ease_and_not_the_map() {
+        let motion = Motion {
+            enabled: Some(true),
+            fade_dim: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(150.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            fade_popups: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(150.0),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut tracker = FadeTracker::default();
+        assert!(
+            !tracker.any_in_flight(Some(&motion), now),
+            "an empty tracker"
+        );
+
+        // A dim fade mid-flight, and one already past its duration.
+        tracker.dim_anims.insert(
+            1,
+            Fade {
+                from: 1.0,
+                to: 0.5,
+                start: now,
+            },
+        );
+        assert!(tracker.any_in_flight(Some(&motion), now), "a live dim ease");
+        assert!(
+            !tracker.any_in_flight(Some(&motion), now + Duration::from_secs(1)),
+            "past its duration the ease has settled"
+        );
+        tracker.dim_anims.clear();
+
+        // A popup arrival mid-fade, and the same entry settled: the entry
+        // stays (see `a_settled_popup_keeps_its_entry...`) but the ease is
+        // done, so pacing must stop.
+        tracker.popup_fades.insert(2, now);
+        assert!(
+            tracker.any_in_flight(Some(&motion), now),
+            "a live popup fade"
+        );
+        assert!(
+            !tracker.any_in_flight(Some(&motion), now + Duration::from_secs(1)),
+            "a settled popup's kept entry is not progress"
+        );
+
+        // Motion off snaps both: nothing is in flight even with entries left.
+        assert!(!tracker.any_in_flight(Some(&off), now));
     }
 }

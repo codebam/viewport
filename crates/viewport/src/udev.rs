@@ -2714,6 +2714,10 @@ impl ViewportState {
         // frame; armed below only when this pass actually queues it for the
         // screen, because presenting it is what makes the next frame due.
         let cursor_deadline = frame.cursor_deadline;
+        // Whether this frame still shows a fade in flight, on the same
+        // contract: carried so the builder never arms presentation timing,
+        // applied below only once the flip is queued.
+        let fade_in_flight = frame.fade_in_flight;
 
         // Which views this pass carries. A submitted frame is the only proof a
         // window reached the screen, and it is what `settle_undrawn_views` is
@@ -2920,6 +2924,14 @@ impl ViewportState {
                     // nothing, so arming there let a screenshot drive the
                     // desktop's animation.
                     self.arm_cursor_frame(cursor_deadline);
+                    // A fading ghost or ease on this frame is sampled from
+                    // the clock, and nothing else on a still desk will ask
+                    // for the next step: no flip chain runs once this pass
+                    // finds nothing to draw. Arm it here, where the frame
+                    // this step was sampled for is actually on its way.
+                    if fade_in_flight {
+                        self.arm_fade_pacing();
+                    }
                 }
             }
             // Nothing changed, so nothing is submitted — and with no frame
