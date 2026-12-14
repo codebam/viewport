@@ -447,7 +447,9 @@ function setModuleTitle(el, title) {
  * fault. */
 function networkTitle() {
   if (!networkState?.available) return 'network';
-  if (networkState.ssid) return `network — ${networkState.ssid}`;
+  /* Sanitized (see state.js): this is the name a tooltip vouches for, and
+     a bidi override in it would reorder the trusted name into a spoof. */
+  if (networkState.ssid) return `network — ${displaySsid(networkState.ssid)}`;
   if (networkState.wired) return 'network — wired';
   return 'network — not connected';
 }

@@ -244,7 +244,11 @@ function networkRow(point) {
 
   const label = document.createElement('span');
   label.className = 'radio-label';
-  label.textContent = point.ssid;
+  /* Drawn sanitized (see state.js): the name on the wire keeps its
+     characters — a join has to match the radio's — but a bidi override or
+     a zero-width character here would let a neighbour's broadcaster draw
+     a different name than the one it is. */
+  label.textContent = displaySsid(point.ssid);
   row.append(label);
 
   const detail = document.createElement('span');
@@ -267,8 +271,10 @@ function networkRow(point) {
 
   /* Named rather than left to the row's own text. Strength is four bars in a
      private-use codepoint and the lock is another, so a reader given the text
-     would say two nonsense syllables around the part that matters. */
-  keyNavRowEl(row, [point.ssid,
+     would say two nonsense syllables around the part that matters. Sanitized
+     like the label it names: a screen reader reordering bidi text says the
+     spoofed name too. */
+  keyNavRowEl(row, [displaySsid(point.ssid),
     point.active ? 'connected' : point.known ? 'saved' : null,
     point.security ? 'secured' : 'open',
     `signal ${Math.min(4, Math.floor((point.strength ?? 0) / 25))} of 4`,
@@ -319,7 +325,9 @@ function passphraseBox(ssid) {
   const input = document.createElement('input');
   input.type = 'password';
   input.className = 'radio-input';
-  input.placeholder = `Passphrase for ${ssid}`;
+  /* Sanitized like the row above: the prompt is where the name is trusted
+     most — it is the name somebody is about to type a secret for. */
+  input.placeholder = `Passphrase for ${displaySsid(ssid)}`;
 
   /* Built here rather than beside where it is appended, because the field's
      own Tab below has to name it: the two controls of this box trade the

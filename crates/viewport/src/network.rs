@@ -11,8 +11,8 @@
 // would be fighting whatever the distribution already started.
 //
 // A thread of its own with a channel back, like MPRIS and UPower. The reason
-// is the same and slightly worse here: reading the access point list is four
-// property reads per access point, on a bus, and a coffee shop has forty of
+// is the same and slightly worse here: reading the access point list is a
+// `GetAll` per access point on a bus, and a coffee shop has forty of
 // them. A compositor that did that on its own loop would drop a second of
 // frames every time somebody walked past a router.
 //
@@ -43,10 +43,10 @@ const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 /// How long the bus gets to answer before this worker gives up on it.
 ///
 /// None of the calls here takes a deadline of its own: the connection, the
-/// scan request, and a read that is four property reads per access point —
-/// a hundred and sixty of them at a coffee shop. A wedged NetworkManager
-/// therefore parked the worker for the session, with nothing in the log and no
-/// way back, which is the failure `power.rs` already prevented for UPower.
+/// scan request, and a read that is a `GetAll` per access point on a bus —
+/// forty of them at a coffee shop. A wedged NetworkManager therefore parked
+/// the worker for the session, with nothing in the log and no way back,
+/// which is the failure `power.rs` already prevented for UPower.
 /// Four seconds is the same order as that worker's and long enough for an
 /// honest bus.
 const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -213,9 +213,9 @@ impl Command {
 ///
 /// The match rule covers every `PropertiesChanged` NetworkManager emits — each
 /// access point's strength, each device's state, the manager's own — and a
-/// scan answers it with one message per access point it found. A read is four
-/// property round trips per access point on a bus, so one `Refresh` per message
-/// is a channel that grows faster than the worker drains it: a scan burst
+/// scan answers it with one message per access point it found. A read is a
+/// `GetAll` per access point on a bus, so one `Refresh` per message is a
+/// channel that grows faster than the worker drains it: a scan burst
 /// leaves a backlog that a `Watch(false)` from a closing picker sits behind,
 /// and the radio goes on being read for a picker that has gone. The bit is the
 /// only queue there is. A burst becomes one read, and the one command it queues
@@ -506,9 +506,14 @@ impl Worker {
                         self.refresh();
                         continue;
                     }
-                    let security = self.cache.security.get(&ssid).cloned().unwrap_or_default();
+                    // `Some` only when the scan classified this name in a
+                    // read this compositor made; `None` is a by-name join
+                    // (`viewport msg`) with no row behind it. The join needs
+                    // the distinction — see `connect` — because a no-passphrase
+                    // join for a never-seen name must not be assumed open.
+                    let security = self.cache.security.get(&ssid).cloned();
                     self.error = self
-                        .connect(&ssid, passphrase.as_deref(), &security)
+                        .connect(&ssid, passphrase.as_deref(), security.as_deref())
                         .err()
                         .map(connect_error);
                     if let Some(e) = self.error.as_ref() {
@@ -540,7 +545,7 @@ impl Worker {
 
     /// Read everything, giving up on a bus that does not answer.
     ///
-    /// A read is four property reads per access point on a bus, so a wedged
+    /// A read is a `GetAll` per access point on a bus, so a wedged
     /// daemon is not a slow answer but no answer at all — and it used to park
     /// this worker for the session, with nothing in the log and no way back.
     /// The read runs on a throwaway thread and this one gives up at
@@ -622,7 +627,7 @@ impl Worker {
         &mut self,
         ssid: &str,
         passphrase: Option<&str>,
-        security: &str,
+        security: Option<&str>,
     ) -> Result<(), String> {
         validate_ssid(ssid)?;
         let manager = proxy(&self.connection, MANAGER_PATH, NM)
@@ -634,6 +639,20 @@ impl Worker {
         // connection this network already has, if any.
         known_networks(&self.connection, &mut self.cache);
         if let Some(saved) = self.cache.known.get(ssid).cloned() {
+            // A passphrase was supplied for a network that already has a
+            // saved connection. Activating the saved profile as-is would
+            // ignore it, so a corrected secret could never replace a wrong
+            // one stored by a failed first join — the only way back would
+            // be deleting the profile by hand. The new secret is written
+            // into the saved connection and then activated; the scheme it
+            // goes under is the one the saved profile already uses, so an
+            // enterprise profile (which has no PSK slot to write) is
+            // refused rather than silently keeping its stored secret.
+            if let Some(passphrase) = passphrase {
+                if !passphrase.is_empty() {
+                    self.update_saved_secret(&saved, ssid, passphrase)?;
+                }
+            }
             // `"/"` for the specific object: any access point publishing this
             // network will do, which is the whole point of a mesh.
             let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
@@ -646,8 +665,13 @@ impl Worker {
                 .map_err(crate::dbus_util::complaint);
         }
 
-        // A secured network with no passphrase is refused here rather than
-        // handed to NetworkManager as an open profile (see `new_connection`).
+        // No saved connection. A join with no passphrase for a name the scan
+        // never classified is refused here rather than handed to
+        // NetworkManager as an open profile (see `new_connection`): with no
+        // row behind it, this compositor does not know whether the network
+        // is open at all, and storing an open one under a secured name would
+        // shadow the real join for that name. A classified-open name
+        // (`Some("")`) and a name with a passphrase are both fine.
         let passphrase = passphrase.unwrap_or_default();
         let settings = new_connection(ssid, passphrase, security)?;
         let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
@@ -668,6 +692,73 @@ impl Worker {
         // connection it just created.
         self.cache.known_at = None;
         Ok(())
+    }
+
+    /// Write a supplied passphrase into a saved connection, so that
+    /// activating it uses the corrected secret instead of the stored one.
+    ///
+    /// The scheme the secret goes under is the one the saved profile
+    /// already uses, read back out of it: an `802.11` profile's key
+    /// management says which secret slot there is (`psk` for wpa-psk and
+    /// sae, `wep-key0` for WEP), and writing the same slot keeps the
+    /// profile the same kind of connection it was. A profile with no
+    /// passphrase slot — enterprise, or open — has nowhere for the secret
+    /// to go, so the update is refused with a sentence rather than
+    /// silently leaving the stored secret in place to fail again.
+    ///
+    /// The length rules are the same ones a fresh join takes
+    /// ([`passphrase_ok_for`]), checked against the profile's scheme, so a
+    /// corrected secret is held to what a first secret is.
+    fn update_saved_secret(
+        &self,
+        saved: &zbus::OwnedObjectPath,
+        ssid: &str,
+        passphrase: &str,
+    ) -> Result<(), String> {
+        let saved_proxy = proxy(
+            &self.connection,
+            saved.as_str(),
+            "org.freedesktop.NetworkManager.Settings.Connection",
+        )
+        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+        type Settings = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
+        let sections: Settings = saved_proxy
+            .method("GetSettings", &())
+            .map_err(crate::dbus_util::complaint)?;
+        let scheme = sections
+            .get("802-11-wireless-security")
+            .and_then(|section| section.get("key-mgmt"))
+            .and_then(|value| String::try_from(value.clone()).ok())
+            .unwrap_or_default();
+        let (slot, scheme_security) = match secret_slot_for(scheme.as_str()) {
+            Some(pair) => pair,
+            None => {
+                return Err(format!(
+                    "failed to join {ssid:?}: the saved connection for it takes no \
+                     passphrase (key management {scheme:?}); a typed passphrase cannot \
+                     replace its secret"
+                ));
+            }
+        };
+        if !passphrase_ok_for(passphrase, scheme_security) {
+            let what = if scheme_security == "wep" {
+                "a WEP key must be 5, 13, 16 or 29 characters, or 10, 26, 32 or 58 hex digits"
+            } else {
+                "a passphrase must be between 8 and 63 characters"
+            };
+            return Err(format!("failed to join {ssid:?}: {what}"));
+        }
+        let mut section: HashMap<&str, zbus::Variant> = HashMap::new();
+        section.insert(slot, zbus::Variant::from(passphrase));
+        // `Update` takes the whole connection; a partial write is
+        // `Update2` with a flags argument. The daemon merges a settings
+        // document given here into the stored one, so the one section is
+        // enough — the same shape `AddAndActivateConnection` took above.
+        let mut document: HashMap<&str, HashMap<&str, zbus::Variant>> = HashMap::new();
+        document.insert("802-11-wireless-security", section);
+        saved_proxy
+            .method::<_, ()>("Update", &(document,))
+            .map_err(crate::dbus_util::complaint)
     }
 
     /// Leave the network in use.
@@ -837,14 +928,30 @@ fn read_wireless(
     // row shows, because that is the one the radio would use.
     let mut observations: Vec<Observed> = Vec::with_capacity(points.len());
     for point in points {
-        let Some(point_proxy) = proxy(
+        // One `GetAll` per access point rather than five property gets:
+        // at forty access points with caching off, the per-property reads
+        // were some two hundred bus round trips per refresh, where the
+        // whole property set is one call — the same trade tray.rs makes
+        // for a tray item. An answer that omits a property (a daemon
+        // publishing none of them) defaults exactly as a failed per-
+        // property get used to: no SSID, no row.
+        let Some(properties) = proxy(
             connection,
             point.as_str(),
-            "org.freedesktop.NetworkManager.AccessPoint",
+            "org.freedesktop.DBus.Properties",
         ) else {
             continue;
         };
-        let raw: Vec<u8> = point_proxy.property("Ssid").unwrap_or_default();
+        let Ok(values) = properties.method::<_, HashMap<String, zbus::OwnedVariant>>(
+            "GetAll",
+            &("org.freedesktop.NetworkManager.AccessPoint",),
+        ) else {
+            continue;
+        };
+        let raw: Vec<u8> = values
+            .get("Ssid")
+            .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
+            .unwrap_or_default();
         // A hidden network publishes an empty SSID and a non-UTF-8 one
         // cannot be written into JSON, drawn in a list or typed back.
         // Neither is a row somebody could act on.
@@ -857,11 +964,23 @@ fn read_wireless(
 
         observations.push(Observed {
             ssid,
-            strength: point_proxy.property::<u8>("Strength").unwrap_or(0),
+            strength: values
+                .get("Strength")
+                .and_then(|v| u8::try_from(v.clone()).ok())
+                .unwrap_or(0),
             security: security_of(
-                point_proxy.property::<u32>("Flags").unwrap_or(0),
-                point_proxy.property::<u32>("WpaFlags").unwrap_or(0),
-                point_proxy.property::<u32>("RsnFlags").unwrap_or(0),
+                values
+                    .get("Flags")
+                    .and_then(|v| u32::try_from(v.clone()).ok())
+                    .unwrap_or(0),
+                values
+                    .get("WpaFlags")
+                    .and_then(|v| u32::try_from(v.clone()).ok())
+                    .unwrap_or(0),
+                values
+                    .get("RsnFlags")
+                    .and_then(|v| u32::try_from(v.clone()).ok())
+                    .unwrap_or(0),
             ),
             active: !active.is_empty() && active != "/" && active == point.as_str(),
         });
@@ -943,7 +1062,7 @@ fn known_networks(connection: &crate::dbus::sync::Connection, cache: &mut Cache)
         return;
     }
 
-    let mut known = HashMap::new();
+    let mut known: HashMap<String, zbus::OwnedObjectPath> = HashMap::new();
     let Some(settings) = proxy(
         connection,
         SETTINGS_PATH,
@@ -983,7 +1102,19 @@ fn known_networks(connection: &crate::dbus::sync::Connection, cache: &mut Cache)
             continue;
         };
         if let Ok(ssid) = String::from_utf8(raw) {
-            known.insert(ssid, path);
+            // Several connections can share one SSID (created by different
+            // tools, or a duplicate a failed join left behind), and
+            // `ListConnections` order is unspecified — a last-insert-wins
+            // map would make which profile a join activates depend on it.
+            // The lowest object path wins instead, deterministically, so
+            // the same daemon state always activates the same profile.
+            let replace = match known.get(&ssid) {
+                Some(existing) => path.as_str() < existing.as_str(),
+                None => true,
+            };
+            if replace {
+                known.insert(ssid, path);
+            }
         }
     }
 
@@ -1092,7 +1223,15 @@ fn merge_access_points(
         } = observed;
         match merged.iter_mut().find(|row| row.ssid == ssid) {
             Some(row) => {
-                if strength > row.strength {
+                // A tie keeps the strongest classification rather than the
+                // first-seen: two radios at the same strength advertising
+                // different schemes are one network seen through both, and
+                // the weaker answer can name a scheme the join cannot use
+                // (wpa-psk against a WPA3-only radio sharing the SSID).
+                if strength > row.strength
+                    || (strength == row.strength
+                        && security_rank(security) > security_rank(&row.security))
+                {
                     row.security = security.to_owned();
                 }
                 row.strength = row.strength.max(strength);
@@ -1116,6 +1255,27 @@ fn merge_access_points(
     merged
 }
 
+/// How strong a security classification is, for choosing between two
+/// advertisements of one SSID.
+///
+/// The order is the one `security_of` reports within a single access
+/// point — enterprise over SAE over WPA2 over WPA over WEP, with
+/// Enhanced Open below those it would otherwise be mistaken for and
+/// open last — extended to a tie between two radios: the classification
+/// that asks for the most (a certificate, then a passphrase, then
+/// nothing) is the one the join has to satisfy.
+fn security_rank(security: &str) -> u8 {
+    match security {
+        "enterprise" => 6,
+        "wpa3" => 5,
+        "wpa2" => 4,
+        "wpa" => 3,
+        "wep" => 2,
+        "owe" => 1,
+        _ => 0,
+    }
+}
+
 /// Whether `ssid` may be joined at all.
 ///
 /// Only the empty name is refused, and it is refused as a usage error: a
@@ -1130,7 +1290,63 @@ fn validate_ssid(ssid: &str) -> Result<(), String> {
     if ssid.is_empty() {
         return Err("no network name given: an SSID is required to join a network".to_owned());
     }
+    // An 802.11 SSID is at most 32 octets. The frame layer admits far
+    // larger payloads, so a name past the limit reaches NetworkManager
+    // only to fail there opaquely; refused here it is a usage error with
+    // a sentence. Octets, not characters: a multibyte name hits the wall
+    // in bytes, and it is the bytes the radio has room for.
+    if ssid.len() > 32 {
+        return Err(
+            "that network name is longer than 32 bytes, the most an SSID can be".to_owned(),
+        );
+    }
     Ok(())
+}
+
+/// Whether a passphrase is long enough for the scheme it will be used
+/// with, before NetworkManager is asked to store one it would refuse:
+///
+/// - WPA/WPA2/WPA3 PSKs are 8–63 characters (POSIX locale, per
+///   802.11-2020), and a shorter one is a secret no WPA network accepts.
+/// - WEP keys are 5/13/16/29 ASCII characters or 10/26/32/58 hex digits.
+/// - `owe` takes no passphrase, and a passphrase supplied for it is
+///   refused at the join, not here; the empty string is its shape.
+///
+/// An unknown classification (`""`) is the by-name fallback and is joined
+/// as `wpa-psk`, so it takes the WPA limits. Returning the rule's answer
+/// rather than an error keeps the refusal in `new_connection`'s sentences.
+fn passphrase_ok_for(passphrase: &str, security: &str) -> bool {
+    match security {
+        "wep" => {
+            let bytes = passphrase.as_bytes();
+            let hex = bytes.iter().all(|b| b.is_ascii_hexdigit());
+            [10usize, 26, 32, 58].contains(&bytes.len()) && hex
+                || [5usize, 13, 16, 29].contains(&passphrase.chars().count())
+                    && passphrase.is_ascii()
+        }
+        "owe" => passphrase.is_empty(),
+        _ => {
+            let len = passphrase.chars().count();
+            (8..=63).contains(&len)
+        }
+    }
+}
+
+/// Which secret slot a saved profile's key management uses, and which
+/// [`passphrase_ok_for`] classification that slot is checked against.
+///
+/// `wpa-psk` and `sae` both carry their secret under `psk`; WEP's is
+/// `wep-key0`. Anything else — enterprise, owe, open, or a scheme this
+/// does not know — has no passphrase slot to write a corrected secret
+/// into, so the update is refused rather than silently keeping the
+/// stored one.
+fn secret_slot_for(key_mgmt: &str) -> Option<(&'static str, &'static str)> {
+    match key_mgmt {
+        "sae" => Some(("psk", "wpa3")),
+        "wpa-psk" => Some(("psk", "wpa2")),
+        "none" => Some(("wep-key0", "wep")),
+        _ => None,
+    }
 }
 
 /// Map a join failure to the sentence the picker shows.
@@ -1189,17 +1405,64 @@ fn connect_error(message: String) -> String {
 /// real join is shadowed for that name until somebody deletes the profile by
 /// hand. Refusing here, before anything is sent, leaves NetworkManager with
 /// nothing to mis-store.
+///
+/// A name with **no classification at all and no passphrase is refused for
+/// the same reason**: `security` is `None` for a name nobody has scanned —
+/// a `viewport msg` join by name — and `Some("")` for a known-open network
+/// the scan classified. Joining the first as open stores an open profile
+/// under whatever the name actually is, secured or not, with the same
+/// shadowing. The two are told apart by the `Option`: `None` has never been
+/// seen, so nothing here can say it is open.
 fn new_connection<'a>(
     ssid: &'a str,
     passphrase: &'a str,
-    security: &str,
+    security: Option<&str>,
 ) -> Result<HashMap<&'a str, HashMap<&'a str, zbus::Variant<'a>>>, String> {
+    // `None` is a name this compositor has never classified — a by-name
+    // join. With no passphrase there is no way to say it is open (see the
+    // doc comment), so it is refused before the normalization below loses
+    // the distinction. With a passphrase it falls through as `wpa-psk`.
+    let unclassified = security.is_none();
+    // Normalized for the scheme checks below: `None` is the unclassified
+    // by-name fallback, which is joined as `wpa-psk` when a passphrase was
+    // supplied — and refused without one, just above. `Some("")` is a
+    // classified open network and keeps its shape.
+    let security = security.unwrap_or_default();
     // Empty `security` is an open network, and also a name this compositor has
     // no classification for (a network joined by name rather than from a scan
-    // row); an open profile is the only thing there is to try for either, so
-    // only a classification is refused. Enhanced Open is classified and wants
-    // no secret — the key is exchanged in the association — so it is not a
-    // network whose passphrase is missing either.
+    // row); with a passphrase it is joined as the `wpa-psk` fallback below,
+    // and without one it is refused further down — the open case there is
+    // only the *known* open network, classified open by a scan read that
+    // happened while this compositor was watching. Enhanced Open is
+    // classified and wants no secret — the key is exchanged in the
+    // association — so it is not a network whose passphrase is missing either.
+    // An enterprise network takes a certificate and an identity, never a
+    // passphrase: one supplied here is not a secret this scheme can use, so
+    // it is refused rather than falling through to the `wpa-psk` document
+    // below, which would store a pre-shared-key profile for an 802.1X
+    // network that could only ever pick up a wrong passphrase. The picker
+    // guards this at the row (it offers no box), but the verb is reachable
+    // by name from the CLI — see `docs/ipc.md`.
+    if security == "enterprise" && !passphrase.is_empty() {
+        return Err(format!(
+            "failed to join {ssid:?}: that network needs an enterprise profile; \
+             a passphrase cannot join it, set it up with nmcli"
+        ));
+    }
+    // A secured network with a passphrase too short for its scheme is
+    // refused before NetworkManager stores a secret no network accepts:
+    // a stored profile under a too-short PSK would mark the row `known`
+    // and shadow the real join exactly as the passphrase-less one below
+    // does. The by-name fallback (`""`) is joined as `wpa-psk`, so it
+    // takes the WPA limits; OWE takes none and is exempt.
+    if !passphrase.is_empty() && security != "owe" && !passphrase_ok_for(passphrase, security) {
+        let what = if security == "wep" {
+            "a WEP key must be 5, 13, 16 or 29 characters, or 10, 26, 32 or 58 hex digits"
+        } else {
+            "a passphrase must be between 8 and 63 characters"
+        };
+        return Err(format!("failed to join {ssid:?}: {what}"));
+    }
     if passphrase.is_empty() && !security.is_empty() && security != "owe" {
         let what = if security == "enterprise" {
             // A passphrase is not what an 802.1X network is missing, so telling
@@ -1209,6 +1472,19 @@ fn new_connection<'a>(
             "a secured network needs its passphrase"
         };
         return Err(format!("failed to join {ssid:?}: {what}"));
+    }
+    // A name never classified, joined without a passphrase, is refused for
+    // the same reason a secured one is: joining it as open would store an
+    // open profile under a name that may well be secured, and the stored
+    // profile would then shadow the real join (see the doc comment). A
+    // classified-open name (`Some("")`) is the only no-passphrase shape
+    // that reaches the document below.
+    if passphrase.is_empty() && unclassified {
+        return Err(format!(
+            "failed to join {ssid:?}: that network was never seen, so it is \
+             unknown whether it needs a passphrase; open the picker or \
+             supply one"
+        ));
     }
 
     let mut connection: HashMap<&str, zbus::Variant> = HashMap::new();
@@ -1411,7 +1687,8 @@ mod tests {
     /// WPA2-style network asks for `wpa-psk`.
     #[test]
     fn a_new_connection_names_the_network_twice_and_the_secret_once() {
-        let document = new_connection("kitchen", "hunter2", "wpa2").expect("a wpa2 join");
+        let document =
+            new_connection("kitchen", "correct horse", Some("wpa2")).expect("a wpa2 join");
         assert_eq!(document["connection"]["id"], zbus::Variant::from("kitchen"));
         assert_eq!(
             document["802-11-wireless"]["ssid"],
@@ -1419,7 +1696,7 @@ mod tests {
         );
         assert_eq!(
             document["802-11-wireless-security"]["psk"],
-            zbus::Variant::from("hunter2")
+            zbus::Variant::from("correct horse")
         );
         assert_eq!(
             document["802-11-wireless-security"]["key-mgmt"],
@@ -1432,10 +1709,11 @@ mod tests {
     /// right, which is worse than not offering the join at all.
     #[test]
     fn a_wpa3_network_is_joined_with_sae() {
-        let document = new_connection("kitchen", "hunter2", "wpa3").expect("a wpa3 join");
+        let document =
+            new_connection("kitchen", "correct horse", Some("wpa3")).expect("a wpa3 join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("sae"));
-        assert_eq!(security["psk"], zbus::Variant::from("hunter2"));
+        assert_eq!(security["psk"], zbus::Variant::from("correct horse"));
     }
 
     /// Enhanced Open is joined with the scheme named and no secret. The
@@ -1443,7 +1721,7 @@ mod tests {
     /// the access point refuses — and it must not carry a `psk` nobody typed.
     #[test]
     fn an_enhanced_open_network_is_joined_with_owe_and_no_secret() {
-        let document = new_connection("library", "", "owe").expect("an enhanced open join");
+        let document = new_connection("library", "", Some("owe")).expect("an enhanced open join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("owe"));
         assert!(
@@ -1456,7 +1734,8 @@ mod tests {
     /// is what a hidden network joined by name gets too.
     #[test]
     fn an_unclassified_network_is_joined_as_wpa2() {
-        let document = new_connection("hidden", "hunter2", "").expect("a hidden network join");
+        let document =
+            new_connection("hidden", "correct horse", Some("")).expect("a hidden network join");
         assert_eq!(
             document["802-11-wireless-security"]["key-mgmt"],
             zbus::Variant::from("wpa-psk")
@@ -1467,10 +1746,10 @@ mod tests {
     /// with the secret under its own key rather than `psk`.
     #[test]
     fn a_wep_network_takes_the_passphrase_as_a_wep_key() {
-        let document = new_connection("ancient", "hunter2", "wep").expect("a wep join");
+        let document = new_connection("ancient", "hunter2hunter", Some("wep")).expect("a wep join");
         let security = &document["802-11-wireless-security"];
         assert_eq!(security["key-mgmt"], zbus::Variant::from("none"));
-        assert_eq!(security["wep-key0"], zbus::Variant::from("hunter2"));
+        assert_eq!(security["wep-key0"], zbus::Variant::from("hunter2hunter"));
         assert_eq!(security["wep-tx-keyidx"], zbus::Variant::from(0u32));
     }
 
@@ -1479,7 +1758,7 @@ mod tests {
     /// exist and the activation fails with a prompt nothing can answer.
     #[test]
     fn an_open_network_carries_no_security_section() {
-        let document = new_connection("cafe", "", "").expect("an open network join");
+        let document = new_connection("cafe", "", Some("")).expect("an open network join");
         assert!(!document.contains_key("802-11-wireless-security"));
     }
 
@@ -1491,7 +1770,7 @@ mod tests {
     #[test]
     fn a_secured_network_with_no_passphrase_is_refused() {
         for security in ["wpa", "wpa2", "wpa3", "wep"] {
-            let refused = new_connection("kitchen", "", security)
+            let refused = new_connection("kitchen", "", Some(security))
                 .expect_err("a secured network must not be persisted without its secret");
             assert!(
                 refused.contains("passphrase"),
@@ -1509,7 +1788,8 @@ mod tests {
         // Enterprise is refused as well, but not by asking for a passphrase:
         // it wants a certificate and an identity, and a secret typed into the
         // passphrase box cannot work.
-        let refused = new_connection("corp", "", "enterprise").expect_err("an enterprise network");
+        let refused =
+            new_connection("corp", "", Some("enterprise")).expect_err("an enterprise network");
         assert!(
             refused.contains("enterprise profile"),
             "the refusal names what the network needs: {refused}"
@@ -1518,6 +1798,187 @@ mod tests {
             !refused.contains("passphrase"),
             "it must not ask for a passphrase it cannot use: {refused}"
         );
+    }
+
+    /// An enterprise join carrying a passphrase is refused rather than
+    /// falling through to a `wpa-psk` document: the picker never offers a
+    /// box for one, but the verb is reachable by name, and a stored
+    /// pre-shared-key profile for an 802.1X network could only ever hold
+    /// a wrong secret.
+    #[test]
+    fn an_enterprise_join_with_a_passphrase_is_refused() {
+        let refused = new_connection("corp", "correct horse", Some("enterprise"))
+            .expect_err("an enterprise network takes no passphrase");
+        assert!(
+            refused.contains("enterprise profile"),
+            "the refusal names what the network needs: {refused}"
+        );
+        assert!(
+            refused.contains("passphrase cannot join"),
+            "and says a passphrase is the wrong secret: {refused}"
+        );
+    }
+
+    /// A name nobody has classified — `None`, a by-name join — with no
+    /// passphrase is refused rather than persisted as an open profile,
+    /// while a classified-open name (`Some("")`) is joined open. The two
+    /// used to share the empty string, so a CLI join stored an open
+    /// profile under whatever the name was.
+    #[test]
+    fn an_unclassified_network_with_no_passphrase_is_refused() {
+        let refused = new_connection("mystery", "", None)
+            .expect_err("a never-seen network must not be assumed open");
+        assert!(
+            refused.contains("never seen"),
+            "the refusal says why nothing was joined: {refused}"
+        );
+        let document = new_connection("cafe", "", Some(""))
+            .expect("a classified-open network joins with no passphrase");
+        assert!(!document.contains_key("802-11-wireless-security"));
+    }
+
+    /// Passphrase lengths are the scheme's, checked before NetworkManager
+    /// is asked to store a secret no network would accept.
+    #[test]
+    fn passphrase_lengths_follow_the_scheme() {
+        // WPA/WPA2/WPA3: 8–63 characters, multibyte counted as characters.
+        assert!(
+            !passphrase_ok_for("1234567", "wpa2"),
+            "seven is too short for WPA"
+        );
+        assert!(
+            passphrase_ok_for("12345678", "wpa2"),
+            "eight is the minimum"
+        );
+        assert!(passphrase_ok_for(&"a".repeat(63), "wpa3"));
+        assert!(!passphrase_ok_for(&"a".repeat(64), "wpa3"));
+        assert!(
+            passphrase_ok_for("café☕☕☕☕", "wpa2"),
+            "eight characters, however wide: {}",
+            "café☕☕☕☕".chars().count()
+        );
+        // WEP: 5/13/16/29 ASCII characters, or 10/26/32/58 hex digits.
+        assert!(passphrase_ok_for("abcde", "wep"));
+        assert!(passphrase_ok_for("0123456789", "wep"), "ten hex digits");
+        assert!(
+            !passphrase_ok_for("hunter2", "wep"),
+            "seven is no WEP key shape"
+        );
+        assert!(
+            !passphrase_ok_for("012345678", "wep"),
+            "nine hex digits is neither shape"
+        );
+        // And `new_connection` refuses the short one rather than storing it.
+        let refused = new_connection("kitchen", "short", Some("wpa2"))
+            .expect_err("a sub-8 WPA passphrase must not be stored");
+        assert!(
+            refused.contains("between 8 and 63"),
+            "the refusal names the length: {refused}"
+        );
+    }
+
+    /// Where a corrected secret for a saved profile goes: the slot the
+    /// profile's own key management uses, and nothing for the schemes
+    /// that take no passphrase at all.
+    #[test]
+    fn a_saved_profile_secret_goes_under_its_own_scheme() {
+        assert_eq!(secret_slot_for("wpa-psk"), Some(("psk", "wpa2")));
+        assert_eq!(secret_slot_for("sae"), Some(("psk", "wpa3")));
+        assert_eq!(secret_slot_for("none"), Some(("wep-key0", "wep")));
+        for scheme in ["owe", "802.1x", "wpa-eap", ""] {
+            assert_eq!(
+                secret_slot_for(scheme),
+                None,
+                "{scheme:?} has no passphrase slot to correct"
+            );
+        }
+    }
+
+    /// An SSID past 32 octets is refused before NetworkManager is asked:
+    /// the frame layer admits far larger payloads, and past the limit the
+    /// name cannot be joined at all.
+    #[test]
+    fn an_ssid_longer_than_32_octets_is_refused() {
+        assert!(
+            validate_ssid(&"a".repeat(32)).is_ok(),
+            "thirty-two octets fit"
+        );
+        let err = validate_ssid(&"a".repeat(33)).expect_err("thirty-three do not");
+        assert!(
+            err.contains("32 bytes"),
+            "the refusal names the limit: {err}"
+        );
+        // Octets, not characters: eleven CJK characters are thirty-three.
+        assert!(
+            validate_ssid("日本語ネットワークです").is_err(),
+            "bytes, not chars"
+        );
+    }
+
+    /// Two radios at the same strength advertising different schemes are
+    /// one network: the strongest classification wins the tie, so a
+    /// WPA3-only radio sharing the SSID is not joined as `wpa-psk`
+    /// because NetworkManager happened to list the WPA2 one first.
+    #[test]
+    fn a_strength_tie_prefers_the_strongest_security() {
+        for (first, second) in [("wpa2", "wpa3"), ("wpa3", "wpa2")] {
+            let merged = merge_access_points(
+                vec![
+                    Observed {
+                        ssid: "kitchen".into(),
+                        strength: 50,
+                        security: first,
+                        active: false,
+                    },
+                    Observed {
+                        ssid: "kitchen".into(),
+                        strength: 50,
+                        security: second,
+                        active: false,
+                    },
+                ],
+                &HashMap::new(),
+            );
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                merged[0].security, "wpa3",
+                "the tie between {first} and {second} keeps the stronger classification"
+            );
+        }
+        // And enterprise over everything, open last.
+        let merged = merge_access_points(
+            vec![
+                Observed {
+                    ssid: "corp".into(),
+                    strength: 50,
+                    security: "wpa3",
+                    active: false,
+                },
+                Observed {
+                    ssid: "corp".into(),
+                    strength: 50,
+                    security: "enterprise",
+                    active: false,
+                },
+                Observed {
+                    ssid: "open".into(),
+                    strength: 50,
+                    security: "owe",
+                    active: false,
+                },
+                Observed {
+                    ssid: "open".into(),
+                    strength: 50,
+                    security: "",
+                    active: false,
+                },
+            ],
+            &HashMap::new(),
+        );
+        let corp = merged.iter().find(|r| r.ssid == "corp").expect("row");
+        assert_eq!(corp.security, "enterprise");
+        let open = merged.iter().find(|r| r.ssid == "open").expect("row");
+        assert_eq!(open.security, "owe", "enhanced open outranks open on a tie");
     }
 
     /// SSIDs are bytes on the wire and a string in the connection id, never
@@ -1541,7 +2002,8 @@ mod tests {
             "\"; rm -rf /; echo \"",
             "$(touch /tmp/pwned)",
         ] {
-            let document = new_connection(ssid, "hunter2", "wpa2").expect("a wpa2 join");
+            let document =
+                new_connection(ssid, "correct horse", Some("wpa2")).expect("a wpa2 join");
             assert_eq!(
                 document["802-11-wireless"]["ssid"],
                 zbus::Variant::from(ssid.as_bytes().to_vec()),
@@ -1569,7 +2031,7 @@ mod tests {
     #[test]
     fn passphrases_with_special_characters_survive_verbatim() {
         let passphrase = "p@ss \"word\" \\ with spaces ☕";
-        let document = new_connection("kitchen", passphrase, "wpa2").expect("a wpa2 join");
+        let document = new_connection("kitchen", passphrase, Some("wpa2")).expect("a wpa2 join");
         assert_eq!(
             document["802-11-wireless-security"]["psk"],
             zbus::Variant::from(passphrase)
