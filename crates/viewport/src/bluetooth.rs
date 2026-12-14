@@ -67,6 +67,22 @@ pub struct Bluetooth {
     /// command the open picker sends. The compositor's own copy is what the
     /// replacement is told from.
     watching: bool,
+    /// The pairing state, kept here because it is the one piece of worker
+    /// state that must outlive the worker: the `Arc` the served agent object
+    /// holds, with BlueZ's bonds in it. A thread that died took its copy of
+    /// the pointer with it; handing the replacement this same `Arc` is what
+    /// keeps the agent BlueZ calls answering the state the replacement
+    /// writes — as it already must within one worker, where a registration
+    /// retry reuses the published object rather than publishing a second,
+    /// disconnected one that authorizes nothing. Made by the compositor the
+    /// first time a pairing action is sent and handed to every worker from
+    /// then on, so its being `Some` is also the record that an agent stands:
+    /// a replacement is told to re-register it, and the idle refreshes that
+    /// keep its bonds current come back with it (see `Worker::run`'s gate).
+    /// Never cleared: bonds are re-seeded from BlueZ's own record on the
+    /// restore path, so a stale set costs a refusal rather than a wrongful
+    /// consent.
+    pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
 }
 
 impl Bluetooth {
@@ -118,8 +134,30 @@ impl Bluetooth {
 
     /// Do one thing to one device. The verb is checked on the worker, where
     /// the list of what BlueZ will be asked lives.
+    ///
+    /// The pairing state is made here, on the compositor side, the first
+    /// time an action that can pair is sent — this is the only half of
+    /// `Bluetooth` that can see a `Pair` coming, and a state made by the
+    /// worker would die with it, which is what left a replacement authorizing
+    /// nothing. An action that cannot pair (`forget`, `disconnect`, …) does
+    /// not make it: a session that never pairs publishes nothing on the bus
+    /// and has no agent requests to answer.
     pub fn device(&mut self, address: String, action: String) {
-        self.send(Command::Device { address, action });
+        if self.pairing.is_none() && DeviceAction::parse(&action).is_ok_and(|action| action.pairs())
+        {
+            self.pairing = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                SharedPairing::default(),
+            )));
+        }
+        // The state travels with the command that needs it, so whichever
+        // worker thread receives it — the standing one or a replacement —
+        // is the one that publishes the agent from it.
+        let pairing = self.pairing.clone();
+        self.send(Command::Device {
+            address,
+            action,
+            pairing,
+        });
     }
 
     /// Hand a command to the worker, starting it if this is the first one.
@@ -133,10 +171,13 @@ impl Bluetooth {
     /// opened, onto the snapshot the last close left — which is Bluetooth
     /// support ending with nothing in front of anybody to say so.
     ///
-    /// The replacement is told to watch first, and before the command: a
-    /// fresh thread is not watching, and a worker that is not watching drops
-    /// every `Device` command, which is exactly the one somebody is waiting
-    /// on when they tap a row.
+    /// The replacement is told first what the dead thread knew and it does
+    /// not: that a picker is up (a fresh thread is not watching, and a worker
+    /// that is not watching drops every `Device` command, which is exactly
+    /// the one somebody is waiting on when they tap a row), and that a
+    /// pairing agent stands with its bonds (see [`Command::Restore`]). Both
+    /// go before the command that found the corpse — and a `Watch(true)`
+    /// that found it is the restore itself, needing no second one.
     fn send(&mut self, command: Command) {
         if self.worker.is_none() {
             let Some(events) = self.events.clone() else {
@@ -161,21 +202,76 @@ impl Bluetooth {
             return;
         };
         let worker = start(events);
-        if self.watching && !matches!(command, Command::Watch(true)) {
-            let _ = worker.send(Command::Watch(true));
+        // The dead thread's signal pumps are the other casualty: a refresh
+        // they coalesced into the process-wide bit (see `REFRESH_PENDING`)
+        // was queued to a channel nobody reads, and its bit stays set, so
+        // every signal the replacement's pumps see is folded into that
+        // phantom and silenced. Bring the bit down before the replacement's
+        // pumps start producing — `start` has already spawned them, but
+        // their first signal still races the queue below, and a signal that
+        // lands before this store queues against the replacement's own
+        // channel with the bit set by its own swap, which the restore's
+        // read then clears; one that lands after queues normally.
+        REFRESH_PENDING.store(false, Ordering::Release);
+        if let Some(restore) = self.restore(&command) {
+            let _ = worker.send(restore);
         }
         let _ = worker.send(command);
         self.worker = Some(worker);
+    }
+
+    /// What a replacement worker must be told before the command that found
+    /// its predecessor gone, or `None` when it needs nothing.
+    ///
+    /// One command carrying both halves — the picker being up and the agent
+    /// standing — rather than two, because they are told at the same moment
+    /// for the same reason and splitting them would only double the channel
+    /// traffic on the path that already failed once. The `command` that
+    /// triggered the restart is the second half of the comparison: a
+    /// `Watch(true)` is already the picker half, so asking for it again
+    /// would restart discovery the replacement is about to start.
+    fn restore(&self, command: &Command) -> Option<Command> {
+        let pairing = self.pairing.clone();
+        if pairing.is_some() {
+            // The `Arc` itself travels: it is the state the served agent
+            // object holds, and the replacement publishing a second,
+            // disconnected one would leave BlueZ's calls answering a state
+            // nobody writes — the same failure a registration retry inside
+            // one worker already has to avoid.
+            return Some(Command::Restore {
+                watching: self.watching,
+                pairing,
+            });
+        }
+        if self.watching && !matches!(command, Command::Watch(true)) {
+            return Some(Command::Watch(true));
+        }
+        None
     }
 }
 
 enum Command {
     Refresh,
     Watch(bool),
+    /// A replacement worker being told what its predecessor knew: that a
+    /// picker is up, and that a pairing agent stands with its bonds. Sent
+    /// only on the restart path, before the command that found the
+    /// predecessor gone, and never from a picker — the shell has no verb
+    /// for it. `pairing` is the `Arc` itself rather than a copy of its
+    /// contents, for the reason [`Bluetooth::pairing`] gives.
+    Restore {
+        watching: bool,
+        pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
+    },
     Power(Option<bool>),
     Device {
         address: String,
         action: String,
+        /// The pairing state, when an agent stands. Carried on the command
+        /// rather than made by the worker, so the standing worker and any
+        /// replacement publish the agent from the one `Arc` the compositor
+        /// keeps (see [`Bluetooth::device`]).
+        pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
     },
     /// A signal feed ended: the bus connection its stream was reading is
     /// gone, so the worker's connection is dead with it. Sent by the pump
@@ -239,6 +335,7 @@ impl Command {
         match self {
             Self::Refresh => "refresh",
             Self::Watch(_) => "watch",
+            Self::Restore { .. } => "restore",
             Self::Power(_) => "power",
             Self::Device { .. } => "device",
             Self::StreamEnded => "stream-ended",
@@ -331,6 +428,20 @@ impl DeviceAction {
             "forget" => Ok(Self::Forget),
             _ => Err(format!("no such action {action:?}")),
         }
+    }
+
+    /// Whether this action can make BlueZ ask the agent — `pair`, and
+    /// `connect` against a device that is not paired yet, which pairs
+    /// first (see [`Self::calls`]).
+    ///
+    /// The compositor's half of the pairing state is made on the first
+    /// action for which this holds (see [`Bluetooth::device`]): whether the
+    /// device turns out to need the pairing is the worker's to read off the
+    /// device itself, and making an unused state costs nothing, while
+    /// discovering the need on the worker would recreate the state where a
+    /// restart loses it.
+    fn pairs(self) -> bool {
+        matches!(self, Self::Pair | Self::Connect)
     }
 
     /// What BlueZ is asked, in order, for this verb against a device that
@@ -653,7 +764,21 @@ struct Worker {
     /// pairing is actually started, and kept afterwards: the served object
     /// holds this exact `Arc`, so a registration retry must reuse it rather
     /// than publish a second, disconnected one that authorizes nothing.
+    ///
+    /// Normally the compositor's `Arc`, adopted from the command that
+    /// pairs (see [`Command::Device`]) or from a restore; made here only
+    /// when a pairing arrives on a worker that has none.
     pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
+    /// Whether `pairing`'s agent object has been served on this worker's
+    /// connection. Kept apart from `pairing` itself because the two
+    /// outlive different things: the state is the compositor's and survives
+    /// a restart, while the served object dies with the connection that
+    /// published it. A retry after a refused `RegisterAgent` must
+    /// re-register the already-served object rather than publish it again —
+    /// zbus refuses a second object at one path — while a replacement
+    /// worker must publish the adopted state on its own connection, which
+    /// is the `pairing.is_some() && !published` case.
+    published: bool,
     error: Option<String>,
 }
 
@@ -670,6 +795,7 @@ impl Worker {
             discovering: false,
             agent: None,
             pairing: None,
+            published: false,
             error: None,
         }
     }
@@ -713,16 +839,28 @@ impl Worker {
             // agent, and the snapshot is only sent while somebody is looking
             // at it — see `publish`.
             //
+            // A restore is heard the same way, and for the same reason: it
+            // is what stands the agent up on a replacement worker, and
+            // gating it on the picker being up would leave the replacement
+            // agentless in exactly the idle case it exists for.
+            //
             // The coalescing bit comes back down here as well as in the
             // `Refresh` arm below: a signal dropped while no picker is up must
             // not leave it set, or the first signal after the next open would
             // be the last one ever queued.
-            if !self.watching && self.pairing.is_none() && !command.heard_while_idle() {
+            if !self.watching
+                && self.pairing.is_none()
+                && !matches!(command, Command::Restore { .. })
+                && !command.heard_while_idle()
+            {
                 REFRESH_PENDING.store(false, Ordering::Release);
                 tracing::debug!("bluetooth: {} dropped, no picker is open", command.kind());
                 continue;
             }
             match command {
+                Command::Restore { watching, pairing } => {
+                    self.restore(watching, pairing);
+                }
                 Command::Watch(on) => {
                     self.watching = on;
                     if on {
@@ -777,7 +915,19 @@ impl Worker {
                     self.error = self.set_power(enabled).err();
                     self.refresh();
                 }
-                Command::Device { address, action } => {
+                Command::Device {
+                    address,
+                    action,
+                    pairing,
+                } => {
+                    // Adopted before the action runs: a pairing this command
+                    // starts, on the standing worker or on a replacement,
+                    // is answered from the compositor's `Arc`, and the
+                    // worker keeps its own handle for the reads between
+                    // device actions.
+                    if pairing.is_some() {
+                        self.pairing = pairing;
+                    }
                     self.error = self.act(&address, &action).err();
                     if let Some(e) = self.error.as_ref() {
                         tracing::info!("bluetooth: {action} {address} failed: {e}");
@@ -790,6 +940,42 @@ impl Worker {
                 // place that decides it.
                 Command::StreamEnded => {}
             }
+        }
+    }
+
+    /// Stand this replacement worker up with what its predecessor knew.
+    ///
+    /// The pairing state is taken over and the agent offered again — the
+    /// predecessor's registration died with its connection, exactly as a
+    /// restarted bluetoothd's does, and [`Self::register_agent`] already
+    /// re-offers a registration it cannot show standing. Bonds are seeded
+    /// from BlueZ's own record before the object is published, the same
+    /// seeding `register_agent` does for a fresh state, so a bonded device
+    /// is authorized from the first request rather than the first refresh.
+    ///
+    /// A picker that is up gets its discovery back: the predecessor's scan
+    /// was counting this process as a discoverer, and the replacement
+    /// starting one is what `Watch(true)` would have done. `set_discovery`
+    /// reconciles the cache against the adapter's `Discovering` before
+    /// believing it, so a scan BlueZ kept is not started twice over — it
+    /// issues `StartDiscovery` only when nothing is running.
+    fn restore(
+        &mut self,
+        watching: bool,
+        pairing: Option<std::sync::Arc<std::sync::Mutex<SharedPairing>>>,
+    ) {
+        self.watching = watching;
+        if let Some(pairing) = pairing {
+            self.pairing = Some(pairing);
+            self.register_agent();
+        }
+        if watching {
+            self.last = BluetoothSnapshot::default();
+            let objects = self.objects();
+            let snapshot = self.snapshot(objects.as_ref());
+            self.publish(snapshot);
+            self.error = self.set_discovery(objects.as_ref(), Some(true)).err();
+            self.refresh();
         }
     }
 
@@ -862,10 +1048,12 @@ impl Worker {
             return;
         };
         let bonded = bonded_devices(objects);
-        pairing
-            .lock()
-            .expect("pairing state")
-            .replace_bonded(bonded);
+        // `lock_unpoisoned`, not `expect`: this runs on the worker thread on
+        // every read, and a panic here is the worker-death path the restart
+        // in `Bluetooth::send` exists for — the agent side already recovers
+        // the poisoned lock (`PairingAgent`), and the worker must not be
+        // the one holder that panics on it.
+        crate::dbus_util::lock_unpoisoned(pairing).replace_bonded(bonded);
     }
 
     /// `GetManagedObjects`, which is the only way to enumerate BlueZ.
@@ -1169,17 +1357,28 @@ impl Worker {
         // same object. Publishing a fresh one would leave the agent BlueZ
         // reaches answering a pairing state the worker never writes to, and
         // every pairing would then be refused as unauthorized.
-        if self.pairing.is_none() {
-            // One pairing state, shared with the agent object BlueZ calls: the
-            // worker thread is the one that knows which device it started
-            // pairing, and the agent thread is the one BlueZ asks.
-            let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
-            // Seeded from BlueZ's own record before the object exists on the
-            // bus, because the devices the agent answers for were mostly paired
-            // before this session started — their bonds are in BlueZ's store,
-            // not in anything this process has seen. A failed read leaves the
-            // set empty, which refuses rather than consents, and the refresh
-            // that follows the picker's open fills it in.
+        //
+        // The state is normally the compositor's, adopted from the command
+        // that pairs (see `Command::Device`): it is the one copy a worker
+        // restart cannot lose. The `None` arm is the first pairing of a
+        // session whose worker was started by a watch or a power toggle —
+        // a state made here serves that pairing, and the next one arrives
+        // with the compositor's.
+        //
+        // `published` is what separates the two retries this block must not
+        // confuse: a registration BlueZ refused (or lost to a restarted
+        // daemon) is re-offered below with the object already served, which
+        // zbus will not serve twice, while an adopted state on a fresh
+        // connection has never been served anywhere and must be — seeded
+        // from BlueZ's own record first, because the devices the agent
+        // answers for were mostly paired before this session started and a
+        // failed read leaves the set empty, which refuses rather than
+        // consents, and the refresh that follows fills it in.
+        if !self.published {
+            let pairing = match self.pairing.clone() {
+                Some(pairing) => pairing,
+                None => std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default())),
+            };
             if let Some(objects) = self.objects() {
                 crate::dbus_util::lock_unpoisoned(&pairing)
                     .replace_bonded(bonded_devices(&objects));
@@ -1193,6 +1392,7 @@ impl Worker {
                 return;
             }
             self.pairing = Some(pairing);
+            self.published = true;
         }
         let Some(manager) = self.proxy(AGENT_MANAGER_PATH, "org.bluez.AgentManager1") else {
             return;
@@ -1779,18 +1979,42 @@ mod tests {
             Command::Device {
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
                 action: "pair".to_owned(),
+                pairing: None,
             }
             .heard_while_idle(),
             "so is a device action, whatever it asks for"
         );
+        // And a restore: it is what stands the agent up on a replacement,
+        // and gating it on a picker would leave the replacement agentless
+        // in the idle case it exists for. It is a named request, not a
+        // signal read, so the predicate lets it through on its own — the
+        // run loop's gate additionally names it, which the restore test
+        // below pins on the worker itself.
+        assert!(
+            Command::Restore {
+                watching: false,
+                pairing: None,
+            }
+            .heard_while_idle(),
+            "a restore is heard with no picker open"
+        );
         // The names the drop is logged under, so the line is not a blank.
         assert_eq!(Command::Refresh.kind(), "refresh");
         assert_eq!(Command::Watch(true).kind(), "watch");
+        assert_eq!(
+            Command::Restore {
+                watching: false,
+                pairing: None,
+            }
+            .kind(),
+            "restore"
+        );
         assert_eq!(Command::Power(None).kind(), "power");
         assert_eq!(
             Command::Device {
                 address: String::new(),
                 action: String::new(),
+                pairing: None,
             }
             .kind(),
             "device"
@@ -1825,6 +2049,7 @@ mod tests {
         assert!(!stream_ended(&Command::Device {
             address: "AA:BB:CC:DD:EE:FF".to_owned(),
             action: "pair".to_owned(),
+            pairing: None,
         }));
     }
 
@@ -2379,6 +2604,18 @@ mod tests {
 
     impl FakeBlueZ {
         fn start(bus: &TestBus, refuse_first: bool) -> Self {
+            Self::start_with_adapter(bus, refuse_first, None)
+        }
+
+        /// The same stand-in, also answering the object tree and one
+        /// adapter — the halves a restore reads and starts discovery on.
+        /// (`FakeTree`/`FakeAdapter` are defined further down; one owner
+        /// for `org.bluez` is what makes the calls between peers real.)
+        fn start_with_adapter(
+            bus: &TestBus,
+            refuse_first: bool,
+            adapter: Option<Arc<AdapterState>>,
+        ) -> Self {
             let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let manager = AgentManager {
@@ -2387,11 +2624,18 @@ mod tests {
                 refuse_first: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(refuse_first)),
             };
             let connection = zbus::block_on(async {
-                zbus::connection::Builder::address(bus.address.as_str())
-                    .name(BLUEZ)
-                    .serve_at(AGENT_MANAGER_PATH, manager)
-                    .build()
-                    .await
+                let mut builder =
+                    zbus::connection::Builder::address(bus.address.as_str()).name(BLUEZ);
+                builder = builder.serve_at(AGENT_MANAGER_PATH, manager);
+                if let Some(state) = adapter.clone() {
+                    // Both served objects share the one adapter state, the
+                    // way `GetManagedObjects` and `Adapter1` describe the
+                    // same radio in the real daemon.
+                    builder = builder
+                        .serve_at("/", FakeTree(state.clone()))
+                        .serve_at("/org/bluez/hci0", FakeAdapter(state));
+                }
+                builder.build().await
             })
             .expect("a fake BlueZ on the private bus");
             Self {
@@ -2562,9 +2806,18 @@ mod tests {
             !Command::Device {
                 address: "00:00:00:00:00:00".to_owned(),
                 action: "forget".to_owned(),
+                pairing: None,
             }
             .is_signal_read(),
             "so is a device action, whatever it asks for"
+        );
+        assert!(
+            !Command::Restore {
+                watching: false,
+                pairing: None,
+            }
+            .is_signal_read(),
+            "and so is a restore, which stands the agent up"
         );
     }
 
@@ -2603,7 +2856,137 @@ mod tests {
         agent.cancel();
     }
 
-    /// A worker whose thread has ended is not kept.
+    /// What a replacement worker is told, and when it needs telling at all.
+    ///
+    /// The dead thread took three things with it that `Watch(true)` does not
+    /// bring back: the agent registration, the pairing state it answered
+    /// from, and — when no picker was up — nothing at all, which must not
+    /// cost a restore. A picker that is up and no agent yet is the old
+    /// `Watch(true)` in new clothes. And a `Watch(true)` that found the
+    /// corpse is the picker half itself, so no second one follows it. The
+    /// `Arc` identity is the point: the replacement must answer from the
+    /// state BlueZ is already calling, not a copy of it.
+    #[test]
+    fn a_restarted_worker_is_told_what_its_predecessor_knew() {
+        let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+        // Agent standing, picker up: both halves, one command.
+        let standing = Bluetooth {
+            watching: true,
+            pairing: Some(pairing.clone()),
+            ..Default::default()
+        };
+        match standing.restore(&Command::Power(None)) {
+            Some(Command::Restore {
+                watching,
+                pairing: sent,
+            }) => {
+                assert!(watching, "the picker is up");
+                let sent = sent.expect("the agent stands");
+                assert!(
+                    std::sync::Arc::ptr_eq(&sent, &pairing),
+                    "the same Arc, not a copy of its contents"
+                );
+            }
+            other => panic!(
+                "expected a restore, got {}",
+                match other {
+                    Some(command) => command.kind().to_owned(),
+                    None => "none".to_owned(),
+                }
+            ),
+        }
+
+        // Agent standing, no picker: the restore still goes — it is what
+        // stands the agent up, and the idle refreshes that keep its bonds
+        // current follow from `pairing.is_some()` on the worker.
+        let idle_with_agent = Bluetooth {
+            watching: false,
+            pairing: Some(pairing.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            idle_with_agent.restore(&Command::Power(None)),
+            Some(Command::Restore {
+                watching: false,
+                ..
+            })
+        ));
+
+        // No agent, picker up: the old watch replay, and only for a command
+        // that is not itself the watch.
+        let watching_only = Bluetooth {
+            watching: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            watching_only.restore(&Command::Power(None)),
+            Some(Command::Watch(true))
+        ));
+        assert!(
+            watching_only.restore(&Command::Watch(true)).is_none(),
+            "the watch that found the corpse is the restore itself"
+        );
+
+        // Nothing to restore: no picker, no agent.
+        let quiet = Bluetooth::default();
+        assert!(quiet.restore(&Command::Power(None)).is_none());
+        assert!(quiet.restore(&Command::Watch(true)).is_none());
+    }
+
+    /// The pairing state is made once, here, and never by an action that
+    /// cannot pair.
+    ///
+    /// Made by the worker it would die with the worker — which is the bug
+    /// this test pins the absence of: a `pair` or a `connect` (the compound
+    /// one, which pairs first) makes it, every later action carries the
+    /// same `Arc`, and `forget`/`disconnect`/an unknown verb make none, so
+    /// a session that never pairs publishes nothing on the bus.
+    #[test]
+    fn pairing_state_is_made_once_and_only_by_an_action_that_pairs() {
+        let (worker, inbox) = mpsc::channel();
+        let mut bluetooth = Bluetooth {
+            worker: Some(worker),
+            ..Default::default()
+        };
+        // An action that cannot pair does not make it.
+        bluetooth.device("AA:BB:CC:DD:EE:FF".to_owned(), "forget".to_owned());
+        match inbox.try_recv() {
+            Ok(Command::Device { pairing, .. }) => {
+                assert!(pairing.is_none(), "forget does not stand an agent up");
+            }
+            Ok(other) => panic!("expected the forget, got a {}", other.kind()),
+            Err(e) => panic!("expected the forget, got an error: {e}"),
+        }
+        assert!(bluetooth.pairing.is_none());
+
+        // The first pairing action makes it, and carries it with the command.
+        bluetooth.device("AA:BB:CC:DD:EE:FF".to_owned(), "pair".to_owned());
+        let made = bluetooth.pairing.clone().expect("pair made the state");
+        match inbox.try_recv() {
+            Ok(Command::Device { pairing, .. }) => {
+                let carried = pairing.expect("the state travels with the command");
+                assert!(std::sync::Arc::ptr_eq(&carried, &made));
+            }
+            Ok(other) => panic!("expected the pair, got a {}", other.kind()),
+            Err(e) => panic!("expected the pair, got an error: {e}"),
+        }
+
+        // And every later pairing action carries the same one.
+        bluetooth.device("11:22:33:44:55:66".to_owned(), "connect".to_owned());
+        match inbox.try_recv() {
+            Ok(Command::Device { pairing, .. }) => {
+                let carried = pairing.expect("the state travels with the command");
+                assert!(
+                    std::sync::Arc::ptr_eq(&carried, &made),
+                    "one state for the session, not one per action"
+                );
+            }
+            Ok(other) => panic!("expected the connect, got a {}", other.kind()),
+            Err(e) => panic!("expected the connect, got an error: {e}"),
+        }
+    }
+
+    /// A worker that has gone is not kept.
     ///
     /// The sender a dead thread left behind can never deliver anything, so
     /// keeping it made every later picker action a no-op — Bluetooth support
@@ -2618,6 +3001,7 @@ mod tests {
             worker: Some(worker),
             events: None,
             watching: false,
+            pairing: None,
         };
         bluetooth.send(Command::Power(Some(true)));
         assert!(matches!(inbox.try_recv(), Ok(Command::Power(Some(true)))));
@@ -2899,6 +3283,7 @@ mod tests {
             worker: Some(commands),
             events: None,
             watching: true,
+            pairing: None,
         };
         running.forget_picker();
         assert!(
@@ -2912,5 +3297,119 @@ mod tests {
             never_started.worker.is_none(),
             "a scan nobody started must not be what stands a worker up"
         );
+    }
+
+    /// A replacement worker stands the agent up again, republishes it, and
+    /// restores a watching picker's discovery — all from the one pairing
+    /// `Arc` the compositor kept.
+    ///
+    /// Driven against a private bus whose fake BlueZ counts what it was
+    /// offered, so the sequence is the calls issued rather than a decision
+    /// read back to itself. Two fresh workers stand in for the two deaths:
+    /// the first is the standing worker registering, the second the
+    /// replacement registering the same state on its own connection. The
+    /// refusal in between is the retry the `published` flag exists for: a
+    /// registration BlueZ refused must re-offer without re-publishing, which
+    /// zbus would refuse outright.
+    #[test]
+    fn a_replacement_worker_restores_the_agent_and_the_scan() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let count = |n: &std::sync::Arc<std::sync::atomic::AtomicUsize>| n.load(Ordering::SeqCst);
+
+        // One fake owning `org.bluez`, answering the manager, the tree and
+        // the adapter the restore reads and scans on.
+        let state = Arc::new(AdapterState {
+            plugged: AtomicBool::new(true),
+            ..AdapterState::default()
+        });
+        let daemon = FakeBlueZ::start_with_adapter(&bus, true, Some(state.clone()));
+
+        let (events, _) = smithay::reexports::calloop::channel::channel::<Message>();
+        let pairing = std::sync::Arc::new(std::sync::Mutex::new(SharedPairing::default()));
+
+        // The standing worker: registers (refused once), then stands.
+        let mut first = Worker::new(bus.connect(), events.clone());
+        first.pairing = Some(pairing.clone());
+        first.register_agent();
+        assert_eq!(count(&daemon.attempts), 1, "the agent was offered once");
+        assert_eq!(count(&daemon.accepted), 0, "and refused");
+        assert!(first.published, "the object is served, refusal or not");
+        first.register_agent();
+        assert_eq!(
+            count(&daemon.attempts),
+            2,
+            "a refused registration is offered again, without re-publishing"
+        );
+        assert_eq!(count(&daemon.accepted), 1);
+
+        // The replacement: a fresh worker, the same state. It must publish
+        // the adopted `Arc` on its own connection and offer it again, and
+        // the bonds it seeds are BlueZ's own — this fake lists none, so the
+        // set it was handed is replaced by the read, which is the seeding
+        // `register_agent` already does for a fresh state.
+        let mut replacement = Worker::new(bus.connect(), events);
+        replacement.restore(true, Some(pairing.clone()));
+        assert!(
+            replacement.published,
+            "the adopted state is served here too"
+        );
+        assert_eq!(
+            count(&daemon.attempts),
+            3,
+            "a replacement offers the agent its predecessor registered"
+        );
+        assert_eq!(count(&daemon.accepted), 2);
+        assert_eq!(
+            state.starts.load(Ordering::Relaxed),
+            1,
+            "a watching picker's discovery is restored"
+        );
+        assert!(replacement.discovering);
+        assert!(replacement.watching);
+
+        // And it is the same state: a bond recorded through the
+        // compositor's `Arc` is the one the replacement's agent answers
+        // from — the identity `Bluetooth::restore` preserves.
+        let headset = path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        crate::dbus_util::lock_unpoisoned(&pairing).bond(&headset);
+        assert!(crate::dbus_util::lock_unpoisoned(&pairing).authorize_service(&headset));
+    }
+
+    /// The dead pumps' coalescing bit must not silence the replacement's
+    /// signals.
+    ///
+    /// A signal burst coalesced into a `Refresh` queued to the dead worker's
+    /// channel leaves `REFRESH_PENDING` set, because nothing will ever take
+    /// that command; a signal the replacement's pumps then see folds into
+    /// that phantom and is never queued. Bringing the bit down on the
+    /// restart path — which is what `Bluetooth::send` does before queueing
+    /// the restore — is what lets the next signal queue against the
+    /// replacement's own channel.
+    #[test]
+    fn a_stuck_refresh_bit_does_not_silence_the_replacement() {
+        let (dead_commands, _dead_inbox) = mpsc::channel();
+        let (commands, inbox) = mpsc::channel();
+        REFRESH_PENDING.store(false, Ordering::Release);
+        note_refresh(&dead_commands);
+        assert!(
+            REFRESH_PENDING.load(Ordering::Acquire),
+            "the burst coalesced into the dead worker's channel"
+        );
+        // The restart brings the bit down (see `Bluetooth::send`), and the
+        // replacement's first signal queues against its own channel.
+        REFRESH_PENDING.store(false, Ordering::Release);
+        note_refresh(&commands);
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Refresh)),
+            "a signal after the restart must queue a read"
+        );
+        assert!(
+            REFRESH_PENDING.load(Ordering::Acquire),
+            "the bit is set by the replacement's own signal now"
+        );
+        REFRESH_PENDING.store(false, Ordering::Release);
     }
 }
