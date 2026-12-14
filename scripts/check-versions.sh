@@ -7,10 +7,12 @@
 # `viewport-shell-servo`, excluded so their engine-only dependency trees
 # can carry lock files of their own); the two derivations in flake.nix,
 # one per excluded crate; package.json and package-lock.json, whose two
-# version fields npm writes independently; and the six AUR recipes under
-# packaging/aur, the release surface Arch users install from. Bump one
-# and miss another and the mismatch ships: a package reporting a version
-# no tag was cut from.
+# version fields npm writes independently; docs/viewport.1, which every
+# package installs as the manual page; and the six AUR recipes under
+# packaging/aur together with the `.SRCINFO` beside each of them — what
+# the AUR actually serves and builds from — the release surface Arch
+# users install from. Bump one and miss another and the mismatch ships:
+# a package reporting a version no tag was cut from.
 #
 #   scripts/check-versions.sh
 #
@@ -27,10 +29,15 @@
 # derivations are read as attrsets: the string-literal `version` in the
 # same `{ ... }` block as the `pname` that names the package, at any
 # indent and in either order, with comments and string contents
-# excluded. The PKGBUILDs are sourced, as makepkg sources them, so
-# their quoting is bash's business rather than a pattern's. python3
-# (>= 3.11, for tomllib) does the parsing; it is present on every
-# runner this gate runs on, and the gate names it when it is not.
+# excluded. The manual page's `.TH` line is tokenized the way roff
+# quotes it, and its release field read for the version it names. The
+# PKGBUILDs are parsed, never sourced (see aur_metadata: sourcing would
+# run a recipe's code), and each `.SRCINFO` is held field by field to
+# the recipe beside it — indentation, line order and a field that moved
+# cannot hide a version, and a source line that lost its `#commit=` pin
+# cannot pass. python3 (>= 3.11, for tomllib) does the parsing; it is
+# present on every runner this gate runs on, and the gate names it when
+# it is not.
 
 set -euo pipefail
 
@@ -93,6 +100,37 @@ except Exception as exc:  # unreadable, unparseable, or an absent key
     print()
     sys.exit(0)
 print(node if isinstance(node, str) else "")
+PY
+}
+
+# man_version — the version docs/viewport.1's `.TH` line names in its
+# release field (`"viewport 0.12.0"`, the fourth field and what `man`
+# reports on the header line), or empty when it names none. Every
+# PKGBUILD installs the page and `man viewport` shows it, so a bump that
+# misses it ships a manual claiming the old release.
+man_version() {
+  python3 - <<'PY'
+import re
+import shlex
+
+for line in open("docs/viewport.1", encoding="utf-8"):
+    if not line.startswith(".TH"):
+        continue
+    try:
+        fields = shlex.split(line)
+    except ValueError:
+        break
+    for field in fields[2:]:
+        release = re.match(r"viewport[ \t]+(v?\d+(?:\.\d+)+)", field)
+        if release:
+            print(release.group(1).lstrip("v"))
+            raise SystemExit(0)
+        bare = re.fullmatch(r"v?(\d+(?:\.\d+)+)", field)
+        if bare:
+            print(bare.group(1))
+            raise SystemExit(0)
+    break
+print()
 PY
 }
 
@@ -225,17 +263,286 @@ print("\n".join(versions))
 PY
 }
 
-# pkgbuild_var <recipe> <variable> — the variable's value with the
-# recipe sourced, as makepkg sources it, in a subshell so the recipe's
-# functions and top-level commands cannot leak into this script; an
-# unset name (a `-git` recipe's `_tag`, say) prints empty.
-pkgbuild_var() {
-  local file="$1" var="$2"
-  (
-    set +eu
-    . "./$file" >/dev/null 2>&1 || true
-    printf '%s' "${!var:-}"
-  )
+# aur_metadata <expected> <tag_commit> <recipe>... — the six AUR
+# recipes under packaging/aur and the .SRCINFO beside each of them,
+# read structurally and never executed. Prints `check-versions: ...` for
+# every disagreement and exits 1 when there is one.
+#
+# Nothing is sourced. makepkg does source its recipe, but this gate runs
+# in the checkout rather than in a build directory, and sourcing is the
+# one thing here that would run a recipe's code: a top-level command
+# would execute with this script's environment, and `_commit=$(...)`-
+# shaped lines would run whatever they name. So both files are parsed as
+# what they are — a recipe is top-level assignments (scalars, `(...)`
+# arrays, `$name` references to values assigned above them, quoting
+# honoured), and a `.SRCINFO` is `key = value` lines under a pkgbase
+# section and a pkgname one. Function bodies are skipped outright: their
+# heredocs and commands are not metadata, and `pkgver()` is a function
+# here, not the `pkgver=` marker beside it.
+aur_metadata() {
+  python3 - "$@" <<'PY'
+import re
+import sys
+
+expected, tag_commit = sys.argv[1], sys.argv[2]
+recipes = sys.argv[3:]
+source_recipes, git_recipes = recipes[:3], recipes[3:]
+release_form = re.compile(re.escape(expected) + r"\.r\d+\.g[0-9a-f]+")
+
+# The fields `makepkg --printsrcinfo` emits for these packages. The
+# .SRCINFO may name others (a later makepkg grows the set) and they are
+# compared too; this list is the other direction, so a field the recipe
+# has and its published metadata dropped is still caught.
+INFO_KEYS = [
+    "pkgdesc", "pkgver", "pkgrel", "url", "arch", "license", "groups",
+    "makedepends", "checkdepends", "depends", "optdepends", "provides",
+    "conflicts", "replaces", "options", "backup", "noextract", "source",
+    "validpgpkeys", "sha256sums",
+]
+
+problems = []
+
+
+def problem(message):
+    problems.append(message)
+
+
+def render(values):
+    return ", ".join(values) if values else "unset"
+
+
+def substitute(text, assigned):
+    def replace(match):
+        name = match.group(1) or match.group(2)
+        values = assigned.get(name) or [""]
+        return values[0]
+
+    return re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", replace, text
+    )
+
+
+def shell_words(text, assigned):
+    """The words of a bash scalar or array body: quotes delimit, `#` at a
+    word start runs to the end of the line, `$name` takes the value
+    assigned above it."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if char in " \t\n":
+            i += 1
+        elif char == "#":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif char in "'\"":
+            quote = char
+            i += 1
+            word = []
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and quote == '"':
+                    i += 1
+                    if i >= n:
+                        break
+                word.append(text[i])
+                i += 1
+            i += 1
+            out.append(substitute("".join(word), assigned))
+        else:
+            word = []
+            while i < n and text[i] not in " \t\n'\"#":
+                word.append(text[i])
+                i += 1
+            out.append(substitute("".join(word), assigned))
+    return out
+
+
+def split_array(text):
+    """The body of the `(...)` opening at text[0], and the offset just
+    past the `)`, or (None, None) when it does not close in text."""
+    depth = 0
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if char in "'\"":
+            quote = char
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and quote == '"':
+                    i += 1
+                i += 1
+        elif char == "#":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[1:i], i + 1
+        i += 1
+    return None, None
+
+
+def assignments(path):
+    """name -> [value, ...] for the recipe's top-level assignments, in
+    the order and arity `makepkg --printsrcinfo` prints them."""
+    lines = open(path, encoding="utf-8").read().split("\n")
+    found = {}
+    i = 0
+    inside_function = False
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        i += 1
+        if inside_function:
+            # A function ends at the `}` in the first column; every
+            # recipe here writes it there, and its heredoc bodies
+            # contain none.
+            inside_function = stripped != "}"
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(\)\s*\{?\s*$", stripped):
+            inside_function = True
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
+        if not match:
+            continue
+        name, rest = match.group(1), match.group(2)
+        if rest.lstrip().startswith("("):
+            body, _ = split_array(rest.lstrip())
+            while body is None and i < len(lines):
+                rest += "\n" + lines[i]
+                i += 1
+                body, _ = split_array(rest.lstrip())
+            found[name] = shell_words(body or "", found)
+        else:
+            found[name] = shell_words(rest, found)[:1]
+    return found
+
+
+def srcinfo(path):
+    """The .SRCINFO's sections as key -> [value, ...]: a blank line ends
+    the pkgbase section and starts the package's."""
+    sections = [{}]
+    for line in open(path, encoding="utf-8").read().split("\n"):
+        if not line.strip():
+            sections.append({})
+            continue
+        key, separator, value = line.strip().partition(" = ")
+        if separator:
+            sections[-1].setdefault(key, []).append(value)
+    return [section for section in sections if section]
+
+
+def scalar(assigned, name):
+    return (assigned.get(name) or [""])[0]
+
+
+for recipe in source_recipes:
+    recipe_path = f"packaging/aur/{recipe}/PKGBUILD"
+    assigned = assignments(recipe_path)
+    pkgver = scalar(assigned, "pkgver")
+    commit = scalar(assigned, "_commit")
+    tag = scalar(assigned, "_tag")
+
+    tag_version = tag[1:] if tag.startswith("v") else tag
+    if tag_version != expected:
+        problem(f"{recipe_path} (_tag) is {tag or 'unset'}, Cargo.toml is {expected}")
+
+    if pkgver == expected:
+        # At a release `_commit` is the commit the tag points at. Where
+        # the tag is present locally, hold it to that; a shallow CI
+        # checkout without tags still gets every other check here.
+        if tag_commit and commit != tag_commit:
+            problem(
+                f"{recipe_path} (_commit) is {commit or 'unset'}, "
+                f"v{expected} points at {tag_commit}"
+            )
+    elif release_form.fullmatch(pkgver or ""):
+        short = pkgver.rsplit(".g", 1)[1]
+        if not commit.startswith(short):
+            problem(
+                f"{recipe_path} (_commit) is {commit or 'unset'}, "
+                f"pkgver names commit {short}"
+            )
+    else:
+        problem(
+            f"{recipe_path} (pkgver) is {pkgver or 'unset'}, expected "
+            f"{expected} or {expected}.r<N>.g<short> (Cargo.toml is {expected})"
+        )
+
+    if not commit:
+        problem(f"{recipe_path} has no _commit")
+
+aur_commit = ""
+for recipe in source_recipes:
+    recipe_path = f"packaging/aur/{recipe}/PKGBUILD"
+    commit = scalar(assignments(recipe_path), "_commit")
+    if not commit:
+        continue
+    if aur_commit and commit != aur_commit:
+        problem(
+            f"{recipe_path} (_commit) is {commit}, expected {aur_commit} "
+            f"(the other source recipes)"
+        )
+    elif not aur_commit:
+        aur_commit = commit
+
+for recipe in git_recipes:
+    recipe_path = f"packaging/aur/{recipe}/PKGBUILD"
+    marker = scalar(assignments(recipe_path), "pkgver")
+    if not release_form.fullmatch(marker or ""):
+        problem(
+            f"{recipe_path} (pkgver) is {marker or 'unset'}, expected "
+            f"{expected}.r<N>.g<short> (Cargo.toml is {expected})"
+        )
+
+for recipe in recipes:
+    base = f"packaging/aur/{recipe}"
+    assigned = assignments(f"{base}/PKGBUILD")
+    sections = srcinfo(f"{base}/.SRCINFO")
+    info = sections[0] if sections else {}
+    package = sections[1] if len(sections) > 1 else {}
+    name = scalar(assigned, "pkgname")
+
+    if scalar(info, "pkgbase") != name:
+        problem(
+            f"{base}/.SRCINFO (pkgbase) is {scalar(info, 'pkgbase') or 'unset'}, "
+            f"PKGBUILD is {name or 'unset'}"
+        )
+    if scalar(package, "pkgname") != name:
+        problem(
+            f"{base}/.SRCINFO (pkgname) is {scalar(package, 'pkgname') or 'unset'}, "
+            f"PKGBUILD is {name or 'unset'}"
+        )
+
+    # A source line pinning a tag is the failure this check exists for:
+    # the tag can be moved under the package after it is published.
+    tag_pinned = False
+    for value in assigned.get("source", []) + info.get("source", []):
+        if "#tag=" in value:
+            tag_pinned = True
+            problem(
+                f"{base} pins a mutable tag ({value}); the source line must pin "
+                f"#commit=<the commit the tag names>"
+            )
+
+    compared = set(INFO_KEYS) | (set(info) - {"pkgbase"})
+    for key in sorted(compared):
+        if key == "source" and tag_pinned:
+            continue
+        want = assigned.get(key, [])
+        got = info.get(key, [])
+        if want != got:
+            problem(f"{base}/.SRCINFO ({key}) is {render(got)}, PKGBUILD says {render(want)}")
+
+for message in problems:
+    print(f"check-versions: {message}", file=sys.stderr)
+sys.exit(1 if problems else 0)
+PY
 }
 
 expected="$(toml_version Cargo.toml workspace package version)"
@@ -275,80 +582,38 @@ check_one "package-lock.json" \
 check_one "package-lock.json (packages.\"\")" \
   "$(json_version package-lock.json packages "" version)"
 
-# The six AUR recipes. The three source recipes pin the release three
-# ways: `pkgver=` (what the package claims to be), `_tag=` (the tag it
-# was cut from — dead documentation today, since the source line pins
-# by `_commit`, but the one human-readable claim of which release this
-# is), and `_commit=` (the immutable commit the tag points at). All
-# three must agree with Cargo.toml and with each other, or a bump that
-# reached Cargo.toml but not the recipes publishes an AUR package
-# claiming a version no tag was cut from. Between releases a source
-# recipe may instead carry the git-describe form `X.Y.Z.rN.gSHORT`
-# (see "Cutting a release" in packaging/aur/README.md); then `_commit`
-# must be the full form of the commit SHORT names.
+check_one "docs/viewport.1" "$(man_version)"
+
+# The six AUR recipes and the .SRCINFO that publishes each of them. A
+# source recipe pins the release three ways: `pkgver=` (what the package
+# claims to be), `_tag=` (the tag it was cut from — dead documentation
+# today, since the source line pins by `_commit`, but the one
+# human-readable claim of which release this is), and `_commit=` (the
+# immutable commit the tag points at). All three must agree with
+# Cargo.toml and with each other, or a bump that reached Cargo.toml but
+# not the recipes publishes an AUR package claiming a version no tag
+# was cut from. Between releases a source recipe may instead carry the
+# git-describe form `X.Y.Z.rN.gSHORT` (see "Cutting a release" in
+# packaging/aur/README.md); then `_commit` must be the full form of the
+# commit SHORT names.
 #
 # The `-git` twins follow `main` and their `pkgver=` line is a marker
 # makepkg rewrites via `pkgver()` at build time, so only its release
 # prefix — the part that names the tag it describes from — is checked;
 # the `.rN.gSHORT` tail is whatever the last builder saw, by
 # construction.
+#
+# The `.SRCINFO` beside each recipe is what the AUR serves and builds
+# from, never the PKGBUILD in this repository, so it is held to the
+# PKGBUILD field by field rather than merely scanned for a version: a
+# recipe whose source line had moved to `#commit=` while its published
+# metadata still advertised `#tag=` would install a mutable ref and pass
+# every gate that read only the PKGBUILD.
 tag_commit="$(git rev-parse -q --verify "refs/tags/v${expected}^{commit}" 2>/dev/null || true)"
-aur_commit=""
-for recipe in viewport-chromium viewport-webkitgtk viewport-wpe; do
-  pkgbuild="packaging/aur/$recipe/PKGBUILD"
-  pkgver_found="$(pkgbuild_var "$pkgbuild" pkgver)"
-  commit="$(pkgbuild_var "$pkgbuild" _commit)"
-
-  tag="$(pkgbuild_var "$pkgbuild" _tag)"
-  check_one "$pkgbuild (_tag)" "${tag#v}"
-
-  case "$pkgver_found" in
-    "$expected")
-      # At a release `_commit` is the commit the tag points at. Where
-      # the tag is present locally, hold it to that; a shallow CI
-      # checkout without tags still gets every other check here.
-      if [ -n "$tag_commit" ] && [ "$commit" != "$tag_commit" ]; then
-        echo "check-versions: $pkgbuild (_commit) is ${commit:-unset}, v$expected points at $tag_commit" >&2
-        status=1
-      fi
-      ;;
-    "$expected".r*.g*)
-      short="$(printf '%s' "$pkgver_found" | sed 's/.*\.g//')"
-      case "$commit" in
-        "$short"*) ;;
-        *)
-          echo "check-versions: $pkgbuild (_commit) is ${commit:-unset}, pkgver names commit $short" >&2
-          status=1
-          ;;
-      esac
-      ;;
-    *)
-      echo "check-versions: $pkgbuild (pkgver) is ${pkgver_found:-unset}, expected $expected or ${expected}.r<N>.g<short> (Cargo.toml is $expected)" >&2
-      status=1
-      ;;
-  esac
-
-  if [ -z "$commit" ]; then
-    echo "check-versions: $pkgbuild has no _commit" >&2
-    status=1
-  elif [ -n "$aur_commit" ] && [ "$commit" != "$aur_commit" ]; then
-    echo "check-versions: $pkgbuild (_commit) is $commit, expected $aur_commit (the other source recipes)" >&2
-    status=1
-  else
-    aur_commit="$commit"
-  fi
-done
-
-for recipe in viewport-chromium-git viewport-webkitgtk-git viewport-wpe-git; do
-  pkgbuild="packaging/aur/$recipe/PKGBUILD"
-  marker="$(pkgbuild_var "$pkgbuild" pkgver)"
-  case "$marker" in
-    "$expected".r*.g*) ;;
-    *)
-      echo "check-versions: $pkgbuild (pkgver) is ${marker:-unset}, expected ${expected}.r<N>.g<short> (Cargo.toml is $expected)" >&2
-      status=1
-      ;;
-  esac
-done
+if ! aur_metadata "$expected" "$tag_commit" \
+  viewport-chromium viewport-webkitgtk viewport-wpe \
+  viewport-chromium-git viewport-webkitgtk-git viewport-wpe-git; then
+  status=1
+fi
 
 exit "$status"

@@ -39,7 +39,7 @@ pkgbase = viewport-chromium
 	conflicts = viewport-wpe
 	conflicts = viewport-webkitgtk
 	options = !lto
-	source = git+https://github.com/codebam/viewport.git#tag=v0.12.0
+	source = git+https://github.com/codebam/viewport.git#commit=39d06dccb1d97426a3f48bd053da2e702109ebb4
 	sha256sums = SKIP
 
 pkgname = viewport-chromium
