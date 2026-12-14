@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
 # Run the Wayland integration tests against a compositor binary.
 #
+#   cargo build --bin viewport
 #   scripts/integration.sh target/debug/viewport
 #   scripts/integration.sh result/bin/viewport
+#
+# The debug build matters to three of them. output-order, output-revert and
+# workspace drive the control socket from python3, which the compositor only
+# classifies as trusted through VIEWPORT_IPC_TRUST_EXE — a debug-build-only
+# variable (docs/ipc.md § Control-socket trust). A release binary refuses it,
+# so those three skip (77) against one and say they need a debug build; they
+# are not, and cannot be, exercised against `result/bin/viewport`. Under CI a
+# skip is a failure (see strict_tests), which is why the CI job builds and
+# drives `target/debug/viewport` rather than the packaged release binary:
+#
+#   cargo build --bin viewport --bin viewport-shell-gtk
+#   scripts/integration.sh target/debug/viewport
 #
 # These are the tests that define parity between the two compositors — see
 # "Parity, and when the C tree goes" in docs/RUST-REWRITE.md. They take the
@@ -95,71 +108,39 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 
 failed=0
+# The strict-mode policy and the verdict each exit status gets. Sourced so
+# tests/integration-runner.test.sh exercises the real policy without a
+# compositor, and so the rule that only window-rule-blur may skip under
+# VIEWPORT_RULE_TEST_SKIP_SHELL has one owner.
+. "$root/scripts/integration-run.sh"
+
 # CI is not a workstation shell: `foot`, which the view.configured clamp in
 # view-ipc.test.sh needs, is in `workstationShell` while the CI job runs under
 # `nix develop .#rust`. A test that skips for a missing dependency therefore
 # reports a green build over a check nothing automated performs, so under CI a
 # missing dependency is a failure. The tests read `CI` themselves; exporting
-# the policy here keeps it in one place for every suite this script runs, and
-# `VIEWPORT_STRICT_TESTS=0` is the deliberate way out for a run that really
-# cannot have the package.
-case "${CI:-}" in
-""|0|false) ;;
-*) export VIEWPORT_STRICT_TESTS=1 ;;
-esac
-# The one definition of strict, mirroring tests/view-ipc.test.sh so every
-# suite this script and any suite run standalone agree: an explicit
-# VIEWPORT_STRICT_TESTS, or CI itself, makes a missing dependency a failure.
-strict_tests() {
-	case "${VIEWPORT_STRICT_TESTS:-}" in
-	""|0|false) ;;
-	*) return 0 ;;
-	esac
+# the policy here keeps it in one place for every suite this script runs.
+#
+# Only when nothing was named: an explicit VIEWPORT_STRICT_TESTS wins,
+# including the 0/false opt-out. Force-setting it here overwrote exactly the
+# documented way out for a run that cannot have the package.
+if [ -z "${VIEWPORT_STRICT_TESTS:-}" ]; then
 	case "${CI:-}" in
-	""|0|false) return 1 ;;
-	*) return 0 ;;
+	""|0|false) ;;
+	*) export VIEWPORT_STRICT_TESTS=1 ;;
 	esac
-}
-run() {
-	local name=$1
-	shift
-	echo "=== $name"
-	local status=0
-	# Bound every suite: a hung compositor or client must fail as this
-	# suite (GNU timeout exits 124, which reads as FAIL below) with its
-	# name attached, not burn the job-level timeout-minutes unattributed.
-	# Override with VIEWPORT_TEST_TIMEOUT, a GNU timeout duration (120s,
-	# 5m, ...). No timeout binary, no wrapping — the suite still runs.
-	if command -v timeout >/dev/null 2>&1; then
-		timeout -k 10s "${VIEWPORT_TEST_TIMEOUT:-120s}" "$@" || status=$?
-	else
-		"$@" || status=$?
-	fi
-	# 77 is the automake convention a test uses to say it could not run at
-	# all. Outside strict mode that is a skip; under VIEWPORT_STRICT_TESTS
-	# or CI it is a failure — a green run over suites that never ran is the
-	# thing strict mode exists to prevent. The one exemption is a deliberate
-	# opt-out already in effect, VIEWPORT_RULE_TEST_SKIP_SHELL:
-	# window-rule-blur skips under it because a hosted runner cannot run the
-	# real shell at all, which is a known environment limit rather than a
-	# missing package this shell could simply install.
-	if [ "$status" -eq 0 ]; then
-		echo "=== $name: pass"
-	elif [ "$status" -eq 77 ]; then
-		if strict_tests && [ -z "${VIEWPORT_RULE_TEST_SKIP_SHELL:-}" ]; then
-			echo "=== $name: FAIL (skipped under VIEWPORT_STRICT_TESTS/CI — a dependency this run required was missing)" >&2
-			failed=1
-		else
-			echo "=== $name: skipped"
-		fi
-	else
-		echo "=== $name: FAIL" >&2
-		failed=1
-	fi
-}
+fi
 
 # Every test, then the verdict — a run that stops at the first failure tells
 # you less than one that says which of them are broken.
+#
+# The harness's own policy first, both cheap and neither needing Wayland: the
+# verdict each exit status gets (and the one skip the shell opt-out excuses),
+# then the trust-dependent suites' skip path against a stub that starts up
+# like a release build.
+run integration-runner "$root/tests/integration-runner.test.sh"
+run ipc-trust-release "$root/tests/ipc-trust-release.test.sh"
+
 run capture-tiling "$root/tests/capture.test.sh" \
 	"$VIEWPORT" "$work/paint-client" "$work/capture-client" tiling
 run capture-scrolling "$root/tests/capture.test.sh" \
@@ -190,16 +171,8 @@ run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 # that has no cargo at all. A build that runs and fails is different, and is
 # reported as a failure rather than falling through to the skip — swallowing
 # it with `|| true` turned a broken example into a green run over a suite
-# that never ran, which is the same hole strict mode below exists to close.
-strict_skip() {
-	local name=$1 reason=$2
-	if strict_tests; then
-		echo "=== $name: FAIL ($reason under VIEWPORT_STRICT_TESTS/CI)" >&2
-		failed=1
-	else
-		echo "=== $name: skipped, $reason"
-	fi
-}
+# that never ran, which is the same hole strict mode exists to close. The
+# verdict for that case is strict_skip, in scripts/integration-run.sh.
 
 # Build a cargo example the suites below drive. Returns non-zero (and records
 # the failure under the suite's name) when cargo ran and the build failed, so

@@ -13,6 +13,27 @@ to summarise rather than to duplicate.
 
 ### Fixed
 
+- Release builds now say when they refuse `VIEWPORT_IPC_TRUST_EXE`. The
+  refusal was silent, which from outside the compositor is indistinguishable
+  from a debug build that honoured the variable — and
+  `scripts/integration.sh result/bin/viewport` is a documented invocation.
+  The three suites that drive the control socket from `python3`
+  (`output-order`, `output-revert`, `workspace`) now read that line and skip
+  (77) against a release binary with the debug build named, instead of
+  exporting the variable anyway and failing at their first privileged
+  request. The CI job builds `target/debug/viewport` for them, as it already
+  did; `scripts/integration.sh` now documents that as required rather than
+  incidental.
+- `VIEWPORT_STRICT_TESTS=0`/`false` now wins over CI. `scripts/integration.sh`
+  force-set the variable under CI, and every suite's own `strict_tests()`
+  then consulted `CI` again, so the documented opt-out did not exist at all:
+  a CI-shaped run that genuinely could not have a dependency could not skip
+  it. An explicit value now decides in both the script and the suites.
+- `VIEWPORT_RULE_TEST_SKIP_SHELL` now exempts only `window-rule-blur` from a
+  strict-mode exit-77 failure. It exempted every suite, so any missing
+  dependency anywhere in the run passed as a skip — the hole strict mode
+  exists to close.
+
 - The barrier clock's quiet stretch is now a second of wall time, not sixty
   ticks. The tick is armed at the fastest output's period, so counting ticks
   stopped the clock after a quarter of a second of empty rounds on a 240 Hz

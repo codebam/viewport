@@ -71,6 +71,15 @@ a query may gain the right to be asked by anyone (as `output.query` did
 in 0.10.0), and taking one away is a breaking change unless it is a
 security fix (see below).
 
+Trust is not configurable in a shipped build: release binaries refuse
+`VIEWPORT_IPC_TRUST_EXE`, and there is no flag or second channel that relaxes
+the gate — the capability-based replacement is deferred, not replaced by a
+convenience switch (`docs/ipc.md` § Control-socket trust). The integration
+suites that need a trusted same-user peer therefore run against a debug build
+and skip (77) against a release one. Recorded here so a release-safe channel
+is added deliberately, with its own contract, rather than as a testing
+shortcut.
+
 ### The config schema
 
 The three tiers — the bootstrap `config.json`, the runtime `config.*`
@@ -108,9 +117,10 @@ tolerance that an unknown flag is logged and ignored. The documented
 `VIEWPORT_ALLOW_REMOTE_SHELL`, `VIEWPORT_SOCKET`, and the rest named in
 `docs/configuration.md` — are covered. The diagnostic and test variables
 (`VIEWPORT_DUMP_*`, `VIEWPORT_FRAME_LOG`, `VIEWPORT_POINTER_DEBUG`,
-`VIEWPORT_COMMIT_TIMING`, `VIEWPORT_IPC_TRUST_EXE`,
-`VIEWPORT_UNSAFE_NO_CONSENT`, and friends) are explicitly not: they exist
-to be changed when debugging needs them to change.
+`VIEWPORT_COMMIT_TIMING`, `VIEWPORT_IPC_TRUST_EXE` — debug builds only, and
+release builds refuse it and log the refusal — `VIEWPORT_UNSAFE_NO_CONSENT`,
+and friends) are explicitly not: they exist to be changed when debugging
+needs them to change.
 
 ### The NixOS module
 

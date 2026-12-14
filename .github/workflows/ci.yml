@@ -188,6 +188,13 @@ jobs:
       # in the compositor's own process. The out-of-process shell is
       # built too (see VIEWPORT_RULE_TEST_SKIP_SHELL below: this runner
       # cannot run it, a developer machine can).
+      #
+      # The debug build is not a shortcut: output-order, output-revert and
+      # workspace drive the control socket from python3 and need the
+      # debug-only VIEWPORT_IPC_TRUST_EXE (docs/ipc.md § Control-socket
+      # trust). A release binary refuses that variable, and under CI a skip
+      # is a failure, so `cargo build --bin viewport` here is what keeps
+      # those three running rather than excused.
       - name: Wayland integration tests
         env:
           # No GPU on a hosted runner, so this is where it lands anyway.

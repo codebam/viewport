@@ -37,7 +37,8 @@ fi
 
 strict_tests() {
 	case "${VIEWPORT_STRICT_TESTS:-}" in
-	""|0|false) ;;
+	"") ;;
+	0|false) return 1 ;;
 	*) return 0 ;;
 	esac
 	case "${CI:-}" in

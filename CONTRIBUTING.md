@@ -21,9 +21,14 @@ scripts/integration.sh target/debug/viewport   # the Wayland integration tests
 `scripts/integration.sh` takes the path to a compositor binary and does not
 care which language wrote it: it starts it headless, drives it with real
 clients over a real socket, and checks what comes back. `cargo build --bin
-viewport` first, then hand it the result. `nix develop` on its own is the
-fuller workstation shell; `nix develop .#wpe` is the one that also builds WPE
-WebKit, which is hours, so it is behind a shell of its own:
+viewport` first, then hand it the result. Three of the suites —
+`output-order`, `output-revert` and `workspace` — need a debug build: they
+drive the control socket from `python3`, release builds refuse
+`VIEWPORT_IPC_TRUST_EXE` (`docs/ipc.md` § Control-socket trust), and so they
+skip (77) against a release binary with that requirement named.
+`nix develop` on its own is the fuller workstation shell; `nix develop .#wpe`
+is the one that also builds WPE WebKit, which is hours, so it is behind a
+shell of its own:
 
 ```sh
 nix build .#wpewebkit   # do this once, deliberately, before anything else

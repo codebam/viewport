@@ -350,7 +350,8 @@ gates:
   `/proc/<pid>/exe` and comparing it with `current_exe()`. This is how
   `viewport msg` works without a token. A debug build additionally trusts
   `VIEWPORT_IPC_TRUST_EXE` for the integration harness; release builds refuse
-  that variable.
+  that variable and log the refusal when it is set, so a test run can tell
+  which build it is talking to.
 
 The second classification is forgeable **by design**: any same-user process
 that executes the compositor binary can present the same path, receive the
@@ -365,6 +366,28 @@ private events and privileged requests. It is deferred because it changes the
 shell launch protocol, `viewport msg`, and every `--subscribe` script — the
 current same-executable trust is what keeps those working without a token.
 Until it lands, treat 0600 as "same user may connect", not "trusted".
+
+### Testing against the trust gate
+
+The gate has no runtime switch, deliberately: release builds refuse
+`VIEWPORT_IPC_TRUST_EXE`, the capability above is deferred rather than
+replaced by a second channel, and there is no flag that turns the gate off in
+a shipped binary. A release artefact therefore cannot be driven from a
+same-user test process that is neither the compositor nor its supervised
+shell.
+
+The three suites that need such a process — `output-order`, `output-revert`
+and `workspace` — drive the socket from `python3`, so they run against a
+debug build and skip (exit 77) against a release one, naming the build they
+need. Under CI, where a skip is a failure, the job builds
+`target/debug/viewport`; the packaged release binary is not what those three
+suites exercise, and cannot be while the refusal stands.
+
+```sh
+cargo build --bin viewport
+scripts/integration.sh target/debug/viewport   # everything
+scripts/integration.sh result/bin/viewport     # those three skip
+```
 
 At most sixty-four connections are registered at once. One past that is closed
 as soon as it is accepted — before it is given a framer or a slot — because each

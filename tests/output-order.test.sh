@@ -20,6 +20,11 @@ set -uo pipefail
 
 VIEWPORT=${1:?usage: output-order.test.sh VIEWPORT}
 
+# The shared check for whether this compositor honoured the debug-only trust
+# variable this suite sets below.
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/tests/support/ipc-trust.sh"
+
 WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
@@ -50,9 +55,9 @@ export WLR_RENDERER=${VP_RENDERER:-vulkan}
 # The control socket treats a same-UID process as untrusted unless it is the
 # shell this compositor started or the compositor binary itself. This test
 # drives the socket from python3, so name that executable as trusted, exactly
-# as the cargo test harness names its own. The compositor honours the
-# variable in debug builds only, which is what scripts/integration.sh and
-# CONTRIBUTING build here.
+# as the cargo test harness names its own. Debug builds honour the variable;
+# a release build refuses it, and require_ipc_trust_exe below skips (77) with
+# the reason named rather than failing at the first privileged request.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
 printf '{ "layout": "tiling" }\n' >"$WORK/config.json"
@@ -72,6 +77,11 @@ if [ -z "$SOCK" ]; then
 	tail -20 "$LOG" >&2
 	exit 2
 fi
+
+# A release build refuses VIEWPORT_IPC_TRUST_EXE, and every message this
+# suite sends is privileged. Skip with the debug build named rather than
+# report the refusal as a compositor bug.
+require_ipc_trust_exe "$LOG"
 
 # The socket has to stay open past the send: handle_client_event() closes the
 # client on WL_EVENT_HANGUP before reading, so send-then-close drops the command.

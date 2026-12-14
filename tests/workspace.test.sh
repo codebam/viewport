@@ -14,6 +14,11 @@ set -uo pipefail
 VIEWPORT=${1:?usage: workspace.test.sh VIEWPORT WS_CLIENT}
 WS_CLIENT=${2:?}
 
+# The shared check for whether this compositor honoured the debug-only trust
+# variable this suite sets below.
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/tests/support/ipc-trust.sh"
+
 WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
@@ -41,9 +46,9 @@ export XDG_RUNTIME_DIR="$WORK/runtime"
 # The control socket treats a same-UID process as untrusted unless it is the
 # shell this compositor started or the compositor binary itself. This test
 # drives the socket from python3, so name that executable as trusted, exactly
-# as the cargo test harness names its own. The compositor honours the
-# variable in debug builds only, which is what scripts/integration.sh and
-# CONTRIBUTING build here.
+# as the cargo test harness names its own. Debug builds honour the variable;
+# a release build refuses it, and require_ipc_trust_exe below skips (77) with
+# the reason named.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
 "$VIEWPORT" --headless --timeout 1 >"$LOG" 2>&1 &
@@ -68,6 +73,11 @@ fi
 export WAYLAND_DISPLAY
 export WS_CLIENT
 echo "ok   the compositor is up on $WAYLAND_DISPLAY, socket at $SOCK"
+
+# A release build refuses VIEWPORT_IPC_TRUST_EXE, and this suite's
+# workspace.list is privileged. Skip with the debug build named rather than
+# report the refusal as a compositor bug.
+require_ipc_trust_exe "$LOG"
 
 timeout 60 python3 -u - "$SOCK" >"$WORK/py.log" 2>&1 <<'PY'
 import json, os, socket, subprocess, sys, time
