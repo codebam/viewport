@@ -22,6 +22,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -700,15 +701,24 @@ impl Worker {
     /// worse than a stale one.
     fn read(&self) -> PowerSnapshot {
         let connection = self.connection.clone();
-        crate::dbus_util::with_deadline(READ_TIMEOUT, "power-read", move || {
+        let answered = crate::dbus_util::with_deadline(READ_TIMEOUT, "power-read", move || {
             read_snapshot(&connection)
-        })
-        .unwrap_or_else(|| {
-            tracing::warn!(
-                "power: the bus did not answer within {READ_TIMEOUT:?}; keeping the last snapshot"
-            );
-            self.last.clone()
-        })
+        });
+        match answered {
+            Deadline::Answered(snapshot) => snapshot,
+            Deadline::Expired => {
+                tracing::warn!(
+                    "power: the bus did not answer within {READ_TIMEOUT:?}; keeping the last snapshot"
+                );
+                self.last.clone()
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "power: the bus could not be asked: no deadline thread: {error}; keeping the last snapshot"
+                );
+                self.last.clone()
+            }
+        }
     }
 
     fn set_profile(&self, profile: &str) {

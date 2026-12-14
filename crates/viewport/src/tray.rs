@@ -35,6 +35,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::NameRequestExt as _;
 use crate::dbus::sync::ProxyExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -1123,9 +1124,11 @@ fn sweep_orphans(
             crate::dbus::sync::DBusProxyExt::get_name_owner(&bus, bus_name).ok()
         });
         match asked {
-            Some(Some(_)) => {}
-            Some(None) => gone.push(name),
-            None => {}
+            Deadline::Answered(Some(_)) => {}
+            Deadline::Answered(None) => gone.push(name),
+            // Neither an expiry nor a thread this process could not start is
+            // an ownerless answer, so both leave the item alone.
+            Deadline::Expired | Deadline::Unspawned(_) => {}
         }
     }
     gone
@@ -1371,16 +1374,18 @@ struct Fetched {
 ///
 /// Only [`Self::TimedOut`] is the item's own failure, and only it says the
 /// application behind it has stopped answering the bus. A `GetAll` the item
-/// answered with an error, and a proxy this process could not even build, both
-/// leave the question open: the item keeps what it published and the next
-/// signal asks again. Freezing it for the rest of the session is reserved for
-/// the case that actually means it is wedged.
+/// answered with an error, a proxy this process could not even build, and a
+/// read no deadline thread could be started for, all leave the question open:
+/// the item keeps what it published and the next signal asks again. Freezing
+/// it for the rest of the session is reserved for the case that actually means
+/// it is wedged.
 enum Answer {
     /// It answered with its whole property set.
     Published(Box<Fetched>),
     /// It answered the bus, with an error.
     Refused(String),
-    /// The proxy could not be built, so nothing was asked.
+    /// Nothing was asked: the proxy could not be built, or no deadline thread
+    /// could be started for the read.
     Unasked,
     /// It did not answer within [`ITEM_TIMEOUT`].
     TimedOut,
@@ -1398,7 +1403,7 @@ impl Answer {
 /// zbus's blocking calls take no deadline, so the deadline is taken around
 /// them — see [`crate::dbus_util::with_deadline`], which is this and which the
 /// tray shares with the other bus services.
-fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> Deadline<T> {
     crate::dbus_util::with_deadline(ITEM_TIMEOUT, "tray-item", io)
 }
 
@@ -2039,9 +2044,12 @@ impl Worker {
                 connection.take_name(asked.as_str(), crate::dbus::name_flags())
             });
             match reply {
-                Some(reply) => crate::dbus::log_name_reply(&name, reply),
-                None => {
+                Deadline::Answered(reply) => crate::dbus::log_name_reply(&name, reply),
+                Deadline::Expired => {
                     tracing::warn!("could not ask for {name}: past {ITEM_TIMEOUT:?}")
+                }
+                Deadline::Unspawned(error) => {
+                    tracing::warn!("could not ask for {name}: no deadline thread: {error}")
                 }
             }
         }
@@ -2074,12 +2082,15 @@ impl Worker {
             let asked = name.clone();
             let released = with_deadline(move || connection.drop_name(asked.as_str()));
             match released {
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
+                Deadline::Answered(Ok(_)) => {}
+                Deadline::Answered(Err(e)) => {
                     tracing::warn!("could not release {name}: {e}");
                 }
-                None => {
+                Deadline::Expired => {
                     tracing::warn!("could not release {name}: past {ITEM_TIMEOUT:?}");
+                }
+                Deadline::Unspawned(error) => {
+                    tracing::warn!("could not release {name}: no deadline thread: {error}");
                 }
             }
         }
@@ -2314,12 +2325,17 @@ impl Worker {
             ))
         });
         match sent {
-            Some(Ok(())) => {}
-            Some(Err(e)) => {
+            Deadline::Answered(Ok(())) => {}
+            Deadline::Answered(Err(e)) => {
                 tracing::debug!("tray: could not announce {exposed} unregistered: {e}")
             }
-            None => {
+            Deadline::Expired => {
                 tracing::debug!("tray: announcing {exposed} unregistered ran past {ITEM_TIMEOUT:?}")
+            }
+            Deadline::Unspawned(error) => {
+                tracing::debug!(
+                    "tray: announcing {exposed} unregistered could not be asked: no deadline thread: {error}"
+                )
             }
         }
     }
@@ -2436,9 +2452,20 @@ impl Worker {
         match answered {
             // Outlasted the deadline: the one answer that means the item has
             // stopped answering the bus.
-            None => Answer::TimedOut,
-            Some(Ok(values)) => Answer::Published(Box::new(fetched_from(&values))),
-            Some(Err(e)) => Answer::Refused(e.to_string()),
+            Deadline::Expired => Answer::TimedOut,
+            // No thread, so nothing was asked. The item is not marked wedged
+            // over a deadline this process could not take: it keeps what it
+            // published and the next signal asks again, exactly as it does
+            // when a proxy could not be built.
+            Deadline::Unspawned(error) => {
+                tracing::debug!(
+                    "{}: no deadline thread for a property read: {error}; leaving it as it was",
+                    self.entries[index].item.id
+                );
+                Answer::Unasked
+            }
+            Deadline::Answered(Ok(values)) => Answer::Published(Box::new(fetched_from(&values))),
+            Deadline::Answered(Err(e)) => Answer::Refused(e.to_string()),
         }
     }
 
@@ -2527,24 +2554,37 @@ impl Worker {
             };
             (rows, icons, icon_bytes, names)
         });
-        let Some((rows, icons, icon_bytes, names)) = built else {
-            tracing::warn!(
-                "{id} took longer than {}s to build a menu; leaving it to its own window",
-                ITEM_TIMEOUT.as_secs()
-            );
-            // A menu fetch that ran past its deadline is the same evidence
-            // a property fetch past its deadline is: the application
-            // behind the menu object has stopped answering. Mark it, so
-            // the next click does not repay the full menu timeout to
-            // learn it again — the unresponsive arm above falls back to
-            // the application's own window at once, and only a
-            // re-registration revives the item, exactly as for a wedged
-            // fetch. The icon caches taken for the build are left with
-            // the thread that outlived them, as they were.
-            self.entries[index].unresponsive = true;
-            note_unresponsive(id);
-            self.call(id, "ContextMenu", (x, y));
-            return;
+        let (rows, icons, icon_bytes, names) = match built {
+            Deadline::Answered(built) => built,
+            Deadline::Expired => {
+                tracing::warn!(
+                    "{id} took longer than {}s to build a menu; leaving it to its own window",
+                    ITEM_TIMEOUT.as_secs()
+                );
+                // A menu fetch that ran past its deadline is the same evidence
+                // a property fetch past its deadline is: the application
+                // behind the menu object has stopped answering. Mark it, so
+                // the next click does not repay the full menu timeout to
+                // learn it again — the unresponsive arm above falls back to
+                // the application's own window at once, and only a
+                // re-registration revives the item, exactly as for a wedged
+                // fetch. The icon caches taken for the build are left with
+                // the thread that outlived them, as they were.
+                self.entries[index].unresponsive = true;
+                note_unresponsive(id);
+                self.call(id, "ContextMenu", (x, y));
+                return;
+            }
+            // No thread, so no menu was asked for and nothing was learned
+            // about whether the item answers: it is not marked unresponsive,
+            // and this click falls back to the application's own window.
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "{id}: no deadline thread for a menu build: {error}; leaving it to its own window"
+                );
+                self.call(id, "ContextMenu", (x, y));
+                return;
+            }
         };
         self.icons = icons;
         self.icon_bytes = icon_bytes;
@@ -2755,12 +2795,17 @@ impl Worker {
                 &(item, event_name, zbus::Variant::from(0i32), 0u32),
             )
         }) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => {
+            Deadline::Answered(Ok(())) => {}
+            Deadline::Answered(Err(e)) => {
                 tracing::debug!("{id}: menu {event} on {item} failed: {e}");
             }
-            None => {
+            Deadline::Expired => {
                 tracing::debug!("{id}: menu {event} on {item} ran past {ITEM_TIMEOUT:?}");
+            }
+            Deadline::Unspawned(error) => {
+                tracing::debug!(
+                    "{id}: menu {event} on {item} could not be asked: no deadline thread: {error}"
+                );
             }
         }
     }
@@ -2818,13 +2863,16 @@ impl Worker {
             (url, icons, icon_bytes, names)
         });
         match resolved {
-            Some((url, icons, icon_bytes, names)) => {
+            Deadline::Answered((url, icons, icon_bytes, names)) => {
                 self.icons = icons;
                 self.icon_bytes = icon_bytes;
                 self.names = names;
                 url
             }
-            None => None,
+            // Neither a resolution that outlived the stopwatch nor one whose
+            // thread could not be started has an icon to answer with; the
+            // caches went with the closure either way.
+            Deadline::Expired | Deadline::Unspawned(_) => None,
         }
     }
 
@@ -2881,15 +2929,18 @@ impl Worker {
         };
         let asked_method = method.to_owned();
         match with_deadline(move || proxy.notify(&asked_method, &body)) {
-            Some(Ok(())) => {}
+            Deadline::Answered(Ok(())) => {}
             // Not a warning. Items answer `UnknownMethod` for the calls they
             // do not implement — `SecondaryActivate` especially — and a middle
             // click on one of those is not a fault.
-            Some(Err(e)) => {
+            Deadline::Answered(Err(e)) => {
                 tracing::debug!("{id}: {method} failed: {e}");
             }
-            None => {
+            Deadline::Expired => {
                 tracing::debug!("{id}: {method} ran past {ITEM_TIMEOUT:?}");
+            }
+            Deadline::Unspawned(error) => {
+                tracing::debug!("{id}: {method} could not be asked: no deadline thread: {error}");
             }
         }
     }
@@ -2987,7 +3038,9 @@ fn pixmap_from_fetched(fetched: &Fetched, attention: bool) -> Option<String> {
         return None;
     }
     let variant = variant.clone();
-    with_deadline(move || pixmap_url(variant)).flatten()
+    with_deadline(move || pixmap_url(variant))
+        .answered()
+        .flatten()
 }
 
 /// Remember one resolved icon in `icons`, evicting when either cap is
@@ -3345,12 +3398,15 @@ impl MenuSink for MenuObject {
         match with_deadline(move || {
             proxy.notify("Event", &(item, name, zbus::Variant::from(0i32), 0u32))
         }) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => {
+            Deadline::Answered(Ok(())) => {}
+            Deadline::Answered(Err(e)) => {
                 tracing::debug!("{id}: menu event failed: {e}");
             }
-            None => {
+            Deadline::Expired => {
                 tracing::debug!("{id}: menu event ran past {ITEM_TIMEOUT:?}");
+            }
+            Deadline::Unspawned(error) => {
+                tracing::debug!("{id}: menu event could not be asked: no deadline thread: {error}");
             }
         }
     }

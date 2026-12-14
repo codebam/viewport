@@ -21,6 +21,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 
 use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::ProxyExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -474,8 +475,15 @@ impl Worker {
                 })
             }
         });
-        let Some(Ok(listed)) = listed else {
-            return None;
+        let listed = match listed {
+            Deadline::Answered(Ok(listed)) => listed,
+            // A refusal and an expiry both leave no player to show; the next
+            // signal asks again.
+            Deadline::Answered(Err(_)) | Deadline::Expired => return None,
+            Deadline::Unspawned(error) => {
+                tracing::warn!("mpris: the bus could not be asked: no deadline thread: {error}");
+                return None;
+            }
         };
         let names = player_names(
             listed
@@ -513,10 +521,16 @@ impl Worker {
         match crate::dbus_util::with_deadline(PLAYER_TIMEOUT, "mpris-status", move || {
             proxy.property::<String>("PlaybackStatus")
         }) {
-            Some(Ok(status)) => status,
-            Some(Err(_)) => String::new(),
-            None => {
+            Deadline::Answered(Ok(status)) => status,
+            Deadline::Answered(Err(_)) => String::new(),
+            Deadline::Expired => {
                 self.stopped_answering(name);
+                String::new()
+            }
+            // Nothing was asked, so nothing is known about the player: it is
+            // not marked unresponsive over a thread this process could not get.
+            Deadline::Unspawned(error) => {
+                tracing::warn!("mpris: {name} could not be asked: no deadline thread: {error}");
                 String::new()
             }
         }
@@ -616,10 +630,17 @@ impl Worker {
                 proxy.property("CanPlay").unwrap_or(false),
             )
         });
-        let Some((metadata, status, can_go_next, can_go_previous, can_pause, can_play)) = fetched
-        else {
-            self.stopped_answering(name);
-            return None;
+        let (metadata, status, can_go_next, can_go_previous, can_pause, can_play) = match fetched {
+            Deadline::Answered(fields) => fields,
+            Deadline::Expired => {
+                self.stopped_answering(name);
+                return None;
+            }
+            // Not asked is not the player's failure — see [`Self::status`].
+            Deadline::Unspawned(error) => {
+                tracing::warn!("mpris: {name} could not be asked: no deadline thread: {error}");
+                return None;
+            }
         };
         Self::from_metadata(
             name,

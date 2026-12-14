@@ -47,27 +47,86 @@ pub fn owned<'a, T: Into<Variant<'a>>>(value: T) -> OwnedVariant {
         .expect("a D-Bus value is never a file descriptor")
 }
 
+/// What became of one piece of I/O handed to a deadline thread.
+///
+/// Three outcomes rather than an `Option`, because the two ways of coming back
+/// without an answer are not the same fact. [`Self::Expired`] is the work's own
+/// failure — a peer that did not answer inside its `timeout` — and
+/// [`Self::Unspawned`] is this process's: no thread could be made to ask at
+/// all. Flattened into one `None`, the second read as the first, and a
+/// thread-exhausted session reported every bus service as wedged: the tray
+/// froze an item for the rest of the session over a thread it never got, and
+/// MPRIS marked a player unresponsive that was never asked anything.
+pub enum Deadline<T> {
+    /// It finished inside the deadline.
+    Answered(T),
+    /// It outlasted the deadline. The thread it was handed to goes on trying
+    /// in the background and is collected by the connection's own method
+    /// timeout, while the caller gets on with the rest of its queue.
+    Expired,
+    /// No thread could be started, so nothing was asked.
+    Unspawned(std::io::Error),
+}
+
+impl<T> Deadline<T> {
+    /// The answer, if one came; `None` for both ways of not getting one.
+    ///
+    /// Only for callers whose behaviour is the same either way. One that names
+    /// the missing answer out loud — a peer that stopped answering, an item to
+    /// freeze — must match on the variants instead, or it is the conflation
+    /// this type exists to stop.
+    pub fn answered(self) -> Option<T> {
+        match self {
+            Self::Answered(value) => Some(value),
+            Self::Expired | Self::Unspawned(_) => None,
+        }
+    }
+}
+
 /// Run one piece of I/O on a throwaway thread, and wait with a stopwatch.
 ///
 /// zbus's blocking calls take no deadline, so the deadline is taken around
-/// them. `None` means the call outlasted `timeout`; the thread it was handed
-/// to goes on trying in the background and is collected by the connection's
-/// own method timeout, while this one gets on with the rest of its queue.
-/// That makes the loser of the race a bounded leak rather than an unbounded
-/// one, which is the best a blocking API offers.
+/// them. [`Deadline::Expired`] means the call outlasted `timeout`; the thread
+/// it was handed to goes on trying in the background and is collected by the
+/// connection's own method timeout, while this one gets on with the rest of
+/// its queue. That makes the loser of the race a bounded leak rather than an
+/// unbounded one, which is the best a blocking API offers.
+///
+/// [`Deadline::Unspawned`] is kept apart from that, because a thread that
+/// could not be started says nothing at all about the peer.
 pub fn with_deadline<T: Send + 'static>(
     timeout: std::time::Duration,
     name: &str,
     io: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
+) -> Deadline<T> {
     let (done, answered) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name(format!("dbus-{name}"))
         .spawn(move || {
             let _ = done.send(io());
-        })
-        .ok()?;
-    answered.recv_timeout(timeout).ok()
+        });
+    settle(spawned, answered, timeout)
+}
+
+/// The classification half of [`with_deadline`], split out so both ways of
+/// coming back without an answer are tested without needing a real thread to
+/// fail to start.
+fn settle<T>(
+    spawned: std::io::Result<std::thread::JoinHandle<()>>,
+    answered: std::sync::mpsc::Receiver<T>,
+    timeout: std::time::Duration,
+) -> Deadline<T> {
+    if let Err(error) = spawned {
+        // The closure went with it, and so did the sender: nothing was asked.
+        return Deadline::Unspawned(error);
+    }
+    // `Disconnected` here is the deadline thread dying without sending — the
+    // io panicked — which is not a peer that refused to answer either, but it
+    // has already printed its own panic and there is no value to report.
+    match answered.recv_timeout(timeout) {
+        Ok(value) => Deadline::Answered(value),
+        Err(_) => Deadline::Expired,
+    }
 }
 
 /// One thread reading one match rule, turning messages into commands.
@@ -203,15 +262,50 @@ mod tests {
     }
 
     #[test]
-    fn with_deadline_returns_result_before_timeout_and_none_on_expiry() {
+    fn with_deadline_answers_before_the_deadline_and_expires_after_it() {
         let fast = with_deadline(Duration::from_secs(1), "fast", || 7usize);
-        assert_eq!(fast, Some(7));
+        assert!(matches!(fast, Deadline::Answered(7)));
 
         let slow = with_deadline(Duration::from_millis(20), "slow", || {
             std::thread::sleep(Duration::from_millis(200));
             99usize
         });
-        assert_eq!(slow, None);
+        assert!(
+            matches!(slow, Deadline::Expired),
+            "a call that outlasted the stopwatch is an expiry, not an answer"
+        );
+    }
+
+    /// A thread that could not be started is this process's failure, not the
+    /// peer's, so it must not come back looking like an expired deadline.
+    /// Flattened into the same `None`, it made a thread-exhausted session
+    /// freeze every tray item for the rest of the session over a question that
+    /// was never asked.
+    #[test]
+    fn a_deadline_that_could_not_be_taken_is_not_an_expiry() {
+        let (_sender, answered) = std::sync::mpsc::sync_channel::<usize>(1);
+        let unspawned = settle(
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            answered,
+            Duration::from_millis(20),
+        );
+        match unspawned {
+            Deadline::Unspawned(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock)
+            }
+            Deadline::Expired => panic!("no thread is not the peer failing to answer"),
+            Deadline::Answered(_) => panic!("nothing was asked"),
+        }
+    }
+
+    /// The other half of the same split, on a thread that really was started
+    /// and really did outlast the stopwatch.
+    #[test]
+    fn a_started_thread_that_outlasts_the_stopwatch_expires() {
+        let (_sender, answered) = std::sync::mpsc::sync_channel::<usize>(1);
+        let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200)));
+        let expired = settle(Ok(handle), answered, Duration::from_millis(20));
+        assert!(matches!(expired, Deadline::Expired));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::dbus::sync::connection::BuildBlocking as _;
 
 use crate::dbus::sync::EmitSignalExt as _;
 use crate::dbus::sync::NameRequestExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -96,11 +97,14 @@ fn emit_setting(
         )
     });
     match timed_out {
-        Some(Ok(())) => {}
-        Some(Err(e)) => tracing::warn!("could not announce {namespace}/{key}: {e}"),
-        None => tracing::warn!(
+        Deadline::Answered(Ok(())) => {}
+        Deadline::Answered(Err(e)) => tracing::warn!("could not announce {namespace}/{key}: {e}"),
+        Deadline::Expired => tracing::warn!(
             "announcing {namespace}/{key} timed out after {:?}",
             EMIT_TIMEOUT
+        ),
+        Deadline::Unspawned(error) => tracing::warn!(
+            "announcing {namespace}/{key} could not be asked: no deadline thread: {error}"
         ),
     }
 }
