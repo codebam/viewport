@@ -48,6 +48,7 @@
 
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const css = require('./css.js');
@@ -110,26 +111,53 @@ function reap() {
     try { child.kill('SIGTERM'); } catch { /* already gone */ }
   }
 }
-process.on('exit', reap);
+
+/* Set once the compositor object exists, so the exit path below can remove
+ * what it started with. */
+let compositor = null;
+
+/* Children first, then what the compositor left behind. Wired to `exit` rather
+ * than to the success path alone: the run whose leftovers matter to a reader
+ * is the one that failed, and that is the one that used to leave a socket
+ * nobody listens on and a config home behind. The log is deliberately kept —
+ * it is what says why — and its path is printed either way. */
+function discard() {
+  reap();
+  if (compositor) {
+    try { compositor.discard(); } catch { /* already gone */ }
+  }
+}
+process.on('exit', discard);
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => { reap(); process.exit(1); });
+  /* `process.exit` runs the `exit` handler above, so this is one clean-up
+   * path and not two that can drift apart. */
+  process.on(signal, () => process.exit(1));
 }
 
 class Compositor {
   constructor() {
-    /* /tmp with the pid rather than a temporary directory: the path has to fit
+    /* A private directory from mkdtemp, not a name derived from the pid. A
+     * predictable /tmp path is one another local user can create first — as a
+     * symlink, in the log's case — and this test would then write through it.
+     * mkdtemp makes one with mode 0700 and a name nobody can guess.
+     *
+     * The socket stays at a short name inside it because the path has to fit
      * in sockaddr_un.sun_path, and the compositor refuses one that does not. */
-    this.socket = `/tmp/viewport-layout-${process.pid}.sock`;
-    this.logPath = `/tmp/viewport-layout-${process.pid}.log`;
-    this.configHome = `/tmp/viewport-layout-${process.pid}.config`;
+    this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewport-layout-'));
+    this.socket = path.join(this.dir, 's.sock');
+    this.logPath = path.join(this.dir, 'log');
+    this.configHome = path.join(this.dir, 'config');
+    if (this.socket.length >= 100) {
+      fs.rmSync(this.dir, { recursive: true, force: true });
+      throw new Error(
+        `the socket path is too long for sockaddr_un: ${this.socket}`);
+    }
   }
 
   /* `rules` goes into a config file because that is the only way in: the
    * control socket speaks the shell's half of the protocol, and `config` is
    * the compositor's half — there is no request that says "float this". */
   start(rules = []) {
-    fs.rmSync(this.socket, { force: true });
-    fs.rmSync(this.logPath, { force: true });
     fs.mkdirSync(`${this.configHome}/viewport`, { recursive: true });
     fs.writeFileSync(`${this.configHome}/viewport/config.json`,
       JSON.stringify({ layout: 'tiling', rules }));
@@ -153,9 +181,20 @@ class Compositor {
        * layout is wrong" and "the layout never ran". */
       stdio: ['ignore', log, log],
     });
+    /* The child has its own duplicate of the descriptor; this one would
+     * otherwise stay open for the whole run. */
+    fs.closeSync(log);
     children.push(child);
     this.child = child;
     return this;
+  }
+
+  /* The compositor's socket and config home, gone. Left behind, the next run
+   * connects to a socket nobody is listening on and restores a layout this
+   * one wrote. */
+  discard() {
+    fs.rmSync(this.socket, { force: true });
+    fs.rmSync(this.configHome, { recursive: true, force: true });
   }
 
   log() {
@@ -445,7 +484,7 @@ function geometryOf(output) {
 /* --- drive it ---------------------------------------------------------- */
 
 async function main() {
-  const compositor = new Compositor().start([
+  compositor = new Compositor().start([
     /* One window that is not tiled, at a rect nothing can round: the hole it
      * gets back is what says whether the frame was measured border-box or
      * content-box. */
@@ -623,8 +662,7 @@ async function main() {
   /* The compositor holds the log until it exits, and the socket file with it.
    * Left behind, the next run connects to a socket nobody is listening on. */
   await sleep(200);
-  fs.rmSync(compositor.socket, { force: true });
-  fs.rmSync(compositor.configHome, { recursive: true, force: true });
+  compositor.discard();
   console.log(`\nthe compositor's log is at ${compositor.logPath}`);
 }
 
@@ -633,6 +671,8 @@ main().then(() => {
   process.exit(process.exitCode ?? 0);
 }).catch((error) => {
   console.error(`FAIL ${error.message}`);
-  reap();
+  /* The log is where the reason is; the socket and config home are removed by
+   * the exit handler, and the log is deliberately not. */
+  if (compositor) console.error(`the compositor's log is at ${compositor.logPath}`);
   process.exit(1);
 });

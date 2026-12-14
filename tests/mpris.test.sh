@@ -77,12 +77,15 @@ fi
 workdir=$(mktemp -d)
 viewport_pid=
 player_pid=
+subscribe_pid=
 
 # By PID, and named ones: pattern matching on "viewport" has killed a live
 # session more than once and this runs on the same machine as one.
 cleanup() {
+	[ -n "$subscribe_pid" ] && kill "$subscribe_pid" 2>/dev/null
 	[ -n "$player_pid" ] && kill "$player_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
+	[ -n "$subscribe_pid" ] && wait "$subscribe_pid" 2>/dev/null
 	[ -n "$player_pid" ] && wait "$player_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
@@ -154,6 +157,7 @@ for _ in $(seq 1 100); do
 done
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
 update=$(grep '"mpris.update"' "$workdir/events.json" | tail -1)
 
 check "a button press reaches the player over the bus" yes \
@@ -211,6 +215,7 @@ subscribe_pid=$!
 sleep 2
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
 check "a bar with no media widget is told nothing about players" no \
 	"$(grep -q '"mpris.update"' "$workdir/quiet.json" && echo yes || echo no)"
 

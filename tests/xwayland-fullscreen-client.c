@@ -21,6 +21,15 @@
 #include <time.h>
 #include <unistd.h>
 
+// Monotonic seconds. `time(NULL)` is quantized to whole seconds, so "three
+// seconds after the map" was really anywhere from two to three — and the
+// test's wait has to be wider than the write it waits for.
+static double now_seconds(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "prop";
 
@@ -60,7 +69,7 @@ int main(int argc, char **argv) {
 
 	int asked = 0;
 	int painted = 0;
-	time_t mapped_at = 0;
+	double mapped_at = 0;
 	for (;;) {
 		XEvent event;
 		while (XPending(d)) {
@@ -74,7 +83,7 @@ int main(int argc, char **argv) {
 				printf("mapped 0x%lx\n", (unsigned long)win);
 				fflush(stdout);
 				painted = 1;
-				mapped_at = time(NULL);
+				mapped_at = now_seconds();
 
 				if (strcmp(mode, "post") == 0 && !asked) {
 					asked = 1;
@@ -99,7 +108,7 @@ int main(int argc, char **argv) {
 			}
 		}
 		if (strcmp(mode, "prop") == 0 && painted && !asked
-			&& time(NULL) - mapped_at >= 3) {
+			&& now_seconds() - mapped_at >= 3.0) {
 			asked = 1;
 			// The shape Wine actually uses: the new state is
 			// written straight into the property, well after the

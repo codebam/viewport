@@ -60,8 +60,8 @@ skip_or_fail() {
 	exit 77
 }
 
-if ! pkg-config --exists x11; then
-	skip_or_fail "no libX11 to build the X client against"
+if ! pkg-config --exists x11 xfixes; then
+	skip_or_fail "no libX11/libXfixes to build the X client against"
 fi
 
 if ! command -v Xwayland >/dev/null 2>&1; then
@@ -85,8 +85,12 @@ trap cleanup EXIT
 client=$workdir/warp-hint-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 if ! cc "$root/tests/xwayland-warp-hint-client.c" -o "$client" $(pkg-config --cflags --libs x11 xfixes); then
-	echo "SKIP: the X client would not compile"
-	exit 77
+	# pkg-config above already gated the missing package, so the headers were
+	# there and this is the C source (or the compiler) failing: a defect in
+	# the tree, not a machine that cannot run the suite. A skip here hid a
+	# broken test client outside strict mode.
+	echo "FAIL: the X client would not compile" >&2
+	exit 1
 fi
 
 # A private runtime dir: this starts its own compositor and must not join,
@@ -137,6 +141,23 @@ fifo=$workdir/client.fifo
 mkfifo "$fifo"
 client_out=$workdir/client.log
 
+# The client, and this script's end of its FIFO, both gone. A phase that gives
+# up early used to return with fd 3 still open and the client still running:
+# that client keeps a reader on the same FIFO, so the next phase's commands go
+# to whichever client reads first, and its window answers the next phase's
+# view.query. The flag rather than `exec 3>&- 2>/dev/null`, which would leave
+# this shell's stderr redirected to /dev/null for the rest of the run.
+fifo_open=
+stop_client() {
+	if [ -n "$fifo_open" ]; then
+		exec 3>&-
+		fifo_open=
+	fi
+	[ -n "$client_pid" ] && kill "$client_pid" 2>/dev/null
+	[ -n "$client_pid" ] && wait "$client_pid" 2>/dev/null
+	client_pid=
+}
+
 run_phase() {
 	local phase=$1
 	local extra=()
@@ -151,6 +172,7 @@ run_phase() {
 	DISPLAY=$display "$client" "${extra[@]}" >"$client_out" 2>&1 <"$fifo" &
 	client_pid=$!
 	exec 3>"$fifo"
+	fifo_open=1
 
 	# The client says where its window landed; the cursor has to be over it
 	# before a constraint asked for is a constraint activated.
@@ -163,6 +185,7 @@ run_phase() {
 	if [ -z "${wx:-}" ]; then
 		echo "FAIL($phase): the client never mapped its window" >&2
 		cat "$client_out" >&2
+		stop_client
 		return 1
 	fi
 
@@ -177,6 +200,7 @@ run_phase() {
 		echo "FAIL($phase): the client's window has no view" >&2
 		"$viewport" msg --socket "$sock" -t view.query 2>&1 | head -5 >&2
 		cat "$client_out" >&2
+		stop_client
 		return 1
 	fi
 
@@ -213,9 +237,7 @@ run_phase() {
 	if [ -z "$locked" ]; then
 		echo "FAIL($phase): the grab never became a pointer lock" >&2
 		sed 's/\x1b\[[0-9;]*m//g' "$log" | tail -30 >&2
-		exec 3>&-
-		wait "$client_pid" 2>/dev/null
-		client_pid=
+		stop_client
 		return 1
 	fi
 
@@ -235,9 +257,7 @@ run_phase() {
 	local cnt
 	cnt=$(sed -n 's/^motioncount: \([0-9]*\)$/\1/p' "$client_out" | tail -1)
 	echo "quit" >&3
-	exec 3>&-
-	wait "$client_pid" 2>/dev/null
-	client_pid=
+	stop_client
 
 	local fail=0
 	if [ "$got" != "400 300" ]; then
@@ -279,6 +299,7 @@ run_aim_phase() {
 	DISPLAY=$display "$client" >"$client_out" 2>&1 <"$fifo" &
 	client_pid=$!
 	exec 3>"$fifo"
+	fifo_open=1
 
 	local wx wy
 	for _ in $(seq 1 50); do
@@ -312,9 +333,7 @@ run_aim_phase() {
 	done
 	if [ -z "$locked" ]; then
 		echo "FAIL($phase): the grab never became a pointer lock" >&2
-		exec 3>&-
-		wait "$client_pid" 2>/dev/null
-		client_pid=
+		stop_client
 		return 1
 	fi
 
@@ -378,9 +397,7 @@ run_aim_phase() {
 	aim=$(sed -n 's/^aim: \([0-9-]*\) \([0-9-]*\)$/\1 \2/p' "$client_out" | tail -1)
 	got=$(sed -n 's/^query: \([0-9-]*\) \([0-9-]*\)$/\1 \2/p' "$client_out" | tail -1)
 	echo "quit" >&3
-	exec 3>&-
-	wait "$client_pid" 2>/dev/null
-	client_pid=
+	stop_client
 
 	local fail=0
 	if [ "$aim" != "$expect_x $expect_y" ]; then

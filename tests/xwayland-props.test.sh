@@ -75,8 +75,18 @@ workdir=$(mktemp -d)
 viewport_pid=
 client_pid=
 subscriber_pid=
+# Set once the write end of the client's cue FIFO is open; the trap reads it.
+client_in_open=
 
 cleanup() {
+	# The client blocks on its stdin for the retitle cue, so closing the write
+	# end (only if it is open: `exec 3>&- 2>/dev/null` would leave this
+	# shell's stderr on /dev/null) is what lets a client that is still waiting
+	# exit on its own.
+	if [ -n "$client_in_open" ]; then
+		exec 3>&-
+		client_in_open=
+	fi
 	for pid in "$client_pid" "$subscriber_pid" "$viewport_pid"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
@@ -99,8 +109,12 @@ client=$workdir/props-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 if ! cc "$root/tests/xwayland-props-client.c" -o "$client" \
 	$(pkg-config --cflags --libs x11); then
-	echo "SKIP: the X client would not compile"
-	exit 77
+	# pkg-config above already gated the missing package, so the headers were
+	# there and this is the C source (or the compiler) failing: a defect in
+	# the tree, not a machine that cannot run the suite. A skip here hid a
+	# broken test client outside strict mode.
+	echo "FAIL: the X client would not compile" >&2
+	exit 1
 fi
 
 log=$workdir/viewport.log
@@ -158,9 +172,17 @@ check() {
 	fi
 }
 
-# The window, announced with the title it had at map.
-DISPLAY=$display "$client" >"$workdir/client.log" 2>&1 &
+# The window, announced with the title it had at map. Its stdin is a FIFO the
+# test writes one cue into, rather than the client guessing how long the
+# subscriber below takes to attach.
+client_in=$workdir/client.in
+mkfifo "$client_in"
+DISPLAY=$display "$client" >"$workdir/client.log" 2>&1 <"$client_in" &
 client_pid=$!
+# Opens the write end, which is also what lets the client past its own
+# stdin open. Held open until the cue is written below.
+exec 3>"$client_in"
+client_in_open=1
 for _ in $(seq 1 100); do
 	grep -q '^mapped' "$workdir/client.log" 2>/dev/null && break
 	kill -0 "$client_pid" 2>/dev/null || break
@@ -196,6 +218,12 @@ echo "ok: the window is up as view $id, \"Before Retitle\""
 	>"$sub" 2>&1 &
 subscriber_pid=$!
 sleep 0.3
+
+# The cue the client waits for, sent only now that the subscriber is attached:
+# a client that retitled on its own schedule sent the change before there was
+# anyone to receive it, and the test then waited on an event that had already
+# gone by.
+printf 'retitle\n' >&3
 
 # The client's own cue — the test waits for the retitle to have been written
 # before it starts waiting on the compositor, so a slow compositor and a fast
