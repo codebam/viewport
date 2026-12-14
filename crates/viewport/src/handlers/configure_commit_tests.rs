@@ -778,6 +778,52 @@ fn wp_viewport_invalid_commits_clear_surface_view_and_raise_errors() {
             "source width exceeding rotated buffer must raise OutOfBuffer"
         );
     }
+
+    // Case D: a transform-only commit (no new buffer attached) must be
+    // validated against the buffer's dimensions under the *new* transform,
+    // not the size the previous commit remembered. 200x100 unrotated with a
+    // 150-wide source is in bounds; rotating after the fact makes the
+    // logical buffer 100x200 and the same source out of buffer, with no
+    // buffer attached on the offending commit.
+    {
+        let mut h = Harness::new("vp-rot-only-oob");
+        let (id, surface, _xdg, _top, _buf) = h.create_and_map(200, 100, "vp-rot-only-oob");
+        let qh = h.queue.handle();
+        let vp = h
+            .client
+            .viewporter
+            .as_ref()
+            .expect("viewporter")
+            .get_viewport(&surface, &qh, ());
+        let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
+
+        vp.set_source(0.0, 0.0, 150.0, 100.0);
+        surface.commit();
+        h.pump();
+        assert!(
+            with_renderer_surface_state(&wl_root, |s| s.view())
+                .flatten()
+                .is_some(),
+            "the 150-wide source is in bounds for the unrotated 200x100 buffer"
+        );
+
+        surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90);
+        surface.commit();
+        let _ = h.connection.flush();
+        let _ = h
+            .event_loop
+            .dispatch(Duration::from_millis(1), &mut h.state);
+        assert!(
+            with_renderer_surface_state(&wl_root, |s| s.view())
+                .flatten()
+                .is_none(),
+            "OutOfBuffer on a transform-only commit must clear SurfaceView"
+        );
+        assert!(
+            h.try_pump().is_err(),
+            "the source exceeding the newly rotated buffer must raise OutOfBuffer"
+        );
+    }
 }
 
 #[test]

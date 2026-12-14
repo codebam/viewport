@@ -63,6 +63,17 @@ pub(crate) fn configure_x11_fullscreen(state: &mut ViewportState, id: u32) {
     // window that ignores this one is the bug again.
     let (width, height) = configure_size((geometry.size.w, geometry.size.h), min);
     let rect = smithay::utils::Rectangle::new(geometry.loc, (width, height).into());
+    // This send is immediate, outside the coalescing the batch applies to
+    // `view_layout` configures — and it supersedes any tiled rectangle an
+    // earlier layout in the same IPC batch queued in
+    // `pending_x11_configure`. Left in place, that stale rectangle would
+    // flush at batch end, after this one, and resize the now-fullscreen
+    // window back to its tile. Cleared before the dedup below for the same
+    // reason: a client already holding the fullscreen rectangle still must
+    // not be sent the tiled one behind it.
+    if let Some(view) = state.views.get_mut(id) {
+        view.pending_x11_configure = None;
+    }
     if x11.last_configure() == rect {
         return;
     }
@@ -183,6 +194,7 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
             return false;
         }
     }
+    let was_minimized = state.views.get(id).is_some_and(|view| view.minimized);
     if let Some(view) = state.views.get_mut(id) {
         view.minimized = minimized;
     }
@@ -228,8 +240,8 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
         // shell also sending `visible false`. A bare `view.minimized` left
         // the window rendered and hit-testable, and the next layout mapped
         // it back (`view_layout` sets `visible = true` unconditionally).
-        // Unmapping on un-minimize is left to that layout/`visible` return
-        // path, which re-maps a placed window.
+        // The way back is the mirror arm below, for a window the shell
+        // still shows; a hidden one waits for its `visible`/layout return.
         let window = state.views.get(id).map(|view| view.window.clone());
         if let Some(window) = window {
             state.space.unmap_elem(&window);
@@ -242,6 +254,28 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
         // owed whether or not the window held a capture — the same
         // recompute the `visible false` arm runs.
         let _ = state.refresh_pointer_focus();
+    } else if was_minimized {
+        // Back into the Space, mirroring the minimized arm above and the
+        // `view.visible true` arm in `apply`: minimizing unmapped the
+        // window, and merely clearing the flag left a placed, shown
+        // window invisible — nothing draws outside the Space — and made
+        // the restack `focus_view` runs next a no-op (it raises an
+        // element the Space no longer holds, and the workspace warp's
+        // `element_bbox` found nothing to centre on). Only a window the
+        // shell still shows comes back this way: a hidden one (another
+        // workspace) stays out until `visible`/layout returns it, exactly
+        // as the layout path refuses a minimized window. Mapping stacks
+        // on top, so restack puts the floats back over it, and the
+        // renderer needs the same mark the unmap got.
+        let back = state.views.get(id).and_then(|view| {
+            (view.placed && view.mapped && view.visible)
+                .then(|| (view.window.clone(), (view.box_.x, view.box_.y)))
+        });
+        if let Some((window, location)) = back {
+            state.space.map_element(window, location, false);
+            state.restack();
+            state.needs_render = true;
+        }
     }
     true
 }
@@ -732,10 +766,21 @@ pub(super) fn view_layout(
     // is what lets `settle_undrawn_views` catch the case where no frame ever
     // pays it out — the new window that stays missing until something else
     // forces a redraw. See the note on that function.
-    state.undrawn_pending = true;
-    if let Some(view) = state.views.get_mut(id) {
-        view.placed_at = Some(std::time::Instant::now());
-        view.redraw_asks = 0;
+    //
+    // Only where something the renderer draws actually changed (`redraw`):
+    // a layout that repeats the rectangle the window already wears — the
+    // shell resending every window on every frame of another window's
+    // animation — stamps no new debt. Recording one anyway made
+    // `drawn_at` look stale against a `placed_at` no frame was ever asked
+    // to pay, so the watchdog warned about a window already on screen and
+    // asked for redraws an idle desk did not need; resetting `redraw_asks`
+    // also restarted its stages on a window it was already watching.
+    if redraw {
+        state.undrawn_pending = true;
+        if let Some(view) = state.views.get_mut(id) {
+            view.placed_at = Some(std::time::Instant::now());
+            view.redraw_asks = 0;
+        }
     }
 
     // Mapping puts a window on top of the stack, and the shell lays every
@@ -1103,6 +1148,160 @@ mod tests {
             "the mark belongs on the box and the visibility, the facts the decision \
              reads — not on every layout, which the shell sends sixty times a second \
              during an animation"
+        );
+    }
+
+    /// Minimizing takes the window out of the Space, so un-minimizing has to
+    /// put it back: off-Space nothing renders the window, and the raise and
+    /// pointer warp `focus_view` runs on the way to it look the Space up for
+    /// an element that is no longer there. A window the shell is not showing
+    /// (another workspace) stays out until `view.visible` returns it.
+    #[test]
+    fn unminimizing_a_shown_window_puts_it_back_in_the_space() {
+        use viewport_ipc::Request;
+
+        let mut h = crate::handlers::test_client::Harness::new("unminimize-remaps");
+        let (id, _surface, _xdg, _toplevel, _buffer) =
+            h.create_and_map(200, 150, "unminimize-remaps");
+        h.layout(id, 200, 150, false);
+        let window = h.state.views.get(id).unwrap().window.clone();
+        let placed: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> = Some(
+            smithay::utils::Rectangle::new((10, 20).into(), (200, 150).into()),
+        );
+        assert_eq!(
+            h.state.space.element_geometry(&window),
+            placed,
+            "the layout put the window in the Space where the shell asked"
+        );
+
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: true,
+        });
+        assert!(h.state.views.get(id).unwrap().minimized);
+        assert_eq!(
+            h.state.space.element_geometry(&window),
+            None,
+            "minimizing takes the window out of the Space"
+        );
+
+        h.state.needs_render = false;
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: false,
+        });
+        assert!(!h.state.views.get(id).unwrap().minimized);
+        assert_eq!(
+            h.state.space.element_geometry(&window),
+            placed,
+            "un-minimizing a placed, shown window maps it back where it was"
+        );
+        assert!(
+            h.state.needs_render,
+            "and the renderer is told, or the restored window stays invisible"
+        );
+
+        // Hidden on another workspace: un-minimizing alone must not show it
+        // here; the `visible` return is what brings it back.
+        h.state
+            .handle_request(Request::ViewVisible { id, visible: false });
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: true,
+        });
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: false,
+        });
+        assert_eq!(
+            h.state.space.element_geometry(&window),
+            None,
+            "a hidden window stays out of the Space when un-minimized"
+        );
+        h.state
+            .handle_request(Request::ViewVisible { id, visible: true });
+        assert_eq!(
+            h.state.space.element_geometry(&window),
+            placed,
+            "and `visible true` is what returns it"
+        );
+    }
+
+    /// A layout that changes nothing the renderer draws must not restart the
+    /// undrawn-view watchdog: the shell resends every window's rectangle on
+    /// every frame of every animation, and stamping a fresh `placed_at` with
+    /// no frame asked to pay it made `drawn_at` read stale, so the watchdog
+    /// warned about a window already on screen and asked idle outputs for
+    /// redraws — resetting its stages on a window it was already watching.
+    #[test]
+    fn a_no_op_layout_does_not_restamp_the_undrawn_watchdog() {
+        let mut h = crate::handlers::test_client::Harness::new("noop-layout");
+        let (id, _surface, _xdg, _toplevel, _buffer) = h.create_and_map(200, 150, "noop-layout");
+        h.layout(id, 200, 150, false);
+        let placed_at = h.state.views.get(id).unwrap().placed_at.expect("stamped");
+        assert!(
+            h.state.undrawn_pending,
+            "a real placement does record the debt"
+        );
+
+        // As if the watchdog had settled the window and already asked twice.
+        h.state.undrawn_pending = false;
+        h.state.views.get_mut(id).unwrap().redraw_asks = 2;
+
+        h.layout(id, 200, 150, false);
+        let view = h.state.views.get(id).unwrap();
+        assert_eq!(
+            view.placed_at.expect("still stamped"),
+            placed_at,
+            "repeating the rectangle does not move the placement time"
+        );
+        assert!(!h.state.undrawn_pending, "and records no new debt");
+        assert_eq!(view.redraw_asks, 2, "nor restarts the watchdog's asks");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.layout(id, 300, 150, false);
+        let view = h.state.views.get(id).unwrap();
+        assert!(
+            view.placed_at.expect("stamped") > placed_at,
+            "a changed rectangle is a new placement, stamped afresh"
+        );
+        assert!(h.state.undrawn_pending);
+        assert_eq!(view.redraw_asks, 0);
+    }
+
+    /// The fullscreen X11 configure is sent at once, outside the batch
+    /// coalescing `view_layout` configures go through — so it has to cancel
+    /// the coalesced tiled rectangle an earlier layout in the same batch
+    /// queued, or that stale rectangle flushes at batch end on top of the
+    /// fullscreen one and resizes the window back to its tile. The clear
+    /// also precedes the already-sent dedup: a client holding the fullscreen
+    /// rectangle must not be sent the tiled one behind it either. There is
+    /// no X11 surface in the harness to drive this through, so the order is
+    /// pinned on the source.
+    #[test]
+    fn a_fullscreen_x11_configure_clears_the_coalesced_one_it_supersedes() {
+        let source = include_str!("view.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn configure_x11_fullscreen")
+            .expect("configure_x11_fullscreen in view.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n/// Set or unset").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        let clear = body
+            .find("view.pending_x11_configure = None;")
+            .expect("the coalesced configure is cleared");
+        let dedup = body
+            .find("x11.last_configure() == rect")
+            .expect("the already-sent check");
+        let send = body
+            .find("x11.configure(rect)")
+            .expect("the immediate send");
+        assert!(
+            clear < dedup && dedup < send,
+            "the stale rectangle is dropped before the dedup can return and \
+             before the fullscreen send replaces it"
         );
     }
 }
