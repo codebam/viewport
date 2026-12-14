@@ -325,7 +325,7 @@ fn workspace_policy_is_carried_to_the_shell() {
             "output": "DP-1",
             "layout": "scrolling",
             "tiling_mode": "grid",
-            "gaps": { "inner": 12, "outer": null, "smart": true }
+            "gaps": { "inner": 12, "smart": true }
         })
     );
 }

@@ -491,8 +491,11 @@ fn osk_auto() -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Gaps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outer: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<bool>,
 }
 
@@ -590,13 +593,16 @@ impl<'de> Deserialize<'de> for CssGaps {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Border {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<i32>,
     /// Square the corners of a window that is alone on its workspace and
     /// fills it. Absent means "whatever `gaps.smart` says", which is the pair
     /// moving together: the same lone window is the one the gaps collapse
     /// around, and rounding it after it has been pushed against the screen
     /// edge is what leaves wallpaper showing in the corners of the monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<bool>,
     /// Drift the focused border through dim, low-saturation hues (an OLED
     /// measure). Absent is off. The shell renders it; the compositor only
@@ -623,8 +629,11 @@ pub struct Border {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_on_key_press: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_on_touch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
