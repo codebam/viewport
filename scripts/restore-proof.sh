@@ -39,6 +39,31 @@ CONFIG=$PWD/restore-proof.json
 : >"$LOG"
 say() { echo "$*" | tee -a "$LOG"; }
 
+# Reap what we started on every way out — normal failure exits, the final
+# verdict exits, and a signal (systemd stop, Ctrl-C) alike. Without this an
+# early exit orphans the compositor (still holding the seat and the DRM
+# master) and the tint client. Killing the compositor first mirrors the
+# normal path below: it goes away while gammastep is still connected.
+VP=
+GAMMA=
+cleanup() {
+	trap - EXIT INT TERM HUP
+	if [ -n "$VP" ]; then
+		kill "$VP" 2>/dev/null || true
+		wait "$VP" 2>/dev/null || true
+		VP=
+	fi
+	if [ -n "$GAMMA" ]; then
+		kill "$GAMMA" 2>/dev/null || true
+		wait "$GAMMA" 2>/dev/null || true
+		GAMMA=
+	fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 if [ ! -x "$BIN" ]; then
 	say "FAIL: no compositor at $BIN"
 	exit 2
@@ -61,17 +86,19 @@ done
 if [ -z "$display" ]; then
 	say "FAIL: the compositor never announced a display"
 	tail -20 "$LOG" | sed 's/^/    /'
-	kill "$VP" 2>/dev/null || true
-	wait "$VP" 2>/dev/null || true
 	exit 1
 fi
 SOCK="$RUNTIME/viewport-$display.sock"
 if [ ! -S "$SOCK" ]; then
 	say "FAIL: no control socket at $SOCK"
-	kill "$VP" 2>/dev/null || true
-	wait "$VP" 2>/dev/null || true
 	exit 1
 fi
+# Name this session's display for everything started from here on. The quit
+# below still passes --socket "$SOCK" outright: with no socket named, msg
+# falls back to $VIEWPORT_SOCKET and then to the newest socket in the
+# runtime dir, which on a machine with a live user session is that
+# session's — and -t quit would end it instead of ours.
+export WAYLAND_DISPLAY="$display"
 say "ok: compositor up on $display"
 
 # A tint held by a client that stays connected until the compositor is gone.
@@ -87,17 +114,18 @@ else
 fi
 
 # Quit while the tint client is still running: nothing resets the ramp on the
-# way out except the compositor's own restore.
-if ! "$BIN" msg -t quit >>"$LOG" 2>&1; then
+# way out except the compositor's own restore. --socket is not optional: see
+# the WAYLAND_DISPLAY export above.
+if ! "$BIN" msg --socket "$SOCK" -t quit >>"$LOG" 2>&1; then
 	say "FAIL-quit: the compositor did not accept the quit, so waiting for it would block until --exit-after fires"
-	kill "$VP" 2>/dev/null || true
-	wait "$VP" 2>/dev/null || true
-	kill "$GAMMA" 2>/dev/null || true
 	exit 1
 fi
 wait "$VP"
 STATUS=$?
-kill "$GAMMA" 2>/dev/null
+VP=
+kill "$GAMMA" 2>/dev/null || true
+wait "$GAMMA" 2>/dev/null || true
+GAMMA=
 say "ok: compositor exited with status $STATUS"
 
 failed=no
