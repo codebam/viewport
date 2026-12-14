@@ -434,6 +434,12 @@ impl ViewportState {
         let focused = self.focused;
         let opacity_policy = self.config.opacity.as_ref();
         let mut dim_opacities: std::collections::HashMap<u32, f32> = Default::default();
+        // Whether this frame still owes the next one a fade step: a dim ease
+        // or popup arrival still running, recorded beside the ghost list
+        // below and carried on the `Frame` for the presenting backend to
+        // pace. The two `anim_needs_render` answers above the ghost build
+        // feed it, beside the `needs_render` they already set.
+        let mut fade_in_flight = false;
         if self.fades.dim_active(self.config.motion.as_ref()) {
             let motion = self.config.motion.as_ref();
             let fades = &mut self.fades;
@@ -449,6 +455,7 @@ impl ViewportState {
                 let (opacity, anim_needs_render) = fades.animated_dim_opacity(v.id, target, motion);
                 if anim_needs_render {
                     *needs_render = true;
+                    fade_in_flight = true;
                 }
                 dim_opacities.insert(v.id, opacity);
             });
@@ -949,7 +956,13 @@ impl ViewportState {
             .collect();
 
         // Closing windows fading over their last frame, on this output only.
+        // A ghost still drawing, or a close still queued for the snapshot this
+        // frame's pass is about to take, owes the next frame a step as much as
+        // a dim ease does — and on a still desk nothing else will ask for it.
         let ghosts = self.ghosts_for(output_geometry, scale);
+        if !ghosts.is_empty() || self.fade_in_flight() {
+            fade_in_flight = true;
+        }
 
         // fadePopups: time each popup's fade-in, keyed by the surface id the
         // renderer looks it up by, and forget the fades of popups that are
@@ -985,6 +998,7 @@ impl ViewportState {
                         let (alpha, needs_render) = self.fades.popup_fade_alpha(id, motion);
                         if needs_render {
                             self.needs_render = true;
+                            fade_in_flight = true;
                         }
                         if alpha < 1.0 {
                             popup_alphas.insert(id, alpha);
@@ -1007,6 +1021,7 @@ impl ViewportState {
             overlay,
             cursor,
             cursor_deadline,
+            fade_in_flight,
             // The magnified region, on the output the pointer is on and no
             // other. `output_geometry` rather than the output's own mode: the
             // magnifier works in the layout's logical coordinates, which is

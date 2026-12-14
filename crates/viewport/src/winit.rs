@@ -259,6 +259,10 @@ pub fn init(
                 // it due — a screencopy builds the same frame and shows
                 // nothing.
                 let cursor_deadline = frame.cursor_deadline;
+                // Whether this frame still shows a fade in flight, on the
+                // same contract as the cursor's: carried so the builder never
+                // arms presentation timing, applied after the submit below.
+                let fade_in_flight = frame.fade_in_flight;
                 // Not an unwrap. This is the development backend, and the thing
                 // that takes the context away — a driver reset, a mesa crash,
                 // the host compositor going out from under the window — is the
@@ -409,6 +413,11 @@ pub fn init(
                     // frame is due when the theme says. A themed cursor makes
                     // no damage of its own, so nothing else would ask.
                     state.arm_cursor_frame(cursor_deadline);
+                    // A fading ghost or ease on this frame owes the next one
+                    // a step, and on a still desk nothing else asks for it.
+                    if fade_in_flight {
+                        state.arm_fade_pacing();
+                    }
                 }
 
                 // The frame is on the host's screen, near enough. Say so.

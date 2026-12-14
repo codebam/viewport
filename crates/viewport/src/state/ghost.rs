@@ -536,6 +536,89 @@ impl ViewportState {
         self.closing_views.clear();
     }
 
+    /// Whether a `windowsOut` fade is still owed a frame: a kept ghost whose
+    /// fade has not run out, or a queued close not yet photographed and not
+    /// yet past its motion.
+    ///
+    /// The pacing timer's question. A ghost sampled past its duration is
+    /// spent (`Ghost::sample` is `None`) even though `expire_ghosts` may not
+    /// have run yet, and a queued close past its motion can no longer fade
+    /// either — the same two tests `expire_ghosts` retains on. Counting
+    /// either would re-arm the timer for a frame that draws nothing more.
+    pub(crate) fn fade_in_flight(&self) -> bool {
+        if self
+            .ghosts
+            .iter()
+            .any(|ghost| ghost.sample(ghost.started.elapsed()).is_some())
+        {
+            return true;
+        }
+        if self.closing_views.is_empty() {
+            return false;
+        }
+        let motion = self.ghost_motion();
+        !self.locked
+            && !motion.duration.is_zero()
+            && self
+                .closing_views
+                .iter()
+                .any(|closing| closing.queued_at.elapsed() < motion.duration)
+    }
+
+    /// Arm the pacing timer for the next ghost/fade step, if one is owed.
+    ///
+    /// A fade is sampled from the clock at frame-build time, and nothing else
+    /// on an idle desk asks for the next frame: no client commits, so no
+    /// vblank chain runs, and the empty pass that ends in `udev.rs`'s
+    /// "nothing to draw" is the last driver there is. Without this a close
+    /// fade froze at its first sampled alpha — and its kept frame, and the
+    /// `Window` a queued close holds, stayed alive — until something
+    /// unrelated woke the desk. The interval is the refresh period: a fade
+    /// is a per-frame ease, and a step finer than the screen cannot be seen.
+    ///
+    /// An already-armed timer is a step already owed, so it is left alone —
+    /// re-arming on every frame would push the step out by a full period per
+    /// frame and the fade would crawl. A refused arm is surfaced like the
+    /// other presentation timers, not silently dropped.
+    pub(crate) fn arm_fade_pacing(&mut self) {
+        if self.fade_watch {
+            return;
+        }
+        if !self.fade_in_flight()
+            && !self
+                .fades
+                .any_in_flight(self.config.motion.as_ref(), std::time::Instant::now())
+        {
+            return;
+        }
+        let interval = self.frame_interval();
+        if self.fade_timer.arm(&self.loop_handle, interval) {
+            self.fade_watch = true;
+        } else {
+            tracing::warn!(
+                "windowsOut/fade: the next fade step in {interval:?} could not be \
+                 scheduled; an in-flight fade will stay on its current frame \
+                 until something else draws"
+            );
+        }
+    }
+
+    /// One turn of the fade pacing: draw the step that has come due.
+    ///
+    /// Building the frame is what advances every fade — ghosts are sampled,
+    /// dim opacities eased and popup alphas computed there, and the expiry
+    /// that drops a spent ghost and a still-queued close runs there too. The
+    /// timer therefore only has to make sure a frame gets built; the next
+    /// step is armed from the `Frame` that step produced, the same contract
+    /// the animated cursor uses. Nothing in flight stops the pacing rather
+    /// than redrawing an empty desk at the refresh rate for ever.
+    pub(crate) fn fade_tick(&mut self) {
+        self.fade_watch = false;
+        self.needs_render = true;
+        self.render_if_needed();
+        let _ = self.display_handle.flush_clients();
+    }
+
     /// The ghosts that fall on this output, as draw descriptions: expired ones
     /// dropped, the rest sampled at their current fade and made output-relative
     /// and physical, the way a window's placement is. A locked session draws
@@ -1727,5 +1810,121 @@ mod tests {
         );
 
         drop((buffer, toplevel, xdg_surface, client_surface));
+    }
+
+    /// A fade still owed its next step arms the pacing timer; a spent one
+    /// does not, and neither does an empty desk.
+    ///
+    /// The timer is the only driver a ghost or ease has on an idle desk: no
+    /// client commits, so no flip chain runs to the next vblank, and the
+    /// empty pass that ends `udev.rs`'s render is the last frame there is.
+    /// `fade_in_flight` answers it from the same two tests `expire_ghosts`
+    /// retains on, so a ghost past its duration — still in the list until the
+    /// next build drops it — must read as spent, and a queued close past its
+    /// motion must not be paced either. The arming half is checked against
+    /// the source, because a `ViewportState` timer firing needs an event
+    /// loop; the predicate itself is exercised here, where the harness can
+    /// build one without a display.
+    #[test]
+    fn an_in_flight_fade_arms_pacing_and_a_spent_one_does_not() {
+        let mut h = Harness::new("fade-pacing");
+        fade_motion(&mut h);
+        assert!(!h.state.fade_in_flight(), "an empty desk owes no step");
+        assert!(!h.state.fade_watch, "and arms nothing for one");
+
+        // A kept ghost mid-fade.
+        let motion = crate::ghost::GhostMotion {
+            duration: Duration::from_secs(5),
+            ..Default::default()
+        };
+        h.state.ghosts.push(crate::ghost::Ghost::new(
+            &[0; 4],
+            (1, 1).into(),
+            (0.0, 0.0).into(),
+            (1, 1).into(),
+            motion,
+            0.0,
+        ));
+        assert!(h.state.fade_in_flight(), "a live ghost owes the next step");
+        h.state.arm_fade_pacing();
+        assert!(h.state.fade_watch, "the step is armed");
+
+        // Spent: past its duration it samples to nothing, which is the same
+        // answer expiry gives it — pacing it would redraw an empty desk.
+        h.state.ghosts[0].started = std::time::Instant::now() - Duration::from_secs(6);
+        assert!(
+            !h.state.fade_in_flight(),
+            "a spent ghost must stop the pacing, not be re-armed"
+        );
+
+        // A queued close inside its motion is owed a step; past it, it is
+        // dropped by the next build rather than photographed, so it is not.
+        h.state.ghosts.clear();
+        h.state.fade_watch = false;
+        let (id, surface, xdg_surface, toplevel, buffer) =
+            h.create_and_map(100, 80, "fade-pacing-close");
+        toplevel.destroy();
+        h.pump();
+        assert_eq!(h.state.closing_views.len(), 1);
+        assert_eq!(h.state.closing_views[0].id, id);
+        assert!(h.state.fade_in_flight(), "a queued close owes a step");
+        h.state.closing_views[0].queued_at = std::time::Instant::now() - Duration::from_secs(6);
+        assert!(
+            !h.state.fade_in_flight(),
+            "a close past its motion can no longer fade"
+        );
+
+        drop((buffer, xdg_surface, surface));
+    }
+
+    /// The fade step rides on the frame and is armed only where a frame is
+    /// presented — the cursor deadline's contract, for the same reason: the
+    /// frame builder also serves screencopies and captures, and arming there
+    /// had a screenshot drive the desktop's cursor animation.
+    #[test]
+    fn a_presented_frame_arms_the_fade_pacing_and_a_built_one_does_not() {
+        let render = include_str!("render_frame.rs");
+        assert!(
+            render.contains("fade_in_flight,"),
+            "the builder must carry whether a fade is in flight on the frame"
+        );
+        assert!(
+            !render.contains("arm_fade_pacing"),
+            "building a frame must not arm presentation timing — a screencopy builds one too"
+        );
+        assert!(
+            !include_str!("capture.rs").contains("arm_fade_pacing"),
+            "a screencopy must not start the desktop's fade pacing"
+        );
+        assert!(
+            include_str!("../render.rs").contains("pub fade_in_flight: bool,"),
+            "the flag must ride on the frame, not be applied while it is built"
+        );
+
+        let ghost = include_str!("ghost.rs");
+        assert!(
+            ghost.contains("pub(crate) fn arm_fade_pacing(&mut self)"),
+            "the pacing arm lives with the fades it paces"
+        );
+        let tick = ghost
+            .find("pub(crate) fn fade_tick(&mut self)")
+            .expect("fade_tick");
+        let body = &ghost[tick..];
+        let end = body.find("\n    }\n").expect("the end of fade_tick");
+        assert!(
+            body[..end].contains("self.render_if_needed();"),
+            "the tick must build the frame that advances the fade"
+        );
+
+        // And the two backends that put a frame on a display are where it is
+        // armed, from the flag the frame carried.
+        assert!(
+            include_str!("../udev.rs").contains("if fade_in_flight {\n                        self.arm_fade_pacing();\n                    }"),
+            "the DRM backend presents frames, so it must arm the next fade step"
+        );
+        assert!(
+            include_str!("../winit.rs").contains("if fade_in_flight {\n                        state.arm_fade_pacing();\n                    }"),
+            "the nested backend presents frames, so it must arm the next fade step"
+        );
     }
 }

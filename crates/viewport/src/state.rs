@@ -814,6 +814,18 @@ pub struct ViewportState {
     /// The kept frames of closed windows, fading out under the windowsOut
     /// motion. Drawn by `render::build`, expired by the frame builder.
     pub ghosts: Vec<crate::ghost::Ghost>,
+    /// One-shot deadline timer for the next ghost/fade step.
+    ///
+    /// A close fade, a `fadeDim` ease and a `fadePopups` arrival are all
+    /// sampled from the clock when a frame is built, and on an idle desk no
+    /// frame is built: nothing commits, so no flip chain runs to the next
+    /// vblank. This timer is what asks for the following frame, armed from
+    /// each presented `Frame` the way the animated cursor's is and stopping
+    /// itself when nothing is in flight. See `arm_fade_pacing`.
+    pub fade_timer: crate::timer::DeadlineTimer<Self>,
+    /// Whether that pacing step is already armed, so a presented frame does
+    /// not arm one timer per frame for a step already owed.
+    pub fade_watch: bool,
 
     /// When the shell last moved a window, so a diagnostic capture can wait
     /// for the open animation to finish. Five shell frames is the middle of
@@ -2181,6 +2193,8 @@ impl ViewportState {
             pending_workspace_warp: false,
             closing_views: Vec::new(),
             ghosts: Vec::new(),
+            fade_timer: crate::timer::DeadlineTimer::new("fade pacing", Self::fade_tick),
+            fade_watch: false,
             last_layout: None,
             needs_render: false,
             dirty_outputs: std::collections::HashSet::new(),
