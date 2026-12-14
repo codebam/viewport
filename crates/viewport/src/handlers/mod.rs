@@ -578,6 +578,10 @@ impl smithay::wayland::xdg_toplevel_tag::XdgToplevelTagHandler for ViewportState
         if let Some(view) = self.views.get_mut(view) {
             view.tag = Some(tag);
         }
+        // The tag is the third fact `no_auto_hdr` matches on, and a client
+        // tagging its window while fullscreen has no other event to re-decide
+        // it by — see `title_changed`.
+        self.auto_hdr_pending = true;
         if let Some(surface) = self.views.get(view).and_then(|view| view.surface()) {
             self.notify_props(&surface);
         }

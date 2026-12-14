@@ -402,10 +402,7 @@ impl ViewportState {
     /// window whose own rectangle cannot answer — see the scaled case in
     /// `sync_auto_hdr`.
     fn auto_hdr_screen_of(&self, id: u32) -> Option<String> {
-        self.auto_hdr
-            .iter()
-            .find(|(_, owner)| **owner == id)
-            .map(|(name, _)| name.clone())
+        scaled_output_of(&self.auto_hdr, id)
     }
 
     /// Notice a client acknowledging the fullscreen state.
@@ -456,13 +453,10 @@ impl ViewportState {
         let Some(view) = self.views.get(id) else {
             return false;
         };
-        crate::config::rule_flag(
-            self.config.rules.as_ref(),
-            "no_auto_hdr",
-            &view.app_id(),
-            &view.title(),
-            view.tag.as_deref(),
-        ) == Some(true)
+        let rules = self.config.rules.as_ref();
+        let app_id = view.app_id();
+        let title = view.title();
+        no_auto_hdr_denied(rules, &app_id, &title, view.tag.as_deref())
     }
 
     /// Put a refused switch back on the clock, a bounded number of times.
@@ -513,6 +507,21 @@ impl ViewportState {
         self.auto_hdr_watch = false;
         self.auto_hdr_pending = true;
     }
+}
+
+/// The `no_auto_hdr` deny, as a decision over a window's facts.
+///
+/// A `no_auto_hdr` rule claims a window by matching on its app id, title or tag,
+/// so the decision is a pure function of those three plus the rules — which is
+/// what lets the tests pin it without a compositor. `true` only when a rule
+/// that matches states `true`.
+fn no_auto_hdr_denied(
+    rules: Option<&serde_json::Value>,
+    app_id: &str,
+    title: &str,
+    tag: Option<&str>,
+) -> bool {
+    crate::config::rule_flag(rules, "no_auto_hdr", app_id, title, tag) == Some(true)
 }
 
 /// The output a rectangle covers, among the layout's outputs.
@@ -579,6 +588,25 @@ fn shows_hdr(
         |_, _, _| true,
     );
     hdr
+}
+
+/// The scaled-window fallback: which output a scaled window still claims.
+///
+/// A window the shell draws at a scale — an overview thumbnail, a solar orbit —
+/// is not on the plane, and its rectangle is the cell it was shrunk into rather
+/// than a screen. What it covers is the screen this code already switched for
+/// it: without that, opening the overview put a running game's screen back into
+/// SDR and closing it switched it on again, two atomic commits each way for a
+/// window that never left its screen.
+///
+/// Cut out of `sync_auto_hdr` so the fallback can be pinned without a
+/// compositor: the window's own view id and the record of what this code
+/// switched are all the decision asks for.
+fn scaled_output_of(tracked: &std::collections::HashMap<String, u32>, id: u32) -> Option<String> {
+    tracked
+        .iter()
+        .find(|(_, owner)| **owner == id)
+        .map(|(name, _)| name.clone())
 }
 
 #[cfg(test)]
@@ -1094,6 +1122,136 @@ mod tests {
             "a turn that refuses nothing stops it"
         );
         assert_eq!(state.auto_hdr_retries, 0, "and the next run starts fresh");
+    }
+
+    /// The subsurface walk: Wine's driver puts DXVK's swapchain on a subsurface,
+    /// so the HDR declaration the claim depends on is on a child, not the
+    /// toplevel the gate reads.
+    ///
+    /// The surfaces are the wayland-server protocol objects of a real client
+    /// pair — the tree only exists once a client has made one.
+    #[test]
+    fn a_subsurface_declaring_hdr_makes_its_window_hdr() {
+        use smithay::wayland::compositor::with_states;
+        use viewport_vulkan::color::{
+            Description as ColourDescription, Primaries, TransferFunction,
+        };
+
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("auto-hdr-sub");
+        let (_id, surface, _xdg_surface, _toplevel, _buffer) =
+            h.create_and_map(64, 64, "auto-hdr-sub");
+        let wl_toplevel = h
+            .state
+            .views
+            .iter()
+            .find(|v| v.mapped)
+            .and_then(|v| v.surface())
+            .expect("the toplevel surface");
+        assert!(
+            !shows_hdr(&wl_toplevel),
+            "a window that declared nothing says nothing"
+        );
+
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+        let subcompositor = h
+            .client
+            .subcompositor
+            .as_ref()
+            .expect("subcompositor")
+            .clone();
+        let child_surface = compositor.create_surface(&qh, ());
+        subcompositor.get_subsurface(&child_surface, &surface, &qh, ());
+        h.pump();
+
+        // The child's description is the one the walk reads.
+        let pq = ColourDescription {
+            primaries: Primaries::BT2020,
+            transfer: TransferFunction::Pq,
+            ..ColourDescription::default()
+        };
+        let children = smithay::wayland::compositor::get_children(&wl_toplevel);
+        let wl_child = children
+            .into_iter()
+            .find(|child| child.id() != wl_toplevel.id())
+            .expect("the subsurface the client just made");
+        with_states(&wl_child, |states| {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(crate::color_management::SurfaceColor::default);
+            if let Some(slot) = states
+                .data_map
+                .get::<crate::color_management::SurfaceColor>()
+            {
+                if let Ok(mut held) = slot.0.lock() {
+                    *held = Some(pq);
+                }
+            }
+        });
+        assert!(
+            shows_hdr(&wl_toplevel),
+            "the HDR declaration is on a child, and the claim has to see it"
+        );
+        child_surface.destroy();
+        h.pump();
+    }
+
+    /// The point of the deny: a window matching a `no_auto_hdr` rule never claims
+    /// a screen, whatever it declares — by app id, by tag, by title, and only
+    /// when the rule actually says true.
+    #[test]
+    fn a_no_auto_hdr_rule_denies_only_when_it_says_so() {
+        let by_app = serde_json::json!([
+            {"match": {"app_id": {"equals": "foot"}}, "no_auto_hdr": true}
+        ]);
+        assert!(no_auto_hdr_denied(Some(&by_app), "foot", "", None));
+        assert!(!no_auto_hdr_denied(Some(&by_app), "mpv", "", None));
+
+        let by_tag = serde_json::json!([
+            {"match": {"tag": {"equals": "scrubbed"}}, "no_auto_hdr": true}
+        ]);
+        assert!(no_auto_hdr_denied(
+            Some(&by_tag),
+            "foot",
+            "",
+            Some("scrubbed")
+        ));
+        assert!(!no_auto_hdr_denied(
+            Some(&by_tag),
+            "foot",
+            "",
+            Some("other")
+        ));
+
+        let by_title = serde_json::json!([
+            {"match": {"title": {"equals": "Untitled"}}, "no_auto_hdr": true}
+        ]);
+        assert!(no_auto_hdr_denied(
+            Some(&by_title),
+            "foot",
+            "Untitled",
+            None
+        ));
+        assert!(!no_auto_hdr_denied(Some(&by_title), "foot", "Game", None));
+
+        // `false` does not deny, and no rule at all does not either.
+        let off = serde_json::json!([{"app_id": "foot", "no_auto_hdr": false}]);
+        assert!(!no_auto_hdr_denied(Some(&off), "foot", "", None));
+        assert!(!no_auto_hdr_denied(None, "foot", "", None));
+    }
+
+    /// The scaled fallback: a window drawn scaled claims the screen this code
+    /// already switched for it, and only that screen — which is what stops the
+    /// overview putting a running game back into SDR.
+    #[test]
+    fn a_scaled_window_claims_the_screen_already_switched_for_it() {
+        let mine = tracked(&[("DP-1", 7)]);
+        assert_eq!(scaled_output_of(&mine, 7), Some("DP-1".to_owned()));
+        assert_eq!(scaled_output_of(&mine, 9), None);
+        let none = tracked(&[]);
+        assert_eq!(scaled_output_of(&none, 7), None);
     }
 
     fn dispatchable_state() -> (

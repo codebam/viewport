@@ -10,9 +10,10 @@ impl ViewportState {
     /// The cached half of the pair: asked of the connector it costs a DRM
     /// property read, and this is called for every screen on every layout
     /// announcement, every config reload and every auto-HDR decision. It is
-    /// kept in step with the connector at the only two moments they can drift —
-    /// `restore_hdr` after a VT switch or a GPU reset, and `set_hdr`, which asks
-    /// the connector and corrects this when they disagree.
+    /// kept in step with the connector at the moments they can drift — a VT
+    /// switch or a GPU reset (`restore_hdr`), a `set_hdr` that corrects it when
+    /// the two disagree, and a modeset that rebuilds the connector state
+    /// underneath it (`refresh_hdr_after_modeset`).
     pub fn hdr_enabled(&self, name: &str) -> bool {
         self.udev
             .as_ref()
@@ -38,6 +39,76 @@ impl ViewportState {
         })
     }
 
+    /// Re-read one connector's HDR answers and correct the cached values them.
+    ///
+    /// Two cached facts about a `Surface` can outlive the connector they were
+    /// read from: whether the output is in HDR (`surface.hdr`, what the render
+    /// loop converts for and what the badge and every client are told), and
+    /// whether it would accept HDR at all (`surface.hdr_capable`, what the
+    /// toggles are offered against). Read once at bring-up, both are kept
+    /// across events that rebuild the connector state underneath them — a
+    /// modeset, which rebuilds connector state from what the compositor hands
+    /// the driver, and a GPU reset that re-enumerates connectors on reactivation.
+    /// `hdr.rs` names the same premise for its own pair: a commit the kernel
+    /// accepted is not the state the connector settled in, and a later modeset
+    /// rebuilds connector state from what this compositor passes to it.
+    ///
+    /// Asking the connector costs two full property enumerations, which is why
+    /// [`Self::hdr_capable`] does not ask per layout snapshot. This does — once,
+    /// at the moments the cached answers can have gone stale, which is what
+    /// makes the cost nothing: a modeset and a reactivation are not per-frame
+    /// events, and neither is the snapshot that follows them.
+    pub fn refresh_connector_hdr(&mut self, name: &str) {
+        let Some(udev) = self.udev.as_mut() else {
+            return;
+        };
+        let Some((id, connector)) = udev
+            .outputs()
+            .find(|(_, surface)| surface.output.name() == name)
+            .map(|(id, surface)| (id, surface.connector))
+        else {
+            return;
+        };
+        let Some(gpu) = udev.devices.get(id.device) else {
+            return;
+        };
+        let device = gpu.manager.device();
+        let capable = crate::hdr::capable(device, connector);
+        let enabled = crate::hdr::states(device, connector, true);
+        if let Some(udev) = self.udev.as_mut() {
+            if let Some(surface) = udev.surface_mut(id) {
+                // Correcting the flag without re-issuing the switch: the
+                // connector is the evidence. Where the flag said HDR and the
+                // connector says SDR, leaving it is a frame composed for PQ
+                // scanned out through SDR — the washed-out panel `hdr.rs`'s
+                // read-back exists to keep off, one modeset later.
+                surface.hdr_capable = capable;
+                if surface.hdr && !enabled {
+                    surface.hdr = false;
+                    // Nothing put this screen in HDR any more, so the next
+                    // decision has to be free to claim it again — the same
+                    // rule `restore_hdr`'s refused restore follows.
+                    self.auto_hdr.remove(name);
+                    self.notify_output_colour(name);
+                    self.notify_output_layout();
+                    self.needs_render = true;
+                }
+            }
+        }
+    }
+
+    /// Re-read an output's connector HDR state after a modeset.
+    ///
+    /// A modeset rebuilds connector state from what this compositor passes to
+    /// it, and a driver may resolve a property to something else — so the
+    /// cached `surface.hdr` can outlive the HDR the panel holds, leaving the
+    /// surface converting for PQ on a panel the driver returned to SDR.
+    /// Called on every successful modeset; the connector is asked here and
+    /// nowhere per-frame.
+    pub fn refresh_hdr_after_modeset(&mut self, name: &str) {
+        self.refresh_connector_hdr(name);
+    }
+
     /// Whether an output's display would accept HDR at all.
     ///
     /// The connector half of the answer is not read here: it was read once
@@ -45,7 +116,10 @@ impl ViewportState {
     /// as `hdr_capable` — two full property enumerations per screen is not
     /// something to repeat for every output in every layout snapshot. It is
     /// invalidated by a hotplug the only way it can be: the `Surface` goes
-    /// with the cable and the replacement reads the connector again.
+    /// with the cable and the replacement reads the connector again. It is
+    /// also refreshed when a GPU is reactivated after a reset, which
+    /// re-enumerates connectors without replacing a `Surface` — see
+    /// [`Self::refresh_connector_hdr`].
     ///
     /// What is asked every time is this session's own state, because it is a
     /// fact about the session rather than the display. A shell that offers the
@@ -598,6 +672,118 @@ mod output_control_tests {
         assert!(
             body[..no_op].contains("if recorded && crate::hdr::states("),
             "the no-op has to be gated on the connector stating that state"
+        );
+    }
+
+    /// A manual `output.hdr` toggle is the user's switch, not automatic HDR's:
+    /// it has to take the record of whatever auto-HDR switched, or the user's
+    /// choice is undone when the window leaves. The toggle cannot be run here —
+    /// it needs a connector to switch — so its contract is pinned where it is
+    /// written: the record is dropped on the success path, and only there.
+    #[test]
+    fn a_manual_hdr_toggle_takes_auto_hdr_ownership() {
+        let source = include_str!("../apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("Request::OutputHdr { name, enabled } => {")
+            .expect("the OutputHdr arm in apply.rs");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n        // Both go through")
+            .expect("the end of the OutputHdr arm");
+        let arm = &rest[..end];
+        assert!(
+            arm.contains("state.auto_hdr.remove(&name);"),
+            "a successful manual toggle must drop the tracked auto-HDR entry"
+        );
+        let switch = arm.find("state.set_hdr(&name, want)").expect("the switch");
+        let drop = arm
+            .find("state.auto_hdr.remove(&name);")
+            .expect("the ownership drop");
+        assert!(
+            switch < drop,
+            "the entry is dropped only after the manual switch landed"
+        );
+    }
+
+    /// The modeset re-read and the reactivation refresh are both the same call:
+    /// ask the connector again and correct the cached flags from the answer.
+    /// Neither can be run without a card, so both sites are pinned on the
+    /// source, and the helper is pinned to ask both connector facts and to
+    /// correct the cached flag where they disagree.
+    #[test]
+    fn a_modeset_and_a_reactivation_reread_the_connector() {
+        let outputs = include_str!("outputs.rs");
+        let outputs = outputs.split("#[cfg(test)]").next().unwrap_or(outputs);
+        assert!(
+            outputs.contains("self.refresh_hdr_after_modeset(&output.name());"),
+            "a successful modeset must re-read the connector HDR state"
+        );
+
+        let recovery = include_str!("../recovery.rs");
+        let recovery = recovery.split("#[cfg(test)]").next().unwrap_or(recovery);
+        assert!(
+            recovery.contains("self.refresh_connector_hdr(&name);"),
+            "reactivation must refresh the cached HDR answers per output"
+        );
+
+        let controls = include_str!("output_controls.rs");
+        let controls = controls.split("#[cfg(test)]").next().unwrap_or(controls);
+        let start = controls
+            .find("pub fn refresh_connector_hdr")
+            .expect("refresh_connector_hdr in the source");
+        let rest = &controls[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("crate::hdr::capable(device, connector)"),
+            "the cached capability is refreshed from the connector"
+        );
+        assert!(
+            body.contains("crate::hdr::states(device, connector, true)"),
+            "the cached enabled flag is checked against the connector"
+        );
+        assert!(
+            body.contains("surface.hdr_capable = capable;")
+                && body.contains("if surface.hdr && !enabled"),
+            "a flag the connector contradicts is corrected, not kept"
+        );
+    }
+
+    /// Disabling or mirroring suspends auto-HDR ownership: the tracked entry
+    /// is dropped and a re-decision armed, so re-enabling re-engages an
+    /// unmoved fullscreen window. Both paths are pinned on the source.
+    #[test]
+    fn disabling_or_mirroring_suspends_auto_hdr_ownership() {
+        let outputs = include_str!("outputs.rs");
+        let outputs = outputs.split("#[cfg(test)]").next().unwrap_or(outputs);
+
+        let disable = outputs
+            .find("pub(crate) fn set_output_enabled(")
+            .expect("set_output_enabled in outputs.rs");
+        let disable_rest = &outputs[disable..];
+        let disable_end = disable_rest
+            .find("\n    pub(crate) fn ")
+            .unwrap_or(disable_rest.len());
+        let disable_body = &disable_rest[..disable_end];
+        assert!(
+            disable_body.contains("self.auto_hdr.remove(&output.name());")
+                && disable_body.contains("self.auto_hdr_pending = true;"),
+            "disabling must drop the tracked switch and arm the re-decision"
+        );
+
+        let mirror = outputs
+            .find("pub fn configure_mirror(")
+            .expect("configure_mirror in outputs.rs");
+        let mirror_rest = &outputs[mirror..];
+        let mirror_end = mirror_rest
+            .find("\n    /// Promote")
+            .unwrap_or(mirror_rest.len());
+        let mirror_body = &mirror_rest[..mirror_end];
+        assert!(
+            mirror_body.contains("self.auto_hdr.remove(&sink_name);")
+                && mirror_body.contains("self.auto_hdr_pending = true;"),
+            "becoming a mirror sink must suspend the tracked switch"
         );
     }
 }

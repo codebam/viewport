@@ -791,6 +791,14 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             let want = enabled.unwrap_or_else(|| !state.hdr_enabled(&name));
             if let Err(e) = state.set_hdr(&name, want) {
                 reject(state, "output.hdr", &format!("{e:#}"));
+            } else {
+                // A switch the user just made is theirs. If automatic HDR had
+                // switched this screen and still held the record, leaving the
+                // window would undo the user's choice: the release commits
+                // SDR against a toggle they made on purpose. The manual
+                // switch takes ownership the other way round too — a screen
+                // put in HDR by hand is not this code's to give back.
+                state.auto_hdr.remove(&name);
             }
         }
 

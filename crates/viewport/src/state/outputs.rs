@@ -271,6 +271,12 @@ impl ViewportState {
                 return Err(format!("mirror requires matching transformed mode and scale ({} differs from {source_name})", sink_name));
             }
             self.space.unmap_output(sink);
+            // A sink is no longer a logical output, so whatever automatic
+            // HDR had switched it for is suspended: a release against a
+            // mirror sink's connector is a commit against a head it does not
+            // own. Detaching re-decides from scratch.
+            self.auto_hdr.remove(&sink_name);
+            self.auto_hdr_pending = true;
             // The sink is not a logical output any more, and the layout reports
             // an output active only while `active_output` names it and it is
             // not a mirror sink — so a name left here told every client the
@@ -698,6 +704,13 @@ impl ViewportState {
         // running this on the failure path used to matter only because the
         // description had already been moved ahead of the hardware.
         self.output_reshaped(output);
+        // A modeset rebuilds connector state from what this compositor passes
+        // to it, and a driver may resolve a property to something else — the
+        // cached HDR flag can outlive the state it describes. Re-read the
+        // connector and correct the flag here, rather than leaving
+        // `surface.hdr` converting for PQ on a panel the driver returned to
+        // SDR.
+        self.refresh_hdr_after_modeset(&output.name());
         true
     }
 
@@ -863,6 +876,14 @@ impl ViewportState {
             }
         } else {
             self.space.unmap_output(output);
+            // Automatic HDR held whatever this screen was switched for. A
+            // disabled output is not holding a fullscreen window any more,
+            // and a release against its off connector is a commit against
+            // nothing. Drop the record rather than leaving the next turn to
+            // release it against a dead head; re-enabling re-decides from
+            // scratch because the window is still where it was.
+            self.auto_hdr.remove(&output.name());
+            self.auto_hdr_pending = true;
             // Nothing will draw this screen while it is off, and screencopy
             // requests are served from the draw — so the ones waiting on it
             // are told now rather than left holding their buffers until the
