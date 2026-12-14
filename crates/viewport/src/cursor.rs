@@ -12,6 +12,7 @@
 // while the page is busy, and a cursor drawn in DOM would lag a slow frame.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
@@ -295,7 +296,14 @@ impl Theme {
             let theme = xcursor::CursorTheme::load(&theme_name);
             names.iter().find_map(|n| theme.load_icon(n))
         })?;
-        let bytes = std::fs::read(path).ok()?;
+        // Capped before the parser sees a byte. `fs::read` alone slurps the
+        // whole file, so a hostile or corrupt theme file — one placed in a
+        // corner of the theme search path by anything that can write there
+        // — was read unbounded into memory on the render thread's first
+        // miss for that shape. An XCursor file is a handful of PNGs; 16 MiB
+        // is orders of magnitude past any theme that ships, and past the
+        // cap the file is simply not a cursor this compositor will load.
+        let bytes = read_xcursor_capped(&path)?;
         let images = xcursor::parser::parse_xcursor(&bytes)?;
 
         // The size closest to what was asked for. Themes ship a handful of
@@ -544,34 +552,102 @@ pub(crate) fn premultiplied_bgra(pixels: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Read an XCursor file, refusing anything past [`MAX_XCURSOR_BYTES`].
+///
+/// The cap is enforced while reading — `take(cap + 1)`, then a length
+/// check — rather than by stat first, because stat says what the file
+/// claimed to be when it was asked and a file that grows between the
+/// question and the read would still be slurped whole. One byte past
+/// the cap is the refusal: a file of exactly the cap loads, and one
+/// byte more does not, which is the boundary the test pins.
+fn read_xcursor_capped(path: &std::path::Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_XCURSOR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_XCURSOR_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The most an XCursor file may weigh and still be parsed.
+const MAX_XCURSOR_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Names that different themes use for the same cursor.
 ///
-/// X11's cursor names and CSS's disagree, and a theme usually ships one set
-/// or the other. Without this a theme with only `left_ptr` yields no default
-/// cursor at all, which presents as a compositor that draws no pointer.
+/// Aligned with the `cursor-icon` crate's `alt_names` — they are the
+/// legacy X11 spellings for the same shapes, and a theme that ships
+/// only those should answer every `CursorIcon` name the protocol can
+/// send. Two deliberate differences from the crate's list, both forced
+/// by the shape of this table:
+///
+/// - Groups are keyed by the canonical name a lookup asks for, and
+///   `grab`/`grabbing` are kept apart from `move`/`all-scroll`. The
+///   crate folds `fleur` into `grab` and `move` into `all-resize`;
+///   this table answers `move` with `fleur` (the X11 name every theme
+///   ships for it) and keeps `grab` on the open hand alone, so a
+///   drag that asked for `grab` never draws the four-headed arrow.
+/// - `bedlam`/size spellings that no theme ships (`sb_*`, `size_*`
+///   beyond the double-arrows) are kept where the crate has them, so
+///   an older theme still resolves.
+///
+/// Missing from the old table and now present: `left_arrow`,
+/// `question_arrow` (help), `plus` (cell), `link` (alias), `circle`
+/// (no-drop) and `right_side` (e-resize) — the crate's names for
+/// shapes this compositor previously had no fallback for at all, which
+/// presented as the default arrow in a help cursor or a link.
 const ALIASES: &[&[&str]] = &[
-    &["default", "left_ptr", "arrow", "top_left_arrow"],
+    &[
+        "default",
+        "left_ptr",
+        "arrow",
+        "top_left_arrow",
+        "left_arrow",
+    ],
+    &["help", "question_arrow", "whats_this"],
     &["text", "xterm", "ibeam"],
     &["pointer", "hand", "hand1", "hand2", "pointing_hand"],
     &["wait", "watch"],
     &["progress", "left_ptr_watch", "half-busy"],
+    &["cell", "plus"],
+    &["alias", "link"],
     &["crosshair", "cross"],
-    &["move", "fleur", "all-scroll"],
+    &["move", "fleur", "size_all", "all-scroll"],
+    &["no-drop", "circle", "dnd-none"],
     &["not-allowed", "crossed_circle", "forbidden"],
     &["grab", "openhand"],
-    &["grabbing", "closedhand", "dnd-none"],
+    &["grabbing", "closedhand"],
     &[
         "ns-resize",
         "size_ver",
         "v_double_arrow",
         "sb_v_double_arrow",
+        "split_v",
     ],
     &[
         "ew-resize",
         "size_hor",
         "h_double_arrow",
         "sb_h_double_arrow",
+        "split_h",
     ],
+    &["nesw-resize", "size_bdiag", "fd_double_arrow"],
+    &["nwse-resize", "size_fdiag", "bd_double_arrow"],
+    &["e-resize", "right_side"],
+    &["w-resize", "left_side"],
+    &["n-resize", "top_side"],
+    &["s-resize", "bottom_side"],
+    &["ne-resize", "top_right_corner"],
+    &["nw-resize", "top_left_corner"],
+    &["se-resize", "bottom_right_corner"],
+    &["sw-resize", "bottom_left_corner"],
+    &["col-resize", "split_h"],
+    &["row-resize", "split_v"],
+    &["dnd-ask", "copy"],
+    &["all-resize", "move"],
 ];
 
 /// Every shape a client can ask the pointer for, by the name the protocol's
@@ -1547,6 +1623,112 @@ mod tests {
         // And a hostile scale saturates rather than wrapping into a negative
         // key that libxcursor would then be asked for.
         assert_eq!(render_scale(1e30), i32::MAX);
+    }
+
+    /// Every legacy spelling the `cursor-icon` crate falls back to is in
+    /// the table, grouped with the canonical name it answers.
+    ///
+    /// A theme that ships only `left_arrow` and no `default` used to yield
+    /// no pointer at all; a help cursor with only `question_arrow` drew
+    /// the default arrow. The crate's list is the reference — the table
+    /// here is checked against it name by name, with the two deliberate
+    /// regroupings (grab/move) noted on [`ALIASES`].
+    #[test]
+    fn every_cursor_icon_fallback_name_is_in_the_alias_table() {
+        use smithay::input::pointer::CursorIcon;
+        let in_table = |name: &str| ALIASES.iter().any(|group| group.contains(&name));
+        for icon in [
+            CursorIcon::Default,
+            CursorIcon::Help,
+            CursorIcon::Pointer,
+            CursorIcon::Progress,
+            CursorIcon::Wait,
+            CursorIcon::Cell,
+            CursorIcon::Crosshair,
+            CursorIcon::Text,
+            CursorIcon::Alias,
+            CursorIcon::Move,
+            CursorIcon::NoDrop,
+            CursorIcon::NotAllowed,
+            CursorIcon::Grab,
+            CursorIcon::Grabbing,
+            CursorIcon::EResize,
+            CursorIcon::NResize,
+            CursorIcon::NeResize,
+            CursorIcon::NwResize,
+            CursorIcon::SResize,
+            CursorIcon::SeResize,
+            CursorIcon::SwResize,
+            CursorIcon::WResize,
+            CursorIcon::EwResize,
+            CursorIcon::NsResize,
+            CursorIcon::NeswResize,
+            CursorIcon::NwseResize,
+            CursorIcon::ColResize,
+            CursorIcon::RowResize,
+            CursorIcon::AllScroll,
+            CursorIcon::DndAsk,
+            CursorIcon::AllResize,
+        ] {
+            assert!(
+                in_table(icon.name()),
+                "{}: the canonical name itself is not in any group",
+                icon.name()
+            );
+            for alt in icon.alt_names() {
+                assert!(
+                    in_table(alt),
+                    "{}: legacy name {alt} missing from ALIASES",
+                    icon.name()
+                );
+            }
+        }
+        // The spellings this fix adds, named so a regression is obvious.
+        for name in [
+            "left_arrow",
+            "question_arrow",
+            "plus",
+            "link",
+            "circle",
+            "right_side",
+        ] {
+            assert!(in_table(name), "{name} missing from ALIASES");
+        }
+    }
+
+    /// An XCursor file past the cap is refused before the parser sees it,
+    /// and one at exactly the cap loads.
+    ///
+    /// `fs::read` alone slurped the whole file: a hostile or corrupt
+    /// theme file in the search path was an unbounded read on the render
+    /// thread. The cap is enforced while reading (`take(cap + 1)`), so
+    /// this pins the boundary rather than the size on disk.
+    #[test]
+    fn an_xcursor_file_past_the_cap_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("viewport-xcursor-cap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let at_cap = dir.join("at-cap");
+        let over_cap = dir.join("over-cap");
+        std::fs::write(&at_cap, vec![0u8; MAX_XCURSOR_BYTES as usize]).expect("write at cap");
+        let mut over = vec![0u8; MAX_XCURSOR_BYTES as usize];
+        over.push(0);
+        std::fs::write(&over_cap, over).expect("write over cap");
+
+        assert_eq!(
+            read_xcursor_capped(&at_cap).map(|b| b.len() as u64),
+            Some(MAX_XCURSOR_BYTES),
+            "a file at exactly the cap loads"
+        );
+        assert!(
+            read_xcursor_capped(&over_cap).is_none(),
+            "one byte past the cap is refused"
+        );
+        assert!(
+            read_xcursor_capped(&dir.join("does-not-exist")).is_none(),
+            "and a missing file is a miss, not a panic"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
