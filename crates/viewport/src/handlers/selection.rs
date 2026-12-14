@@ -222,6 +222,10 @@ impl SelectionHandler for ViewportState {
                 tracing::warn!("could not hand the selection to Xwayland: {e}");
             }
         }
+        // The announcement above is only buffered until the X connection is
+        // flushed; deliver it now (see `deliver_xwayland_selection`), or an
+        // immediate X paste reads empty until unrelated X traffic happens.
+        self.deliver_xwayland_selection();
 
         if ty != SelectionTarget::Clipboard {
             return;
@@ -261,11 +265,30 @@ impl SelectionHandler for ViewportState {
         // client that owned the clipboard a moment ago: the history came out
         // one copy behind, and the thing just copied never appeared in it at
         // all until something else was copied over it.
+        //
+        // The source this handler was handed goes with the request, so the
+        // idle asks *that* client and not whatever the seat holds when it
+        // runs: two rapid copies used to lose the first (the idle read the
+        // second), and a picker paste in between made the capture fail
+        // outright against the compositor's own offer. `source` is moved in
+        // whole — it is the clone the handler was given and this is its one
+        // use.
         if self.locked {
             return;
         }
         self.loop_handle
-            .insert_idle(move |state| state.capture_clipboard(mime));
+            .insert_idle(move |state| state.capture_clipboard(mime, source));
+    }
+
+    /// Whether a receive on a client-owned selection is served now.
+    ///
+    /// `send_selection` below only ever sees the compositor's own offers —
+    /// Smithay talks to a client-owned source directly — so the locked
+    /// refusal has to live here too, or the clipboard copied before the lock
+    /// stays readable through a wlr/ext-data-control device for the whole
+    /// lock. A refused receive drops its fd, the same as an unknown mime.
+    fn allow_client_selection_receive(&self) -> bool {
+        !self.locked
     }
 
     /// A client is pasting from a selection the compositor owns.
@@ -666,6 +689,49 @@ mod tests {
         assert!(
             body.contains("set_grab"),
             "and a drag that can start takes the grab, which is what a cancel releases"
+        );
+    }
+
+    /// A locked session refuses receives on client-owned selections too.
+    ///
+    /// `send_selection`'s locked refusal only ever sees the compositor's own
+    /// offers; a client-owned source is talked to directly by Smithay, so
+    /// without this gate the pre-lock clipboard stays readable through a
+    /// wlr/ext-data-control device for the whole lock.
+    #[test]
+    fn a_locked_session_refuses_client_selection_receives() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn allow_client_selection_receive")
+            .expect("the receive gate");
+        let body = &src[start..start + 400];
+        assert!(
+            body.contains("!self.locked"),
+            "the gate refuses while the session is locked"
+        );
+    }
+
+    /// Every selection announcement to Xwayland is flushed, not only the
+    /// history offer and the retraction.
+    ///
+    /// An ordinary Wayland copy announces through `new_selection` here; left
+    /// buffered, the X server keeps the old owner until unrelated X traffic
+    /// flushes the connection, and an immediate X paste reads empty or stale.
+    #[test]
+    fn a_wayland_copy_flushes_its_xwayland_announcement() {
+        let src = include_str!("selection.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn new_selection(")
+            .expect("the Wayland selection handler");
+        let end = src[start..]
+            .find("fn allow_client_selection_receive")
+            .expect("the next handler after it");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("deliver_xwayland_selection()"),
+            "the announcement must be delivered, not left buffered"
         );
     }
 

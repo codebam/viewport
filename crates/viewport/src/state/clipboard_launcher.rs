@@ -11,9 +11,16 @@ impl ViewportState {
     /// smithay runs that handler before it stores the new selection: asking
     /// the seat inside it hands back the *previous* client's data. See
     /// `SelectionHandler::new_selection` in `handlers`.
-    pub fn capture_clipboard(&mut self, mime: String) {
-        use smithay::wayland::selection::data_device::request_data_device_client_selection;
-
+    ///
+    /// The `source` is the one `new_selection` was handed, not whatever the
+    /// seat holds when this runs: asking the seat here loses the first of
+    /// two rapid copies and fails against the compositor's own offer after a
+    /// picker paste in between.
+    pub fn capture_clipboard(
+        &mut self,
+        mime: String,
+        source: smithay::wayland::selection::SelectionSource,
+    ) {
         if !self.clipboard.enabled() {
             return;
         }
@@ -27,7 +34,7 @@ impl ViewportState {
                 return;
             }
         };
-        if let Err(e) = request_data_device_client_selection(&self.seat, mime, write) {
+        if let Err(e) = source.send_on_source(mime, write) {
             // The client that owned it has gone in the meantime, or offered a
             // type it will not actually send. Neither is worth more than a
             // debug line: the next copy is another chance.
@@ -35,6 +42,38 @@ impl ViewportState {
             return;
         }
         self.clipboard.capture(read);
+    }
+
+    /// Read back a copy an X client just made, for the history.
+    ///
+    /// The bytes live in the X client's connection, so the read goes through
+    /// the window manager's `send_selection` — the same path a Wayland paste
+    /// of an X-owned selection takes — and the answer lands in `record` like
+    /// any other copy, dedupe and paste-mark rules included. On the idle,
+    /// like `capture_clipboard`, so the X side has finished taking the
+    /// selection before it is asked for its data.
+    pub fn capture_x11_clipboard(&mut self, mime: String) {
+        let (read, write) = match smithay::reexports::rustix::pipe::pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("no pipe for the clipboard: {e}");
+                return;
+            }
+        };
+        self.loop_handle.insert_idle(move |state| {
+            let Some(xwm) = state.xwm.as_mut() else {
+                return;
+            };
+            if let Err(e) = xwm.send_selection(
+                smithay::wayland::selection::SelectionTarget::Clipboard,
+                mime,
+                write,
+            ) {
+                tracing::debug!("could not ask Xwayland for the selection: {e}");
+                return;
+            }
+            state.clipboard.capture(read);
+        });
     }
 
     /// Tell the shell what the clipboard history holds.
@@ -104,22 +143,18 @@ impl ViewportState {
         crate::screencast::remote::local_selection_changed(mimes);
     }
 
-    /// Wake Xwayland's event thread so the selection it was just told about
-    /// reaches it now.
+    /// Write the selection announcement just made straight to Xwayland.
     ///
-    /// Xwayland's connection is written to by the compositor and read by its
-    /// event thread, and that thread flushes the write buffer only when an X
-    /// event wakes it: a `new_selection` on its own sits in the buffer until
-    /// something unrelated happens on the X side. For an offer that is an X11
-    /// application that cannot see the selection yet; after a retraction it is
-    /// a clipboard still owned by a claimant with nothing behind it — measured
-    /// as the X selection naming this end's window 1s after a forget, and gone
-    /// only once a new X window was mapped. `get_randr_primary_output` is the
-    /// property read that makes the server answer, and it changes nothing.
-    fn deliver_xwayland_selection(&mut self) {
+    /// `X11Wm::new_selection` only queues a `SetSelectionOwner` request on
+    /// the connection; it otherwise sits there until unrelated X traffic
+    /// flushes it, so an immediate X paste reads empty or stale. Flushing is
+    /// a write, not a wait: it never blocks on a reply, so a wedged Xwayland
+    /// cannot freeze input the way the synchronous randr round-trip this
+    /// replaced could (three `reply()`s on the compositor thread).
+    pub(crate) fn deliver_xwayland_selection(&mut self) {
         let Some(xwm) = self.xwm.as_mut() else { return };
-        if let Err(e) = xwm.get_randr_primary_output() {
-            tracing::debug!("the round-trip that delivers the clipboard to Xwayland failed: {e}");
+        if let Err(e) = xwm.flush_selections() {
+            tracing::debug!("flushing the selection to Xwayland failed: {e}");
         }
     }
 
@@ -361,6 +396,47 @@ impl ViewportState {
 
 #[cfg(test)]
 mod tests {
+    /// Delivering a selection to Xwayland never waits for a reply.
+    ///
+    /// The flush this replaced did up to three synchronous `reply()`
+    /// round-trips on the compositor thread, so a wedged Xwayland froze all
+    /// input on every clipboard paste/forget. Delivery is now a buffered
+    /// write plus `flush_selections`, with no randr property read at all.
+    #[test]
+    fn delivering_a_selection_never_waits_for_a_reply() {
+        let src = include_str!("clipboard_launcher.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn deliver_xwayland_selection")
+            .expect("the delivery helper");
+        let body = &src[start..start + 600];
+        assert!(
+            body.contains("flush_selections()"),
+            "delivery flushes the buffered announcement"
+        );
+        assert!(
+            !body.contains("get_randr_primary_output"),
+            "no synchronous reply round-trip may block the event loop"
+        );
+    }
+
+    /// The ready-replay flushes too: every announcement path delivers.
+    #[test]
+    fn the_ready_replay_delivers_its_announcements() {
+        let state = include_str!("../state.rs");
+        let start = state
+            .find("fn announce_selection_to_xwayland")
+            .expect("the ready replay");
+        let end = state[start..]
+            .find("fn input_config_for")
+            .expect("the next method after it");
+        let body = &state[start..start + end];
+        assert!(
+            body.contains("deliver_xwayland_selection()"),
+            "the replayed offers reach the server now, not buffered"
+        );
+    }
+
     /// Every path that can empty the history withdraws the offer with it.
     ///
     /// The defect this guards is silence that looks like success: with the

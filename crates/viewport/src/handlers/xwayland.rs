@@ -89,6 +89,46 @@ impl XwmHandler for ViewportState {
         self.xwm.as_mut().expect("the window manager is running")
     }
 
+    /// The X server is gone: its selections are gone with it.
+    ///
+    /// Smithay reports a dead connection here and on no other path (the
+    /// XWayland `Error` event is startup-only), so this is the one place the
+    /// seat's X-owned offers can be cleared — left standing, they advertise
+    /// mime types nobody can answer and swallow pastes into a dead
+    /// connection. The dead window manager and display number go with them:
+    /// `self.xwm` would otherwise keep answering `Some` for calls that can
+    /// only fail, and `child_display_env` would keep handing children a
+    /// DISPLAY that points at nothing. A restarted Xwayland re-announces
+    /// through `announce_selection_to_xwayland` as usual, and clips nothing
+    /// it cannot serve.
+    fn disconnected(&mut self, _xwm: XwmId) {
+        use smithay::wayland::selection::data_device::{
+            clear_data_device_selection, current_data_device_selection_userdata,
+        };
+        use smithay::wayland::selection::primary_selection::{
+            clear_primary_selection, current_primary_selection_userdata,
+        };
+
+        let dh = self.display_handle.clone();
+        let holder = crate::clipboard::Holder::of(
+            current_data_device_selection_userdata(&self.seat).as_deref(),
+        );
+        if super::selection::x11_may_retract(holder) {
+            clear_data_device_selection(&dh, &self.seat);
+        }
+        let holder =
+            crate::clipboard::Holder::of(current_primary_selection_userdata(&self.seat).as_deref());
+        if super::selection::x11_may_retract(holder) {
+            clear_primary_selection(&dh, &self.seat);
+        }
+        self.clipboard.offer_ended();
+        self.selection_offers
+            .record(SelectionTarget::Clipboard, None);
+        self.selection_offers.record(SelectionTarget::Primary, None);
+        self.xwm = None;
+        self.xdisplay = None;
+    }
+
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {
         // Nothing yet. As with xdg-shell, a window with no buffer has no title
         // and no size worth telling the shell about.
@@ -402,7 +442,9 @@ impl XwmHandler for ViewportState {
         use smithay::wayland::selection::data_device::{
             current_data_device_selection_userdata, set_data_device_selection,
         };
-        use smithay::wayland::selection::primary_selection::set_primary_selection;
+        use smithay::wayland::selection::primary_selection::{
+            current_primary_selection_userdata, set_primary_selection,
+        };
 
         let dh = self.display_handle.clone();
         match selection {
@@ -442,6 +484,10 @@ impl XwmHandler for ViewportState {
                             }
                         }
                     }
+                    // Buffered only, like every announcement: deliver it so
+                    // the X side agrees again now, not at the next unrelated
+                    // X event.
+                    self.deliver_xwayland_selection();
                     return;
                 }
                 // The X client holds the selection now, and this path does
@@ -451,6 +497,19 @@ impl XwmHandler for ViewportState {
                 // told here, with the types this copy offers. The bytes still
                 // travel over the X connection, not through the portal.
                 let mimes = mime_types.clone();
+                // An X11 copy is a copy like any other: read it back through
+                // the X connection into the history, or the picker never
+                // shows what was copied in an X application and `record`'s
+                // dedupe/paste-mark rules never get to see it. While locked
+                // nothing is read (the history gains nothing behind a lock
+                // screen); the mime for the request is chosen from what this
+                // claim offers, and the read runs on the idle, exactly as a
+                // Wayland copy's does.
+                if !self.locked {
+                    if let Some(mime) = crate::clipboard::Clipboard::text_mime(&mime_types) {
+                        self.capture_x11_clipboard(mime);
+                    }
+                }
                 set_data_device_selection(
                     &dh,
                     &self.seat,
@@ -465,12 +524,34 @@ impl XwmHandler for ViewportState {
                 self.clipboard.offer_ended();
                 crate::screencast::remote::local_selection_changed(mimes);
             }
-            SelectionTarget::Primary => set_primary_selection(
-                &dh,
-                &self.seat,
-                mime_types,
-                crate::clipboard::Owner::Xwayland,
-            ),
+            SelectionTarget::Primary => {
+                // The same empty-claim rule as the clipboard arm above, and
+                // for the same reason: an X client owning PRIMARY with no
+                // targets at all must not replace a real Wayland primary
+                // selection with an offer that has nothing behind it. Only
+                // the compositor's own offer is protected this way —
+                // `x11_claim` answers `Keep` for exactly that holder — so a
+                // Wayland client's primary is still taken, as the clipboard
+                // arm takes a client's clipboard. There is no compositor
+                // primary offer to re-assert on the X side (the history is
+                // clipboard-only), so the X claim is simply not installed;
+                // the next real PRIMARY claim replaces it as usual.
+                let claim = {
+                    let holder = crate::clipboard::Holder::of(
+                        current_primary_selection_userdata(&self.seat).as_deref(),
+                    );
+                    super::selection::x11_claim(holder, &mime_types)
+                };
+                if claim == super::selection::Claim::Keep {
+                    return;
+                }
+                set_primary_selection(
+                    &dh,
+                    &self.seat,
+                    mime_types,
+                    crate::clipboard::Owner::Xwayland,
+                );
+            }
         }
     }
 
@@ -890,6 +971,86 @@ mod drag_tests {
         assert!(
             body.contains("new_selection(SelectionTarget::Clipboard"),
             "which is the call that takes the X11 selection back"
+        );
+    }
+
+    #[test]
+    fn x11_primary_empty_claim_keeps_the_history() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("SelectionTarget::Primary => {")
+            .expect("the primary arm of the X selection handler");
+        let end = src[start..]
+            .find("fn cleared_selection(")
+            .expect("cleared_selection after it");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("x11_claim"),
+            "an empty X PRIMARY claim is judged by the same rule as the clipboard"
+        );
+        assert!(
+            body.contains("Claim::Keep"),
+            "and a kept claim is not installed over the live selection"
+        );
+    }
+
+    #[test]
+    fn x11_copies_are_read_back_into_the_history() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn new_selection(")
+            .expect("the X selection handler in xwayland.rs");
+        let end = src[start..]
+            .find("fn cleared_selection(")
+            .expect("cleared_selection after it");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("capture_x11_clipboard"),
+            "a copy made in an X client is read back for the history"
+        );
+        assert!(
+            body.contains("!self.locked"),
+            "and not while the session is locked"
+        );
+    }
+
+    #[test]
+    fn disconnected_clears_x_owned_selections() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn disconnected(")
+            .expect("the X connection-lost hook");
+        let end = src[start..]
+            .find("fn new_window(")
+            .expect("new_window after it");
+        let body = &src[start..start + end];
+        for wanted in [
+            "clear_data_device_selection",
+            "clear_primary_selection",
+            "self.xwm = None",
+            "self.xdisplay = None",
+        ] {
+            assert!(body.contains(wanted), "disconnected must {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_reasserted_claim_is_flushed_immediately() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn new_selection(")
+            .expect("the X selection handler in xwayland.rs");
+        let end = src[start..]
+            .find("fn cleared_selection(")
+            .expect("cleared_selection after it");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("deliver_xwayland_selection()"),
+            "the re-asserted X11 selection is delivered, not left buffered"
         );
     }
 
