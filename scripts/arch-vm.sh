@@ -112,8 +112,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo "--cores needs an argument" >&2; exit 2; }
             cores=$2; shift 2 ;;
         --shell) shell_only=1; shift ;;
-        # The overlay only. The base image is left alone, because re-downloading
-        # 500 MB to undo a bad `pacman -U` is not a reset, it is a punishment.
+        # Kept for compatibility: the overlay is recreated on every run now
+        # (see below), so --fresh no longer changes anything. It still never
+        # touches the base image, because re-downloading 500 MB to undo a bad
+        # `pacman -U` is not a reset, it is a punishment.
         --fresh) fresh=1; shift ;;
         -h|--help) sed -n '3,28p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
@@ -189,14 +191,16 @@ fi
 # A cached base is as much a supply-chain input as a download: check it too.
 [ -z "$image_sha256" ] || verify_image "$base"
 
-# A fresh copy-on-write layer per run by default: this exists to find out what
+# A fresh copy-on-write layer per run: this exists to find out what
 # installing the package does to a clean machine, and the second run of a
-# script that kept its disk would be testing an upgrade instead.
+# script that kept its disk would be testing an upgrade instead. It would
+# not even install the new package — cloud-init runs runcmd once per
+# instance, and meta-data below pins one instance-id, so a reused overlay
+# boots the previous run's package and passes it off as this one's. The
+# base image is the only thing kept between runs.
 overlay=$cache/arch-overlay.qcow2
-if [ "$fresh" = 1 ] || [ ! -f "$overlay" ] || [ "$base" -nt "$overlay" ]; then
-    rm -f "$overlay"
-    qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$overlay" 32G
-fi
+rm -f "$overlay"
+qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$overlay" 32G
 
 # cloud-init does the install, because the alternative is typing it. The
 # package arrives over 9p rather than baked into the image, so rebuilding it
@@ -206,6 +210,13 @@ seed=$cache/seed.iso
 # than no log at all.
 xchg=$cache/xchg
 rm -rf "$xchg"; mkdir -p "$xchg"
+# Private to whoever launched the VM, on the host side. QEMU runs as that
+# same user, so its 9p server can still reach the directory; no other host
+# user can. The guest is let in by the mount option in runcmd below, never
+# by loosening this directory: with security_model=none a guest-side
+# world-writable chmod is a host-side world-writable chmod on this very
+# directory.
+chmod 0700 "$xchg"
 userdata=$cache/user-data
 
 # What tty1 does after logging in. Built here rather than edited into the file
@@ -266,24 +277,48 @@ write_files:
       # tty1 only: the other VTs stay a shell, which is where to look when the
       # compositor does not start.
       if [ "\$(tty)" = /dev/tty1 ]; then
+        # pam_systemd normally creates this and exports it, but a session
+        # without it leaves the compositor nowhere to put its socket.
+        # Derive it from the logged-in user's own uid rather than assuming
+        # the guest's first user has a fixed one: cloud-init assigns the
+        # uid, and runcmd below creates the directory as root so that
+        # /run/user/<uid> exists even when this user could not create it.
+        if [ -z "\${XDG_RUNTIME_DIR:-}" ]; then
+          XDG_RUNTIME_DIR=/run/user/\$(id -u)
+          export XDG_RUNTIME_DIR
+          mkdir -p "\$XDG_RUNTIME_DIR"
+          chmod 0700 "\$XDG_RUNTIME_DIR"
+        fi
 $launcher
       fi
-  - path: /etc/tmpfiles.d/viewport-xdg-runtime.conf
-    content: |
-      d /run/user/1000 0700 viewport viewport -
 
 runcmd:
   # The package, over 9p. Not a repository: this is a file built minutes ago
   # and the whole point is to install *that* file.
   - [ mkdir, -p, /mnt/pkgs, /mnt/xchg ]
+  # The runtime directory, resolved from the account cloud-init created
+  # above rather than naming a uid. The first user on an image need not
+  # have a fixed one on every image, and a hardcoded uid in a tmpfiles
+  # entry silently creates the wrong user's directory — or, on an image
+  # whose first user is somebody else, nobody's. Root creates it here so
+  # the profile.d fallback above has a /run/user/<uid> to use even when
+  # that directory does not exist yet for the user to create it in.
+  - [sh, -c, 'install -d -m 0700 -o viewport -g viewport "/run/user/\$(id -u viewport)"']
   - [ mount, -t, 9p, -o, "trans=virtio,ro,version=9p2000.L", pkgs, /mnt/pkgs ]
   # Writable, and shared with whoever started the VM. The compositor's log is
   # on tty1, which is a screen that has already gone black by the time there is
   # anything worth reading on it; this is the copy that can be read from
   # outside while it is still running. nix/vm.nix uses QEMU's own xchg share
   # for the same reason.
-  - [ mount, -t, 9p, -o, "trans=virtio,version=9p2000.L", xchg, /mnt/xchg ]
-  - [ chmod, "0777", /mnt/xchg ]
+  #
+  # access=any is what lets the viewport user — not root, who mounts this —
+  # write the log, and it is also why there is no world-writable chmod here
+  # any more: with security_model=none that chmod lands on the host
+  # directory itself, leaving a world-writable directory in the host's
+  # cache for any local user to write into. The host directory stays 0700
+  # (see xchg above); this mount option grants guest-side access without
+  # touching it.
+  - [ mount, -t, 9p, -o, "trans=virtio,version=9p2000.L,access=any", xchg, /mnt/xchg ]
   # -Sy before -U so pacman can resolve what the package declares. This is the
   # part a container build never checks: makepkg needs the build dependencies
   # to exist, and says nothing about whether the runtime ones do.
