@@ -561,6 +561,13 @@ impl ViewportState {
 
     /// Drop ghosts whose fade is spent and expire un-snapshotted closing views
     /// that can no longer fade (e.g. while locked or blanked).
+    ///
+    /// Called once per presented round by `advance_fades`, before any output
+    /// is built — not from `ghosts_for`, which runs per output and per capture
+    /// and would re-arm the global render flag from a screencopy build. That
+    /// is why this no longer sets `needs_render`: the round that dropped them
+    /// has already decided what to draw, and the outputs the ghosts were on
+    /// are dirtied by `advance_fades`.
     pub(crate) fn expire_ghosts(&mut self) {
         self.ghosts
             .retain(|ghost| ghost.sample(ghost.started.elapsed()).is_some());
@@ -572,9 +579,6 @@ impl ViewportState {
                 self.closing_views
                     .retain(|closing| closing.queued_at.elapsed() < motion.duration);
             }
-        }
-        if !self.ghosts.is_empty() {
-            self.needs_render = true;
         }
     }
 
@@ -675,16 +679,19 @@ impl ViewportState {
         let _ = self.display_handle.flush_clients();
     }
 
-    /// The ghosts that fall on this output, as draw descriptions: expired ones
-    /// dropped, the rest sampled at their current fade and made output-relative
-    /// and physical, the way a window's placement is. A locked session draws
-    /// none — the lock screen is the only thing on screen.
+    /// The ghosts that fall on this output, as draw descriptions: the rest
+    /// sampled at their current fade and made output-relative and physical,
+    /// the way a window's placement is. A locked session draws none — the
+    /// lock screen is the only thing on screen.
+    ///
+    /// Pure projection: spent ghosts were dropped once by `advance_fades` at
+    /// the start of the presented round, so a capture build sampling here
+    /// changes nothing.
     pub(crate) fn ghosts_for(
         &mut self,
         output_geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
         scale: f64,
     ) -> Vec<crate::render::GhostDraw> {
-        self.expire_ghosts();
         if self.locked {
             return Vec::new();
         }

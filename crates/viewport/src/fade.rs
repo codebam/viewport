@@ -39,6 +39,21 @@ pub struct FadeTracker {
     popup_fades: HashMap<u32, Instant>,
 }
 
+/// One presented round's eased values, sampled once by
+/// `ViewportState::advance_fades` and read by every frame build in the round.
+///
+/// `dim` holds an entry per live view while a fadeDim can be in flight (the
+/// eased opacity, which may equal the target); empty means every window is
+/// drawn at its target. `popups` holds only the popups still fading in
+/// (alpha < 1.0); a missing key is fully drawn, which is the renderer's rule
+/// for `Frame::popup_alphas` and the reason the empty snapshot is the right
+/// answer before the first presented round.
+#[derive(Debug, Default, Clone)]
+pub struct FadeSnapshot {
+    pub dim: HashMap<u32, f32>,
+    pub popups: HashMap<u32, f32>,
+}
+
 impl FadeTracker {
     /// fadeDim: a window's opacity eased toward its target rather than snapped.
     /// Returns `(opacity, needs_render)` so callers can build frames without a

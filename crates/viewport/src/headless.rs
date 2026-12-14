@@ -245,6 +245,10 @@ fn service_captures(state: &mut ViewportState, outputs: &[Output]) {
     state.snapshot_closing_views::<_, smithay::backend::renderer::gles::GlesRenderbuffer>(
         &mut renderer,
     );
+    // One fade/ghost snapshot for this tick, before the captures below build
+    // their frames — the headless twin of the presented rounds' advance, so
+    // a capture reads the tick's eased values rather than advancing them.
+    state.advance_fades();
 
     // A capture readback waits on the renderer's shared queue from this
     // thread, so hold it back while a carried client fence may be ahead of it:

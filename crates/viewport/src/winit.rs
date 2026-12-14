@@ -253,6 +253,10 @@ pub fn init(
                 // windows on a flat colour is what that drift looked like.
                 #[cfg(feature = "wpe")]
                 state.import_shell_frame();
+                // One fade/ghost snapshot for this presented redraw, taken
+                // here rather than inside `frame_for` — the nested twin of
+                // the DRM round's, and never taken by a capture build.
+                state.advance_fades();
                 let mut frame = state.frame_for(&output);
                 // The cursor theme's delay for the frame after this one. Armed
                 // only after the submit below, because presenting is what makes
