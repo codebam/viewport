@@ -38,6 +38,7 @@
 - Wayland integration suite: `cargo build --bin viewport --bin viewport-shell-gtk && scripts/integration.sh target/debug/viewport`
 - Shell JS suites: `for m in tiling scrolling solar matrix canvas; do node tests/shell.test.js data/shell $m; node tests/shell.test.js data/shell $m session; done && node tests/kiosk.test.js examples/kiosk`
 - Stall capture refusals: `tests/stall-watch.test.sh` (the socket, gdb and output paths it will not take, and the unit's own no-capability message).
+- Virtual-monitor refusals: `tests/virtual-monitors.test.sh` (the names that cannot be a configfs path segment, and that a failed `up` puts back the device, rule and module it had made).
 - Pre-commit (`.githooks/pre-commit`): also runs `cargo check -p viewport --features wpe` (via container or `.#wpe`).
 
 ## Reference Index
