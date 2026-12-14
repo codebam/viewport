@@ -1582,6 +1582,32 @@
           options.programs.viewport = {
             enable = mkEnableOption "the Viewport compositor";
 
+            # Internal plumbing, there so a launcher outside a display
+            # manager names the same generated file the wayland-session
+            # entry below does instead of launching bare and dropping
+            # every option rendered into it — `terminal` above all, which
+            # the login-shell hooks in nix/vm.nix and nix/vdi.nix set and
+            # then never handed over. Exposed through the config rather
+            # than rebuilt in those modules, so the two cannot drift: a
+            # rebuild there would have to copy this module's rendering key
+            # for key and would go silently wrong the first time a key was
+            # added here. The hooks pass it only when `userConfig` is off,
+            # exactly as the session entry does.
+            configFile = mkOption {
+              type = types.path;
+              internal = true;
+              default = configFile;
+              description = ''
+                Path to the generated bootstrap config rendered from the
+                options above. Internal: set the options, not this file.
+                A launcher that starts the compositor outside a display
+                manager names it with `--config`, unless `userConfig` is
+                set — then the user's own
+                `~/.config/viewport/config.json` is read and this file is
+                unused.
+              '';
+            };
+
             shellBackend = mkOption {
               # `servo` is absent on purpose, and it is the one name whose
               # absence is a decision rather than a gap: the embedded Servo

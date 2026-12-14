@@ -109,6 +109,16 @@
   # binary cache for this flake, so a login that does reach GitHub compiles the
   # compositor before it draws anything; its nixpkgs dependencies, CEF
   # included, come from cache.nixos.org.
+  #
+  # Both runs name the configured backend and the generated --config. The
+  # backend is interpolated from `programs.viewport.shellBackend` rather than
+  # written out, so the remote run cannot part company with the cef choice
+  # above if that choice changes: a bare `github:codebam/viewport` runs this
+  # flake's default package — chromium, since the default moved — and quietly
+  # overrides the backend the image was built to use, which is also why the
+  # CEF dependencies are CEF's. And neither run is handed the
+  # generated config without `--config`, so `programs.viewport.terminal`
+  # (foot, above) reaches the compositor whichever of the two draws it.
   programs.bash.loginShellInit = ''
     if [ "$(tty)" = /dev/tty1 ]; then
       # The log goes to the serial port as well when there is one, because the
@@ -135,8 +145,8 @@
         sleep 1
       done
       {
-        nix run --refresh github:codebam/viewport \
-          || ${config.programs.viewport.package}/bin/viewport
+        nix run --refresh github:codebam/viewport#${config.programs.viewport.shellBackend}${lib.optionalString (!config.programs.viewport.userConfig) " -- --config ${config.programs.viewport.configFile}"} \
+          || ${config.programs.viewport.package}/bin/viewport${lib.optionalString (!config.programs.viewport.userConfig) " --config ${config.programs.viewport.configFile}"}
       } 2>&1 | tee $targets
     fi
   '';
