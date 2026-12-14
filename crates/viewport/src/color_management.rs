@@ -243,7 +243,7 @@ pub fn supported_primaries() -> &'static [WirePrimaries] {
     ]
 }
 
-/// The features advertised to a client bound at `version`.
+/// The features offered to a client bound at `version`.
 ///
 /// Split out because the rule is a version rule, not a list: a feature is only
 /// advertised when the request behind it exists in the client's version, or
@@ -259,17 +259,67 @@ pub fn supported_primaries() -> &'static [WirePrimaries] {
 /// is never offered — however capable the monitor, the driver and this
 /// compositor are. `windows_bt2100` is the same answer for an HDR10
 /// swapchain, which is what a Proton game actually presents.
+///
+/// Every entry has to pass `feature_is_honoured`: the advertisement is a
+/// promise that the request behind the feature will be carried out, and the
+/// creator-params handler refuses `set_primaries` and `set_tf_power` with
+/// `UnsupportedFeature` — which kills the client's connection. A client picks
+/// from what is advertised, so offering a request that would then be refused
+/// is worse than not offering it.
 fn supported_features(version: u32) -> Vec<Feature> {
     let mut features = vec![
         Feature::Parametric,
-        Feature::SetPrimaries,
         Feature::SetLuminances,
         Feature::WindowsScrgb,
     ];
     if version >= 3 {
         features.push(Feature::WindowsBt2100);
     }
+    debug_assert!(
+        features.iter().all(|feature| feature_is_honoured(*feature)),
+        "a feature is advertised that no handler honours: {features:?}"
+    );
     features
+}
+
+/// Whether a request the feature names is actually carried out.
+///
+/// The other half of `supported_features`, and deliberately a separate
+/// function: the advertisement is a list and the handlers are `match` arms, so
+/// the two can only drift apart where someone edits one without the other.
+/// This is the table that says which side is true, and the test
+/// `nothing_is_advertised_that_would_be_refused` holds the list to it.
+///
+/// `SetPrimaries` is the case this exists for. `Request::SetPrimaries` — an
+/// arbitrary set of chromaticities — posts `UnsupportedFeature` and is not
+/// implemented; only the named primaries in `supported_primaries()` are.
+///
+/// Nothing that reads this global needs the bit. Upstream `winewayland.drv`
+/// reaches HDR through `create_windows_scrgb` and `create_windows_bt2100`
+/// alone, and its `color_manager_supported_feature` watches only those two
+/// features; its `supported_primaries` and `supported_named_tf` handlers are
+/// empty. The `proton_10.0` and `proton_11.0` branches carry no colour
+/// management in that driver at all, and the GE-Proton 10-34 and
+/// Proton-CachyOS binaries installed here hold no reference to the parametric
+/// creator anywhere in their driver code — the descriptions they build are
+/// the pre-defined Windows ones. Advertising only the primaries we accept is
+/// not an option either: the protocol gives a client no way to discover a
+/// subset, so it would still be told `set_primaries` works.
+fn feature_is_honoured(feature: Feature) -> bool {
+    match feature {
+        Feature::Parametric | Feature::SetLuminances => true,
+        Feature::WindowsScrgb | Feature::WindowsBt2100 => true,
+        // No creator-params handler accepts these: `set_tf_power` and
+        // `set_primaries` post `UnsupportedFeature`, and `create_icc_creator`
+        // does too.
+        Feature::IccV2V4 | Feature::SetPrimaries | Feature::SetTfPower => false,
+        // Mastering metadata is accepted and ignored — the renderer does not
+        // tone map — so the features that would promise it are not offered.
+        Feature::SetMasteringDisplayPrimaries | Feature::ExtendedTargetVolume => false,
+        // A feature this version of the protocol does not name: nothing here
+        // honours it, so it is not advertised.
+        _ => false,
+    }
 }
 
 /// Parameters accumulated by a parametric creator.
@@ -1665,6 +1715,43 @@ mod tests {
             named_primaries(&description.primaries),
             Some(WirePrimaries::Bt2020)
         );
+    }
+
+    #[test]
+    fn nothing_is_advertised_that_would_be_refused() {
+        // The advertisement is all a client has to pick from, and
+        // `set_primaries` is answered with `UnsupportedFeature` — an error
+        // that takes the connection with it. So every advertised feature has
+        // to name a request the creator-params handler actually carries out,
+        // and the requests it refuses must not be on the list. Advertising
+        // `SetPrimaries` is exactly the mismatch this fails on: it was offered
+        // to every client while the handler refused it unconditionally.
+        for version in 1..=3 {
+            for feature in supported_features(version) {
+                assert!(
+                    feature_is_honoured(feature),
+                    "version {version} is offered {feature:?}, which no handler honours"
+                );
+            }
+        }
+
+        // The other half of the invariant: these are the requests the
+        // handlers refuse. Implementing one of them means changing
+        // `feature_is_honoured` and the advertisement together, and the
+        // assertions below are what makes that a decision rather than a
+        // slide.
+        for refused in [Feature::SetPrimaries, Feature::SetTfPower, Feature::IccV2V4] {
+            assert!(
+                !feature_is_honoured(refused),
+                "{refused:?} is listed as honoured, but the handler refuses it"
+            );
+            for version in 1..=3 {
+                assert!(
+                    !supported_features(version).contains(&refused),
+                    "{refused:?} is advertised at version {version} and would be refused"
+                );
+            }
+        }
     }
 
     #[test]

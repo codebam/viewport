@@ -56,6 +56,16 @@ harness = false
 name = "popup_fade"
 harness = false
 
+# A real client binds wp_color_manager_v1 and asks it for what Wine and
+# Proton ask for — the two Windows descriptions — plus the named parametric
+# fallback, and checks that `set_primaries` is advertised nowhere and refused
+# when called anyway. harness = false: the client is one ordered sequence,
+# and the refusal ends the connection, so it has to be the last step rather
+# than one test among several that each open their own compositor.
+[[test]]
+name = "color_management"
+harness = false
+
 [features]
 # `input-1-28` is on by default: `drag_3fg` calls libinput 1.28's
 # three-finger-drag setter unconditionally, and a feature meant to be a

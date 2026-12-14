@@ -73,7 +73,12 @@ their requests exist at, so a client bound below version 3 is not offered a
 request it cannot make. A client-supplied ICC profile, a power curve and an
 arbitrary chromaticity are refused rather than accepted and ignored: the
 display's own profile is read from `outputs.<name>.icc`, and that is the one
-profile this pipeline can apply. Mastering metadata is accepted and dropped —
+profile this pipeline can apply. A refusal is a protocol error, which takes the
+client's connection with it, so the features behind those refusals —
+`set_primaries`, `set_tf_power`, `icc_v2_v4` — are not advertised either: a
+feature bit a client would be disconnected for using is a worse offer than no
+bit at all, and the refusal stays for a client that calls the request anyway.
+Mastering metadata is accepted and dropped —
 tone mapping compresses by what the encoding can carry (10,000 cd/m² for PQ),
 not by the mastering peak the content declared, so a client that sends the
 metadata gets the right picture for its encoding and not the grading the
