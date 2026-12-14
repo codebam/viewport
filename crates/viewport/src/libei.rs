@@ -49,8 +49,8 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent as _, Event as _, InputEvent, KeyState, KeyboardKeyEvent as _,
-    PointerButtonEvent as _, TouchEvent as _,
+    AbsolutePositionEvent as _, ButtonState, Event as _, InputEvent, InputTime, KeyState,
+    KeyboardKeyEvent as _, PointerButtonEvent as _, TouchEvent as _,
 };
 use smithay::backend::libei::{
     EiInput, EiInputConnection, EiInputEvent, EiInputSeat, EiRegion, SpecialEvent,
@@ -554,7 +554,44 @@ impl ViewportState {
     /// [`ViewportState::touch_down_at`].
     fn eis_input(&mut self, session: &OwnedObjectPath, event: InputEvent<EiInput>) {
         if self.locked {
+            // Nothing is forwarded, but a release is still news about
+            // `held`: a key or button pressed before the lock was let go
+            // of while locked (the lock itself already released the seat's
+            // keys and cleared the grabs) would otherwise stay in this
+            // client's held list and be released a second time, to
+            // whoever has focus then, when the client disconnects. Presses
+            // under the lock are dropped unrecorded, as they were never
+            // forwarded and there is nothing to release for them.
+            self.eis_locked_release(session, &event);
             return;
+        }
+        // The arms below that resolve their own coordinates bypass
+        // `process_input_event`, which is where the idle deadlines and the
+        // cursor's hide deadline are counted. Count them here, on the
+        // original event, exactly as that wrapper would before dispatch:
+        // an absolute pointer is pointer use (`uses_the_pointer`), so it
+        // resets the hide deadline; a finger down hides the cursor when
+        // the config asks (`cursor.hide_on_touch`, in `on_touch_down`);
+        // and all three count against the blank and lock deadlines,
+        // which a remote operator moving a pointer or touching the glass
+        // is using the desk to defeat just as surely as a hand in the
+        // room is. The arms that go through `process_input_event` keep
+        // counting there, so nothing is counted twice.
+        match &event {
+            InputEvent::PointerMotionAbsolute { .. } => {
+                self.note_input_activity(&event);
+                self.cursor_activity();
+            }
+            InputEvent::TouchDown { .. } => {
+                self.note_input_activity(&event);
+                if self.cursor_hide.touch() {
+                    self.needs_render = true;
+                }
+            }
+            InputEvent::TouchMotion { .. } => {
+                self.note_input_activity(&event);
+            }
+            _ => {}
         }
         match event {
             // Text injected through the client's `ei_text` device — keymap-
@@ -629,6 +666,56 @@ impl ViewportState {
         }
     }
 
+    /// Forget whatever a release that arrived under the lock let go of.
+    ///
+    /// Only releases are news: a press under the lock was never forwarded,
+    /// so it was never recorded and there is nothing to forget for it. A
+    /// release answers a press from before the lock, which was forwarded
+    /// and recorded — and which the lock's own key and grab sweep has
+    /// already let go of on the seat — so forgetting it here is what stops
+    /// disconnect cleanup from releasing it a second time. Text-device
+    /// keys are forgotten by the code their press used, looked up the same
+    /// way [`ViewportState::eis_text_keysym`] looks it up.
+    fn eis_locked_release(&mut self, session: &OwnedObjectPath, event: &InputEvent<EiInput>) {
+        match event {
+            InputEvent::Keyboard { event } if event.state() == KeyState::Released => {
+                if let Some(held) = self.held_by(session) {
+                    Held::note(&mut held.keys, event.key_code(), false);
+                }
+            }
+            InputEvent::PointerButton { event } if event.state() == ButtonState::Released => {
+                if let Some(held) = self.held_by(session) {
+                    Held::note(&mut held.buttons, event.button_code(), false);
+                }
+            }
+            InputEvent::TouchUp { .. } => {
+                if let Some(held) = self.held_by(session) {
+                    held.touches = held.touches.saturating_sub(1);
+                }
+            }
+            InputEvent::TouchCancel { .. } => {
+                if let Some(held) = self.held_by(session) {
+                    held.touches = 0;
+                }
+            }
+            InputEvent::Special(SpecialEvent::TextKeysym(text))
+                if text.state != eis::keyboard::KeyState::Press =>
+            {
+                let Some(keyboard) = self.seat.get_keyboard() else {
+                    return;
+                };
+                let keysym = Keysym::new(text.keysym);
+                if let Some(code) = keyboard.keycode_for_keysym(keysym) {
+                    let code = code.raw().saturating_sub(8);
+                    if let Some(held) = self.held_by(session) {
+                        Held::note(&mut held.text_keys, code, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// A key pressed by keysym rather than by keycode, through the text device.
     ///
     /// `inject_keysym` is the compositor's existing answer to "type this
@@ -682,6 +769,17 @@ impl ViewportState {
     ///
     /// In the order a person would: keys first, because a latched modifier
     /// changes what everything else means, then the buttons, then the fingers.
+    ///
+    /// Buttons go through `on_pointer_button_at`, the handler their presses
+    /// travelled, and not through `inject_button`: a bare `pointer.button`
+    /// release strands the records a press opened — a Mod4 drag is never
+    /// ended and the shell never hears `layout.drag.end`, a grab on the
+    /// shell is never given its release nor forgotten, a `click+`/`drag+`
+    /// decision and a binding suppression outlive the client — and forwards
+    /// a release for the presses a drag or a binding swallowed, to a client
+    /// that never saw them go down. The handler answers each of those as a
+    /// real release would, ending or discarding what the press opened and
+    /// forwarding only what was ever forwarded.
     fn release_held(&mut self, held: Held) {
         for code in held.keys {
             self.release_injected_key(code);
@@ -690,7 +788,7 @@ impl ViewportState {
             self.inject_key(code, false);
         }
         for button in held.buttons {
-            self.inject_button(button, false);
+            self.on_pointer_button_at(button, ButtonState::Released, InputTime::now());
         }
         // Cancelled rather than lifted: a finger whose device has gone did not
         // finish its gesture, and a client told it was lifted would act on the
@@ -975,6 +1073,85 @@ mod tests {
         let mut connections = Connections::default();
         assert!(connections.changed(mods(0, 2, 0)));
         assert!(connections.changed(mods(0, 0, 2)));
+    }
+
+    /// A client that dies holding a button has to have its release end the
+    /// gesture its press opened.
+    ///
+    /// `release_held` used to answer it with `inject_button`, which is a bare
+    /// `pointer.button` — so the Mod4 drag the press started stayed in
+    /// `pointer_drag` for ever, and the shell was never told
+    /// `layout.drag.end`. The window went on being dragged by a dead
+    /// process's button. `on_pointer_button_at` is the path the press
+    /// travelled, so the release answers it the way a real one does.
+    #[test]
+    fn a_dead_clients_button_release_ends_the_drag_its_press_opened() {
+        let (mut state, _outputs) = screen(&[(0, 0)]);
+        state.pointer_drag = Some(crate::state::PointerDrag {
+            id: crate::views::NO_VIEW,
+            button: 0x110,
+            kind: crate::state::DragKind::Pan,
+            edges: (false, false),
+            edge: None,
+            last: Point::new(0.0, 0.0),
+            pending: (0.0, 0.0),
+            sent: None,
+            client_requested: false,
+        });
+        state.release_held(Held {
+            buttons: vec![0x110],
+            ..Default::default()
+        });
+        assert!(
+            state.pointer_drag.is_none(),
+            "the drag the press opened is over, not left running for a client that is gone"
+        );
+    }
+
+    /// And the grab record a press on the shell's own page leaves behind is
+    /// dropped by the same release: the button came up, and nothing else is
+    /// going to say so for a client that has disconnected.
+    #[test]
+    fn a_dead_clients_button_release_drops_the_shells_grab_record() {
+        let (mut state, _outputs) = screen(&[(0, 0)]);
+        state.shell_grabbed_buttons.push(0x110);
+        state.release_held(Held {
+            buttons: vec![0x110],
+            ..Default::default()
+        });
+        assert!(
+            state.shell_grabbed_buttons.is_empty(),
+            "the shell's grab went with the button that held it"
+        );
+    }
+
+    /// The key-release sweep tells the bar what the seat's modifiers settled
+    /// on, exactly as the physical key path does. A Mod4 key let go of by a
+    /// device removal — or by the lock — was otherwise still "held" as far as
+    /// the bar is concerned, and a `bar: auto` desk drew the bar for a key
+    /// nobody was pressing.
+    #[test]
+    fn a_key_sweep_tells_the_bar_the_logo_key_came_up() {
+        let (mut state, _outputs) = screen(&[(0, 0)]);
+        // The bar only rides on Mod4 when it is set to appear on it.
+        state.config.bar = Some("auto".to_owned());
+        let super_l = smithay::input::keyboard::xkb::Keysym::Super_L;
+        assert!(
+            state.inject_keysym(super_l.raw(), true),
+            "the layout has a logo key"
+        );
+        assert!(state.logo_held, "the press told the bar Mod4 is down");
+
+        state.release_held_keys();
+
+        assert!(!state.logo_held, "the sweep told the bar the key came up");
+        // And the seat let go of it, which is what the sweep is for: the
+        // keyboard that was holding it is not there to send the release.
+        let keyboard = state.seat.get_keyboard().expect("a keyboard");
+        assert!(
+            keyboard.pressed_keys().is_empty(),
+            "nothing is left depressed on a device that is gone"
+        );
     }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
