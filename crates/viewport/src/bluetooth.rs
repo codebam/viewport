@@ -718,37 +718,34 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
             // other half: it bounds every call made afterwards, so a thread
             // abandoned by the deadline below ends by itself instead of
             // leaking one per wedged read.
-            let connection = match crate::dbus_util::with_deadline(
-                BUS_TIMEOUT,
-                "bluetooth-connect",
-                || {
+            let connection =
+                match crate::dbus_util::with_deadline(BUS_TIMEOUT, "bluetooth-connect", || {
                     crate::dbus::sync::connection::Builder::system()
                         .method_timeout(CALL_TIMEOUT)
                         .build_blocking()
-                },
-            ) {
-                Deadline::Answered(Ok(connection)) => connection,
-                Deadline::Answered(Err(e)) => {
-                    tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
-                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                    return;
-                }
-                Deadline::Expired => {
-                    tracing::warn!(
-                        "bluetooth: the system bus did not answer within {BUS_TIMEOUT:?}"
-                    );
-                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                    return;
-                }
-                // Not the bus's failure: no thread could be made to ask.
-                Deadline::Unspawned(error) => {
-                    tracing::warn!(
+                }) {
+                    Deadline::Answered(Ok(connection)) => connection,
+                    Deadline::Answered(Err(e)) => {
+                        tracing::warn!("bluetooth: BlueZ is unavailable: {e:#}");
+                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                        return;
+                    }
+                    Deadline::Expired => {
+                        tracing::warn!(
+                            "bluetooth: the system bus did not answer within {BUS_TIMEOUT:?}"
+                        );
+                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                        return;
+                    }
+                    // Not the bus's failure: no thread could be made to ask.
+                    Deadline::Unspawned(error) => {
+                        tracing::warn!(
                         "bluetooth: the system bus could not be asked: no deadline thread: {error}"
                     );
-                    let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
-                    return;
-                }
-            };
+                        let _ = worker_events.send(Message::Snapshot(BluetoothSnapshot::default()));
+                        return;
+                    }
+                };
 
             // Two rules rather than one. A property that changed — a device
             // that connected, an adapter that was powered on — arrives as
