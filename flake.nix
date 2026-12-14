@@ -288,6 +288,16 @@
         # Symlinks rather than copies: this is 1.3 GB of engine, and nothing in
         # the build writes to it.
         # ------------------------------------------------------------------
+        # The upstream archive name, taken from nixpkgs' own source URL
+        # rather than spelled out: its basename sans `.tar.bz2` carries the
+        # CEF version, the Chromium version and the platform token
+        # (`linux64` / `linuxarm64`) for this system. Spelling the token --
+        # or the Chromium release -- out hardcodes x86_64 under
+        # `eachDefaultSystem`, so an aarch64 evaluation would name an
+        # x86_64 archive the arm engine is not.
+        cefArchiveName = pkgs.lib.removeSuffix ".tar.bz2"
+          (builtins.baseNameOf pkgs.cef-binary.src.url);
+
         cefDistribution = pkgs.runCommand "cef-flat-${pkgs.cef-binary.version}" { } ''
           mkdir -p $out
           for entry in ${pkgs.cef-binary}/Release/* ${pkgs.cef-binary}/Resources/*; do
@@ -300,7 +310,7 @@
           cat > $out/archive.json <<'JSON'
           {
             "type": "minimal",
-            "name": "cef_binary_${pkgs.cef-binary.version}+g0000000+chromium-151.0.7922.109_linux64_minimal",
+            "name": "${cefArchiveName}",
             "sha1": "0000000000000000000000000000000000000000"
           }
           JSON
@@ -317,13 +327,17 @@
         # gate can see it. Comparing the major line is exactly the API version
         # that gets declared, so a mismatch fails evaluation, and the message
         # names both halves to move.
+        # Parsed as TOML (as the workspace version below already is), so the
+        # manifest may spell the dependency as a plain string, an inline
+        # table in any key order, or a `[dependencies.cef]` table -- picking
+        # the first quoted string on a `cef = ` line reads whichever string
+        # happens to come first, which is only the version while `version`
+        # is written first.
         cefCrateLine =
           let
-            lines = pkgs.lib.splitString "\n"
-              (builtins.readFile ./crates/viewport-shell-cef/Cargo.toml);
-            cef = builtins.head (builtins.filter
-              (line: pkgs.lib.hasPrefix "cef = " line) lines);
-          in builtins.head (builtins.tail (pkgs.lib.splitString "\"" cef));
+            cefDep = (builtins.fromTOML
+              (builtins.readFile ./crates/viewport-shell-cef/Cargo.toml)).dependencies.cef;
+          in if builtins.isString cefDep then cefDep else cefDep.version;
         cefLineMatches = crateVersion: engineVersion:
           pkgs.lib.versions.major crateVersion
           == pkgs.lib.versions.major engineVersion;
@@ -1868,11 +1882,17 @@
 
             # The config-rendering options are a no-op in userConfig mode;
             # say so rather than let a setting silently not reach the session.
+            # The full list the `userConfig` option documents -- including
+            # `urlSpan`, `vtSwitching` and `timeoutMs`, whose non-default
+            # values (`true`, `false` and != 5000) are the only ones that
+            # would have been written into the generated config at all.
             warnings = lib.optional
-              (cfg.userConfig && (cfg.url != null || cfg.terminal != null
-                || cfg.menu != null || cfg.binds != { } || cfg.bindsOverride != { }
-                || cfg.startup != null || cfg.settings != { }))
-              "programs.viewport: userConfig leaves the bootstrap config to the user's ~/.config/viewport/config.json, so url, terminal, menu, binds, bindsOverride, startup and settings are not written.";
+              (cfg.userConfig && (cfg.url != null || cfg.urlSpan
+                || cfg.terminal != null || cfg.menu != null
+                || cfg.binds != { } || cfg.bindsOverride != { }
+                || cfg.startup != null || !cfg.vtSwitching
+                || cfg.timeoutMs != 5000 || cfg.settings != { }))
+              "programs.viewport: userConfig leaves the bootstrap config to the user's ~/.config/viewport/config.json, so url, urlSpan, terminal, menu, binds, bindsOverride, startup, vtSwitching, timeoutMs and settings are not written.";
 
             # What makes the user manager's session graphical, which on a
             # compositor started from a TTY nothing else does.
