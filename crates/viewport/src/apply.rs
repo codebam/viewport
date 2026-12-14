@@ -806,6 +806,73 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 reject(state, "output.test_add", &format!("{e:#}"));
                 return;
             }
+            {
+                use crate::output_management::{layout_extent, layout_extent_ok};
+                const MAX_VIRTUAL_OUTPUTS: usize = 50;
+                let virtuals = state
+                    .headless
+                    .as_ref()
+                    .map(|headless| headless.outputs.len())
+                    .unwrap_or(0);
+                if virtuals >= MAX_VIRTUAL_OUTPUTS {
+                    reject(
+                        state,
+                        "output.test_add",
+                        &format!(
+                            "already {virtuals} virtual outputs; refusing to plug in more than {MAX_VIRTUAL_OUTPUTS}"
+                        ),
+                    );
+                    return;
+                }
+                // The extent `add` would leave: the headless mode, placed
+                // where `add` places it — to the right of everything already
+                // mapped, at y = 0 — beside every rectangle now in the desk.
+                // (`Headless::mode` is private to `headless.rs`; every
+                // virtual output carries the mode the subsystem advertises,
+                // which is what `add` programmes, read here off a live one.)
+                let mode_size = state
+                    .headless
+                    .as_ref()
+                    .and_then(|headless| headless.outputs.values().next())
+                    .and_then(|output| output.current_mode())
+                    .map(|mode| mode.size);
+                if let Some(mode_size) = mode_size {
+                    let size = crate::output_management::logical_size(
+                        mode_size,
+                        smithay::utils::Transform::Normal,
+                        1.0,
+                    )
+                    .unwrap_or_default();
+                    let x = state
+                        .space
+                        .outputs()
+                        .filter_map(|other| state.space.output_geometry(other))
+                        .map(|geometry| geometry.loc.x.saturating_add(geometry.size.w))
+                        .max()
+                        .unwrap_or(0);
+                    let rects = state
+                        .space
+                        .outputs()
+                        .filter_map(|other| state.space.output_geometry(other))
+                        .map(|geometry| {
+                            (
+                                geometry.loc.x,
+                                geometry.loc.y,
+                                geometry.size.w,
+                                geometry.size.h,
+                            )
+                        })
+                        .chain(std::iter::once((x, 0, size.w, size.h)));
+                    if layout_extent(rects).is_some_and(|extent| !layout_extent_ok(extent)) {
+                        reject(
+                            state,
+                            "output.test_add",
+                            "the layout this virtual output makes is larger than one frame",
+                        );
+                        return;
+                    }
+                }
+            }
             match crate::headless::add(state) {
                 Some(_) => state.notify_output_layout(),
                 None => reject(
@@ -1713,6 +1780,45 @@ mod tests {
             arm.contains("state.replay_anr();"),
             "view.query must replay view.anr: a reloaded shell has no other way to \
              learn of a dialog that is still up"
+        );
+    }
+
+    /// `output.test_add` appends a 1920-wide virtual head to the right of
+    /// everything, so an unbounded loop marches the desk past the frame the
+    /// shell can allocate (`MAX_MODE_DIM`) one innocent head at a time. The
+    /// arm refuses at the cap and checks the extent `add` would leave before
+    /// plugging anything in — pinned on the source, since running the arm
+    /// needs a `ViewportState` with a loop and a display.
+    #[test]
+    fn output_test_add_is_capped_and_extent_checked() {
+        let source = include_str!("apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("Request::OutputTestAdd => {")
+            .expect("the OutputTestAdd arm in apply.rs");
+        let rest = &source[start..];
+        let end = rest
+            .find("Request::OutputTestRemove { name } => {")
+            .expect("the end of the OutputTestAdd arm");
+        let arm = strip_line_comments(&rest[..end]);
+
+        assert!(
+            arm.contains("MAX_VIRTUAL_OUTPUTS"),
+            "the virtual outputs have to be capped, or a loop marches the desk \
+             past one frame head by head"
+        );
+        assert!(
+            arm.contains("layout_extent_ok(extent)"),
+            "the extent the new head makes with the desk has to be checked \
+             before anything is plugged in"
+        );
+        let cap = arm.find("MAX_VIRTUAL_OUTPUTS").expect("the cap");
+        let add = arm
+            .find("crate::headless::add(state)")
+            .expect("the plug-in");
+        assert!(
+            cap < add,
+            "the cap and the extent check have to run before the head is created"
         );
     }
 }
