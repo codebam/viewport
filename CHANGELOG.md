@@ -104,13 +104,16 @@ to summarise rather than to duplicate.
   queue in the shell — the second waits its turn and comes up when the first
   is answered, and one resolved (grace, pong, or the window going) while
   queued is dropped without disturbing the dialog that is up.
-- `session.save` refuses a layout the shell could not restore. `check_layout`
+- `session.save` refuses a layout that carries no version header. `check_layout`
   accepted any JSON object, so a client that sent `{}` — a page that never
   built a layout, or a script — replaced a good layout with a document the
   shell restores as nothing: `data/shell/session.js` returns unless the
-  top-level `version` is `1` and reads its trees from `workspaces`. Both keys
-  are now required, and the previous layout is kept otherwise. Keys this
-  version has never heard of are still stored byte for byte.
+  top-level `version` is `1`. A top-level `version` of `1` is now required,
+  and the previous layout is kept otherwise. Everything below the header,
+  `workspaces` included, is still the shell's and is not inspected or required
+  here; a tree the shell can not restore is refused there, when it reads the
+  file back. Keys this version has never heard of are still stored byte for
+  byte.
 - `viewport msg` fails when the compositor never confirms the message was taken,
   instead of exiting 0. A message nothing answers is followed by a synthetic
   `viewport.msg.barrier` — a type no build dispatches, refused before dispatch on

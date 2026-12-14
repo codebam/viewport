@@ -8,10 +8,11 @@
 // hands the text back unread.
 //
 // Unread, but not unchecked. The layout model belongs to the shell, so
-// nothing here parses it into its parts, but the shape the restore path reads
-// off the top level — a `version` of 1 and a `workspaces` object — is the one
-// thing every version of that format has in common and the one thing a
-// half-finished write or a page that never built a layout cannot fake.
+// nothing here parses it into its parts, but the header the restore path reads
+// off the top level — a `version` of 1 — is the one thing every version of
+// that format has in common and the one thing a half-finished write or a page
+// that never built a layout cannot fake. Everything below that header,
+// `workspaces` included, stays the shell's.
 // [`check_layout`] is the boundary: a blob that is not one is never written
 // over a good layout and is never handed back as one.
 //
@@ -142,21 +143,24 @@ const LAYOUT_VERSION: u64 = 1;
 ///     that went wrong, a disk that returned rubbish. `serde_json` rejects a
 ///     truncated document at the cut, which is exactly the check wanted.
 ///   * JSON that is not an object — `null`, `[]`, `"layout"`. The restore
-///     path reads `version` and `workspaces` off the top level, so anything
-///     else is a document from something that is not this format.
-///   * an object without the top-level keys the restore path reads — `{}`, a
-///     `version` other than [`LAYOUT_VERSION`], or a `workspaces` that is not
-///     an object. `data/shell/session.js` returns unless `version` is `1` and
-///     takes its trees from `saved.workspaces`, so `session.save --state
-///     '{}'` — a page that serialised the wrong thing, or a script — wrote
-///     over a good layout with a document the shell restores as nothing: the
-///     file kept its bytes and the desktop came back empty, which is the loss
-///     the two refusals above already exist to prevent. `{}` in particular is
-///     the shape a client that never built a layout sends.
+///     path reads its header off the top level, so anything else is a
+///     document from something that is not this format.
+///   * an object without a top-level `version` of [`LAYOUT_VERSION`] — `{}`,
+///     `{"probe":42}`, a `version` other than `1`, or one that is not an
+///     integer. `data/shell/session.js` returns unless `version` is `1`, so
+///     `session.save --state '{}'` — a page that serialised the wrong thing,
+///     or a script — wrote over a good layout with a document the shell
+///     restores as nothing: the file kept its bytes and the desktop came back
+///     empty, which is the loss the two refusals above already exist to
+///     prevent. `{}` in particular is the shape a client that never built a
+///     layout sends.
 ///
-/// What it does *not* do is look inside. Keys this version has never heard of
-/// are the next version's, and they survive a rewrite untouched because the
-/// bytes are written back exactly as they arrived.
+/// What it does *not* do is look below the header. `workspaces` is the
+/// shell's: it is not required here, and a blob whose workspace tree the shell
+/// will not restore is refused when the shell reads the file back rather than
+/// here. Keys this version has never heard of are the next version's, and they
+/// survive a rewrite untouched because the bytes are written back exactly as
+/// they arrived.
 fn check_layout(state: &str) -> Result<(), String> {
     if state.trim().is_empty() {
         return Err("the state is empty".to_owned());
@@ -174,7 +178,7 @@ fn check_layout(state: &str) -> Result<(), String> {
     }
 }
 
-/// A blob that has to be one complete JSON object carrying the keys the
+/// A blob that has to be one complete JSON object carrying the version the
 /// restore path reads, checked without building one.
 ///
 /// `serde_json::Value` allocates a node for every key and every nested value,
@@ -185,12 +189,12 @@ fn check_layout(state: &str) -> Result<(), String> {
 ///
 /// What it does not give up is the check. `deserialize_map` is what makes a
 /// `null`, an array or a bare string an error rather than an object with no
-/// keys, and `from_str` still demands that nothing follows the object. The two
-/// keys the restore path reads are read here as they go past — the `version`
-/// has to be [`LAYOUT_VERSION`], and `workspaces` has to be an object — because
-/// a document without them is one `data/shell/session.js` restores as nothing,
-/// and replacing a good layout with it is the same loss as writing an empty
-/// blob. Every other key and every value hauls past unchecked: the layout model
+/// keys, and `from_str` still demands that nothing follows the object. The one
+/// key the restore path reads is read here as it goes past — `version` has to
+/// be [`LAYOUT_VERSION`] — because a document without that header is one
+/// `data/shell/session.js` restores as nothing, and replacing a good layout
+/// with it is the same loss as writing an empty blob. Every other key and
+/// every value hauls past unchecked: the layout model, `workspaces` included,
 /// is the shell's.
 ///
 /// The nesting limit serde_json imposes goes with the tree: it exists to keep a
@@ -218,7 +222,6 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LayoutObject, A::Error> {
         let mut version = false;
-        let mut workspaces = false;
         // The key is the only thing copied out of the document, and only when
         // it needs unescaping; a value is read to its end — which is the
         // completeness this function is asked about — and thrown away.
@@ -233,18 +236,11 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
                     version = true;
                     map.next_value::<LayoutVersion>()?;
                 }
-                "workspaces" => {
-                    if workspaces {
-                        return Err(serde::de::Error::custom(
-                            "the state has a duplicate \"workspaces\" key",
-                        ));
-                    }
-                    workspaces = true;
-                    map.next_value::<AnyObject>()?;
-                }
                 // Keys this version has never heard of are the next version's,
                 // and they survive a rewrite untouched because the bytes are
-                // written back exactly as they arrived.
+                // written back exactly as they arrived. `workspaces` is one of
+                // them: its shape is the shell's, and the shell refuses a tree
+                // it cannot restore when it reads the file back.
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -252,9 +248,6 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
         }
         if !version {
             return Err(serde::de::Error::custom("the state has no version"));
-        }
-        if !workspaces {
-            return Err(serde::de::Error::custom("the state has no workspaces"));
         }
         Ok(LayoutObject)
     }
@@ -265,14 +258,17 @@ impl<'de> serde::de::Visitor<'de> for LayoutVisitor {
 /// rather than in `data/shell/session.js`, which returns on a version it does
 /// not restore and leaves the desktop empty.
 ///
-/// One contract, enforced on both sides of the file: this checker is what
-/// decides whether a blob may be *written*, and `restoreSessionImpl` applies
-/// the same rule to what it reads back — an integer `1` exactly, and no
-/// duplicate top-level `version`/`workspaces` key (see
-/// `assertSingleLayoutKeys` in `data/shell/session.js`). `JSON.parse` itself
-/// is last-wins for duplicates and `1.0` parses to the integer `1`, so
-/// without the explicit checks the same bytes could save on one side and
-/// restore differently on the other.
+/// One contract for the header, enforced on both sides of the file: this
+/// checker is what decides whether a blob may be *written*, and
+/// `restoreSessionImpl` applies the same rule to what it reads back — an
+/// integer `1` exactly, and no duplicate top-level `version` key (see
+/// `topLevelKeyCounts` and `firstVersionToken` in `data/shell/session.js`).
+/// `JSON.parse` itself is last-wins for duplicates and `1.0` parses to the
+/// integer `1`, so without the explicit checks the same bytes could save on one
+/// side and restore differently on the other. `workspaces` is the shell's on
+/// both sides: this checker neither requires nor reads it, and the restore
+/// refuses a document without a usable one because it takes its trees from
+/// there.
 struct LayoutVersion;
 
 impl<'de> serde::Deserialize<'de> for LayoutVersion {
@@ -301,34 +297,6 @@ impl<'de> serde::Deserialize<'de> for LayoutVersion {
         }
 
         deserializer.deserialize_any(VersionOnly)
-    }
-}
-
-/// A JSON object whose contents are walked and dropped: the `workspaces` value,
-/// which has to be an object and whose inside is the shell's.
-struct AnyObject;
-
-impl<'de> serde::Deserialize<'de> for AnyObject {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ObjectOnly)
-    }
-}
-
-struct ObjectOnly;
-
-impl<'de> serde::de::Visitor<'de> for ObjectOnly {
-    type Value = AnyObject;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<AnyObject, A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(AnyObject)
     }
 }
 
@@ -1705,7 +1673,7 @@ mod tests {
     }
 
     /// Valid JSON that is not an object is still not this format. The restore
-    /// path reads `version` and `workspaces` off the top level, so a `null` or
+    /// path reads its version header off the top level, so a `null` or
     /// an array is a document from something else — and saving one would put
     /// the session file in a state no shell can restore from.
     #[test]
@@ -1726,33 +1694,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A JSON object is not yet a layout. The restore path reads `version` and
-    /// `workspaces` off the top level and restores only a document whose
-    /// `version` is `1` with an object under `workspaces`
-    /// (`data/shell/session.js`), so saving anything else over a good layout
-    /// loses the arrangement exactly as saving an empty blob does — `{}` is the
-    /// shape a client that never built a layout sends.
+    /// A JSON object is not yet a layout. The restore path checks the version
+    /// header before reading anything else and returns unless the top-level
+    /// `version` is the integer `1` (`data/shell/session.js`), so saving a
+    /// document without that header over a good layout loses the arrangement
+    /// exactly as saving an empty blob does — `{}` and `{"probe":42}` are the
+    /// shapes a client that never built a layout sends. `workspaces` is the
+    /// shell's: the checker neither requires nor reads it.
     #[test]
-    fn session_recovery_refuses_a_document_without_the_keys_the_restore_reads() {
-        let dir = scratch("no-restore-keys");
+    fn session_recovery_refuses_a_document_without_a_version_header() {
+        let dir = scratch("no-version-header");
         let file = dir.join("session.json");
         save_at(&file, LAYOUT).expect("a complete layout saves");
 
         for blob in [
             "{}",
-            r#"{"version":1}"#,
+            r#"{"probe":42}"#,
             r#"{"workspaces":{}}"#,
-            r#"{"version":1,"workspaces":[]}"#,
-            r#"{"version":1,"workspaces":"all"}"#,
+            r#"{"layout":"tiling","workspaces":{}}"#,
             r#"{"version":2,"workspaces":{}}"#,
             r#"{"version":"1","workspaces":{}}"#,
-            r#"{"layout":"tiling","workspaces":{}}"#,
+            r#"{"version":1.0,"workspaces":{}}"#,
         ] {
             let err = save_at(&file, blob).expect_err(blob);
             assert_eq!(
                 err.kind(),
                 std::io::ErrorKind::InvalidInput,
-                "{blob} is not a layout the restore path could read"
+                "{blob} has no version header this shell restores"
             );
         }
         assert_eq!(
@@ -1764,6 +1732,36 @@ mod tests {
             !temp_path(&file).exists(),
             "a refused save leaves no temp behind"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The version header is the whole of the check: any complete object
+    /// carrying it saves, whatever else it holds, and comes back byte for
+    /// byte. In particular `workspaces` is not required — the layout model
+    /// below the header is the shell's, and the shell refuses a tree it cannot
+    /// restore when it reads the file back.
+    #[test]
+    fn a_version_header_is_all_the_check_requires() {
+        let dir = scratch("version-header-only");
+        let file = dir.join("session.json");
+        save_at(&file, LAYOUT).expect("a complete layout saves");
+
+        for blob in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"probe":42}"#,
+            r#"{"version":1,"workspaces":[]}"#,
+            r#"{"version":1,"workspaces":"all"}"#,
+            r#"{"version":1,"workspaces":{},"workspaces":{}}"#,
+        ] {
+            save_at(&file, blob).expect(blob);
+            assert_eq!(
+                std::fs::read_to_string(&file).expect("the saved layout"),
+                blob,
+                "{blob} is stored verbatim"
+            );
+            assert_eq!(load_at(&file), blob, "{blob} comes back verbatim");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2256,16 +2254,16 @@ mod tests {
         flusher.join().expect("the flush");
     }
 
-    /// One contract for duplicate keys and non-integer versions (item 4):
-    /// the checker validates every `version`/`workspaces` occurrence and
-    /// refuses a non-integer token, exactly as the shell's
-    /// `layoutContractRefusal` refuses the same bytes on restore.
+    /// One contract for the version header and non-integer versions (item 4):
+    /// the checker validates every `version` occurrence and refuses a
+    /// non-integer token, exactly as the shell's `layoutContractRefusal`
+    /// refuses the same bytes on restore. `workspaces` is not the checker's:
+    /// it is stored like any other key below the header.
     #[test]
-    fn a_duplicate_key_or_float_version_is_not_a_layout() {
+    fn a_duplicate_version_or_float_version_is_not_a_layout() {
         for blob in [
             r#"{"version":2,"version":1,"workspaces":{}}"#,
             r#"{"version":1,"version":1,"workspaces":{}}"#,
-            r#"{"version":1,"workspaces":{},"workspaces":{}}"#,
             r#"{"version":1.0,"workspaces":{}}"#,
             r#"{"version":1e0,"workspaces":{}}"#,
         ] {
@@ -2274,6 +2272,12 @@ mod tests {
         assert!(
             check_layout(r#"{"version":1,"workspaces":{}}"#).is_ok(),
             "the plain document is a layout"
+        );
+        // The shell refuses a duplicate `workspaces` key when it restores;
+        // below the header it is otherwise just another key to this checker.
+        assert!(
+            check_layout(r#"{"version":1,"workspaces":{},"workspaces":{}}"#).is_ok(),
+            "a duplicate workspaces key is not the header's business"
         );
     }
 
@@ -2401,8 +2405,9 @@ mod tests {
         // from it) and the parse itself is in a `try`/`catch`, which is what an
         // over-deep document reaches.
         //
-        // The depth is inside `workspaces`, which has to be an object for the
-        // restore path's sake; everything under it is the shell's tree.
+        // The depth is below the header, where everything is the shell's:
+        // this checker only has to get past the tokens, and the shell bounds
+        // the walk where it rebuilds the tree, under `MAX_SESSION_NODES`.
         let mut deep = String::from(r#"{"version":1,"workspaces":"#);
         deep.push_str(&"{\"a\":".repeat(50_000));
         deep.push('1');

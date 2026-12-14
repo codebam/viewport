@@ -156,21 +156,29 @@ const MAX_SESSION_WEIGHT = 1000000;
  * one map is not a layout this shell wrote. */
 const MAX_SESSION_ENTRIES = 4096;
 
-/* One contract with the compositor's checker (`check_layout` in
- * crates/viewport/src/session.rs`), enforced on both sides of the file:
+/* The restore contract, and the part of it the compositor's checker
+ * (`check_layout` in `crates/viewport/src/session.rs`) shares, enforced on
+ * both sides of the file where they overlap:
  *
  *   - `version` is the integer 1 exactly — not 1.0, not "1", not anything
- *     else. `JSON.parse` reads 1.0 as the integer 1, so the integer test
- *     alone would accept bytes the checker refuses to write; the raw token
- *     is checked instead (see `assertSingleLayoutKeys`).
- *   - no duplicate top-level `version` or `workspaces` key. `JSON.parse` is
- *     last-wins, so `{"version":2,"version":1,...}` restores as version 1
- *     here while the checker, which validates every occurrence, refuses to
- *     write it. The same bytes must not save on one side and restore
- *     differently on the other.
+ *     else. The checker refuses to write a header it is not, and `JSON.parse`
+ *     reads 1.0 as the integer 1, so the integer test alone would accept
+ *     bytes the checker refuses; the raw token is checked instead (see
+ *     `firstVersionToken`).
+ *   - no duplicate top-level `version` key. `JSON.parse` is last-wins, so
+ *     `{"version":2,"version":1,...}` restores as version 1 here while the
+ *     checker, which validates every occurrence, refuses to write it. The
+ *     same bytes must not save on one side and restore differently on the
+ *     other.
+ *   - `workspaces` is an object, and there is no duplicate top-level
+ *     `workspaces` key. These are the shell's own: the restore below reads
+ *     its trees from `workspaces`, so a document without one restores as
+ *     nothing. The checker neither requires nor reads it — a blob can be a
+ *     bare version header — and a workspace tree the shell cannot restore is
+ *     refused here, on the way back in.
  *
  * `saved` is the `JSON.parse` result; `text` is the raw document. Returns the
- * refusal reason, or null when the document is one both sides agree on.
+ * refusal reason, or null when this restore can use the document.
  * The scan is a shallow token walk over the top level only — it never
  * descends into a value, so nesting bounded by `MAX_SESSION_DEPTH` on the
  * tree walk is untouched, and a document too large to be a layout at all is
@@ -588,10 +596,12 @@ function restoreSessionImpl(text) {
      already announced as "restoring layout", so a desktop that came back
      empty used to have that announcement as its last line and nothing saying
      why nothing was restored. Each one names itself and its reason. */
-  /* One contract with the compositor's checker: a document it would refuse
-     to write (a duplicate `version`/`workspaces` key, a non-integer version
-     token) is refused here too, for the same reason and in the same words
-     the refusal below gives. See `layoutContractRefusal`. */
+  /* The header is shared with the compositor's checker, and the rules below
+     it are this restore's own: a document the checker would refuse to write
+     (a duplicate `version` key, a non-integer version token) is refused here
+     too, and so is a `workspaces` this shell cannot read its trees from —
+     the checker does not require that key, so a bare header can be saved and
+     still land here. See `layoutContractRefusal`. */
   const contract = layoutContractRefusal(saved, text);
   if (contract !== null) {
     console.warn('viewport: not restoring the saved layout: the document '
