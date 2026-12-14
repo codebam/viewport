@@ -51,6 +51,7 @@ mod shell_lifecycle;
 pub(crate) use config_apply::input_event_map;
 pub(crate) use frame_barriers::live_surfaces;
 pub(crate) use lock_power::lock_frame_has_landed;
+pub(crate) use outputs::{IccBakeResult, IccLoaded};
 pub use shell_lifecycle::ClientState;
 
 /// Where an asset shipped with the compositor lives.
@@ -1236,6 +1237,33 @@ pub struct ViewportState {
     /// The next token handed to a cube. Never reused, so replacing a profile
     /// with an identical one is still a different cube to the renderer.
     pub next_icc_cube_token: u64,
+    /// What each output's ICC profile was when it was last applied: the file
+    /// contents behind the calibration ramp and the cube in `icc_cubes`.
+    ///
+    /// Reloads land on `apply_output_config` for every output every time,
+    /// and without this record each one re-reads the file, re-parses the
+    /// vcgt, and re-bakes the 33³ cube — work the worker now does off the
+    /// loop, but work nonetheless, and it forced a cube re-upload on every
+    /// reload however small. Keyed by output name like the two maps above
+    /// and reaped with them in `output_removed`: a replugged head starts
+    /// unloaded. The entry is written only once its profile is fully
+    /// applied (the ramp at once, the cube when the bake lands), so a
+    /// profile that was read while its bake was still in flight is not
+    /// mistaken for the installed one.
+    pub icc_loaded: std::collections::HashMap<String, crate::state::IccLoaded>,
+    /// Cube bakes in flight, by output name: the generation each was started
+    /// under, so a result that lands after the profile was unloaded or
+    /// replaced is dropped instead of installed over the new state. The
+    /// generation rises on every `unload_output_icc` and every new bake; a
+    /// result carries the generation it was sent with and is installed only
+    /// while the map still expects that bake.
+    pub icc_bakes: std::collections::HashMap<String, u64>,
+    /// The channel a cube-bake worker answers on, taken at construction and
+    /// cloned into each spawn. `None` only before `attach_icc_bakes` runs
+    /// (a test-built state), in which case a load falls back to the inline
+    /// bake: no loop, nobody to stall, and the semantics are the same.
+    pub icc_bake_sender:
+        Option<smithay::reexports::calloop::channel::Sender<crate::state::IccBakeResult>>,
     /// wlr-output-management: what kanshi, wlr-randr and wdisplays speak.
     /// Smithay implements it nowhere, so the dispatch is in
     /// `output_management.rs`.
@@ -2213,6 +2241,9 @@ impl ViewportState {
             cm_sdr_eotf: viewport_vulkan::color::SdrEotf::Srgb,
             icc_cubes: std::collections::HashMap::new(),
             next_icc_cube_token: 1,
+            icc_loaded: std::collections::HashMap::new(),
+            icc_bakes: std::collections::HashMap::new(),
+            icc_bake_sender: None,
             _cursor_shape_state: cursor_shape_state,
             _content_type_state: content_type_state,
             _alpha_modifier_state: alpha_modifier_state,
@@ -4059,8 +4090,21 @@ impl ViewportState {
             // Loaded here rather than where the output is created so a reload
             // picks up an edited profile — including a reload that changed
             // nothing else, which is why this is outside the no-op checks above.
-            if let Some(icc) = want.icc.as_deref() {
-                self.load_output_icc(name, icc);
+            // A reload that stops naming the `icc` key unloads the profile
+            // that was there: the ramp and the cube were loaded on the file's
+            // word, and leaving them in place would keep a calibration the
+            // configuration no longer asks for — re-applied on every VT
+            // restore — with nothing in the file left to say why. The
+            // unplug path's twin in `output_removed` reaps a head's profile
+            // with the head; this is the same reap for the key's removal.
+            //
+            // Unchanged files are skipped inside `load_output_icc` (it
+            // compares the bytes against what it last applied), so a reload
+            // that touched some other key does not re-read, re-parse and
+            // re-bake a profile that did not change.
+            match want.icc.as_deref() {
+                Some(icc) => self.load_output_icc(name, icc),
+                None => self.unload_output_icc(name),
             }
         }
         // Topology after every head's own mode/scale/transform. HashMap order

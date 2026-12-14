@@ -4,6 +4,50 @@
 
 use super::*;
 
+/// What an output's ICC profile was when it was last applied: its bytes.
+///
+/// The record of what is installed, so a reload whose file did not change
+/// skips the re-read's consequences — the re-parse and the cube re-bake —
+/// instead of redoing them. Written only once the profile is fully applied
+/// (ramp stored and, where the pipeline reads one, cube installed), so a
+/// profile read while its bake was still in flight is not taken for the
+/// installed one.
+///
+/// The bytes themselves rather than a path or a timestamp: a path cannot
+/// say whether the file behind it changed, and a timestamp cannot say it
+/// did not. A profile is at most 16 MiB (the cap in `load_output_icc`), and
+/// keeping two copies per output is a few megabytes against a bake that
+/// stalls the loop for seconds.
+#[derive(Debug, Clone)]
+pub struct IccLoaded {
+    /// The resolved path the bytes were read from.
+    pub path: String,
+    /// The file's contents at load time.
+    pub bytes: Vec<u8>,
+}
+
+impl PartialEq for IccLoaded {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.bytes == other.bytes
+    }
+}
+
+/// A cube bake finished on its worker, answering on the channel
+/// `attach_icc_bakes` installed.
+///
+/// `generation` is the bake generation the result was started under; it is
+/// installed only while `icc_bakes` still expects that generation for the
+/// output, so a result that lands after the profile was unloaded or
+/// replaced is dropped rather than installed over the newer state.
+pub struct IccBakeResult {
+    pub name: String,
+    pub generation: u64,
+    pub cube: crate::icc::Cube,
+    /// The installed profile this bake completes, recorded once the cube
+    /// lands so the next reload can skip an unchanged file.
+    pub loaded: IccLoaded,
+}
+
 impl ViewportState {
     /// Every physical head, including disabled heads and mirror sinks that are
     /// deliberately absent from the logical `Space`.
@@ -346,6 +390,12 @@ impl ViewportState {
         if self.icc_cubes.remove(name).is_some() {
             self.needs_render = true;
         }
+        // The profile record and any bake in flight go with the head, like
+        // the ramp and cube above: a replugged panel on this name must not
+        // be skipped as "unchanged" against the dead head's profile, and a
+        // bake finishing now must not install a cube for a head that is gone.
+        self.icc_loaded.remove(name);
+        self.icc_bakes.remove(name);
         self.auto_hdr.remove(name);
         // The head's record goes with the head, and that record was the whole
         // of what stopped the switch being made again — but for a screen, not
@@ -847,6 +897,14 @@ impl ViewportState {
     pub fn output_gamma_size(&mut self, output: &Output) -> Option<u32> {
         use smithay::reexports::drm::control::Device as _;
 
+        // A sane upper bound, applied where the CRTC's number is read rather
+        // than at every place that multiplies by it: past it there is no
+        // ramp this output can programme (real LUTs are 1024/4096 entries),
+        // and `None` is how a night-light client is told to skip the monitor
+        // — the same answer as a CRTC with no gamma at all. Bounding it here
+        // keeps the `size * 3 * 2` arithmetic in the client handler and in
+        // `effective_ramp` inside a range no wrapped multiplication reaches.
+        const MAX_GAMMA_ENTRIES: u32 = 1 << 16;
         let udev = self.udev.as_ref()?;
         let id = udev.id_of(output)?;
         let length = udev
@@ -857,7 +915,7 @@ impl ViewportState {
             .get_crtc(id.crtc)
             .ok()?
             .gamma_length();
-        (length > 0).then_some(length)
+        (length > 0 && length <= MAX_GAMMA_ENTRIES).then_some(length)
     }
 
     /// Put a ramp on an output, or take one off.
@@ -866,6 +924,14 @@ impl ViewportState {
     /// call that does not have to join the commit putting a frame on screen,
     /// and a gamma change that waited for a page flip would be a colour shift
     /// that only lands when something moves.
+    ///
+    /// A ramp the hardware refused is not kept as the output's ramp. The
+    /// stored copy exists so a VT switch or a GPU recovery can put the
+    /// client's curve back, and a curve the CRTC already turned down
+    /// resurrecting days later — after the client that set it has been
+    /// failed and forgotten — is a colour shift nobody asked for and
+    /// nothing can explain. It is cleared here, where the refusal is known,
+    /// so the next restore programmes only what this output still wears.
     pub fn set_output_gamma(&mut self, output: &Output, ramp: Option<&crate::gamma::Ramp>) -> bool {
         let name = output.name();
         match ramp {
@@ -876,7 +942,14 @@ impl ViewportState {
                 self.gamma_ramps.remove(&name);
             }
         }
-        self.apply_effective_gamma(output)
+        let programmed = self.apply_effective_gamma(output);
+        if !programmed {
+            // The control that sent this ramp is being failed by the caller,
+            // so nothing legitimate will ask for it again; keeping it would
+            // only resurrect it on the next VT restore.
+            self.gamma_ramps.remove(&name);
+        }
+        programmed
     }
 
     /// Program the ramp an output should actually wear.
@@ -942,6 +1015,20 @@ impl ViewportState {
     /// what a profiler stored for the video card to load. A profile without
     /// one — most camera and printer profiles, and a display profile made
     /// without calibration — says so and leaves the output as it was.
+    ///
+    /// The cube half is baked off the event loop: parsing the profile here
+    /// is cheap (tag tables, curve samples), but baking the 33³ cube —
+    /// above all the inverted-LUT Newton solve — can stall input and frames
+    /// for seconds, with no runtime timeout to bound it. So the parsed
+    /// transform goes to a worker thread and its cube is installed when the
+    /// worker answers (see `attach_icc_bakes`); until then the previous
+    /// cube, if any, keeps rendering. A state with no channel attached
+    /// (tests) bakes inline, where there is no loop to protect.
+    ///
+    /// A profile whose bytes are the ones already installed is skipped
+    /// whole: not re-parsed, not re-baked, and not re-uploaded. The record
+    /// is written only once a load is fully applied, so a file read while
+    /// its bake was still in flight is not mistaken for the installed one.
     pub fn load_output_icc(&mut self, name: &str, path: &str) {
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -994,6 +1081,25 @@ impl ViewportState {
             );
             return;
         }
+
+        // The profile already installed, byte for byte: nothing to do. A
+        // reload reaches here for every output on every config change, and
+        // re-reading the file is the cheap part — the re-parse, the cube
+        // re-bake and the forced re-upload behind it are not. Compared on
+        // the bytes rather than a path or a timestamp: a path cannot say
+        // the file behind it did not change, and a timestamp cannot say it
+        // did. A bake still in flight does not count here — `icc_loaded`
+        // is written only when its cube lands — so a reload that races one
+        // re-dispatches, superseding it by generation.
+        let candidate = IccLoaded {
+            path: path.to_owned(),
+            bytes: bytes.clone(),
+        };
+        if self.icc_loaded.get(name) == Some(&candidate) {
+            tracing::debug!("{name}: ICC profile {path} unchanged; keeping the installed one");
+            return;
+        }
+
         // The calibration ramp first, whatever the pipeline's state: it is a
         // KMS gamma ramp, not part of the colour pipeline — the one part of
         // ICC support that does not need a colour-management engine, as the
@@ -1019,43 +1125,99 @@ impl ViewportState {
             // The pipeline is off: the calibration ramp above has just been
             // applied — it is a KMS gamma ramp, not part of the pipeline —
             // but the cube it is composed with is not, so the transform is
-            // not read.
+            // not read. The ramp is the whole of what this profile applies
+            // here, so it is fully applied and recorded as such.
             tracing::debug!(
                 "{name}: colour management is off; the profile's transform is not used"
             );
+            self.icc_loaded.insert(name.to_owned(), candidate);
             self.apply_effective_gamma(&output);
             return;
         }
         // The transform the screen needs, as opposed to the calibration ramp
         // above: a matrix-and-curve or LUT profile says how the display
-        // renders, and the renderer samples the baked cube.
-        match crate::icc::DisplayTransform::for_profile(&bytes) {
-            Some(transform) => {
-                let grey = transform.map([0.5, 0.5, 0.5]);
-                let cube: Vec<[f32; 4]> = transform.lut().to_vec();
-                let token = self.next_icc_cube_token;
-                self.next_icc_cube_token = self.next_icc_cube_token.saturating_add(1);
-                tracing::info!(
-                    "{name}: ICC colour transform ready — {} cube entries, sRGB grey \
-                     becomes {:.3}, {:.3}, {:.3}",
-                    cube.len(),
-                    grey[0],
-                    grey[1],
-                    grey[2],
-                );
-                self.icc_cubes.insert(
-                    name.to_owned(),
-                    crate::icc::Cube {
-                        token,
-                        samples: std::sync::Arc::new(cube),
-                    },
-                );
-                // The cube reaches the screen only through a frame, while
-                // the ramp above is programmed into the CRTC and shows at
-                // once: a reload that changed nothing but the profile would
-                // otherwise leave the two halves of the profile in visible
-                // disagreement on a desk with no other reason to draw.
-                self.needs_render = true;
+        // renders, and the renderer samples the baked cube. Parsed here —
+        // tag tables and curve samples, no cube yet — and baked on a worker,
+        // where the 33³ inverted solve cannot stall the loop.
+        match crate::icc::ParsedTransform::for_profile(&bytes) {
+            Some(parsed) => {
+                let grey = parsed.map([0.5, 0.5, 0.5]);
+                // A fresh generation supersedes any bake still in flight for
+                // this output; its result will be dropped on arrival.
+                let generation = self.icc_bakes.get(name).copied().unwrap_or(0) + 1;
+                self.icc_bakes.insert(name.to_owned(), generation);
+                match self.icc_bake_sender.clone() {
+                    Some(sender) => {
+                        tracing::info!(
+                            "{name}: ICC colour transform baking off the event loop — \
+                             sRGB grey becomes {:.3}, {:.3}, {:.3}",
+                            grey[0],
+                            grey[1],
+                            grey[2],
+                        );
+                        let bake_name = name.to_owned();
+                        let bake_candidate = candidate.clone();
+                        if std::thread::spawn(move || {
+                            let transform = parsed.bake();
+                            let cube = transform.lut().to_vec();
+                            let _ = sender.send(IccBakeResult {
+                                name: bake_name,
+                                generation,
+                                cube: crate::icc::Cube {
+                                    // The token is minted on install, on the
+                                    // loop thread that owns the counter.
+                                    token: 0,
+                                    samples: std::sync::Arc::new(cube),
+                                },
+                                loaded: bake_candidate,
+                            });
+                        })
+                        .join()
+                        .is_err()
+                        {
+                            // The spawn itself failed (no thread to be had).
+                            // The generation stays recorded, so nothing
+                            // installs, and the previous cube keeps rendering;
+                            // the next reload re-dispatches.
+                            tracing::warn!(
+                                "{name}: could not start the ICC cube bake; keeping the previous profile"
+                            );
+                            return;
+                        }
+                    }
+                    None => {
+                        // No channel attached — a test-built state with no
+                        // loop running. Bake inline: there is nobody to
+                        // stall, and the install path is the same one a
+                        // worker result takes.
+                        let transform = parsed.bake();
+                        let cube = transform.lut().to_vec();
+                        let token = self.next_icc_cube_token;
+                        self.next_icc_cube_token = self.next_icc_cube_token.saturating_add(1);
+                        tracing::info!(
+                            "{name}: ICC colour transform ready — {} cube entries, sRGB grey \
+                             becomes {:.3}, {:.3}, {:.3}",
+                            cube.len(),
+                            grey[0],
+                            grey[1],
+                            grey[2],
+                        );
+                        self.icc_cubes.insert(
+                            name.to_owned(),
+                            crate::icc::Cube {
+                                token,
+                                samples: std::sync::Arc::new(cube),
+                            },
+                        );
+                        // The cube reaches the screen only through a frame, while
+                        // the ramp above is programmed into the CRTC and shows at
+                        // once: a reload that changed nothing but the profile would
+                        // otherwise leave the two halves of the profile in visible
+                        // disagreement on a desk with no other reason to draw.
+                        self.needs_render = true;
+                        self.icc_loaded.insert(name.to_owned(), candidate);
+                    }
+                }
             }
             None => {
                 tracing::debug!(
@@ -1063,15 +1225,118 @@ impl ViewportState {
                      matrix-and-curve nor a readable LUT; only its calibration is used"
                 );
                 if self.icc_cubes.remove(name).is_some() {
-                    // Same reason as the insert above: the pixels that were
+                    // Same reason as the install above: the pixels that were
                     // drawn through the old cube have to come back out
                     // through the plain pipeline, and nothing else redraws
                     // them on an otherwise still desk.
                     self.needs_render = true;
                 }
+                // No cube to wait for: the calibration ramp above is the
+                // whole profile, fully applied, and recorded as such so the
+                // next reload skips it.
+                self.icc_loaded.insert(name.to_owned(), candidate);
             }
         }
         self.apply_effective_gamma(&output);
+    }
+
+    /// Take an output's ICC profile off: calibration ramp, cube, and the
+    /// record of what was loaded.
+    ///
+    /// The unload half of `load_output_icc`, for a reload that removed the
+    /// `icc` key (in `apply_output_config`) or stopped naming the head (in
+    /// `apply_config`). Leaving the ramp and the cube in place would keep a
+    /// calibration the configuration no longer asks for — and `restore_gamma`
+    /// would re-apply it after every VT switch, with nothing in the file left
+    /// to say why. The ramp comes off and the effective ramp is re-programmed
+    /// at once, so the screen is right now rather than at the next restore;
+    /// the cube goes with a frame marked, for the same reason its removal in
+    /// `load_output_icc` marks one.
+    ///
+    /// The bake generation still rises (the entry is dropped, and the next
+    /// bake starts above any that was in flight), so a worker result that
+    /// lands after this unload is recognised as stale and dropped.
+    pub fn unload_output_icc(&mut self, name: &str) {
+        let had_ramp = self.gamma_vcgt.remove(name).is_some();
+        let had_cube = self.icc_cubes.remove(name).is_some();
+        let had_record = self.icc_loaded.remove(name).is_some();
+        self.icc_bakes.remove(name);
+        if !had_ramp && !had_cube && !had_record {
+            return;
+        }
+        if had_cube {
+            // The pixels drawn through the old cube have to come back out
+            // through the plain pipeline, and nothing else redraws them on
+            // an otherwise still desk.
+            self.needs_render = true;
+        }
+        if let Some(output) = self.any_output_by_name(name) {
+            self.apply_effective_gamma(&output);
+        }
+    }
+
+    /// Wire the cube-bake channel into the loop: a worker thread bakes,
+    /// this thread installs.
+    ///
+    /// The channel is created here rather than in `main` so the worker's
+    /// whole shape — spawn, bake, answer — lives with the load path that
+    /// uses it. Each bake is its own one-shot thread (a reload is not a
+    /// hot path, and a long-lived worker would need a command channel of
+    /// its own); the result carries the generation it was started under,
+    /// and `install_icc_cube` drops any result whose generation a newer
+    /// load or an unload has superseded.
+    pub fn attach_icc_bakes(&mut self) {
+        use smithay::reexports::calloop::channel::{channel, Event};
+        let (sender, source) = channel();
+        self.icc_bake_sender = Some(sender);
+        if let Err(e) = self.loop_handle.insert_source(source, |event, _, state| {
+            let Event::Msg(result) = event else {
+                return;
+            };
+            state.install_icc_cube(result);
+        }) {
+            tracing::warn!("could not insert the ICC bake source: {e}");
+            self.icc_bake_sender = None;
+        }
+    }
+
+    /// Install a finished cube bake, if it is still the bake this output is
+    /// waiting for.
+    ///
+    /// The generation check is the whole guard: a result whose generation
+    /// no longer matches `icc_bakes` was superseded by a newer load or by
+    /// `unload_output_icc`, and installing it would put a profile back that
+    /// the configuration has since replaced or removed. The token is minted
+    /// here, on the thread that owns the counter, so a dropped result never
+    /// burns one.
+    fn install_icc_cube(&mut self, result: IccBakeResult) {
+        if self.icc_bakes.get(&result.name).copied() != Some(result.generation) {
+            tracing::debug!("{}: a stale ICC cube bake was dropped", result.name);
+            return;
+        }
+        self.icc_bakes.remove(&result.name);
+        let token = self.next_icc_cube_token;
+        self.next_icc_cube_token = self.next_icc_cube_token.saturating_add(1);
+        let entries = result.cube.samples.len();
+        self.icc_cubes.insert(
+            result.name.clone(),
+            crate::icc::Cube {
+                token,
+                samples: result.cube.samples,
+            },
+        );
+        // The cube reaches the screen only through a frame, while the
+        // calibration ramp was programmed into the CRTC when the load began:
+        // both halves must not sit in visible disagreement on a still desk.
+        self.needs_render = true;
+        tracing::info!(
+            "{}: ICC colour transform ready — {entries} cube entries",
+            result.name
+        );
+        // Recorded only now, with the cube installed: this is the point the
+        // profile is fully applied, and the point an unchanged reload may
+        // skip it.
+        self.icc_loaded.insert(result.name, result.loaded);
     }
 
     /// Put every ramp back after a VT switch.
@@ -1335,7 +1600,7 @@ mod output_mode_tests {
         // leaving early does not leave the calibration dormant.
         let gated = &body[gate..];
         let transform = gated
-            .find("match crate::icc::DisplayTransform")
+            .find("match crate::icc::ParsedTransform")
             .expect("the transform read after the gate");
         assert!(
             gated[..transform].contains("self.apply_effective_gamma(&output)"),
@@ -1345,18 +1610,26 @@ mod output_mode_tests {
 
     /// A cube change reaches the screen only through a frame, while the ramp
     /// half of the same profile is programmed into the CRTC and shows at
-    /// once. There are two cube changes, and both have to mark a frame:
-    /// installing a cube, and removing one when a reload's profile stops
-    /// describing a transform. The removal is the half that is easy to miss —
-    /// skip it and the renderer keeps sampling the old cube, and on a still
-    /// desk nothing else draws, so the desk keeps the old profile's pixels
-    /// indefinitely. Pinning both, rather than "there is a mark somewhere in
-    /// the function", is what makes either half a failing test on its own.
+    /// once. Every cube change has to mark one:
+    ///
+    /// - installing a cube — now in `install_icc_cube`, where a finished
+    ///   worker bake lands, and in the inline fallback's own insert;
+    /// - removing one when a reload's profile stops describing a transform
+    ///   (the guarded removal in `load_output_icc`);
+    /// - removing one in `unload_output_icc`, when the key goes away.
+    ///
+    /// The removals are the halves that are easy to miss — skip one and the
+    /// renderer keeps sampling the old cube, and on a still desk nothing
+    /// else draws, so the desk keeps the old profile's pixels indefinitely.
+    /// Pinning each, rather than "there is a mark somewhere in the function",
+    /// is what makes any half a failing test on its own.
     /// Comments are stripped: prose quoting the assignment is not the code.
     #[test]
     fn a_cube_change_marks_a_frame() {
         let source = include_str!("outputs.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        // The inline install inside load_output_icc, and its guarded removal.
         let start = source
             .find("pub fn load_output_icc(")
             .expect("load_output_icc in outputs.rs");
@@ -1366,7 +1639,7 @@ mod output_mode_tests {
 
         let insert = body
             .find("self.icc_cubes.insert(")
-            .expect("the cube install in load_output_icc");
+            .expect("the inline cube install in load_output_icc");
         let guard = body
             .find("if self.icc_cubes.remove(name).is_some()")
             .expect("the guarded stale-cube removal in load_output_icc");
@@ -1382,8 +1655,35 @@ mod output_mode_tests {
         assert_eq!(
             body.matches("self.needs_render = true;").count(),
             2,
-            "the cube install and the guarded removal are the two places a cube \
-             change reaches the screen; a mark anywhere else is a frame nothing asked for"
+            "the inline install and the guarded removal are the two places a \
+             cube change in load_output_icc reaches the screen; a mark \
+             anywhere else is a frame nothing asked for"
+        );
+
+        // The worker install.
+        let start = source
+            .find("fn install_icc_cube(")
+            .expect("install_icc_cube in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let install = strip_line_comments(&rest[..end]);
+        assert!(
+            install.contains("self.needs_render = true;"),
+            "installing a baked cube must mark a frame, or the new profile \
+             never reaches a still desk"
+        );
+
+        // The unload.
+        let start = source
+            .find("pub fn unload_output_icc(")
+            .expect("unload_output_icc in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let unload = strip_line_comments(&rest[..end]);
+        assert!(
+            unload.contains("self.needs_render = true;"),
+            "unloading a cube must mark a frame too, or a still desk keeps \
+             sampling the cube of a profile the file no longer names"
         );
     }
 
@@ -1669,6 +1969,325 @@ mod output_mode_tests {
         assert!(
             !body.contains("with_surface_tree_downward"),
             "desired_vrr must not walk a surface tree once per output per frame"
+        );
+    }
+
+    /// A profile whose bytes did not change is not re-applied: no re-parse,
+    /// no re-bake, no cube re-upload. The record that decides it is written
+    /// only once a load is fully applied, so a profile read while its bake
+    /// is still in flight is not mistaken for the installed one — and the
+    /// comparison is on the bytes, where a changed file behind a kept path
+    /// (or kept timestamp) still counts as changed.
+    ///
+    /// The helpers above build the state the way the mirror test does; the
+    /// profile is a matrix-and-curve one the inline fallback (no channel
+    /// attached) bakes synchronously, so `icc_loaded` is written by the time
+    /// the first load returns.
+    #[test]
+    fn an_unchanged_profile_is_not_reloaded_or_rebaked() {
+        use crate::ViewportState;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        // Colour management on: with it off the cube half is skipped by
+        // design and there is nothing to rebake. (The constructor's flag
+        // decides only whether the CM global is advertised; the load path
+        // reads the field.)
+        state.cm_enabled = true;
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("an output");
+
+        // A temp profile file: a matrix-and-curve profile (identity
+        // transform) with a full-scale vcgt table, written from the icc
+        // test helpers' shapes.
+        let dir = std::env::temp_dir().join(format!("viewport-icc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("monitor.icc");
+        let path_str = path.to_str().expect("utf8 path");
+        write_test_profile(&path, false);
+
+        state.load_output_icc(&name, path_str);
+        let installed = state
+            .icc_loaded
+            .get(&name)
+            .expect("the first load records what it applied")
+            .clone();
+        let token = state
+            .icc_cubes
+            .get(&name)
+            .expect("the first load installs a cube")
+            .token;
+        assert!(state.gamma_vcgt.contains_key(&name));
+
+        // Same file, same bytes: the record stands, the cube is the same
+        // cube (same token — the renderer will not re-upload), and the
+        // calibration is still there.
+        state.load_output_icc(&name, path_str);
+        assert_eq!(state.icc_loaded.get(&name), Some(&installed));
+        assert_eq!(state.icc_cubes.get(&name).map(|c| c.token), Some(token));
+        assert!(state.gamma_vcgt.contains_key(&name));
+
+        // A changed file behind the same path is a new profile: reloaded,
+        // re-baked (a fresh token), and re-recorded.
+        write_test_profile(&path, true);
+        state.load_output_icc(&name, path_str);
+        assert_ne!(state.icc_loaded.get(&name), Some(&installed));
+        assert_ne!(state.icc_cubes.get(&name).map(|c| c.token), Some(token));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing the `icc` key unloads the profile: ramp, cube and record
+    /// all go, so nothing of it survives to be re-applied on a VT restore —
+    /// and a bake still in flight is superseded, its result dropped on
+    /// arrival instead of installing a cube for a profile that is gone.
+    #[test]
+    fn unloading_a_profile_takes_ramp_cube_and_record_with_it() {
+        use crate::state::{IccBakeResult, IccLoaded};
+        use crate::ViewportState;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.cm_enabled = true;
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("an output");
+
+        let dir = std::env::temp_dir().join(format!("viewport-icc-unload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("monitor.icc");
+        let path_str = path.to_str().expect("utf8 path");
+        write_test_profile(&path, false);
+        state.load_output_icc(&name, path_str);
+        assert!(state.gamma_vcgt.contains_key(&name));
+        assert!(state.icc_cubes.contains_key(&name));
+        assert!(state.icc_loaded.contains_key(&name));
+
+        // A bake still in flight when the key goes away: generation 7 is
+        // expected, the unload drops it, and the late result is dropped.
+        state.icc_bakes.insert(name.clone(), 7);
+        state.unload_output_icc(&name);
+        assert!(
+            !state.gamma_vcgt.contains_key(&name),
+            "the ramp goes with the key"
+        );
+        assert!(
+            !state.icc_cubes.contains_key(&name),
+            "the cube goes with the key"
+        );
+        assert!(
+            !state.icc_loaded.contains_key(&name),
+            "the record goes with the key"
+        );
+        assert!(
+            !state.icc_bakes.contains_key(&name),
+            "the in-flight bake is superseded"
+        );
+
+        state.install_icc_cube(IccBakeResult {
+            name: name.clone(),
+            generation: 7,
+            cube: crate::icc::Cube {
+                token: 0,
+                samples: std::sync::Arc::new(vec![[0.0, 0.0, 0.0, 1.0]]),
+            },
+            loaded: IccLoaded {
+                path: path_str.to_owned(),
+                bytes: Vec::new(),
+            },
+        });
+        assert!(
+            !state.icc_cubes.contains_key(&name),
+            "a bake that lands after the unload must not resurrect the cube"
+        );
+        assert!(
+            !state.icc_loaded.contains_key(&name),
+            "nor the record that would skip its next load"
+        );
+
+        // And a head that never had a profile unloads as a no-op.
+        state.unload_output_icc(&name);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two reload shapes that unload, pinned on their sources (a reload
+    /// needs a live config file and outputs, neither of which a unit test
+    /// builds): `apply_output_config` unloads a head whose entry stopped
+    /// naming `icc`, and `apply_config` unloads a head the new block stopped
+    /// naming at all. Both halves have to be there — each is a way the key's
+    /// removal reaches the screen, and missing either leaves a calibration
+    /// installed with nothing in the file left to say why.
+    #[test]
+    fn a_reload_that_removes_the_icc_key_unloads_the_profile() {
+        // `apply_output_config` lives in state.rs, not here.
+        let state = include_str!("../state.rs");
+        let state = state.split("#[cfg(test)]").next().unwrap_or(state);
+        assert!(
+            state.contains("None => self.unload_output_icc(name)"),
+            "apply_output_config must unload a head whose entry stopped naming icc"
+        );
+
+        let config = include_str!("config_apply.rs");
+        let config = config.split("#[cfg(test)]").next().unwrap_or(config);
+        assert!(
+            config.contains("self.unload_output_icc(&name)"),
+            "apply_config must unload a head the new outputs block stopped naming"
+        );
+        assert!(
+            config.contains("!file.outputs.contains_key(*name)"),
+            "only a head named before and dropped now is unloaded; a head \
+             never in the block never had a profile to take off"
+        );
+    }
+
+    /// Write a matrix-and-curve ICC profile (sRGB primaries, gamma-2.2
+    /// curves) with a full-scale vcgt table — optionally with the table's
+    /// values shifted, so two writes differ in bytes. The shapes mirror
+    /// `icc::transform_tests`' fixtures, inlined here because those helpers
+    /// are `pub(in crate::icc)`.
+    fn write_test_profile(path: &std::path::Path, shifted: bool) {
+        const SRGB_D50: [[f64; 3]; 3] = [
+            [0.436_074_7, 0.385_064_9, 0.143_080_4],
+            [0.222_504_5, 0.716_878_6, 0.060_616_9],
+            [0.013_932_2, 0.097_104_5, 0.714_173_3],
+        ];
+        let fixed = |value: f64| ((value * 65536.0).round() as i32).to_be_bytes();
+        let fixed_bytes = |value: f64| fixed(value);
+        let xyz_tag = |value: [f64; 3]| -> Vec<u8> {
+            let mut data = b"XYZ \0\0\0\0".to_vec();
+            for component in value {
+                data.extend_from_slice(&fixed_bytes(component));
+            }
+            data
+        };
+        let curv_gamma = |gamma: f64| -> Vec<u8> {
+            let mut data = b"curv\0\0\0\0".to_vec();
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.extend_from_slice(&((gamma * 256.0).round() as u16).to_be_bytes());
+            data
+        };
+        let column = |index: usize| [SRGB_D50[0][index], SRGB_D50[1][index], SRGB_D50[2][index]];
+        let mut vcgt = Vec::new();
+        vcgt.extend_from_slice(b"vcgt");
+        vcgt.extend_from_slice(&0u32.to_be_bytes());
+        vcgt.extend_from_slice(&0u32.to_be_bytes());
+        vcgt.extend_from_slice(&3u16.to_be_bytes());
+        vcgt.extend_from_slice(&4u16.to_be_bytes());
+        vcgt.extend_from_slice(&2u16.to_be_bytes());
+        vcgt.extend_from_slice(&0u16.to_be_bytes());
+        // Three identical channels (`i / 3` of full scale in each): the
+        // loop variable itself is unused, which is the shape of the table.
+        for _channel in 0..3u16 {
+            for i in 0..4u16 {
+                // Every channel ends at full scale and moves, at either
+                // offset's read: entry `i` of channel `c` is `i / 3` of full
+                // scale. The shifted variant is the same table with every
+                // entry nudged, so the two writes differ in bytes (the only
+                // way the reload tests tell them apart) while both still
+                // read as calibrations.
+                let base = (u32::from(i) * 65535 / 3) as u16;
+                let value = if shifted {
+                    base.saturating_add(1)
+                } else {
+                    base
+                };
+                vcgt.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        let mut tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
+            (b"rXYZ", xyz_tag(column(0))),
+            (b"gXYZ", xyz_tag(column(1))),
+            (b"bXYZ", xyz_tag(column(2))),
+            (b"rTRC", curv_gamma(2.2).to_vec()),
+            (b"gTRC", curv_gamma(2.2).to_vec()),
+            (b"bTRC", curv_gamma(2.2).to_vec()),
+            (b"vcgt", vcgt),
+        ];
+        tags.sort_by(|a, b| a.0.cmp(b.0));
+        let mut header = vec![0u8; 128];
+        header[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
+        header[12..16].copy_from_slice(b"mntr");
+        header[16..20].copy_from_slice(b"RGB ");
+        header[20..24].copy_from_slice(b"XYZ ");
+        header[36..40].copy_from_slice(b"acsp");
+        header[68..72].copy_from_slice(&fixed(0.9642));
+        header[72..76].copy_from_slice(&fixed(1.0));
+        header[76..80].copy_from_slice(&fixed(0.8249));
+        let mut body = Vec::new();
+        let mut table = Vec::new();
+        let mut offset = 132 + 12 * tags.len();
+        for (signature, data) in &tags {
+            while !offset.is_multiple_of(4) {
+                body.push(0);
+                offset += 1;
+            }
+            table.extend_from_slice(*signature);
+            table.extend_from_slice(&(offset as u32).to_be_bytes());
+            table.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            body.extend_from_slice(data);
+            offset += data.len();
+        }
+        let total = (128 + 4 + table.len() + body.len()) as u32;
+        header[0..4].copy_from_slice(&total.to_be_bytes());
+        let mut out = header;
+        out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&body);
+        std::fs::write(path, out).expect("write the test profile");
+    }
+
+    /// A refused client ramp is not kept as the output's ramp: the stored
+    /// copy exists for VT restore and GPU recovery, and a curve the CRTC
+    /// already turned down resurrecting days later — after its control was
+    /// failed and forgotten — is a colour shift nobody asked for. Pinned on
+    /// the source, because programming a ramp needs a DRM rig.
+    #[test]
+    fn a_refused_client_ramp_is_not_stored_for_restore() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn set_output_gamma(")
+            .expect("set_output_gamma in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = strip_line_comments(&rest[..end]);
+        let programmed = body
+            .find("let programmed = self.apply_effective_gamma(output);")
+            .expect("set_output_gamma programmes through apply_effective_gamma");
+        let cleared = body[programmed..]
+            .find("self.gamma_ramps.remove(&name);")
+            .expect("a refused ramp is cleared from the stored map");
+        assert!(
+            body[programmed..programmed + cleared].contains("if !programmed"),
+            "the clear has to be the refusal branch: a successful ramp is \
+             kept for restore, a refused one is not"
+        );
+    }
+
+    /// The CRTC's gamma size is bounded where it is read, so no caller
+    /// multiplies an unbounded number into an allocation or a length check.
+    /// Pinned on the source, because reading it needs a DRM rig.
+    #[test]
+    fn the_crtc_gamma_size_is_bounded_where_it_is_read() {
+        let source = include_str!("outputs.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn output_gamma_size(")
+            .expect("output_gamma_size in outputs.rs");
+        let rest = &source[start..];
+        let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
+        let body = strip_line_comments(&rest[..end]);
+        assert!(
+            body.contains("length <= MAX_GAMMA_ENTRIES"),
+            "a size past the cap must read as no gamma at all, not as a \
+             number callers multiply unchecked"
         );
     }
 

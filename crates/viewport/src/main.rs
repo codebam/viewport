@@ -363,6 +363,13 @@ fn run() -> Result<()> {
         config.render.enabled(),
     )?;
 
+    // The ICC cube-bake channel: a worker bakes the 33³ cube off the event
+    // loop (the inverted-LUT solve can take seconds), and the result is
+    // installed here when it lands. Attached before the first config is
+    // applied, so a profile loaded at startup takes the worker path too
+    // rather than stalling the loop while the desktop is still coming up.
+    state.attach_icc_bakes();
+
     // Before the config, because the config file is only consulted where
     // neither the command line nor the environment said anything. A name that
     // cannot be honoured is reported and fallen back from rather than being

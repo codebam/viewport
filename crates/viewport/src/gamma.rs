@@ -114,6 +114,29 @@ impl Ramp {
             .all(|v| *v == 0)
     }
 
+    /// Whether this ramp carries no curve: a flat non-zero table is just as
+    /// degenerate as an empty one.
+    ///
+    /// A constant ramp — every entry of every channel the same value —
+    /// programmes a solid colour, and it slips past [`Self::is_degenerate`]
+    /// precisely because that test only asks whether the ramp is dark
+    /// enough to be a reset signal. A ramp of a single entry has no pair
+    /// of entries to differ in, and is flat by construction.
+    ///
+    /// Whole-ramp rather than per-channel, deliberately: a real calibration
+    /// can hold one channel nearly still while the others move, and a
+    /// client ramp that leaves a channel at one level while the others
+    /// curve is a deliberate tint, not a solid colour. The stricter
+    /// per-channel span lives in `icc::vcgt`, where the profile is being
+    /// read; this is the same refusal for the case that matters here — a
+    /// ramp with no curve in any channel at all. One that moves in at
+    /// least one channel is a curve, however dark, and is kept.
+    fn is_flat(&self) -> bool {
+        [&self.red, &self.green, &self.blue]
+            .iter()
+            .all(|channel| channel.windows(2).all(|pair| pair[0] == pair[1]))
+    }
+
     /// Apply this calibration after `client`'s ramp.
     ///
     /// Both are `size`-entry tables over the same input range. The client's
@@ -168,9 +191,10 @@ impl Ramp {
 /// step, and a client's ramp is the one thing here that should reach the
 /// hardware exactly as it was sent.
 ///
-/// A degenerate table — all zeroes, or empty — is treated as absent rather
-/// than worn: programming it literally blacks the screen, which is not what
-/// either a client asking for a reset or a profile with no curve in it meant.
+/// A degenerate table — all zeroes, empty, or flat at one level — is
+/// treated as absent rather than worn: programming it literally blacks the
+/// screen (or paints it one solid colour), which is not what either a
+/// client asking for a reset or a profile with no curve in it meant.
 /// A ramp with a single live entry anywhere is a curve, however dark, and is
 /// kept.
 pub fn effective_ramp(calibration: Option<&Ramp>, client: Option<&Ramp>, size: usize) -> Ramp {
@@ -178,8 +202,8 @@ pub fn effective_ramp(calibration: Option<&Ramp>, client: Option<&Ramp>, size: u
     // composition included — sees only curves that mean something. Left in,
     // an all-zero client ramp would compose to black over a calibration
     // instead of falling back to it.
-    let calibration = calibration.filter(|ramp| !ramp.is_degenerate());
-    let client = client.filter(|ramp| !ramp.is_degenerate());
+    let calibration = calibration.filter(|ramp| !ramp.is_degenerate() && !ramp.is_flat());
+    let client = client.filter(|ramp| !ramp.is_degenerate() && !ramp.is_flat());
     match (calibration, client) {
         // The client's table is what is being mapped, so the result has the
         // client's length; fitted below if that is not this CRTC's.
@@ -500,7 +524,24 @@ where
             return;
         };
 
-        let wanted = size as usize * 3 * 2;
+        // `size` comes from the CRTC, but it is still checked and bounded
+        // before anything multiplies it: an unchecked `size * 3 * 2` here
+        // wraps in a release build and the allocation below takes the
+        // wrapped length, while `split`'s own checked length only guards
+        // the slicing after the bytes are in. A real CRTC LUT is at most
+        // a few thousand entries (1024 and 4096 are the sizes in the
+        // wild); past the cap there is no ramp this output can programme,
+        // so fail the control rather than allocate by a lie.
+        const MAX_GAMMA_ENTRIES: u32 = 1 << 16;
+        let Some(size) = size.checked_mul(3).and_then(|n| n.checked_mul(2)) else {
+            fail_control(state, control, data);
+            return;
+        };
+        if size > MAX_GAMMA_ENTRIES * 3 * 2 {
+            fail_control(state, control, data);
+            return;
+        }
+        let wanted = size as usize;
         let bytes = match read_exactly(&fd, wanted) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -510,7 +551,11 @@ where
             }
         };
 
-        let Some(ramp) = split(&bytes, size as usize) else {
+        // The byte count is `entries * 3 * 2` (three channels of 16-bit
+        // values), checked here rather than trusted to the multiplication
+        // above: `split` refuses a wrapped length only after the bytes
+        // behind it were allocated, so the check belongs before allocation.
+        let Some(ramp) = split(&bytes, (size / 6) as usize) else {
             control.post_error(
                 zwlr_gamma_control_v1::Error::InvalidGamma,
                 "the ramp is not three channels of the size this output asked for",
@@ -848,6 +893,59 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_non_zero_ramp_is_not_a_curve_and_is_not_worn() {
+        // A constant ramp passes the all-zero reset check — it is not dark —
+        // but programmes a solid colour. It carries no curve in any channel,
+        // so it is treated as absent whether it arrives as a calibration or
+        // as a client ramp: the output falls back to the identity, and to
+        // the other ramp when there is one.
+        let flat = Ramp {
+            red: vec![40_000; 4],
+            green: vec![40_000; 4],
+            blue: vec![40_000; 4],
+        };
+        assert_eq!(effective_ramp(Some(&flat), None, 4), identity(4));
+        assert_eq!(effective_ramp(None, Some(&flat), 4), identity(4));
+        assert_eq!(effective_ramp(Some(&flat), Some(&flat), 4), identity(4));
+
+        let calibration = Ramp {
+            red: vec![0, 1000, 2000, 3000],
+            green: vec![0, 1000, 2000, 3000],
+            blue: vec![0, 1000, 2000, 3000],
+        };
+        // A flat client ramp does not flatten the calibration behind it,
+        // and a flat calibration does not flatten the client in front.
+        assert_eq!(
+            effective_ramp(Some(&calibration), Some(&flat), 4),
+            calibration
+        );
+        let client = identity(4);
+        assert_eq!(effective_ramp(Some(&flat), Some(&client), 4), client);
+
+        // A single-entry ramp has no pair to differ in: flat by construction.
+        let one = Ramp {
+            red: vec![777],
+            green: vec![777],
+            blue: vec![777],
+        };
+        assert_eq!(effective_ramp(None, Some(&one), 4), identity(4));
+    }
+
+    #[test]
+    fn a_ramp_that_moves_in_one_channel_is_still_a_curve() {
+        // Two channels held level while the third curves is a deliberate
+        // tint, not a solid colour. The stricter per-channel span is the
+        // vcgt reader's job (`icc::vcgt`); the effective ramp refuses only
+        // a ramp with no curve in any channel.
+        let tint = Ramp {
+            red: vec![1000, 2000, 3000, 4000],
+            green: vec![2000; 4],
+            blue: vec![2000; 4],
+        };
+        assert_eq!(effective_ramp(None, Some(&tint), 4), tint);
+    }
+
+    #[test]
     fn an_empty_ramp_is_no_ramp_at_all() {
         // No entries in any channel: there is no curve to wear, and sampling
         // through an empty table yields zeroes — a black screen from an
@@ -907,9 +1005,10 @@ mod tests {
 
     #[test]
     fn a_one_entry_calibration_and_client_compose_without_dividing_by_zero() {
-        // A single-entry table has no span to interpolate over: it is flat,
-        // and every output of composing through it is that one entry rather
-        // than a division by `size - 1`.
+        // `compose` itself — the raw sampling — repeats a one-entry table's
+        // single entry rather than dividing by `size - 1`. But `effective`
+        // treats a one-entry ramp as flat (no pair of entries to differ in)
+        // and drops it as degenerate, below.
         let calibration = Ramp {
             red: vec![12345],
             green: vec![54321],
@@ -919,19 +1018,13 @@ mod tests {
         assert_eq!(composed.red, vec![12345; 4]);
         assert_eq!(composed.green, vec![54321; 4]);
 
-        // Through the effective ramp at a one-entry LUT size, too.
-        assert_eq!(effective_ramp(Some(&calibration), None, 1).red, vec![12345]);
-
-        // And a one-entry client ramp fitted to a wider LUT repeats its
-        // single entry rather than reading past it.
-        let client = Ramp {
-            red: vec![777],
-            green: vec![777],
-            blue: vec![777],
-        };
-        let fitted_ramp = effective_ramp(None, Some(&client), 4);
-        assert_eq!(fitted_ramp.red, vec![777; 4]);
-        assert_eq!(fitted_ramp.blue, vec![777; 4]);
+        // Through the effective ramp at a one-entry LUT size, the flat
+        // calibration is dropped and the identity — itself one entry there —
+        // is what the output wears.
+        assert_eq!(
+            effective_ramp(Some(&calibration), None, 1).red,
+            vec![u16::MAX]
+        );
     }
 
     #[test]

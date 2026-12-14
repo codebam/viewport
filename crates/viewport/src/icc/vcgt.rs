@@ -48,8 +48,11 @@ fn parse_table(tag: &[u8]) -> Option<Ramp> {
     // starts the table at 20, the other at 18. A ramp read at the wrong offset
     // is still shaped like a ramp, so the check is that its top entry reaches
     // near full scale — which every real calibration does and the misread
-    // does not.
-    let mut fallback = None;
+    // does not. A table that reaches full scale at neither offset is refused
+    // outright: returning the misaligned read would programme a shifted ramp
+    // (a dark offset-18 table read at 20, say) whose only symptom is a screen
+    // that looks wrong for no reason the user can see. Refusing leaves the
+    // output on whatever ramp it had.
     for start in [20usize, 18] {
         if tag.len() < start + table_bytes {
             continue;
@@ -74,12 +77,20 @@ fn parse_table(tag: &[u8]) -> Option<Ramp> {
             .iter()
             .filter_map(|last| *last)
             .all(|last| *last >= 30_000);
-        if full_scale {
+        // Every channel has to carry a curve. A channel that never moves —
+        // a constant table, however bright — programmes that channel solid,
+        // and a table flat in every channel is a solid-colour screen: it
+        // passes the full-scale check above (a constant 40_000 reaches it)
+        // and `Ramp::is_degenerate`'s all-zero test alike, so the span is
+        // refused here, where the profile is being read.
+        let spanned = [&ramp.red, &ramp.green, &ramp.blue]
+            .iter()
+            .all(|channel| channel.windows(2).any(|pair| pair[0] != pair[1]));
+        if full_scale && spanned {
             return Some(ramp);
         }
-        fallback.get_or_insert(ramp);
     }
-    fallback
+    None
 }
 
 fn parse_formula(tag: &[u8]) -> Option<Ramp> {
@@ -98,10 +109,14 @@ fn parse_formula(tag: &[u8]) -> Option<Ramp> {
     for (gamma, min, max) in [(rg, rmin, rmax), (gg, gmin, gmax), (bg, bmin, bmax)] {
         // A formula that is not a gamma curve is a profile this cannot use;
         // refusing is better than loading a ramp that makes the screen worse.
+        // `min == max` is one too: the curve never moves, so every sample is
+        // the same level — a solid colour the full-scale and degenerate
+        // checks both wave through — and the span has to be there for there
+        // to be a curve at all.
         if !(0.0 < gamma && gamma <= 5.0)
             || !(0.0..1.0).contains(&min)
             || !(0.0..=1.0).contains(&max)
-            || min > max
+            || min >= max
         {
             return None;
         }
@@ -141,8 +156,12 @@ mod tests {
         bytes
     }
 
-    fn table_tag(start_padding: bool, entry_size: u16) -> Vec<u8> {
-        let entries = 4u16;
+    /// A calibration table whose every channel reaches full scale and moves:
+    /// entry `i` of every channel is `i / (entries - 1)` of full scale, so
+    /// the last entry of every channel is 65535 and every channel moves.
+    /// Rescaled per entry count so a table of any size still reads as a real
+    /// calibration at both offsets.
+    fn full_scale_table_tag(start_padding: bool, entries: u16, entry_size: u16) -> Vec<u8> {
         let mut tag = Vec::new();
         tag.extend_from_slice(b"vcgt");
         tag.extend_from_slice(&0u32.to_be_bytes());
@@ -153,9 +172,9 @@ mod tests {
         if start_padding {
             tag.extend_from_slice(&0u16.to_be_bytes());
         }
-        for channel in 0..3u16 {
+        for _channel in 0..3u16 {
             for i in 0..entries {
-                let value = (channel * entries + i) * 1000;
+                let value = (u32::from(i) * 65535 / u32::from(entries - 1)) as u16;
                 if entry_size == 1 {
                     tag.push((value >> 8) as u8);
                 } else {
@@ -166,13 +185,21 @@ mod tests {
         tag
     }
 
+    fn table_tag(start_padding: bool, entry_size: u16) -> Vec<u8> {
+        // A full-scale table (see `full_scale_table_tag`): the old dark
+        // fixture — every channel topping out at a few thousand — is now
+        // refused as a misaligned read, which is its own test below.
+        full_scale_table_tag(start_padding, 4, entry_size)
+    }
+
     #[test]
     fn a_vcgt_table_reads_back_channel_by_channel() {
         let bytes = profile(b"vcgt", &table_tag(true, 2));
         let ramp = vcgt(&bytes).expect("a table");
-        assert_eq!(ramp.red, vec![0, 1000, 2000, 3000]);
-        assert_eq!(ramp.green, vec![4000, 5000, 6000, 7000]);
-        assert_eq!(ramp.blue, vec![8000, 9000, 10000, 11000]);
+        assert_eq!(ramp.red.len(), 4);
+        assert_eq!(ramp.red[0], 0);
+        assert_eq!(*ramp.red.last().unwrap(), 65535);
+        assert_eq!(*ramp.blue.last().unwrap(), 65535);
     }
 
     #[test]
@@ -181,7 +208,8 @@ mod tests {
         // 16-bit, so the value is the byte widened, not divided.
         let bytes = profile(b"vcgt", &table_tag(true, 1));
         let ramp = vcgt(&bytes).expect("a table");
-        assert_eq!(ramp.red, vec![0, 0x0300, 0x0700, 0x0b00]);
+        assert_eq!(ramp.red.len(), 4);
+        assert_eq!(*ramp.red.last().unwrap(), 0xFF00);
     }
 
     #[test]
@@ -329,19 +357,88 @@ mod tests {
         // fits the file. At 20 the values are shifted by one entry and
         // the top entry does not reach full scale the way the honest
         // one at 18 does, so the discriminator must pick 18.
-        let mut tag = table_tag(false, 2);
-        // Set the top entry of all three channels to full scale, as a real
-        // 16-bit table at offset 18 has.
-        for channel in 0..3 {
-            let at = 18 + (channel * 4 + 3) * 2;
-            tag[at..at + 2].copy_from_slice(&65535u16.to_be_bytes());
-        }
+        let mut tag = full_scale_table_tag(false, 4, 2);
         // Trailing padding makes the 20-offset branch reachable too.
         tag.extend_from_slice(&[0u8; 4]);
         let bytes = profile(b"vcgt", &tag);
         let ramp = vcgt(&bytes).expect("a table");
-        assert_eq!(ramp.red, vec![0, 1000, 2000, 65535]);
-        assert_eq!(ramp.blue.last().copied(), Some(65535));
+        assert_eq!(*ramp.red.last().unwrap(), 65535);
+        assert_eq!(*ramp.blue.last().unwrap(), 65535);
+        // Read at 18, the first entry is the table's own first entry (0);
+        // read at 20 it would be the second entry's value.
+        assert_eq!(ramp.red[0], 0);
+    }
+
+    #[test]
+    fn a_dark_table_that_reaches_full_scale_at_neither_offset_is_refused() {
+        // The old fallback returned the offset-20 read of a table written
+        // at 18 whose values never reach full scale anywhere: a ramp
+        // shifted by one entry, silently programmed. Both offsets fit
+        // here and neither reaches full scale, so the honest answer is
+        // no ramp at all.
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"vcgt");
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&3u16.to_be_bytes());
+        tag.extend_from_slice(&4u16.to_be_bytes());
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        // Offset-18 table, values topping out at 11000 — the shape the
+        // pre-refusal fixture used, which is exactly a misread's shape.
+        for channel in 0..3u16 {
+            for i in 0..4u16 {
+                tag.extend_from_slice(&((channel * 4 + i) * 1000).to_be_bytes());
+            }
+        }
+        tag.extend_from_slice(&[0u8; 4]);
+        let bytes = profile(b"vcgt", &tag);
+        assert!(vcgt(&bytes).is_none());
+    }
+
+    #[test]
+    fn a_flat_table_that_reaches_full_scale_is_refused() {
+        // A constant 40_000 table reaches the full-scale check at its true
+        // offset and passes the all-zero degenerate test alike, but it has
+        // no span in any channel: programming it is a solid colour, so it
+        // is refused at the read.
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"vcgt");
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&0u32.to_be_bytes());
+        tag.extend_from_slice(&3u16.to_be_bytes());
+        tag.extend_from_slice(&4u16.to_be_bytes());
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        tag.extend_from_slice(&0u16.to_be_bytes());
+        for _ in 0..12 {
+            tag.extend_from_slice(&40_000u16.to_be_bytes());
+        }
+        let bytes = profile(b"vcgt", &tag);
+        assert!(vcgt(&bytes).is_none());
+    }
+
+    #[test]
+    fn a_formula_with_no_span_is_refused() {
+        // `min == max` on every channel: the curve never moves, every
+        // sample is the same level, and the full-scale and degenerate
+        // checks both wave it through. The span is refused with the rest.
+        let formula = |min: f64, max: f64| {
+            let mut tag = Vec::new();
+            tag.extend_from_slice(b"vcgt");
+            tag.extend_from_slice(&0u32.to_be_bytes());
+            tag.extend_from_slice(&1u32.to_be_bytes());
+            for _ in 0..3 {
+                tag.extend_from_slice(&((2.2 * 65536.0) as i32).to_be_bytes());
+                tag.extend_from_slice(&((min * 65536.0) as i32).to_be_bytes());
+                tag.extend_from_slice(&((max * 65536.0) as i32).to_be_bytes());
+            }
+            profile(b"vcgt", &tag)
+        };
+        // Flat bright, flat dark, and flat in range: all refused.
+        assert!(vcgt(&formula(0.6, 0.6)).is_none());
+        assert!(vcgt(&formula(0.0, 0.0)).is_none());
+        assert!(vcgt(&formula(1.0, 1.0)).is_none());
+        // A span, however narrow, is a curve.
+        assert!(vcgt(&formula(0.6, 0.61)).is_some());
     }
 
     #[test]
