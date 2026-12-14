@@ -472,9 +472,29 @@ fn pre_initial_commit_requests_defer_configure_and_resolve_decorate_rule() {
 #[test]
 fn blocked_commit_isolates_double_buffered_tearing_color_and_representation() {
     let mut h = Harness::new("tx-isolation");
-    let (id, surface, _xdg_surface, _toplevel, buffer1) = h.create_and_map(120, 90, "tx-iso");
-    let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
     let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let wm_base = h.client.wm_base.as_ref().expect("wm_base").clone();
+    // A toplevel that never attaches a buffer: with no committed contents the
+    // protocol's commit-time pixel-format check does not apply ("if contents
+    // exist"), so the Bt709 declaration is valid without a YCbCr buffer while
+    // the view still gives the test its server-side wl_surface handle.
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id("cfg-tx-iso".to_owned());
+    surface.commit();
+    h.pump();
+    let serial = h.client.configure_serials.pop().expect("initial configure");
+    xdg_surface.ack_configure(serial);
+    let id = h
+        .state
+        .views
+        .iter()
+        .find(|v| v.app_id() == "cfg-tx-iso")
+        .expect("view")
+        .id;
+    let wl_root = h.state.views.get(id).unwrap().surface().unwrap();
 
     let tearing_mgr = h
         .client
@@ -596,7 +616,14 @@ fn blocked_commit_isolates_double_buffered_tearing_color_and_representation() {
     assert!(!h.state.tearing_state.wants_tearing(&wl_root));
 
     drop((
-        buffer1, buffer2, rep_surf2, desc_scrgb, color_surf, tearing, surface,
+        buffer2,
+        rep_surf2,
+        desc_scrgb,
+        color_surf,
+        tearing,
+        toplevel,
+        xdg_surface,
+        surface,
     ));
 }
 
