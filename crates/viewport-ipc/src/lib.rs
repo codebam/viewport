@@ -128,13 +128,33 @@ pub fn parse(bytes: &[u8]) -> Result<Request, ParseError> {
     if is_known_type(&name) {
         Err(ParseError::BadBody {
             name,
-            message: body_error.to_string(),
+            message: truncated_for_echo(body_error.to_string(), MAX_ERROR_MESSAGE_BYTES),
         })
     } else {
         Err(ParseError::UnknownType {
             name: echoed_type_name(name),
         })
     }
+}
+
+/// Cap on what a string about to be echoed back at the sender is cut to.
+///
+/// Every refusal is copied into three places — the stored [`ParseError`], the
+/// [`Event::Error`] sent back, and the debug log line — so the bound is
+/// applied once, where the value is stored, and all three inherit it. The cut
+/// is made on a char boundary and marked with `…`, so the result is always
+/// text the shell can parse.
+fn truncated_for_echo(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+    text
 }
 
 /// How much of an unknown type name is echoed back at the sender.
@@ -150,17 +170,24 @@ pub fn parse(bytes: &[u8]) -> Result<Request, ParseError> {
 const MAX_TYPE_NAME_BYTES: usize = 64;
 
 fn echoed_type_name(name: String) -> String {
-    if name.len() <= MAX_TYPE_NAME_BYTES {
-        return name;
-    }
-    let mut end = MAX_TYPE_NAME_BYTES;
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut shown = name[..end].to_owned();
-    shown.push('…');
-    shown
+    truncated_for_echo(name, MAX_TYPE_NAME_BYTES)
 }
+
+/// How much of a serde complaint about a body is echoed back at the sender.
+///
+/// The complaint for a `Data` mismatch embeds the offending value —
+/// `invalid type: string "aaa…", expected u32` — so a string near the framing
+/// ceiling was copied whole into the stored error, the `Event::Error` and the
+/// log line, the same echo [`MAX_TYPE_NAME_BYTES`] bounds on the other field
+/// of the same error. 512 bytes keeps the whole complaint for any body of
+/// ordinary size, and what survives the cut is the prefix: what was wrong,
+/// with what.
+///
+/// `Malformed` needs no cap of its own: it is built only from serde's
+/// `Syntax`/`Eof` categories (`parse` sends every `Data` error down the
+/// `BadBody` path instead), and those complaints report a line and column,
+/// never the input they were reading.
+const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
 /// The `type` member of a message object, and nothing else.
 ///
@@ -168,9 +195,92 @@ fn echoed_type_name(name: String) -> String {
 /// is all the staged path has to decode; every other member is skipped.
 enum TypeHeader {
     /// A JSON object, with the value under `"type"` if it had one.
-    Object(Option<serde_json::Value>),
+    Object(Option<TypeName>),
     /// An array, a string, a number, a boolean or null.
     NotAnObject,
+}
+
+/// The value under a message's `type` member.
+///
+/// Only a string names a type, and only the name is ever reported back — so
+/// the other shapes (`{"type":5}`, `{"type":{}}`, `{"type":[...]}`) are
+/// walked for syntax and dropped. Reading them as a `serde_json::Value` built
+/// the whole tree first, up to the framing cap, only to throw it away as "not
+/// a string".
+enum TypeName {
+    /// The value was a JSON string: the name the message gave itself.
+    String(String),
+    /// Any other valid JSON value.
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for TypeName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct NameVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NameVisitor {
+            type Value = TypeName;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a message type name")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<TypeName, E> {
+                Ok(TypeName::String(name.to_owned()))
+            }
+
+            fn visit_string<E>(self, name: String) -> Result<TypeName, E> {
+                Ok(TypeName::String(name))
+            }
+
+            // Everything else is walked for syntax, not decoded: a body that
+            // is valid JSON but the wrong shape still reports its own `serde`
+            // complaint, and a broken one is still malformed.
+            fn visit_seq<A>(self, mut seq: A) -> Result<TypeName, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TypeName::Other)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<TypeName, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(TypeName::Other)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<TypeName, E> {
+                Ok(TypeName::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<TypeName, E> {
+                Ok(TypeName::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<TypeName, E> {
+                Ok(TypeName::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<TypeName, E> {
+                Ok(TypeName::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<TypeName, E> {
+                Ok(TypeName::Other)
+            }
+        }
+
+        deserializer.deserialize_any(NameVisitor)
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for TypeHeader {
@@ -196,7 +306,7 @@ impl<'de> serde::Deserialize<'de> for TypeHeader {
                     if key == "type" {
                         // Last one wins, as it did when the whole document was
                         // decoded into a `Value`.
-                        name = Some(map.next_value::<serde_json::Value>()?);
+                        name = Some(map.next_value::<TypeName>()?);
                     } else {
                         // Walked for syntax, not decoded: a body that is valid
                         // JSON but the wrong shape still reports its own
@@ -264,10 +374,10 @@ fn type_header(bytes: &[u8]) -> Result<String, ParseError> {
     match header {
         TypeHeader::NotAnObject => Err(ParseError::NotAnObject),
         TypeHeader::Object(None) => Err(ParseError::MissingType),
-        TypeHeader::Object(Some(serde_json::Value::String(name))) => Ok(name),
+        TypeHeader::Object(Some(TypeName::String(name))) => Ok(name),
         // `{"type":5}`, `{"type":null}`, `{"type":{}}`, `{"type":true}` — the
         // shapes that used to reach a `strcmp()` on NULL.
-        TypeHeader::Object(Some(_)) => Err(ParseError::MissingType),
+        TypeHeader::Object(Some(TypeName::Other)) => Err(ParseError::MissingType),
     }
 }
 
@@ -429,7 +539,14 @@ mod tests {
             r#"{"type":null}"#,
             r#"{"type":{}}"#,
             r#"{"type":true}"#,
+            r#"{"type":[]}"#,
+            r#"{"type":{"x":[1,2,3]}}"#,
             r#"{}"#,
+            // The last `type` wins, as it did when the document was read
+            // into a `Value` — a trailing non-string is missing, even
+            // though an earlier one named a real type.
+            r#"{"type":"view.close","type":5}"#,
+            r#"{"type":"view.close","type":{}}"#,
         ] {
             assert_eq!(
                 parse(raw.as_bytes()).unwrap_err(),
@@ -437,6 +554,14 @@ mod tests {
                 "{raw}"
             );
         }
+        // A large non-string `type` tree is walked for syntax and discarded
+        // without being built, but it is still just missing.
+        let wide = format!(r#"{{"type":{{"x":[{}]}}}}"#, vec!["1"; 10_000].join(","));
+        assert_eq!(
+            parse(wide.as_bytes()).unwrap_err(),
+            ParseError::MissingType,
+            "wide non-string type"
+        );
     }
 
     #[test]
@@ -481,6 +606,8 @@ mod tests {
     #[test]
     fn a_repeated_type_is_reported_by_its_last_value() {
         let error = parse(br#"{"type":"view.close","type":"view.teleport"}"#).unwrap_err();
+        assert_eq!(error.context(), "view.teleport");
+        let error = parse(br#"{"type":5,"type":"view.teleport"}"#).unwrap_err();
         assert_eq!(error.context(), "view.teleport");
     }
 
@@ -587,6 +714,52 @@ mod tests {
                 message.len()
             );
         }
+    }
+
+    /// A serde complaint about a known type's body embeds the offending
+    /// value: `invalid type: string "aaa…", expected u32 …`. Uncapped, a
+    /// string near the framing ceiling was copied whole into the stored
+    /// `ParseError`, the `Event::Error` sent back, and the log line — the
+    /// same echo the unknown-type name cap already bounds, on the other
+    /// field of the same error. The stored message is capped at
+    /// construction, so every copy downstream inherits the bound; the
+    /// prefix (what was wrong, with what) survives, the tail does not.
+    #[test]
+    fn a_huge_bad_body_message_is_truncated_before_it_is_echoed() {
+        for filler in ["a".repeat(100_000), "é".repeat(100_000)] {
+            let raw = format!(r#"{{"type":"view.focus","id":"{filler}"}}"#);
+            let error = parse(raw.as_bytes()).unwrap_err();
+            let ParseError::BadBody { name, message } = &error else {
+                panic!("should be a bad body, not {error:?}");
+            };
+            assert_eq!(name, "view.focus");
+            assert!(
+                message.len() <= MAX_ERROR_MESSAGE_BYTES + "…".len(),
+                "message is {} bytes",
+                message.len()
+            );
+            assert!(message.ends_with('…'), "{message:?}");
+            assert!(message.contains("invalid type"), "{message}");
+            let Event::Error {
+                message: event_message,
+                ..
+            } = error.to_event()
+            else {
+                panic!("a refused message must become an error event");
+            };
+            assert!(
+                event_message.len() < MAX_ERROR_MESSAGE_BYTES + 100,
+                "event message is {} bytes",
+                event_message.len()
+            );
+        }
+        // A short complaint is untouched, position and all.
+        let error = parse(br#"{"type":"view.focus","id":"seven"}"#).unwrap_err();
+        let ParseError::BadBody { message, .. } = &error else {
+            panic!("should be a bad body, not {error:?}");
+        };
+        assert!(message.contains("seven"), "{message}");
+        assert!(!message.ends_with('…'), "{message}");
     }
 
     #[test]

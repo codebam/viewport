@@ -1271,11 +1271,19 @@ pub enum Request {
     /// additions, and the items override is then left as it was. The status
     /// sampler is reconfigured for what the new list draws, so a widget
     /// taken off the bar stops costing samples.
+    ///
+    /// The list is retained whole — re-broadcast by `notify_config` and
+    /// written to `settings.json` by `config.save` — so it takes the same
+    /// size and depth bound as the other retained config values.
     #[serde(rename = "config.bar_widgets")]
     ConfigBarWidgets {
         /// The complete new list, in draw order; an empty array clears it
         /// back to the default bar.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         widgets: Option<serde_json::Value>,
     },
 
@@ -1286,10 +1294,17 @@ pub enum Request {
     /// and an object names a widget. When present — even empty — the list
     /// replaces the default modules and `bar_widgets` entirely, so an empty
     /// array draws an empty right side rather than changing nothing.
+    ///
+    /// Retained whole, like `config.bar_widgets`, so it takes the same size
+    /// and depth bound.
     #[serde(rename = "config.bar_items")]
     ConfigBarItems {
         /// The complete new list, in draw order.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "bounded_value_opt"
+        )]
         items: Option<serde_json::Value>,
     },
 

@@ -1659,7 +1659,10 @@ fn the_one_pass_gate_stays_closed_on_large_non_layout_messages() {
 fn retained_config_values_over_the_cap_are_parse_errors() {
     // theme, rules, layer_rules, workspaces and wallpaper_options are retained
     // whole, deep-cloned on every notify_config and persisted by config.save.
-    // A ~1MiB document (the framing ceiling) must not get in that door, and
+    // bar_widgets and bar_items are retained the same way (in
+    // `Config::bar_widgets` / `bar_items`, re-broadcast by `notify_config`),
+    // so they take the same bound. A ~1MiB document (the framing ceiling)
+    // must not get in that door, and
     // neither must one nested past the depth cap.
     let big = "x".repeat(MAX_CONFIG_VALUE_BYTES + 1);
     for (wire, field) in [
@@ -1668,6 +1671,8 @@ fn retained_config_values_over_the_cap_are_parse_errors() {
         ("config.layer_rules", "rules"),
         ("config.workspaces", "rules"),
         ("config.wallpaper_options", "options"),
+        ("config.bar_widgets", "widgets"),
+        ("config.bar_items", "items"),
     ] {
         let msg = format!(r#"{{"type":"{wire}","{field}":"{big}"}}"#);
         let error = crate::parse(msg.as_bytes()).unwrap_err();
@@ -1695,6 +1700,20 @@ fn retained_config_values_over_the_cap_are_parse_errors() {
     };
     assert_eq!(name, "config.rules");
     assert!(message.contains("nested deeper"), "{message}");
+
+    // The bar lists take the depth bound too.
+    for (wire, field) in [
+        ("config.bar_widgets", "widgets"),
+        ("config.bar_items", "items"),
+    ] {
+        let msg = format!(r#"{{"type":"{wire}","{field}":{deep}}}"#);
+        let error = crate::parse(msg.as_bytes()).unwrap_err();
+        let crate::ParseError::BadBody { name, message } = error else {
+            panic!("deep {wire}: should be a bad body, not {error:?}");
+        };
+        assert_eq!(name, wire);
+        assert!(message.contains("nested deeper"), "{wire}: {message}");
+    }
 
     // At the caps, not over them, parses: a string whose serialised form is
     // exactly the byte cap, and nesting exactly at the depth cap.
@@ -1732,6 +1751,14 @@ fn retained_config_values_over_the_cap_are_parse_errors() {
     assert_eq!(
         parse(r#"{"type":"config.wallpaper_options","options":null}"#),
         Request::ConfigWallpaperOptions { options: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.bar_widgets","widgets":null}"#),
+        Request::ConfigBarWidgets { widgets: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"config.bar_items"}"#),
+        Request::ConfigBarItems { items: None }
     );
     // Ordinary small payloads are untouched.
     assert_eq!(
