@@ -451,34 +451,62 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for ViewportStat
 }
 
 impl ViewportState {
-    /// The output a surface's window is being shown on, if it has been
-    /// placed at all.
+    /// The output a surface is shown on, if it has been placed at all.
     ///
     /// Walks to the root, as `mark_dirty_for_surface` does: a client asks
     /// about the subsurface it draws video into, and only the toplevel above
     /// it has been put somewhere. Of the outputs that window touches, the one
     /// it covers most of wins — "whichever came first" answered differently
     /// depending on the order monitors were plugged in, and a window nine
-    /// tenths onto the second screen was told it lived on the first.
+    /// tenths onto the second screen was told it lived on the first. A
+    /// surface with no view — a layer surface or its popup, a lock surface —
+    /// resolves through whoever recorded its output when it mapped, below.
     fn output_for_surface(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
-        let mut root = surface.clone();
-        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
-            root = parent;
+        // Both `wl_subsurface` and `xdg_popup` parents: a popup's fractional
+        // scale is its root's, and a root that is a layer or lock surface
+        // has no view at all, which is the cases below.
+        let root = crate::handlers::compositor::owning_root_surface(surface);
+        if let Some(view) = self.views.find_by_surface(&root) {
+            if let Some(geometry) = self.space.element_geometry(&view.window) {
+                if let Some(output) = self
+                    .space
+                    .outputs_for_element(&view.window)
+                    .into_iter()
+                    .max_by_key(|output| {
+                        self.space
+                            .output_geometry(output)
+                            .and_then(|area| area.intersection(geometry))
+                            // i64, because two 4K dimensions multiplied overflow the
+                            // i32 these are measured in.
+                            .map(|shared| shared.size.w as i64 * shared.size.h as i64)
+                            .unwrap_or(0)
+                    })
+                {
+                    return Some(output);
+                }
+            }
+            return None;
         }
-        let view = self.views.find_by_surface(&root)?;
-        let geometry = self.space.element_geometry(&view.window)?;
-        self.space
-            .outputs_for_element(&view.window)
-            .into_iter()
-            .max_by_key(|output| {
-                self.space
-                    .output_geometry(output)
-                    .and_then(|area| area.intersection(geometry))
-                    // i64, because two 4K dimensions multiplied overflow the
-                    // i32 these are measured in.
-                    .map(|shared| shared.size.w as i64 * shared.size.h as i64)
-                    .unwrap_or(0)
-            })
+        // A layer surface, or a popup hanging off one (nested ones inherit
+        // the owner at creation — see `XdgShellHandler::new_popup`): the
+        // output the layer was mapped on, recorded when it mapped. The
+        // surface itself is checked too, in case the popup chain has not
+        // been recorded as this root's yet.
+        if let Some((output, _)) =
+            crate::layer::owner(&root).or_else(|| crate::layer::owner(surface))
+        {
+            return Some(output);
+        }
+        // An `ext-session-lock` surface: keyed by the name of the output it
+        // was created for, and only that output's scale is ever right for
+        // it — a lock screen on the secondary HiDPI monitor was told the
+        // first monitor's scale and painted at the wrong size.
+        let lock_output = self.lock_surfaces.iter().find_map(|(name, lock)| {
+            (lock.wl_surface() == &root || lock.wl_surface() == surface)
+                .then(|| self.output_by_name(name))
+                .flatten()
+        });
+        lock_output
     }
 }
 

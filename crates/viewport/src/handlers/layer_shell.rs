@@ -511,10 +511,15 @@ mod tests {
     }
 
     /// An open menu hanging off a layer surface: the client half of it.
+    /// Returns the popup's surface and its xdg_surface (a submenu is opened
+    /// against the latter).
     fn open_popup(
         h: &mut Harness,
         bar: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-    ) -> wl_surface::WlSurface {
+    ) -> (
+        wl_surface::WlSurface,
+        wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
+    ) {
         let qh = h.queue.handle();
         let compositor = h.client.compositor.clone().expect("compositor");
         let wm_base = h.client.wm_base.clone().expect("wm_base");
@@ -541,6 +546,39 @@ mod tests {
         let serial = h.client.configure_serials.pop().expect("popup configure");
         xdg_surface.ack_configure(serial);
         let buffer = make_shm_buffer(&shm, &qh, 100, 50, "popup");
+        popup_surface.attach(Some(&buffer), 0, 0);
+        popup_surface.commit();
+        h.pump();
+        (popup_surface, xdg_surface)
+    }
+
+    /// A submenu opened against `parent`'s xdg_surface — the nested case,
+    /// which arrives only through the xdg hook, never the layer one.
+    fn open_submenu(
+        h: &mut Harness,
+        parent: &wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
+    ) -> wl_surface::WlSurface {
+        let qh = h.queue.handle();
+        let compositor = h.client.compositor.clone().expect("compositor");
+        let wm_base = h.client.wm_base.clone().expect("wm_base");
+        let shm = h.client.shm.clone().expect("shm");
+
+        let positioner = wm_base.create_positioner(&qh, ());
+        positioner.set_size(80, 40);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        positioner.set_anchor(wayland_protocols::xdg::shell::client::xdg_positioner::Anchor::Right);
+        positioner
+            .set_gravity(wayland_protocols::xdg::shell::client::xdg_positioner::Gravity::Right);
+
+        let popup_surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+        let _popup = xdg_surface.get_popup(Some(parent), &positioner, &qh, ());
+        popup_surface.commit();
+        h.pump();
+
+        let serial = h.client.configure_serials.pop().expect("submenu configure");
+        xdg_surface.ack_configure(serial);
+        let buffer = make_shm_buffer(&shm, &qh, 80, 40, "submenu");
         popup_surface.attach(Some(&buffer), 0, 0);
         popup_surface.commit();
         h.pump();
@@ -678,7 +716,7 @@ mod tests {
             30,
         );
         let bar_server = server_surface(&h, "bar");
-        let popup_surface = open_popup(&mut h, &bar);
+        let (popup_surface, _popup_xdg) = open_popup(&mut h, &bar);
 
         // Both `xdg_surface.get_popup` and `zwlr_layer_surface.get_popup` see
         // the one popup. Registering it on each put it in the menu tree twice,
@@ -698,6 +736,63 @@ mod tests {
     }
 
     #[test]
+    fn a_submenu_of_a_layer_popup_inherits_the_layer_owner() {
+        let mut h = Harness::new("popup-nested");
+        let (bar, _surface) = map_panel(
+            &mut h,
+            "bar",
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 30),
+            30,
+        );
+        let bar_server = server_surface(&h, "bar");
+        let (_popup_surface, popup_xdg) = open_popup(&mut h, &bar);
+
+        // The submenu never sees `zwlr_layer_surface.get_popup` — only the
+        // xdg hook knows it exists. It still has to be registered against
+        // the layer, or its commits are not layer commits, its geometry
+        // never enters the hit test, and its output (hence its fractional
+        // scale) resolves to the first output there is.
+        let _submenu_surface = open_submenu(&mut h, &popup_xdg);
+        let bar_popups: Vec<_> = smithay::desktop::PopupManager::popups_for_surface(&bar_server)
+            .map(|(popup, _)| popup.wl_surface().clone())
+            .collect();
+        assert_eq!(
+            bar_popups.len(),
+            2,
+            "the menu and its submenu are both tracked"
+        );
+        let popup_server = bar_popups[0].clone();
+        let submenu_server = bar_popups
+            .iter()
+            .find(|surface| **surface != popup_server)
+            .expect("the nested popup")
+            .clone();
+
+        let owner = crate::layer::owner(&submenu_server)
+            .expect("a submenu of a layer popup has its layer's owner");
+        assert_eq!(owner.0.name(), h._output.name());
+        assert_eq!(owner.1.wl_surface(), &bar_server);
+        assert!(
+            crate::layer::popup_geometry(&submenu_server).is_some(),
+            "the nested popup is registered, so its geometry is readable"
+        );
+
+        // And the fractional-scale lookup the owner exists for: the nested
+        // popup, its parent popup and the layer itself all resolve to the
+        // output the layer mapped on — not to the fallback.
+        for surface in [&bar_server, &popup_server, &submenu_server] {
+            assert_eq!(
+                h.state
+                    .output_for_surface(surface)
+                    .map(|output| output.name()),
+                Some(h._output.name().to_owned()),
+                "every surface in the layer popup chain resolves to its output"
+            );
+        }
+    }
+
+    #[test]
     fn a_popup_whose_parent_is_destroyed_is_dismissed() {
         let mut h = Harness::new("popup-orphan");
         let (bar, bar_surface) = map_panel(
@@ -708,7 +803,7 @@ mod tests {
             30,
         );
         let bar_server = server_surface(&h, "bar");
-        let popup_surface = open_popup(&mut h, &bar);
+        let (popup_surface, _popup_xdg) = open_popup(&mut h, &bar);
         assert!(!h.client.popup_done);
 
         // The bar goes away under its own menu. The client has to be told:

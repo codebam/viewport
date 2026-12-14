@@ -1216,9 +1216,10 @@ fn shadows(earlier: &Binding, binding: &Binding) -> bool {
 /// Whether `earlier`'s device filter covers every device `binding`'s does.
 ///
 /// Mirrors [`find_binding`]'s `binding.device … .matches(device)`: no filter
-/// covers everything, an exclusion covers another exclusion naming a subset,
-/// and an inclusion covers only a `binding` filter naming the same devices.
-/// Anything else leaves a device the later binding still matches.
+/// covers everything, an exclusion covers another exclusion whose excluded
+/// names are a superset of its own, and an inclusion covers only a `binding`
+/// filter naming the same devices. Anything else leaves a device the later
+/// binding still matches.
 fn device_shadows(earlier: &Binding, binding: &Binding) -> bool {
     match (&earlier.device, &binding.device) {
         (None, _) => true,
@@ -1238,12 +1239,16 @@ fn device_shadows(earlier: &Binding, binding: &Binding) -> bool {
                     .iter()
                     .all(|name| !earlier.names.contains(name))
             } else {
-                // Both exclusions: the earlier covers the later when it
-                // excludes at least everything the later excludes.
-                binding
+                // Both exclusions: the earlier matches every device except
+                // its own names, the later every device except its. The
+                // earlier covers the later exactly when its excluded names
+                // are a subset of the later's — a device the later excludes
+                // but the earlier does not is one the later never reaches
+                // anyway, and any other device is matched by both.
+                earlier
                     .names
                     .iter()
-                    .all(|name| earlier.names.contains(name))
+                    .all(|name| binding.names.contains(name))
             }
         }
     }
@@ -2476,6 +2481,30 @@ mod exit_tests {
         assert!(!shadows(&restricted, &plain));
         // The other way it is coverage: no filter shadows every filter.
         assert!(shadows(&plain, &restricted));
+    }
+
+    #[test]
+    fn an_exclusion_shadows_an_exclusion_excluding_at_least_as_much() {
+        // Two `device:!` filters: `!A` matches everything but A, `!A+!B`
+        // everything but A and B. The first covers the second — every
+        // device the second reaches, the first reaches too — but not the
+        // other way round: B reaches the `!A` binding and no key on B ever
+        // fires the `!A+!B` one in front of it. The subset runs from the
+        // earlier filter's names into the later one's, never the reverse;
+        // the reverse counted an `!A+!B` in front as covering an `!A`
+        // behind it, and `guarantee_an_exit` reported a way out on B that
+        // no key reaches.
+        let one = parse("device:!A+Mod4+q=none").unwrap();
+        let two = parse("device:!A+device:!B+Mod4+q=exit").unwrap();
+        assert!(shadows(&one, &two), "!A covers !A+!B");
+        assert!(
+            !shadows(&two, &one),
+            "!A+!B leaves B for the binding behind it"
+        );
+        // Equal exclusions cover each other.
+        let again = parse("device:!A+Mod4+q=exit").unwrap();
+        assert!(shadows(&one, &again));
+        assert!(shadows(&again, &one));
     }
 
     #[test]

@@ -461,6 +461,33 @@ impl CompositorHandler for ViewportState {
             == Some(surface);
         crate::layer::clear_owner(surface);
         crate::layer::clear_popup(surface);
+        // An X11 window whose `wl_surface` dies is gone, whether or not Xwayland
+        // also sends an unmap or destroy for it — and those two were the only
+        // paths that closed its view, so a surface death on its own left the
+        // registry and the `Space` holding a window nobody could reach. Only
+        // the view's own root surface counts: a subsurface dying is not its
+        // window dying. XDG toplevels are closed by `toplevel_destroyed` and
+        // are untouched here.
+        let x11_window = self
+            .views
+            .find_by_surface(surface)
+            .and_then(|view| view.window.x11_surface().cloned())
+            .filter(|window| window.wl_surface().as_ref() == Some(surface))
+            .or_else(|| {
+                self.space
+                    .elements()
+                    .find(|element| {
+                        element
+                            .x11_surface()
+                            .and_then(|window| window.wl_surface())
+                            .as_ref()
+                            == Some(surface)
+                    })
+                    .and_then(|element| element.x11_surface().cloned())
+            });
+        if let Some(window) = x11_window {
+            self.close_x11_window(&window);
+        }
         if was_pointer_focus {
             let _ = self.refresh_pointer_focus();
         }

@@ -117,6 +117,15 @@ impl XwmHandler for ViewportState {
     /// DISPLAY that points at nothing. A restarted Xwayland re-announces
     /// through `announce_selection_to_xwayland` as usual, and clips nothing
     /// it cannot serve.
+    ///
+    /// The windows go too, and they were the half that stayed visible: a
+    /// managed X11 view in the registry and an override-redirect element
+    /// in the `Space` are both this server's, and neither unmaps itself
+    /// when the connection dies — every X client is gone, so no unmap or
+    /// destroy will ever arrive for them. Left standing they were drawn
+    /// for the rest of the session, holding keyboard focus and pointer
+    /// capture over a connection that no longer exists, and a restarted
+    /// Xwayland inherited a desk full of its predecessor's windows.
     fn disconnected(&mut self, _xwm: XwmId) {
         use smithay::wayland::selection::data_device::{
             clear_data_device_selection, current_data_device_selection_userdata,
@@ -146,6 +155,28 @@ impl XwmHandler for ViewportState {
                 self.selection_offers.record(SelectionTarget::Primary, None);
             }
         }
+        // Every X11 window this server owned, managed and override-redirect
+        // alike — collected first, since closing one mutates both stores
+        // the lists are read from. Views first (including ones never placed
+        // in the `Space`), then whatever elements remain are the
+        // override-redirect ones the registry never knew about.
+        let managed: Vec<u32> = self
+            .views
+            .iter()
+            .filter(|view| view.window.x11_surface().is_some())
+            .map(|view| view.id)
+            .collect();
+        for id in managed {
+            self.close_managed_view(id);
+        }
+        let overrides: Vec<X11Surface> = self
+            .space
+            .elements()
+            .filter_map(|element| element.x11_surface().cloned())
+            .collect();
+        for window in overrides {
+            self.close_x11_window(&window);
+        }
         self.xwm = None;
         self.xdisplay = None;
     }
@@ -172,9 +203,18 @@ impl XwmHandler for ViewportState {
         let is_fullscreen = window.is_fullscreen();
         // `_NET_WM_PID` is supplied by the X client and is not proof of process
         // ownership. Leave identity absent rather than enabling unsafe swallow.
-        let id = self
-            .views
-            .insert(Window::new_x11_window(window.clone()), None);
+        //
+        // A window already in the registry keeps its entry — and its id,
+        // which the shell has already been told about. Inserting again made
+        // two views for one X window (the second unreachable by surface,
+        // the first by id-lookups that find the wrong twin), and neither
+        // unmap could close both.
+        let id = match self.views.find_by_x11(&window) {
+            Some(view) => view.id,
+            None => self
+                .views
+                .insert(Window::new_x11_window(window.clone()), None),
+        };
         let target = if is_fullscreen {
             self.views
                 .get(id)
@@ -212,45 +252,17 @@ impl XwmHandler for ViewportState {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        let Some(view) = self.views.find_by_x11(&window) else {
-            // Override-redirect: in the space but not in the registry.
-            let element = self
-                .space
-                .elements()
-                .find(|element| element.x11_surface() == Some(&window))
-                .cloned();
-            if let Some(element) = element {
-                self.space.unmap_elem(&element);
-                self.needs_render = true;
-                let _ = self.refresh_pointer_focus();
-                // A menu that closes while it holds the keyboard leaves the
-                // seat naming a surface that is no longer drawn: every
-                // keystroke after it is dropped until a click moves the
-                // focus. The keys go back to the front of the desk, which is
-                // the window the menu was opened from. Only when the menu
-                // really held them, so a tooltip unmapping takes nothing,
-                // and behind a lock screen nothing is taken from the
-                // password box.
-                if let Some(surface) = window.wl_surface() {
-                    let held = self
-                        .seat
-                        .get_keyboard()
-                        .and_then(|keyboard| keyboard.current_focus())
-                        .is_some_and(|focus| focus.is_surface(&surface));
-                    if held {
-                        self.give_back_popup_keyboard(&surface);
-                    }
-                }
-            }
-            return;
-        };
-        let id = view.id;
-        self.close_managed_view(id);
+        self.close_x11_window(&window);
     }
 
-    fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {
-        // Everything happens at unmap; a destroyed window is already gone from
-        // the registry by the time this arrives.
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // Usually already gone from the registry by the time this arrives —
+        // the unmap that preceded it closed the view. A window destroyed
+        // without an unmap (its client died holding it mapped) arrives
+        // here still registered, and was left in `views` and the `Space`
+        // for ever: a ghost window no key could reach and no close could
+        // name. Closing is idempotent, so both orders take the same path.
+        self.close_x11_window(&window);
     }
 
     /// An X client asking to be moved or resized.
@@ -370,6 +382,12 @@ impl XwmHandler for ViewportState {
                 self.answer_x11_fullscreen(&window, window.is_fullscreen());
             }
             WmWindowProperty::Title | WmWindowProperty::Class => {
+                // `no_auto_hdr` matches on both, so a fullscreen X11 window
+                // that retitles or reclasses itself has to re-decide — the
+                // same arming `title_changed`/`app_id_changed` do on the xdg
+                // side. Without it the decision kept whatever the map-time
+                // title said until some unrelated window event.
+                self.auto_hdr_pending = true;
                 if let Some(surface) = window.wl_surface() {
                     self.notify_props(&surface);
                 }
@@ -593,6 +611,17 @@ impl XwmHandler for ViewportState {
                     );
                     super::selection::x11_claim(holder, &mime_types)
                 };
+                // The clipboard arm's lock gate, which this arm omitted: a
+                // `Take` behind the lock screen would install the X client's
+                // PRIMARY over whatever the lock screen holds, the mirror of
+                // the Wayland capture refusing there. `Keep` passes the gate
+                // (it installs nothing — there is no compositor primary
+                // offer to re-assert, the history being clipboard-only) and
+                // is refused on its own terms below, exactly as the clipboard
+                // arm's `Keep` is answered without installing anything.
+                if !super::selection::x11_claim_gate(self.locked, claim) {
+                    return;
+                }
                 if claim == super::selection::Claim::Keep {
                     return;
                 }
@@ -654,6 +683,50 @@ impl XwmHandler for ViewportState {
 }
 
 impl ViewportState {
+    /// Close one X11 window wherever it currently lives: a managed view in
+    /// the registry, or an override-redirect element in the `Space` with no
+    /// registry entry. The one teardown for unmap, destroy-without-unmap,
+    /// a destroyed `wl_surface`, and the whole server going away — every
+    /// path that used to be a no-op for the shape it did not handle, which
+    /// is how a dead X client left its window on screen for the rest of the
+    /// session. Idempotent: a window already closed matches neither store.
+    pub(crate) fn close_x11_window(&mut self, window: &X11Surface) {
+        if let Some(view) = self.views.find_by_x11(window) {
+            let id = view.id;
+            self.close_managed_view(id);
+            return;
+        }
+        // Override-redirect: in the space but not in the registry.
+        let element = self
+            .space
+            .elements()
+            .find(|element| element.x11_surface() == Some(window))
+            .cloned();
+        if let Some(element) = element {
+            self.space.unmap_elem(&element);
+            self.needs_render = true;
+            let _ = self.refresh_pointer_focus();
+            // A menu that closes while it holds the keyboard leaves the
+            // seat naming a surface that is no longer drawn: every
+            // keystroke after it is dropped until a click moves the
+            // focus. The keys go back to the front of the desk, which is
+            // the window the menu was opened from. Only when the menu
+            // really held them, so a tooltip unmapping takes nothing,
+            // and behind a lock screen nothing is taken from the
+            // password box.
+            if let Some(surface) = window.wl_surface() {
+                let held = self
+                    .seat
+                    .get_keyboard()
+                    .and_then(|keyboard| keyboard.current_focus())
+                    .is_some_and(|focus| focus.is_surface(&surface));
+                if held {
+                    self.give_back_popup_keyboard(&surface);
+                }
+            }
+        }
+    }
+
     /// Answer an X client's paste of the clipboard.
     ///
     /// Who holds the selection decides what can be served here, and the seat
@@ -1066,6 +1139,81 @@ mod drag_tests {
         assert!(
             body.contains("Claim::Keep"),
             "and a kept claim is not installed over the live selection"
+        );
+    }
+
+    #[test]
+    fn the_primary_arm_answers_to_the_lock_gate() {
+        // The clipboard arm refuses a `Take` while locked through
+        // `x11_claim_gate`; the PRIMARY arm installed the X client's
+        // selection unconditionally, so a locked session's primary could be
+        // taken from behind the lock screen. Slice from the xwm handler's
+        // own `new_selection` so the clipboard arm's gate cannot stand in
+        // for the primary one.
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let from = src.find("fn new_selection(").expect("xwm new_selection");
+        let arm = from
+            + src[from..]
+                .find("SelectionTarget::Primary => {")
+                .expect("primary arm");
+        let end = src[arm..].find("fn cleared_selection(").expect("arm end");
+        let body = &src[arm..arm + end];
+        assert!(
+            body.contains("x11_claim_gate(self.locked, claim)"),
+            "the PRIMARY arm takes a claim only through the lock gate"
+        );
+    }
+
+    #[test]
+    fn x_windows_close_on_disconnect_destroy_and_duplicate_map() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        // Disconnect closes what the registry and the Space hold, before the
+        // manager id is dropped.
+        let from = src.find("fn disconnected(").expect("disconnected");
+        let end = src[from..]
+            .find("\n    fn new_window(")
+            .expect("disconnected end");
+        let body = &src[from..from + end];
+        for needle in ["close_managed_view(id)", "close_x11_window(&window)"] {
+            assert!(
+                body.contains(needle),
+                "disconnected closes its windows: {needle}"
+            );
+        }
+        // A destroy that arrives without an unmap takes the same closing path.
+        let from = src.find("fn destroyed_window(").expect("destroyed_window");
+        let end = src[from..]
+            .find("\n    fn configure_request(")
+            .expect("destroyed end");
+        let body = &src[from..from + end];
+        assert!(
+            body.contains("close_x11_window(&window)"),
+            "destroyed_window is no longer a no-op"
+        );
+        // A second map request for a window already in the registry reuses
+        // its entry instead of inserting a twin for it.
+        let from = src
+            .find("fn map_window_request(")
+            .expect("map_window_request");
+        let end = src[from..]
+            .find("\n    fn mapped_override_redirect_window(")
+            .expect("map end");
+        let body = &src[from..from + end];
+        assert!(
+            body.contains("find_by_x11(&window)"),
+            "map_window_request looks the window up before inserting it"
+        );
+        // Title/class changes re-arm the auto-HDR decision, as the xdg hooks do.
+        let from = src.find("fn property_notify(").expect("property_notify");
+        let end = src[from..]
+            .find("\n    fn maximize_request(")
+            .expect("property_notify end");
+        let body = &src[from..from + end];
+        assert!(
+            body.contains("self.auto_hdr_pending = true"),
+            "a title/class change re-decides no_auto_hdr"
         );
     }
 

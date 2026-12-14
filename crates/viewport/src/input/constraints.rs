@@ -480,7 +480,13 @@ impl ViewportState {
         // surface. `Some(Some(rects))`: confined to those rectangles.
         let mut confined: Option<Option<ConfineRects>> = None;
         let held = root_view.map(|view| view.id);
-        let may_capture = held.is_none_or(|held| self.may_capture(held));
+        // No view, no capture: a layer surface, a shell page, an
+        // override-redirect menu has no window to hold the keyboard, so
+        // `may_capture` has nobody to answer for — and `new_constraint`
+        // already refuses those (`focused` needs a view). Treating the
+        // absence as permission let this motion path activate on its own
+        // what creation had refused.
+        let may_capture = held.is_some_and(|held| self.may_capture(held));
         // Surface-local, which is what `from - origin` is: the origin
         // `surface_under` returns is the fictive one that makes the
         // subtraction the surface's own coordinates at any view scale. A
@@ -501,6 +507,17 @@ impl ViewportState {
                 constraint.activate();
             }
             if !apply {
+                // An active constraint this motion will not enforce is
+                // ended here, not left standing: `end_capture_if_keyboard_left`
+                // only reaches the constraint on the pointer's current focus
+                // surface, and a focus move that never re-examined the stack
+                // left this one active in Smithay's state while the client
+                // went on believing the pointer pinned. Deactivating sends
+                // the `unlocked`/`unconfined` the client is owed, and a
+                // later return of focus re-activates through the inactive arm.
+                if constraint.is_active() {
+                    constraint.deactivate();
+                }
                 return;
             }
             match &*constraint {
@@ -642,15 +659,23 @@ impl ViewportState {
 /// An inactive constraint whose activation is refused by `may_capture` or by
 /// its own region must not be applied either — otherwise the cursor stays
 /// pinned to an unfocused surface without ever sending `locked`/`confined` to
-/// the client.
+/// the client. An already-active one is no exception: `may_capture` is
+/// re-asked on every motion, because the keyboard moves without the pointer
+/// doing so (a shortcut, a shell-driven focus change), and enforcing a lock
+/// the keyboard has left would pin the cursor over a window nobody is using
+/// until something else happened to re-examine it. Region is the one gate an
+/// active constraint does not re-ask: being outside the region is exactly
+/// the motion confinement exists to snap back.
 fn resolve_constraint_activation(
     is_active: bool,
     may_capture: bool,
     in_region: bool,
 ) -> (bool, bool) {
-    if is_active {
+    if !may_capture {
+        (false, false)
+    } else if is_active {
         (false, true)
-    } else if may_capture && in_region {
+    } else if in_region {
         (true, true)
     } else {
         (false, false)
@@ -817,7 +842,10 @@ mod tests {
         );
         assert_eq!(
             resolve_constraint_activation(true, false, true),
-            (false, true)
+            (false, false),
+            "an active constraint the keyboard has left is not enforced either: \
+             may_capture is re-asked on every motion, or a shortcut moving \
+             focus pins the cursor over a window nobody is using"
         );
         assert_eq!(
             resolve_constraint_activation(true, true, true),

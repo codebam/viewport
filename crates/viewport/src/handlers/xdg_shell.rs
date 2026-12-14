@@ -240,8 +240,22 @@ impl XdgShellHandler for ViewportState {
         // Not discarded: a popup that fails to be tracked is in no manager, so
         // nothing draws it and nothing finds it under the pointer — and the
         // client is told nothing either, so the menu simply never appears.
-        if let Err(e) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+        if let Err(e) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
             tracing::warn!("popup: could not be tracked: {e}");
+        }
+        // A submenu of a layer popup arrives here, not in the layer hook:
+        // only the popup directly on the layer surface goes through
+        // `zwlr_layer_surface.get_popup`. Its parent is the popup above it,
+        // which the layer hook already gave the layer surface's owner (and
+        // registered as a layer popup), so inheriting from that parent is
+        // what gives this one an owner at all. Without it the nested popup
+        // is invisible to every owner-keyed path — its commits are not
+        // recognised as layer commits, its geometry never enters the hit
+        // test, and its fractional scale is the first output's.
+        if let Some(parent) = surface.get_parent_surface() {
+            if crate::layer::inherit_owner(surface.wl_surface(), &parent) {
+                crate::layer::register_popup(&surface);
+            }
         }
     }
 
