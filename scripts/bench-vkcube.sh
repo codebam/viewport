@@ -270,29 +270,31 @@ if includes_viewport && { [ -z "$viewport_bin" ] || [ ! -x "$viewport_bin" ]; };
     exit 1
 fi
 
-# A run without the shell is legitimate — building without the wpe feature is
-# how you take WebKit out of a measurement, and the note on --no-shell above
-# says so. It is not legitimate *here*: placing a client on a chosen monitor
-# goes through the shell, because the shell is what decides which output a
-# window opens on. A binary with no shell in it has nothing to ask, so both
-# clients would open on one screen and the report would name two.
+# Placing a client on a chosen monitor goes through the shell, because the
+# shell is what decides which output a window opens on. A binary with no
+# shell in it has nothing to ask, so both clients would open on one screen
+# and the report would name two.
 #
-# Worth checking rather than trusting, because the picker above takes the
-# newest of result/, target/release/ and target/debug/ — and `cargo test`
-# rebuilds target/debug without the feature, so an afternoon of running tests
-# leaves the newest binary the one that cannot do this. That is the same trap
-# run-drm.sh has a check for, arriving by a different door.
+# Warned about rather than refused: the string being looked for lives in
+# the in-process WPE shell only (`#[cfg(feature = "wpe")] start_shell`), so
+# its absence proves nothing on its own. Packaged builds run the shell
+# out of process (webkitgtk/chromium/cef/servoshell siblings beside the
+# compositor) and are wrapped by makeWrapper scripts in which the string
+# does not appear at all — the real binary is a sibling the wrapper execs.
+# Both place clients perfectly well. A cargo test run, on the other hand,
+# rebuilds target/debug without the feature, and then there may really be
+# no shell to ask: that case is caught for real, and fatally, by place_on,
+# which reads the shell.command reply rather than trusting the request.
 if [ -n "$second" ] && includes_viewport &&
     ! grep -qa "starting the shell at" "$viewport_bin"; then
-    echo "$viewport_bin has no shell in it: built without --features wpe," >&2
-    echo "or overwritten by a cargo test run." >&2
-    echo >&2
+    echo "warning: no in-process WPE shell string in $viewport_bin." >&2
     echo "--second places each client by asking the shell which monitor to" >&2
-    echo "open the next window on. Without a shell there is nothing to ask," >&2
-    echo "and every client lands on the same screen." >&2
-    echo >&2
+    echo "open the next window on. That is fine for a packaged build (shell" >&2
+    echo "out of process, found beside the compositor) but not for a build" >&2
+    echo "with no shell at all, e.g. target/debug overwritten by cargo test." >&2
+    echo "If there is no shell, placement will fail in place_on rather than" >&2
+    echo "quietly measuring one screen twice. A WPE build is:" >&2
     echo "  nix develop .#wpe --command cargo build --release -p viewport --features wpe" >&2
-    exit 1
 fi
 
 # A cargo-built binary dlopens libvulkan, libgbm and libEGL rather than linking
@@ -346,21 +348,34 @@ ticks_of() {
         return 0
     fi
     # utime and stime are the 12th and 13th fields after the command name,
-    # which itself may contain spaces — so cut at the ')' that closes it
-    # rather than counting from the front of the line.
-    local rest=${stat#*') '}
+    # which itself may contain spaces and even ') ' — comm is whatever the
+    # process set, truncated to 15 bytes, and a name like "a) b" parses
+    # fine until the first ') ' inside it is taken for the closer. The
+    # fields after the real closer never contain ') ' (state is one letter,
+    # the rest numbers), so cut at the LAST one.
+    local rest=${stat##*') '}
     # shellcheck disable=SC2086 # deliberate word splitting into positionals
     set -- $rest
     echo $(( ${12:-0} + ${13:-0} ))
 }
 
 # Every descendant of a PID, the PID included.
+#
+# Reads the children file of every thread, not only the main thread's:
+# a child forked by a worker thread is listed under that thread
+# (/proc/<pid>/task/<tid>/children) and nowhere else, so the main
+# thread's file alone silently drops whole subtrees — the web shell's
+# own helpers are exactly the processes that fork off a thread pool.
 tree_of() {
     local pid=$1
     echo "$pid"
-    local kid
-    for kid in $(cat "/proc/$pid/task/$pid/children" 2>/dev/null); do
-        tree_of "$kid"
+    local kid task
+    for task in "/proc/$pid/task/"*; do
+        [ -d "$task" ] || continue
+        # shellcheck disable=SC2046 # pids are numeric; word splitting is the point
+        for kid in $(cat "$task/children" 2>/dev/null); do
+            tree_of "$kid"
+        done
     done
 }
 
@@ -392,6 +407,17 @@ sampler_pid=""
 verify_pid=""
 client_pids=()
 
+# Results of the last one_pass / one_pass_mm, in globals rather than on
+# stdout. They used to be captured with $(one_pass ...), which runs the
+# pass in a subshell: sampler_pid, verify_pid and client_pids were then
+# set in that subshell only, and the EXIT trap in this shell could not
+# see them — an interrupt mid-pass orphaned the sampler loop (appending
+# to .gpu-samples for ever) and the vkcube clients it had started.
+# Returning the numbers in globals keeps every helper PID visible to
+# kill_background_helpers below.
+pass_wall="" pass_comp_ticks=0 pass_tree_ticks=0 pass_gpu_mean=0
+mm_wall_a="" mm_wall_b="" mm_comp_ticks=0 mm_tree_ticks=0 mm_gpu_mean=0
+
 # Stop background helpers that only exist inside a pass. Without this they
 # survive an interrupt/error: the sampler loop appends to .gpu-samples
 # forever and orphans verify_placement output.
@@ -416,7 +442,8 @@ kill_background_helpers() {
 start_time_of() {
     local stat rest
     stat=$(cat "/proc/$1/stat" 2>/dev/null) || { echo 0; return 0; }
-    rest=${stat#*') '}
+    # Last ') ', not first: see ticks_of on a comm containing ') '.
+    rest=${stat##*') '}
     # shellcheck disable=SC2086 # deliberate word splitting into positionals
     set -- $rest
     echo "${20:-0}"
@@ -860,7 +887,8 @@ stop_compositor() {
     # Clear scratch files left by an early EXIT; the final rm at the end of
     # the script handles the normal path.
     [ -n "$outdir" ] && rm -f "$outdir/.gpu-samples" "$outdir/.geometry" \
-        "$outdir/.stamp" "$outdir/.outputs.json" "$outdir/.workspaces.json" 2>/dev/null || true
+        "$outdir/.stamp" "$outdir/.outputs.json" "$outdir/.workspaces.json" \
+        "$outdir/.measure-row" 2>/dev/null || true
     [ -n "$comp_pid" ] || return 0
     if [ "$comp_kind" = viewport ]; then
         python3 - "$runtime/viewport-$comp_display.sock" <<'PY' || true
@@ -894,6 +922,15 @@ PY
     comp_started=0
 }
 trap 'stop_compositor' EXIT
+# EXIT alone is not enough on a terminal: while bash sits in `wait` for a
+# pass's clients, an untrapped SIGINT is deferred until they finish on
+# their own — and the sampler and clients are asynchronous commands, so
+# SIGINT is ignored for them and they would outlive the run that started
+# them. Trapping INT/TERM makes `wait` return at once; exiting then runs
+# the EXIT trap above, whose kill_background_helpers can now see the
+# PIDs because the passes run in this shell (see pass_*).
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # What size the client was actually given to draw at.
 #
@@ -1021,10 +1058,13 @@ PY
 # One pass: N clients, each drawing a fixed number of frames, with the
 # compositor's CPU and the GPU's occupancy read around it.
 #
-# Echoes "wall comp_ticks tree_ticks gpu_mean".
+# Sets pass_wall pass_comp_ticks pass_tree_ticks pass_gpu_mean. Globals,
+# not stdout: see the note where they are declared. Diagnostics still go
+# to stderr, as they always did.
 # --------------------------------------------------------------------------
 one_pass() {
     local mode=$1 n=$2 count=$3
+    pass_wall="" pass_comp_ticks=0 pass_tree_ticks=0 pass_gpu_mean=0
 
     local gpu_file=$outdir/.gpu-samples
     : >"$gpu_file"
@@ -1085,9 +1125,10 @@ one_pass() {
 
     local gpu_mean
     gpu_mean=$(awk '{s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
-    awk -v start="$start" -v end="$end" 'BEGIN { printf "%.6f", end - start }'
-    printf ' %d %d %s\n' \
-        "$(( after_comp - before_comp ))" "$(( after_tree - before_tree ))" "$gpu_mean"
+    pass_wall=$(awk -v start="$start" -v end="$end" 'BEGIN { printf "%.6f", end - start }')
+    pass_comp_ticks=$(( after_comp - before_comp ))
+    pass_tree_ticks=$(( after_tree - before_tree ))
+    pass_gpu_mean=$gpu_mean
 }
 
 # --------------------------------------------------------------------------
@@ -1428,10 +1469,12 @@ PY
 # the other. So each client's own wall time is recorded and each screen gets
 # its own frame rate.
 #
-# Echoes "wall_primary wall_second comp_ticks tree_ticks gpu_mean".
+# Sets mm_wall_a mm_wall_b mm_comp_ticks mm_tree_ticks mm_gpu_mean.
+# Globals, not stdout, for the same reason as one_pass.
 # --------------------------------------------------------------------------
 one_pass_mm() {
     local mode_a=$1 count_a=$2 mode_b=$3 count_b=$4
+    mm_wall_a="" mm_wall_b="" mm_comp_ticks=0 mm_tree_ticks=0 mm_gpu_mean=0
 
     local gpu_file=$outdir/.gpu-samples
     : >"$gpu_file"
@@ -1533,10 +1576,13 @@ one_pass_mm() {
     after_tree=$(tree_ticks "$comp_pid")
     gpu_mean=$(awk '{s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
 
-    awk -v sa="$start_a" -v ea="$end_a" -v sb="$start_b" -v eb="$end_b" \
-        'BEGIN { printf "%.6f %.6f", ea - sa, eb - sb }'
-    printf ' %d %d %s\n' \
-        "$(( after_comp - before_comp ))" "$(( after_tree - before_tree ))" "$gpu_mean"
+    mm_wall_a=$(awk -v sa="$start_a" -v ea="$end_a" -v sb="$start_b" -v eb="$end_b" \
+        'BEGIN { printf "%.6f", ea - sa }')
+    mm_wall_b=$(awk -v sb="$start_b" -v eb="$end_b" \
+        'BEGIN { printf "%.6f", eb - sb }')
+    mm_comp_ticks=$(( after_comp - before_comp ))
+    mm_tree_ticks=$(( after_tree - before_tree ))
+    mm_gpu_mean=$gpu_mean
 }
 
 # --------------------------------------------------------------------------
@@ -1558,15 +1604,15 @@ one_pass_mm() {
 measure() {
     local scenario=$1 mode=$2 n=$3 low=$4 high=$5 run=$6
 
-    local a b
-    a=$(one_pass "$mode" "$n" "$low")
-    b=$(one_pass "$mode" "$n" "$high")
-    # shellcheck disable=SC2086 # four fields, deliberately split
-    set -- $a
-    local wall_a=$1 comp_a=$2 tree_a=$3
-    # shellcheck disable=SC2086
-    set -- $b
-    local wall_b=$1 comp_b=$2 tree_b=$3 gpu=$4
+    # In this shell, not in $(...): one_pass leaves its sampler and
+    # client PIDs in globals for kill_background_helpers (see the note
+    # where pass_* are declared). A failing pass still stops the run,
+    # by errexit on the plain call, exactly as the failing substitution
+    # assignment did.
+    one_pass "$mode" "$n" "$low"
+    local wall_a=$pass_wall comp_a=$pass_comp_ticks tree_a=$pass_tree_ticks
+    one_pass "$mode" "$n" "$high"
+    local wall_b=$pass_wall comp_b=$pass_comp_ticks tree_b=$pass_tree_ticks gpu=$pass_gpu_mean
 
     local rss
     rss=$(peak_rss_kb "$comp_pid")
@@ -1774,14 +1820,19 @@ bench_one() {
         for entry in "${scenarios[@]}"; do
             IFS=: read -r name mode n low high <<<"$entry"
             echo "   run $run  $name" >&2
-            measure "$name" "$mode" "$n" "$(scale_count "$low")" "$(scale_count "$high")" "$run" |
-                tee -a "$results" >&2
+            # Not `measure | tee`: a pipeline component runs in a subshell,
+            # which would put one_pass back in a subshell and strand its
+            # helper PIDs away from the EXIT trap once more. Redirect to a
+            # scratch row in this shell, then tee that.
+            measure "$name" "$mode" "$n" "$(scale_count "$low")" "$(scale_count "$high")" "$run" \
+                >"$outdir/.measure-row"
+            tee -a "$results" <"$outdir/.measure-row" >&2
         done
     done
 
     # The other monitor, if there is one to use.
     if [ -n "$second" ]; then
-        local mode_a mode_b count_b count_a fields wall_a wall_b ticks tree gpu
+        local mode_a mode_b count_b count_a wall_a wall_b ticks tree gpu
         for (( run = 1; run <= runs; run++ )); do
             for entry in "${mm_scenarios[@]}"; do
                 IFS=: read -r name mode_a mode_b count_b <<<"$entry"
@@ -1797,8 +1848,11 @@ bench_one() {
                     count_a=$(( count_b * 3 ))
                 fi
                 echo "   run $run  $name" >&2
-                fields=$(one_pass_mm "$mode_a" "$count_a" "$mode_b" "$count_b")
-                read -r wall_a wall_b ticks tree gpu <<<"$fields"
+                # In this shell, not $(one_pass_mm ...): its sampler,
+                # verifier and client PIDs must reach the EXIT trap.
+                one_pass_mm "$mode_a" "$count_a" "$mode_b" "$count_b"
+                wall_a=$mm_wall_a wall_b=$mm_wall_b
+                ticks=$mm_comp_ticks tree=$mm_tree_ticks gpu=$mm_gpu_mean
                 awk -v comp="$comp_kind" -v scenario="$name" -v run="$run" \
                     -v out_a="$output" -v out_b="$second" \
                     -v wall_a="$wall_a" -v wall_b="$wall_b" \
@@ -1831,7 +1885,8 @@ case "$only" in
     *) bench_one "$only" ;;
 esac
 rm -f "$outdir/.gpu-samples" "$outdir/.geometry" "$outdir/.stamp" \
-    "$outdir/.outputs.json" "$outdir/.workspaces.json" "$outdir"/.vkcube-*.log
+    "$outdir/.outputs.json" "$outdir/.workspaces.json" "$outdir/.measure-row" \
+    "$outdir"/.vkcube-*.log
 
 # --------------------------------------------------------------------------
 # The summary. Median rather than mean: one scheduler hiccup in a five-second

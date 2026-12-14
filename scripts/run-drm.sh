@@ -40,10 +40,34 @@ esac
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# Which binary, decided before any dev shell is entered: the shell to
+# enter depends on it. A build with the in-process WPE shell linked in
+# needs .#wpe's library path; anything else — a plain cargo build, or a
+# packaged (non-WPE/in-process-less) build whose shell runs out of
+# process — needs only .#rust's, and entering .#wpe for it means
+# building four hours of WebKit no cache has, to run a binary that
+# never loads it. VIEWPORT_NIX_SHELL overrides the choice entirely
+# (a shell attribute name, e.g. wpe, rust or default).
+#
+# --features wpe is not the default: the shell needs WebKit, and everything
+# else builds and tests without it.
+binary="$here/target/release/viewport"
+[ -x "$binary" ] || binary="$here/target/debug/viewport"
+if [ ! -x "$binary" ]; then
+    echo "no binary; build one first:" >&2
+    echo "  nix develop .#rust --command cargo build -p viewport" >&2
+    echo "  nix develop .#wpe --command cargo build -p viewport --features wpe" >&2
+    exit 1
+fi
+
 # Re-enter the dev shell once, then come back here with the flag set.
 if [ -z "${VIEWPORT_DEV_SHELL:-}" ]; then
-    echo "entering the dev shell for the library path..." >&2
-    exec nix develop "$here#wpe" --command \
+    dev_shell=${VIEWPORT_NIX_SHELL:-rust}
+    if grep -qa "starting the shell at" "$binary"; then
+        dev_shell=${VIEWPORT_NIX_SHELL:-wpe}
+    fi
+    echo "entering the dev shell ($dev_shell) for the library path..." >&2
+    exec nix develop "$here#$dev_shell" --command \
         env VIEWPORT_DEV_SHELL=1 "${BASH_SOURCE[0]}" "$@"
 fi
 
@@ -55,28 +79,29 @@ if [ "$(id -u)" = 0 ]; then
     exit 1
 fi
 
-# --features wpe is not the default: the shell needs WebKit, and everything
-# else builds and tests without it.
-binary="$here/target/release/viewport"
-[ -x "$binary" ] || binary="$here/target/debug/viewport"
-if [ ! -x "$binary" ]; then
-    echo "no binary; build one first:" >&2
-    echo "  nix develop .#wpe --command cargo build -p viewport --features wpe" >&2
-    exit 1
-fi
-
-# The shell is behind a feature flag, and `cargo test` builds this same path
-# without it — so a test run silently replaces a working binary with one that
-# has no web engine in it. What that looks like is a session that comes up
-# grey where the wallpaper and the bar should be, with nothing on screen to say
-# why.
+# The in-process shell is behind a feature flag, and `cargo test` builds
+# this same path without it — so a test run silently replaces a working
+# binary with one that has no in-process web engine in it. What that looks
+# like is a session that comes up grey where the wallpaper and the bar
+# should be, with nothing on screen to say why.
 #
-# This string exists only in a build that has the shell.
+# Warned about rather than refused: this string exists only in a build
+# with the in-process WPE shell (`#[cfg(feature = "wpe")] start_shell`).
+# A build without it is legitimate — it runs the shell out of process
+# when a sibling shell binary is present, and it is also how you run
+# the compositor with no shell at all, which is a perfectly good thing
+# to be able to do on a TTY. Refusing those outright was wrong; the
+# grey-session trap is still named, loudly, so it is not mistaken for
+# a compositor bug when it does happen by accident.
+#
+# This string exists only in a build that has the in-process shell.
 if ! grep -qa "starting the shell at" "$binary"; then
-    echo "$binary has no shell in it: built without --features wpe," >&2
-    echo "or overwritten by a cargo test run. Build it again:" >&2
+    echo "warning: $binary has no in-process WPE shell in it: built without" >&2
+    echo "--features wpe, or overwritten by a cargo test run. It will run" >&2
+    echo "with an out-of-process shell if one is beside it, and with no" >&2
+    echo "shell at all otherwise — a grey session with no wallpaper/bar" >&2
+    echo "is that, not a compositor failure. A WPE build is:" >&2
     echo "  nix develop .#wpe --command cargo build --release -p viewport --features wpe" >&2
-    exit 1
 fi
 
 # A seat with a VT. Without one libseat has nothing to take devices from, and
