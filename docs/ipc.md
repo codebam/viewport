@@ -100,9 +100,9 @@ of what was asked.
 | `status.update` | `cpu`, `memory`, `load`, `net_rx`, `net_tx`, `disk_free`, `disk_total`, `mounts[]` with `path`, `free` and `total` for the bar's per-mount disk widgets (empty, and omitted, when none asked), `volume`, `muted`, `mic_volume`, `mic_muted`, `brightness`, and optional `osd` (`volume`, `microphone`, or `brightness`) naming a hardware-key change that should receive transient feedback. Unavailable numeric levels are `-1` |
 | `notification.add` | `id`, `app_name`, `icon`, `summary`, `body`, `urgency`, `timeout`, `at` (seconds since the epoch, `0` where it was not stamped), `actions[]` with `key` and `label` |
 | `notification.close` | `id` — the application withdrew it |
-| `notification.history` | `entries[]`, each shaped exactly like a `notification.add` — what has been notified and is still kept, newest first, whenever it changes and in answer to `notification.list`. The record the compositor keeps once the popup has gone; a notification acted on or withdrawn by its sender leaves it, one that merely expired or was dismissed stays. Empty when `notifications.history` is `0` |
+| `notification.history` | `entries[]`, each shaped exactly like a `notification.add` — what has been notified and is still kept, newest first, whenever it changes and in answer to `notification.list` (on the asking connection alone). The record the compositor keeps once the popup has gone; a notification acted on or withdrawn by its sender leaves it, one that merely expired or was dismissed stays. Empty when `notifications.history` is `0` |
 | `tray.update` | `items[]` with `id`, `title`, `status` (`active`, `passive`, `needs-attention`), `icon` (a `data:` URL, or absent), `tooltip`, `is_menu`, `has_menu` — the system tray, whole, whenever any part of it changes |
-| `clipboard.history` | `entries[]` with `id` and `text` — the clipboard history, newest first, whenever it changes and in answer to `clipboard.query`; `text` is a bounded preview (the first 4096 bytes of the entry), since what is pasted is served from the compositor's own copy by `clipboard.paste` |
+| `clipboard.history` | `entries[]` with `id` and `text` — the clipboard history, newest first, whenever it changes and in answer to `clipboard.query` (on the asking connection alone); `text` is a bounded preview (the first 4096 bytes of the entry), since what is pasted is served from the compositor's own copy by `clipboard.paste` |
 | `launcher.list` | `generation` (the number of queries the compositor has answered) and `apps[]` with `id`, `name`, optional `icon` (a `data:` URL, already resolved from the installed themes) and optional `detail` (the entry's keywords, or its main category) — the applications the launcher can start, in answer to `launcher.query`. The scan is the compositor's: the shell is a web page and cannot read `XDG_DATA_DIRS`. The command line itself never crosses the wire; `launcher.launch` names an `id` and carries the list's `generation` back, and the compositor starts what it scanned |
 | `mpris.update` | `player` with `id`, `title`, `artist`, `album`, `status` (`playing`, `paused`, `stopped`), `art`, `can_go_next`, `can_go_previous`, `can_pause`, `can_play` — what is playing, when it changes. Absent `player` means nothing is. Sent only while a media widget is on the bar |
 | `power.update` | `batteries[]` with `percentage`, `state` (`charging`, `discharging`, `full`, `empty`, `unknown`), optional `time_to_empty` / `time_to_full`; `on_battery`; `lid_closed`; optional `profile`; `profiles[]` — charge, lid and power profiles, when they change. Empty `batteries` means nothing to show. Sent whenever the power worker is running (a battery widget, or a lid policy) — the shell's low-battery warnings ride it with no widget drawn |
@@ -170,7 +170,7 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `view.confine_pointer` | `id`, `confine` (required boolean) — the current first-matching rule confines the pointer to this window while it is focused (Hyprland's `confine_pointer` effect): motion is clamped to the window's box without the client asking for a constraint, and a client's own pointer lock still wins. Required for the same reason |
 | `view.anr_resolve` | `id`, `action` (`"wait"` or `"quit"`) — the shell's answer to a not-responding dialog (`view.anr`): `quit` forces the window's client closed with the protocol's unresponsive error, `wait` leaves it be. Either clears the flag |
 | `view.decorations` | `id`, optional `decorate` (boolean or null) — the current first-matching rule asks for server decorations on this window, or, with null or absent, hands the decision back to the global policy (Hyprland's `decorate` effect) |
-| `view.query` | — replays `config`, a `view.added` for every mapped window, and a `view.anr` for every window still flagged as not responding (so a reloaded or restarted shell gets a dialog it did not live through) |
+| `view.query` | — answers the client that asked with `config`, a `view.added` for every mapped window, and a `view.anr` for every window still flagged as not responding (so a reloaded or restarted shell gets a dialog it did not live through) |
 | `shell.focus` | — |
 | `background.focus` | — (toggles the keyboard onto the wallpaper terminal and back) |
 | `shell.overview` | `active` |
@@ -315,7 +315,10 @@ socket is 0600 and owned by the user running the session, but 0600 is an owner
 check rather than an identity one. A client the compositor did not start, and
 whose `/proc/<pid>/exe` is not the compositor binary, is untrusted: it may ask
 the read-only queries (`view.query`, `clipboard.query`, `notification.list`,
-`output.query`, `extensions.query`) and see public events, but `apply` refuses every privileged
+`output.query`, `extensions.query`) and see public events. Each query is
+answered on the connection that asked, never broadcast to the shell or other
+subscribers, and private events stay filtered from an untrusted client even
+when it asks for them. `apply` refuses every privileged
 request —
 `shell.exec`, synthetic input, `config.save`, `quit` and the session messages.
 `shell.command` is a shell verb (focus, workspaces, layout model), not

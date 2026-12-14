@@ -204,6 +204,12 @@ fn reads_only(request: &Request) -> bool {
     // privileged like the rest of the session messages; the shell and the
     // CLI are trusted.
     //
+    // Every one of these is answered to the client that asked
+    // (`ViewportState::answer`); the broadcast paths are for state that
+    // changed, not for questions, so no same-user client can make the
+    // compositor replay the config, the window list or a history to the
+    // shell by asking in a loop.
+    //
     // `OutputQuery` is a read because it answers the asker alone
     // (`answer_output_layout`); the reconcile-and-broadcast path is for a
     // layout that changed, not a question about it. A script the compositor
@@ -484,18 +490,40 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         }
 
         Request::ViewQuery => {
-            state.notify_config();
-            state.notify_extensions_list();
-            state.notify(&viewport_ipc::Event::ScreencastActive {
-                active: !state.casts.is_empty(),
-            });
-            state.notify_views();
+            // Answered to the client that asked, on its own connection: a
+            // read-only query from any same-user script used to broadcast the
+            // config, the extensions list, every window and the replays below
+            // to the shell and every subscriber, at whatever rate the script
+            // chose. See `ViewportState::answer`.
+            let client = state.dispatch_client;
+            let config = state.config_event();
+            state.answer(client, &config);
+            let extensions = Event::ExtensionsList {
+                extensions: state.shell_extensions.clone(),
+            };
+            state.answer(client, &extensions);
+            state.answer(
+                client,
+                &Event::ScreencastActive {
+                    active: !state.casts.is_empty(),
+                },
+            );
+            state.answer_views(client);
             // The page that asked may not be the one the dialogs went to: a
             // reload or a restarted shell process starts with no knowledge of
             // a window that was flagged before it. The flag is the
-            // compositor's, so it replays it with the rest of the state.
-            state.replay_anr();
-            state.ai_usage.replay();
+            // compositor's, so it replays it with the rest of the state —
+            // on the asker's connection alone for a socket client.
+            if client == 0 {
+                state.replay_anr();
+            } else {
+                state.replay_anr_to(client);
+            }
+            // AI usage is private: an untrusted asker is not answered with it,
+            // and a trusted one gets the replay on its own connection.
+            if client == 0 || state.client_is_trusted(client) {
+                state.ai_usage.replay_to(client);
+            }
         }
 
         Request::BackgroundFocus => {
@@ -629,7 +657,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         }
 
         Request::ShellOverview { active } => {
-            state.overview = active;
+            let was_overview = std::mem::replace(&mut state.overview, active);
             if active {
                 // The desk is a grid of miniatures and every click belongs to
                 // the page: a window's pointer capture would keep both, and
@@ -658,15 +686,35 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 state.activate_view(NO_VIEW);
                 return;
             }
-            // Clear every window's scale here rather than waiting for the
-            // shell to send each one a new rect. A window whose rect is
-            // unchanged gets no message, so the shrunken size would stay on
-            // the buffer until the client next painted — and an idle terminal
-            // does not paint.
+            if !was_overview {
+                // A repeat of `active: false` is not an overview exit and
+                // must not touch the layout the desk is showing.
+                return;
+            }
+            // Undo the overview layout for the views it actually laid out.
+            //
+            // The shell re-sends a normal layout for every visible window on
+            // the way out, but a window hidden through the overview
+            // (minimized, another tab, a scratchpad) never received one —
+            // clearing its stored clip, frame or scale would strip the
+            // scrolling-strip clip or floating frame it went in with. Only
+            // views whose last layout came from the overview are reset, and
+            // the reset marks a frame because the scale change is compositor
+            // state no client commits for: an idle desk otherwise keeps the
+            // last thumbnail frame until something unrelated draws.
+            let mut changed = false;
             for view in state.views.views_mut() {
+                if !view.overview_scaled {
+                    continue;
+                }
+                view.overview_scaled = false;
+                changed |= view.scale != 1.0 || view.clip.is_some() || view.frame.is_some();
                 view.scale = 1.0;
                 view.clip = None;
                 view.frame = None;
+            }
+            if changed {
+                state.needs_render = true;
             }
         }
 
@@ -818,13 +866,15 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         Request::OutputConfigure(config) => output::output_configure(state, config),
 
         Request::OutputActive { name } => {
-            // A real head, not just a string: `active_output` is where a new
-            // window opens and which output layer surfaces default to, and a
-            // name nothing answers to leaves `ViewAdded` naming a monitor
-            // that does not exist. `any_output_by_name` rather than
-            // `output_by_name`, because a mirror sink is a real head that is
-            // deliberately absent from the logical `Space`.
-            if state.any_output_by_name(&name).is_none() {
+            // An enabled logical head, not merely any head that exists:
+            // `active_output` is where a new window opens and which output
+            // `OutputInfo::active` names. A mirror sink and a disabled head
+            // are real physical heads deliberately absent from the Space, so
+            // naming one of them here left `output_infos` reporting no active
+            // output at all and `output_for_new_view` falling back to the
+            // first mapped head. `output_by_name` is the mapped Space, which
+            // holds exactly the enabled desktop heads.
+            if state.output_by_name(&name).is_none() {
                 reject(state, "output.active", "no such output");
             } else {
                 state.active_output = Some(name);
@@ -946,7 +996,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 return;
             }
             {
-                use crate::output_management::{layout_extent, layout_extent_ok};
+                use crate::output_management::{layout_extent, layout_extent_ok, layout_rect_ok};
                 const MAX_VIRTUAL_OUTPUTS: usize = 50;
                 let virtuals = state
                     .headless
@@ -966,15 +1016,10 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 // The extent `add` would leave: the headless mode, placed
                 // where `add` places it — to the right of everything already
                 // mapped, at y = 0 — beside every rectangle now in the desk.
-                // (`Headless::mode` is private to `headless.rs`; every
-                // virtual output carries the mode the subsystem advertises,
-                // which is what `add` programmes, read here off a live one.)
-                let mode_size = state
-                    .headless
-                    .as_ref()
-                    .and_then(|headless| headless.outputs.values().next())
-                    .and_then(|output| output.current_mode())
-                    .map(|mode| mode.size);
+                // The mode is the subsystem's own, not whatever an existing
+                // virtual head was later configured to, and it is there even
+                // before the first virtual head exists.
+                let mode_size = state.headless.as_ref().map(|headless| headless.mode().size);
                 if let Some(mode_size) = mode_size {
                     let size = crate::output_management::logical_size(
                         mode_size,
@@ -989,6 +1034,18 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                         .map(|geometry| geometry.loc.x.saturating_add(geometry.size.w))
                         .max()
                         .unwrap_or(0);
+                    // The new head's own rectangle has to be inside the
+                    // accepted layout as well as the desk's extent fitting
+                    // one frame: a head past the coordinate bound would make
+                    // every later pointer and overlay sum overflow.
+                    if !layout_rect_ok(x, 0, size.w, size.h) {
+                        reject(
+                            state,
+                            "output.test_add",
+                            "the virtual output would lie outside the accepted layout",
+                        );
+                        return;
+                    }
                     let rects = state
                         .space
                         .outputs()
@@ -1013,7 +1070,10 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 }
             }
             match crate::headless::add(state) {
-                Some(_) => state.notify_output_layout(),
+                Some(_) => {
+                    state.notify_output_layout();
+                    state.advertise_outputs();
+                }
                 None => reject(
                     state,
                     "output.test_add",
@@ -1024,6 +1084,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         Request::OutputTestRemove { name } => {
             if crate::headless::remove(state, name.as_deref()) {
                 state.notify_output_layout();
+                state.advertise_outputs();
             } else {
                 reject(
                     state,
@@ -1068,7 +1129,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // stylesheet changes, and a history that lived there would be lost by
         // both — see `crate::notification::History`.
         Request::NotificationList => {
-            state.publish_notification_history();
+            state.answer_notification_history(state.dispatch_client);
         }
 
         Request::NotificationForget { id } => {
@@ -1096,7 +1157,7 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // forgetting. Everything the compositor already sees — it brokers
         // every selection on the session — so none of this is a second daemon
         // holding a data-control connection open.
-        Request::ClipboardQuery => state.notify_clipboard(),
+        Request::ClipboardQuery => state.answer_clipboard(state.dispatch_client),
         Request::ClipboardPaste { id } => {
             let Some(_text) = state.clipboard.take(id) else {
                 // Gone: the history was cleared, or the limit dropped, while
@@ -1945,6 +2006,18 @@ mod tests {
             "the extent the new head makes with the desk has to be checked \
              before anything is plugged in"
         );
+        assert!(
+            arm.contains("layout_rect_ok("),
+            "the new head's own rectangle has to be checked against the layout bound"
+        );
+        assert!(
+            arm.contains("headless.mode()"),
+            "the size checked has to be the headless mode add programs, not a live head's mode"
+        );
+        assert!(
+            arm.contains("state.advertise_outputs();"),
+            "a virtual hotplug has to advertise the changed head list to output-management clients"
+        );
         let cap = arm.find("MAX_VIRTUAL_OUTPUTS").expect("the cap");
         let add = arm
             .find("crate::headless::add(state)")
@@ -2026,5 +2099,257 @@ mod tests {
             Some(7),
             "a failed save's sender is still owed its error event"
         );
+    }
+
+    /// A compositor state with the headless subsystem up and no virtual
+    /// outputs of its own yet.
+    fn headless_state() -> (
+        smithay::reexports::calloop::EventLoop<'static, ViewportState>,
+        ViewportState,
+    ) {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        (event_loop, state)
+    }
+
+    fn virtual_outputs(state: &ViewportState) -> usize {
+        state
+            .headless
+            .as_ref()
+            .map(|headless| headless.outputs.len())
+            .unwrap_or(0)
+    }
+
+    /// A virtual output whose rectangle would fall past the layout coordinate
+    /// bound must be refused before `add` creates it, even though the desk's
+    /// overall extent still fits one frame. This is reachable before any
+    /// virtual head exists (the extent check used to be skipped there) and
+    /// after one was placed near the edge.
+    #[test]
+    fn output_test_add_refuses_a_head_past_the_layout_bound() {
+        let (_loop, mut state) = headless_state();
+        let first = crate::headless::add(&mut state).expect("a first virtual head");
+        let output = state.any_output_by_name(&first).expect("the head");
+        state.map_output_at(
+            &output,
+            (crate::output_management::MAX_LAYOUT_COORD - 100, 0),
+        );
+        let before = virtual_outputs(&state);
+
+        apply(&mut state, Request::OutputTestAdd);
+
+        assert_eq!(
+            virtual_outputs(&state),
+            before,
+            "a virtual output past the coordinate bound must be refused"
+        );
+    }
+
+    /// The size `add` will use is the headless subsystem's own mode, even
+    /// after an existing virtual head has been configured to a different
+    /// one. Reading a live head's mode made the extent check decide about
+    /// the wrong rectangle: a resized 14000-wide head was treated as if the
+    /// next head would also be 14000 wide (28000 > one frame) and refused,
+    /// while `add` actually programs the 1920 headless mode (15920, fits).
+    #[test]
+    fn output_test_add_checks_the_headless_mode_not_a_resized_head() {
+        let (_loop, mut state) = headless_state();
+        let first = crate::headless::add(&mut state).expect("a first virtual head");
+        let output = state.any_output_by_name(&first).expect("the head");
+        let resized = smithay::output::Mode {
+            size: (14_000, 1000).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(resized), None, None, None);
+        state.map_output_at(&output, (0, 0));
+
+        apply(&mut state, Request::OutputTestAdd);
+
+        assert_eq!(
+            virtual_outputs(&state),
+            2,
+            "the extent check must use the headless mode add actually programs"
+        );
+    }
+
+    /// Both directions of virtual hotplug have to advertise the new head list
+    /// (`wlr-output-management`) as well as tell the shell the layout; a head
+    /// added or removed behind that protocol's back leaves clients holding
+    /// heads that do not exist.
+    #[test]
+    fn virtual_hotplug_advertises_outputs() {
+        let source = include_str!("apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let add_start = source
+            .find("Request::OutputTestAdd => {")
+            .expect("the OutputTestAdd arm");
+        let remove_start = source
+            .find("Request::OutputTestRemove { name } => {")
+            .expect("the OutputTestRemove arm");
+        let after_remove = source[remove_start..]
+            .find("// The shell drew the notification")
+            .map(|at| remove_start + at)
+            .expect("the end of the OutputTestRemove arm");
+        for (what, arm) in [
+            ("add", &source[add_start..remove_start]),
+            ("remove", &source[remove_start..after_remove]),
+        ] {
+            let arm = strip_line_comments(arm);
+            assert!(
+                arm.contains("state.advertise_outputs();"),
+                "output.test_{what} must advertise the changed output list"
+            );
+        }
+    }
+
+    /// `output.active` names where new windows go and which output reports
+    /// itself active, so it must refuse a physical head that is not an enabled
+    /// logical output: a mirror sink and a disabled head are both absent from
+    /// the Space, and naming either made `output_infos` report no active
+    /// output at all.
+    #[test]
+    fn output_active_only_names_a_mapped_enabled_head() {
+        let (_loop, mut state) = headless_state();
+        let first = crate::headless::add(&mut state).expect("a first virtual head");
+        let sink_name = crate::headless::add(&mut state).expect("a virtual mirror sink");
+        let off_name = crate::headless::add(&mut state).expect("a virtual head to switch off");
+        let sink = state.any_output_by_name(&sink_name).expect("the sink");
+        state
+            .configure_mirror(&sink, Some(&first))
+            .expect("matching virtual heads mirror");
+        let off = state.any_output_by_name(&off_name).expect("the third head");
+        state.set_output_enabled(&off, false);
+
+        apply(
+            &mut state,
+            Request::OutputActive {
+                name: first.clone(),
+            },
+        );
+        assert_eq!(state.active_output.as_deref(), Some(first.as_str()));
+
+        apply(
+            &mut state,
+            Request::OutputActive {
+                name: sink_name.clone(),
+            },
+        );
+        assert_eq!(
+            state.active_output.as_deref(),
+            Some(first.as_str()),
+            "a mirror sink is not an active desktop output"
+        );
+
+        apply(
+            &mut state,
+            Request::OutputActive {
+                name: off_name.clone(),
+            },
+        );
+        assert_eq!(
+            state.active_output.as_deref(),
+            Some(first.as_str()),
+            "a disabled head is not an active desktop output"
+        );
+    }
+
+    /// Exiting the overview must undo only the views the overview actually
+    /// laid out, and must mark a frame for the reset it performed.
+    #[test]
+    fn leaving_the_overview_undoes_only_overview_layouts_and_marks_a_frame() {
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("overview-exit");
+        let (overviewed, _, _, _, _) = h.create_and_map(400, 300, "overview-a");
+        let (hidden, _, _, _, _) = h.create_and_map(400, 300, "overview-b");
+
+        let box_ = viewport_ipc::geometry::PartialBox {
+            x: Some(10),
+            y: Some(20),
+            width: Some(400),
+            height: Some(300),
+        };
+        let clip = viewport_ipc::geometry::PartialBox {
+            x: Some(10),
+            y: Some(20),
+            width: Some(200),
+            height: Some(150),
+        };
+        let clip_box = viewport_ipc::geometry::Box::new(10, 20, 200, 150);
+        let frame = viewport_ipc::geometry::Box::new(10, 20, 400, 300);
+
+        // A window hidden through the overview keeps the ordinary floating
+        // frame and clip it went in with; it never receives an overview
+        // layout.
+        h.state
+            .handle_request(Request::ViewLayout(viewport_ipc::request::ViewLayout {
+                id: hidden,
+                box_,
+                scale: None,
+                clip: Some(clip),
+                frame: Some(frame),
+                floating: true,
+                square: false,
+            }));
+        assert_eq!(h.state.views.get(hidden).unwrap().clip, Some(clip_box));
+
+        h.state
+            .handle_request(Request::ShellOverview { active: true });
+        h.state
+            .handle_request(Request::ViewLayout(viewport_ipc::request::ViewLayout {
+                id: overviewed,
+                box_,
+                scale: Some(0.5),
+                clip: Some(clip),
+                frame: None,
+                floating: false,
+                square: false,
+            }));
+        let view = h.state.views.get(overviewed).unwrap();
+        assert!(view.overview_scaled, "the overview layout was recorded");
+        assert_eq!(view.scale, 0.5);
+        assert_eq!(view.clip, Some(clip_box));
+
+        h.state.needs_render = false;
+        h.state
+            .handle_request(Request::ShellOverview { active: false });
+
+        let a = h.state.views.get(overviewed).unwrap();
+        assert_eq!(a.scale, 1.0, "the thumbnail scale is reset");
+        assert!(a.clip.is_none(), "the thumbnail clip is cleared");
+        assert!(a.frame.is_none());
+        assert!(!a.overview_scaled);
+        assert!(
+            h.state.needs_render,
+            "resetting an overview-scaled view without a client commit has to mark a frame"
+        );
+
+        let b = h.state.views.get(hidden).unwrap();
+        assert_eq!(b.scale, 1.0);
+        assert_eq!(
+            b.clip,
+            Some(clip_box),
+            "a clip from a view the overview never laid out must survive the exit"
+        );
+        assert_eq!(
+            b.frame,
+            Some(frame),
+            "a floating frame from a view the overview never laid out must survive the exit"
+        );
+        assert!(b.floating);
+        assert!(!b.overview_scaled);
+
+        // A repeated `active: false` is not an overview exit: it must not
+        // strip that same state or ask for a frame.
+        h.state.needs_render = false;
+        h.state
+            .handle_request(Request::ShellOverview { active: false });
+        assert!(!h.state.needs_render);
+        assert_eq!(h.state.views.get(hidden).unwrap().frame, Some(frame));
+        assert_eq!(h.state.views.get(hidden).unwrap().clip, Some(clip_box));
     }
 }

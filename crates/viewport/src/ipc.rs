@@ -2049,4 +2049,93 @@ mod tests {
         );
         assert_eq!(configured_trust_exe(None, true), None);
     }
+
+    /// A read-only query answers the client that asked and nobody else.
+    ///
+    /// `view.query`, `clipboard.query` and `notification.list` are all
+    /// permitted to an untrusted same-user client via `reads_only`; answering
+    /// them with `state.notify` let that client broadcast the config, the
+    /// window list and the private histories to the shell and every
+    /// subscriber on every request. The asker's own connection gets the
+    /// public answer; a bystander gets nothing; a private history never
+    /// reaches an untrusted asker or a bystander.
+    #[test]
+    fn a_read_only_query_answers_the_asker_alone() {
+        let mut server = Server::new("query-target");
+        let (asker_id, asker) = server.accepted();
+        let (_bystander_id, bystander) = server.accepted();
+        // An ordinary same-user socket client: no trusted executable.
+        if let Some(client) = server.state.ipc.clients.get_mut(&asker_id) {
+            client.trusted = false;
+            client.exe = None;
+        }
+        assert!(!server.state.client_is_trusted(asker_id));
+        let _ = replies_of(&asker);
+        let _ = replies_of(&bystander);
+
+        (&asker)
+            .write_all(b"{\"type\":\"view.query\"}\n")
+            .expect("the asker writes");
+        for _ in 0..4 {
+            server.pump();
+        }
+        let answered = replies_of(&asker);
+        assert!(
+            answered.iter().any(|message| message["type"] == "config"),
+            "the asker must be answered on its own connection: {answered:?}"
+        );
+        let heard = replies_of(&bystander);
+        assert!(
+            heard.is_empty(),
+            "a read-only query broadcast to a bystander: {heard:?}"
+        );
+
+        // The private histories are filtered for the untrusted asker and are
+        // not broadcast to the bystander either.
+        (&asker)
+            .write_all(b"{\"type\":\"clipboard.query\"}\n{\"type\":\"notification.list\"}\n")
+            .expect("the asker writes private queries");
+        for _ in 0..4 {
+            server.pump();
+        }
+        let private = replies_of(&asker);
+        assert!(
+            private.iter().all(|message| {
+                !matches!(
+                    message["type"].as_str(),
+                    Some("clipboard.history" | "notification.history")
+                )
+            }),
+            "a private history reached an untrusted asker: {private:?}"
+        );
+        let heard = replies_of(&bystander);
+        assert!(
+            heard.is_empty(),
+            "a private history query broadcast to a bystander: {heard:?}"
+        );
+
+        // A trusted connection's query is answered on its own connection and
+        // not broadcast to the trusted bystander.
+        let (_trusted_id, trusted) = server.accepted();
+        assert!(server.state.client_is_trusted(_trusted_id));
+        let _ = replies_of(&trusted);
+        (&trusted)
+            .write_all(b"{\"type\":\"clipboard.query\"}\n")
+            .expect("the trusted client writes");
+        for _ in 0..4 {
+            server.pump();
+        }
+        let answered = replies_of(&trusted);
+        assert!(
+            answered
+                .iter()
+                .any(|message| message["type"] == "clipboard.history"),
+            "a trusted asker gets its history: {answered:?}"
+        );
+        let heard = replies_of(&bystander);
+        assert!(
+            heard.is_empty(),
+            "a trusted query still broadcast to a bystander: {heard:?}"
+        );
+    }
 }

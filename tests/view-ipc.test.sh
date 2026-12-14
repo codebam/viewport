@@ -169,6 +169,29 @@ msg() {
 	"$VIEWPORT" msg --socket "$SOCKET" "$@"
 }
 
+# Run one read-only query and print its whole answer, every event it carries.
+# A query answers on the asking connection alone, so this socket is the only
+# place its reply lands.
+raw_query() {
+	python3 - "$SOCKET" "$1" <<'PY'
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+sock.sendall(('{"type":"%s"}\n' % sys.argv[2]).encode())
+sock.settimeout(0.5)
+chunks = []
+try:
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+except socket.timeout:
+    pass
+sys.stdout.write(b"".join(chunks).decode("utf-8", "replace"))
+PY
+}
+
 # The view id for an app_id, from the one query the shell itself uses.
 view_id_for() {
 	msg -t view.query 2>/dev/null |
@@ -317,9 +340,11 @@ fi
 # Two observables: the foreign-toplevel state (recorded synchronously for
 # both the socket and the protocol), and for fullscreen the
 # `window.fullscreen.set` shell command replayed by the next `view.query`.
+# A query answers on the asking connection alone, so read the raw answer to a
+# file of its own instead of the shared subscriber.
 FETCH() {
 	msg -t view.fullscreen --id "$VID" --fullscreen true >/dev/null 2>&1
-	msg -t view.query >/dev/null 2>&1
+	raw_query view.query >"$WORK/fullscreen-replay.jsonl"
 }
 FETCH
 if wait_for "$WATCH_OUT" "fullscreen=1" 50; then
@@ -328,7 +353,7 @@ else
 	echo "FAIL: a taskbar never saw the socket-driven fullscreen" >&2
 	failures=$((failures + 1))
 fi
-if wait_for "$SUB_OUT" "window.fullscreen.set" 50; then
+if wait_for "$WORK/fullscreen-replay.jsonl" "window.fullscreen.set" 50; then
 	echo "ok: and the next view.query replayed window.fullscreen.set"
 else
 	echo "FAIL: no window.fullscreen.set replay after view.query" >&2

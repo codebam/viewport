@@ -145,25 +145,11 @@ id_of() { echo "$1" | sed -n 's/.*uint32 \([0-9]\{1,\}\).*/\1/p'; }
 
 # What the shell does when the centre opens: ask, and read the answer.
 #
-# The subscription is opened first, because the answer is an event broadcast to
-# whoever is listening rather than a reply on the asking connection — so a
-# subscribe started after the request would miss it. A subscribe does not end
-# on its own, so it is killed by pid once the line has landed.
+# The answer arrives on the asking connection alone, so the CLI that asks is
+# also the one that prints the history.
 history_now() {
-	local out="$workdir/history.json"
-	: >"$out"
-	"$viewport" msg --socket "$socket" --timeout 0 -t subscribe \
-		notification.history >"$out" 2>&1 &
-	local sub=$!
-	sleep 0.3
-	"$viewport" msg --socket "$socket" -t notification.list >/dev/null 2>&1
-	for _ in $(seq 1 50); do
-		[ -s "$out" ] && break
-		sleep 0.1
-	done
-	kill "$sub" 2>/dev/null
-	wait "$sub" 2>/dev/null
-	cat "$out"
+	"$viewport" msg --socket "$socket" -t notification.list 2>/dev/null |
+		grep '"notification.history"' | tail -1
 }
 
 first=$(notify "the first one" "a body")

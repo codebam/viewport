@@ -420,31 +420,52 @@ impl ViewportState {
     ///
     /// Sorted so a page replaying several dialogs gets them in a stable order.
     pub fn replay_anr(&mut self) {
+        self.replay_anr_to(0);
+    }
+
+    /// The same, answered to one asker alone: `view.query` from a socket
+    /// client replayed every flagged dialog to the shell as well, so any
+    /// client allowed a read-only query could make cards reappear on the
+    /// desktop.
+    pub(crate) fn replay_anr_to(&mut self, client: u64) {
         let mut flagged: Vec<u32> = self.anr_flagged.keys().copied().collect();
         flagged.sort_unstable();
         for id in flagged {
             let in_round = self.views.get(id).is_some_and(anr_in_round);
             if in_round {
-                self.notify_anr(id);
+                self.notify_anr_to(client, id);
             } else if anr_ack(&mut self.anr_pending, &mut self.anr_flagged, id) {
                 tracing::debug!("view {id} left the ANR round: leaving it be");
-                self.notify(&Event::ViewAnrResolved { id });
+                self.answer(client, &Event::ViewAnrResolved { id });
             }
         }
+    }
+
+    /// The event one flagged window's dialog is raised with, if it still
+    /// exists.
+    fn anr_event(&self, id: u32) -> Option<Event> {
+        let view = self.views.get(id)?;
+        Some(Event::ViewAnr {
+            id,
+            app_id: view.app_id(),
+            title: view.title(),
+        })
+    }
+
+    /// Tell one listener (or everything, for client zero) a window has
+    /// stopped responding, so it can ask whether to wait or force quit.
+    fn notify_anr_to(&mut self, client: u64, id: u32) {
+        let Some(event) = self.anr_event(id) else {
+            return;
+        };
+        tracing::info!("view {id} is not responding to ping");
+        self.answer(client, &event);
     }
 
     /// Tell the shell a window has stopped responding, so it can ask whether
     /// to wait or force quit.
     fn notify_anr(&mut self, id: u32) {
-        let Some(view) = self.views.get(id) else {
-            return;
-        };
-        tracing::info!("view {id} is not responding to ping");
-        self.notify(&Event::ViewAnr {
-            id,
-            app_id: view.app_id(),
-            title: view.title(),
-        });
+        self.notify_anr_to(0, id);
     }
 }
 

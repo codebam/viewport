@@ -168,16 +168,12 @@ wayland_types() {
 }
 
 # The clipboard history, as the shell would be handed it.
+#
+# A query is answered on the asking connection alone, so the CLI that asks is
+# also the one that prints the answer.
 history_json() {
-	"$viewport" msg --socket "$socket" --timeout 0 -t subscribe clipboard.history \
-		>"$workdir/history.json" 2>&1 &
-	local watcher=$!
-	sleep 0.3
-	"$viewport" msg --socket "$socket" -t clipboard.query >/dev/null 2>&1
-	sleep 0.4
-	kill "$watcher" 2>/dev/null
-	wait "$watcher" 2>/dev/null
-	grep '"clipboard.history"' "$workdir/history.json" | tail -1
+	"$viewport" msg --socket "$socket" -t clipboard.query 2>/dev/null |
+		grep '"clipboard.history"' | tail -1
 }
 
 # Wait for the window named `title` to become a view; empty on failure.

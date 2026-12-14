@@ -157,21 +157,11 @@ done
 
 id_of() { echo "$1" | sed -n 's/.*uint32 \([0-9]\{1,\}\).*/\1/p'; }
 
+# The history, as the shell would be handed it. A query is answered on the
+# asking connection alone, so the CLI that asks is also the one that prints it.
 history_now() {
-	local out="$workdir/history.json"
-	: >"$out"
-	"$viewport" msg --socket "$socket" --timeout 0 -t subscribe \
-		notification.history >"$out" 2>&1 &
-	local sub=$!
-	sleep 0.3
-	"$viewport" msg --socket "$socket" -t notification.list >/dev/null 2>&1
-	for _ in $(seq 1 50); do
-		[ -s "$out" ] && break
-		sleep 0.1
-	done
-	kill "$sub" 2>/dev/null
-	wait "$sub" 2>/dev/null
-	cat "$out"
+	"$viewport" msg --socket "$socket" -t notification.list 2>/dev/null |
+		grep '"notification.history"' | tail -1
 }
 
 # One subscriber for the add/close and radio/power snapshots.

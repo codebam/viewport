@@ -105,8 +105,21 @@ impl ViewportState {
     /// rest: the entries here are the ones `clipboard.paste` names, and the
     /// text behind them never leaves this side until it is pasted.
     pub fn notify_clipboard(&mut self) {
+        let event = self.clipboard_history_event();
+        self.notify(&event);
+    }
+
+    /// Answer one `clipboard.query` asker with the history, on its own
+    /// connection instead of broadcasting it to the shell and every
+    /// subscriber.
+    pub fn answer_clipboard(&mut self, client: u64) {
+        let event = self.clipboard_history_event();
+        self.answer(client, &event);
+    }
+
+    fn clipboard_history_event(&self) -> viewport_ipc::Event {
         let entries = self.clipboard.preview_entries();
-        self.notify(&viewport_ipc::Event::ClipboardHistory { entries });
+        viewport_ipc::Event::ClipboardHistory { entries }
     }
 
     /// Offer the entry the history has just moved to the top, with the

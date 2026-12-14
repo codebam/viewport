@@ -4858,22 +4858,29 @@ impl ViewportState {
     /// new, so `replay` is set and the shell restores them into the slots they
     /// left rather than appending them wherever there is room.
     pub fn notify_views(&mut self) {
-        // Where each window actually is, not where the next one would go.
-        //
-        // This sent `output_for_new_view()` — one answer, the active output,
-        // for every window in the list. That is the right answer to "where
-        // does a new window belong" and no answer at all to "where is this
-        // one": a replay across two monitors told the shell that everything
-        // was on whichever screen happened to be active, so a shell rebuilding
-        // its tree after a reload had every window's output wrong except by
-        // luck.
-        //
-        // A window that is mapped but in no output's region falls back to the
-        // same guess as before. That is a window the space has nowhere to put,
-        // which is the case the old answer was already the only one for.
+        for (event, fullscreen) in self.view_replay_events() {
+            self.notify(&event);
+            if let Some(id) = fullscreen {
+                self.notify_fullscreen(id, true);
+            }
+        }
+    }
+
+    /// The replay `view.query` carries: one `view.added` per mapped window,
+    /// with the id of the one whose fullscreen state also has to be replayed.
+    ///
+    /// Where each window actually is, not where the next one would go. This
+    /// sent `output_for_new_view()` — one answer, the active output, for every
+    /// window in the list — which told a rebuilding shell that everything was
+    /// on whichever screen happened to be active. A window that is mapped but
+    /// in no output's region falls back to that same guess, which is the case
+    /// the old answer was already the only one for.
+    ///
+    /// Shared by [`Self::notify_views`] and [`Self::answer_views`], so the
+    /// broadcast and the answer to one asker carry the same list.
+    fn view_replay_events(&self) -> Vec<(Event, Option<u32>)> {
         let fallback = self.output_for_new_view();
-        let events: Vec<(Event, bool)> = self
-            .views
+        self.views
             .iter()
             .filter(|v| v.mapped)
             .map(|v| {
@@ -4893,36 +4900,42 @@ impl ViewportState {
                         self.views.parent_id_of(v),
                         self.views.ancestor_ids_of(v),
                     )),
-                    v.wants_fullscreen(),
+                    v.wants_fullscreen().then_some(v.id),
                 )
             })
-            .collect();
-        for (event, fullscreen) in events {
-            let id = match &event {
-                Event::ViewAdded(view) => view.id,
-                _ => unreachable!("notify_views only builds view.added events"),
-            };
-            self.notify(&event);
-            if fullscreen {
-                self.notify_fullscreen(id, true);
+            .collect()
+    }
+
+    /// Answer one `view.query` asker with the same replay the broadcast
+    /// sends, on the asker's connection alone.
+    pub(crate) fn answer_views(&mut self, client: u64) {
+        for (event, fullscreen) in self.view_replay_events() {
+            self.answer(client, &event);
+            if let Some(id) = fullscreen {
+                let event = crate::handlers::window_state_command("fullscreen", id, true);
+                self.answer(client, &event);
             }
         }
     }
 
-    pub fn notify_config(&mut self) {
-        // Broadcast the active configuration to the shell.
-        //
-        // logo and tutorial are true there — "the empty desktop explains
-        // itself until told not to". Sending false is not a smaller default,
-        // it sets no-logo and no-tutorial on the document, and on a desktop
-        // with no windows those two are the only things there are to draw. It
-        // leaves the wallpaper and nothing else, which is what three runs of
-        // "the right display is grey" actually were.
-        // The keymap as it actually stands, rather than as anything is
-        // assumed to be. A few chords exist only in one layout and a config
-        // file may add or shadow any of them, so this is the one place that
-        // knows — and the shell showing a list of its own would be describing
-        // a keyboard nobody has.
+    /// The `config` event as it currently stands.
+    ///
+    /// Shared by the broadcast below and by the answer to `view.query`, so a
+    /// query and a config change describe the same thing.
+    ///
+    /// logo and tutorial are true there — "the empty desktop explains
+    /// itself until told not to". Sending false is not a smaller default,
+    /// it sets no-logo and no-tutorial on the document, and on a desktop
+    /// with no windows those two are the only things there are to draw. It
+    /// leaves the wallpaper and nothing else, which is what three runs of
+    /// "the right display is grey" actually were.
+    ///
+    /// The keymap as it actually stands, rather than as anything is
+    /// assumed to be. A few chords exist only in one layout and a config
+    /// file may add or shadow any of them, so this is the one place that
+    /// knows — and the shell showing a list of its own would be describing
+    /// a keyboard nobody has.
+    pub fn config_event(&self) -> Event {
         let mut config = self.config.clone();
         config.binds = self
             .bindings
@@ -4945,7 +4958,11 @@ impl ViewportState {
             enable: Some(self.extensions_policy.enable.clone()),
             disable: Some(self.extensions_policy.disable.clone()),
         });
-        let event = Event::Config(Box::new(config));
+        Event::Config(Box::new(config))
+    }
+
+    pub fn notify_config(&mut self) {
+        let event = self.config_event();
         self.notify(&event);
     }
 

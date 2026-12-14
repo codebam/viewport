@@ -18,6 +18,59 @@ fn set_opt<T>(slot: &mut Option<T>, val: Option<T>, changed: &mut bool) {
     }
 }
 
+/// Validate, resolve and sort a `config.layout_extensions` list.
+///
+/// The same rules the config file enforces, which the socket path used to
+/// skip entirely: a name that is not one, a built-in being replaced, and — the
+/// one that matters — a remote URL, which the file path refuses with "only
+/// local script paths are accepted". Resolved beside the config file so the
+/// `file://` the shell receives is the same encoding both paths produce.
+///
+/// Duplicate names are refused as a whole message rather than sorted beside
+/// each other: the shell was sent duplicates while `saved_layout_extensions`
+/// silently collapsed them into a map, so what ran and what was saved
+/// disagreed.
+fn resolve_layout_extensions(
+    extensions: &[viewport_ipc::event::LayoutExtension],
+    config_path: &std::path::Path,
+) -> Result<Vec<viewport_ipc::event::LayoutExtension>, String> {
+    let mut resolved = Vec::with_capacity(extensions.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for extension in extensions {
+        if !crate::config::layout_extension_name_allowed(&extension.name) {
+            return Err(format!(
+                "invalid layout extension name {:?}",
+                extension.name
+            ));
+        }
+        if crate::config::BUILTIN_LAYOUTS.contains(&extension.name.as_str()) {
+            return Err(format!(
+                "layout extension {:?} cannot replace a built-in layout",
+                extension.name
+            ));
+        }
+        if !seen.insert(extension.name.as_str()) {
+            return Err(format!(
+                "duplicate layout extension name {:?}",
+                extension.name
+            ));
+        }
+        // The resolved URL is what is stored, not the value the message
+        // carried: a bare relative path is not an encoding the shell can load
+        // (a script.src resolves against the page, not the config directory),
+        // and `config.save` would write the raw value into the overlay for
+        // every restart after that to fail the same way.
+        let url = crate::config::layout_extension_path(&extension.url, config_path)
+            .map_err(|e| format!("layout extension {:?}: {e}", extension.name))?;
+        resolved.push(viewport_ipc::event::LayoutExtension {
+            name: extension.name.clone(),
+            url,
+        });
+    }
+    resolved.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(resolved)
+}
+
 pub(super) fn apply_config(
     state: &mut ViewportState,
     request: Request,
@@ -624,62 +677,23 @@ pub(super) fn apply_config(
             if let Some(extensions) = extensions {
                 // The same rules the config file enforces, which the socket
                 // path used to skip entirely: a name that is not one, a
-                // built-in being replaced, and — the one that matters — a
-                // remote URL, which the file path refuses with "only local
-                // script paths are accepted" and this path handed straight
-                // to the shell. The privileged shell would then load a
-                // script from anywhere the message named, `config.save`
-                // would write it into the overlay, and every restart after
-                // that would load it again. Resolved beside the config file
-                // so the file:// the shell receives is the same encoding
-                // both paths produce.
+                // built-in being replaced, a duplicate listed twice, and — the
+                // one that matters — a remote URL, which the file path refuses
+                // with "only local script paths are accepted" and this path
+                // handed straight to the shell. The privileged shell would
+                // then load a script from anywhere the message named,
+                // `config.save` would write it into the overlay, and every
+                // restart after that would load it again. Resolved beside the
+                // config file so the file:// the shell receives is the same
+                // encoding both paths produce.
                 let config_path = state.config_file_path.clone().unwrap_or_default();
-                let mut resolved = Vec::with_capacity(extensions.len());
-                for extension in &extensions {
-                    if !crate::config::layout_extension_name_allowed(&extension.name) {
-                        reject(
-                            state,
-                            "config.layout_extensions",
-                            &format!("invalid layout extension name {:?}", extension.name),
-                        );
+                let extensions = match resolve_layout_extensions(&extensions, &config_path) {
+                    Ok(extensions) => extensions,
+                    Err(message) => {
+                        reject(state, "config.layout_extensions", &message);
                         return Ok(());
                     }
-                    if crate::config::BUILTIN_LAYOUTS.contains(&extension.name.as_str()) {
-                        reject(
-                            state,
-                            "config.layout_extensions",
-                            &format!(
-                                "layout extension {:?} cannot replace a built-in layout",
-                                extension.name
-                            ),
-                        );
-                        return Ok(());
-                    }
-                    // The resolved URL is what is stored, not the value the
-                    // message carried: a bare relative path is not an
-                    // encoding the shell can load (a script.src resolves
-                    // against the page, not the config directory), and
-                    // `config.save` would write the raw value into the
-                    // overlay for every restart after that to fail the same
-                    // way. The file's own load resolves beside the config
-                    // file; this is the same resolution.
-                    match crate::config::layout_extension_path(&extension.url, &config_path) {
-                        Ok(url) => resolved.push(viewport_ipc::event::LayoutExtension {
-                            name: extension.name.clone(),
-                            url,
-                        }),
-                        Err(e) => {
-                            reject(
-                                state,
-                                "config.layout_extensions",
-                                &format!("layout extension {:?}: {e}", extension.name),
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-                let mut extensions = resolved;
-                extensions.sort_by(|a, b| a.name.cmp(&b.name));
+                };
                 // If the layout in use names something no longer registered,
                 // it falls back to tiling — the same answer a reload gives a
                 // typo.
@@ -1410,6 +1424,19 @@ fn head_is_unconfirmed(
     revert.is_some_and(|changes| changes.iter().any(|change| change.name == name))
 }
 
+/// The `bar_widgets` half of a save.
+///
+/// `ConfigBarWidgets { widgets: Some([]) }` clears the list by storing `None`
+/// in `state.config.bar_widgets` — the config event treats absent and empty
+/// alike, as the default bar — but in the overlay `None` means "leave what
+/// `config.json` said". Writing `Some(empty)` is the clear; omitted, a
+/// cleared list came back from the file on the next start.
+fn saved_bar_widgets(
+    widgets: &Option<Vec<viewport_ipc::event::BarWidget>>,
+) -> Option<Vec<viewport_ipc::event::BarWidget>> {
+    Some(widgets.clone().unwrap_or_default())
+}
+
 /// The `layout_extensions` half of a save.
 ///
 /// An empty registry is written down as an empty map rather than left out.
@@ -1550,7 +1577,7 @@ fn config_save(state: &mut ViewportState) {
             .flatten(),
         bar_blur: has(SettingKey::BarBlur).then_some(state.config.bar_blur),
         bar_widgets: has(SettingKey::BarWidgets)
-            .then(|| state.config.bar_widgets.clone())
+            .then(|| saved_bar_widgets(&state.config.bar_widgets))
             .flatten(),
         bar_items: has(SettingKey::BarItems)
             .then(|| state.config.bar_items.clone())
@@ -1823,5 +1850,125 @@ mod tests {
             .get("*")
             .and_then(|c| c.scroll_factor)
             .is_none());
+    }
+
+    /// Clearing `bar_widgets` through the runtime setter stores `None` in
+    /// `state.config` (absent and empty mean the default bar to the shell),
+    /// but the overlay must write an empty list: omitted means leave what
+    /// `config.json` said, so the file's widgets came back on the next start.
+    #[test]
+    fn a_cleared_bar_widget_list_is_saved_as_empty_not_absent() {
+        let cleared = saved_bar_widgets(&None);
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("serialise"),
+            serde_json::json!([]),
+            "a cleared bar_widgets list must be written as [], not omitted"
+        );
+
+        // The round trip the save exists for: the empty list laid over a file
+        // that has widgets clears them.
+        let mut file: crate::config::File = serde_json::from_value(serde_json::json!({
+            "bar_widgets": [{"type": "volume"}],
+        }))
+        .expect("a file with widgets");
+        let overlay = crate::settings::Overlay {
+            bar_widgets: cleared,
+            ..Default::default()
+        };
+        crate::settings::apply(&mut file, &overlay);
+        assert!(
+            file.bar_widgets.is_empty(),
+            "the cleared bar_widgets list did not survive apply"
+        );
+    }
+
+    /// The full path a cleared list takes: `config.bar_widgets` with an
+    /// empty list, then `config.save`, must leave `"bar_widgets": []` in
+    /// `settings.json` so a restart's overlay clears the config file's list.
+    #[test]
+    fn config_save_writes_a_cleared_bar_widget_list() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        let dir = std::env::temp_dir().join(format!(
+            "viewport-bar-widgets-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let config_path = dir.join("config.json");
+        state.config_file_path = Some(config_path.clone());
+
+        apply_config(
+            &mut state,
+            viewport_ipc::Request::ConfigBarWidgets {
+                widgets: Some(serde_json::json!([])),
+            },
+        )
+        .expect("config.bar_widgets is handled");
+        assert!(
+            state.config.bar_widgets.is_none(),
+            "an empty list is stored as absent for the shell's default bar"
+        );
+        apply_config(&mut state, viewport_ipc::Request::ConfigSave)
+            .expect("config.save is handled");
+
+        let saved = std::fs::read_to_string(crate::settings::path(&config_path))
+            .expect("settings.json was written");
+        let value: serde_json::Value = serde_json::from_str(&saved).expect("valid JSON");
+        assert_eq!(
+            value["bar_widgets"],
+            serde_json::json!([]),
+            "a cleared bar_widgets list must be in the overlay: {saved}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `config.layout_extensions` takes a list off the wire; a repeated name
+    /// used to be sorted and sent to the shell twice while
+    /// `saved_layout_extensions` silently collapsed the pair into a map.
+    /// Reject the whole message instead, before any state changes.
+    #[test]
+    fn duplicate_layout_extension_names_are_refused() {
+        let entries = vec![
+            viewport_ipc::event::LayoutExtension {
+                name: "mine".to_owned(),
+                url: "/tmp/mine.js".to_owned(),
+            },
+            viewport_ipc::event::LayoutExtension {
+                name: "mine".to_owned(),
+                url: "/tmp/other.js".to_owned(),
+            },
+        ];
+        let error = resolve_layout_extensions(&entries, std::path::Path::new("/tmp/config.json"))
+            .expect_err("a duplicate layout extension name must be refused");
+        assert!(
+            error.contains("duplicate") && error.contains("mine"),
+            "unexpected duplicate error: {error}"
+        );
+
+        let distinct = vec![
+            viewport_ipc::event::LayoutExtension {
+                name: "zeta".to_owned(),
+                url: "/tmp/zeta.js".to_owned(),
+            },
+            viewport_ipc::event::LayoutExtension {
+                name: "alpha".to_owned(),
+                url: "/tmp/alpha.js".to_owned(),
+            },
+        ];
+        let resolved =
+            resolve_layout_extensions(&distinct, std::path::Path::new("/tmp/config.json"))
+                .expect("distinct names resolve");
+        assert_eq!(
+            resolved
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"],
+            "resolved entries stay sorted by name"
+        );
     }
 }
