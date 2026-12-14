@@ -118,8 +118,25 @@ pub struct FrameGuard {
     /// The newest default context seen for each frame, because
     /// `Runtime.enable` can report contexts before `Page.getFrameTree` has
     /// told us which frame is the main one.
+    ///
+    /// Bounded by [`MAX_CONTEXTS`]; the main frame's own entry is never the
+    /// one evicted.
     contexts: Vec<(String, i64)>,
 }
+
+/// The most per-frame default contexts remembered.
+///
+/// A frame's newest default context is all that is ever looked up, so the list
+/// only has to cover the frames that have announced one; the cap is what keeps
+/// a page that keeps creating iframes from growing it without bound.
+///
+/// The main frame's own entry is never evicted. `set_main_frame` resolves
+/// `main_context` from this list on every `Page.getFrameTree`, and a loaded
+/// document whose main context had been pushed out would accept no page
+/// message — and `DocumentGuard::note` would shut the load gate with it, for a
+/// load event that already fired and will never fire again. Both IPC
+/// directions would be down for the life of the session.
+const MAX_CONTEXTS: usize = 64;
 
 impl FrameGuard {
     /// A guard that knows nothing yet, for a document still coming up.
@@ -196,8 +213,18 @@ impl FrameGuard {
         };
         self.contexts.retain(|(id, _)| id != frame_id);
         self.contexts.push((frame_id.to_owned(), context_id));
-        if self.contexts.len() > 64 {
-            self.contexts.remove(0);
+        if self.contexts.len() > MAX_CONTEXTS {
+            // The oldest entry that is not the main frame's: a subframe flood
+            // may evict itself, never the context the bridge speaks through
+            // (see [`MAX_CONTEXTS`]).
+            let main = self.main_frame.as_deref();
+            if let Some(index) = self
+                .contexts
+                .iter()
+                .position(|(frame, _)| Some(frame.as_str()) != main)
+            {
+                self.contexts.remove(index);
+            }
         }
         if self.main_frame.as_deref() == Some(frame_id) {
             self.main_context = Some(context_id);
@@ -412,6 +439,59 @@ mod tests {
         );
         gate.load_event_fired();
         assert!(gate.ready(), "the new document's own load reopens it");
+    }
+
+    /// A page that keeps creating iframes must not push the main frame's
+    /// default context out of the guard.
+    ///
+    /// `Page.getFrameTree` resolves `main_context` from that list every time
+    /// it answers, so an evicted main entry leaves a loaded document with no
+    /// accepted execution context — and, through `DocumentGuard::note`, shuts
+    /// the load gate for a load event that already fired and will never fire
+    /// again. Both IPC directions would be down for the life of the session.
+    #[test]
+    fn subframe_contexts_do_not_evict_the_main_frames_context() {
+        let mut doc = DocumentGuard::default();
+        let frame_tree = json!({
+            "result": {"frameTree": {"frame": {
+                "id": "main",
+                "url": "file:///shell/index.html",
+            }}},
+        });
+        assert!(doc.note(&frame_tree));
+        assert!(doc.note(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {
+                "id": 1,
+                "auxData": {"isDefault": true, "frameId": "main"},
+            }},
+        })));
+        assert!(doc.load_event_fired());
+        assert!(doc.gate.ready());
+
+        // More subframes than the list is allowed to remember, each with a
+        // newer default context than the one before it.
+        for id in 0..(MAX_CONTEXTS as i64 * 2) {
+            assert!(doc.note(&json!({
+                "method": "Runtime.executionContextCreated",
+                "params": {"context": {
+                    "id": 100 + id,
+                    "auxData": {"isDefault": true, "frameId": format!("sub{id}")},
+                }},
+            })));
+        }
+
+        // The stale-guard re-query that reads the frame tree back in.
+        assert!(doc.note(&frame_tree));
+        assert!(
+            doc.guard.context_allows(Some(1)),
+            "the main frame's context was remembered past the subframe flood"
+        );
+        assert!(
+            doc.gate.ready(),
+            "and the loaded document's gate stays open instead of waiting for a load \
+             event that already fired"
+        );
     }
 
     /// And the initial attach: the frame tree naming a good URL does not
