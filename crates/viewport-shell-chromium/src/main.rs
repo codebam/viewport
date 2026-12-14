@@ -48,20 +48,19 @@
 // and it says what it was for.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::Value;
 
-use viewport_shell_bridge::cdp::{is_reply, CdpSession, CdpSink};
+use viewport_shell_bridge::cdp::{loss_of, CdpSession, CdpSink, Loss};
 use viewport_shell_bridge::{
-    extra_args_env, init_tracing, DocumentGuard, Line, Options, PrivateDir, Sender,
-    DEFAULT_QUEUE_LIMIT,
+    env_flag, extra_args_env, init_tracing, Line, Options, PrivateDir, Sender, DEFAULT_QUEUE_LIMIT,
 };
 
 /// How many times the browser is started again in this process before the
@@ -140,6 +139,10 @@ enum Lost {
     Closed,
     /// Reading it failed.
     Read(String),
+    /// Writing to it failed. The session's own commands go through the same
+    /// pipe, so a refused write is this same loss — the browser is gone, and
+    /// the loop has to restart it rather than exit on the error.
+    Write(String),
 }
 
 impl std::fmt::Display for Lost {
@@ -147,18 +150,28 @@ impl std::fmt::Display for Lost {
         match self {
             Self::Closed => f.write_str("the browser closed the pipe"),
             Self::Read(e) => write!(f, "reading the pipe failed: {e}"),
+            Self::Write(e) => write!(f, "writing to the pipe failed: {e}"),
         }
     }
 }
 
 /// What the main loop is woken by.
 enum Incoming {
-    /// A DevTools message from the browser.
-    Cdp(Value),
+    /// A DevTools message from the browser, tagged with the reader that saw
+    /// it.
+    Cdp(u64, Value),
     /// A line from the compositor, or its socket closing.
     Compositor(Line),
-    /// The browser's half of the DevTools pipe ended.
-    Lost(Lost),
+    /// The browser's half of the DevTools pipe ended, tagged with the reader
+    /// that saw it.
+    ///
+    /// The tag matters: a reader whose browser has already been replaced can
+    /// still be blocked handing its loss over a full channel, and that loss
+    /// arrives *after* the replacement's messages. Without the tag the loop
+    /// would take it for the browser running now — stopping the replacement
+    /// at best, and at worst concluding that this process cannot bring a
+    /// browser back from a loss that belonged to the one it already replaced.
+    Lost(u64, Lost),
 }
 
 /// Hand one compositor line to the main loop, without letting a flood grow
@@ -189,15 +202,19 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
     // that is not reading, so an unbounded channel here grew with a flood
     // until the shell was killed for it.
     let (tx, rx) = mpsc::sync_channel::<Incoming>(DEFAULT_QUEUE_LIMIT);
-    let guard_stale = Arc::new(AtomicBool::new(false));
+    // What the reader had to drop, as the obligations each loss left behind
+    // (`viewport_shell_bridge::cdp::Loss`). One flag for all of them: the
+    // main loop takes the whole set and answers each obligation, and a
+    // message dropped while the loop is busy must not be lost between two
+    // flags that were read separately.
+    let loss = Arc::new(AtomicU8::new(0));
     let devtools_drop_warned = Arc::new(AtomicBool::new(false));
-    let reply_lost = Arc::new(AtomicBool::new(false));
 
     browser.read_into(
+        0,
         tx.clone(),
-        Arc::clone(&guard_stale),
+        Arc::clone(&loss),
         Arc::clone(&devtools_drop_warned),
-        Arc::clone(&reply_lost),
     )?;
     let out = {
         let tx = tx.clone();
@@ -217,9 +234,11 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
         backoff: Backoff::default(),
         restart_pending: false,
         restart_deadline: None,
-        stale: guard_stale,
+        // The browser `read_into` above is attached, and the first restart is
+        // the start after it.
+        generation: 0,
+        loss,
         drop_warned: devtools_drop_warned,
-        reply_lost,
         tx,
         rx,
     }
@@ -271,16 +290,17 @@ struct Shell<'a> {
     ///
     /// [deadline]: Shell::has_to_show_a_page_by
     restart_deadline: Option<Instant>,
-    /// Set by the reader when frame bookkeeping was dropped under load.
-    stale: Arc<AtomicBool>,
+    /// Which browser start the reader is on.
+    ///
+    /// Every message the DevTools reader sends names it, so a report from the
+    /// reader of a browser that has already been replaced is ignored instead
+    /// of being taken for news about the one running now.
+    generation: u64,
+    /// What the reader had to drop, as the set of recovery obligations those
+    /// losses left; see [`Loss`].
+    loss: Arc<AtomicU8>,
     /// Set by the reader the first time a DevTools message was dropped.
     drop_warned: Arc<AtomicBool>,
-    /// Set by the reader when a DevTools *reply* was dropped under load.
-    ///
-    /// An event the queue could not take will come again; a reply will not,
-    /// and one of them installs the bridge. The session decides which reply it
-    /// is still waiting on.
-    reply_lost: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Incoming>,
     rx: mpsc::Receiver<Incoming>,
 }
@@ -297,7 +317,14 @@ impl Shell<'_> {
         // The page target is discovered rather than assumed: the browser is
         // asked to announce its targets, and the attach that follows is what
         // installs the bridge.
-        self.session.start(&mut self.browser)?;
+        //
+        // A browser that will not take its first command is the same pipe
+        // every other write goes through: the loop restarts it rather than
+        // giving up before the loop has run.
+        let started = self.session.start(&mut self.browser);
+        if let Step::Stop = self.settled(started)? {
+            return Ok(());
+        }
         // The first browser is a browser this process started too, and it is
         // owed the same settle window as a restarted one: one that starts and
         // neither attaches nor exits reports nothing at all, and at startup
@@ -310,27 +337,19 @@ impl Shell<'_> {
                 // A restart is in flight: wait for the channel, but not
                 // forever. Nothing reports a browser that is up and silent.
                 Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    // An expired deadline is a deadline that ran out, whether
+                    // or not the channel has messages waiting: `recv_timeout`
+                    // with no time left would hand back a queued event instead
+                    // of timing out, and the recovery the deadline exists for
+                    // would be put off for as long as the desktop kept
+                    // talking — for ever, on a desktop that never stops.
+                    let Some(left) = time_left(deadline, Instant::now()) else {
+                        return Err(self.deadline_exceeded(deadline));
+                    };
                     match self.rx.recv_timeout(left) {
                         Ok(event) => event,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let dropped = self.session.queued_dropped();
-                            let shed = if dropped > 0 {
-                                format!(", after shedding {dropped} queued compositor event(s)")
-                            } else {
-                                String::new()
-                            };
-                            return Err(anyhow!(
-                                "the browser this process started has not shown a page within \
-                                 {:?}{shed} {} and has not exited; the compositor starts a \
-                                 new shell process",
-                                self.has_to_show_a_page_by(deadline),
-                                if self.session.attach_exhausted() {
-                                    "— the browser exhausted its attach attempts"
-                                } else {
-                                    ""
-                                },
-                            ));
+                            return Err(self.deadline_exceeded(deadline));
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
@@ -340,14 +359,16 @@ impl Shell<'_> {
                     Err(_) => return Ok(()),
                 },
             };
-            if self.stale.swap(false, Ordering::AcqRel) {
-                self.session.handle_stale_guard(&mut self.browser)?;
-            }
-            if self.reply_lost.swap(false, Ordering::AcqRel) {
-                self.session.handle_dropped_reply(&mut self.browser)?;
+            if let Step::Stop = self.recover_losses()? {
+                return Ok(());
             }
             match event {
-                Incoming::Lost(cause) => {
+                // The reader of a browser this process has already replaced.
+                // Its pipe ending is not news about the one running now.
+                Incoming::Lost(generation, cause) if generation != self.generation => {
+                    tracing::debug!("ignoring a devtools loss from a replaced browser ({cause})");
+                }
+                Incoming::Lost(_, cause) => {
                     if let Step::Stop = self.lost(cause)? {
                         return Ok(());
                     }
@@ -357,12 +378,23 @@ impl Shell<'_> {
                     return Ok(());
                 }
                 Incoming::Compositor(Line::Event(json)) => {
-                    self.session
-                        .handle_compositor_event(&mut self.browser, json)?;
+                    let handled = self
+                        .session
+                        .handle_compositor_event(&mut self.browser, json);
+                    if let Step::Stop = self.settled(handled)? {
+                        return Ok(());
+                    }
                 }
-                Incoming::Cdp(message) => {
-                    self.session
-                        .handle_cdp(&mut self.browser, &self.out, message)?;
+                // A message from a browser this process has replaced is not
+                // this session's to act on.
+                Incoming::Cdp(generation, _) if generation != self.generation => {}
+                Incoming::Cdp(_, message) => {
+                    let handled = self
+                        .session
+                        .handle_cdp(&mut self.browser, &self.out, message);
+                    if let Step::Stop = self.settled(handled)? {
+                        return Ok(());
+                    }
                 }
             }
             if self.session.is_ready() {
@@ -372,11 +404,7 @@ impl Shell<'_> {
                 self.backoff.reset();
                 self.restart_pending = false;
                 self.restart_deadline = None;
-            } else if self.session.attach_exhausted()
-                && self
-                    .restart_deadline
-                    .is_none_or(|deadline| deadline <= Instant::now())
-            {
+            } else if self.session.attach_exhausted() && self.restart_deadline.is_none() {
                 // The browser refused every attach, or its reply cost the
                 // bridge its install, and nothing will ask again on its
                 // own: the announcements that restart the count may never
@@ -385,11 +413,69 @@ impl Shell<'_> {
                 // way still has its window, and when it lapses the exit
                 // below hands the shell to the compositor for a fresh
                 // process, instead of waiting for ever while the queue
-                // sheds. A deadline already armed (the restart window, the
-                // startup window) is kept, not extended past itself.
+                // sheds.
+                //
+                // Only a deadline that is *absent* is armed: one that has
+                // expired has to stay expired, or every queued message that
+                // woke the loop would push the exit another fifteen seconds
+                // out.
                 self.restart_deadline = Some(Instant::now() + ATTACH_SETTLE);
             }
         }
+    }
+
+    /// Take the set of losses the reader has reported, if any.
+    fn take_loss(&self) -> Option<Loss> {
+        let bits = self.loss.swap(0, Ordering::AcqRel);
+        let loss = Loss::from_bits(bits);
+        (!loss.is_nothing()).then_some(loss)
+    }
+
+    /// Ask the session to recover from what the reader had to drop.
+    fn recover_losses(&mut self) -> Result<Step> {
+        let Some(loss) = self.take_loss() else {
+            return Ok(Step::Continue);
+        };
+        let handled = self.session.handle_loss(&mut self.browser, loss);
+        self.settled(handled)
+    }
+
+    /// Answer a session step that could not be written.
+    ///
+    /// The error a `CdpSink` reports is a write that failed, and only one
+    /// thing answers it — the same restart a read that failed gets. Returning
+    /// it from the loop instead skipped [`Shell::lost`] entirely: the shell
+    /// died with an error and never said what it was for, and the session
+    /// state a restart would have rebuilt was left behind.
+    fn settled(&mut self, result: Result<()>) -> Result<Step> {
+        match result {
+            Ok(()) => Ok(Step::Continue),
+            Err(error) => {
+                tracing::error!("writing to the browser failed ({error:#})");
+                self.lost(Lost::Write(error.to_string()))
+            }
+        }
+    }
+
+    /// The error a browser that has to show a page by `deadline` and has not
+    /// is reported as.
+    fn deadline_exceeded(&self, deadline: Instant) -> anyhow::Error {
+        let dropped = self.session.queued_dropped();
+        let shed = if dropped > 0 {
+            format!(", after shedding {dropped} queued compositor event(s)")
+        } else {
+            String::new()
+        };
+        anyhow!(
+            "the browser this process started has not shown a page within {:?}{shed} {} and has \
+             not exited; the compositor starts a new shell process",
+            self.has_to_show_a_page_by(deadline),
+            if self.session.attach_exhausted() {
+                "— the browser exhausted its attach attempts"
+            } else {
+                ""
+            },
+        )
     }
 
     /// The wait a deadline was armed with, for the exit that names it.
@@ -418,6 +504,12 @@ impl Shell<'_> {
         let page_was_ready = self.session.is_ready();
         tracing::error!("the browser's devtools pipe ended ({cause})");
         self.session.handle_disconnect();
+        // What the reader of *this* browser reported belongs to the document
+        // that went with it. Answered against the browser that comes next it
+        // would ask for a frame tree, or a probe, before anything is
+        // attached — and a reply that was dropped before the loss was about
+        // a reply nothing is waiting on any more.
+        self.loss.store(0, Ordering::Release);
         // The old browser is reaped before a new one is started: its command
         // pipe is the shutdown request, and leaving it open would leave a
         // process holding the profile directory the next one needs.
@@ -483,12 +575,20 @@ impl Shell<'_> {
     /// Its reader on a thread of its own, and the page target enabled from
     /// scratch: `setDiscoverTargets` is what makes a browser announce a page
     /// that already exists, which is the whole of "attach to it again".
+    ///
+    /// The reader gets the next generation, so whatever the reader of the
+    /// browser being replaced is still holding cannot be taken for news about
+    /// this one — including the loss it may be blocked handing over.
     fn start_over(&mut self) -> Result<()> {
+        self.generation = self.generation.wrapping_add(1);
+        // Nothing the previous reader reported survives the browser it
+        // belonged to.
+        self.loss.store(0, Ordering::Release);
         self.browser.read_into(
+            self.generation,
             self.tx.clone(),
-            Arc::clone(&self.stale),
+            Arc::clone(&self.loss),
             Arc::clone(&self.drop_warned),
-            Arc::clone(&self.reply_lost),
         )?;
         self.session.start(&mut self.browser)
     }
@@ -506,8 +606,21 @@ impl Shell<'_> {
             match self.rx.recv_timeout(left) {
                 Ok(event) => match event {
                     Incoming::Compositor(Line::Event(json)) => {
-                        self.session
-                            .handle_compositor_event(&mut self.browser, json)?;
+                        if self
+                            .session
+                            .handle_compositor_event(&mut self.browser, json)
+                            .is_err()
+                        {
+                            // There is no browser to write to until this wait
+                            // is over, so a refused write here is the state
+                            // the wait exists in, not a loss: the events that
+                            // arrived are queued in the session and the next
+                            // browser takes them.
+                            tracing::debug!(
+                                "a compositor event arrived while waiting for the browser; \
+                                 nothing to write it to yet"
+                            );
+                        }
                     }
                     Incoming::Compositor(Line::Closed) => {
                         tracing::info!("the compositor closed the socket; stopping");
@@ -516,7 +629,7 @@ impl Shell<'_> {
                     // Nothing is reading the pipe any more, and anything that
                     // arrived before the loss belongs to the session that is
                     // gone. The reader's own report was the loss.
-                    Incoming::Cdp(_) | Incoming::Lost(_) => {}
+                    Incoming::Cdp(..) | Incoming::Lost(..) => {}
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Wait::Due),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Wait::Stop),
@@ -575,12 +688,16 @@ fn delay_for(attempt: u32) -> Duration {
 /// A pipe and a sender are the whole of its input, which is what makes it
 /// testable without a browser: a test writes a message into a pipe and closes
 /// it, and gets a message and a [`Lost`] back.
+///
+/// Every message it sends names `generation`, the browser start it belongs
+/// to, so the main loop can tell the reader of a browser it has already
+/// replaced from the one running now.
 fn read_devtools(
     read: OwnedFd,
+    generation: u64,
     tx: mpsc::SyncSender<Incoming>,
-    guard_stale: Arc<AtomicBool>,
+    loss: Arc<AtomicU8>,
     drop_warned: Arc<AtomicBool>,
-    reply_lost: Arc<AtomicBool>,
 ) {
     const MAX_CDP_MESSAGE: usize = 64 << 20;
     let mut file = std::fs::File::from(read);
@@ -607,7 +724,8 @@ fn read_devtools(
         }
         if pending.len().saturating_add(slice.len()) > MAX_CDP_MESSAGE {
             pending.clear();
-            if !guard_stale.swap(true, Ordering::AcqRel) {
+            let reported = loss.fetch_or(Loss::FRAME_STATE.bits(), Ordering::AcqRel);
+            if reported & Loss::FRAME_STATE.bits() == 0 {
                 tracing::warn!(
                     "devtools message exceeded {MAX_CDP_MESSAGE} bytes; \
                      discarding until next NUL and waiting for a fresh frame tree"
@@ -628,40 +746,38 @@ fn read_devtools(
             let message: Vec<u8> = pending.drain(..=end).collect();
             let message = &message[..message.len() - 1];
             match serde_json::from_slice::<Value>(message) {
-                Ok(value) => match tx.try_send(Incoming::Cdp(value)) {
+                Ok(value) => match tx.try_send(Incoming::Cdp(generation, value)) {
                     Ok(()) => {}
                     // The main loop is behind. Dropping here is what keeps
                     // this thread draining the browser's pipe, which is what
                     // lets a browser that is blocked writing finish and read
-                    // commands again. Frame bookkeeping is the part that must
-                    // not vanish unnoticed.
+                    // commands again. What may not vanish unnoticed is every
+                    // message only it can move: the frame bookkeeping, the
+                    // load event, the execution context the bridge speaks
+                    // through, and the two target messages that are the way
+                    // into a page session. Losing one of those leaves the
+                    // shell wedged for the life of the session, so the reader
+                    // says which it was and the main loop asks for it again.
                     Err(mpsc::TrySendError::Full(message)) => {
-                        let Incoming::Cdp(value) = message else {
+                        let Incoming::Cdp(_, value) = message else {
                             // Only `Cdp` is sent here; another variant in a
                             // full queue cannot happen and has no policy to
                             // run.
                             return;
                         };
-                        if DocumentGuard::is_guard_critical(&value) {
-                            if !guard_stale.swap(true, Ordering::AcqRel) {
-                                tracing::warn!(
-                                    "the shell's incoming queue is full; a frame update was \
-                                     dropped, waiting for a frame tree"
-                                );
-                            }
-                        } else {
-                            // A reply answers something that was asked for, and
-                            // nothing will ask again on its own: the session
-                            // decides whether it is still waiting on one. A
-                            // lost attach reply is the shell with no page.
-                            if is_reply(&value) {
-                                reply_lost.store(true, Ordering::Release);
-                            }
+                        let dropped = loss_of(&value);
+                        if dropped.is_nothing() {
                             if !drop_warned.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
                                     "the shell's incoming queue is full; dropping a devtools message"
                                 );
                             }
+                        } else {
+                            // The set, not one flag per kind: a message
+                            // dropped here and another dropped a moment later
+                            // are both this session's to answer, and reading
+                            // two flags separately could lose one of them.
+                            loss.fetch_or(dropped.bits(), Ordering::AcqRel);
                         }
                     }
                     // The main loop has stopped; nothing is left to deliver
@@ -674,7 +790,109 @@ fn read_devtools(
     };
     // The browser is gone. The main loop must hear it even if the queue is
     // full, so this one waits for a slot.
-    let _ = tx.send(Incoming::Lost(lost));
+    let _ = tx.send(Incoming::Lost(generation, lost));
+}
+
+/// The descriptor Chromium reads DevTools commands from, fixed by
+/// `--remote-debugging-pipe`.
+const CDP_READ_FD: RawFd = 3;
+
+/// The descriptor Chromium writes DevTools replies and events to, fixed by
+/// `--remote-debugging-pipe`.
+const CDP_WRITE_FD: RawFd = 4;
+
+/// A pipe whose two ends are both close-on-exec.
+///
+/// Two pipes, because the protocol is full duplex and a pipe is not. The
+/// close-on-exec flag is the difference between a browser that is asked to go
+/// by closing the command pipe and one that has to be killed three seconds
+/// later: an inherited copy of the write end keeps the pipe open from the
+/// browser's own side.
+fn pipe_cloexec() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+}
+
+/// Whether `fd` is one of the two descriptors the protocol travels over.
+fn is_devtools_fd(fd: RawFd) -> bool {
+    fd == CDP_READ_FD || fd == CDP_WRITE_FD
+}
+
+/// The descriptor the compositor passed this process as its Wayland
+/// connection, if it named one.
+fn wayland_socket_fd() -> Option<RawFd> {
+    std::env::var("WAYLAND_SOCKET").ok()?.parse().ok()
+}
+
+/// Move a Wayland connection off the descriptors Chromium claims for the
+/// DevTools protocol, and leave it inheritable at its new number.
+///
+/// The compositor hands the connection over as a descriptor number in
+/// `WAYLAND_SOCKET`, so a shell process starts with it on whatever number the
+/// compositor had free — the lowest ones included. The protocol's own fds are
+/// the fixed 3 and 4, and the child-side `dup2` writes over both; a display
+/// connection that was sitting there would be closed under the browser, which
+/// then has no compositor to be the desktop on.
+fn move_wayland_socket(fd: RawFd) -> Result<OwnedFd> {
+    // SAFETY: the descriptor belongs to this process — it is the one the
+    // compositor named — and borrowing it does not take ownership of it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    // At least `CDP_WRITE_FD + 1` rather than "the next free number": a
+    // duplicate at 0..=4 would be a number the child's `dup2` writes over.
+    let moved = rustix::io::fcntl_dupfd_cloexec(borrowed, CDP_WRITE_FD + 1)
+        .context("moving the compositor's wayland socket off the devtools descriptors")?;
+    // Inheritable again: it is handed over by number, and a close-on-exec
+    // duplicate would be gone before libwayland could read the variable.
+    rustix::io::fcntl_setfd(&moved, rustix::io::FdFlags::empty())
+        .context("making the moved wayland socket inheritable")?;
+    Ok(moved)
+}
+
+/// Put the protocol's two ends on the descriptors Chromium expects, in the
+/// child between `fork` and `exec`.
+///
+/// Both ends are moved above the two destinations first. An end that already
+/// sits on 3 or 4 — either can, since the pipes are made from the lowest free
+/// descriptors — would otherwise be overwritten by the other end's `dup2`,
+/// and an end that is already the right number would keep its
+/// close-on-exec flag, because `dup2(fd, fd)` does not change one, and be
+/// gone by the time the browser looked.
+///
+/// Async-signal-safe: `fcntl` and `dup2` only, no allocation and no locks.
+fn enter_devtools_fds(child_read: RawFd, child_write: RawFd) -> std::io::Result<()> {
+    // SAFETY: both descriptors are this process's own pipe ends, still open
+    // at this point, and borrowing them does not take ownership.
+    let read = unsafe { BorrowedFd::borrow_raw(child_read) };
+    let write = unsafe { BorrowedFd::borrow_raw(child_write) };
+    let read = rustix::io::fcntl_dupfd_cloexec(read, CDP_WRITE_FD + 1)?;
+    let write = rustix::io::fcntl_dupfd_cloexec(write, CDP_WRITE_FD + 1)?;
+
+    // Owned only so that `dup2` will take them as a destination. Forgotten
+    // rather than dropped: dropping closes the very descriptors this just set
+    // up, and the exec is next. The duplicates above are close-on-exec, so
+    // `dup2` is what leaves the destinations inheritable, and the duplicates
+    // themselves go with the exec.
+    //
+    // SAFETY: 3 and 4 are the protocol's own descriptors, written here by the
+    // `dup2` calls below and never dropped (`forget`), so nothing else is
+    // closed by owning them for this moment.
+    let mut three = unsafe { OwnedFd::from_raw_fd(CDP_READ_FD) };
+    let mut four = unsafe { OwnedFd::from_raw_fd(CDP_WRITE_FD) };
+    let result =
+        rustix::io::dup2(&read, &mut three).and_then(|()| rustix::io::dup2(&write, &mut four));
+    std::mem::forget(three);
+    std::mem::forget(four);
+    result.map_err(std::io::Error::from)
+}
+
+/// How long is left of `deadline`, or `None` once it has passed.
+///
+/// A passed deadline is not a zero-length wait: `recv_timeout` with no time
+/// left still hands back a message that is already queued, and a recovery
+/// deadline that every queued message postponed is one that never expires on
+/// a desktop that never stops talking.
+fn time_left(deadline: Instant, now: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(now);
+    (!left.is_zero()).then_some(left)
 }
 
 /// The browser process, and the pipe the protocol travels over.
@@ -691,11 +909,17 @@ struct Browser {
 
 impl Browser {
     fn start(options: &Options, profile: &std::path::Path) -> Result<Self> {
-        use rustix::pipe::pipe;
-
-        // Two pipes, because the protocol is full duplex and a pipe is not.
-        let (to_browser_read, to_browser_write) = pipe().context("making the command pipe")?;
-        let (from_browser_read, from_browser_write) = pipe().context("making the event pipe")?;
+        // Both pipes, close-on-exec: neither end may leak into the browser.
+        //
+        // Leaked, the command pipe's *write* end is the worst of the two: the
+        // browser holds a copy of it, so closing ours in `stop()` never
+        // delivers the EOF that asks it to exit — every restart waits out its
+        // three seconds and kills a browser that would have shut down on its
+        // own, and the timeout path can leave two browsers on one profile.
+        let (to_browser_read, to_browser_write) =
+            pipe_cloexec().context("making the command pipe")?;
+        let (from_browser_read, from_browser_write) =
+            pipe_cloexec().context("making the event pipe")?;
 
         let binary = chromium_binary();
         let mut command = Command::new(&binary);
@@ -724,8 +948,9 @@ impl Browser {
         // Set `VIEWPORT_CHROMIUM_GPU_PROCESS=1` to get the separate process
         // back, which is worth trying on a machine where this is not true —
         // and worth knowing about when comparing this backend's numbers
-        // against one whose engine runs its GPU work elsewhere.
-        if std::env::var_os("VIEWPORT_CHROMIUM_GPU_PROCESS").is_none() {
+        // against one whose engine runs its GPU work elsewhere. `=0` means
+        // the switch is off, the same as everywhere else in this environment.
+        if !env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS") {
             command.arg("--in-process-gpu");
         }
         if options.inspector {
@@ -737,36 +962,49 @@ impl Browser {
 
         let child_read = to_browser_read.as_raw_fd();
         let child_write = from_browser_write.as_raw_fd();
-        // SAFETY: `dup2` is async-signal-safe, which is the whole requirement
-        // on a `pre_exec` closure. Nothing here allocates or takes a lock.
-        //
-        // The compositor's own Wayland socket is *not* touched: it arrives on
-        // this process as `WAYLAND_SOCKET` with close-on-exec already cleared,
-        // and is inherited by the browser untouched — which is what makes the
-        // browser the shell rather than an ordinary client.
+        // The compositor hands the shell its Wayland connection *by number*,
+        // and the numbers the browser is given for the protocol are the
+        // fixed 3 and 4. A connection that happens to sit on one of those is
+        // moved above them and the variable rewritten, because the `dup2`
+        // below would otherwise close the browser's only display — the fd is
+        // inherited with close-on-exec already cleared, and nothing else in
+        // this process holds it.
+        let wayland = wayland_socket_fd();
+        let moved_wayland = match wayland {
+            Some(fd) if is_devtools_fd(fd) => {
+                let moved = move_wayland_socket(fd)?;
+                command.env("WAYLAND_SOCKET", moved.as_raw_fd().to_string());
+                // The browser is handed the moved duplicate by number. The
+                // original would only be a second descriptor for the same
+                // connection — a socket nothing closes on the browser's side —
+                // so it is marked close-on-exec for the child too, which at
+                // fork shares this descriptor's flags.
+                //
+                // SAFETY: the descriptor is the one the compositor named, and
+                // borrowing it does not take ownership.
+                rustix::io::fcntl_setfd(
+                    unsafe { BorrowedFd::borrow_raw(fd) },
+                    rustix::io::FdFlags::CLOEXEC,
+                )
+                .context("closing the original wayland socket in the browser")?;
+                Some(moved)
+            }
+            _ => None,
+        };
+        // SAFETY: `enter_devtools_fds` is async-signal-safe — `fcntl` and
+        // `dup2` only — which is the whole requirement on a `pre_exec`
+        // closure. Nothing there allocates or takes a lock.
         unsafe {
             use std::os::unix::process::CommandExt as _;
-            command.pre_exec(move || {
-                use std::os::fd::{BorrowedFd, FromRawFd as _};
-                let read = BorrowedFd::borrow_raw(child_read);
-                let write = BorrowedFd::borrow_raw(child_write);
-                // Owned only so that `dup2` will take them as a destination.
-                // Forgotten rather than dropped: dropping closes the very
-                // descriptors this just set up, and the exec is next.
-                let mut three = OwnedFd::from_raw_fd(3);
-                let mut four = OwnedFd::from_raw_fd(4);
-                let result = rustix::io::dup2(read, &mut three)
-                    .and_then(|()| rustix::io::dup2(write, &mut four));
-                std::mem::forget(three);
-                std::mem::forget(four);
-                result.map_err(std::io::Error::from)?;
-                Ok(())
-            });
+            command.pre_exec(move || enter_devtools_fds(child_read, child_write));
         }
 
         let child = command
             .spawn()
             .with_context(|| format!("starting {binary}"))?;
+        // The child has its own copy of the moved connection now; this one
+        // only had to stay open until the fork.
+        drop(moved_wayland);
         tracing::info!("started {binary} as pid {} on {}", child.id(), options.url);
 
         // The child's ends belong to the child now. Holding them open here
@@ -784,10 +1022,10 @@ impl Browser {
     /// Read the browser's half of the protocol on a thread of its own.
     fn read_into(
         &mut self,
+        generation: u64,
         tx: mpsc::SyncSender<Incoming>,
-        guard_stale: Arc<AtomicBool>,
+        loss: Arc<AtomicU8>,
         drop_warned: Arc<AtomicBool>,
-        reply_lost: Arc<AtomicBool>,
     ) -> Result<()> {
         let read = self
             .read
@@ -795,7 +1033,7 @@ impl Browser {
             .ok_or_else(|| anyhow!("the event pipe is already being read"))?;
         std::thread::Builder::new()
             .name("devtools".into())
-            .spawn(move || read_devtools(read, tx, guard_stale, drop_warned, reply_lost))
+            .spawn(move || read_devtools(read, generation, tx, loss, drop_warned))
             .context("starting the devtools reader")?;
         Ok(())
     }
@@ -875,9 +1113,9 @@ mod tests {
         let reader = std::thread::spawn(move || {
             read_devtools(
                 read,
+                7,
                 tx,
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU8::new(0)),
                 Arc::new(AtomicBool::new(false)),
             )
         });
@@ -887,15 +1125,15 @@ mod tests {
             .expect("writing a message");
         let first = rx.recv().expect("the message");
         assert!(
-            matches!(&first, Incoming::Cdp(value) if value["id"] == 1),
-            "the message came through the pipe intact"
+            matches!(&first, Incoming::Cdp(7, value) if value["id"] == 1),
+            "the message came through the pipe intact, tagged with its reader"
         );
 
         // The browser going away is the end of the reader, and it has to be
         // reported as a loss rather than as a closed channel: the main loop
         // restarts a browser and does nothing at all about a dead channel.
         drop(file);
-        assert!(matches!(rx.recv(), Ok(Incoming::Lost(Lost::Closed))));
+        assert!(matches!(rx.recv(), Ok(Incoming::Lost(7, Lost::Closed))));
         reader.join().expect("the reader");
     }
 
@@ -911,7 +1149,7 @@ mod tests {
     ) -> (
         mpsc::Receiver<Incoming>,
         std::thread::JoinHandle<()>,
-        Arc<AtomicBool>,
+        Arc<AtomicU8>,
         Arc<AtomicBool>,
     ) {
         let (read, write) = rustix::pipe::pipe().expect("a pipe");
@@ -928,20 +1166,19 @@ mod tests {
         file.write_all(&bytes).expect("writing a message");
         drop(file);
 
-        let reply_lost = Arc::new(AtomicBool::new(false));
+        let loss = Arc::new(AtomicU8::new(0));
         let drop_warned = Arc::new(AtomicBool::new(false));
-        let reported = Arc::clone(&reply_lost);
+        let reported = Arc::clone(&loss);
         let warned = Arc::clone(&drop_warned);
-        let reader = std::thread::spawn(move || {
-            read_devtools(read, tx, Arc::new(AtomicBool::new(false)), warned, reported)
-        });
-        (rx, reader, reply_lost, drop_warned)
+        let reader = std::thread::spawn(move || read_devtools(read, 0, tx, reported, warned));
+        (rx, reader, loss, drop_warned)
     }
 
-    /// Wait for a flag the reader sets before it blocks on the full queue.
-    fn set_within(flag: &AtomicBool) -> bool {
+    /// Wait for the reader to report something before it blocks on the full
+    /// queue.
+    fn set_within(reported: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !flag.load(Ordering::Acquire) {
+        while !reported() {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -954,10 +1191,10 @@ mod tests {
     /// installs the bridge is the one that matters: the reader says so.
     #[test]
     fn a_dropped_reply_is_reported_to_the_session() {
-        let (rx, reader, reply_lost, _) =
+        let (rx, reader, loss, _) =
             full_queue_reader(b"{\"id\":2,\"result\":{\"sessionId\":\"S1\"}}");
         assert!(
-            set_within(&reply_lost),
+            set_within(|| loss.load(Ordering::Acquire) & Loss::REPLY.bits() != 0),
             "the dropped reply is what the session has to hear about"
         );
         drop(rx);
@@ -969,12 +1206,200 @@ mod tests {
     /// what says it has been through the message.
     #[test]
     fn a_dropped_event_is_not_reported_as_a_lost_reply() {
-        let (rx, reader, reply_lost, drop_warned) =
+        let (rx, reader, loss, drop_warned) =
             full_queue_reader(b"{\"method\":\"Runtime.consoleAPICalled\"}");
-        assert!(set_within(&drop_warned), "the event was dropped");
-        assert!(!reply_lost.load(Ordering::Acquire));
+        assert!(
+            set_within(|| drop_warned.load(Ordering::Acquire)),
+            "the event was dropped"
+        );
+        assert_eq!(
+            loss.load(Ordering::Acquire),
+            0,
+            "an event the browser will send again leaves no obligation"
+        );
         drop(rx);
         reader.join().expect("the reader");
+    }
+
+    /// The events that only the dropped message could have moved are reported
+    /// as the obligations they leave, not as a generic "a message was lost".
+    ///
+    /// Each of these used to leave the shell wedged for the life of the
+    /// session: a lost load event left the gate shut with nothing to open it,
+    /// a lost execution context left the bridge with no context to accept
+    /// page messages from, and a lost detach or page announcement left no way
+    /// back into a page session.
+    #[test]
+    fn a_dropped_lifecycle_message_is_reported_as_its_obligation() {
+        for (message, loss) in [
+            (br#"{"method":"Page.loadEventFired"}"#.as_slice(), Loss::LOAD_EVENT),
+            (
+                br#"{"method":"Runtime.executionContextCreated","params":{"context":{"id":1}}}"#
+                    .as_slice(),
+                Loss::CONTEXT,
+            ),
+            (
+                br#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}"#
+                    .as_slice(),
+                Loss::DETACH,
+            ),
+            (
+                br#"{"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"T1","type":"page"}}}"#
+                    .as_slice(),
+                Loss::PAGE_ANNOUNCEMENT,
+            ),
+            (
+                br#"{"result":{"frameTree":{"frame":{"id":"main","url":"file:///shell/index.html"}}}}"#
+                    .as_slice(),
+                Loss::FRAME_STATE,
+            ),
+        ] {
+            let (rx, reader, reported, _) = full_queue_reader(message);
+            assert!(
+                set_within(|| reported.load(Ordering::Acquire) & loss.bits() != 0),
+                "{message:?} must report {loss:?}"
+            );
+            drop(rx);
+            reader.join().expect("the reader");
+        }
+    }
+
+    /// A deadline that has passed is over, however much the channel has
+    /// waiting: `recv_timeout` with no time left would hand back a queued
+    /// message, and the recovery deadline would be postponed by every event
+    /// the desktop sent.
+    #[test]
+    fn an_expired_deadline_is_over_and_not_a_zero_length_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            time_left(now + Duration::from_secs(1), now),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(time_left(now, now), None, "a deadline that has arrived");
+        assert_eq!(
+            time_left(now - Duration::from_secs(1), now),
+            None,
+            "a deadline that has passed"
+        );
+    }
+
+    /// The pipes are close-on-exec, and both ends say so: an inherited write
+    /// end is a browser that never sees its command pipe close.
+    #[test]
+    fn the_protocol_pipes_are_close_on_exec() {
+        let (read, write) = pipe_cloexec().expect("a pipe");
+        for fd in [&read, &write] {
+            let flags = rustix::io::fcntl_getfd(fd).expect("the descriptor flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{fd:?}");
+        }
+    }
+
+    /// A Wayland connection the compositor happened to leave on one of the
+    /// protocol's own descriptors is moved above them, and stays inheritable:
+    /// the browser is told its number through the environment.
+    #[test]
+    fn a_moved_wayland_socket_is_above_the_devtools_fds_and_inheritable() {
+        let (read, write) = rustix::pipe::pipe().expect("a pipe");
+        let moved = move_wayland_socket(read.as_raw_fd()).expect("moved");
+        assert!(
+            moved.as_raw_fd() > CDP_WRITE_FD,
+            "the duplicate cannot sit on a descriptor the child's dup2 writes over"
+        );
+        let flags = rustix::io::fcntl_getfd(&moved).expect("the descriptor flags");
+        assert!(
+            !flags.contains(rustix::io::FdFlags::CLOEXEC),
+            "a close-on-exec duplicate would be gone before libwayland read the variable"
+        );
+        assert!(is_devtools_fd(CDP_READ_FD) && is_devtools_fd(CDP_WRITE_FD));
+        assert!(!is_devtools_fd(CDP_WRITE_FD + 1));
+
+        // Same open file description: what one end writes, the other reads.
+        std::fs::File::from(write)
+            .write_all(b"x")
+            .expect("writing the original end");
+        let mut byte = [0u8; 1];
+        std::fs::File::from(moved)
+            .read_exact(&mut byte)
+            .expect("reading the duplicate");
+        assert_eq!(&byte, b"x");
+    }
+
+    /// Put the two pipe ends exactly where a naive `dup2` does the most
+    /// damage: the write end on 3, which `dup2(read, 3)` would overwrite, and
+    /// the read end on 4.
+    fn arrange_worst_case(read: RawFd, write: RawFd) -> std::io::Result<()> {
+        // SAFETY: both are this test process's own pipe ends, still open, and
+        // borrowing them does not take ownership.
+        let (read, write) =
+            unsafe { (BorrowedFd::borrow_raw(read), BorrowedFd::borrow_raw(write)) };
+        let read = rustix::io::fcntl_dupfd_cloexec(read, 10)?;
+        let write = rustix::io::fcntl_dupfd_cloexec(write, 10)?;
+        // SAFETY: as in `enter_devtools_fds`: 3 and 4 are written by the
+        // `dup2` calls below and forgotten rather than closed.
+        let mut three = unsafe { OwnedFd::from_raw_fd(CDP_READ_FD) };
+        let mut four = unsafe { OwnedFd::from_raw_fd(CDP_WRITE_FD) };
+        let result =
+            rustix::io::dup2(&write, &mut three).and_then(|()| rustix::io::dup2(&read, &mut four));
+        std::mem::forget(three);
+        std::mem::forget(four);
+        result.map_err(std::io::Error::from)
+    }
+
+    /// The child's view of the two descriptors, without Chromium: `sh` copies
+    /// fd 3 to fd 4, which is the shape of one round trip of the protocol.
+    ///
+    /// The sources are arranged as the worst case first — the write end on 3
+    /// — because that is the arrangement the unconditional `dup2` broke: it
+    /// overwrote the write end with the read end, and the browser's replies
+    /// had nowhere to go.
+    #[test]
+    fn the_child_gets_the_protocol_on_three_and_four() {
+        let shell = "/bin/sh";
+        if !Path::new(shell).exists() {
+            // Nothing to run the child as; the fd layout itself is covered by
+            // the tests above.
+            return;
+        }
+
+        let (to_browser_read, to_browser_write) = pipe_cloexec().expect("the command pipe");
+        let (from_browser_read, from_browser_write) = pipe_cloexec().expect("the event pipe");
+        let child_read = to_browser_read.as_raw_fd();
+        let child_write = from_browser_write.as_raw_fd();
+
+        let mut command = Command::new(shell);
+        command
+            .arg("-c")
+            .arg(r#"IFS= read -r line <&3 && printf '%s\n' "$line" >&4"#);
+        // SAFETY: both helpers are `fcntl`/`dup2` only, and neither allocates.
+        unsafe {
+            use std::os::unix::process::CommandExt as _;
+            command.pre_exec(move || {
+                arrange_worst_case(child_read, child_write)?;
+                // After the arrangement the read end is 4 and the write end is
+                // 3, which is the pair `enter_devtools_fds` has to put back
+                // the right way round.
+                enter_devtools_fds(CDP_WRITE_FD, CDP_READ_FD)
+            });
+        }
+        let child = command.spawn().expect("starting /bin/sh");
+        // The child's ends belong to the child once it is forked.
+        drop(to_browser_read);
+        drop(from_browser_write);
+
+        let mut commands = std::fs::File::from(to_browser_write);
+        commands
+            .write_all(b"{\"id\":1}\n")
+            .expect("writing a command to fd 3");
+        use std::io::BufRead as _;
+        let mut events = std::io::BufReader::new(std::fs::File::from(from_browser_read));
+        let mut reply = String::new();
+        events
+            .read_line(&mut reply)
+            .expect("reading the reply from fd 4");
+        assert_eq!(reply, "{\"id\":1}\n", "fd 4 is the writable end");
+
+        let mut child = child;
+        let _ = child.wait();
     }
 
     #[test]

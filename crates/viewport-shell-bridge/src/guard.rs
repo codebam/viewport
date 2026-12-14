@@ -356,6 +356,12 @@ impl DocumentGuard {
     /// and re-querying the frame tree. Everything else a page can flood —
     /// binding calls, console output, subframe navigations — is checked
     /// against the guard when delivered, so dropping it cannot grant anything.
+    ///
+    /// This is the *frame state* half of what a transport may not drop
+    /// silently. The lifecycle messages whose loss is just as permanent — the
+    /// load event, an execution context announcement, a page detach or a page
+    /// announcement — are classified by the session that knows what recovery
+    /// each one needs (`cdp::loss_of`), not here.
     pub fn is_guard_critical(message: &Value) -> bool {
         is_frame_tree(message)
             || is_top_frame_navigated(message)

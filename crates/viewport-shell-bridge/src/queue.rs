@@ -63,7 +63,11 @@ impl Default for EventQueue {
 impl EventQueue {
     /// Create a queue holding at most `limit` events, and at most
     /// [`DEFAULT_QUEUE_BYTES`] bytes of them.
-    pub fn new(limit: usize) -> Self {
+    ///
+    /// `const` so a backend can keep one in a `Mutex` static, the way the CEF
+    /// shell's pre-load queue is: its events arrive on a CEF task rather than
+    /// in a process of its own, and there is no struct to own the queue.
+    pub const fn new(limit: usize) -> Self {
         Self::with_limits(limit, DEFAULT_QUEUE_BYTES)
     }
 
@@ -72,7 +76,7 @@ impl EventQueue {
     /// `bytes_limit` of zero means no byte bound, which is only useful for
     /// tests that are about the count: it puts back the unbounded-memory
     /// behaviour this queue deliberately does not ship with.
-    pub fn with_limits(limit: usize, bytes_limit: usize) -> Self {
+    pub const fn with_limits(limit: usize, bytes_limit: usize) -> Self {
         Self {
             items: VecDeque::new(),
             limit,
@@ -84,7 +88,7 @@ impl EventQueue {
 
     /// Create a queue with [`DEFAULT_QUEUE_LIMIT`] and
     /// [`DEFAULT_QUEUE_BYTES`].
-    pub fn with_default_limit() -> Self {
+    pub const fn with_default_limit() -> Self {
         Self::new(DEFAULT_QUEUE_LIMIT)
     }
 
