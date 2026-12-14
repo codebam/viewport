@@ -95,7 +95,23 @@ impl XwmHandler for ViewportState {
     /// XWayland `Error` event is startup-only), so this is the one place the
     /// seat's X-owned offers can be cleared — left standing, they advertise
     /// mime types nobody can answer and swallow pastes into a dead
-    /// connection. The dead window manager and display number go with them:
+    /// connection, EOF for the rest of the session or until something else
+    /// is copied. Both selections the X side could hold are cleared, but
+    /// only where the X side still owns them (`x11_may_retract`): clearing
+    /// a History offer the user picked just before the crash would take
+    /// away a clipboard the bridge's death has nothing to do with. The
+    /// recorded offer for a cleared selection goes too, for the same reason
+    /// `cleared_selection` records `None`: a restarted Xwayland must not be
+    /// told, through `announce_selection_to_xwayland`, about offers whose
+    /// owner is gone — and a History offer still standing keeps its record
+    /// for the same reason. When the clipboard offer is the one cleared,
+    /// its paste mark ends with it (`offer_ended`); a standing History
+    /// offer keeps its mark. There is nobody to announce to here, so unlike
+    /// `retract_clipboard`'s retraction this does not call
+    /// `new_selection(None)` on the dying bridge — clearing the seat and
+    /// the record is the whole withdrawal.
+    ///
+    /// The dead window manager and display number go with them:
     /// `self.xwm` would otherwise keep answering `Some` for calls that can
     /// only fail, and `child_display_env` would keep handing children a
     /// DISPLAY that points at nothing. A restarted Xwayland re-announces
@@ -110,21 +126,26 @@ impl XwmHandler for ViewportState {
         };
 
         let dh = self.display_handle.clone();
-        let holder = crate::clipboard::Holder::of(
-            current_data_device_selection_userdata(&self.seat).as_deref(),
-        );
-        if super::selection::x11_may_retract(holder) {
-            clear_data_device_selection(&dh, &self.seat);
+        {
+            let holder = crate::clipboard::Holder::of(
+                current_data_device_selection_userdata(&self.seat).as_deref(),
+            );
+            if super::selection::x11_may_retract(holder) {
+                clear_data_device_selection(&dh, &self.seat);
+                self.clipboard.offer_ended();
+                self.selection_offers
+                    .record(SelectionTarget::Clipboard, None);
+            }
         }
-        let holder =
-            crate::clipboard::Holder::of(current_primary_selection_userdata(&self.seat).as_deref());
-        if super::selection::x11_may_retract(holder) {
-            clear_primary_selection(&dh, &self.seat);
+        {
+            let holder = crate::clipboard::Holder::of(
+                current_primary_selection_userdata(&self.seat).as_deref(),
+            );
+            if super::selection::x11_may_retract(holder) {
+                clear_primary_selection(&dh, &self.seat);
+                self.selection_offers.record(SelectionTarget::Primary, None);
+            }
         }
-        self.clipboard.offer_ended();
-        self.selection_offers
-            .record(SelectionTarget::Clipboard, None);
-        self.selection_offers.record(SelectionTarget::Primary, None);
         self.xwm = None;
         self.xdisplay = None;
     }
@@ -395,6 +416,9 @@ impl XwmHandler for ViewportState {
     /// side channel, and focus is the only evidence the compositor has that
     /// the user meant this application to have it.
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
             return false;
         };
@@ -411,7 +435,13 @@ impl XwmHandler for ViewportState {
     ///
     /// The clipboard arm asks the seat who holds the selection first, because
     /// only one holder can be served from the seat's own helper — see
-    /// `answer_x11_paste`.
+    /// `answer_x11_paste`. Behind the lock screen nothing is served at all:
+    /// the Wayland paste path refuses the transfer there (`SelectionHandler:
+    /// :send_selection`), and the X side is no exception — the client gets an
+    /// empty clipboard and the session behind the lock screen keeps its own.
+    /// The early return is at the call rather than in the arm, so the primary
+    /// path gets the same refusal. The gate is also in `answer_x11_paste`
+    /// itself, for every caller.
     fn send_selection(
         &mut self,
         _xwm: XwmId,
@@ -421,6 +451,9 @@ impl XwmHandler for ViewportState {
     ) {
         use smithay::wayland::selection::primary_selection::request_primary_client_selection;
 
+        if self.locked {
+            return;
+        }
         // The two return different error types, so each is reported where it
         // happens rather than unified into something less specific.
         match selection {
@@ -466,6 +499,16 @@ impl XwmHandler for ViewportState {
                     );
                     super::selection::x11_claim(holder, &mime_types)
                 };
+                // Behind the lock screen an X claim must not take the
+                // selection — in the `Take` arm it would destroy the live
+                // History offer and install over the password box's own
+                // selection, the exact mirror of the Wayland capture refusing
+                // there. `Keep` still re-asserts below, because that puts the
+                // compositor's own types back on the X selection rather than
+                // taking anything.
+                if !super::selection::x11_claim_gate(self.locked, claim) {
+                    return;
+                }
                 if claim == super::selection::Claim::Keep {
                     // Keeping the offer is not the whole answer: the X server
                     // believes the empty claimant owns CLIPBOARD, and it has
@@ -497,19 +540,6 @@ impl XwmHandler for ViewportState {
                 // told here, with the types this copy offers. The bytes still
                 // travel over the X connection, not through the portal.
                 let mimes = mime_types.clone();
-                // An X11 copy is a copy like any other: read it back through
-                // the X connection into the history, or the picker never
-                // shows what was copied in an X application and `record`'s
-                // dedupe/paste-mark rules never get to see it. While locked
-                // nothing is read (the history gains nothing behind a lock
-                // screen); the mime for the request is chosen from what this
-                // claim offers, and the read runs on the idle, exactly as a
-                // Wayland copy's does.
-                if !self.locked {
-                    if let Some(mime) = crate::clipboard::Clipboard::text_mime(&mime_types) {
-                        self.capture_x11_clipboard(mime);
-                    }
-                }
                 set_data_device_selection(
                     &dh,
                     &self.seat,
@@ -522,6 +552,27 @@ impl XwmHandler for ViewportState {
                 // not go through `SelectionHandler::new_selection`, which is
                 // where a Wayland copy ends the offer.
                 self.clipboard.offer_ended();
+                // An X client's text belongs in the history like a Wayland
+                // client's and a remote session's: read it back through the
+                // X connection, or the picker never shows what was copied in
+                // an X application and `record`'s dedupe/paste-mark rules
+                // never get to see it. Asked for on the next turn of the loop
+                // rather than here (`capture_x11_clipboard` posts its own
+                // idle), for the same reason the Wayland one is: smithay's
+                // compositor-side setter stands outside
+                // `SelectionHandler::new_selection`, so a request made now is
+                // answered by the previous client and the history would come
+                // out one copy behind. Only `Take` reaches here
+                // (`x11_capture` refuses `Keep`), and only unlocked
+                // (`x11_claim_gate` refused above otherwise, and the explicit
+                // `!self.locked` guard keeps the history from gaining anything
+                // behind the lock screen), so the capture is never taken
+                // while locked.
+                if !self.locked {
+                    if let Some(mime) = super::selection::x11_capture(claim, &mimes) {
+                        self.capture_x11_clipboard(mime);
+                    }
+                }
                 crate::screencast::remote::local_selection_changed(mimes);
             }
             SelectionTarget::Primary => {
@@ -582,6 +633,11 @@ impl XwmHandler for ViewportState {
                 );
                 if super::selection::x11_may_retract(holder) {
                     clear_data_device_selection(&dh, &self.seat);
+                    // The recorded offer goes with the selection it described,
+                    // so a restarted Xwayland is not told, through
+                    // `announce_selection_to_xwayland`, about an offer whose
+                    // owner has already given it up.
+                    self.selection_offers.record(selection, None);
                 }
             }
             SelectionTarget::Primary => {
@@ -590,6 +646,7 @@ impl XwmHandler for ViewportState {
                 );
                 if super::selection::x11_may_retract(holder) {
                     clear_primary_selection(&dh, &self.seat);
+                    self.selection_offers.record(selection, None);
                 }
             }
         }
@@ -621,15 +678,32 @@ impl ViewportState {
         let holder = crate::clipboard::Holder::of(
             current_data_device_selection_userdata(&self.seat).as_deref(),
         );
-        if super::selection::x11_paste_from_history(holder) {
-            // A cleared history with the offer still standing is the one case
-            // with nothing to send: the paste is answered with an empty
-            // transfer, as a Wayland paste out of a cleared history is.
-            // Falling through instead would only re-derive the refusal below.
-            if let Some(text) = super::selection::paste_text(&self.clipboard) {
-                crate::clipboard::serve(text, fd);
+        // Behind the lock screen, a transfer that puts the clipboard text in
+        // the X client's hands serves nothing — the Wayland path refuses it
+        // there (`SelectionHandler::send_selection`). The history arm is the
+        // one that reads from memory; refusing here covers it along with the
+        // client-owned path the seat would otherwise finish. `answer_x11_paste`
+        // asks again through `x11_paste_gate`, so this also covers any caller
+        // that reaches it without coming through `send_selection`.
+        match super::selection::x11_paste_gate(self.locked, holder) {
+            super::selection::X11SelectionGate::Refuse => {
+                // Closing the fd is the refusal: Xwayland reads EOF and the
+                // X paste is empty rather than an error, as a Wayland paste
+                // behind the lock screen is.
+                drop(fd);
+                return Ok(());
             }
-            return Ok(());
+            super::selection::X11SelectionGate::ServeHistoryText => {
+                // A cleared history with the offer still standing is the one case
+                // with nothing to send: the paste is answered with an empty
+                // transfer, as a Wayland paste out of a cleared history is.
+                // Falling through instead would only re-derive the refusal below.
+                if let Some(text) = super::selection::paste_text(&self.clipboard) {
+                    crate::clipboard::serve(text, fd);
+                }
+                return Ok(());
+            }
+            super::selection::X11SelectionGate::AnswerFromX => {}
         }
         request_data_device_client_selection(&self.seat, mime_type, fd)
     }

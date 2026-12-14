@@ -146,9 +146,16 @@ impl ViewportState {
     /// Write the selection announcement just made straight to Xwayland.
     ///
     /// `X11Wm::new_selection` only queues a `SetSelectionOwner` request on
-    /// the connection; it otherwise sits there until unrelated X traffic
-    /// flushes it, so an immediate X paste reads empty or stale. Flushing is
-    /// a write, not a wait: it never blocks on a reply, so a wedged Xwayland
+    /// the connection; otherwise it sits in Xwayland's write buffer, which
+    /// its event thread flushes only when an X event wakes it, until
+    /// unrelated X traffic flushes it — so an immediate X paste reads empty
+    /// or stale. For an offer that is an X11 application that cannot see
+    /// the selection yet; after a retraction it is a clipboard still owned
+    /// by a claimant with nothing behind it — measured as the X selection
+    /// naming this end's window 1s after a forget, and gone only once a new
+    /// X window was mapped. Flushing is a write, not a wait: it never
+    /// blocks on a reply (the property read that makes the server answer,
+    /// `get_randr_primary_output`, changes nothing), so a wedged Xwayland
     /// cannot freeze input the way the synchronous randr round-trip this
     /// replaced could (three `reply()`s on the compositor thread).
     pub(crate) fn deliver_xwayland_selection(&mut self) {
@@ -232,9 +239,16 @@ impl ViewportState {
     ///
     /// Lowering it drops the oldest entries and zero empties it, so the offer
     /// is re-checked here for the same reason forgetting one re-checks it.
+    /// The shell is told the new history for the same reason a forget tells
+    /// it: without the message the picker keeps drawing rows for entries that
+    /// are gone, and each of those pastes to nothing. Telling it is also what
+    /// a reload does — the config is applied on every load rather than only at
+    /// the control socket — so writing this whole here is what keeps the two
+    /// paths from disagreeing about what the shell was shown.
     pub fn set_clipboard_limit(&mut self, limit: usize) {
         self.clipboard.set_limit(limit);
         self.retract_clipboard();
+        self.notify_clipboard();
     }
 
     /// The largest list the launcher answers with.

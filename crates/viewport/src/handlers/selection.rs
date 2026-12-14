@@ -103,6 +103,57 @@ pub(crate) fn x11_paste_from_history(holder: Holder) -> bool {
     holder == Holder::History
 }
 
+/// An X claim on the clipboard, guarded on the ways the Wayland one is.
+///
+/// Three paths do the same work here and only the Wayland ones were guarded:
+/// serving a paste and claiming the selection both have to stop behind the
+/// lock screen, and claiming includes the empty-claim arm — replacing the
+/// compositor's own offer while locked destroys a live History offer for an
+/// empty X claim. `locked` is one bool: the session's, not the claim's. The
+/// answer paths are separate because a refusal to *serve* is not a refusal to
+/// *install*: `AnswerFromX` serves nothing, `ServeHistoryText` serves memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X11SelectionGate {
+    ServeHistoryText,
+    AnswerFromX,
+    Refuse,
+}
+
+/// Whether an X paste is answered under the lock screen's rules.
+pub(crate) fn x11_paste_gate(locked: bool, holder: Holder) -> X11SelectionGate {
+    if locked {
+        return X11SelectionGate::Refuse;
+    }
+    if x11_paste_from_history(holder) {
+        X11SelectionGate::ServeHistoryText
+    } else {
+        X11SelectionGate::AnswerFromX
+    }
+}
+
+/// Whether an X claim may install at all while locked: `Claim::Keep` (the
+/// empty claimant with the history standing) re-asserts the compositor's own
+/// offer back over the X side, so it may proceed; `Claim::Take` replaces the
+/// selection, so it must not — in particular it must not destroy a live
+/// History offer. The capture below is never taken while locked.
+pub(crate) fn x11_claim_gate(locked: bool, claim: Claim) -> bool {
+    !locked || claim == Claim::Keep
+}
+
+/// Whether an X copy is read back into the history.
+///
+/// The claim that decides it is [`x11_claim`]'s: [`Claim::Keep`] is an X client
+/// offering nothing, with the history standing — there is nothing to read, and
+/// the locked session's only untaken arm. `Take` with a text mime is a real
+/// copy. The mime is [`Clipboard::text_mime`]'s preference order, so an X
+/// `UTF8_STRING`/`STRING` is asked for in the spelling the X side offered.
+pub(crate) fn x11_capture(claim: Claim, mimes: &[String]) -> Option<String> {
+    match claim {
+        Claim::Keep => None,
+        Claim::Take => Clipboard::text_mime(mimes),
+    }
+}
+
 /// The text a paste out of the compositor's own selection is served.
 ///
 /// The rule itself is `Clipboard::paste_text`, because turning the history off
@@ -222,9 +273,15 @@ impl SelectionHandler for ViewportState {
                 tracing::warn!("could not hand the selection to Xwayland: {e}");
             }
         }
-        // The announcement above is only buffered until the X connection is
-        // flushed; deliver it now (see `deliver_xwayland_selection`), or an
-        // immediate X paste reads empty until unrelated X traffic happens.
+        // And flush it: the announcement above is only buffered until the X
+        // connection is flushed; deliver it now (see
+        // `deliver_xwayland_selection`), or an immediate X paste reads empty
+        // until unrelated X traffic happens. The announcement sits in
+        // Xwayland's write buffer until an X event wakes its thread, so
+        // without this round-trip an X11 application pasting right after a
+        // Wayland copy reads nothing until something unrelated happens on
+        // the X side. The flush was owed only by the history offer/retract
+        // paths; every selection is owed it now.
         self.deliver_xwayland_selection();
 
         if ty != SelectionTarget::Clipboard {

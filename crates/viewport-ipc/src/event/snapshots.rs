@@ -120,7 +120,7 @@ pub struct TrayItem {
 }
 
 /// One thing that was copied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardEntry {
     /// What `clipboard.paste` names. Never reused within a session, so a
     /// picker's answer cannot land on an entry that has moved since it was
@@ -137,6 +137,20 @@ pub struct ClipboardEntry {
     /// reader's own cap, on a control socket that drops a client 1 MiB behind
     /// it for five seconds.
     pub text: String,
+}
+
+/// Written by hand rather than derived so the text is never what a log line
+/// prints. `Event`'s `Debug` redacts the `clipboard.history` payload, but it
+/// cannot reach an entry logged on its own — and the entry's text is the whole
+/// of what could be leaked. The id is not a secret, and it is also what a
+/// `clipboard.paste` names, so it stays.
+impl std::fmt::Debug for ClipboardEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardEntry")
+            .field("id", &self.id)
+            .field("text", &"<secret>")
+            .finish()
+    }
 }
 
 /// One application the launcher can start.

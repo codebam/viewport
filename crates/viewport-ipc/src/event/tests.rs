@@ -2170,3 +2170,20 @@ fn debug_redacts_what_is_private_over_the_wire() {
         "{auth}"
     );
 }
+
+/// An entry logged on its own redacts its text too. `Event`'s `Debug` covers
+/// the `clipboard.history` payload, but nothing stops a future debug site from
+/// printing these — and the derived `Debug` printed every field.
+#[test]
+fn a_clipboard_entry_s_debug_redacts_its_text() {
+    let entry = ClipboardEntry {
+        id: 41,
+        text: "correct horse battery staple".into(),
+    };
+    let printed = format!("{entry:?}");
+    assert!(!printed.contains("correct horse"), "{printed}");
+    assert!(
+        printed.contains("<secret>") && printed.contains("41"),
+        "{printed}"
+    );
+}
