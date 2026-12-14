@@ -83,8 +83,13 @@ for backend in "${backends[@]}"; do
     # Loud, because this is where a first run spends its first few minutes and
     # a silent terminal is indistinguishable from a hung one.
     echo "building .#$backend (nothing is on screen until every build is done)..." >&2
-    path=$(nix build "$here#$backend" --no-link --print-out-paths --print-build-logs 2>&1 \
-        | tee /dev/stderr | tail -1)
+    # Only stdout is captured, and stdout carries nothing but the out paths:
+    # --print-build-logs and every warning go to stderr, which command
+    # substitution leaves on the terminal. Merging 2>&1 into the pipe (the
+    # old `| tee /dev/stderr | tail -1`) let a trailing warning or log line
+    # be taken for the store path.
+    path=$(nix build "$here#$backend" --no-link --print-out-paths --print-build-logs \
+        | tail -1)
     binary[$backend]=$path/bin/viewport
     [ -x "${binary[$backend]}" ] || {
         echo "no viewport binary in $path" >&2
