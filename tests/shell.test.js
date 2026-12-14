@@ -243,7 +243,11 @@ function buildDesktop() {
   barRight.className = 'bar-right';
   for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
     'disk', 'net']) {
-    const child = new El('div');
+    /* The shipped dnd toggle is a `<button>` in index.html — the one bar
+       module that is — and `wireDndToggle` keys its keyboard handling off
+       that, so the stub has to build the same tag or the test would wire a
+       keydown handler onto a div the real page never shows. */
+    const child = new El(c === 'dnd' ? 'button' : 'div');
     child.className = `${c} module`;
     barRight.append(child);
   }
@@ -3399,10 +3403,36 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'notifications', args: [] });
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   check('turning manual DND off does not replay an old popup', strip().children.length === 0);
+
+  /* A restore is refused outright over windows already open — the layout
+     part of it, anyway. The DND adoption goes through the same door: it is
+     part of the layout being restored, so a refused restore must not flip
+     it either. The accepted half needs an empty `views` to get past the
+     refusal, and the session-mode cases' own shape — clear the map,
+     restore, put the windows back — is the one that keeps the live trees:
+     a restore into an empty session rebuilds the workspaces from the
+     file, and this test restores a file with no windows in it, so the
+     real windows' records are put back over the rebuilt (empty) trees
+     and the trees swapped back in after. */
+  const openViews = [...globalThis.__shell.views.entries()];
+  const openTrees = [...globalThis.__shell.workspaces.entries()];
+  const focusedBefore = globalThis.__shell.focusedIdForTest;
+  globalThis.__shell.views.clear();
+  const beforeRestore = sent.length;
   globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
   check('manual DND survives a shell reload',
     globalThis.__shell.notificationDndForTest === true);
+  check('and adopting it at restore sends no setter back',
+    !sent.slice(beforeRestore).some((m) => m.type === 'config.notifications'));
+  for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
+  for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
+  if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  const beforeRefused = sent.length;
+  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
+  check('a restore refused over open windows does not flip DND either',
+    globalThis.__shell.notificationDndForTest === false
+    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -3563,14 +3593,85 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   /* Absent is a compositor that does not know the key — an older one, or a
      config file that never set it — and it must leave the session's answer
      alone rather than silently turning the switch off. */
+  const openViews2 = [...globalThis.__shell.views.entries()];
+  const openTrees2 = [...globalThis.__shell.workspaces.entries()];
+  const focusedBefore2 = globalThis.__shell.focusedIdForTest;
+  globalThis.__shell.views.clear();
   globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
     notification_dnd: true }));
+  for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
+  for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
+  if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   check('a config without the key leaves the session\'s choice standing',
     globalThis.__shell.notificationDndForTest === true);
   emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
   check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
+
+  /* The `bar_items` override builds the toggle as a span and `updateDndToggle`
+     gives it `role="button"` and `tabindex="0"`, so a reader announces a button
+     and the keyboard can land on it — but a span has no native activation, so
+     without a key handler Enter and Space would do nothing while the shipped
+     `<button>` toggles. The span must answer the keys the way the button does. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_items: ['dnd', 'clock'] });
+  const spanToggle = () => out().modules.dnd;
+  check('a bar_items override draws the toggle as a span named a button',
+    spanToggle() !== undefined
+    && spanToggle().tagName === 'span'
+    && spanToggle().attrs.role === 'button'
+    && spanToggle().attrs.tabindex === '0');
+  const keyOn = (el, key, extra = {}) => {
+    let prevented = false;
+    (el.listeners.keydown ?? []).forEach((fn) =>
+      fn({ key, preventDefault: () => { prevented = true; },
+        stopPropagation() {}, ...extra }));
+    return prevented;
+  };
+  keyOn(spanToggle(), 'Enter');
+  check('Enter on the override span toggles DND on',
+    globalThis.__shell.notificationDndForTest === true);
+  keyOn(spanToggle(), ' ');
+  check('and Space on it toggles DND back off',
+    globalThis.__shell.notificationDndForTest === false);
+  keyOn(spanToggle(), 'x');
+  check('an unrelated key on the override span does nothing',
+    globalThis.__shell.notificationDndForTest === false);
+  keyOn(spanToggle(), 'Enter', { repeat: true });
+  check('and a held Enter (auto-repeat) does not toggle again',
+    globalThis.__shell.notificationDndForTest === false);
+
+  /* An element wired as the toggle can be standing for another module by
+     the next click: the override keeps its elements by position, so moving
+     `dnd` off this one and putting `net` (or `clock`) on it reuses the same
+     node — and `wireDndToggle`'s bound-once guard means the toggle handler
+     is still on it. Without the module gate, every click on the reused
+     element would toggle DND beside opening the network picker. */
+  const reused = spanToggle();
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    bar_items: ['net', 'clock'] });
+  check('the reused element now stands for the network module',
+    out().modules.net === reused && reused._module === 'net');
+  const beforeReuse = sent.length;
+  reused.click();
+  check('clicking the reused element does not toggle DND',
+    globalThis.__shell.notificationDndForTest === false);
+  check('and it still opens the picker it now stands for',
+    globalThis.__shell.networkEl.hidden === false
+    && sent.slice(beforeReuse).some((m) => m.type === 'network.scan'));
+  keyOn(reused, 'Enter');
+  check('and Enter on the reused element does not toggle DND either',
+    globalThis.__shell.notificationDndForTest === false);
+  emit({ type: 'shell.command', command: 'network', args: [] });
+
+  /* Back to the shipped markup: its toggle is a real `<button>`, whose
+     activation the engine supplies, so it must not also carry a keydown
+     toggle — the keydown would toggle on the press and the engine's click
+     on the release, landing back where it started. */
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('the shipped toggle carries no keydown toggle of its own',
+    (toggle().listeners.keydown ?? []).length === 0);
 }
 
 /* The disk module draws the root filesystem's free space from `disk_free`. A
@@ -9370,6 +9471,25 @@ if (mode === 'scrolling') {
     power(3, 'discharging', 120);
     check('further ticks below 5% stay quiet', cards().length === 2);
 
+    /* Recovering past one threshold takes only that threshold's toast: at
+       10% the 5% card leaves and the 15% card — still truthfully low — stays
+       on screen with its own percentage. */
+    power(10, 'discharging', 1500);
+    check('recovering past 5% alone drops only the critical toast',
+      cards().length === 1);
+    check('and the low toast is the one left standing',
+      text().some((t) => t.includes('15%')) && !text().some((t) => t.includes('3%')));
+
+    /* Recovering above a threshold takes its toast away: charging back past
+       16% leaves neither the 15% nor the 5% card, and no stale percentage
+       anywhere in the strip. It was timeout 0, so nothing else would ever
+       have taken it off, and its slot in the popup cap was spent for good. */
+    power(16, 'charging');
+    check('recovering above both thresholds dismisses both toasts',
+      cards().length === 0);
+    check('and no stale charge is left on screen',
+      !text().some((t) => t.includes('3%') || t.includes('5%')));
+
     /* Charging above a threshold re-arms it; discharging back below warns
        again. The toasts are cleared first so the new one is visible as a
        count rather than stacked behind the old two. */
@@ -9399,13 +9519,15 @@ if (mode === 'scrolling') {
 
     /* No battery at all forgets every threshold even while a threshold is
        spent: spend the low one, take the battery away, bring it back
-       already low, and it warns again. */
+       already low, and it warns again. The toast is left standing through
+       the gap on purpose, so the going-away sample is what has to take it
+       down. */
     power(90, 'charging');
     power(12, 'discharging', 2100);
     check('a fresh discharge below 15% warns again', cards().length === 1);
-    closeToasts();
     emit({ type: 'power.update', batteries: [], on_battery: false,
       lid_closed: false });
+    check('a battery going away takes its low toast with it', cards().length === 0);
     power(12, 'discharging', 2100);
     check('a battery that returns already low warns once', cards().length === 1);
     closeToasts();
@@ -12697,6 +12819,48 @@ if (mode === 'scrolling') {
     check('Escape takes the power menu down without doing anything',
       globalThis.__shell.powerEl.hidden === true &&
       !sent.slice(before).some((m) => m.type === 'power.action'));
+
+    /* Opening the power menu takes the two radio pickers down with it, the
+       way each of them takes the other down: all three dock to the same
+       output, and the newest taking the keyboard would strand the older
+       listed and scanning, reachable by neither the arrows nor Escape.
+       What is checked is the whole close, not only the hidden flag — the
+       scan stops are what make a stranded picker harmless rather than
+       merely invisible, and the hand-back must not arrive after the power
+       menu's own request for the keyboard. */
+    emit({ type: 'shell.focus', accepted: true });
+    emit({ type: 'view.focused', id: 90 });
+    emit({ type: 'shell.command', command: 'network', args: [] });
+    check('the network picker is up, for the strand below to strand',
+      globalThis.__shell.networkEl.hidden === false);
+    before = sent.length;
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const opened = sent.slice(before);
+    const focusAt = opened.findIndex((m) => m.type === 'shell.focus');
+    check('opening the power menu takes the network picker down',
+      globalThis.__shell.networkEl.hidden === true &&
+      opened.some((m) => m.type === 'network.scan' && m.enabled === false) &&
+      focusAt >= 0 &&
+      opened.findIndex((m) => m.type === 'network.scan' && m.enabled === false) < focusAt);
+    check('and the power menu is the one left up',
+      globalThis.__shell.powerEl.hidden === false);
+    emit({ type: 'shell.command', command: 'power', args: [] });
+
+    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('and the Bluetooth picker is up, for the same strand',
+      globalThis.__shell.bluetoothEl.hidden === false);
+    before = sent.length;
+    emit({ type: 'shell.command', command: 'power', args: [] });
+    const openedBt = sent.slice(before);
+    const btFocusAt = openedBt.findIndex((m) => m.type === 'shell.focus');
+    check('opening the power menu takes the Bluetooth picker down',
+      globalThis.__shell.bluetoothEl.hidden === true &&
+      openedBt.some((m) => m.type === 'bluetooth.scan' && m.enabled === false) &&
+      btFocusAt >= 0 &&
+      openedBt.findIndex((m) => m.type === 'bluetooth.scan' && m.enabled === false) < btFocusAt);
+    check('and the power menu is still the one left up',
+      globalThis.__shell.powerEl.hidden === false);
+    emit({ type: 'shell.command', command: 'power', args: [] });
 
     /* Quitting with an arrangement change still inside the one-second save
        debounce. Nothing flushes it at quit, so the last second of arrangement

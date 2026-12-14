@@ -414,14 +414,30 @@ function restoreSessionImpl(text) {
     return;
   }
 
-  notificationDndManual = saved.notification_dnd === true;
-
   /* Only into an empty session. Restoring over windows that are already open
      would move them somewhere they were never asked to be. */
   if (views.size > 0) {
     console.warn(`viewport: not restoring the saved layout: ${views.size} `
       + `window${views.size === 1 ? ' is' : 's are'} already open`);
     return;
+  }
+
+  /* Below the refusal, not above it: the saved DND is part of
+     the layout being restored, and a restore refused because windows are
+     already open must not flip the toggle — it changes nothing else it
+     refused to touch, and neither should this. Through `setNotificationDnd`
+     rather than a bare assignment, so the adoption does what every other
+     change does: popups already on screen leave and the bar toggles redraw.
+     `fromConfig`, because the compositor already holds this answer (it is
+     what wrote the file) — echoing a setter back would answer every
+     `session.restore` with a `config.notifications` of its own, and a
+     startup adoption must not announce a state nobody asked for this
+     session. Guarded like the cross-file lookups elsewhere: session.js
+     loads before notifications.js, so the lookup is at call time, and a
+     shell drawn without it keeps the session's own answer unapplied
+     rather than throwing out of the restore. */
+  if (typeof setNotificationDnd === 'function') {
+    setNotificationDnd(saved.notification_dnd === true, { fromConfig: true });
   }
 
   for (const entry of Array.isArray(saved.workspace_catalog)

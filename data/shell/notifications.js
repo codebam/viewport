@@ -334,6 +334,10 @@ function suppressNotificationPopups(output = null) {
       const entry = notifications.get(record.id);
       if (entry) clearTimeout(entry.timer);
       notifications.delete(record.id);
+      /* A suppressed toast is forgotten, not dropped: its id leaves the map
+         here rather than through `dropNotification`, so the low-battery
+         bookkeeping follows it out. */
+      if (typeof forgetLowBatteryToast === 'function') forgetLowBatteryToast(record.id);
     }
     group.messages.length = 0;
     clearTimeout(group.fallback);
@@ -683,6 +687,10 @@ function dismissNotificationGroup(group) {
     const entry = notifications.get(record.id);
     if (entry) clearTimeout(entry.timer);
     notifications.delete(record.id);
+    /* The same bookkeeping as `dropNotification`: a low-battery toast
+       dismissed by hand leaves its card whole here, not message by message,
+       so its remembered id is forgotten here too. */
+    if (typeof forgetLowBatteryToast === 'function') forgetLowBatteryToast(record.id);
   }
   group.messages.length = 0;
   retireNotificationGroup(group);
@@ -779,6 +787,15 @@ function dropNotification(id, expired, immediate = false) {
      gone. */
   notifications.delete(id);
 
+  /* The low-battery toast is bar.js's own card in this same map (see
+     `lowBatteryToastIds` there): when it leaves by any route other than
+     recovery — the user dismissing it, suppression, or the popup cap — its
+     remembered id goes too, so a later recovery does not drop a ghost.
+     Guarded like the cross-file lookups in bar.js: notifications.js loads
+     after it, so the lookup is at call time and a shell drawn without it
+     still shows notifications. */
+  if (typeof forgetLowBatteryToast === 'function') forgetLowBatteryToast(id);
+
   const group = entry.group;
   const at = group ? group.messages.findIndex((record) => record.id === id) : -1;
   if (group && at >= 0) group.messages.splice(at, 1);
@@ -823,6 +840,9 @@ function rehomeNotifications(gone) {
         const entry = notifications.get(record.id);
         if (entry) clearTimeout(entry.timer);
         notifications.delete(record.id);
+        /* As in `dismissNotificationGroup`: this removal feeds no
+           `dropNotification`, so the low-battery id is forgotten here too. */
+        if (typeof forgetLowBatteryToast === 'function') forgetLowBatteryToast(record.id);
         if (isCompositorNotificationId(record.id)) {
           send({ type: 'notification.dismiss', id: record.id });
         }
