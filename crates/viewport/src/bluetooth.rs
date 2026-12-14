@@ -1742,7 +1742,11 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
     // machine that has two — a dongle beside a built-in radio — and a
     // picker offering both would be asking a question about hardware
     // rather than about the headset somebody wants to use.
-    let Some((_, interfaces)) = first_adapter(objects.iter()) else {
+    // The adapter the header above describes, by its object path — the
+    // one the devices below belong to. A device found on a second radio
+    // is not drawn under a header that says that radio is off and not
+    // looking: it was never found by the scan this snapshot describes.
+    let Some((adapter_path, interfaces)) = first_adapter(objects.iter()) else {
         return snapshot;
     };
     let Some(adapter) = interfaces.get("org.bluez.Adapter1") else {
@@ -1757,6 +1761,14 @@ fn assemble(objects: Option<&Objects>, error: Option<&str>) -> BluetoothSnapshot
         let Some(device) = interfaces.get("org.bluez.Device1") else {
             continue;
         };
+        // This adapter's devices only. A device that does not name its
+        // adapter is kept: it is left to the first adapter, which is
+        // where the picker is looking anyway — the same rule `find_device`
+        // applies when an action looks one up.
+        let parent = device.get("Adapter").and_then(object_path);
+        if parent.as_ref().is_some_and(|parent| parent != adapter_path) {
+            continue;
+        }
         let address = text(device, "Address");
         if address.is_empty() {
             continue;
@@ -2059,6 +2071,30 @@ mod tests {
         )
     }
 
+    /// One `Device1` row that names the adapter it was found on, as BlueZ
+    /// carries it on every device: the property that scopes a snapshot —
+    /// and the property `forget` routes by.
+    fn listed_on(
+        address: &str,
+        alias: &str,
+        paired: bool,
+        connected: bool,
+        adapter: &str,
+    ) -> Interfaces {
+        let mut interfaces = listed(address, alias, paired, connected);
+        let device = interfaces
+            .get_mut("org.bluez.Device1")
+            .expect("a device interface");
+        device.insert(
+            "Adapter".to_owned(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from(
+                zbus::ObjectPath::from_str_unchecked(adapter),
+            ))
+            .expect("an object-path variant"),
+        );
+        interfaces
+    }
+
     /// One `Adapter1` as the tree carries it: its name, its power, and whether
     /// a scan is running.
     fn adapter_row(alias: &str, powered: bool, discovering: bool) -> Interfaces {
@@ -2155,6 +2191,41 @@ mod tests {
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
             }]
         );
+    }
+
+    /// The snapshot describes one adapter, so it lists that adapter's
+    /// devices: the header above the rows is the described adapter's
+    /// powered/discovering state, and a device found on a second radio —
+    /// a dongle beside the built-in — drawn under it reads as found by a
+    /// scan that never saw it, paired and connected on a radio the
+    /// header says is off and not looking. A device that does not name
+    /// its adapter is kept, which is the same leave-it-to-the-first rule
+    /// `find_device` applies when an action looks one up.
+    #[test]
+    fn only_the_described_adapters_devices_are_listed() {
+        let objects: Objects = HashMap::from([
+            (path("/org/bluez/hci0"), adapter_row("hci0", true, true)),
+            (path("/org/bluez/hci1"), adapter_row("dongle", false, false)),
+            (
+                path("/org/bluez/hci0/dev_on_first"),
+                listed_on("11:11:11:11:11:11", "first", true, false, "/org/bluez/hci0"),
+            ),
+            (
+                path("/org/bluez/hci1/dev_on_second"),
+                listed_on("22:22:22:22:22:22", "second", true, true, "/org/bluez/hci1"),
+            ),
+            (
+                path("/org/bluez/hci0/dev_unparented"),
+                listed("33:33:33:33:33:33", "unparented", false, false),
+            ),
+        ]);
+        let snapshot = assemble(Some(&objects), None);
+        // The header is still the first adapter's, in both its words.
+        assert_eq!(snapshot.adapter, "hci0");
+        assert!(snapshot.powered);
+        assert!(snapshot.discovering);
+        let names: Vec<&str> = snapshot.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["first", "unparented"]);
     }
 
     /// A bus that did not answer is still a snapshot a picker can draw: no
@@ -3396,8 +3467,9 @@ mod tests {
     }
 
     /// What the fake adapter has been asked to do, and what it claims to be
-    /// doing. Shared by the two served objects rather than owned by either:
-    /// `GetManagedObjects` describes the adapter, and `Adapter1` is the adapter.
+    /// doing. Shared by the served objects rather than owned by any one of
+    /// them: `GetManagedObjects` describes the adapter, `Adapter1` is the
+    /// adapter, and `Device1` is asked about the device the worker acts on.
     #[derive(Default)]
     struct AdapterState {
         discovering: AtomicBool,
@@ -3409,6 +3481,43 @@ mod tests {
         /// Whether `GetManagedObjects` still lists an adapter at all — an
         /// unplugged radio, or one `rfkill` has taken away.
         plugged: AtomicBool,
+        /// The fake device `Worker::act` talks to, which has to be in the
+        /// tree or `find_device` has nothing to route to. `None` is a
+        /// machine with a radio and nothing near it.
+        device: Option<DeviceState>,
+        /// Asks of the fake device, in the order they arrived: a pair, a
+        /// connect, a forget, a trust set. The act/call routing under test
+        /// is exactly this order, counted from the far side of the bus.
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    /// The one device the fake pretends BlueZ knows: the headset the
+    /// picker tapped. `address` is what the picker named it by, `paired`
+    /// what `act` reads off the device itself before it lays out the calls.
+    struct DeviceState {
+        address: &'static str,
+        alias: &'static str,
+        path: &'static str,
+        paired: AtomicBool,
+        trusted: AtomicBool,
+        connected: AtomicBool,
+        refuse_pair: AtomicBool,
+    }
+
+    impl DeviceState {
+        /// A device BlueZ has never heard of pairing with, so `connect`
+        /// expands to the compound Pair + Trust + Connect.
+        fn unpaired() -> Self {
+            Self {
+                address: "AA:BB:CC:DD:EE:FF",
+                alias: "headset",
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
+                paired: AtomicBool::new(false),
+                trusted: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
+                refuse_pair: AtomicBool::new(false),
+            }
+        }
     }
 
     struct FakeAdapter(Arc<AdapterState>);
@@ -3439,8 +3548,8 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
     impl FakeTree {
-        /// The whole tree the worker reads, which for a test is one adapter
-        /// and no devices.
+        /// The whole tree the worker reads: one adapter, and the fake
+        /// device when this BlueZ has one.
         fn get_managed_objects(&self) -> Objects {
             let mut objects = Objects::new();
             if !self.0.plugged.load(Ordering::Relaxed) {
@@ -3455,8 +3564,132 @@ mod tests {
                 path("/org/bluez/hci0"),
                 HashMap::from([("org.bluez.Adapter1".to_owned(), properties)]),
             );
+            if let Some(device) = &self.0.device {
+                objects.insert(path(device.path), device.interfaces());
+            }
             objects
         }
+    }
+
+    impl DeviceState {
+        /// This device as `GetManagedObjects` carries it: the `Device1`
+        /// properties the worker reads — the address the picker named it
+        /// by, the adapter it was found on, and the flags a row is drawn
+        /// from.
+        fn interfaces(&self) -> Interfaces {
+            interface(
+                "org.bluez.Device1",
+                &[
+                    ("Address", v_text(self.address)),
+                    ("Alias", v_text(self.alias)),
+                    ("Adapter", v_object_path("/org/bluez/hci0")),
+                    ("Paired", v_flag(self.paired.load(Ordering::Relaxed))),
+                    ("Trusted", v_flag(self.trusted.load(Ordering::Relaxed))),
+                    ("Connected", v_flag(self.connected.load(Ordering::Relaxed))),
+                ],
+            )
+        }
+    }
+
+    /// An object-path property as `GetManagedObjects` carries it.
+    fn v_object_path(value: &str) -> zbus::OwnedVariant {
+        zbus::OwnedVariant::try_from(zbus::Variant::from(zbus::ObjectPath::from_str_unchecked(
+            value,
+        )))
+        .expect("an object-path variant")
+    }
+
+    /// The fake `Device1`: every call the worker can be asked to make,
+    /// counted in arrival order in the shared state, with `Pair` able to
+    /// be refused the way BlueZ refuses one that went wrong.
+    struct FakeDevice(Arc<AdapterState>);
+
+    #[zbus::interface(name = "org.bluez.Device1")]
+    impl FakeDevice {
+        fn pair(&self) -> zbus::fdo::Result<()> {
+            self.0.note("pair");
+            let device = self.0.device.as_ref().expect("a fake device");
+            if device.refuse_pair.load(Ordering::Relaxed) {
+                return Err(zbus::fdo::Error::Failed("pairing refused".to_owned()));
+            }
+            device.paired.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn connect(&self) -> zbus::fdo::Result<()> {
+            self.0.note("connect");
+            self.0
+                .device
+                .as_ref()
+                .expect("a fake device")
+                .connected
+                .store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn disconnect(&self) -> zbus::fdo::Result<()> {
+            self.0.note("disconnect");
+            self.0
+                .device
+                .as_ref()
+                .expect("a fake device")
+                .connected
+                .store(false, Ordering::Relaxed);
+            Ok(())
+        }
+
+        #[zbus(property)]
+        fn paired(&self) -> bool {
+            self.0
+                .device
+                .as_ref()
+                .expect("a fake device")
+                .paired
+                .load(Ordering::Relaxed)
+        }
+
+        #[zbus(property)]
+        fn trusted(&self) -> bool {
+            self.0
+                .device
+                .as_ref()
+                .expect("a fake device")
+                .trusted
+                .load(Ordering::Relaxed)
+        }
+
+        #[zbus(property)]
+        fn set_trusted(&self, trusted: bool) -> zbus::fdo::Result<()> {
+            self.0.note(&format!("set-trusted:{trusted}"));
+            self.0
+                .device
+                .as_ref()
+                .expect("a fake device")
+                .trusted
+                .store(trusted, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl AdapterState {
+        fn note(&self, call: &str) {
+            self.calls
+                .lock()
+                .expect("the call log")
+                .push(call.to_owned());
+        }
+
+        /// The device calls, in the order they arrived on the bus.
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("the call log").clone()
+        }
+    }
+
+    struct FakeBluezDevice {
+        _serve: crate::dbus::sync::Connection,
+        worker: Worker,
+        state: Arc<AdapterState>,
+        _bus: Bus,
     }
 
     fn fake_bluez() -> Option<FakeBluez> {
@@ -3502,6 +3735,132 @@ mod tests {
             state,
             _bus: bus,
         })
+    }
+
+    /// A BlueZ of this test's own with the one device served on it as a
+    /// real `Device1` object, so `Worker::act`'s routing — which address
+    /// becomes which object, which calls in which order — is exercised
+    /// over the bus rather than decided on paper. `device` is the one
+    /// device the tree carries.
+    fn fake_bluez_with_device(device: DeviceState) -> Option<FakeBluezDevice> {
+        use crate::dbus::sync::connection::BuildBlocking as _;
+        use crate::dbus::sync::ObjectServerExt as _;
+
+        let bus = Bus::start()?;
+        let device_path = device.path;
+        let state = Arc::new(AdapterState {
+            plugged: AtomicBool::new(true),
+            device: Some(device),
+            ..AdapterState::default()
+        });
+
+        let serve = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .ok()?;
+        zbus::block_on(serve.request_name("org.bluez")).ok()?;
+        serve
+            .object_server()
+            .at_blocking(path("/"), FakeTree(state.clone()))
+            .ok()?;
+        serve
+            .object_server()
+            .at_blocking(path("/org/bluez/hci0"), FakeAdapter(state.clone()))
+            .ok()?;
+        serve
+            .object_server()
+            .at_blocking(path(device_path), FakeDevice(state.clone()))
+            .ok()?;
+
+        let client = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
+            .build_blocking()
+            .ok()?;
+        let (events, _) = smithay::reexports::calloop::channel::channel::<Message>();
+        Some(FakeBluezDevice {
+            _serve: serve,
+            worker: Worker::new(client, events),
+            state,
+            _bus: bus,
+        })
+    }
+
+    /// The act/call routing, counted from the far side of the bus.
+    ///
+    /// `Worker::act` had no fake `Device1` to talk to: the verbs were pinned
+    /// as a table (`each_action_asks_bluez_for_the_right_calls`) and the
+    /// pairing permission pinned on `SharedPairing`, but nothing between
+    /// them — that `act` actually finds the device by the address the
+    /// picker sent, reads `Paired` off the device itself, and issues the
+    /// calls in the order `calls` lays out, stopping at a refused `Pair`
+    /// rather than going on to trust and connect.
+    #[test]
+    fn act_reaches_the_device_the_picker_named() {
+        let Some(mut fake) = fake_bluez_with_device(DeviceState::unpaired()) else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+        let device = fake.state.device.as_ref().expect("a fake device");
+
+        // `connect` on an unpaired device is the compound form: pair,
+        // trust so BlueZ brings it back on its own, then connect — in
+        // that order, or connecting first fails and trusting after
+        // connecting leaves a headset to re-pair tomorrow.
+        assert_eq!(fake.worker.act("AA:BB:CC:DD:EE:FF", "connect"), Ok(()));
+        assert_eq!(
+            fake.state.calls(),
+            ["pair", "set-trusted:true", "connect"],
+            "an unpaired connect pairs, trusts, then connects"
+        );
+        assert!(device.paired.load(Ordering::Relaxed));
+        assert!(device.trusted.load(Ordering::Relaxed));
+        assert!(device.connected.load(Ordering::Relaxed));
+
+        // `disconnect` asks for nothing but the disconnect.
+        assert_eq!(fake.worker.act("AA:BB:CC:DD:EE:FF", "disconnect"), Ok(()));
+        assert_eq!(
+            fake.state.calls(),
+            ["pair", "set-trusted:true", "connect", "disconnect"]
+        );
+        assert!(!device.connected.load(Ordering::Relaxed));
+
+        // A verb that is not in the documented set never reaches the bus.
+        let before = fake.state.calls().len();
+        assert!(fake.worker.act("AA:BB:CC:DD:EE:FF", "bogus").is_err());
+        assert_eq!(
+            fake.state.calls().len(),
+            before,
+            "an undocumented verb must not reach Device1"
+        );
+
+        // An address nobody has is refused before anything is asked.
+        assert!(fake.worker.act("00:00:00:00:00:00", "connect").is_err());
+        assert_eq!(fake.state.calls().len(), before);
+    }
+
+    /// A refused `Pair` ends the action: no trust, no connect afterwards.
+    ///
+    /// The compound `connect` asks in order, and a failure in the pairing
+    /// is fatal to the action — connecting, or claiming a pairing BlueZ
+    /// refused, after it would be doing the second half of a sentence
+    /// whose first half failed. Counted on the fake device, so what is
+    /// pinned is that the calls stop, not just that the result is an Err.
+    #[test]
+    fn a_refused_pair_stops_the_connect_before_it_starts() {
+        let mut device = DeviceState::unpaired();
+        device.refuse_pair = AtomicBool::new(true);
+        let Some(mut fake) = fake_bluez_with_device(device) else {
+            eprintln!("skipped: no dbus-daemon to start");
+            return;
+        };
+
+        assert!(fake.worker.act("AA:BB:CC:DD:EE:FF", "connect").is_err());
+        assert_eq!(
+            fake.state.calls(),
+            ["pair"],
+            "a refused Pair reaches no Trust and no Connect"
+        );
+        let device = fake.state.device.as_ref().expect("a fake device");
+        assert!(!device.paired.load(Ordering::Relaxed));
+        assert!(!device.connected.load(Ordering::Relaxed));
     }
 
     /// A stop that leaves nothing running must not cost the next open its
