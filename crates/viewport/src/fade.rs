@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use smithay::reexports::wayland_server::backend::ObjectId;
 use viewport_ipc::event::Motion;
 
 use crate::ghost::{fade_progress, resolve_fade, Curve};
@@ -33,10 +34,18 @@ impl Fade {
 }
 
 /// Per-window opacity fades (`fadeDim`) and popup arrival fades (`fadePopups`).
+///
+/// `fadeDim` is keyed by the compositor's own view id, which it mints. The
+/// popup map is keyed by the popup surface's [`ObjectId`]: a `wl_surface`
+/// `protocol_id()` is only unique within one client, and every client numbers
+/// its objects from 1 — so two clients' first popups both carry protocol id 1
+/// and would share one fade, each restarting the other's. `ObjectId` is the
+/// identity Wayland itself hands out: it carries the client and the object's
+/// serial, so it is unique across the whole desk and survives id reuse.
 #[derive(Debug, Default)]
 pub struct FadeTracker {
     dim_anims: HashMap<u32, Fade>,
-    popup_fades: HashMap<u32, Instant>,
+    popup_fades: HashMap<ObjectId, Instant>,
 }
 
 /// One presented round's eased values, sampled once by
@@ -45,13 +54,14 @@ pub struct FadeTracker {
 /// `dim` holds an entry per live view while a fadeDim can be in flight (the
 /// eased opacity, which may equal the target); empty means every window is
 /// drawn at its target. `popups` holds only the popups still fading in
-/// (alpha < 1.0); a missing key is fully drawn, which is the renderer's rule
-/// for `Frame::popup_alphas` and the reason the empty snapshot is the right
-/// answer before the first presented round.
+/// (alpha < 1.0), keyed by the popup surface's `ObjectId`; a missing key is
+/// fully drawn, which is the renderer's rule for `Frame::popup_alphas` and the
+/// reason the empty snapshot is the right answer before the first presented
+/// round.
 #[derive(Debug, Default, Clone)]
 pub struct FadeSnapshot {
     pub dim: HashMap<u32, f32>,
-    pub popups: HashMap<u32, f32>,
+    pub popups: HashMap<ObjectId, f32>,
 }
 
 impl FadeTracker {
@@ -97,9 +107,13 @@ impl FadeTracker {
 
     /// fadePopups: how opaque a popup first seen at `start` is now, plus
     /// whether the fade is still active and needs another frame.
+    ///
+    /// `popup_id` is the popup surface's `ObjectId`, not its `protocol_id()`:
+    /// every client numbers its own objects from 1, so a numeric id is shared
+    /// by a popup on each client and one's fade would restart the other's.
     pub(crate) fn popup_fade_alpha(
         &mut self,
-        popup_id: u32,
+        popup_id: ObjectId,
         motion: Option<&Motion>,
     ) -> (f32, bool) {
         let (duration, curve) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
@@ -146,8 +160,8 @@ impl FadeTracker {
 
     /// Forget the fades of popups that are gone. Same contract as `prune_dim`,
     /// against every view's popups rather than one output's.
-    pub(crate) fn prune_popups(&mut self, mut is_live_popup: impl FnMut(u32) -> bool) {
-        self.popup_fades.retain(|id, _| is_live_popup(*id));
+    pub(crate) fn prune_popups(&mut self, mut is_live_popup: impl FnMut(&ObjectId) -> bool) {
+        self.popup_fades.retain(|id, _| is_live_popup(id));
     }
 
     /// Whether a `fadeDim` or `fadePopups` fade is still in flight — mid-ease,
@@ -182,6 +196,83 @@ impl FadeTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::backend::protocol::Message;
+    use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData};
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+    use smithay::reexports::wayland_server::{Display, Resource as _};
+
+    /// Object data for the throwaway surfaces below. Nothing is ever
+    /// dispatched to them: they exist only to mint ids.
+    struct Unused;
+
+    impl ObjectData<()> for Unused {
+        fn request(
+            self: Arc<Self>,
+            _: &Handle,
+            _: &mut (),
+            _: ClientId,
+            _: Message<ObjectId, OwnedFd>,
+        ) -> Option<Arc<dyn ObjectData<()>>> {
+            None
+        }
+
+        fn destroyed(self: Arc<Self>, _: &Handle, _: &mut (), _: ClientId, _: ObjectId) {}
+    }
+
+    /// Popup surface ids, one per client. Each client's first object is its
+    /// `wl_surface`, so every one of them carries the same numeric
+    /// `protocol_id()` — which is exactly the collision `ObjectId` fixes:
+    /// `protocol_id()` numbers an object within one client, and every client
+    /// numbers from 1.
+    ///
+    /// The display and the surfaces are held beside the ids because a dropped
+    /// resource invalidates the id it minted.
+    struct PopupIds {
+        _display: Display<()>,
+        _surfaces: Vec<WlSurface>,
+        ids: Vec<ObjectId>,
+    }
+
+    impl PopupIds {
+        fn on_clients(count: usize) -> Self {
+            let display = Display::<()>::new().expect("a Wayland display");
+            let mut handle = display.handle();
+            let mut surfaces = Vec::with_capacity(count);
+            let mut ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (server, _client) = UnixStream::pair().expect("a socketpair");
+                let client = handle
+                    .insert_client(server, Arc::new(()))
+                    .expect("a client");
+                let surface = client
+                    .create_resource_from_objdata::<WlSurface, ()>(&handle, 1, Arc::new(Unused))
+                    .expect("a wl_surface");
+                ids.push(surface.id());
+                surfaces.push(surface);
+            }
+            Self {
+                _display: display,
+                _surfaces: surfaces,
+                ids,
+            }
+        }
+    }
+
+    fn fade_popups_motion(millis: f64) -> Motion {
+        Motion {
+            enabled: Some(true),
+            fade_popups: Some(viewport_ipc::event::MotionCategory {
+                duration: Some(millis),
+                ease: Some("linear".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn fade_value_interpolates_and_clamps_to_endpoints() {
@@ -235,6 +326,7 @@ mod tests {
     #[test]
     fn tracker_starts_reverses_and_prunes_fades() {
         let mut tracker = FadeTracker::default();
+        let popups = PopupIds::on_clients(2);
         let motion = Motion {
             enabled: Some(true),
             fade_dim: Some(viewport_ipc::event::MotionCategory {
@@ -269,17 +361,18 @@ mod tests {
         let (_, needs_render) = tracker.animated_dim_opacity(1, 0.5, Some(&motion));
         assert!(needs_render);
 
-        let (alpha, popup_needs_render) = tracker.popup_fade_alpha(10, Some(&motion));
+        let (alpha, popup_needs_render) =
+            tracker.popup_fade_alpha(popups.ids[0].clone(), Some(&motion));
         assert!(alpha <= 1.0);
         assert!(popup_needs_render);
-        tracker.popup_fade_alpha(11, Some(&motion));
+        tracker.popup_fade_alpha(popups.ids[1].clone(), Some(&motion));
 
         // Pruning keeps only live views and popups.
         tracker.prune_dim(|id| id == 1);
-        tracker.prune_popups(|id| id == 10);
+        tracker.prune_popups(|id| id == &popups.ids[0]);
         assert!(tracker.dim_anims.contains_key(&1));
-        assert!(tracker.popup_fades.contains_key(&10));
-        assert!(!tracker.popup_fades.contains_key(&11));
+        assert!(tracker.popup_fades.contains_key(&popups.ids[0]));
+        assert!(!tracker.popup_fades.contains_key(&popups.ids[1]));
 
         tracker.prune_dim(|_| false);
         tracker.prune_popups(|_| false);
@@ -294,6 +387,7 @@ mod tests {
     #[test]
     fn fades_report_themselves_idle_only_when_nothing_can_move() {
         let mut tracker = FadeTracker::default();
+        let popup = PopupIds::on_clients(1);
         let off = Motion {
             enabled: Some(false),
             ..Default::default()
@@ -337,7 +431,9 @@ mod tests {
                 start: Instant::now(),
             },
         );
-        tracker.popup_fades.insert(2, Instant::now());
+        tracker
+            .popup_fades
+            .insert(popup.ids[0].clone(), Instant::now());
         assert!(tracker.dim_active(Some(&off)));
         assert!(tracker.popups_active(Some(&off)));
         // And the snap path drops them, leaving both idle again.
@@ -345,7 +441,10 @@ mod tests {
             tracker.animated_dim_opacity(1, 0.5, Some(&off)),
             (0.5, false)
         );
-        assert_eq!(tracker.popup_fade_alpha(2, Some(&off)), (1.0, false));
+        assert_eq!(
+            tracker.popup_fade_alpha(popup.ids[0].clone(), Some(&off)),
+            (1.0, false)
+        );
         assert!(!tracker.dim_active(Some(&off)));
         assert!(!tracker.popups_active(Some(&off)));
     }
@@ -439,35 +538,38 @@ mod tests {
 
     #[test]
     fn a_settled_popup_keeps_its_entry_so_it_does_not_fade_again() {
-        let motion = Motion {
-            enabled: Some(true),
-            fade_popups: Some(viewport_ipc::event::MotionCategory {
-                duration: Some(150.0),
-                ease: Some("linear".to_owned()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let motion = fade_popups_motion(150.0);
         let mut tracker = FadeTracker::default();
+        let popup = PopupIds::on_clients(1);
+        let id = popup.ids[0].clone();
         // First sight starts the fade at its beginning.
-        let (alpha, needs_render) = tracker.popup_fade_alpha(10, Some(&motion));
+        let (alpha, needs_render) = tracker.popup_fade_alpha(id.clone(), Some(&motion));
         assert!(alpha < 0.5 && needs_render);
         // Started long ago: settled at full opacity, no further frame, and the
         // entry stays so the next frame does not treat it as a new arrival.
         tracker
             .popup_fades
-            .insert(10, Instant::now() - Duration::from_secs(1));
-        assert_eq!(tracker.popup_fade_alpha(10, Some(&motion)), (1.0, false));
-        assert!(tracker.popup_fades.contains_key(&10));
-        assert_eq!(tracker.popup_fade_alpha(10, Some(&motion)), (1.0, false));
+            .insert(id.clone(), Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            tracker.popup_fade_alpha(id.clone(), Some(&motion)),
+            (1.0, false)
+        );
+        assert!(tracker.popup_fades.contains_key(&id));
+        assert_eq!(
+            tracker.popup_fade_alpha(id.clone(), Some(&motion)),
+            (1.0, false)
+        );
 
         // Motion off snaps to full opacity and forgets the popup.
         let off = Motion {
             enabled: Some(false),
             ..Default::default()
         };
-        assert_eq!(tracker.popup_fade_alpha(10, Some(&off)), (1.0, false));
-        assert!(!tracker.popup_fades.contains_key(&10));
+        assert_eq!(
+            tracker.popup_fade_alpha(id.clone(), Some(&off)),
+            (1.0, false)
+        );
+        assert!(!tracker.popup_fades.contains_key(&id));
     }
 
     #[test]
@@ -560,6 +662,7 @@ mod tests {
         };
         let now = Instant::now();
         let mut tracker = FadeTracker::default();
+        let popup = PopupIds::on_clients(1);
         assert!(
             !tracker.any_in_flight(Some(&motion), now),
             "an empty tracker"
@@ -584,7 +687,7 @@ mod tests {
         // A popup arrival mid-fade, and the same entry settled: the entry
         // stays (see `a_settled_popup_keeps_its_entry...`) but the ease is
         // done, so pacing must stop.
-        tracker.popup_fades.insert(2, now);
+        tracker.popup_fades.insert(popup.ids[0].clone(), now);
         assert!(
             tracker.any_in_flight(Some(&motion), now),
             "a live popup fade"
@@ -596,5 +699,57 @@ mod tests {
 
         // Motion off snaps both: nothing is in flight even with entries left.
         assert!(!tracker.any_in_flight(Some(&off), now));
+    }
+
+    /// Two popups on different clients carry the same numeric protocol id —
+    /// every client numbers its own objects from 1 — so keying the fade map by
+    /// `protocol_id()` made them one entry: the second menu's arrival restarted
+    /// the first's fade from zero, and whichever settled first decided when the
+    /// other stopped easing. Keyed by `ObjectId`, each keeps its own arrival.
+    #[test]
+    fn popups_on_different_clients_do_not_share_a_fade() {
+        let motion = fade_popups_motion(150.0);
+        let popups = PopupIds::on_clients(2);
+        let (first, second) = (popups.ids[0].clone(), popups.ids[1].clone());
+        assert_eq!(
+            first.protocol_id(),
+            second.protocol_id(),
+            "the two clients' first objects share a numeric protocol id, \
+             which is the collision this test is about"
+        );
+        assert_ne!(first, second, "but they are different objects");
+
+        let mut tracker = FadeTracker::default();
+        let (alpha, in_flight) = tracker.popup_fade_alpha(first.clone(), Some(&motion));
+        assert!(in_flight && alpha < 1.0, "the first popup starts fading in");
+        let (alpha, in_flight) = tracker.popup_fade_alpha(second.clone(), Some(&motion));
+        assert!(in_flight && alpha < 1.0, "so does the second");
+        assert_eq!(
+            tracker.popup_fades.len(),
+            2,
+            "one entry each: a shared key would leave one"
+        );
+
+        // Let the first settle while the second is still young. Under one
+        // shared key the first's settle time would have been the second's too,
+        // so the second would already be fully drawn here.
+        tracker
+            .popup_fades
+            .insert(first.clone(), Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            tracker.popup_fade_alpha(first.clone(), Some(&motion)),
+            (1.0, false),
+            "the first popup has settled"
+        );
+        let (alpha, in_flight) = tracker.popup_fade_alpha(second.clone(), Some(&motion));
+        assert!(
+            in_flight && alpha < 1.0,
+            "the other client's popup is still fading in"
+        );
+
+        // The live set is per object, so pruning one leaves the other.
+        tracker.prune_popups(|id| id == &second);
+        assert!(!tracker.popup_fades.contains_key(&first));
+        assert!(tracker.popup_fades.contains_key(&second));
     }
 }

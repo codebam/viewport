@@ -30,6 +30,7 @@ use smithay::backend::renderer::utils::{
 };
 use smithay::backend::renderer::{ImportAll, ImportDma, ImportMem, Renderer, RendererSuper};
 use smithay::desktop::{LayerSurface, Window};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{
     Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
@@ -449,9 +450,10 @@ pub struct Frame {
     /// Closing windows fading out over their last frame, drawn above the
     /// windows they were part of. See `crate::ghost`.
     pub ghosts: Vec<GhostDraw>,
-    /// Per-popup fade-in alpha (fadePopups), by popup surface id. A popup not
-    /// listed is fully drawn. See `crate::fade`.
-    pub popup_alphas: std::collections::HashMap<u32, f32>,
+    /// Per-popup fade-in alpha (fadePopups), by popup surface `ObjectId` — not
+    /// `protocol_id()`, which every client numbers from 1. A popup not listed
+    /// is fully drawn. See `crate::fade`.
+    pub popup_alphas: std::collections::HashMap<ObjectId, f32>,
     pub layers_below: Vec<LayerFrame>,
     /// The page that runs the desktop. Windows are holes in it, and
     /// `overlay` is cropped out of it.
@@ -871,7 +873,7 @@ where
                 // the state the fade reads lives.
                 let popup_alpha = frame
                     .popup_alphas
-                    .get(&popup.wl_surface().id().protocol_id())
+                    .get(&popup.wl_surface().id())
                     .copied()
                     .unwrap_or(1.0);
                 let drawn = render_surface_tree_with_effect(
