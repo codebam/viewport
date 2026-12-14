@@ -24,7 +24,9 @@ use crate::dbus::sync::ObjectServerExt as _;
 // cost with nothing on screen to account for it. A verb somebody sent by name —
 // a power toggle, or one of the device actions, from a picker's button or from
 // `viewport msg` with no picker open at all — is still acted on, and reports
-// itself in the snapshot that follows it.
+// itself in the snapshot that follows it while a picker is up, and in the log
+// when none is: a snapshot nobody draws is not a report, and a failure kept
+// for one was drawn on the next open as if the open had failed.
 
 use crate::dbus::sync::connection::BuildBlocking as _;
 use crate::dbus::sync::proxy::BuildBlocking as _;
@@ -49,17 +51,6 @@ use viewport_ipc::event::{BluetoothDevice, BluetoothSnapshot};
 /// get [`LONG_CALL_TIMEOUT`] instead — bounded, never unbounded.
 const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// How long any single call on the connection may run, as zbus enforces it.
-///
-/// What collects a thread [`crate::dbus_util::with_deadline`] walked away
-/// from: the worker gives up at [`BUS_TIMEOUT`], but the thread handed the
-/// proxy keeps trying until zbus gives up. Without this bound a daemon that
-/// wedges accumulates one abandoned thread per read. It is also the whole
-/// bound on `Pair` and `Connect`, which hold no worker deadline — so
-/// fifteen seconds is generous next to an honest pairing and still a real
-/// deadline against a wedged one.
-const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
 /// How long the worker waits for a pairing or a connect before giving up.
 ///
 /// Longer than [`BUS_TIMEOUT`] because `Pair` and `Connect` are not reads:
@@ -67,8 +58,27 @@ const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// profiles. Still far short of unbounded — a daemon that never answers
 /// must not park the worker, with the picker-close stop queuing behind it,
 /// forever. The connection's [`CALL_TIMEOUT`] is the backstop that ends the
-/// abandoned thread afterwards.
+/// abandoned thread afterwards, which is why it is set above this bound.
 const LONG_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long zbus lets any one call on the worker's connection run.
+///
+/// This is what collects a thread [`crate::dbus_util::with_deadline`] walked
+/// away from: the worker gives up at its own deadline, but the thread handed
+/// the proxy keeps trying until zbus gives up, so without a connection-wide
+/// bound a daemon that wedges accumulates one abandoned thread per call.
+///
+/// It is a backstop and nothing else, so it has to outlast every deadline the
+/// worker sets — [`LONG_CALL_TIMEOUT`] is the longest — by enough that the
+/// worker's own deadline is always the one that fires first, with the message
+/// that names the call. A flat fifteen seconds here was shorter than the
+/// pairing deadline, and zbus enforces this on every call on the connection:
+/// `Pair` and `Connect` were cut off at fifteen seconds while the worker was
+/// still waiting the sixty it had given them, and the long deadline could
+/// never be reached. Every pairing that legitimately took longer than a read
+/// failed, and the abandoned thread was killed before BlueZ had answered.
+const CALL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(LONG_CALL_TIMEOUT.as_secs() + 5);
 
 /// The bus name, and the two well-known objects under it.
 const BLUEZ: &str = "org.bluez";
@@ -207,6 +217,11 @@ impl Bluetooth {
     /// opened, onto the snapshot the last close left — which is Bluetooth
     /// support ending with nothing in front of anybody to say so.
     ///
+    /// The one command that replacement is not made for is the stop: see
+    /// [`worth_a_replacement`]. It is the picker's close, it has nothing to
+    /// stop on a worker that has already ended, and the only reason to start
+    /// a worker for it would be the pairing agent the replacement restores.
+    ///
     /// The replacement is told first what the dead thread knew and it does
     /// not: that a picker is up (a fresh thread is not watching, and a worker
     /// that is not watching drops every `Device` command, which is exactly
@@ -233,6 +248,25 @@ impl Bluetooth {
             // own it: the thread it was addressed to is gone.
             Err(mpsc::SendError(command)) => command,
         };
+        // A replacement is a thread and a system bus connection, and one
+        // command has nothing to put in front of either: a `Watch(false)` —
+        // the picker closing, or `forget_picker` on behalf of a page that
+        // went away — asks a worker to stop a scan, and a worker that has
+        // ended is not scanning, holds no picker, and has no connection left
+        // to stop anything on. Starting one only to hand it that spent both
+        // on a command that acted on nothing, and it did so on every page
+        // death after the worker's. `restore` is the other half of the
+        // question and is asked first: with a pairing agent standing there
+        // is something a replacement *is* needed for, and it answers `Some`
+        // for exactly that reason.
+        let restore = self.restore(&command);
+        if restore.is_none() && !worth_a_replacement(&command) {
+            tracing::debug!(
+                "bluetooth: the worker had ended; {} has nothing to tell a replacement",
+                command.kind()
+            );
+            return;
+        }
         tracing::warn!("bluetooth: the worker had ended; starting another");
         let Some(events) = self.events.clone() else {
             return;
@@ -249,7 +283,7 @@ impl Bluetooth {
         // channel with the bit set by its own swap, which the restore's
         // read then clears; one that lands after queues normally.
         REFRESH_PENDING.store(false, Ordering::Release);
-        if let Some(restore) = self.restore(&command) {
+        if let Some(restore) = restore {
             let _ = worker.send(restore);
         }
         let _ = worker.send(command);
@@ -435,6 +469,28 @@ fn note_feed_ended(commands: &mpsc::Sender<Command>) {
 /// worker has to go.
 fn stream_ended(command: &Command) -> bool {
     command.is_stream_end()
+}
+
+/// Whether a command that found its worker gone is worth a replacement worker
+/// for its own sake.
+///
+/// Everything the compositor sends by name is something somebody is waiting
+/// on — a picker opening, a power toggle, a device action — so a replacement
+/// has a reason to exist. The stop does not: `Watch(false)` is the picker
+/// closing, or `forget_picker` on behalf of a page that never got to say it,
+/// and it asks a worker to end a scan. A worker that has ended is not
+/// scanning, so there is nothing behind the command to do and nothing to
+/// report; a thread and a system bus connection spent delivering it deliver
+/// nothing.
+///
+/// [`Bluetooth::send`] asks this only after a send to the dead worker failed,
+/// and treats a `restore` that is `Some` as reason enough on its own — a
+/// standing pairing agent is real work for a replacement, even when the
+/// command that found the corpse is the stop.
+///
+/// Pure, so the decision is pinned without a thread, a bus, or a picker.
+fn worth_a_replacement(command: &Command) -> bool {
+    !matches!(command, Command::Watch(false))
 }
 
 /// The verbs a picker may send for one device, as `bluetooth.device` names
@@ -975,7 +1031,8 @@ impl Worker {
                     self.refresh();
                 }
                 Command::Power(enabled) => {
-                    self.error = self.set_power(enabled).err();
+                    let result = self.set_power(enabled);
+                    self.conclude("setting the radio", result);
                     self.refresh();
                 }
                 Command::Device {
@@ -991,10 +1048,8 @@ impl Worker {
                     if pairing.is_some() {
                         self.pairing = pairing;
                     }
-                    self.error = self.act(&address, &action).err();
-                    if let Some(e) = self.error.as_ref() {
-                        tracing::info!("bluetooth: {action} {address} failed: {e}");
-                    }
+                    let result = self.act(&address, &action);
+                    self.conclude(&format!("{action} {address}"), result);
                     self.refresh();
                 }
                 // Handled ahead of the gate and the match, in
@@ -1046,6 +1101,35 @@ impl Worker {
     fn refresh(&mut self) {
         let snapshot = self.read();
         self.publish(snapshot);
+    }
+
+    /// Take a named command's outcome, and keep its failure only for a picker
+    /// that is there to draw it.
+    ///
+    /// A power toggle and a device action are acted on with no picker open —
+    /// that is what `viewport msg bluetooth.power|device` is for — and the
+    /// snapshot such a command would be reported in is dropped by
+    /// [`Self::publish`] while nobody is watching, which is right: there is
+    /// no list on screen to redraw. What was wrong was the other half of that
+    /// drop: the failure stayed in `self.error`, and the next picker open read
+    /// it before it had asked BlueZ anything — `snapshot` puts it in the
+    /// snapshot the open sends — so an action from an hour ago was drawn as
+    /// the open's own failure, over the state of the radio in front of
+    /// somebody. An idle command's failure has the log, and it is said here so
+    /// that neither half is silent; a failure with a picker up is kept,
+    /// because the snapshot that follows is drawn for somebody who did ask.
+    ///
+    /// `what` names the request in the log line, in the words the picker
+    /// would have used: a verb and an address, or the radio.
+    fn conclude(&mut self, what: &str, result: Result<(), String>) {
+        self.error = result.err();
+        if let Some(e) = self.error.as_ref() {
+            tracing::info!("bluetooth: {what} failed: {e}");
+        }
+        if !self.watching {
+            // Nobody is looking, so it is not kept: see above.
+            self.error = None;
+        }
     }
 
     /// Wake the shell, unless the snapshot is the one it was already sent.
@@ -1167,9 +1251,9 @@ impl Worker {
     /// exchange runs on a throwaway thread; a timeout is reported as the
     /// failure it is, with a word for which call timed out, so the picker
     /// shows that instead of keeping whatever it last drew. The abandoned
-    /// thread is collected by the connection's [`CALL_TIMEOUT`], which is
-    /// also what bounds the pairing calls this helper is not used for —
-    /// see [`LONG_CALL_TIMEOUT`].
+    /// thread is collected by the connection's [`CALL_TIMEOUT`], the same
+    /// backstop that ends the pairing calls this helper is not used for —
+    /// those hold [`LONG_CALL_TIMEOUT`] themselves.
     fn bounded<T: Send + 'static>(
         &self,
         what: &str,
@@ -1577,6 +1661,13 @@ impl Worker {
     /// session. The daemon a registration was made against is therefore kept
     /// by unique bus name, and `org.bluez` answering to any other name (or to
     /// none) is what says this registration is gone.
+    ///
+    /// Which daemon that is read after `RegisterAgent` returns, never before
+    /// it: the call is itself what starts a BlueZ that was not running. The
+    /// name a pre-call read sees on that path is `None`, and a registration
+    /// credited to it left the daemon that had just accepted the agent
+    /// unrecorded — every later pairing re-offered it and was told
+    /// `AlreadyExists` for the path it already had.
     fn register_agent(&mut self) {
         let owner = self.bluez_owner();
         let stands = registration_stands(
@@ -1670,12 +1761,26 @@ impl Worker {
             tracing::warn!("bluetooth: BlueZ refused the pairing agent: {e}");
             return;
         }
-        // Credited only after BlueZ accepted it, and only to the daemon that
-        // answered: that name is what the next pairing compares against. A
-        // name that could not be read leaves it unrecorded, so the next
-        // pairing asks again rather than trusting a registration it cannot
-        // place.
-        self.agent = owner;
+        // Credited only after BlueZ accepted it, and to the daemon that
+        // answered — read *here*, after the call, rather than reused from the
+        // read the standing check made above. `RegisterAgent` is also what
+        // D-Bus-activates a BlueZ that was not running: the name read before
+        // the call is then `None`, and crediting the registration to it left
+        // `self.agent` unset for the daemon that had just accepted the agent.
+        // Every pairing afterwards then compared against nothing, offered the
+        // agent again, and BlueZ answered `AlreadyExists` for the path it
+        // already had — a refusal logged on every pairing, and a round trip
+        // spent to learn what this read says for free.
+        self.agent = self.bluez_owner();
+        if self.agent.is_none() {
+            // The registration stands — BlueZ took it — but the daemon cannot
+            // be named, so it is left unrecorded: the next pairing offers the
+            // agent again rather than trusting a registration it cannot place.
+            tracing::warn!(
+                "bluetooth: BlueZ took the pairing agent but could not be named; \
+                 the next pairing offers it again"
+            );
+        }
     }
 
     /// The unique bus name the BlueZ daemon holds right now.
@@ -2912,6 +3017,29 @@ mod tests {
         panic!("org.bluez was never released on the private bus");
     }
 
+    /// The next snapshot the worker sent, waiting for it rather than taking
+    /// whatever happens to be there: the worker is a thread of its own, so a
+    /// `try_recv` right after a command is a race. Fails rather than waiting
+    /// for ever, so a broken worker is a failed test and not a hung suite.
+    fn next_snapshot(messages: &smithay::reexports::calloop::channel::Channel<Message>) -> Message {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match messages.try_recv() {
+                Ok(message) => return message,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the worker never sent the snapshot"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("the worker's event channel ended before a snapshot")
+                }
+            }
+        }
+    }
+
     /// The one `org.bluez.AgentManager1` method these tests need: what BlueZ
     /// does with an agent. Counts what it was offered and what it accepted, and
     /// can refuse the first offer so the failure path is exercised without a
@@ -2942,6 +3070,9 @@ mod tests {
     /// `AgentManager1` at the path the worker registers against.
     struct FakeBlueZ {
         _connection: zbus::Connection,
+        /// The unique bus name it holds, which is what a registration is
+        /// credited to and compared against on the next pairing.
+        unique: String,
         attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -2982,8 +3113,14 @@ mod tests {
                 builder.build().await
             })
             .expect("a fake BlueZ on the private bus");
+            let unique = connection
+                .unique_name()
+                .expect("the fake owns a unique name")
+                .as_str()
+                .to_owned();
             Self {
                 _connection: connection,
+                unique,
                 attempts,
                 accepted,
             }
@@ -3025,6 +3162,18 @@ mod tests {
             "a refused registration is offered again"
         );
         assert_eq!(count(&daemon.accepted), 1);
+        // Credited to the daemon that answered, and read after the call: on a
+        // bus where `org.bluez` has to be D-Bus-activated, the name read
+        // before `RegisterAgent` is `None`, and crediting that left every
+        // later pairing offering an agent BlueZ already held. The activation
+        // itself needs a real activatable service, but the contract it turns
+        // on — the daemon that accepted the registration is the one recorded
+        // — is what is pinned here.
+        assert_eq!(
+            worker.agent.as_ref().map(|name| name.as_str()),
+            Some(daemon.unique.as_str()),
+            "the registration is credited to the daemon that accepted it"
+        );
 
         // A registration that stands is left alone: picking a second device
         // must not spend a bus round trip re-registering.
@@ -3047,6 +3196,11 @@ mod tests {
             "a restarted daemon is told about the agent again"
         );
         assert_eq!(count(&restarted.accepted), 1);
+        assert_eq!(
+            worker.agent.as_ref().map(|name| name.as_str()),
+            Some(restarted.unique.as_str()),
+            "and the replacement daemon is the one recorded"
+        );
     }
 
     /// A cancellation that arrives while `Pair` is in flight must stop the
@@ -3948,6 +4102,29 @@ mod tests {
         );
     }
 
+    /// The connection's `method_timeout` is a backstop, not a deadline of its
+    /// own.
+    ///
+    /// zbus applies it to every call made on the connection, so a value
+    /// shorter than a deadline the worker sets is what actually ends that
+    /// call. Fifteen seconds sat under the pairing deadline of sixty: `Pair`
+    /// and `Connect` were cut off while the worker was still waiting, the
+    /// sixty was unreachable, and every pairing that legitimately took longer
+    /// than a read failed with the abandoned thread killed before BlueZ
+    /// answered.
+    #[test]
+    fn the_connection_bound_outlasts_every_deadline_the_worker_sets() {
+        assert!(
+            CALL_TIMEOUT > LONG_CALL_TIMEOUT,
+            "the connection must not end a pairing before the worker's own deadline does: \
+             CALL_TIMEOUT {CALL_TIMEOUT:?}, LONG_CALL_TIMEOUT {LONG_CALL_TIMEOUT:?}"
+        );
+        assert!(
+            CALL_TIMEOUT > BUS_TIMEOUT,
+            "nor a short call before its four seconds are up"
+        );
+    }
+
     /// A BlueZ that accepts the call and never answers must not park the
     /// sole worker: the picker-close stop queued behind the hung call, and
     /// discovery kept transmitting unseen for as long as it lasted.
@@ -4076,7 +4253,12 @@ mod tests {
     /// `forget_picker` is the compositor's half of what `bluetooth.scan
     /// enabled=false` is: the worker hears exactly the command the picker's
     /// own close would have delivered. And a session that never opened a
-    /// picker must not stand a bus connection up to have nothing stopped.
+    /// picker must not stand a bus connection up to have nothing stopped —
+    /// nor must a stop that finds its worker already gone: a dead worker is
+    /// not scanning, so a replacement started for the stop would be a whole
+    /// thread and system bus connection delivering a command that acted on
+    /// nothing. The events channel is a live one, so a restart here would be
+    /// made rather than skipped for want of somewhere to send snapshots.
     #[test]
     fn forgetting_a_picker_sends_the_stop_without_starting_a_worker() {
         let (commands, inbox) = mpsc::channel();
@@ -4097,6 +4279,119 @@ mod tests {
         assert!(
             never_started.worker.is_none(),
             "a scan nobody started must not be what stands a worker up"
+        );
+
+        // The worker died while a picker was open, and now the page that
+        // opened it has gone too. There is nothing left to stop.
+        let (dead, dead_inbox) = mpsc::channel();
+        drop(dead_inbox);
+        let (events, _messages) = smithay::reexports::calloop::channel::channel::<Message>();
+        let mut gone = Bluetooth {
+            worker: Some(dead),
+            events: Some(events),
+            watching: true,
+            pairing: None,
+        };
+        gone.forget_picker();
+        assert!(
+            gone.worker.is_none(),
+            "a stop is not worth a worker thread and a bus connection of its own"
+        );
+        assert!(
+            !gone.watching,
+            "and the stop is still remembered for the worker that comes next"
+        );
+    }
+
+    /// What a replacement worker is worth starting for.
+    ///
+    /// Every command the compositor sends by name is somebody's request —
+    /// a picker opening, a power toggle, a device action — except the stop,
+    /// which has nothing to do on a worker that has already ended. The
+    /// pairing state is not part of this: [`Bluetooth::send`] treats a
+    /// `restore` of `Some` as reason enough on its own, because a standing
+    /// agent is work a replacement has to pick up whatever brought it here.
+    #[test]
+    fn only_the_stop_has_nothing_for_a_replacement_to_do() {
+        assert!(
+            !worth_a_replacement(&Command::Watch(false)),
+            "a worker that ended is not scanning anything to stop"
+        );
+        assert!(
+            worth_a_replacement(&Command::Watch(true)),
+            "an opening picker is waiting on a scan"
+        );
+        assert!(
+            worth_a_replacement(&Command::Power(None)),
+            "a radio toggle is somebody's request"
+        );
+        assert!(
+            worth_a_replacement(&Command::Device {
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                action: "pair".to_owned(),
+                pairing: None,
+            }),
+            "so is a device action"
+        );
+    }
+
+    /// A named command's failure with no picker open is said in the log and
+    /// nowhere else.
+    ///
+    /// It used to sit in the worker's `error` until the next picker open read
+    /// it — `snapshot` puts it in the snapshot the open sends — so a refusal
+    /// of an action from earlier was drawn as that open's own failure, before
+    /// the open had asked BlueZ anything. The two are told apart by what the
+    /// open's snapshot says: the fake radio is there and discovered, and the
+    /// only error it may carry is one of its own.
+    #[test]
+    fn an_idle_commands_failure_does_not_haunt_the_next_open() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipped: no dbus-daemon to start a private bus with");
+            return;
+        };
+        let state = Arc::new(AdapterState {
+            plugged: AtomicBool::new(true),
+            ..AdapterState::default()
+        });
+        let _daemon = FakeBlueZ::start_with_adapter(&bus, false, Some(state.clone()));
+        let (events, messages) = smithay::reexports::calloop::channel::channel::<Message>();
+        let (commands, inbox) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let worker = Worker::new(bus.connect(), events);
+            scope.spawn(move || worker.run(&inbox));
+            // A verb no picker may send, refused on the worker before the bus
+            // is touched — with no picker open to draw the refusal.
+            let _ = commands.send(Command::Device {
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                action: "levitate".to_owned(),
+                pairing: None,
+            });
+            // Then the picker opens. Dropping the last sender is what ends
+            // the worker's run, so the scope can join it below.
+            let _ = commands.send(Command::Watch(true));
+            drop(commands);
+        });
+
+        // The list the open draws, from the read it makes before anything is
+        // asked of the adapter: the idle refusal must not be in it.
+        let Message::Snapshot(opened) = next_snapshot(&messages);
+        assert!(opened.available, "the fake radio is there to draw");
+        assert_eq!(
+            opened.error, None,
+            "an idle command's failure must not be drawn as the open's own"
+        );
+
+        // Then the read that follows `StartDiscovery`, which is this open's
+        // own state — and still carries no failure, since it had none.
+        let Message::Snapshot(scanning) = next_snapshot(&messages);
+        assert!(scanning.discovering, "the open's scan is running");
+        assert_eq!(scanning.error, None);
+        assert_eq!(
+            state.starts.load(Ordering::Relaxed),
+            1,
+            "the open reached the adapter"
         );
     }
 
