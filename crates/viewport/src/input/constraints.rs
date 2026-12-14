@@ -481,15 +481,22 @@ impl ViewportState {
         let mut confined: Option<Option<ConfineRects>> = None;
         let held = root_view.map(|view| view.id);
         let may_capture = held.is_none_or(|held| self.may_capture(held));
+        // Surface-local, which is what `from - origin` is: the origin
+        // `surface_under` returns is the fictive one that makes the
+        // subtraction the surface's own coordinates at any view scale. A
+        // constraint activates only where its region allows, not merely
+        // because the pointer is somewhere over the surface.
+        let local = from - *origin;
         with_pointer_constraint(surface, pointer, |constraint| {
             let Some(constraint) = constraint else {
                 return;
             };
+            let in_region = constraint_region_allows(constraint.region(), local);
             // A constraint that exists but has not been activated does not
             // apply: activation is what the client is told about, and acting
             // before it would capture a pointer the client is not expecting.
             let (activate, apply) =
-                resolve_constraint_activation(constraint.is_active(), may_capture);
+                resolve_constraint_activation(constraint.is_active(), may_capture, in_region);
             if activate {
                 constraint.activate();
             }
@@ -632,17 +639,54 @@ impl ViewportState {
 /// Decide whether a pointer constraint should be activated and whether its
 /// lock/confinement should be applied to the current motion event.
 ///
-/// An inactive constraint whose activation is refused by `may_capture` must
-/// not be applied either — otherwise the cursor stays pinned to an unfocused
-/// surface without ever sending `locked`/`confined` to the client.
-fn resolve_constraint_activation(is_active: bool, may_capture: bool) -> (bool, bool) {
+/// An inactive constraint whose activation is refused by `may_capture` or by
+/// its own region must not be applied either — otherwise the cursor stays
+/// pinned to an unfocused surface without ever sending `locked`/`confined` to
+/// the client.
+fn resolve_constraint_activation(
+    is_active: bool,
+    may_capture: bool,
+    in_region: bool,
+) -> (bool, bool) {
     if is_active {
         (false, true)
-    } else if may_capture {
+    } else if may_capture && in_region {
         (true, true)
     } else {
         (false, false)
     }
+}
+
+/// Whether a constraint's activation region allows the pointer at `local`.
+///
+/// `local` is a point in the surface's own coordinates. `None` is the whole
+/// surface (the protocol falls back to the input region when no region is
+/// given). A region uses `RegionAttributes::contains`'s ordered add/subtract
+/// semantics, with the same two whole-surface fallbacks [`confinement_rects`]
+/// gives a shape it cannot trust: no additive rectangle (an empty region, or
+/// only subtractions — "this surface minus a hole") and more than
+/// [`MAX_CONFINE_REGION_OPERATIONS`] rectangles. Either would otherwise make
+/// activation impossible rather than merely permissive.
+pub(crate) fn constraint_region_allows(
+    region: Option<&smithay::wayland::compositor::RegionAttributes>,
+    local: Point<f64, Logical>,
+) -> bool {
+    let Some(region) = region else {
+        return true;
+    };
+    if region.rects.len() > MAX_CONFINE_REGION_OPERATIONS {
+        return true;
+    }
+    if region.rects.is_empty()
+        || !region
+            .rects
+            .iter()
+            .any(|(kind, _)| matches!(kind, RectangleKind::Add))
+    {
+        return true;
+    }
+    let point: Point<i32, Logical> = Point::from((local.x.floor() as i32, local.y.floor() as i32));
+    region.contains(point)
 }
 
 /// The rectangles a confinement region holds, or `None` when it holds none
@@ -763,10 +807,75 @@ mod tests {
 
     #[test]
     fn refused_inactive_pointer_constraint_is_neither_activated_nor_applied() {
-        assert_eq!(resolve_constraint_activation(false, false), (false, false));
-        assert_eq!(resolve_constraint_activation(false, true), (true, true));
-        assert_eq!(resolve_constraint_activation(true, false), (false, true));
-        assert_eq!(resolve_constraint_activation(true, true), (false, true));
+        assert_eq!(
+            resolve_constraint_activation(false, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_constraint_activation(false, true, true),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_constraint_activation(true, false, true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_constraint_activation(true, true, true),
+            (false, true)
+        );
+        // Outside the constraint's own region it does not activate, whatever
+        // the keyboard says.
+        assert_eq!(
+            resolve_constraint_activation(false, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_constraint_activation(false, false, false),
+            (false, false)
+        );
+        // An already-active constraint stays applied: its region is what
+        // `confine` snaps the cursor back to.
+        assert_eq!(
+            resolve_constraint_activation(true, true, false),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn an_activation_region_only_allows_points_inside_it() {
+        let region = smithay::wayland::compositor::RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, rect(0, 0, 100, 100)),
+                (RectangleKind::Subtract, rect(10, 10, 50, 50)),
+            ],
+        };
+        assert!(constraint_region_allows(
+            Some(&region),
+            Point::from((5.0, 5.0))
+        ));
+        assert!(
+            !constraint_region_allows(Some(&region), Point::from((20.0, 20.0))),
+            "a point in a subtracted hole is outside the region"
+        );
+        assert!(
+            !constraint_region_allows(Some(&region), Point::from((150.0, 5.0))),
+            "a point past the far edge is outside"
+        );
+        // No region is the whole surface, and the two shapes confinement
+        // treats as the whole surface do the same for activation.
+        assert!(constraint_region_allows(None, Point::from((999.0, 999.0))));
+        let subtract_only = smithay::wayland::compositor::RegionAttributes {
+            rects: vec![(RectangleKind::Subtract, rect(10, 10, 50, 50))],
+        };
+        assert!(constraint_region_allows(
+            Some(&subtract_only),
+            Point::from((999.0, 999.0))
+        ));
+        let empty = smithay::wayland::compositor::RegionAttributes { rects: vec![] };
+        assert!(constraint_region_allows(
+            Some(&empty),
+            Point::from((999.0, 999.0))
+        ));
     }
 
     #[test]

@@ -41,14 +41,18 @@ use wayland_protocols::wp::color_representation::v1::client::{
 use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1, wp_content_type_v1,
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
-    zwp_confined_pointer_v1, zwp_pointer_constraints_v1,
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
 };
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1;
 use wayland_protocols::wp::tearing_control::v1::client::{
     wp_tearing_control_manager_v1, wp_tearing_control_v1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -75,6 +79,9 @@ pub(crate) struct TestClient {
     pub(crate) viewporter: Option<wp_viewporter::WpViewporter>,
     pub(crate) constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub(crate) pointer_warp: Option<wp_pointer_warp_v1::WpPointerWarpV1>,
+    pub(crate) activation: Option<xdg_activation_v1::XdgActivationV1>,
+    pub(crate) activation_tokens: Vec<String>,
+    pub(crate) idle_inhibit: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
     pub(crate) tearing_manager: Option<wp_tearing_control_manager_v1::WpTearingControlManagerV1>,
     pub(crate) icon_manager: Option<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1>,
     pub(crate) color_manager: Option<wp_color_manager_v1::WpColorManagerV1>,
@@ -145,6 +152,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                 }
                 "wp_pointer_warp_v1" => {
                     state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_activation_v1" => {
+                    state.activation = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_idle_inhibit_manager_v1" => {
+                    state.idle_inhibit = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_tearing_control_manager_v1" => {
                     state.tearing_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -390,6 +403,21 @@ delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
 delegate_noop!(TestClient: ignore wp_content_type_manager_v1::WpContentTypeManagerV1);
 delegate_noop!(TestClient: ignore wp_content_type_v1::WpContentTypeV1);
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activation_tokens.push(token);
+        }
+    }
+}
+
 impl Dispatch<xdg_popup::XdgPopup, ()> for TestClient {
     fn event(
         state: &mut Self,
@@ -409,7 +437,11 @@ delegate_noop!(TestClient: ignore wp_viewporter::WpViewporter);
 delegate_noop!(TestClient: ignore wp_viewport::WpViewport);
 delegate_noop!(TestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(TestClient: ignore zwp_confined_pointer_v1::ZwpConfinedPointerV1);
+delegate_noop!(TestClient: ignore zwp_locked_pointer_v1::ZwpLockedPointerV1);
 delegate_noop!(TestClient: ignore wp_pointer_warp_v1::WpPointerWarpV1);
+delegate_noop!(TestClient: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(TestClient: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
+delegate_noop!(TestClient: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(TestClient: ignore wp_tearing_control_manager_v1::WpTearingControlManagerV1);
 delegate_noop!(TestClient: ignore wp_tearing_control_v1::WpTearingControlV1);
 delegate_noop!(TestClient: ignore wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1);

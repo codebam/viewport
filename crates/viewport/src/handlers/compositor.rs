@@ -427,6 +427,32 @@ impl CompositorHandler for ViewportState {
         // may never signal, and no later commit can replace the entry.
         self.carried_acquire_points.remove(&surface.id());
 
+        // State that holds a `WlSurface` handle must let a dead surface go
+        // here rather than waiting for a lazy prune: a held surface keeps its
+        // last committed shm buffer and the whole pool behind it mapped, and
+        // a dead surface can send neither `uninhibit` nor another hint to
+        // replace the entry.
+        if self.idle_inhibitors.iter().any(|(held, _)| held == surface) {
+            self.idle_inhibitors.retain(|(held, _)| held != surface);
+            self.refresh_idle_inhibit();
+        }
+        if let Some((hinted, _)) = self.cursor_position_hint.as_ref() {
+            if hinted == surface
+                || (smithay::utils::IsAlive::alive(hinted)
+                    && owning_root_surface(hinted) == *surface)
+            {
+                self.cursor_position_hint = None;
+            }
+        }
+        if let Some(rem) = self.remembered_confinement.as_ref() {
+            if rem.surface == *surface
+                || (smithay::utils::IsAlive::alive(&rem.surface)
+                    && owning_root_surface(&rem.surface) == *surface)
+            {
+                self.remembered_confinement = None;
+            }
+        }
+
         let was_pointer_focus = self
             .seat
             .get_pointer()

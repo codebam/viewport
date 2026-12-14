@@ -19,27 +19,63 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Viewpo
         pointer: &smithay::input::pointer::PointerHandle<Self>,
     ) {
         use smithay::wayland::pointer_constraints::with_pointer_constraint;
+        use smithay::wayland::pointer_constraints::PointerConstraint;
 
-        let over = self
-            .surface_under(pointer.current_location())
-            .map(|(under, _)| &under == surface)
-            .unwrap_or(false);
+        let location = pointer.current_location();
+        let under = self.surface_under(location);
+        let over = under.as_ref().is_some_and(|(under, _)| under == surface);
+        let local = under.as_ref().map(|(_, origin)| location - *origin);
+
+        // The asked-for kind and its activation region, from the constraint
+        // itself. Whether it may activate is then decided from the pointer's
+        // place, the keyboard focus and the desk state — the client asking is
+        // not enough.
+        let (kind, exists, region_allows) =
+            with_pointer_constraint(surface, pointer, |constraint| {
+                let kind = match constraint.as_deref() {
+                    Some(PointerConstraint::Locked(_)) => "lock",
+                    Some(PointerConstraint::Confined(_)) => "confine",
+                    None => "gone",
+                };
+                let region_allows = constraint.as_ref().is_none_or(|constraint| {
+                    constraint.region().is_none_or(|region| {
+                        local.is_some_and(|local| {
+                            crate::input::constraint_region_allows(Some(region), local)
+                        })
+                    })
+                });
+                (kind, constraint.is_some(), region_allows)
+            });
+
+        // The window the constrained surface belongs to, and whether that
+        // window is the one holding the keyboard. A surface with no view — a
+        // layer surface, the shell's page — holds no capture, and an
+        // unfocused window asking for the pointer must not get it.
+        let owning_root = super::compositor::owning_root_surface(surface);
+        let view = self.views.find_by_surface(&owning_root).map(|view| view.id);
+        let focused = view.is_some_and(|view| {
+            self.seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .and_then(|focus| {
+                    self.views
+                        .find_by_surface(focus.surface())
+                        .map(|focused| focused.id)
+                })
+                == Some(view)
+        });
         // Unconditional, unlike the per-motion narration: a client asks for
         // capture a handful of times in a session, and which kind it asked
         // for and whether we activated it is the first thing anyone needs to
         // know when a game cannot look around.
-        use smithay::wayland::pointer_constraints::PointerConstraint;
-        let kind =
-            with_pointer_constraint(surface, pointer, |constraint| match constraint.as_deref() {
-                Some(PointerConstraint::Locked(_)) => "lock",
-                Some(PointerConstraint::Confined(_)) => "confine",
-                None => "gone",
-            });
+        let allowed = exists
+            && may_activate_constraint(self.locked, self.overview, over, focused, region_allows);
         tracing::info!(
-            "pointer: a client asked for a {kind}, and the cursor is {} it",
-            if over { "over" } else { "not over" }
+            "pointer: a client asked for a {kind}, and the cursor is {} it; activation {}",
+            if over { "over" } else { "not over" },
+            if allowed { "allowed" } else { "refused" }
         );
-        if !over {
+        if !allowed {
             return;
         }
         with_pointer_constraint(surface, pointer, |constraint| {
@@ -87,6 +123,21 @@ impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Viewpo
         pointer: &smithay::input::pointer::PointerHandle<Self>,
         location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
+        // A hint is only meaningful while the lock it belongs to is active.
+        // An inactive constraint — never activated, refused activation, or
+        // already deactivated — could otherwise overwrite the one hint the
+        // compositor stores and, through `pin_cursor_to_hint`, teleport the
+        // cursor at any moment from a window nobody is using. The protocol
+        // only gives a hint to a lock that holds the pointer.
+        let active = smithay::wayland::pointer_constraints::with_pointer_constraint(
+            surface,
+            pointer,
+            |constraint| constraint.is_some_and(|constraint| constraint.is_active()),
+        );
+        if !active {
+            tracing::trace!("pointer: ignoring a cursor hint for an inactive constraint");
+            return;
+        }
         // Recorded for the lock's end, per the protocol: the hint takes
         // effect as the cursor's place when the lock is *deactivated*.
         //
@@ -404,6 +455,56 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for ViewportState {
         );
         pointer.frame(self);
         self.needs_render = true;
+    }
+}
+
+/// Whether a newly requested pointer constraint may be activated now.
+///
+/// The protocol leaves activation to the compositor's policy; this one
+/// activates only a window that holds the keyboard, on an unlocked and
+/// non-overview desk, with the pointer over the surface and inside the
+/// constraint's own region. Anything less would let a background client pin
+/// the cursor over a window the person is not using.
+fn may_activate_constraint(
+    locked: bool,
+    overview: bool,
+    over: bool,
+    focused: bool,
+    in_region: bool,
+) -> bool {
+    !locked && !overview && over && focused && in_region
+}
+
+#[cfg(test)]
+mod constraint_policy_tests {
+    use super::may_activate_constraint;
+
+    /// Activation needs every gate at once: an unlocked, non-overview desk,
+    /// the pointer over the constrained surface, that window holding the
+    /// keyboard, and the pointer inside the constraint's region.
+    #[test]
+    fn a_constraint_activates_only_for_the_focused_surface_under_the_pointer() {
+        assert!(may_activate_constraint(false, false, true, true, true));
+        assert!(
+            !may_activate_constraint(false, false, true, false, true),
+            "an unfocused window must not take the pointer"
+        );
+        assert!(
+            !may_activate_constraint(true, false, true, true, true),
+            "a locked session must not take the pointer"
+        );
+        assert!(
+            !may_activate_constraint(false, true, true, true, true),
+            "the overview must not take the pointer"
+        );
+        assert!(
+            !may_activate_constraint(false, false, false, true, true),
+            "the pointer must be over the constrained surface"
+        );
+        assert!(
+            !may_activate_constraint(false, false, true, true, false),
+            "the pointer must be inside the constraint's region"
+        );
     }
 }
 

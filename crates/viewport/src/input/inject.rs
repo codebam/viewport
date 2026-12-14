@@ -41,6 +41,7 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = InputTime::now();
         let state_bit = if pressed {
             smithay::backend::input::KeyState::Pressed
@@ -380,6 +381,7 @@ impl ViewportState {
             );
         }
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = InputTime::now();
         pointer.button(
             self,
@@ -428,6 +430,7 @@ impl ViewportState {
         };
         let position = (x, y).into();
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let under = self.surface_under(position);
         self.focus_touch_target(under.as_ref(), position, serial);
         touch.down(
@@ -467,11 +470,13 @@ impl ViewportState {
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         touch.up(
             self,
             &smithay::input::touch::UpEvent {
                 slot: inject_touch_slot(slot),
-                serial: SERIAL_COUNTER.next_serial(),
+                serial,
                 time: InputTime::now(),
             },
         );

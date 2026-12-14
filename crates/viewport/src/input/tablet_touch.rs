@@ -127,6 +127,7 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let time = event.time();
         match event.tip_state() {
             smithay::backend::input::TabletToolTipState::Down => {
@@ -235,11 +236,13 @@ impl ViewportState {
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         touch.up(
             self,
             &smithay::input::touch::UpEvent {
                 slot: event.slot(),
-                serial: SERIAL_COUNTER.next_serial(),
+                serial,
                 time: event.time(),
             },
         );
@@ -309,6 +312,7 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        self.note_user_action_serial(serial);
         let under = self.surface_under(position);
 
         // The window under the finger takes the keyboard too. There is

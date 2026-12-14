@@ -1617,3 +1617,241 @@ fn desired_vrr_follows_the_acknowledged_fullscreen_not_the_pending_request() {
         "fullscreen-mode VRR must follow the acknowledged fullscreen"
     );
 }
+
+fn place_view(h: &mut Harness, id: u32, x: i32, y: i32, width: i32, height: i32) {
+    h.state.handle_request(viewport_ipc::Request::ViewLayout(
+        viewport_ipc::request::ViewLayout {
+            id,
+            box_: viewport_ipc::geometry::PartialBox {
+                x: Some(x),
+                y: Some(y),
+                width: Some(width),
+                height: Some(height),
+            },
+            scale: None,
+            clip: None,
+            frame: None,
+            floating: false,
+            square: false,
+        },
+    ));
+    h.pump();
+}
+
+fn constraint_is_active(h: &Harness, id: u32) -> bool {
+    use smithay::wayland::pointer_constraints::with_pointer_constraint;
+
+    let surface = h
+        .state
+        .views
+        .get(id)
+        .and_then(|view| view.surface())
+        .expect("view surface");
+    let pointer = h.state.seat.get_pointer().expect("seat pointer");
+    with_pointer_constraint(&surface, &pointer, |constraint| {
+        constraint.is_some_and(|constraint| constraint.is_active())
+    })
+}
+
+/// A client whose window is under the pointer but does not hold the keyboard
+/// must not be able to capture the pointer the moment it asks. The old
+/// `new_constraint` activated on "pointer over the surface" alone, so a
+/// background window could pin the cursor as soon as the user hovered it
+/// while another window was focused.
+#[test]
+fn an_unfocused_window_cannot_activate_a_pointer_constraint() {
+    let mut h = Harness::new("unfocused-constraint");
+    let (id_a, surface_a, _xa, _ta, _ba) = h.create_and_map(400, 300, "uc-a");
+    let (id_b, _sb, _xb, _tb, _bb) = h.create_and_map(400, 300, "uc-b");
+    let qh = h.queue.handle();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+    place_view(&mut h, id_a, 10, 20, 400, 300);
+    place_view(&mut h, id_b, 600, 20, 400, 300);
+
+    // B holds the keyboard; the pointer is parked over A without a click.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id: id_b });
+    h.pump();
+    assert_eq!(h.state.focused, id_b);
+    h.state.inject_pointer(100.0, 100.0);
+    h.pump();
+    let under = h
+        .state
+        .surface_under((100.0, 100.0).into())
+        .map(|(surface, _)| surface);
+    assert_eq!(
+        under,
+        h.state.views.get(id_a).unwrap().surface(),
+        "the pointer is over A"
+    );
+
+    let _lock = constraints.lock_pointer(
+        &surface_a,
+        &pointer,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    surface_a.commit();
+    h.pump();
+    assert!(
+        !constraint_is_active(&h, id_a),
+        "an unfocused window must not activate a pointer lock on arrival"
+    );
+
+    // And the desk is not captured: a relative motion still moves the cursor.
+    h.state.inject_pointer_relative(5.0, 5.0);
+    h.pump();
+    let seat_pointer = h.state.seat.get_pointer().unwrap();
+    assert_eq!(seat_pointer.current_location(), Point::from((105.0, 105.0)));
+}
+
+/// The protocol says the intersection of the constraint's region with the
+/// surface decides where the pointer must be for it to activate. A pointer
+/// over the surface but outside the region must not activate it — neither at
+/// creation nor on a later motion — until it enters the region.
+#[test]
+fn a_pointer_constraint_outside_its_region_waits_for_the_pointer_to_enter() {
+    let mut h = Harness::new("constraint-region");
+    let (id, surface, _xdg, _top, _buf) = h.create_and_map(400, 300, "cr-region");
+    let qh = h.queue.handle();
+    let compositor = h.client.compositor.as_ref().expect("compositor").clone();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+    place_view(&mut h, id, 10, 20, 400, 300);
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id });
+    h.pump();
+    // Pointer over the surface at surface-local (200, 200) — outside the
+    // region the client is about to nominate.
+    h.state.inject_pointer(210.0, 220.0);
+    h.pump();
+
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, 100, 100);
+    let _confined = constraints.confine_pointer(
+        &surface,
+        &pointer,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    surface.commit();
+    h.pump();
+    assert!(
+        !constraint_is_active(&h, id),
+        "a constraint must not activate outside its own region"
+    );
+    // A step that stays outside the region still leaves it inactive.
+    h.state.inject_pointer_relative(1.0, 1.0);
+    h.pump();
+    assert!(
+        !constraint_is_active(&h, id),
+        "motion outside the constraint's region must not activate it"
+    );
+
+    // Once the pointer is inside the region, the next motion activates it.
+    h.state.inject_pointer(60.0, 70.0);
+    h.pump();
+    h.state.inject_pointer_relative(1.0, 1.0);
+    h.pump();
+    assert!(
+        constraint_is_active(&h, id),
+        "a motion inside the constraint's region activates it"
+    );
+}
+
+/// A locked pointer's cursor-position hint is only worth anything while the
+/// lock is active: an unfocused window's inactive lock must not overwrite the
+/// compositor's hint or teleport the pointer. Once the lock is active, the
+/// hint lands where the client asked for it.
+#[test]
+fn a_cursor_position_hint_applies_only_while_its_lock_is_active() {
+    let mut h = Harness::new("cursor-hint");
+    let (id_a, surface_a, _xa, _ta, _ba) = h.create_and_map(400, 300, "hint-a");
+    let (id_b, _sb, _xb, _tb, _bb) = h.create_and_map(400, 300, "hint-b");
+    let qh = h.queue.handle();
+    let constraints = h
+        .client
+        .constraints
+        .as_ref()
+        .expect("pointer constraints")
+        .clone();
+    let pointer = h.client.pointer.as_ref().expect("pointer").clone();
+    place_view(&mut h, id_a, 10, 20, 400, 300);
+    place_view(&mut h, id_b, 600, 20, 400, 300);
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id: id_b });
+    h.pump();
+    h.state.inject_pointer(110.0, 120.0);
+    h.pump();
+
+    let lock = constraints.lock_pointer(
+        &surface_a,
+        &pointer,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    surface_a.commit();
+    h.pump();
+    assert!(!constraint_is_active(&h, id_a), "A is not focused yet");
+    assert_eq!(
+        h.state.seat.get_pointer().unwrap().current_location(),
+        Point::from((110.0, 120.0))
+    );
+
+    // Inactive lock: the hint is ignored and the cursor does not move.
+    lock.set_cursor_position_hint(300.0, 250.0);
+    surface_a.commit();
+    h.pump();
+    assert!(
+        h.state.cursor_position_hint.is_none(),
+        "an inactive lock's hint must not overwrite the stored hint"
+    );
+    assert_eq!(
+        h.state.seat.get_pointer().unwrap().current_location(),
+        Point::from((110.0, 120.0)),
+        "an inactive lock's hint must not move the cursor"
+    );
+
+    // Focus A so the lock activates over the window.
+    h.state
+        .handle_request(viewport_ipc::Request::ViewFocus { id: id_a });
+    h.pump();
+    h.state.inject_pointer_relative(1.0, 1.0);
+    h.pump();
+    assert!(
+        constraint_is_active(&h, id_a),
+        "focusing A and moving over it activates its lock"
+    );
+
+    // Active lock: the hint is stored and pins the cursor at surface-local
+    // (300, 250) — screen (10 + 300, 20 + 250) for the window at (10, 20).
+    lock.set_cursor_position_hint(300.0, 250.0);
+    surface_a.commit();
+    h.pump();
+    assert!(
+        h.state.cursor_position_hint.is_some(),
+        "an active lock's hint is stored"
+    );
+    let loc = h.state.seat.get_pointer().unwrap().current_location();
+    assert!(
+        (loc.x - 310.0).abs() < 1e-4 && (loc.y - 270.0).abs() < 1e-4,
+        "the hint landed the cursor at {loc:?}, expected (310, 270)"
+    );
+}
