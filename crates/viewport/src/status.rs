@@ -10,7 +10,7 @@
 // The parsing is separated from the reading so it can be tested against real
 // /proc text rather than against whatever this machine happens to report.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// One sample, as the shell is told it.
@@ -369,6 +369,31 @@ impl Job {
     }
 }
 
+/// How a status worker is started on a jobs channel and an answer channel:
+/// spawn the loop that measures each job and answers it, or say why that
+/// could not be done. A named type so the retry in [`Status::ensure_worker`]
+/// and the tests hand the same shape around.
+type SpawnWorker = fn(
+    std::sync::mpsc::Receiver<Job>,
+    smithay::reexports::calloop::channel::Sender<Slow>,
+) -> std::io::Result<()>;
+
+/// The production worker: [`run_worker`] measuring with [`measure`], its
+/// wedged-mount memory starting empty.
+fn spawn_status_worker(
+    jobs: std::sync::mpsc::Receiver<Job>,
+    sink: smithay::reexports::calloop::channel::Sender<Slow>,
+) -> std::io::Result<()> {
+    // Which mounts have stopped answering is the worker's own memory: the
+    // knowledge belongs to the thread that loses the `statvfs` call, not to
+    // the sampler reading the answer. See [`disk_usage`].
+    let mut wedged = WedgedMounts::default();
+    std::thread::Builder::new()
+        .name("viewport-status".to_owned())
+        .spawn(move || run_worker(jobs, sink, move |job: &Job| measure(job, &mut wedged)))?;
+    Ok(())
+}
+
 /// Samples the machine, keeping what it needs to turn counters into rates.
 pub struct Status {
     cpu: CpuTimes,
@@ -377,9 +402,11 @@ pub struct Status {
     at: Option<Instant>,
     /// Extra mounts to report, from the bar's disk widgets.
     mounts: Vec<String>,
-    /// Mounts whose `statvfs` has already failed to answer, so that it is not
-    /// asked again. See [`disk_usage`].
-    wedged: HashSet<String>,
+    /// Mounts whose `statvfs` stopped answering, and when the answer was
+    /// given up on, so a recovered filesystem is probed again after
+    /// [`WEDGED_REPROBE_AFTER`] rather than hidden for the session. See
+    /// [`disk_usage`].
+    wedged: WedgedMounts,
     /// Whether a volume widget asked for the default sink's volume.
     want_volume: bool,
     /// Whether a mic widget asked for the default source's volume.
@@ -388,6 +415,16 @@ pub struct Status {
     /// anything that samples before the loop exists, where the slow half is
     /// simply read on the spot as it always was.
     jobs: Option<std::sync::mpsc::Sender<Job>>,
+    /// Where the worker's answers go, kept from [`Status::start`] so a failed
+    /// spawn can be retried from [`Status::ensure_worker`] instead of leaving
+    /// `jobs` unset for the session.
+    sink: Option<smithay::reexports::calloop::channel::Sender<Slow>>,
+    /// How to start the worker, likewise: [`spawn_status_worker`] in
+    /// production, a stand-in in tests.
+    spawn: SpawnWorker,
+    /// When starting the worker last failed, so the retry is paced by
+    /// [`WORKER_RETRY_AFTER`] rather than attempted every tick.
+    spawn_failed_at: Option<Instant>,
     /// Whether a sampling tick's job is with the worker. Only a sampled
     /// answer clears it — a change's answer must not be mistaken for the
     /// sample a tick is waiting on.
@@ -419,8 +456,11 @@ pub struct Status {
     /// Bumped by `configure` while a sample is in flight, so that sample's
     /// answer is recognised as priced for a bar that no longer exists.
     epoch: u64,
-    /// Audio change accumulated behind a busy sampler, flushed on its answer.
-    pending_audio: Option<PendingAudio>,
+    /// Audio changes accumulated behind a busy sampler, one entry per node,
+    /// flushed on its answer. Per node, not one slot: a sink change held
+    /// behind the busy sampler must survive a source change arriving before
+    /// the flush.
+    pending_audio: HashMap<String, PendingAudio>,
     /// Brightness step accumulated behind a busy sampler, flushed likewise.
     pending_brightness: i64,
 }
@@ -433,10 +473,13 @@ impl Default for Status {
             tx: 0,
             at: None,
             mounts: Vec::new(),
-            wedged: HashSet::new(),
+            wedged: WedgedMounts::default(),
             want_volume: false,
             want_mic: false,
             jobs: None,
+            sink: None,
+            spawn: spawn_status_worker,
+            spawn_failed_at: None,
             asked: false,
             in_flight: 0,
             slow: Slow::default(),
@@ -446,11 +489,57 @@ impl Default for Status {
             published_at: None,
             force_publish: false,
             epoch: 0,
-            pending_audio: None,
+            pending_audio: HashMap::new(),
             pending_brightness: 0,
         }
     }
 }
+
+/// Mounts whose `statvfs` stopped answering, with when the last answer was
+/// given up on.
+///
+/// A lost `statvfs` thread is not recoverable — the kernel call is blocked —
+/// so a wedged mount is not probed again on every tick. It is probed again
+/// anyway after [`WEDGED_REPROBE_AFTER`]: a filesystem that recovered while
+/// hidden should come back within a minute, and the probe costs one
+/// possibly-lost thread per minute per wedged mount, which is the same
+/// bound the worker's own deadline leaves. Until the reprobe comes due the
+/// mount reports nothing, exactly as a mount that cannot be stat'd does.
+#[derive(Debug, Default)]
+struct WedgedMounts {
+    since: HashMap<String, Instant>,
+}
+
+impl WedgedMounts {
+    /// Whether `path` is inside its reprobe interval: wedged recently enough
+    /// that asking again would only lose another thread over it.
+    fn contains(&self, path: &str) -> bool {
+        self.since
+            .get(path)
+            .is_some_and(|at| at.elapsed() < WEDGED_REPROBE_AFTER)
+    }
+
+    /// Forget a wedge that has answered: the path is healthy again.
+    fn answered(&mut self, path: &str) {
+        self.since.remove(path);
+    }
+
+    /// Record that `path` did not answer this time.
+    fn wedged(&mut self, path: &str) {
+        self.since.insert(path.to_owned(), Instant::now());
+    }
+}
+
+/// How long a mount that stopped answering stays unprobed before it is
+/// measured once more.
+const WEDGED_REPROBE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a failed status-worker spawn waits before a later tick tries
+/// again. One spawn attempt per tick would be a thread spawn per tick on a
+/// machine that cannot spawn threads at all; thirty seconds is long enough
+/// to be nothing and short enough that a transient failure at startup is
+/// retried while the session is still young.
+const WORKER_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 impl Status {
     /// Which mounts, and which audio nodes' volumes, to sample on the next
@@ -547,8 +636,11 @@ impl Status {
     /// channel like the notification service's does. The compositor never
     /// waits: a tick reports the last answer and asks for the next.
     ///
-    /// A failure to spawn is not fatal — the sampler falls back to reading the
-    /// slow half in line, which is what it did before there was a thread.
+    /// A failure to spawn is not fatal now — the sampler falls back to
+    /// reading the slow half in line — and it is not fatal for the session
+    /// either: the sink and the spawner are kept, and [`Self::ensure_worker`]
+    /// retries the spawn from a later tick, so one failed spawn cannot leave
+    /// every tick after it paying the inline multi-second deadlines.
     pub fn start(
         &mut self,
         sink: smithay::reexports::calloop::channel::Sender<Slow>,
@@ -557,26 +649,73 @@ impl Status {
         // configured yet at startup, so this is one `statvfs` on the root
         // filesystem and no subprocess at all.
         self.slow = measure(&Job::default(), &mut self.wedged);
+        self.sink = Some(sink);
+        self.spawn_worker()
+    }
 
+    /// Start the worker on a fresh channel, recording the sink for a retry
+    /// even when the spawn refused.
+    ///
+    /// `Err` says the thread would not start; `jobs` stays unset and the
+    /// failure time is recorded, so [`Self::ensure_worker`] measures inline
+    /// for [`WORKER_RETRY_AFTER`] and then tries again.
+    fn spawn_worker(&mut self) -> std::io::Result<()> {
         let (sender, jobs) = std::sync::mpsc::channel::<Job>();
-        // Which mounts have stopped answering is the worker's own memory: the
-        // knowledge belongs to the thread that loses the `statvfs` call, not to
-        // the sampler reading the answer. See [`disk_usage`].
-        let mut wedged = HashSet::new();
-        std::thread::Builder::new()
-            .name("viewport-status".to_owned())
-            .spawn(move || run_worker(jobs, sink, move |job: &Job| measure(job, &mut wedged)))?;
-        self.jobs = Some(sender);
-        Ok(())
+        let sink = self.sink.clone().expect("start records the sink first");
+        match (self.spawn)(jobs, sink) {
+            Ok(()) => {
+                self.jobs = Some(sender);
+                self.spawn_failed_at = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.spawn_failed_at = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether there is a worker to ask, starting one when there is not and
+    /// the last attempt is old enough to retry.
+    ///
+    /// Called from every place that would otherwise measure inline, so a
+    /// spawn that failed at startup is retried on a later tick instead of
+    /// paying the inline deadlines for the rest of the session. A status
+    /// that was never started has no sink to answer through and stays
+    /// unthreaded, as it always did.
+    fn ensure_worker(&mut self) -> bool {
+        if self.jobs.is_some() {
+            return true;
+        }
+        if self.sink.is_none() {
+            return false;
+        }
+        let due = self
+            .spawn_failed_at
+            .is_none_or(|at| at.elapsed() >= WORKER_RETRY_AFTER);
+        if !due {
+            return false;
+        }
+        match self.spawn_worker() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("the status worker could not start: {e}");
+                false
+            }
+        }
     }
 
     /// Hand one job to the worker; `true` when it was taken. A worker that
-    /// has gone leaves `asked` unset, so the next tick asks again.
+    /// has gone leaves `asked` unset, drops the mailbox, and asks for a
+    /// respawn on the next tick, so the next tick asks again rather than
+    /// measuring inline forever behind a dead thread.
     fn send(&mut self, job: Job) -> bool {
         let Some(jobs) = &self.jobs else {
             return false;
         };
         if jobs.send(job).is_err() {
+            self.jobs = None;
+            self.spawn_failed_at = None;
             return false;
         }
         self.in_flight = self.in_flight.saturating_add(1);
@@ -586,7 +725,9 @@ impl Status {
     /// Whether a change asked for now would have to wait behind the sampler.
     fn busy(&self) -> bool {
         self.jobs.is_some()
-            && (self.in_flight > 0 || self.pending_audio.is_some() || self.pending_brightness != 0)
+            && (self.in_flight > 0
+                || !self.pending_audio.is_empty()
+                || self.pending_brightness != 0)
     }
 
     /// Flush what accumulated behind a busy sampler as one job each, priced
@@ -596,7 +737,17 @@ impl Status {
         if self.jobs.is_none() {
             return;
         }
-        if let Some(pending) = self.pending_audio.take() {
+        // One job per node, sink first. Coalescing is per node rather than
+        // one shared slot, so a sink change held behind the busy sampler
+        // survives a source change arriving before the flush instead of
+        // being overwritten by it. A change that nets to nothing — steps
+        // cancelling, toggles cancelling — runs nothing.
+        let mut pending: Vec<PendingAudio> = std::mem::take(&mut self.pending_audio)
+            .into_values()
+            .filter(|pending| pending.delta != 0 || pending.mute)
+            .collect();
+        pending.sort_by_key(|pending| pending.node != SINK);
+        for pending in pending {
             let delta = i32::try_from(pending.delta).unwrap_or(if pending.delta < 0 {
                 i32::MIN
             } else {
@@ -704,20 +855,19 @@ impl Status {
         }
 
         // Behind a busy sampler a scroll coalesces instead of queueing a job
-        // per wheel step; `absorb` flushes it as one job on the next answer.
-        if self.busy() {
-            let pending = self.pending_audio.get_or_insert(PendingAudio {
-                node: node.to_owned(),
-                delta: 0,
-                mute: false,
-            });
-            if pending.node != node {
-                *pending = PendingAudio {
+        // per wheel step; `absorb` flushes it as one job per node on the next
+        // answer. A worker that is not there but could be — one whose spawn
+        // failed at startup — is retried first, so this does not measure in
+        // line forever behind it.
+        if self.ensure_worker() && self.busy() {
+            let pending = self
+                .pending_audio
+                .entry(node.to_owned())
+                .or_insert(PendingAudio {
                     node: node.to_owned(),
                     delta: 0,
                     mute: false,
-                };
-            }
+                });
             pending.delta = pending.delta.saturating_add(delta.unwrap_or(0) as i64);
             pending.mute ^= mute;
             return false;
@@ -756,8 +906,10 @@ impl Status {
         if delta == 0 {
             return false;
         }
-        // Behind a busy sampler presses accumulate into one step.
-        if self.busy() {
+        // Behind a busy sampler presses accumulate into one step. A failed
+        // worker spawn is retried first, as in `set_audio`, so this does not
+        // measure in line forever behind it.
+        if self.ensure_worker() && self.busy() {
             self.pending_brightness = self.pending_brightness.saturating_add(delta as i64);
             return false;
         }
@@ -838,6 +990,10 @@ impl Status {
             epoch: self.epoch,
             ..Job::default()
         };
+        // A worker whose spawn failed is retried here rather than measuring
+        // inline on every tick for the session; once it exists the slow half
+        // below goes through the channel as ever.
+        self.ensure_worker();
         match &self.jobs {
             Some(_) => {
                 if slow && !self.busy() {
@@ -927,7 +1083,7 @@ fn run_worker<F>(
 /// `statvfs` has already refused to answer, and every command is given a
 /// deadline and killed. What this returns is an answer, which is what frees
 /// the slot the next tick asks in.
-fn measure(job: &Job, wedged: &mut HashSet<String>) -> Slow {
+fn measure(job: &Job, wedged: &mut WedgedMounts) -> Slow {
     // Before anything is read: a job that changes the sink is measured as the
     // change left it, which is the reason it waits for `wpctl` at all.
     for args in &job.set {
@@ -1094,17 +1250,20 @@ const UNMEASURED: f64 = -1.0;
 /// and cannot be interrupted, so the thread that entered it is lost. Losing
 /// one is survivable; losing one every tick is not, which is what asking again
 /// would do, so `wedged` remembers a path that did not answer and reports
-/// nothing for it from then on — the same figures a mount that cannot be
-/// stat'd already reports, and a widget with no figures is already how such a
-/// mount draws. The trade is that a mount which recovers stays hidden until
-/// the compositor starts again; a leaked thread every two seconds for the rest
-/// of a session is the other side of it.
+/// nothing for it — the same figures a mount that cannot be stat'd already
+/// reports, and a widget with no figures is already how such a mount draws.
+/// The entry carries when the answer was given up on, and after
+/// [`WEDGED_REPROBE_AFTER`] the mount is measured once more: a filesystem
+/// that recovered while hidden comes back within a minute, at the price of
+/// one possibly-lost thread per minute per wedged mount, which is the bound
+/// this deadline exists to keep. A reprobe that answers clears the entry; one
+/// that does not restarts the interval.
 ///
 /// An unreadable mount used to answer `(0.0, 0.0)`, which is exactly what a
 /// completely full filesystem answers. The bar hid its disk module for both,
 /// so the one reading that matters — a disk with no space left — was the one
 /// it was least likely to show.
-fn disk_usage(path: &str, wedged: &mut HashSet<String>) -> Option<(f64, f64)> {
+fn disk_usage(path: &str, wedged: &mut WedgedMounts) -> Option<(f64, f64)> {
     disk_usage_within(path, wedged, MEASURE_DEADLINE, disk_usage_now)
 }
 
@@ -1112,7 +1271,7 @@ fn disk_usage(path: &str, wedged: &mut HashSet<String>) -> Option<(f64, f64)> {
 /// hangs can be tested without a filesystem that hangs.
 fn disk_usage_within<F>(
     path: &str,
-    wedged: &mut HashSet<String>,
+    wedged: &mut WedgedMounts,
     deadline: Duration,
     stat: F,
 ) -> Option<(f64, f64)>
@@ -1136,10 +1295,15 @@ where
         return stat(path);
     }
     match rx.recv_timeout(deadline) {
-        Ok(usage) => usage,
+        Ok(usage) => {
+            // An answer forgets the wedge, whether it came back inside the
+            // interval or on the reprobe that proved the mount healthy.
+            wedged.answered(path);
+            usage
+        }
         Err(_) => {
             tracing::warn!("statvfs {path}: no answer in {deadline:?}; not asking for it again");
-            wedged.insert(path.to_owned());
+            wedged.wedged(path);
             None
         }
     }
@@ -2329,7 +2493,7 @@ Inter-|   Receive                                                |  Transmit
             }
         };
 
-        let mut wedged = HashSet::new();
+        let mut wedged = WedgedMounts::default();
         // A deadline no live mount needs, against a call that never answers.
         let deadline = Duration::from_millis(50);
         assert_eq!(
@@ -2366,12 +2530,12 @@ Inter-|   Receive                                                |  Transmit
 
     #[test]
     fn a_mount_that_answers_is_reported_through_the_deadline() {
-        let mut wedged = HashSet::new();
+        let mut wedged = WedgedMounts::default();
         let usage = disk_usage_within("/live", &mut wedged, MEASURE_DEADLINE, |_path| {
             Some((10.0, 20.0))
         });
         assert_eq!(usage, Some((10.0, 20.0)));
-        assert!(wedged.is_empty(), "an answer is not a wedge");
+        assert!(wedged.since.is_empty(), "an answer is not a wedge");
     }
 
     #[test]
@@ -2379,11 +2543,11 @@ Inter-|   Receive                                                |  Transmit
         // The whole point of the `Option`: a `statvfs` that fails must not be
         // reported as `0.0` free, which is what a completely full filesystem
         // says. `-1` on the wire is what hides the widget.
-        let mut wedged = HashSet::new();
+        let mut wedged = WedgedMounts::default();
         let usage = disk_usage_within("/gone", &mut wedged, MEASURE_DEADLINE, |_path| None);
         assert_eq!(usage, None, "a failed statvfs has no figures");
         assert!(
-            wedged.is_empty(),
+            wedged.since.is_empty(),
             "a refusal that came back is not a wedge — only silence is"
         );
     }
@@ -2417,5 +2581,150 @@ Inter-|   Receive                                                |  Transmit
             .expect("answered");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "42");
+    }
+
+    #[test]
+    fn a_wedged_mount_is_reprobed_after_the_interval_and_recovers() {
+        // A mount that timed out once used to stay hidden for the whole
+        // session. The wedge now carries when it happened: inside the
+        // interval it is not asked again, after it the path is measured
+        // once more, and an answer that comes back clears the entry.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let stat = {
+            let calls = std::sync::Arc::clone(&calls);
+            move |_path: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((10.0, 20.0))
+            }
+        };
+
+        let mut wedged = WedgedMounts::default();
+        wedged.since.insert(
+            "/dead".to_owned(),
+            Instant::now() - (WEDGED_REPROBE_AFTER + Duration::from_secs(1)),
+        );
+        assert!(!wedged.contains("/dead"), "the interval has passed");
+
+        let usage = disk_usage_within("/dead", &mut wedged, Duration::from_secs(2), stat.clone());
+        assert_eq!(usage, Some((10.0, 20.0)), "a recovered mount reports again");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "and was measured once");
+        assert!(
+            wedged.since.is_empty(),
+            "an answering reprobe forgets the wedge"
+        );
+
+        // Wedged again just now: inside the interval, no thread is spent.
+        let mut wedged = WedgedMounts::default();
+        wedged.wedged("/dead");
+        assert!(
+            wedged.contains("/dead"),
+            "a fresh wedge is inside the interval"
+        );
+        assert_eq!(
+            disk_usage_within("/dead", &mut wedged, Duration::from_secs(2), stat),
+            None
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "not probed again inside the interval"
+        );
+    }
+
+    #[test]
+    fn a_failed_worker_spawn_is_retried_on_a_later_tick() {
+        // One spawn failure used to leave the sampler measuring inline on
+        // the compositor thread for the whole session. The retry is paced
+        // by the failure time: no attempt on the next tick, an attempt once
+        // the interval has passed, and the successful retry takes jobs.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+        fn refuse_then_hold(
+            _jobs: std::sync::mpsc::Receiver<Job>,
+            _sink: smithay::reexports::calloop::channel::Sender<Slow>,
+        ) -> std::io::Result<()> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("refused"))
+        }
+
+        fn hold(
+            jobs: std::sync::mpsc::Receiver<Job>,
+            _sink: smithay::reexports::calloop::channel::Sender<Slow>,
+        ) -> std::io::Result<()> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            // Hold the receiver so the channel stays open; the test drains
+            // the jobs through the sender it kept.
+            std::thread::spawn(move || for _job in jobs {});
+            Ok(())
+        }
+
+        let (sink, _source) = smithay::reexports::calloop::channel::channel::<Slow>();
+        let mut status = Status {
+            sink: Some(sink),
+            spawn: refuse_then_hold,
+            ..Status::default()
+        };
+
+        assert!(status.start(status.sink.clone().expect("a sink")).is_err());
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1, "the first attempt");
+        assert!(
+            status.jobs.is_none(),
+            "no worker, so the tick still measures in line"
+        );
+
+        // Inside the retry interval the tick must not try again.
+        assert!(!status.ensure_worker(), "not due yet");
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1, "no attempt was spent");
+
+        // Backdate the failure past the interval and let the spawner win.
+        status.spawn = hold;
+        status.spawn_failed_at =
+            Some(Instant::now() - (WORKER_RETRY_AFTER + Duration::from_secs(1)));
+        assert!(status.ensure_worker(), "the retry starts the worker");
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2, "and is spent once");
+        assert!(status.jobs.is_some(), "jobs now go to the worker");
+        assert!(status.ensure_worker(), "and a live worker is not respawned");
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2, "no third attempt");
+    }
+
+    #[test]
+    fn audio_changes_coalesce_per_node_behind_a_busy_sampler() {
+        // A sink change coalesced behind a busy sampler used to be silently
+        // overwritten when a source change arrived before the flush. Each
+        // node keeps its own pending change now, so both flush — sink
+        // first — as one job each.
+        let (mut status, rx) = held_worker();
+        status.configure(Vec::new(), false, false, true);
+        status.sample(); // the sampling job: the sampler is busy now
+        assert!(!status.set_audio(SINK, Some(5), true));
+        assert!(!status.set_audio(SOURCE, Some(3), false));
+
+        let first = rx.try_recv().expect("the sampling job");
+        assert!(first.set.is_empty(), "it is the tick's, not a change");
+        status.absorb(Slow {
+            sampled: true,
+            ..Slow::default()
+        });
+
+        let sink = rx.try_recv().expect("the sink's coalesced change");
+        assert_eq!(
+            sink.set,
+            audio_args(SINK, Some(5), true),
+            "the sink change survived the source change arriving"
+        );
+        assert_eq!(sink.osd, Some(viewport_ipc::event::StatusOsd::Volume));
+        // The sink job frees the way for the source job behind it.
+        status.absorb(Slow {
+            sampled: false,
+            ..Slow::default()
+        });
+        let source = rx.try_recv().expect("the source's coalesced change");
+        assert_eq!(source.set, audio_args(SOURCE, Some(3), false));
+        assert_eq!(source.osd, Some(viewport_ipc::event::StatusOsd::Microphone));
+        assert!(rx.try_recv().is_err(), "nothing else piles up");
     }
 }
