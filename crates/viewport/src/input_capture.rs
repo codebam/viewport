@@ -18,8 +18,8 @@ use reis::{
 };
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+        PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::keyboard::{FilterResult, KeymapFile, ModifiersState, SerializedMods},
     reexports::calloop::{PostAction, RegistrationToken},
@@ -791,6 +791,14 @@ pub struct Connections {
     live: HashMap<OwnedObjectPath, Connection>,
     active: Option<Active>,
     next_activation: u32,
+    /// The Ctrl and Alt keycodes currently held — both sides of each, which is
+    /// what the two flags below are made of.
+    ///
+    /// Ctrl and Alt exist twice on a keyboard and each side is its own
+    /// keycode, while the flags answer "is Ctrl (or Alt) held". Kept as a set
+    /// so that letting go of one side cannot clear a modifier the other side
+    /// is still holding — see `note_chord_modifier`.
+    chord_keys: HashSet<u32>,
     ctrl: bool,
     alt: bool,
     down_keys: HashSet<u32>,
@@ -798,6 +806,62 @@ pub struct Connections {
     suppressed_keys: HashSet<u32>,
     suppressed_buttons: HashSet<u32>,
     modifiers: Option<smithay::input::keyboard::SerializedMods>,
+}
+
+impl Connections {
+    /// Move the chord flags by the modifier key that was pressed or released.
+    ///
+    /// The left and right Ctrl (and Alt) are separate keycodes that both mean
+    /// "Ctrl" (or "Alt") to the chord. A single bool per modifier was cleared
+    /// by the release of *either* side, so a user holding both sides — or
+    /// merely letting go of the right-hand one first — disarmed the emergency
+    /// escape chord while the modifier was still down.
+    fn note_chord_modifier(&mut self, code: u32, pressed: bool) {
+        const LEFT_CTRL: u32 = 29;
+        const RIGHT_CTRL: u32 = 97;
+        const LEFT_ALT: u32 = 56;
+        const RIGHT_ALT: u32 = 100;
+        if !matches!(code, LEFT_CTRL | RIGHT_CTRL | LEFT_ALT | RIGHT_ALT) {
+            return;
+        }
+        if pressed {
+            self.chord_keys.insert(code);
+        } else {
+            self.chord_keys.remove(&code);
+        }
+        self.ctrl = self.chord_keys.contains(&LEFT_CTRL) || self.chord_keys.contains(&RIGHT_CTRL);
+        self.alt = self.chord_keys.contains(&LEFT_ALT) || self.chord_keys.contains(&RIGHT_ALT);
+    }
+
+    /// Forget every modifier the chord was armed with.
+    ///
+    /// Called where a capture ends: the flags latch the last transition seen
+    /// while one was active, and a session that ends under `Ctrl+Alt+Escape`
+    /// leaves both set, so the next lone Escape would re-fire the chord.
+    fn clear_chord_modifiers(&mut self) {
+        self.chord_keys.clear();
+        self.ctrl = false;
+        self.alt = false;
+    }
+
+    /// Drop a key suppression a press has made moot.
+    ///
+    /// `suppressed_keys` holds the physical release of a key a capture was
+    /// still holding when it ended: the release is the capture's to swallow so
+    /// the focused client is never handed a release for a press it did not
+    /// see. A release only comes once per press, so a *press* of the same
+    /// keycode means the record can never be closed — the device went away, or
+    /// the session was torn down mid-hold. Keeping the record would swallow the
+    /// new press's release instead and leave the key stuck down in whatever
+    /// client received the press.
+    fn forget_lost_key_release(&mut self, code: u32) {
+        self.suppressed_keys.remove(&code);
+    }
+
+    /// The button half of [`Connections::forget_lost_key_release`].
+    fn forget_lost_button_release(&mut self, button: u32) {
+        self.suppressed_buttons.remove(&button);
+    }
 }
 
 struct Connection {
@@ -1105,13 +1169,17 @@ impl crate::state::ViewportState {
             // removal itself; removing it again is a no-op.
             self.loop_handle.remove(live.token);
         }
-        // Whatever press the dead session was holding will never get its
-        // release from the device that made it, and a suppression left behind
-        // is not scoped to that device: it is keyed by keycode, so the *next*
-        // press of that key from the real keyboard would have its release
-        // swallowed and stay stuck down in the focused client.
-        self.input_capture_connections.suppressed_keys.clear();
-        self.input_capture_connections.suppressed_buttons.clear();
+        // The suppressions `deactivate_input_capture` may have just opened stay
+        // where they are. They are the physical releases of the keys and
+        // buttons the dead session was still holding, and swallowing them is
+        // what keeps the focused client from being handed a release for a
+        // press it never saw. They are keyed by keycode rather than by
+        // session, so clearing them here threw away the pending releases of a
+        // live desk along with the dead session's — every one of them then
+        // arrived at a local client as an orphan release. A record whose
+        // release never comes is dropped by the next press of that key
+        // (`forget_lost_key_release`), which is the only thing that can prove
+        // it can never be closed.
         if let Some(entry) = crate::dbus_util::lock_unpoisoned(&self.input_capture_shared.0)
             .sessions
             .get_mut(session)
@@ -1311,8 +1379,9 @@ impl crate::state::ViewportState {
         // itself — leaves both set, and the next lone Escape then re-fires the
         // chord: it is swallowed instead of reaching the focused client, and
         // every enabled session is suspended with no modifier held at all.
-        self.input_capture_connections.ctrl = false;
-        self.input_capture_connections.alt = false;
+        // The set the flags are derived from is forgotten with them, or the
+        // release of one side would put the flag back.
+        self.input_capture_connections.clear_chord_modifiers();
         // The keys the capture was still holding: let go of them in the seat
         // before their physical releases are swallowed. Every press went into
         // the seat with the event intercepted, so a key left there keeps its
@@ -1583,12 +1652,10 @@ impl crate::state::ViewportState {
                 InputEvent::Keyboard { event } => {
                     let code = event.key_code().raw().saturating_sub(8);
                     let pressed = event.state() == KeyState::Pressed;
-                    match code {
-                        29 | 97 => self.input_capture_connections.ctrl = pressed,
-                        56 | 100 => self.input_capture_connections.alt = pressed,
-                        _ => {}
-                    }
+                    self.input_capture_connections
+                        .note_chord_modifier(code, pressed);
                     if pressed {
+                        self.input_capture_connections.forget_lost_key_release(code);
                         self.input_capture_connections.down_keys.insert(code);
                     } else {
                         self.input_capture_connections.down_keys.remove(&code);
@@ -1598,6 +1665,8 @@ impl crate::state::ViewportState {
                 InputEvent::PointerButton { event } => {
                     let button = event.button_code();
                     if event.state() == ButtonState::Pressed {
+                        self.input_capture_connections
+                            .forget_lost_button_release(button);
                         self.input_capture_connections.down_buttons.insert(button);
                     } else {
                         self.input_capture_connections.down_buttons.remove(&button);
@@ -1619,10 +1688,13 @@ impl crate::state::ViewportState {
             // capture began) is still physically up; leaving the flag latched
             // let the capture-release chord fire on its own later, with no
             // modifier held at all.
-            match code {
-                29 | 97 => self.input_capture_connections.ctrl = pressed,
-                56 | 100 => self.input_capture_connections.alt = pressed,
-                _ => {}
+            self.input_capture_connections
+                .note_chord_modifier(code, pressed);
+            if pressed {
+                // A suppression left over from an earlier capture is waiting
+                // for a release that never came; the press that just arrived
+                // proves it, and this press's release has to get through.
+                self.input_capture_connections.forget_lost_key_release(code);
             }
             // A chord that asks to fire during capture is handed back to the
             // local path, which runs the binding and suppresses the key;
@@ -1666,20 +1738,33 @@ impl crate::state::ViewportState {
                     return CaptureRoute::Local;
                 }
             }
+            // The emergency release chord — and only while there is a capture
+            // for it to release.
+            //
+            // With no capture active the keys are the focused client's, the
+            // chord included: it used to be read off the modifier flags alone,
+            // and the flags are maintained whether or not a session is up, so
+            // every `Ctrl+Alt+Escape` typed at a desk with no capture was
+            // swallowed and suspended whatever sessions happened to exist. A
+            // client holding a shortcuts inhibitor is the same case: it is
+            // the only thing receiving keys, and the compositor has no capture
+            // to take them back from.
             if code == 1
                 && pressed
+                && self.input_capture_connections.active.is_some()
                 && self.input_capture_connections.ctrl
                 && self.input_capture_connections.alt
             {
                 self.input_capture_connections.suppressed_keys.insert(code);
-                // Recorded before `update_input_capture_key` puts it into the
-                // seat: `suspend_input_capture` below releases only
-                // `captured_keys`, so without this the chord's Escape stays
-                // pressed in the seat and absorbs the next one.
-                if let Some(active) = self.input_capture_connections.active.as_mut() {
-                    active.captured_keys.insert(code);
-                }
-                self.update_input_capture_key::<I>(event);
+                // Deliberately *not* in `captured_keys`, and deliberately not
+                // fed into the seat: the chord is the compositor's, so this
+                // Escape is never sent over EI. `captured_keys` is what
+                // `release_peer_input` sends releases for before the peer is
+                // told to stop emulating, and a release for a press the remote
+                // session never saw is exactly the unmatched event both sides
+                // are told to avoid. The seat needs no record of it either —
+                // the press was never put into it — and the physical release
+                // that follows is swallowed by `suppressed_keys`.
                 self.suspend_input_capture();
                 self.sync_input_capture_modifiers();
                 return CaptureRoute::Intercepted;
@@ -1688,6 +1773,12 @@ impl crate::state::ViewportState {
         if let InputEvent::PointerButton { event } = event {
             let button = event.button_code();
             let pressed = event.state() == ButtonState::Pressed;
+            if pressed {
+                // As for a key above: a press closes a suppression whose
+                // release never arrived.
+                self.input_capture_connections
+                    .forget_lost_button_release(button);
+            }
             // A button binding that asks to fire during capture is handed
             // back to the local path, as for a key above.
             if pressed && self.capture_allows_button::<I>(event) {
@@ -1733,18 +1824,16 @@ impl crate::state::ViewportState {
             let from = pointer.current_location();
             let to = match event {
                 InputEvent::PointerMotion { event } => from + event.delta(),
+                // The whole glass, as the local path reads it: an absolute
+                // device names a fraction of the desk, not of whichever output
+                // the space happens to iterate first. Folding it onto one
+                // output put every captured position on that monitor and left
+                // the barriers on the others unreachable.
                 InputEvent::PointerMotionAbsolute { event } => {
-                    let Some(geometry) = self
-                        .space
-                        .outputs()
-                        .next()
-                        .and_then(|output| self.space.output_geometry(output))
-                    else {
+                    let Some(to) = self.touch_position(event) else {
                         return CaptureRoute::Local;
                     };
-                    self.glass_to_content(
-                        event.position_transformed(geometry.size) + geometry.loc.to_f64(),
-                    )
+                    to
                 }
                 _ => return CaptureRoute::Local,
             };
@@ -1854,15 +1943,10 @@ impl crate::state::ViewportState {
                 }
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let output_geometry = self
-                    .space
-                    .outputs()
-                    .next()
-                    .and_then(|output| self.space.output_geometry(output));
-                if let Some(geometry) = output_geometry {
-                    let to = self.glass_to_content(
-                        event.position_transformed(geometry.size) + geometry.loc.to_f64(),
-                    );
+                // Read on the whole glass, as the barrier above read it, so
+                // the delta the peer gets is the move the desk would have made
+                // with the pointer on whichever monitor the device names.
+                if let Some(to) = self.touch_position(event) {
                     let cursor = self
                         .seat
                         .get_pointer()
@@ -2487,6 +2571,44 @@ mod tests {
         }
     }
 
+    /// An absolute pointer event — a touchscreen or tablet in absolute mode —
+    /// reporting the fraction of the glass it is pointing at, which is what the
+    /// compositor scales against the layout.
+    struct FakeAbsolute {
+        x: f64,
+        y: f64,
+    }
+
+    impl Event<FakeBackend> for FakeAbsolute {
+        fn time(&self) -> smithay::backend::input::InputTime {
+            smithay::backend::input::InputTime::now()
+        }
+
+        fn device(&self) -> FakeDevice {
+            FakeDevice
+        }
+    }
+
+    impl smithay::backend::input::AbsolutePositionEvent<FakeBackend> for FakeAbsolute {
+        fn x(&self) -> f64 {
+            self.x
+        }
+
+        fn y(&self) -> f64 {
+            self.y
+        }
+
+        fn x_transformed(&self, width: i32) -> f64 {
+            self.x * f64::from(width)
+        }
+
+        fn y_transformed(&self, height: i32) -> f64 {
+            self.y * f64::from(height)
+        }
+    }
+
+    impl smithay::backend::input::PointerMotionAbsoluteEvent<FakeBackend> for FakeAbsolute {}
+
     impl smithay::backend::input::Device for FakeDevice {
         fn id(&self) -> String {
             "fake".into()
@@ -2517,7 +2639,7 @@ mod tests {
         type PointerAxisEvent = smithay::backend::input::UnusedEvent;
         type PointerButtonEvent = FakeButton;
         type PointerMotionEvent = smithay::backend::input::UnusedEvent;
-        type PointerMotionAbsoluteEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionAbsoluteEvent = FakeAbsolute;
         type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
         type GestureSwipeUpdateEvent = smithay::backend::input::UnusedEvent;
         type GestureSwipeEndEvent = smithay::backend::input::UnusedEvent;
@@ -2604,6 +2726,48 @@ mod tests {
         })
     }
 
+    /// A live input-capture session whose EI peer has bound and acknowledged
+    /// its devices, with the event loop that carries the peer's requests and
+    /// everything the peer was sent. `barriers` are the glass edges the
+    /// session's capture activates on.
+    fn peer_capture(
+        barriers: Vec<Barrier>,
+    ) -> (
+        smithay::reexports::calloop::EventLoop<'static, ViewportState>,
+        ViewportState,
+        PeerEvents,
+        std::thread::JoinHandle<()>,
+        OwnedObjectPath,
+    ) {
+        let (peer_stream, our_stream) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let received: PeerEvents = Arc::new(Mutex::new(Vec::new()));
+        let peer = ei_peer(peer_stream, Arc::clone(&received));
+
+        let (mut event_loop, mut state) = dispatchable_state();
+        let session = test_session();
+        portal_session(&mut state, &session, barriers);
+        state.connect_input_capture_eis(session.clone(), 1, our_stream, SUPPORTED_CAPABILITIES);
+
+        // Nothing can be captured until the peer has bound its devices and
+        // acknowledged them; that conversation only moves on dispatch.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state
+            .input_capture_connections
+            .live
+            .get(&session)
+            .is_none_or(|live| live.ready.len() < 2)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the peer never bound its devices"
+            );
+            event_loop
+                .dispatch(std::time::Duration::from_millis(20), &mut state)
+                .expect("dispatch");
+        }
+        (event_loop, state, received, peer, session)
+    }
+
     fn capture(session: &OwnedObjectPath) -> Active {
         Active {
             session: session.clone(),
@@ -2633,6 +2797,38 @@ mod tests {
         InputEvent::PointerButton {
             event: FakeButton { button, state },
         }
+    }
+
+    /// An absolute pointer event: the fraction of the glass a touchscreen or
+    /// absolute-mode tablet names.
+    fn absolute_event(x: f64, y: f64) -> InputEvent<FakeBackend> {
+        InputEvent::PointerMotionAbsolute {
+            event: FakeAbsolute { x, y },
+        }
+    }
+
+    /// A portal session the compositor knows about, enabled and served over
+    /// EI, so the input path offers it the desk. `barriers` are the glass edges
+    /// that activate it.
+    fn portal_session(
+        state: &mut ViewportState,
+        session: &OwnedObjectPath,
+        barriers: Vec<Barrier>,
+    ) {
+        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
+            .sessions
+            .insert(
+                session.clone(),
+                Session {
+                    generation: 1,
+                    app_id: "org.example.App".into(),
+                    started: true,
+                    capabilities: SUPPORTED_CAPABILITIES,
+                    enabled: true,
+                    eis: true,
+                    barriers,
+                },
+            );
     }
 
     /// Feeds a key into the seat the way a consumed capture event does: with
@@ -2669,6 +2865,64 @@ mod tests {
                 "Alt released by {code}"
             );
         }
+    }
+
+    /// Ctrl and Alt are each two keycodes on a keyboard, and the chord asks
+    /// whether the modifier is held — not whether the *last* transition of
+    /// either keycode was a release. One bool per modifier was cleared by the
+    /// release of either side, so letting go of the right-hand Ctrl while the
+    /// left was still down disarmed the emergency chord.
+    #[test]
+    fn releasing_one_side_of_a_modifier_keeps_the_chord_armed() {
+        let mut state = test_state();
+        state.input_capture_connections.active = Some(capture(&test_session()));
+        for code in [LEFT_CTRL, RIGHT_CTRL, LEFT_ALT] {
+            let _ = state.intercept_input_capture(&key_event(code, KeyState::Pressed));
+        }
+
+        let _ = state.intercept_input_capture(&key_event(RIGHT_CTRL, KeyState::Released));
+        assert!(
+            state.input_capture_connections.ctrl,
+            "the left-hand Ctrl is still holding the chord armed"
+        );
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Intercepted,
+            "the chord still fires"
+        );
+        assert!(state.input_capture_connections.active.is_none());
+    }
+
+    /// The chord releases a capture, so with none to release it is the focused
+    /// client's like any other chord. Read off the modifier flags alone — which
+    /// are maintained whether or not a session is up — every
+    /// `Ctrl+Alt+Escape` typed at a desk with no capture was swallowed, and
+    /// every enabled session was suspended with it.
+    #[test]
+    fn the_escape_chord_is_the_clients_without_a_capture() {
+        let mut state = test_state();
+        let session = test_session();
+        portal_session(&mut state, &session, Vec::new());
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            assert_eq!(
+                state.intercept_input_capture(&key_event(code, KeyState::Pressed)),
+                CaptureRoute::Local,
+                "no capture is active"
+            );
+        }
+
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Local,
+            "with no capture to release, the Escape belongs to the focused client"
+        );
+        assert!(
+            crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
+                .sessions
+                .get(&session)
+                .is_some_and(|entry| entry.enabled),
+            "the session was left running"
+        );
     }
 
     /// A modifier the capture is still holding when the session stops: the
@@ -3123,26 +3377,23 @@ mod tests {
     }
 
     /// What a disconnect must leave behind, whatever route tore the session
-    /// down: no active capture, no connection, no suppression that would
-    /// swallow the next press of the same key, and nothing latched.
+    /// down: no active capture, no connection, nothing latched, and the seat
+    /// letting go of what the dead session held.
+    ///
+    /// The suppression `deactivate_input_capture` just opened is *not* one of
+    /// them. It is the physical release of a key the dead session was still
+    /// holding: the press went over EI, the local clients never saw it, and
+    /// swallowing the release is what keeps them from being handed one for a
+    /// press that never existed. Clearing it here — keyed by keycode, not by
+    /// session — threw away a live desk's pending releases along with the dead
+    /// session's. A record whose release can never arrive is dropped by the
+    /// next press of that key instead, which is the only event that can prove
+    /// it will never close.
     #[test]
-    fn a_disconnect_leaves_no_suppression_or_modifier_behind() {
+    fn a_disconnect_keeps_the_release_of_a_key_the_dead_session_held() {
         let mut state = test_state();
         let session = test_session();
-        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
-            .sessions
-            .insert(
-                session.clone(),
-                Session {
-                    generation: 1,
-                    app_id: "org.example.App".into(),
-                    started: true,
-                    capabilities: SUPPORTED_CAPABILITIES,
-                    enabled: true,
-                    eis: true,
-                    barriers: Vec::new(),
-                },
-            );
+        portal_session(&mut state, &session, Vec::new());
         state.input_capture_connections.active = Some(capture(&session));
         state.input_capture_connections.ctrl = true;
         capture_key(&mut state, LEFT_CTRL, KeyState::Pressed);
@@ -3160,7 +3411,13 @@ mod tests {
         assert!(state.input_capture_connections.live.is_empty());
         assert!(state.input_capture_connections.modifiers.is_none());
         assert!(!state.input_capture_connections.ctrl && !state.input_capture_connections.alt);
-        assert!(state.input_capture_connections.suppressed_keys.is_empty());
+        assert!(
+            state
+                .input_capture_connections
+                .suppressed_keys
+                .contains(&LEFT_CTRL),
+            "the release the dead session was holding still has an owner"
+        );
         assert!(state
             .input_capture_connections
             .suppressed_buttons
@@ -3175,8 +3432,21 @@ mod tests {
             "the seat let go of the Ctrl the dead session held"
         );
 
-        // Nothing is left to swallow the physical release, so it reaches the
-        // local path instead of being eaten by a session that is gone.
+        // The physical release that follows is the capture's to swallow: it
+        // closes its record without reaching a local client that never saw the
+        // press.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
+            CaptureRoute::Intercepted
+        );
+        assert!(state.input_capture_connections.suppressed_keys.is_empty());
+
+        // And the suppression does not outlive its release: the next press of
+        // the key is the desk's, and so is its release.
+        assert_eq!(
+            state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Pressed)),
+            CaptureRoute::Local
+        );
         assert_eq!(
             state.intercept_input_capture(&key_event(LEFT_CTRL, KeyState::Released)),
             CaptureRoute::Local
@@ -3304,45 +3574,7 @@ mod tests {
     /// Ctrl is down and repeating it into whatever has focus there.
     #[test]
     fn a_capture_that_ends_mid_chord_releases_its_keys_over_ei() {
-        let (peer_stream, our_stream) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let received: PeerEvents = Arc::new(Mutex::new(Vec::new()));
-        let peer = ei_peer(peer_stream, Arc::clone(&received));
-
-        let (mut event_loop, mut state) = dispatchable_state();
-        let session = test_session();
-        crate::dbus_util::lock_unpoisoned(&state.input_capture_shared.0)
-            .sessions
-            .insert(
-                session.clone(),
-                Session {
-                    generation: 1,
-                    app_id: "org.example.App".into(),
-                    started: true,
-                    capabilities: SUPPORTED_CAPABILITIES,
-                    enabled: true,
-                    eis: true,
-                    barriers: Vec::new(),
-                },
-            );
-        state.connect_input_capture_eis(session.clone(), 1, our_stream, SUPPORTED_CAPABILITIES);
-
-        // Nothing can be captured until the peer has bound its devices and
-        // acknowledged them; that conversation only moves on dispatch.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while state
-            .input_capture_connections
-            .live
-            .get(&session)
-            .is_none_or(|live| live.ready.len() < 2)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the peer never bound its devices"
-            );
-            event_loop
-                .dispatch(std::time::Duration::from_millis(20), &mut state)
-                .expect("dispatch");
-        }
+        let (event_loop, mut state, received, peer, session) = peer_capture(Vec::new());
 
         assert!(state.activate_input_capture(session.clone(), 1, (10.0, 10.0).into(), None));
         // A chord typed into the capture: a modifier and a button, both still
@@ -3450,6 +3682,142 @@ mod tests {
         );
 
         drop(received);
+        drop(state);
+        drop(event_loop);
+        peer.join().expect("peer thread");
+    }
+
+    /// The emergency chord is the compositor's own key: it is never sent over
+    /// EI, so the peer must not be handed a release for a press it never saw.
+    /// Recording the chord's Escape in `captured_keys` before suspending — it
+    /// was put there so `release_peer_input` would close a press that had only
+    /// ever gone into the seat — sent exactly that unmatched release, which is
+    /// the event both sides of the protocol are told to avoid.
+    #[test]
+    fn the_escape_chord_sends_the_peer_no_unmatched_release() {
+        let (event_loop, mut state, received, peer, session) = peer_capture(Vec::new());
+        assert!(state.activate_input_capture(session.clone(), 1, (10.0, 10.0).into(), None));
+
+        for code in [LEFT_CTRL, LEFT_ALT] {
+            assert_eq!(
+                state.intercept_input_capture(&key_event(code, KeyState::Pressed)),
+                CaptureRoute::Intercepted
+            );
+        }
+        assert_eq!(
+            state.intercept_input_capture(&key_event(ESCAPE, KeyState::Pressed)),
+            CaptureRoute::Intercepted
+        );
+        assert!(
+            state.input_capture_connections.active.is_none(),
+            "the chord suspended the capture"
+        );
+
+        drop(state);
+        drop(event_loop);
+        peer.join().expect("peer thread");
+        let received = received.lock().unwrap();
+
+        assert!(
+            !received.iter().any(|event| matches!(
+                event,
+                reis::event::EiEvent::KeyboardKey(key) if key.key == ESCAPE
+            )),
+            "the peer was sent an Escape, or the release of one, that it never saw pressed"
+        );
+        // The modifiers the capture was holding are still closed out on the
+        // wire, so the assertion above is not a capture that sent nothing.
+        for wanted in [
+            eis::keyboard::KeyState::Press,
+            eis::keyboard::KeyState::Released,
+        ] {
+            assert!(
+                received.iter().any(|event| matches!(
+                    event,
+                    reis::event::EiEvent::KeyboardKey(key)
+                        if key.key == LEFT_CTRL && key.state == wanted
+                )),
+                "the peer saw the Ctrl press and its release"
+            );
+        }
+    }
+
+    /// An absolute pointer names a fraction of the whole glass, not of one
+    /// output: the local path scales it across the layout's bounding box, while
+    /// the capture paths folded it onto whichever output the space happened to
+    /// list first. Every captured position then landed on that monitor, and a
+    /// barrier on any other monitor could never be crossed from an absolute
+    /// device.
+    #[test]
+    fn an_absolute_pointer_is_read_across_the_whole_glass() {
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::utils::Transform;
+
+        // Two 1920x1080 monitors side by side, with the capture armed on the
+        // right edge of the second one.
+        let barrier = Barrier {
+            id: 1,
+            x1: 3840,
+            y1: 0,
+            x2: 3840,
+            y2: 1080,
+        };
+        let (event_loop, mut state, _received, peer, session) = peer_capture(vec![barrier]);
+        // The handles stay alive for the test: dropping one takes its screen
+        // off the space.
+        let outputs = [0, 1920]
+            .into_iter()
+            .enumerate()
+            .map(|(index, x)| {
+                let output = Output::new(
+                    format!("TEST-{}", index + 1),
+                    PhysicalProperties {
+                        size: (0, 0).into(),
+                        subpixel: Subpixel::Unknown,
+                        make: "Viewport".to_owned(),
+                        model: "Test".to_owned(),
+                        serial_number: String::new(),
+                    },
+                );
+                let mode = Mode {
+                    size: (1920, 1080).into(),
+                    refresh: 60_000,
+                };
+                output.change_current_state(
+                    Some(mode),
+                    Some(Transform::Normal),
+                    None,
+                    Some((0, 0).into()),
+                );
+                output.set_preferred(mode);
+                state.map_output_at(&output, (x, 0));
+                output
+            })
+            .collect::<Vec<_>>();
+        state
+            .seat
+            .get_pointer()
+            .expect("a pointer")
+            .set_location((3000.0, 500.0).into());
+
+        // The far right of the glass: past the second monitor's 3840th column,
+        // and nowhere near the first monitor the old code folded it onto.
+        assert_eq!(
+            state.intercept_input_capture(&absolute_event(1.0, 500.0 / 1080.0)),
+            CaptureRoute::Intercepted,
+            "the barrier on the second monitor was crossed"
+        );
+        assert_eq!(
+            state
+                .input_capture_connections
+                .active
+                .as_ref()
+                .map(|active| active.session.clone()),
+            Some(session),
+            "the motion activated the session whose barrier it crossed"
+        );
+
+        drop(outputs);
         drop(state);
         drop(event_loop);
         peer.join().expect("peer thread");
