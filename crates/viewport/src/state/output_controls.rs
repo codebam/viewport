@@ -386,41 +386,99 @@ impl ViewportState {
 
     /// Turn variable refresh on or off for every output that supports it.
     ///
-    /// Whole-session rather than per-output, as in C (`src/output.c:315`): the
-    /// config key is not under `outputs`, and a display that cannot do it says
-    /// so rather than failing the commit.
+    /// Whole-session policy rather than a per-output switch, as in C
+    /// (`src/output.c:315`): the config key is not under `outputs`, and a
+    /// display that cannot do it says so rather than failing the commit.
+    ///
+    /// What each head is *asked* for is still its own answer, though. A head
+    /// with a `vrr` override keeps it — this default fills in for the heads
+    /// that have none — and an on-demand head still waits for a fullscreen
+    /// window before it is switched on. Asking every surface for `enabled`
+    /// instead switched a head configured `vrr = "off"` back on at startup and
+    /// then left the frame loop to switch it off again on the next frame.
     pub fn set_adaptive_sync(&mut self, enabled: bool) {
         self.adaptive_sync = enabled;
+        // Worked out before the backend is borrowed: `desired_vrr` reads the
+        // space and the views, which the surfaces borrow would not allow.
+        let Some(wanted) = self.udev.as_ref().map(|udev| {
+            udev.surfaces()
+                .map(|surface| (surface.output.clone(), self.desired_vrr(&surface.output)))
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
         let Some(udev) = self.udev.as_mut() else {
             return;
         };
+        let now = std::time::Instant::now();
+        let mut changed = false;
         for surface in udev.surfaces_mut() {
+            let name = surface.output.name();
+            let Some(&want) = wanted
+                .iter()
+                .find(|(output, _)| *output == surface.output)
+                .map(|(_, want)| want)
+            else {
+                continue;
+            };
+            let before = self
+                .output_vrr_effective
+                .get(&name)
+                .copied()
+                .unwrap_or(false);
+            // A refusal already measured under these conditions holds until
+            // its backoff runs out, exactly as in `update_output_vrr`: the
+            // failed DRM call is what the backoff exists to stop paying, and
+            // a head whose per-head mode did not move is bought nothing by
+            // being asked again here.
+            if surface.vrr_retry_at.is_some_and(|at| at > now) {
+                continue;
+            }
             let result = surface
                 .drm_output
-                .with_compositor(|compositor| compositor.use_vrr(enabled));
+                .with_compositor(|compositor| compositor.use_vrr(want));
             match result {
                 Ok(()) => {
-                    self.output_vrr_wanted
-                        .insert(surface.output.name(), enabled);
-                    self.output_vrr_effective
-                        .insert(surface.output.name(), enabled);
+                    // Asked, not assumed: a compositor that accepted the
+                    // request can still report the property off, and the
+                    // layout, the badge and every client are told from the
+                    // effective answer.
+                    let effective = surface
+                        .drm_output
+                        .with_compositor(|compositor| compositor.vrr_enabled());
+                    self.output_vrr_effective.insert(name.clone(), effective);
+                    self.output_vrr_wanted.insert(name.clone(), want);
+                    surface.vrr_refused = None;
+                    surface.vrr_retry_at = None;
                     tracing::info!(
                         "adaptive sync {} on {}",
-                        if enabled { "on" } else { "off" },
-                        surface.output.name()
+                        if effective { "on" } else { "off" },
+                        name
                     );
+                    changed |= effective != before;
                     // The conditions a tearing refusal was measured under
                     // just changed, so the answer may have changed with it.
                     surface.clear_tearing_refusal();
                 }
                 // Not an error worth stopping for: most panels do not do it,
-                // and asking is how you find out. Nothing changed, so nothing
-                // is cleared.
-                Err(e) => tracing::debug!(
-                    "adaptive sync unavailable on {}: {e}",
-                    surface.output.name()
-                ),
+                // and asking is how you find out. The refusal is recorded on
+                // the surface so the retry comes on its clock instead of
+                // immediately, and `output_vrr_wanted` is left alone for the
+                // reason `update_output_vrr` gives: a refused request written
+                // there reads as "already in force" and is never asked again.
+                Err(e) => {
+                    if surface.vrr_refused != Some(want) {
+                        surface.vrr_refused = Some(want);
+                        tracing::debug!("adaptive sync unavailable on {name}: {e}");
+                    }
+                    surface.vrr_retry_at = Some(now + crate::udev::VRR_REFUSAL_BACKOFF);
+                }
             }
+        }
+        // What the heads now report is part of the layout the shell and every
+        // output-management client read, so a change here has to reach them.
+        if changed {
+            self.notify_output_layout();
         }
     }
 
@@ -641,6 +699,42 @@ mod output_control_tests {
         assert!(
             body.contains("output_power_state.changed("),
             "set_outputs_enabled must tell output-power watchers about a blank"
+        );
+    }
+
+    /// `adaptive_sync` is the session-wide default, not an override of a
+    /// head's own `vrr` mode: a head pinned off stays off, an on-demand head
+    /// still waits for a fullscreen window, and what is recorded is what the
+    /// compositor reports rather than what was asked of it. The startup path
+    /// needs a DRM backend, so its contract is pinned on the source.
+    #[test]
+    fn adaptive_sync_applies_each_heads_own_answer() {
+        let body = method_body(
+            include_str!("output_controls.rs"),
+            "pub fn set_adaptive_sync",
+        );
+        assert!(
+            body.contains("self.desired_vrr("),
+            "each surface has to be asked for its own head's answer, not for the \
+             session-wide default"
+        );
+        assert!(
+            body.contains("compositor.use_vrr(want)"),
+            "the per-head answer is what reaches the hardware"
+        );
+        assert!(
+            body.contains("compositor.vrr_enabled()"),
+            "the effective value is the compositor's read-back, not the request: a \
+             request that was taken can still leave the property off"
+        );
+        assert!(
+            body.contains("surface.vrr_retry_at = Some("),
+            "a refused request has to arm the backoff the frame loop already honours, \
+             or the panel that cannot do it is asked again on the next frame"
+        );
+        assert!(
+            body.contains("notify_output_layout()"),
+            "what the head now reports is part of the layout its clients read"
         );
     }
 

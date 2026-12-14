@@ -163,16 +163,29 @@ impl ViewportState {
         if self.casts.len() != before {
             tracing::info!("stopped sharing on pipewire node {node}");
         }
-        if self.casts.is_empty() && self.pending_shares.is_empty() {
-            // Nothing is being shared, so the connection is not worth holding.
-            self.pipewire = None;
-        }
+        // Nothing is being shared any more, so the connection is not worth
+        // holding — unless a share is still waiting for its node, which is a
+        // live stream of its own and keeps it up until `finish_share` settles
+        // that record.
+        self.release_pipewire_if_idle();
         if before > 0 && self.casts.is_empty() {
             self.notify(&viewport_ipc::Event::ScreencastActive { active: false });
         }
         // Which also takes the deadline with it: a clock left armed for a
         // share nobody is watching is a desktop that never settles.
         self.pace_casts();
+    }
+
+    /// Let the PipeWire connection go when nothing is left that uses it.
+    ///
+    /// Both lists count: every entry in either holds a live stream of its own,
+    /// one being watched and one whose node is still being waited on. Called
+    /// from every site that can empty the last of them, because the connection
+    /// is what keeps the daemon's stream proxies — and their fds — alive.
+    fn release_pipewire_if_idle(&mut self) {
+        if self.casts.is_empty() && self.pending_shares.is_empty() {
+            self.pipewire = None;
+        }
     }
 
     /// How often a share is worth a frame of its own.
@@ -2349,6 +2362,12 @@ impl ViewportState {
     /// refusal goes out from here, and the stream comes back out of
     /// `casts`, because a stream with no node is one no consumer can ever
     /// reach, and nobody but this deadline knows it exists.
+    ///
+    /// The tail runs either way. A share named before the deadline and stopped
+    /// by its consumer inside that window is no longer in `casts` either: this
+    /// record is the last thing keeping the connection up, and returning early
+    /// on the already-answered path leaked one connection — and everything the
+    /// daemon held behind it — for the rest of the session.
     fn finish_share(&mut self, id: u64) {
         let Some(at) = self.pending_shares.iter().position(|share| share.id == id) else {
             return;
@@ -2358,32 +2377,29 @@ impl ViewportState {
         // Claiming the failure is what keeps the two answers from ever both
         // going out. It succeeds unless the node arrived first — in which
         // case the Ok reply is already gone, the stream is a working one,
-        // and there is nothing here left to do but throw the record away.
-        if !share.arrival.fail() {
-            return;
-        }
-        tracing::warn!(
-            "pipewire never named the stream for {}, refusing the share",
-            share.name
-        );
-        share
-            .reply
-            .refuse("pipewire did not give the stream a node");
+        // and there is nothing left to settle but the record this just took
+        // out.
+        if share.arrival.fail() {
+            tracing::warn!(
+                "pipewire never named the stream for {}, refusing the share",
+                share.name
+            );
+            share
+                .reply
+                .refuse("pipewire did not give the stream a node");
 
-        let before = self.casts.len();
-        self.casts.retain(|cast| cast.stream.id != share.stream_id);
-        if self.casts.len() != before {
-            tracing::info!("took the unnamed stream for {} back", share.name);
+            let before = self.casts.len();
+            self.casts.retain(|cast| cast.stream.id != share.stream_id);
+            if self.casts.len() != before {
+                tracing::info!("took the unnamed stream for {} back", share.name);
+            }
+            if before > 0 && self.casts.is_empty() {
+                self.notify(&viewport_ipc::Event::ScreencastActive { active: false });
+            }
         }
-        if self.casts.is_empty() && self.pending_shares.is_empty() {
-            // As in `stop_cast`: nothing is being shared, so the connection
-            // is not worth holding. The pending shares count alongside the
-            // casts — each of them still holds a live stream of its own.
-            self.pipewire = None;
-        }
-        if before > 0 && self.casts.is_empty() {
-            self.notify(&viewport_ipc::Event::ScreencastActive { active: false });
-        }
+        // The record is gone whichever way this settled, and it was one of the
+        // two things holding the connection.
+        self.release_pipewire_if_idle();
         // As in `stop_cast`: the deadline goes with the last share.
         self.pace_casts();
     }
@@ -2483,6 +2499,52 @@ mod screencast_pace_tests {
         assert!(ViewportState::should_pace(false, true, false));
         assert!(ViewportState::should_pace(false, false, true));
         assert!(ViewportState::should_pace(true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod cast_teardown_tests {
+    /// A share's record outlives its reply by up to `NODE_TIMEOUT`, and the
+    /// consumer can stop the stream inside that window. `stop_cast` then knows
+    /// the record still needs the connection and rightly leaves it up; the
+    /// deadline is the only thing left that can let it go — and it used to
+    /// return early on the already-named path, leaving one connection, and
+    /// everything the daemon held behind it, alive for the rest of the
+    /// session. A live PipeWire connection cannot be built in a unit test, so
+    /// the shape of the only path that settles a share is pinned instead.
+    #[test]
+    fn a_share_settled_after_its_node_arrived_still_releases_the_connection() {
+        let source = include_str!("screencast.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn finish_share(")
+            .expect("finish_share in the source");
+        let rest = &source[start..];
+        let end = rest.find("\n    }\n").map_or(rest.len(), |end| end + 6);
+        let body = &rest[..end];
+
+        // Only the guard that found no such record may leave early: a share
+        // whose node did arrive still has to give the connection back.
+        assert_eq!(
+            body.matches("return;").count(),
+            1,
+            "finish_share must not return early once the record is in hand — the \
+             already-named path is the one that leaked the connection"
+        );
+        let guard = body.find("return;").expect("the no-such-share guard");
+        let release = body
+            .find("self.release_pipewire_if_idle();")
+            .expect("settling a share has to let an idle connection go");
+        assert!(
+            guard < release,
+            "the release has to come after the only early return, so it runs \
+             whichever way the share settled"
+        );
+        assert!(
+            !body.contains("self.pipewire = None;"),
+            "the emptiness rule lives in release_pipewire_if_idle, so no path can \
+             acquire its own slightly different copy of it"
+        );
     }
 }
 
