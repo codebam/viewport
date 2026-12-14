@@ -115,15 +115,21 @@ pub fn pump<C: Send + 'static>(
 /// Read one signal feed to its end, handing each message over and reporting
 /// the end however it came.
 ///
-/// Split from [`pump`] so the stopping rules are tested without a bus: the
-/// messages are handed over in order, the first error is logged and stops the
-/// feed — an error here is the connection going away rather than one bad
-/// message to skip past, which is why they are not flattened away — a clean
-/// end is logged too, and `ended` runs exactly once, on error and on clean
-/// end alike. `feed` is only for the log lines, which name the thread whose
-/// feed it was.
-fn drive<T, E, I>(feed: &str, messages: I, mut handle: impl FnMut(&T), ended: impl FnOnce())
-where
+/// Split from [`pump`] so the stopping rules are tested without a bus, and
+/// shared with the tray's own pump — its handler is a closure rather than a
+/// `fn`, so it cannot go through [`pump`], but the stopping rules must not be
+/// a second copy. The messages are handed over in order, the
+/// first error is logged and stops the feed — an error here is the connection
+/// going away rather than one bad message to skip past, which is why they are
+/// not flattened away — a clean end is logged too, and `ended` runs exactly
+/// once, on error and on clean end alike. `feed` is only for the log lines,
+/// which name the thread whose feed it was.
+pub(crate) fn drive<T, E, I>(
+    feed: &str,
+    messages: I,
+    mut handle: impl FnMut(&T),
+    ended: impl FnOnce(),
+) where
     I: IntoIterator<Item = Result<T, E>>,
     E: std::fmt::Display,
 {
