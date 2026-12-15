@@ -583,9 +583,7 @@ impl ViewportState {
         // second at 60 Hz and a quarter of one at 240 Hz. Stamping the last
         // release (and the first empty round, for a clock armed with nothing
         // ever released) keeps the stretch a second at every rate.
-        if released {
-            self.barrier_quiet_since = Some(std::time::Instant::now());
-        } else if self.barrier_quiet_since.is_none() {
+        if released || self.barrier_quiet_since.is_none() {
             self.barrier_quiet_since = Some(std::time::Instant::now());
         }
         let quiet_done = self

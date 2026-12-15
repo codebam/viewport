@@ -3014,18 +3014,21 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
                 self.sync_eis_modifiers();
                 self.sync_logo_held();
             }
-            InputEvent::DeviceRemoved { device } => {
-                // Nothing is released here. Smithay emits the release of every
-                // key this device still holds *before* it announces the removal
-                // (see `VirtualKeyboardData::destroyed`), so those have already
-                // run through the regular release path — the holds finished,
-                // the page told, the client that saw the press given the
-                // release. Sweeping the seat here would release every *other*
-                // keyboard's keys as well: a sibling virtual keyboard's press,
-                // or a physical key somebody is still holding down.
-                if self.virtual_keyboard_keymaps.remove(&device.id()) {
-                    self.restore_virtual_keymap();
-                }
+            // Nothing is released here. Smithay emits the release of every
+            // key this device still holds *before* it announces the removal
+            // (see `VirtualKeyboardData::destroyed`), so those have already
+            // run through the regular release path — the holds finished,
+            // the page told, the client that saw the press given the
+            // release. Sweeping the seat here would release every *other*
+            // keyboard's keys as well: a sibling virtual keyboard's press,
+            // or a physical key somebody is still holding down.
+            //
+            // The removal is the guard: only a device that actually held a
+            // keymap of its own has anything to restore.
+            InputEvent::DeviceRemoved { device }
+                if self.virtual_keyboard_keymaps.remove(&device.id()) =>
+            {
+                self.restore_virtual_keymap();
             }
             _ => (),
         }

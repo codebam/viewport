@@ -1007,6 +1007,14 @@
             # only skip, and the portal half of the suite goes untested.
             dbus
 
+            # tests/xwayland-xtest-portal.test.sh asks Xwayland's liboeffis to
+            # reach `org.freedesktop.portal.Desktop` on that session bus; the
+            # frontend is activated by name from the bus's service dirs. A
+            # NixOS profile supplies it; a runner has no profile, so without
+            # the package the strict CI run sees no portal frontend and fails
+            # the suite instead of exercising it.
+            xdg-desktop-portal
+
             # And for tests/clipboard.test.sh, which needs a real client to
             # offer a real selection and another to ask for it: a Wayland
             # selection exists only while the client offering it is running,

@@ -3901,14 +3901,13 @@ mod tests {
             .unwrap();
         let connection = probe.connection.clone().expect("a connected session");
 
-        // Fill the socket the way a burst of motion would.
+        // Fill the socket the way a burst of motion would. `write_all` reports
+        // how much went in by looping itself, and a full buffer surfaces as
+        // the `WouldBlock` that ends the fill.
         loop {
-            match filler.write(&[0u8; 8192]) {
-                Ok(_) => {}
-                Err(e) => {
-                    assert_eq!(e.kind(), ErrorKind::WouldBlock, "filling the socket failed");
-                    break;
-                }
+            if let Err(e) = filler.write_all(&[0u8; 8192]) {
+                assert_eq!(e.kind(), ErrorKind::WouldBlock, "filling the socket failed");
+                break;
             }
         }
         let _ = connection.add_seat(Some("test"), BitFlags::<DeviceCapability>::empty());

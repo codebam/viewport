@@ -478,7 +478,8 @@ impl ViewportState {
                     fd,
                     smithay::reexports::rustix::io::FdFlags::empty(),
                 )
-                .map_err(std::io::Error::from)
+                .map_err(std::io::Error::from)?;
+                crate::shell_client::restore_termination_signals()
             });
         }
 
@@ -1742,6 +1743,29 @@ pub(crate) fn initial_configure_sent(toplevel: &ToplevelSurface) -> bool {
             // claiming "not sent" would send a second one.
             .unwrap_or(true)
     })
+}
+
+/// Clear the termination signals the compositor masks for its own signalfd.
+///
+/// `main` blocks SIGTERM/SIGINT on every thread before any is spawned so
+/// calloop's signalfd is the only reader, and a signal mask is inherited across
+/// fork and exec. A child started without this has SIGTERM blocked: the
+/// compositor's stop path sends SIGTERM and falls through to SIGKILL without
+/// the child ever being asked to shut down. Restoring the default mask here is
+/// async-signal-safe, so it is safe inside a `pre_exec` closure.
+pub(crate) fn restore_termination_signals() -> std::io::Result<()> {
+    // SAFETY: only sigset_t setup and sigprocmask, which POSIX makes
+    // async-signal-safe; nothing allocates or takes a lock.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Where the shell process is.

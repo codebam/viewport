@@ -329,7 +329,14 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
 struct Worker {
     connection: crate::dbus::sync::Connection,
     events: smithay::reexports::calloop::channel::Sender<Message>,
-    last: NetworkSnapshot,
+    /// The last snapshot sent, or `None` when the next read is owed an
+    /// answer regardless of what it says.
+    ///
+    /// `None` on open is what makes a picker opening on a machine with no
+    /// NetworkManager get `available: false` instead of silence: the empty
+    /// snapshot equals the initial one, so an unconditional comparison would
+    /// drop the only answer the picker ever needed.
+    last: Option<NetworkSnapshot>,
     /// Whether a picker is up. While it is not, a signal is still received —
     /// the match rule stays — and the refresh it asks for is dropped; a
     /// command somebody sent by name is still acted on, and reports itself in
@@ -428,7 +435,7 @@ impl Worker {
         Self {
             connection,
             events,
-            last: NetworkSnapshot::default(),
+            last: None,
             watching: false,
             error: None,
             cache: Cache::default(),
@@ -475,6 +482,13 @@ impl Worker {
                         // where their one-click-join flag is shown, and a
                         // connection added since it was last open should not
                         // wait out the cache.
+                        //
+                        // The last snapshot is forgotten first so the open
+                        // always answers, even when the honest answer is the
+                        // empty default snapshot (a machine with no
+                        // NetworkManager). Without this the picker waits for
+                        // an update that was equal to `last` and never sent.
+                        self.last = None;
                         self.cache.known_at = None;
                         self.refresh();
                         self.scan();
@@ -482,7 +496,7 @@ impl Worker {
                         // Forgotten, so that the next open sends a snapshot
                         // rather than comparing against a list from an hour
                         // ago and deciding nothing changed.
-                        self.last = NetworkSnapshot::default();
+                        self.last = None;
                         self.cache.security.clear();
                         self.error = None;
                         self.cache.scan_asked = None;
@@ -547,10 +561,10 @@ impl Worker {
     /// Read everything and send it, if it is not what was sent last.
     fn refresh(&mut self) {
         let snapshot = self.read();
-        if snapshot == self.last {
+        if self.last.as_ref() == Some(&snapshot) {
             return;
         }
-        self.last = snapshot.clone();
+        self.last = Some(snapshot.clone());
         let _ = self.events.send(Message::Snapshot(snapshot));
     }
 
@@ -577,13 +591,13 @@ impl Worker {
                 tracing::warn!(
                     "network: the bus did not answer within {BUS_TIMEOUT:?}; keeping the last snapshot"
                 );
-                return self.last.clone();
+                return self.last.clone().unwrap_or_default();
             }
             Deadline::Unspawned(error) => {
                 tracing::warn!(
                     "network: the bus could not be asked: no deadline thread: {error}; keeping the last snapshot"
                 );
-                return self.last.clone();
+                return self.last.clone().unwrap_or_default();
             }
         };
         // Nothing comes back from a read that timed out, which leaves the
@@ -2401,8 +2415,16 @@ mod tests {
 
     impl Bus {
         fn start() -> Option<Self> {
+            // `dbus-daemon --session` asks for `/etc/dbus-1/session.conf`,
+            // which NixOS supplies and a CI runner does not. Use the
+            // repository's private config, as the shell integration suites do,
+            // so the test bus has no host services to activate either.
+            let config = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/private-session.conf"
+            );
             let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address"])
+                .args(["--config-file", config, "--nofork", "--print-address"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()

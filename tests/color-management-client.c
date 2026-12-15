@@ -517,9 +517,11 @@ static int mode_parametric(struct state *state)
 	struct description seen = { .status = DESCRIPTION_PENDING };
 	struct wp_image_description_v1 *description =
 		wp_image_description_creator_params_v1_create(creator);
+	/* `create` is a destructor request: it destroys the creator proxy even
+	 * when it returns NULL, so the creator must not be destroyed again on
+	 * any path below. */
 	if (!description) {
 		fputs("create returned nothing\n", stderr);
-		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	wp_image_description_v1_add_listener(description, &description_listener,
@@ -528,23 +530,19 @@ static int mode_parametric(struct state *state)
 	if (await_description(state, &seen) != 0) {
 		perror("awaiting the description");
 		wp_image_description_v1_destroy(description);
-		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	if (seen.status != DESCRIPTION_READY2) {
 		fprintf(stderr, "expected ready2, saw status %d\n", seen.status);
 		wp_image_description_v1_destroy(description);
-		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	if (seen.identity_hi == 0 && seen.identity_lo == 0) {
 		fputs("ready2 carried the reserved identity 0\n", stderr);
 		wp_image_description_v1_destroy(description);
-		wp_image_description_creator_params_v1_destroy(creator);
 		return 1;
 	}
 	wp_image_description_v1_destroy(description);
-	wp_image_description_creator_params_v1_destroy(creator);
 	return 0;
 }
 

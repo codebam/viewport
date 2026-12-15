@@ -179,6 +179,15 @@ struct SurfaceEffect {
     history: RegionHistory,
 }
 
+/// The parts of a surface effect a frame element is built from: the id, the
+/// commit it was made at, the requested regions, and the history to diff.
+type FrameState = (
+    Id,
+    CommitCounter,
+    Option<Arc<Vec<Rectangle<i32, Logical>>>>,
+    RegionHistory,
+);
+
 impl SurfaceEffect {
     /// Carry the effect's committed state into a frame element.
     ///
@@ -186,15 +195,7 @@ impl SurfaceEffect {
     /// than the committed region), so toggling it advances the commit, and a
     /// forced effect carries no history: the whole surface cannot be named by
     /// what the region list drew.
-    fn frame_state(
-        &mut self,
-        force_blur: bool,
-    ) -> (
-        Id,
-        CommitCounter,
-        Option<Arc<Vec<Rectangle<i32, Logical>>>>,
-        RegionHistory,
-    ) {
+    fn frame_state(&mut self, force_blur: bool) -> FrameState {
         self.set_forced(force_blur);
         let history = if force_blur {
             RegionHistory::default()
@@ -836,7 +837,7 @@ impl BackgroundEffectRenderElement {
         )];
         let texture_src = captured_source(captured, clamped, texture.size());
         with_damage_scratch(
-            &cell,
+            cell,
             |cache| &mut cache.damage,
             |damage| {
                 frame.render_texture_from_to(
@@ -992,7 +993,7 @@ impl BackgroundEffectRenderElement {
         // allocation instead of reallocating it — the same contract draw_gles
         // keeps.
         with_damage_scratch(
-            &cell,
+            cell,
             |cache| &mut cache.damage,
             |damage| frame.draw_background_blur(&image, texture_src, clamped, damage, self.alpha),
         )
