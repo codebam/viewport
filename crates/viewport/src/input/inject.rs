@@ -341,6 +341,7 @@ impl ViewportState {
         self.pointer_absolute_to((x, y).into(), InputTime::now());
         self.needs_render = true;
         self.cursor_activity();
+        self.flush_pointer_refresh();
     }
 
     /// A pointer button from the control socket rather than from libinput.
@@ -387,6 +388,7 @@ impl ViewportState {
         );
         pointer.frame(self);
         self.cursor_activity();
+        self.flush_pointer_refresh();
     }
 
     /// A wheel turned from the control socket rather than from libinput.
@@ -532,6 +534,7 @@ impl ViewportState {
 
         self.move_pointer(from, delta, confine_to.as_ref(), time);
         self.cursor_activity();
+        self.flush_pointer_refresh();
     }
 
     /// A scroll, smooth or in wheel notches.

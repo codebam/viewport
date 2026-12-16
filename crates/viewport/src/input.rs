@@ -728,6 +728,9 @@ impl ViewportState {
 
             _ => {}
         }
+        // A drag ended from inside a pointer operation only scheduled its
+        // re-hit-test; run it now that the pointer has come back out.
+        self.flush_pointer_refresh();
     }
 
     /// One key press or release.
@@ -1297,6 +1300,10 @@ impl ViewportState {
                 },
             );
             pointer.frame(self);
+            // The grab's `unset` ended the drag while Smithay held the
+            // pointer's grab lock; ask now that the pointer call has returned
+            // (see `finish_pointer_drag`).
+            self.flush_pointer_refresh();
             return;
         }
 
@@ -1320,6 +1327,7 @@ impl ViewportState {
         ) {
             DragEffect::End => {
                 self.finish_pointer_drag();
+                self.flush_pointer_refresh();
                 // The hand has let go, and the shell has been drawing
                 // without its animations for as long as the deltas
                 // were arriving — a window under the pointer must not
@@ -2617,6 +2625,16 @@ impl ViewportState {
     }
 
     /// End whichever shell-owned pointer gesture is active.
+    ///
+    /// The re-hit-test is only scheduled here, not run: for a client-requested
+    /// drag this is reached from `ClientDragGrab::unset`, which Smithay calls
+    /// while holding the pointer's grab mutex (from `PointerHandle::button`'s
+    /// `run_grab_with_inner_handle`). `refresh_pointer_focus` calls
+    /// `PointerHandle::motion`, which locks that same non-reentrant mutex — the
+    /// compositor deadlocked on the release of any `xdg_toplevel.move` /
+    /// `_NET_WM_MOVERESIZE` drag. So the focus question is asked once the
+    /// pointer operation has returned, by `flush_pointer_refresh`, from every
+    /// input path and from the loop turn in `main`.
     pub(crate) fn finish_pointer_drag(&mut self) {
         if self.pointer_drag.take().is_none() {
             return;
@@ -2625,15 +2643,29 @@ impl ViewportState {
         // as the deltas arrived, and a pointer that did not move owes no motion
         // to re-hit-test for it. So the desk that settles under the pointer on
         // release is one the pointer's focus has never seen, and the next thing
-        // to look at it would be the next move of the hand. Ask now, through
-        // the one call every other stack change uses — it also runs the capture
-        // policy, so a window whose keyboard went elsewhere during the gesture
-        // cannot keep a lock nothing else would end.
-        let _ = self.refresh_pointer_focus();
+        // to look at it would be the next move of the hand. Ask for that
+        // question now, and run it through the one call every other stack
+        // change uses — it also runs the capture policy, so a window whose
+        // keyboard went elsewhere during the gesture cannot keep a lock nothing
+        // else would end.
+        self.pointer_refresh_pending = true;
         self.notify(&viewport_ipc::Event::ShellCommand {
             command: "layout.drag.end".to_owned(),
             args: Vec::new(),
         });
+    }
+
+    /// Run a pointer focus refresh deferred by [`Self::finish_pointer_drag`].
+    ///
+    /// Safe anywhere no `PointerHandle` call is on the stack. Flushed after
+    /// each input event, after each injected pointer operation, and once per
+    /// event-loop turn so a drag that ended from a protocol handler or a timer
+    /// still re-aims the pointer on the same turn.
+    pub(crate) fn flush_pointer_refresh(&mut self) {
+        if !std::mem::take(&mut self.pointer_refresh_pending) {
+            return;
+        }
+        let _ = self.refresh_pointer_focus();
     }
 }
 

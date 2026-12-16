@@ -1270,6 +1270,10 @@ pub struct ViewportState {
     /// A window being dragged with the pointer, and what the drag is doing to
     /// it.
     pub pointer_drag: Option<PointerDrag>,
+    /// Whether the pointer focus needs re-hit-testing once the pointer has
+    /// come back out of Smithay's grab along with its lock. Set by
+    /// `finish_pointer_drag`; drained by `flush_pointer_refresh`.
+    pub pointer_refresh_pending: bool,
     /// Whether the pointer is over the shell rather than over a client.
     ///
     /// Kept because the transitions are what matter: the shell has to be told
@@ -2357,6 +2361,7 @@ impl ViewportState {
             input_capture_connections: crate::input_capture::Connections::default(),
             keyboard_config: crate::config::KeyboardConfig::default(),
             pointer_drag: None,
+            pointer_refresh_pending: false,
             pointer_on_shell: false,
             shell_grabbed_buttons: Vec::new(),
             picker: None,
@@ -3349,6 +3354,11 @@ impl ViewportState {
     /// `surface_under` walks the whole window stack — so the answer travels
     /// with the call that has to compute it anyway.
     pub fn refresh_pointer_focus(&mut self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // A focus question is being asked now, so whatever a drag left queued
+        // is answered by this call and needs no second re-hit-test later. The
+        // early returns below are answers too — a locked pointer is
+        // deliberately not re-aimed.
+        self.pointer_refresh_pending = false;
         let pointer = self.seat.get_pointer()?;
         let location = pointer.current_location();
         let under = self.surface_under(location);

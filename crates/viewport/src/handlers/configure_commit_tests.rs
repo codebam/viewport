@@ -2164,6 +2164,92 @@ fn a_duplicate_xdg_drag_request_keeps_the_drag() {
     );
 }
 
+/// Releasing a client-requested move ends the grab and returns: the release is
+/// dispatched through `ClientDragGrab::button`, whose `unset` runs while
+/// Smithay holds the pointer's grab lock. A re-hit-test inside it
+/// (`refresh_pointer_focus` calls `PointerHandle::motion`, which locks the
+/// same non-reentrant mutex) deadlocked the compositor main thread on the
+/// button up of every `xdg_toplevel.move` / `_NET_WM_MOVERESIZE` drag.
+///
+/// The watchdog turns that hang into a test failure instead of wedging the
+/// whole suite for ever; `#[should_panic]`-style timeouts do not exist here.
+#[test]
+fn releasing_a_client_requested_move_ends_the_grab_and_returns() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if matches!(
+            done_rx.recv_timeout(Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            eprintln!("deadlock: releasing a client-requested move never returned");
+            std::process::abort();
+        }
+    });
+
+    let mut h = Harness::new("drag-release-move");
+    let (id, _surface, _root_xdg, toplevel, _buf) = h.create_and_map(200, 150, "drag-move");
+    h.layout(id, 200, 150, false);
+    h.pump();
+    focus_view(&mut h, id);
+
+    h.state.inject_pointer(50.0, 50.0);
+    h.state.inject_button(0x110, true);
+    h.pump();
+    let serial = u32::from(
+        h.state
+            .user_action_serials
+            .last()
+            .expect("the press was recorded")
+            .0,
+    );
+    let seat = h.client.seat.as_ref().expect("seat").clone();
+    let root_surface = h.state.views.get(id).unwrap().surface().unwrap();
+
+    // Interactive move, as a client's title bar asks for on press.
+    toplevel._move(&seat, serial);
+    h.pump();
+    let drag = h
+        .state
+        .pointer_drag
+        .as_ref()
+        .expect("the move started a drag");
+    assert!(drag.client_requested, "the client's own grab owns the drag");
+    assert_eq!(drag.id, id);
+    assert!(
+        h.state.seat.get_pointer().expect("pointer").is_grabbed(),
+        "the drag installed its pointer grab"
+    );
+
+    // The hand moves the pointer, then lets go.
+    h.state.inject_pointer(120.0, 80.0);
+    h.pump();
+    h.state.inject_button(0x110, false);
+    h.pump();
+
+    assert!(
+        h.state.pointer_drag.is_none(),
+        "the button release finished the drag"
+    );
+    assert!(
+        !h.state.seat.get_pointer().expect("pointer").is_grabbed(),
+        "the client drag grab was unset"
+    );
+    assert!(
+        !h.state.pointer_refresh_pending,
+        "the deferred focus refresh ran"
+    );
+    assert_eq!(
+        h.state.seat.get_pointer().expect("pointer").current_focus(),
+        Some(root_surface),
+        "the pointer is re-aimed at the window under it once the drag ends"
+    );
+
+    // Still answering: a further request is handled normally.
+    h.state.inject_pointer(60.0, 60.0);
+    h.pump();
+    let _ = done_tx.send(());
+}
+
 /// Advertising the harness output the way the backends do, and returning
 /// the proxy the client bound for it. Keeps the global alive in the
 /// caller's binding for as long as it needs the proxy.
