@@ -13,7 +13,7 @@
 # there and no WebKit is compiled here.
 
 pkgname=viewport-wpe
-pkgver=0.13.0.r1.g7d4eb13
+pkgver=0.13.0
 pkgrel=1
 pkgdesc='Wayland compositor whose entire shell is a web page — the Smithay rewrite'
 arch=('x86_64' 'aarch64')
@@ -33,7 +33,7 @@ _tag=v0.13.0
 # The immutable commit `_tag` points at. A tag is a movable ref, so the
 # source line pins by commit — a retag must not silently change what
 # `pkgver=0.13.0` builds. See "Cutting a release" in packaging/aur/README.md.
-_commit=7d4eb13e2719fc5a441061c7997d1f0365256985
+_commit=98f566f05c868230813139409c623b4785092fb3
 
 depends=(
   'wayland'
