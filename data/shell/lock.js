@@ -58,6 +58,10 @@ let lockBusy = false;
 /* The password input on the output being looked at, for focus and for the
    clock tick to leave alone. */
 let lockInputEl = null;
+/* The form that input lives in, so the paint handshake can tell "focus fell
+   off the page" from "somebody tabbed to Unlock" and only put the caret back
+   in the first case. */
+let lockFormEl = null;
 /* The clock elements, one per output, so the tick can write them without
    rebuilding the screen on every tick. */
 let lockClockEls = [];
@@ -120,6 +124,7 @@ function applySessionUnlock() {
   lockError = '';
   lockBusy = false;
   lockInputEl = null;
+  lockFormEl = null;
   lockClockEls = [];
   lockLayoutKey = null;
   /* Nothing of this screen is left to announce, and its words must not be
@@ -175,6 +180,12 @@ function applySessionLockError(generation, message) {
 function lockAnnounceDrawn(generation) {
   const announce = () => {
     if (lockGeneration !== generation) return;
+    /* By the second frame the compositor has taken the keyboard for the
+       shell and the page has painted into the buffer that will be shown. If
+       the engine dropped DOM focus during that switch, put it back in the
+       box before saying the frame is ready; if somebody already moved to
+       another control in the form, leave them there. */
+    recoverLockInputFocus();
     send({ type: 'session.lock.drawn', generation });
   };
   if (typeof requestAnimationFrame === 'function') {
@@ -292,6 +303,37 @@ function lockDateText(now = new Date()) {
   return `${CLOCK_DAYS_LONG[now.getDay()]}, ${CLOCK_MONTHS_LONG[now.getMonth()]} ${now.getDate()}`;
 }
 
+/* Put keyboard focus in the password box, now that it is attached to the
+ * document. `focus()` on a detached node is a no-op in a browser, which is
+ * why the call at the end of `lockForm` (before the form was appended) never
+ * gave the box the caret. Called after every render, so a rebuild — a
+ * refusal, a layout change, a monitor going away — focuses the new input
+ * instead of leaving keyboard events on the document body. */
+function focusLockInput() {
+  if (!lockIsUp()) return;
+  const input = lockInputEl;
+  if (!input || input.disabled) return;
+  input.focus?.();
+}
+
+/* Whether `node` is inside the current lock form. */
+function lockFocusInForm(node) {
+  for (let el = node; el; el = el.parentElement) {
+    if (el === lockFormEl) return true;
+  }
+  return false;
+}
+
+/* Recover focus only when it fell off the page (or to another surface) — not
+ * when the person tabbed or clicked to another control. */
+function recoverLockInputFocus() {
+  if (!lockIsUp() || !lockInputEl || lockInputEl.disabled) return;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (active === lockInputEl) return;
+  if (lockFocusInForm(active)) return;
+  lockInputEl.focus?.();
+}
+
 /* The whole of what a pane's placement is built from: every output's name and
  * rectangle, and which output the box goes on. Sorted because the compositor's
  * output order is not a property of the layout. */
@@ -359,6 +401,7 @@ function renderLockScreen() {
   lockEl.replaceChildren();
   lockEl.hidden = false;
   lockInputEl = null;
+  lockFormEl = null;
   lockClockEls = [];
 
   const active = activeOutputName();
@@ -398,7 +441,9 @@ function renderLockScreen() {
     lockEl.append(pane);
   }
   /* After the panes are attached, so the region is in the tree before its
-     text changes. */
+     text changes, and so the password box is in the document before it is
+     focused. */
+  focusLockInput();
   announceLockState();
 }
 
@@ -436,6 +481,7 @@ function lockForm() {
   });
   form.append(input);
   lockInputEl = input;
+  lockFormEl = form;
 
   const unlock = document.createElement('button');
   unlock.type = 'button';
@@ -465,7 +511,7 @@ function lockForm() {
       /* Straight back to the box: the keyboard types into whatever the page
          has focused, and that has to be the password field and not the button
          that just raised it. */
-      lockInputEl?.focus?.();
+      focusLockInput();
     });
     form.append(keyboard);
   }
@@ -516,10 +562,9 @@ function lockForm() {
       .focus?.();
   });
 
-  /* Focused on every render, because the keyboard is on this surface and the
-     page decides where in it the keys land. Without it a lock screen that was
-     redrawn — a wrong password, a monitor plugged in — silently stops
-     accepting typing. */
-  input.focus?.();
+  /* Focus is set by `renderLockScreen` after the pane is attached: calling
+     `focus()` here would be a no-op on a node that is not in the document
+     yet, which is how the lock screen used to come up without the caret in
+     the box. */
   return form;
 }

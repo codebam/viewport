@@ -1566,14 +1566,24 @@ function dispatchViewport(message) {
          plan is a function of where the view is, and this is what moves it. */
       canvasFocused(focusedId);
       const found = focusedId != null ? findLeaf(focusedId) : null;
-      if (found) {
+      /* A floating window is not a tree leaf, but focusing it is still the
+         user moving to the monitor hosting its workspace. Without this a
+         floating window (or a pinned/special one) never updated activeOutput,
+         so the next lock could open on the monitor the pointer last crossed
+         instead of the one with the focused window. */
+      const workspace = found
+        ? found.workspace
+        : (focusedId != null ? workspaceOf(focusedId) : null);
+      if (workspace !== null && workspace !== undefined) {
         /* Focusing a window on a hidden workspace brings that workspace to a
          * monitor rather than leaving the user looking at nothing. */
-        let host = hostOfWorkspace(found.workspace);
+        let host = hostOfWorkspace(workspace);
         if (host === null) {
           host = activeOutputName();
-          const output = outputs.get(host);
-          if (output) output.workspace = found.workspace;
+          if (found) {
+            const output = outputs.get(host);
+            if (output) output.workspace = workspace;
+          }
         }
         setActiveOutput(host);
       }
