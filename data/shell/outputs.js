@@ -13,6 +13,48 @@ function firstOutputName() {
   return outputs.keys().next().value ?? null;
 }
 
+/* The layout's own first screen: the leftmost, then topmost, with the name as
+ * a tie-breaker. Insertion order is the order the compositor happened to
+ * announce heads in — a re-scan, a hotplug or a page restart can hand the
+ * same desk back in the other order — so it cannot decide which monitor
+ * "first" means. Geometry is part of the layout and does not change under a
+ * re-announcement. */
+function defaultOutputName() {
+  let best = null;
+  let bestX = Infinity;
+  let bestY = Infinity;
+  for (const [name, output] of outputs) {
+    const rect = output.rect;
+    const x = Number.isFinite(rect?.x) ? rect.x : Infinity;
+    const y = Number.isFinite(rect?.y) ? rect.y : Infinity;
+    if (best === null
+        || x < bestX
+        || (x === bestX && (y < bestY || (y === bestY && name < best)))) {
+      best = name;
+      bestX = x;
+      bestY = y;
+    }
+  }
+  return best;
+}
+
+/* The output the compositor already records as active. Rust mirrors what the
+ * shell last sent on `output.active`, so after a page reload or on the first
+ * layout of a session that was already up it is the prior answer rather than
+ * today's arrival order. */
+function advertisedActiveOutputName() {
+  for (const [name, output] of outputs) {
+    if (output.info?.active === true) return name;
+  }
+  return null;
+}
+
+/* Which output is active when nothing has chosen one or the chosen one went
+ * away. Never Map insertion order. */
+function fallbackOutputName() {
+  return advertisedActiveOutputName() ?? defaultOutputName();
+}
+
 function hostOfWorkspace(n) {
   for (const [name, output] of outputs) {
     if (output.workspace === n) return name;
@@ -69,7 +111,7 @@ function workspaceForOutput(name) {
  * workspace focuses nothing, and inferring it would act on the wrong monitor. */
 function activeOutputName() {
   if (activeOutput && outputs.has(activeOutput)) return activeOutput;
-  return firstOutputName();
+  return fallbackOutputName();
 }
 
 function setActiveOutput(name) {
@@ -272,7 +314,6 @@ function syncOutputs(list) {
         mountExtensionsForOutput(output);
       }
       output.workspace = workspaceForOutput(info.name);
-      if (activeOutput === null) activeOutput = info.name;
     }
 
     /* The whole of what the compositor said about this monitor, kept as it
@@ -383,7 +424,11 @@ function syncOutputs(list) {
   }
 
   const fallback = firstOutputName();
-  if (activeOutput === null && fallback !== null) setActiveOutput(fallback);
+  if (activeOutput !== null && !outputs.has(activeOutput)) activeOutput = null;
+  if (activeOutput === null) {
+    const chosen = fallbackOutputName();
+    if (chosen !== null) setActiveOutput(chosen);
+  }
   for (const [, floating, view] of specialEntries()) {
     if (outputs.has(view.specialOutput)) continue;
     view.specialOutput = fallback;

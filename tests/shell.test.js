@@ -38,6 +38,17 @@ let idSeq = 0;
    document has one focus, and the pickers hand it back and forth. */
 let focusedEl = null;
 
+/* Whether a stub node descends from one of the page's top-level elements.
+   Kept as a free function rather than a property on `El`: tests override
+   `el.isConnected` directly on a node to model a detached view, and a
+   prototype getter would swallow those assignments. */
+function isInDocument(el) {
+  for (let node = el; node; node = node.parentElement) {
+    if (node._connected) return true;
+  }
+  return false;
+}
+
 class El {
   constructor(tag) {
     this.tagName = tag;
@@ -70,11 +81,17 @@ class El {
        know is which element the shell *asked* for, which is exactly the
        question a lost focus ring turns into. */
     this._focused = false;
+    /* Top-level elements from index.html are marked as being in the document
+       below; a node is connected when it is one of those or descends from
+       one. A real browser silently ignores focus() on a detached node, and a
+       stub that accepted it hid the lock box's call-before-append bug. */
+    this._connected = false;
   }
   setAttribute(name, value) { this.attrs[name] = String(value); }
   getAttribute(name) { return this.attrs[name] ?? null; }
   removeAttribute(name) { delete this.attrs[name]; }
   focus() {
+    if (!isInDocument(this)) return;
     if (focusedEl && focusedEl !== this) focusedEl._focused = false;
     focusedEl = this;
     this._focused = true;
@@ -133,10 +150,18 @@ class El {
   remove_child(n) {
     this.children = this.children.filter((c) => c !== n);
     if (n.parentElement === this) n.parentElement = null;
+    if (focusedEl && (focusedEl === n || !isInDocument(focusedEl))) {
+      focusedEl._focused = false;
+      focusedEl = null;
+    }
   }
   replaceChildren(...nodes) {
     for (const c of this.children) c.parentElement = null;
     this.children = [];
+    if (focusedEl && !isInDocument(focusedEl)) {
+      focusedEl._focused = false;
+      focusedEl = null;
+    }
     this.append(...nodes);
   }
   remove() { if (this.parentElement) this.parentElement.remove_child(this); }
@@ -371,10 +396,25 @@ Object.defineProperty(documentElement, 'offsetWidth', {
   },
 });
 
+/* The roots index.html puts in the document. A real DOM also has <body>
+   above these; marking each top-level element connected is enough to make
+   `El.focus()` refuse a node that has not been appended to one of them. */
+for (const root of [
+  documentElement, headEl, outputsEl, screencastEl, anrEl, notificationsEl,
+  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
+  networkEl, bluetoothEl, settingsEl, oskEl, calendarEl, lockEl,
+  extensionsOverlayEl, wallpaperMediaEl,
+]) {
+  root._connected = true;
+}
+
 const documentListeners = {};
 global.document = {
   documentElement,
   head: headEl,
+  get activeElement() {
+    return focusedEl && isInDocument(focusedEl) ? focusedEl : null;
+  },
   getElementById: (id) => ({
     outputs: outputsEl,
     notifications: notificationsEl,
@@ -843,7 +883,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get initialConfigReadyForTest() { return initialConfigReady; },'
   + ' set initialConfigReadyForTest(v) { initialConfigReady = v; },'
   + ' pendingViewReplayForTest: pendingViewReplay,'
-  + ' get activeOutput() { return activeOutput; } };';
+  + ' get activeOutput() { return activeOutput; },'
+  + ' set activeOutputForTest(v) { activeOutput = v; } };';
 /* The shell is a set of ordered classic scripts sharing one global scope, so
  * concatenating them in load order and evaluating the result is exactly what
  * the browser does with the <script> tags — the same bindings end up in the
@@ -10068,6 +10109,8 @@ if (mode === 'scrolling') {
     !!pane()?.querySelector('lock-time') && !!field());
   check('and the keyboard lands in the password box',
     field()._focused === true);
+  check('and the password box is the document active element',
+    document.activeElement === field());
   check('and a keyboard to type into it with, for a desk that has none',
     !!pane()?.querySelector('lock-keyboard'));
 
@@ -10119,6 +10162,8 @@ if (mode === 'scrolling') {
   check('and the box is emptied rather than left half-typed over',
     field().value === '');
   check('and the screen is still up', lockEl.hidden === false);
+  check('and the redraw leaves the caret in the password box',
+    document.activeElement === field());
 
   /* A refusal for a lock that is over. This is what a message from before a
      shell restart looks like, and acting on it would put somebody else's
@@ -10158,6 +10203,7 @@ if (mode === 'scrolling') {
     boxes.length === 1);
   check('and what was already typed survives the redraw',
     field()?.value === 'half-typed');
+  check('and the redrawn box still has the caret', document.activeElement === field());
   /* The drawn handshake is what makes the compositor trust this page with a
      locked screen, and it is per lock: a layout redraw is not a second lock
      and must not be answered for twice. */
@@ -10202,6 +10248,8 @@ if (mode === 'scrolling') {
       && pane()?.style.width === '2560px' && pane()?.style.height === '1440px');
   check('still holding what was typed',
     field()?.value === 'half-typed');
+  check('and still focused after the unplug redraw',
+    document.activeElement === field());
   check('and still showing the last refusal',
     messageEl()?.textContent === 'Sorry, try again.');
 
@@ -10228,6 +10276,194 @@ if (mode === 'scrolling') {
       usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
       scale: 1, transform: 'normal', modes: [], enabled: true },
   ] });
+}
+
+/* Lock-screen focus: the box is the document's active element, Tab starts
+ * from it, re-renders keep it, and the paint handshake recovers it if the
+ * engine drops focus while the locked frame goes up. */
+{
+  const sh = globalThis.__shell;
+  const lockEl = sh.lockEl;
+  const pane = () => lockEl.children[0];
+  const field = () => pane()?.querySelector('lock-input');
+  const form = () => field()?.parentElement;
+  const key = (el, k, shiftKey = false) => (el.listeners.keydown ?? [])
+    .forEach((fn) => fn({ key: k, shiftKey,
+      preventDefault() {}, stopPropagation() {} }));
+  const click = (el) => (el.listeners.click ?? [])
+    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+
+  emit({ type: 'session.lock', generation: 19, can_authenticate: true });
+  check('a lock makes the password box the document active element',
+    document.activeElement === field() && field()?._focused === true);
+
+  /* Tab starts from the field that has the caret: the first press goes to
+     the next stop (Unlock), and Shift-Tab comes back to the box. Before the
+     box is actually focused the trap saw no active stop and Tab landed back
+     on the input instead. */
+  key(form(), 'Tab');
+  check('Tab from the focused password box moves to the next form control',
+    document.activeElement === pane()?.querySelector('lock-unlock'));
+  key(form(), 'Tab', true);
+  check('and Shift-Tab comes back to the password box',
+    document.activeElement === field());
+
+  field().value = 'wrong';
+  emit({ type: 'session.lock.error', generation: 19,
+    message: 'Sorry, try again.' });
+  check('a refusal redraw keeps the caret in the rebuilt password box',
+    document.activeElement === field());
+
+  const keyboard = () => pane()?.querySelector('lock-keyboard');
+  keyboard().focus();
+  click(keyboard());
+  check('raising the on-screen keyboard leaves the caret in the password box',
+    sh.oskEl.hidden === false && document.activeElement === field());
+  keyboard().focus();
+  click(keyboard());
+  check('and lowering it does too',
+    sh.oskEl.hidden === true && document.activeElement === field());
+
+  emit({ type: 'output.layout', outputs: [
+    { name: 'DP-1', x: 0, y: 0, width: 1600, height: 900,
+      usable_x: 0, usable_y: 30, usable_width: 1600, usable_height: 870,
+      scale: 1, transform: 'normal', modes: [], enabled: true },
+  ] });
+  check('a layout refresh redraw keeps the caret in the password box',
+    document.activeElement === field());
+  emit({ type: 'session.unlock' });
+
+  const realRaf = global.requestAnimationFrame;
+  const frames = [];
+  global.requestAnimationFrame = (fn) => { frames.push(fn); return frames.length; };
+  try {
+    emit({ type: 'session.lock', generation: 20, can_authenticate: true });
+    check('the box is focused as soon as the lock screen is attached',
+      document.activeElement === field());
+    field().blur();
+    check('the engine dropping focus before the handshake clears activeElement',
+      document.activeElement === null);
+    for (let guard = 0; frames.length > 0 && guard < 40; guard++) {
+      const batch = frames.splice(0, frames.length);
+      for (const fn of batch) fn(fakeClock += 16);
+    }
+    check('the paint handshake restores focus to the password box',
+      document.activeElement === field()
+        && sent.some((m) => m.type === 'session.lock.drawn'
+          && m.generation === 20));
+  } finally {
+    global.requestAnimationFrame = realRaf;
+    emit({ type: 'session.unlock' });
+  }
+
+  emit({ type: 'output.layout', outputs: [
+    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true },
+  ] });
+}
+
+/* Lock-screen placement on two monitors.
+ *
+ * The password box belongs on the monitor the user is on, and "on" must be a
+ * property of the layout and the user's last choice, never of the order the
+ * compositor happened to announce the heads in. These checks clear the
+ * output list first so `activeOutput` is unset, then hand the same DP-1/DP-3
+ * desk back in both arrival orders and require the same answer each time. */
+{
+  const sh = globalThis.__shell;
+  const lockEl = sh.lockEl;
+  const layout = (entries) => emit({ type: 'output.layout', outputs: entries.map(
+    ([name, x, active]) => ({
+      name, x, y: 0, width: 2560, height: 1440,
+      usable_x: x, usable_y: 30, usable_width: 2560, usable_height: 1410,
+      scale: 1, transform: 'normal', modes: [], enabled: true,
+      ...(active === undefined ? {} : { active }),
+    })) });
+  const paneWithBox = () =>
+    lockEl.children.find((pane) => !!pane.querySelector('lock-input'));
+  const boxLeft = () => paneWithBox()?.style.left;
+  const oneBox = () =>
+    lockEl.children.filter((pane) => !!pane.querySelector('lock-input')).length === 1;
+
+  emit({ type: 'session.unlock' });
+  /* The harness keeps DP-1 alive throughout — later sections hold its
+     record — so an unset active output is made explicitly rather than by
+     unplugging the one monitor every later block uses. */
+  sh.activeOutputForTest = null;
+  check('the active output can be unset before any monitor is chosen',
+    sh.activeOutput === null);
+
+  /* DP-3 has never been seen by this page; it arrives first in the list,
+     with DP-1 second, which is the order the old first-arrival fallback
+     turned into "DP-3 is active". */
+  layout([['DP-3', 2560], ['DP-1', 0]]);
+  check('reversed arrival order still selects the leftmost output deterministically',
+    sh.activeOutput === 'DP-1');
+  emit({ type: 'session.lock', generation: 31, can_authenticate: true });
+  check('both monitors get a lock pane', lockEl.children.length === 2);
+  check('and one password box, on the primary monitor rather than the first announced',
+    oneBox() && boxLeft() === '0px');
+  emit({ type: 'session.unlock' });
+
+  /* Drop DP-3 and let it arrive again from the other side of the layout
+     while the active output is unset; the answer is still the primary. */
+  layout([['DP-1', 0]]);
+  sh.activeOutputForTest = null;
+  layout([['DP-1', 0], ['DP-3', 2560]]);
+  check('and the same monitor when the new output arrives second',
+    sh.activeOutput === 'DP-1');
+  emit({ type: 'session.lock', generation: 32, can_authenticate: true });
+  check('and the box is on it in that order too',
+    oneBox() && boxLeft() === '0px');
+  emit({ type: 'session.unlock' });
+
+  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-3'] });
+  emit({ type: 'session.lock', generation: 33, can_authenticate: true });
+  check('an explicit active output keeps the box on the monitor being looked at',
+    oneBox() && boxLeft() === '2560px');
+  /* Unplug and replug an inactive monitor while locked: the chosen monitor
+     must not change under the person typing. */
+  layout([['DP-1', 0], ['DP-2', 5120], ['DP-3', 2560]]);
+  layout([['DP-1', 0], ['DP-3', 2560]]);
+  check('with an inactive monitor gone the box stays on DP-3',
+    oneBox() && boxLeft() === '2560px');
+  layout([['DP-1', 0], ['DP-2', 5120], ['DP-3', 2560]]);
+  check('and replugging it does not jump the box off the locked monitor',
+    oneBox() && boxLeft() === '2560px' && sh.activeOutput === 'DP-3');
+  emit({ type: 'session.unlock' });
+  layout([['DP-1', 0], ['DP-3', 2560]]);
+
+  /* A floating window is not a tiling-tree leaf; focusing it is still the
+     user moving to the monitor hosting its workspace. */
+  emit({ type: 'config', layout: mode,
+    rules: [...HARNESS_RULES, { app_id: 'float-probe', floating: true }] });
+  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-3'] });
+  emit({ type: 'view.added', id: 940, title: 'float-probe',
+    app_id: 'float-probe', output: 'DP-3', min_width: 0, min_height: 0,
+    floating: true, width: 400, height: 300 });
+  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-1'] });
+  emit({ type: 'view.focused', id: 940 });
+  check('focusing a floating window moves the active output to its monitor',
+    sh.activeOutput === 'DP-3');
+  emit({ type: 'view.removed', id: 940 });
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+  /* A page that restarted inside a session has no activeOutput of its own;
+     the compositor's `active` flag is the last answer the shell gave it and
+     beats the layout's insertion order. DP-3 is existing here, so the old
+     fallback would choose DP-1 from the map. */
+  sh.activeOutputForTest = null;
+  layout([['DP-1', 0, false], ['DP-3', 2560, true]]);
+  check('a layout that advertises an active output adopts it',
+    sh.activeOutput === 'DP-3');
+  emit({ type: 'session.lock', generation: 34, can_authenticate: true });
+  check('and the box opens there', oneBox() && boxLeft() === '2560px');
+  emit({ type: 'session.unlock' });
+
+  layout([['DP-1', 0]]);
+  check('with only the primary monitor left it is active again',
+    sh.outputs.size === 1 && sh.activeOutput === 'DP-1');
 }
 
   /* A full bar override, `bar_items`: modules and widgets listed together in
