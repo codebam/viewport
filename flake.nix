@@ -366,7 +366,7 @@
 
         cefCommonArgs = {
           pname = "viewport-shell-cef";
-          version = "0.12.0";
+          version = "0.13.0";
 
           # What nixpkgs' buildRustPackage gave by default, and what the
           # compositor packages are pinned to: an optimized binary.
@@ -759,7 +759,7 @@
           # called `viewport`; the store path is the only thing that says which
           # of them a running compositor came from.
           pname = "viewport-${shellBackend}";
-          version = "0.12.0";
+          version = "0.13.0";
 
           dontUnpack = true;
           dontConfigure = true;
