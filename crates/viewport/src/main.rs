@@ -1428,6 +1428,12 @@ fn run() -> Result<()> {
         // dispatch itself notified already carried its own update ahead of
         // it.
         state.flush_pending_gesture();
+        // A drag ended from inside a pointer operation (a client-requested
+        // move/resize release, a grab torn down on focus) scheduled its
+        // re-hit-test because the pointer handle was still inside Smithay's
+        // grab lock; run it now that dispatch has returned. A bool check on
+        // the ordinary turn.
+        state.flush_pointer_refresh();
 
         // Before the frame: a buffer destroyed on this turn's dispatch is one
         // whose image the renderer is still holding, and the renderer is about

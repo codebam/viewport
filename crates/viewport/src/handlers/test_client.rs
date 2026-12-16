@@ -697,6 +697,9 @@ impl Harness {
             let _ = self
                 .event_loop
                 .dispatch(Duration::from_millis(1), &mut self.state);
+            // Mirrors the post-dispatch flush in `main`: a drag ended while
+            // Smithay held the pointer grab deferred its re-hit-test.
+            self.state.flush_pointer_refresh();
             let _ = self.state.display_handle.flush_clients();
             if let Some(guard) = self.connection.prepare_read() {
                 match guard.read() {
