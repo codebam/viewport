@@ -384,7 +384,7 @@ fi
 check "power.profile without a profile is a usage error" yes \
 	"$(err -t power.profile | grep -q "^2 .*missing field" && echo yes || echo no)"
 check "an invalid power.action is refused before any logind call" yes \
-	"$(err -t power.action --action bogus | grep -q '^1 .*power\.action: no such action' && echo yes || echo no)"
+	"$(err -t power.action --action bogus | grep -q '^1 .*power\.action: no such power action' && echo yes || echo no)"
 check "power.action without an action is a usage error" yes \
 	"$(err -t power.action | grep -q "^2 .*missing field" && echo yes || echo no)"
 

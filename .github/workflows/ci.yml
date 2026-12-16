@@ -331,38 +331,22 @@ jobs:
           nix develop .#rust --command bash -euo pipefail -c '
             cfg=$(mktemp)
             trap "rm -f $cfg" EXIT
-            printf "%s\n" \
-              "[licenses]" \
-              "allow = [\"bzip2-1.0.6\"]" \
-              "" \
-              "[sources]" \
-              "allow-git = [" \
-              "  \"https://github.com/codebam/smithay.git\"," \
-              "  \"https://github.com/codebam/viewport-vulkan.git\"," \
-              "  \"https://github.com/servo/servo.git\"," \
-              "  \"https://github.com/servo/stylo\"," \
-              "]" \
-              "allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]" \
-              "" \
-              "[bans]" \
-              "multiple-versions = \"allow\"" \
-              "wildcards = \"allow\"" \
-              "" \
-              "[advisories]" \
-              "ignore = []" > "$cfg"
-            # Root policy defaults (licenses/confidence, graph deny of
-            # unknown registries) still apply; this config only adds the
-            # known exceptions without letting new ones through.
+            # Derive the excluded-manifest policy from the root deny.toml so
+            # every root default (license list, confidence, unknown source
+            # denial, graph targets, bans) applies unchanged; add only the
+            # exceptions the excluded locks need: bzip2-1.0.6 for
+            # libbz2-rs-sys, BSD-2-Clause for arrayref/zstd-sys in the Servo
+            # lock, and the Servo/Stylo git sources.
+            sed \
+              -e "s|^  \"BSD-3-Clause\",\$|  \"BSD-2-Clause\",\n  \"BSD-3-Clause\",|" \
+              -e "s|^  \"Zlib\",\$|  \"Zlib\",\n  \"bzip2-1.0.6\",|" \
+              -e "s|^  \"https://github.com/codebam/viewport-vulkan.git\",\$|  \"https://github.com/codebam/viewport-vulkan.git\",\n  \"https://github.com/servo/servo.git\",\n  \"https://github.com/servo/stylo\",|" \
+              deny.toml > "$cfg"
             for manifest in \
               crates/viewport-shell-cef/Cargo.toml \
               crates/viewport-shell-servo/Cargo.toml
             do
-              # Merge root deny.toml policy via --config layering is not
-              # supported, so run the root checks for licenses/sources
-              # explicitly allowed above by appending known-good defaults:
-              # cargo-deny merges the given config with deny.toml when both
-              # --config flags are passed in order.
-              cargo deny --config deny.toml --config "$cfg" --locked \
+              cargo deny --config "$cfg" --locked \
                 --manifest-path "$manifest" check licenses sources bans
             done
           '

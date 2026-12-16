@@ -2169,10 +2169,12 @@ fn a_duplicate_xdg_drag_request_keeps_the_drag() {
 /// caller's binding for as long as it needs the proxy.
 fn advertise_output(h: &mut Harness) -> wayland_client::protocol::wl_output::WlOutput {
     if h.client.output.is_none() {
-        let _global = h
+        // The global stays advertised until the harness drops the display: a
+        // `GlobalId` is just a handle for removing it later, not a guard, so
+        // there is nothing to keep alive past this call.
+        let _ = h
             ._output
             .create_global::<crate::state::ViewportState>(&h.state.display_handle);
-        std::mem::forget(_global);
         h.pump();
     }
     h.client.output.clone().expect("the harness output global")

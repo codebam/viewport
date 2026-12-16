@@ -317,6 +317,15 @@ fn pump_for(connection: &Connection, queue: &mut EventQueue<App>, app: &mut App,
     }
 }
 
+/// The window connection, its event queue and the state they dispatch into,
+/// borrowed together so the pacing helpers can take one handle rather than
+/// three separate arguments.
+struct Pump<'a> {
+    connection: &'a Connection,
+    queue: &'a mut EventQueue<App>,
+    app: &'a mut App,
+}
+
 /// Ask for one rectangle, and keep asking, while pumping — the way the shell
 /// re-sends a window's rectangle on every frame of an animation, and the only
 /// way a move is noticed at all.
@@ -330,21 +339,24 @@ fn place_until(
     ipc: &mut common::Client,
     id: u64,
     rect: (i32, i32, i32, i32),
-    connection: &Connection,
-    queue: &mut EventQueue<App>,
-    app: &mut App,
+    pump_state: &mut Pump<'_>,
     within: Duration,
     done: impl Fn(&App) -> bool,
 ) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
-        if done(app) {
+        if done(pump_state.app) {
             return true;
         }
         place(ipc, id, rect.0, rect.1, rect.2, rect.3);
-        pump_for(connection, queue, app, Duration::from_millis(40));
+        pump_for(
+            pump_state.connection,
+            &mut *pump_state.queue,
+            &mut *pump_state.app,
+            Duration::from_millis(40),
+        );
     }
-    done(app)
+    done(pump_state.app)
 }
 
 /// Wait for the `view.added` of one app_id, asking for a replay each time the
@@ -430,9 +442,11 @@ fn a_window_out_of_the_space_keeps_the_outputs_it_had() {
             &mut ipc,
             id,
             (0, 0, 800, 600),
-            &connection,
-            &mut queue,
-            &mut app,
+            &mut Pump {
+                connection: &connection,
+                queue: &mut queue,
+                app: &mut app,
+            },
             Duration::from_secs(8),
             |app| app.handle.is_some() && app.on.len() == 1
         ),
@@ -478,9 +492,11 @@ fn a_window_out_of_the_space_keeps_the_outputs_it_had() {
             &mut ipc,
             id,
             (x2, y2, 800, 600),
-            &connection,
-            &mut queue,
-            &mut app,
+            &mut Pump {
+                connection: &connection,
+                queue: &mut queue,
+                app: &mut app,
+            },
             Duration::from_secs(8),
             |app| app.leaves.len() == 1 && app.on.len() == 1 && app.on[0] != first
         ),
@@ -501,9 +517,11 @@ fn a_window_out_of_the_space_keeps_the_outputs_it_had() {
             &mut ipc,
             id,
             (0, 0, 800, 600),
-            &connection,
-            &mut queue,
-            &mut app,
+            &mut Pump {
+                connection: &connection,
+                queue: &mut queue,
+                app: &mut app,
+            },
             Duration::from_secs(8),
             |app| app.leaves.len() == 2 && app.on == vec![first.clone()]
         ),
@@ -576,9 +594,11 @@ fn a_window_out_of_the_space_keeps_the_outputs_it_had() {
             &mut ipc,
             id,
             (0, 0, 800, 600),
-            &connection,
-            &mut queue,
-            &mut app,
+            &mut Pump {
+                connection: &connection,
+                queue: &mut queue,
+                app: &mut app,
+            },
             Duration::from_secs(8),
             |app| app.on == vec![first.clone()]
         ),

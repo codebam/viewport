@@ -325,7 +325,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let reported = feed_seen(&seen, [Ok(1), Ok(2)]);
         assert_eq!(*seen.lock().expect("seen"), [1, 2]);
-        assert_eq!(reported.load(Ordering::SeqCst), true);
+        assert!(reported.load(Ordering::SeqCst));
     }
 
     /// The first error stops the feed rather than being skipped past, and
@@ -337,7 +337,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let reported = feed_seen(&seen, [Ok(1), Err("the bus went away"), Ok(2)]);
         assert_eq!(*seen.lock().expect("seen"), [1]);
-        assert_eq!(reported.load(Ordering::SeqCst), true);
+        assert!(reported.load(Ordering::SeqCst));
     }
 
     /// An empty feed — the connection closing under the stream before
@@ -349,7 +349,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let reported = feed_seen(&seen, []);
         assert!(seen.lock().expect("seen").is_empty());
-        assert_eq!(reported.load(Ordering::SeqCst), true);
+        assert!(reported.load(Ordering::SeqCst));
     }
 
     /// Drive one feed over `items`, collecting what was handed over and

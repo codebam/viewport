@@ -299,7 +299,8 @@ impl ViewportState {
                     fd,
                     smithay::reexports::rustix::io::FdFlags::empty(),
                 )
-                .map_err(std::io::Error::from)
+                .map_err(std::io::Error::from)?;
+                crate::shell_client::restore_termination_signals()
             });
         }
 

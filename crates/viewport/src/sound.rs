@@ -1087,11 +1087,7 @@ mod tests {
         bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
         bytes.extend_from_slice(b"data");
         bytes.extend_from_slice(&data_len.to_le_bytes());
-        bytes.extend(
-            std::iter::repeat(0i16)
-                .take(frames as usize)
-                .flat_map(i16::to_le_bytes),
-        );
+        bytes.extend(std::iter::repeat_n(0i16, frames as usize).flat_map(i16::to_le_bytes));
         bytes
     }
 

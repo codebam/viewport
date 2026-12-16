@@ -482,10 +482,9 @@ mod tests {
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
-            match request {
-                server_inhibitor::Request::Destroy => {}
-                _ => {}
-            }
+            // An inhibitor's only request is Destroy, and its teardown runs in
+            // `destroyed` below; there is nothing to do on the request itself.
+            if let server_inhibitor::Request::Destroy = request {}
         }
 
         fn destroyed(
@@ -517,14 +516,11 @@ mod tests {
             _state: &mut Self,
             _client: &ServerClient,
             _seat: &ServerSeat,
-            request: <ServerSeat as Resource>::Request,
+            _request: <ServerSeat as Resource>::Request,
             _data: &(),
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
-            match request {
-                _ => {}
-            }
         }
 
         fn destroyed(state: &mut Self, _client: ClientId, _seat: &ServerSeat, _data: &()) {

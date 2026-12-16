@@ -34,8 +34,16 @@ impl Drop for Bus {
 
 impl Bus {
     fn start() -> Option<Self> {
+        // `dbus-daemon --session` asks for `/etc/dbus-1/session.conf`, which
+        // NixOS supplies and a CI runner does not. Use the repository's
+        // private config, as the shell integration suites do, so the test bus
+        // has no host services to activate either.
+        let config = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/private-session.conf"
+        );
         let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
+            .args(["--config-file", config, "--nofork", "--print-address"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

@@ -245,6 +245,11 @@ run_phase() {
 	# the compositor activates.
 	msg -t view.layout --id "$vid" --x "$wx" --y "$wy" --width 800 --height 600
 	sleep 0.3
+	# A pointer constraint activates only for the window holding the keyboard,
+	# and this compositor is driven without a shell, so nothing else gives the
+	# window focus: ask for it explicitly, the way xwayland-grab does.
+	msg -t view.focus --id "$vid"
+	sleep 0.1
 	msg -t input.pointer --x $((wx + 400)) --y $((wy + 300))
 	sleep 0.3
 

@@ -74,6 +74,10 @@ if ! command -v dbus-run-session >/dev/null; then
 	skip_or_fail "no dbus-run-session to hold the private bus"
 fi
 
+if ! command -v gdbus >/dev/null; then
+	skip_or_fail "no gdbus to publish the portal environment on the private bus"
+fi
+
 if ! command -v Xwayland >/dev/null; then
 	skip_or_fail "no Xwayland for the compositor to spawn"
 fi
@@ -91,27 +95,24 @@ if ! pkg-config --exists xtst xi; then
 	skip_or_fail "no libXtst and libXi to build the X client against"
 fi
 
+root=$(cd "$(dirname "$0")/.." && pwd)
+
 # Everything below runs on a session bus of its own: the compositor claims
 # `org.freedesktop.impl.portal.desktop.viewport` at startup, and zbus fails the
 # whole connection when the name is taken, so a run that joined the live bus
 # would either test nothing or break the session it was started from.
 #
-# The config is named explicitly because dbus-daemon's built-in default is
-# `/etc/dbus-1/session.conf`, which NixOS provides and a CI runner does not:
-# without it the daemon never starts and this whole test reads as a failure
-# on a machine where nothing was wrong. Every dbus installation ships that
-# same config in its own prefix, so take it from there.
+# The config is in the tree rather than the dbus installation's session.conf:
+# that file includes /etc/dbus-1/session.conf (ignore_missing), and on a host
+# where it exists it adds a second listener whose address list zbus cannot
+# handshake with. The tree's config also keeps the standard service
+# directories, without which xdg-desktop-portal cannot be activated at all.
+bus_config="$root/tests/portal-session.conf"
 if [ "${VIEWPORT_XTEST_TEST_BUS:-}" != yes ]; then
 	export VIEWPORT_XTEST_TEST_BUS=yes
-	dbus_prefix=$(dirname "$(dirname "$(command -v dbus-run-session)")")
-	dbus_session_conf="$dbus_prefix/share/dbus-1/session.conf"
-	if [ -r "$dbus_session_conf" ]; then
-		exec dbus-run-session --config-file="$dbus_session_conf" -- "$0" "$@"
-	fi
-	exec dbus-run-session -- "$0" "$@"
+	exec dbus-run-session --config-file="$bus_config" -- "$0" "$@"
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd)
 workdir=$(mktemp -d)
 viewport_pid=
 
@@ -145,6 +146,17 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 	export XDG_RUNTIME_DIR
 fi
 
+# The frontend is activated by the bus daemon when Xwayland's liboeffis asks
+# for it, so it inherits the daemon's activation environment rather than this
+# script's. Publish the routing config, portal data dir and desktop name to
+# the bus so the frontend reads the portal configuration this test built.
+gdbus call --session \
+	--dest org.freedesktop.DBus \
+	--object-path /org/freedesktop/DBus \
+	--method org.freedesktop.DBus.UpdateActivationEnvironment \
+	"{'XDG_CONFIG_DIRS': '$XDG_CONFIG_DIRS', 'XDG_DATA_DIRS': '$XDG_DATA_DIRS', 'XDG_CURRENT_DESKTOP': '$XDG_CURRENT_DESKTOP', 'XDG_RUNTIME_DIR': '$XDG_RUNTIME_DIR'}" \
+	>/dev/null
+
 client=$workdir/xtest-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 if ! cc "$root/tests/xwayland-xtest-client.c" -o "$client" $(pkg-config --cflags --libs x11 xtst xi); then
@@ -177,21 +189,6 @@ if [ -z "$display" ]; then
 	echo "Xwayland never came up" >&2
 	cat "$log" >&2
 	exit 1
-fi
-
-# The frontend is what the request is made to; without one on this bus the
-# handshake cannot happen and there is nothing to assert. It is activated by
-# the compositor watching for the name, so this is also the check that the bus
-# this test built actually has a portal on it.
-if ! grep -q "the portal frontend is now" "$log"; then
-	for _ in $(seq 1 50); do
-		grep -q "the portal frontend is now" "$log" && break
-		sleep 0.2
-	done
-fi
-if ! grep -q "the portal frontend is now" "$log"; then
-	echo "SKIP: no xdg-desktop-portal frontend on this bus"
-	exit 77
 fi
 
 fail=0
@@ -242,6 +239,19 @@ if [ "$status" -eq 2 ]; then
 	exit 77
 fi
 check "the XTEST client ran" 0 "$status"
+
+# The frontend is what the request is made to; without one on this bus the
+# handshake cannot happen and there is nothing to assert. Xwayland's liboeffis
+# activates it when the client's XTEST request arrives, so wait for the
+# compositor watching the name to see it arrive.
+for _ in $(seq 1 50); do
+	grep -q "the portal frontend is now" "$log" && break
+	sleep 0.2
+done
+if ! grep -q "the portal frontend is now" "$log"; then
+	echo "SKIP: no xdg-desktop-portal frontend on this bus"
+	exit 77
+fi
 
 # The handshake is asynchronous: Xwayland answers the XTEST request first and
 # starts the portal conversation behind it, so the lines below appear a moment

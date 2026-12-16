@@ -1530,7 +1530,10 @@ pub(crate) fn validate_output_configuration(
                         .iter()
                         .any(|other| other.mirror_source.as_deref() == Some(change.name.as_str())));
         if affects_mirror {
-            let projected_pair = |fact: &HeadFacts| -> Option<(i32, i32, f64)> {
+            // A head's transformed size and scale under the pending changes,
+            // or `None` when the scale it would take is not allowed.
+            type Projected = Option<(i32, i32, f64)>;
+            let projected_pair = |fact: &HeadFacts| -> Projected {
                 let change_for = changes.iter().find(|c| c.enabled && c.name == fact.name);
                 let mode = change_for.and_then(|c| c.mode).or(fact.current_mode)?;
                 let transform = change_for
@@ -1545,7 +1548,7 @@ pub(crate) fn validate_output_configuration(
                 let transformed = transform.transform_size(mode.size);
                 Some((transformed.w, transformed.h, scale))
             };
-            let pairs: Vec<(&HeadFacts, Option<(i32, i32, f64)>)> = heads
+            let pairs: Vec<(&HeadFacts, Projected)> = heads
                 .iter()
                 .filter(|fact| {
                     fact.name == change.name

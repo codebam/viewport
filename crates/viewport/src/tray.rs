@@ -1544,10 +1544,7 @@ fn fetched_from(values: &HashMap<String, zbus::OwnedVariant>) -> Fetched {
         theme_path: text("IconThemePath"),
         icon_name,
         plain_icon_name,
-        tooltip: values
-            .get("ToolTip")
-            .map(|value| tooltip(value))
-            .unwrap_or_default(),
+        tooltip: values.get("ToolTip").map(tooltip).unwrap_or_default(),
         is_menu: values
             .get("ItemIsMenu")
             .and_then(|value| bool::try_from(value.clone()).ok())
@@ -2507,7 +2504,7 @@ impl Worker {
             // The menu object lives in the same wedged process as the
             // properties that stopped answering; asking it for a layout is
             // four seconds of waiting for a known answer.
-            self.call(&id, "ContextMenu", (x, y));
+            self.call(id, "ContextMenu", (x, y));
             return;
         }
         let (service, menu) = {
@@ -3638,8 +3635,10 @@ mod tests {
     fn a_scroll_past_a_hand_is_clamped_before_it_is_queued() {
         assert_eq!(MAX_SCROLL_DELTA, viewport_ipc::request::MAX_WHEEL_NOTCHES);
         let (tx, rx) = mpsc::channel();
-        let mut tray = Tray::default();
-        tray.worker = Some(tx);
+        let tray = Tray {
+            worker: Some(tx),
+            ..Tray::default()
+        };
         tray.scroll("a/b".to_owned(), i32::MAX, "vertical".to_owned());
         tray.scroll("a/b".to_owned(), i32::MIN, "vertical".to_owned());
         tray.scroll("a/b".to_owned(), -3, "vertical".to_owned());
@@ -5022,8 +5021,16 @@ mod tests {
     impl Bus {
         fn start() -> Option<Self> {
             use std::io::{BufRead, BufReader};
+            // `dbus-daemon --session` asks for `/etc/dbus-1/session.conf`,
+            // which NixOS supplies and a CI runner does not. Use the
+            // repository's private config, as the shell integration suites do,
+            // so the test bus has no host services to activate either.
+            let config = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/private-session.conf"
+            );
             let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address"])
+                .args(["--config-file", config, "--nofork", "--print-address"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()

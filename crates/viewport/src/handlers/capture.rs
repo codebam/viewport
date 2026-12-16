@@ -690,7 +690,7 @@ mod image_copy_wire_tests {
     /// is larger than a share — which is the room the other client has.
     #[test]
     fn one_client_cannot_fill_the_whole_capture_queue() {
-        assert!(
+        const _: () = assert!(
             MAX_PENDING_CAPTURE_FRAMES > MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT,
             "a share smaller than the total is what leaves room for another client"
         );

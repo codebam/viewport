@@ -3181,8 +3181,16 @@ mod tests {
     impl TestBus {
         fn start() -> Option<Self> {
             use std::io::BufRead as _;
+            // `dbus-daemon --session` asks for `/etc/dbus-1/session.conf`,
+            // which NixOS supplies and a CI runner does not. Use the
+            // repository's private config, as the shell integration suites do,
+            // so the test bus has no host services to activate either.
+            let config = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/private-session.conf"
+            );
             let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address"])
+                .args(["--config-file", config, "--nofork", "--print-address"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
