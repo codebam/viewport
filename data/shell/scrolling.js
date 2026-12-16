@@ -152,21 +152,21 @@ function renderStrip(root, output, area = null) {
   let focusedStart = null;
   let focusedWidth = 0;
 
-  /* Dividers come out of the columns' own share rather than being added on
-     top. Otherwise two half-width columns plus the divider between them are
-     wider than the screen, and focusing the second one has to scroll by a gap
-     — the windows visibly shift when switching between two halves that ought
-     to sit still. Taking (N-1) gaps and spreading them across N columns makes
-     fractions that sum to 1 fill the width exactly. */
+  /* Each column is its share of the width once a divider gap is added
+     back: (area + gap) * weight - gap. A full-width column therefore
+     gets the whole area, fractions summing to 1 (two halves, thirds)
+     fill it exactly divider included, and a column's width depends on
+     its own weight alone — opening another column never resizes the
+     ones already there, which spreading the dividers over the column
+     count (as this used to) did, and shrank even a full-width column
+     below the area so its parked neighbour started inside the output. */
   const innerGap = Math.max(0, gapPx(output.workspace));
-  const share = columns.length > 1
-    ? innerGap * (columns.length - 1) / columns.length : 0;
 
   columns.forEach((column, i) => {
     const colWeight = Number.isFinite(column.width) && column.width > 0
       ? column.width : 1 / 2;
     const width = Math.max(1,
-      Math.round(area.width * colWeight - share));
+      Math.round((area.width + innerGap) * colWeight - innerGap));
 
     if (i > 0) {
       /* Grabbable edge, same as between tiled windows. It drags the column to

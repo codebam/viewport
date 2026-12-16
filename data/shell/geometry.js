@@ -63,13 +63,15 @@ function windowsAreaOf(workspace) {
   };
 }
 
-/* The area a tiled window can actually be drawn in: the reserved rectangle
-   less the edge padding the strip and the tiling tree live inside. Clipping
-   against the border box let a column scrolled just past the content edge
-   leak a sliver of client into the gap — the padding is shell-drawn desktop,
-   not window, and a window parked off the strip should show nothing of
-   itself, not a few pixels of its left edge. Floating windows keep the border
-   box: their rect is in that space and may sit over a gap by design. */
+/* The strip's content box: the `.windows` border box less the edge
+   padding the strip and the tiling tree live inside. It is the reference
+   for whether a tiled window is parked off the strip — wholly outside it
+   a window sits in the padding, which is shell-drawn desktop, not window,
+   and must show nothing of itself there. A window that overlaps it may
+   run past its edges into the padding (see clipAreaFor), where the CSS
+   `overflow: hidden` on `.windows` clips at the border box. Floating
+   windows keep the border box outright: their rect is in that space and
+   may sit over a gap by design. */
 function windowsContentAreaOf(workspace) {
   const area = windowsAreaOf(workspace);
   if (!area) return null;
@@ -115,8 +117,21 @@ function floatGapsOf(workspace) {
  * In the overview a window is bounded by its thumbnail, not by the output.
  * In solar's Lagrange field it is bounded by the monitor it was parked on,
  * which is not the one showing its workspace — clipped against that, a
- * parked window would be cropped away entirely. */
-function clipAreaFor(id, view) {
+ * parked window would be cropped away entirely.
+ *
+ * A tiled window is bounded by the content box only when it does not
+ * overlap it at all: parked wholly in the edge padding (a column just
+ * past the content edge, which an outer gap still produces beside a
+ * full-width column) it reports an empty clip and shows nothing of itself
+ * in the gap. One that overlaps the content box and runs past its edge —
+ * a scrolling column wider than the space left for it, a panned canvas
+ * window — is bounded by the border box instead, matching the CSS
+ * `overflow: hidden` that clips the shell's own painting there, so it is
+ * drawn all the way to the output edge rather than stopping a gap short
+ * with wallpaper showing through the transparent hole. `inset` is the
+ * window's measured screen rect, the same one the clip is intersected
+ * with in reportGeometry. */
+function clipAreaFor(id, view, inset = null) {
   const specialOutput = view.special
     ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
   const covering = !overviewActive && isFullscreen(id);
@@ -130,9 +145,18 @@ function clipAreaFor(id, view) {
       right: r.left + r.width, bottom: r.top + r.height,
     };
   }
-  return (isFloating(id) || covering)
-    ? windowsAreaOf(workspaceOf(id))
-    : windowsContentAreaOf(workspaceOf(id));
+  const workspace = workspaceOf(id);
+  if (isFloating(id) || covering) return windowsAreaOf(workspace);
+
+  const content = windowsContentAreaOf(workspace);
+  if (!content || !inset
+      || !Number.isFinite(inset.left) || !Number.isFinite(inset.top)
+      || !Number.isFinite(inset.right) || !Number.isFinite(inset.bottom)) {
+    return content;
+  }
+  const overlapsContent = inset.left < content.right && inset.right > content.left
+    && inset.top < content.bottom && inset.bottom > content.top;
+  return overlapsContent ? windowsAreaOf(workspace) : content;
 }
 
 /* Intersect on screen, where the window is drawn — with a scale in effect
@@ -304,7 +328,7 @@ function reportGeometry(id) {
   const fullscreen = !overviewActive && isFullscreen(id);
   const lifted = !overviewActive && (isFloating(id) || view.solar?.lift === true
     || view.canvas?.lift === true);
-  const area = clipAreaFor(id, view);
+  const area = clipAreaFor(id, view, inset);
   const clip = intersectClipRect(inset, box, scale, area);
   const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;
   const floating = lifted || fullscreen;

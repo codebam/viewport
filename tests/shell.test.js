@@ -7758,9 +7758,10 @@ if (mode === 'scrolling') {
     .map((c) => parseInt(c.style.width, 10));
 
   /* The stub reports a 1920-wide tiling area and an 8px gap, so the space a
-     window may occupy is 1904. */
+     window may occupy is 1904. A full-width column fills it exactly,
+     however many other columns are open beside it. */
   const full = columnWidths()[0];
-  check('a full-width column fits inside the padding', full <= 1904);
+  check('a full-width column fills the space inside the padding exactly', full === 1904);
 
   widened.width = savedWidth;
 
@@ -7774,10 +7775,14 @@ if (mode === 'scrolling') {
     emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
 
     /* Two halves plus the divider between them must come to the whole width,
-       not more. */
+       not more — and each half is sized by its own weight alone, so the
+       number of columns open on the strip cannot shrink it. */
     const halves = columnWidths().slice(0, 2);
     check('two halves and a divider fill the width exactly',
       halves[0] + halves[1] + 8 <= 1904);
+    check('a half column keeps its width however many columns are open',
+      halves[1] === halves[0]
+      && halves[0] === Math.round((full + 8) * 0.5 - 8));
 
     emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
     const at = offsets.get(ws0) ?? 0;
@@ -7899,6 +7904,145 @@ if (mode === 'scrolling') {
       args: [String(home)] });
     emit({ type: 'config', layout: mode,
       gaps: { inner: 8, outer: 0, smart: false }, border: { smart: false } });
+  }
+
+  /* Overflowing and parked columns at the edge of the output.
+
+     A 1/2 column beside a 2/3 one runs past the right edge of the output
+     and must be clipped at that edge, not at the content edge a gap
+     inside it — the strip between the two showed the wallpaper through
+     the transparent hole. A full-width column must fill the content
+     width exactly, so the column parked beside it starts outside the
+     output (or, with an outer gap, entirely inside the padding past the
+     content edge) and reports a clip of width 0; and opening another
+     column must not resize the ones already there. */
+  {
+    const out = globalThis.__shell.outputs.get(globalThis.__shell.activeOutput);
+    const home = out.workspace;
+    const alone = home === 7 ? 9 : 7;
+    const areaEl = out.windowsEl.getBoundingClientRect();
+    const areaRight = areaEl.left + areaEl.width;
+    const shellViews = globalThis.__shell.views;
+    const add = (id) => emit({ type: 'view.added', id, title: `clip-${id}`,
+      app_id: 'clip-strip', output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, width: 800, height: 600 });
+    const lastLayout = (mark, id) => sent.slice(mark).reverse()
+      .find((m) => m.type === 'view.layout' && m.id === id);
+    const focusLayout = (id) => {
+      const at = sent.length;
+      emit({ type: 'view.focused', id });
+      return lastLayout(at, id);
+    };
+
+    emit({ type: 'config', layout: mode,
+      gaps: { inner: 8, outer: 0, smart: false } });
+    emit({ type: 'shell.command', command: 'workspace.switch',
+      args: [String(alone)] });
+    add(340);
+    add(341);
+    const cols = globalThis.__shell.workspaces.get(alone).children;
+    check('the edge-clip strip starts with two columns', cols.length === 2);
+
+    /* 1/2 beside 2/3: sized by weight alone, and the 2/3 column —
+       focused, so the strip has scrolled to it — clips at the output's
+       right edge rather than a gap inside it. */
+    if (cols[0]) cols[0].width = 1 / 2;
+    if (cols[1]) cols[1].width = 2 / 3;
+    emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
+    const pad = globalThis.__shell.edgeGapPxForTest(alone);
+    const contentW = areaEl.width - pad * 2;
+    const expectW = (weight) => Math.max(1, Math.round((contentW + 8) * weight - 8));
+    const widthsA = columnWidths();
+    check('half and two-thirds columns are sized by their own weights',
+      widthsA[0] === expectW(1 / 2) && widthsA[1] === expectW(2 / 3));
+
+    const viewB = shellViews.get(341);
+    const leftB = areaEl.left + pad + (widthsA[0] ?? 0) + 8;
+    if (viewB) {
+      viewB.viewport.__rect = { left: leftB, top: areaEl.top + pad,
+        width: widthsA[1] ?? 0, height: 400 };
+      viewB.box = null;
+      const over = focusLayout(341);
+      check('a two-thirds column beside a half clips to the output edge',
+        over?.clip?.x === leftB
+        && over.clip.x + over.clip.width === areaRight);
+    }
+
+    /* Scrolled right, the half column hangs off the left edge the same
+       way and clips at the output's left edge. */
+    const viewA = shellViews.get(340);
+    const scroll = globalThis.__shell.scrollOffsetsForTest.get(alone) ?? 0;
+    const leftA = areaEl.left + pad - scroll;
+    if (viewA && scroll > 0) {
+      viewA.viewport.__rect = { left: leftA, top: areaEl.top + pad,
+        width: widthsA[0] ?? 0, height: 400 };
+      viewA.box = null;
+      const over = focusLayout(340);
+      check('the half column scrolled off the left clips to the output edge',
+        over?.clip?.x === areaEl.left
+        && over.clip.width === leftA + (widthsA[0] ?? 0) - areaEl.left);
+    }
+    if (viewA) viewA.viewport.__rect = undefined;
+    if (viewB) viewB.viewport.__rect = undefined;
+
+    /* 1 beside 1/2: the full-width column fills the content width, and
+       the parked half beside it — starting a divider past the content
+       edge, at the output edge itself with no outer gap — shows nothing. */
+    if (cols[0]) cols[0].width = 1;
+    if (cols[1]) cols[1].width = 1 / 2;
+    emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
+    const widthsB = columnWidths();
+    check('a full-width column beside a half fills the content width',
+      widthsB[0] === contentW && widthsB[1] === expectW(1 / 2));
+    if (viewB) {
+      viewB.viewport.__rect = {
+        left: areaEl.left + pad + (widthsB[0] ?? 0) + 8,
+        top: areaEl.top + pad, width: widthsB[1] ?? 0, height: 400 };
+      viewB.box = null;
+      const parked = focusLayout(341);
+      check('the parked half beside a full-width column reports no width',
+        parked?.clip?.width === 0);
+      viewB.viewport.__rect = undefined;
+    }
+
+    /* Opening a third column resizes nothing that is already open. */
+    add(342);
+    const colsNow = globalThis.__shell.workspaces.get(alone).children;
+    if (colsNow[0]) colsNow[0].width = 1;
+    if (colsNow[1]) colsNow[1].width = 1 / 2;
+    if (colsNow[2]) colsNow[2].width = 1 / 2;
+    emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
+    const widthsC = columnWidths();
+    check('opening a third column does not resize the first two',
+      widthsC.length >= 3
+      && widthsC[0] === widthsB[0] && widthsC[1] === widthsB[1]);
+
+    /* With an outer gap the parked column starts inside the padding,
+       past the content edge, and must still report no width — the slice
+       of padding it overlaps is desktop, not window. */
+    emit({ type: 'config', layout: mode,
+      gaps: { inner: 8, outer: 16, smart: false } });
+    emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
+    const padOuter = globalThis.__shell.edgeGapPxForTest(alone);
+    const widthsO = columnWidths();
+    check('with an outer gap a full-width column fills its content width',
+      widthsO[0] === areaEl.width - padOuter * 2);
+    if (viewB) {
+      viewB.viewport.__rect = {
+        left: areaEl.left + padOuter + (widthsO[0] ?? 0) + 8,
+        top: areaEl.top + padOuter, width: widthsO[1] ?? 400, height: 400 };
+      viewB.box = null;
+      const parked = focusLayout(341);
+      check('a column parked in the outer gap reports a clip of width 0',
+        parked?.clip?.width === 0);
+      viewB.viewport.__rect = undefined;
+    }
+
+    for (const id of [340, 341, 342]) emit({ type: 'view.removed', id });
+    emit({ type: 'shell.command', command: 'workspace.switch',
+      args: [String(home)] });
+    emit({ type: 'config', layout: mode,
+      gaps: { inner: 8, outer: 0, smart: false } });
   }
 }
 
@@ -8536,20 +8680,67 @@ if (mode === 'scrolling') {
   const layout = sent.slice(before).reverse()
     .find((m) => m.type === 'view.layout' && m.id === target);
   check('off-screen window reports a clip', !!layout?.clip);
-  /* The content edge, not the border box: the edge padding is shell-drawn
-     desktop, and a column parked off the strip must show nothing of itself
-     in it — not even a sliver of its left edge. */
-  const pad = globalThis.__shell.edgeGapPxForTest(
-    globalThis.__shell.workspaceOfForTest(target));
-  check('clip starts at the content edge', layout?.clip?.x === pad);
-  check('clip covers only what is on screen', layout?.clip?.width === 400 - pad);
   const areaEl = [...globalThis.__shell.outputs.values()]
     .find((o) => o.workspace === globalThis.__shell.workspaceOfForTest(target))
     .windowsEl.getBoundingClientRect();
-  const top = Math.max(0, areaEl.top + pad);
-  const bottom = Math.min(600, areaEl.top + areaEl.height - pad);
-  check('clip stops at the content edges',
-    layout?.clip?.y === top && layout?.clip?.height === bottom - top);
+  const areaRight = areaEl.left + areaEl.width;
+  const areaBottom = areaEl.top + areaEl.height;
+  const pad = globalThis.__shell.edgeGapPxForTest(
+    globalThis.__shell.workspaceOfForTest(target));
+  /* The output edge, not the content edge: a window that overlaps the
+     content box and extends past it — a scrolling column wider than the
+     space left for it, a panned canvas window — is clipped by
+     `.windows.scrolling { overflow: hidden }` at the border box in CSS, so
+     the client must reach the monitor edge too. Stopping at the content
+     edge left an edgeGapPx-wide strip of wallpaper at the screen edge. A
+     window parked entirely in the edge gap is the opposite case, below. */
+  const clipLeft = Math.max(-400, areaEl.left);
+  const clipRight = Math.min(400, areaRight);
+  check('clip starts at the output edge', layout?.clip?.x === clipLeft);
+  check('clip covers only what is on screen',
+    layout?.clip?.width === clipRight - clipLeft);
+  const clipTop = Math.max(0, areaEl.top);
+  const clipBottom = Math.min(600, areaBottom);
+  check('clip stops at the output edges',
+    layout?.clip?.y === clipTop && layout?.clip?.height === clipBottom - clipTop);
+
+  /* Overflowing the right edge, symmetric to the left: the clip reaches
+     the output's right edge with no edge-gap inset. */
+  {
+    const view = views.get(target);
+    const rect = { left: areaRight - 400, top: areaEl.top + pad + 100,
+      width: 800, height: 400 };
+    view.viewport.__rect = rect;
+    view.box = null;
+    const at = sent.length;
+    emit({ type: 'view.focused', id: target });
+    const over = sent.slice(at).reverse()
+      .find((m) => m.type === 'view.layout' && m.id === target);
+    check('a window overflowing right clips to the output edge',
+      over?.clip?.x === rect.left && over.clip.width === 400
+      && over.clip.x + over.clip.width === areaRight);
+  }
+
+  /* Parked entirely in the edge gap, on either side: nothing of the
+     client shows there, however wide the gap is — a column parked just
+     past the content edge (which an outer gap still allows) must report
+     no width at all, not the slice of padding it overlaps. */
+  {
+    const view = views.get(target);
+    for (const rect of [
+      { left: areaRight - pad, top: areaEl.top + pad + 100, width: 400, height: 400 },
+      { left: areaEl.left + pad - 400, top: areaEl.top + pad + 100, width: 400, height: 400 },
+    ]) {
+      view.viewport.__rect = rect;
+      view.box = null;
+      const at = sent.length;
+      emit({ type: 'view.focused', id: target });
+      const parked = sent.slice(at).reverse()
+        .find((m) => m.type === 'view.layout' && m.id === target);
+      check('a window parked in the edge gap reports a clip of width 0',
+        parked?.clip?.width === 0);
+    }
+  }
 
   /* And a window fully inside its output is not clipped down. */
   views.get(target).viewport.__rect =
@@ -17459,10 +17650,9 @@ if (mode === 'scrolling') {
     (c) => c.children[0]?.textContent === '7',
   );
   const strip7 = thumb7?.querySelector('.strip') || thumb7?.children[1]?.children[0];
-  const col7Count = strip7?.children?.filter((c) => c.className === 'column').length ?? 3;
   const col7Width = parseInt(strip7?.children[0]?.style?.width ?? '0', 10);
   check('overview strip thumbnail uses its own workspace inner gap rule',
-    col7Width === Math.round(areaWidth * 0.5 - (40 * (col7Count - 1)) / col7Count));
+    col7Width === Math.round((areaWidth + 40) * 0.5 - 40));
   emit({ type: 'shell.command', command: 'layout.overview', args: [] });
 
   for (const id of [901, 902, 903]) emit({ type: 'view.removed', id });

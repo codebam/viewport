@@ -992,8 +992,6 @@ function gestureSettle() {
 
   const contentWidth = Math.max(0, area.right - area.left);
   const gap = gapPx(workspace);
-  const share = columns.length > 1
-    ? gap * (columns.length - 1) / columns.length : 0;
   const scroll = scrollOffsets.get(workspace) ?? 0;
   const centre = scroll + contentWidth / 2;
 
@@ -1005,7 +1003,7 @@ function gestureSettle() {
   for (let i = 0; i < columns.length; i++) {
     const column = columns[i];
     const width = Math.max(1,
-      Math.round(contentWidth * (column.width ?? COLUMN_WIDTHS[1]) - share));
+      Math.round((contentWidth + gap) * (column.width ?? COLUMN_WIDTHS[1]) - gap));
     const cutoff = i + 1 < columns.length
       ? offset + width + gap / 2
       : Infinity;
