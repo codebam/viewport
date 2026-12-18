@@ -3071,14 +3071,21 @@ impl ViewportState {
     /// Put the configured keymap back once no virtual keyboard needs its own.
     ///
     /// A seat's keymap cannot be read back out, so "the one before" is a
-    /// re-apply of what the config file describes (`replace_keyboard`). Only
-    /// when the last keymap-owning device has gone: while one is still there,
-    /// its keycodes only mean anything under the keymap it uploaded, and taking
-    /// that away would leave a sibling typing the wrong letters for the rest of
-    /// its life.
+    /// re-apply of what the config file describes (`restore_keyboard_keymap`).
+    /// Only when the last keymap-owning device has gone: while one is still
+    /// there, its keycodes only mean anything under the keymap it uploaded, and
+    /// taking that away would leave a sibling typing the wrong letters for the
+    /// rest of its life.
+    ///
+    /// The keymap is recompiled on the seat's existing keyboard rather than by
+    /// replacing the keyboard. Replacing it gave the new keyboard no focus, so
+    /// a typing tool going away (Voxtype's `wtype`, which uploads a keymap of
+    /// its own) took the keyboard away from the window it had just typed into:
+    /// the next shell commit found the seat idle and `focus_shell_if_idle`
+    /// focused another window.
     fn restore_virtual_keymap(&mut self) {
         if self.virtual_keyboard_keymaps.is_empty() {
-            self.replace_keyboard();
+            self.restore_keyboard_keymap();
         }
     }
 }
@@ -3769,6 +3776,66 @@ mod tests {
         assert_eq!(scale_axis_amount(15.0, 1e308), 0.0);
         assert_eq!(scale_discrete_steps(Some(120.0), 15.0, 1e308, false), None);
         assert_eq!(scale_discrete_steps(None, 1e300, 1.0, true), Some(i32::MAX));
+    }
+
+    /// A virtual keyboard's exit must not drop the seat's keyboard focus.
+    ///
+    /// Voxtype's `wtype` uploads a keymap of its own (so the seat is read
+    /// under it for the length of the typing) and then disconnects. Restoring
+    /// the configured keymap by adding a new keyboard left the replacement
+    /// with no focus: the window that had just been typed into stopped
+    /// receiving keys, and the shell's next commit saw an idle seat and handed
+    /// the keyboard to the newest window. The restoration has to happen on the
+    /// keyboard that is already there.
+    #[test]
+    fn restoring_the_keymap_after_a_virtual_keyboard_keeps_focus() {
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("vkb-focus");
+        let (typed_into, ..) = h.create_and_map(300, 200, "typed-into");
+        // A newer window for the idle floor to prefer if the focus is lost.
+        let (newer, ..) = h.create_and_map(300, 200, "newer");
+        assert_ne!(typed_into, newer);
+        h.state
+            .handle_request(viewport_ipc::Request::ViewFocus { id: typed_into });
+        h.pump();
+
+        let before = h
+            .state
+            .seat
+            .get_keyboard()
+            .expect("keyboard")
+            .current_focus();
+        assert!(
+            before.as_ref().is_some_and(|focus| {
+                h.state
+                    .views
+                    .find_by_surface(focus.surface())
+                    .is_some_and(|view| view.id == typed_into)
+            }),
+            "the typed-into window must hold the keyboard first"
+        );
+
+        // What the virtual keyboard client leaves behind when it disconnects:
+        // its device was the last one with a keymap, so the configured keymap
+        // is owed back.
+        h.state
+            .virtual_keyboard_keymaps
+            .insert("virtual-keyboard-1".to_owned());
+        h.state.restore_virtual_keymap();
+        h.pump();
+
+        let after = h
+            .state
+            .seat
+            .get_keyboard()
+            .expect("keyboard")
+            .current_focus();
+        assert_eq!(
+            after, before,
+            "restoring the keymap must leave the keyboard on the window it was on"
+        );
+        assert_eq!(h.state.focused, typed_into);
     }
 
     /// What a shell-owned gesture does to the keyboard and to the pointer's
