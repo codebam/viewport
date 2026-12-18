@@ -1237,19 +1237,33 @@ fn keyboard_settings(
 }
 
 impl ViewportState {
-    /// Put the seat's keyboard back to what the configuration describes.
+    /// Put the configured keymap back on the seat's keyboard.
     ///
     /// A keymap cannot be read back out of a seat in a form `add_keyboard`
-    /// takes — see `keyboard_config` — so a virtual keyboard that replaced it
-    /// (upstream hands its keys through the regular input path, under the
-    /// keymap its client uploaded) owes the seat this when its device goes.
-    /// It is the same replace the reload path above makes, without the
-    /// bookkeeping: that path records what it applied, this one puts back
-    /// what is recorded.
-    pub(crate) fn replace_keyboard(&mut self) {
-        let (xkb, delay, rate) = keyboard_settings(&self.keyboard_config);
-        if let Err(err) = self.seat.add_keyboard(xkb, delay, rate) {
-            tracing::warn!("the seat's keyboard could not be put back: {err}");
+    /// takes — see `keyboard_config` — so a virtual keyboard that borrowed the
+    /// seat's keymap (upstream hands its keys through the regular input path,
+    /// under the keymap its client uploaded) owes the seat this when its
+    /// device goes.
+    ///
+    /// It is applied **in place** on the keyboard that is already there, not
+    /// by calling `Seat::add_keyboard` again: adding a keyboard replaces the
+    /// seat's keyboard with a new one whose focus starts empty, and dropping
+    /// the focused client on the floor after Voxtype's `wtype` finishes typing
+    /// is what made the next shell commit see an idle seat and
+    /// `focus_shell_if_idle` hand the keyboard to another window. Recompiling
+    /// the keymap on the existing keyboard keeps its focus, pressed keys and
+    /// repeat settings, and sends the restored keymap to the clients that
+    /// already hold a `wl_keyboard`.
+    pub(crate) fn restore_keyboard_keymap(&mut self) {
+        // Own the description first so the XkbConfig's borrows of it do not
+        // overlap the mutable borrow `set_xkb_config` takes of the state.
+        let config = self.keyboard_config.clone();
+        let (xkb, ..) = keyboard_settings(&config);
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if let Err(err) = keyboard.set_xkb_config(self, xkb) {
+            tracing::warn!("the seat's keyboard keymap could not be put back: {err}");
         }
     }
 

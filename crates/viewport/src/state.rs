@@ -1145,7 +1145,7 @@ pub struct ViewportState {
     /// that one has to be the seat's while its keys are read — and the seat's
     /// own cannot be read back out (see `keyboard_config`), so what is owed
     /// when the last of these goes is a re-apply of the configured one, which
-    /// `replace_keyboard` in `state/config_apply.rs` does.
+    /// `restore_keyboard_keymap` in `state/config_apply.rs` does.
     ///
     /// A set of device ids rather than a flag: two virtual keyboards can be up
     /// at once, and one going away must not take the other's keymap off the
