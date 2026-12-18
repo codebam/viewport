@@ -139,9 +139,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # (18f064c3), with `git range-diff` showing all eight fork patches preserved:
 # commits 6 and 8 exact `=`, commit 4 differing only in upstream context, and
 # commits 1, 2, 3, 5 and 7 only by rustfmt-1.99 normalization folded into the
-# originating commits. The new fork tip is 28e1716e. The renderer followed to
-# the same upstream commit in its own repository (0052d5a6), so the two pins
-# agree again.
+# originating commits. That rebase landed at 28e1716e, and the renderer
+# followed to the same upstream commit in its own repository (0052d5a6).
+#
+# On top of 28e1716e the fork carries one follow-up fix: upstream 96e0fa26
+# (included in the 28e1716e rebase) holds the surface.state lock across
+# `set_space_assignment(None)` in xwm's UnmapNotify handler, which re-locks it
+# and self-deadlocks the compositor. The fork drops the guard before that call;
+# the new fork tip is 49769eca. The renderer stays at 0052d5a6 and is still
+# redirected onto the fork below.
 #
 # The pass before that rebased onto upstream 18f064c3, 16 commits on from the
 # last base (a38bb709), with `git range-diff` showing `=` for all eight
@@ -172,7 +178,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "28e1716e31a4e781a6d9601816db58f061e71b7c"
+rev = "49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -197,7 +203,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "28e1716e31a4e781a6d9601816db58f061e71b7c" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36" }
 
 [profile.release]
 debug = 1

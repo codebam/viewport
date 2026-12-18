@@ -2210,7 +2210,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/codebam/smithay.git?rev=28e1716e31a4e781a6d9601816db58f061e71b7c#28e1716e31a4e781a6d9601816db58f061e71b7c"
+source = "git+https://github.com/codebam/smithay.git?rev=49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36#49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36"
 dependencies = [
  "appendlist",
  "ash",
