@@ -2657,6 +2657,9 @@ mod tests {
         type TabletToolProximityEvent = smithay::backend::input::UnusedEvent;
         type TabletToolTipEvent = smithay::backend::input::UnusedEvent;
         type TabletToolButtonEvent = smithay::backend::input::UnusedEvent;
+        type TabletPadButtonEvent = smithay::backend::input::UnusedEvent;
+        type TabletPadRingEvent = smithay::backend::input::UnusedEvent;
+        type TabletPadStripEvent = smithay::backend::input::UnusedEvent;
         type SwitchToggleEvent = smithay::backend::input::UnusedEvent;
         type SpecialEvent = smithay::backend::input::UnusedEvent;
     }
