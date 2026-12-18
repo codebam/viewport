@@ -1,4 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitepress';
+
+// Keep the version menu in step with release bumps in the root package.json.
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const { version } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { version: string };
 
 export default defineConfig({
   title: 'Viewport',
@@ -44,7 +51,7 @@ export default defineConfig({
       { text: 'IPC', link: '/docs/ipc' },
       { text: 'Benchmarks', link: '/docs/benchmarks' },
       {
-        text: 'v0.12.0',
+        text: `v${version}`,
         items: [
           { text: 'Stability', link: '/docs/stability' },
           { text: 'Roadmap', link: '/docs/roadmap' },
