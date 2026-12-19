@@ -62,7 +62,7 @@ viewport-web = { path = "crates/viewport-web" }
 # there, one bumping the revision here — and `cargo test --workspace` no longer
 # runs its tests, which run in its own CI instead. See the `[patch]` at the
 # bottom of this file for the other half of the arrangement.
-viewport-vulkan = { git = "https://github.com/codebam/viewport-vulkan.git", rev = "0052d5a6ebaf4d546a6fb2d68e46130e6088b79c" }
+viewport-vulkan = { git = "https://github.com/codebam/viewport-vulkan.git", rev = "d9088a47c9f101ec4b87a34530e170444edbbcdc" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -80,7 +80,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # dozen — and Cargo unions them.
 [workspace.dependencies.smithay]
 # A fork: codebam/smithay, branch atomic-exit-restore, which is upstream
-# master with eight patches on top. Rebased onto master rather than left to
+# master with eight patches on top (the ninth, 49769eca, dropped out when
+# upstream fixed the deadlock in d46053bd). Rebased onto master rather than left to
 # drift, so the delta stays reviewable and the day one of these lands upstream
 # it drops out of the rebase instead of having to be untangled.
 #
@@ -127,7 +128,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # lost. The two virtual_keyboard patches went the same way in this pass: see
 # below.
 #
-# The previous tip is tagged pre-rebase-06cf9aa1 over there, because a revision
+# The previous tip is tagged pre-rebase-49769eca over there (and
+# pre-rebase-06cf9aa1 before that), because a revision
 # no ref reaches is one GitHub may collect, and older checkouts of this
 # compositor pin it. (pre-rebase-e61b7f7a, pre-rebase-545f816e,
 # pre-rebase-d44f753b, pre-rebase-fdb4a860, pre-rebase-9d0e3650,
@@ -135,7 +137,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # pre-rebase-09de0d99, pre-rebase-b6e5bf02 and pre-rebase-a8f1c00 are the
 # ones before that.)
 #
-# This pass rebased onto upstream c1328901, 14 commits on from the last base
+# This pass rebased onto upstream ac5991ed, 2 commits on from c1328901,
+# with `git range-diff` showing `=` for all eight remaining patches and the
+# xwayland unmap deadlock fix (49769eca) dropped because upstream d46053bd
+# already landed it. The new fork tip is 365144ae, and the renderer followed
+# to d9088a47 (pinning ac5991ed). Upstream ac5991ed changed
+# `DrmLeaseHandler::drm_lease_state` to return `Option<&mut DrmLeaseState>`,
+# so `handlers/drm_lease.rs` now returns `None` for gone nodes and drops the
+# dummy fallback state.
+#
+# Before that, the pass rebased onto upstream c1328901, 14 commits on from the last base
 # (18f064c3), with `git range-diff` showing all eight fork patches preserved:
 # commits 6 and 8 exact `=`, commit 4 differing only in upstream context, and
 # commits 1, 2, 3, 5 and 7 only by rustfmt-1.99 normalization folded into the
@@ -178,7 +189,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36"
+rev = "365144aeecef2c5be67982191efd26eae7b2502e"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -203,7 +214,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "49769eca94dbf45a7c7a72f5f2e8eda3f87a4b36" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "365144aeecef2c5be67982191efd26eae7b2502e" }
 
 [profile.release]
 debug = 1

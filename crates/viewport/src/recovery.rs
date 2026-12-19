@@ -825,8 +825,8 @@ impl ViewportState {
         // ends the leases and finishes the lease-device *objects* its clients
         // hold, but the global itself stays advertised until the card's slot
         // is replaced by the one built below: a fresh bind against the stale
-        // global reaches `drm_lease_state` in `handlers/mod.rs`, which answers
-        // it from the empty fallback and refuses what it cannot hand out.
+        // global reaches `drm_lease_state` in `handlers/drm_lease.rs`, which
+        // answers `None` so Smithay releases/finishes the stale object.
         let lease_state = crate::udev::lease_state_for(&self.display_handle, &card);
         let Some(udev) = self.udev.as_mut() else {
             return false;
