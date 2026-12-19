@@ -1527,46 +1527,6 @@ impl ViewportState {
         // tell "every connector failed" from "there were none".
         let attempted = connectors.len();
         for connector in connectors {
-            // What the kernel calls this connector — and what the screen is
-            // called, unless another card has already taken the name.
-            //
-            // Connector names are handed out per card, so an integrated
-            // display controller and the discrete card beside it both have a
-            // `DP-1`. Everything downstream keys on the name and assumes it
-            // names one screen: the config file's per-output rules,
-            // `active_output`, the saved layout, `wl_output`'s name, the
-            // per-output vblank bookkeeping. See
-            // [`crate::multigpu::unique_output_name`] for what the collision
-            // costs and why the suffix is the card index.
-            //
-            // Read from every physical head, mapped or not — including the
-            // ones this pass has already brought up, because the `Ok` arm
-            // below maps each output before the next connector is looked at.
-            //
-            // Not from the space alone: a disabled output and a mirror sink
-            // are unmapped from the space by design, but both keep their
-            // Surface, their `wl_output` global and their name. A new output
-            // that took one of those names would leave two screens answering
-            // to it, and every name-keyed lookup downstream — HDR, gamma,
-            // output power, output management, the shell's own map — would
-            // resolve to whichever Surface it found first.
-            let base = format!(
-                "{}-{}",
-                connector.interface().as_str(),
-                connector.interface_id()
-            );
-            let taken_names = names_in_use(
-                self.space.outputs(),
-                udev.surfaces().map(|surface| &surface.output),
-            );
-            let name = crate::multigpu::unique_output_name(&base, index, &taken_names);
-            if name != base {
-                tracing::info!(
-                    "gpu {index}: another card already has a screen called {base}; \
-                     this one is {name}"
-                );
-            }
-
             // A headset says so with the `non-desktop` property, and the right
             // thing to do with one is nothing: no output, no mode set, no
             // compositing. It is offered for lease instead, and a client that
@@ -1597,8 +1557,20 @@ impl ViewportState {
                     .leases_on(card)
                     .flat_map(|lease| lease.connectors())
                     .any(|leased| *leased == connector.handle());
-                let device = &mut udev.devices[index];
-                if !device.lease_offered.contains(&connector.handle()) && !leased {
+                let should_offer = {
+                    let device = &udev.devices[index];
+                    !device.lease_offered.contains(&connector.handle())
+                        && !leased
+                        && device.lease_state.is_some()
+                };
+                if should_offer {
+                    let name = unique_connector_name(
+                        &connector,
+                        index,
+                        self.space.outputs(),
+                        udev.surfaces().map(|surface| &surface.output),
+                    );
+                    let device = &mut udev.devices[index];
                     // This card's lease global, not the session's: the handles
                     // being offered belong to this device and a client told to
                     // open the primary's node would find nothing behind them.
@@ -1615,24 +1587,56 @@ impl ViewportState {
                 continue;
             }
 
-            // Already up, from an earlier pass — on this device. Scoped like
-            // the CRTC set above, for the same reason: a connector handle
-            // answers for one card only, and handles are small integers handed
-            // out per device, so two cards almost always overlap. Comparing
-            // against every GPU's surfaces made a handle collision look like
-            // "already up", and the second card's monitor stayed dark with no
-            // word of why.
+            // Already up, from an earlier pass — on this device. Checked
+            // before computing `names_in_use` + `unique_output_name` so udev
+            // `Changed` rescans on multi-GPU systems do not allocate a
+            // HashSet<String> for every live connector. Scoped like the CRTC
+            // set above, for the same reason: a connector handle answers for
+            // one card only, and handles are small integers handed out per
+            // device, so two cards almost always overlap. Comparing against
+            // every GPU's surfaces made a handle collision look like "already
+            // up", and the second card's monitor stayed dark with no word of
+            // why.
             //
             // A multi-GPU unit test would need two DRM devices to open, which
             // no CI machine is promised; the reasoning lives here instead,
             // next to its CRTC twin.
-            if udev.devices[index]
-                .surfaces
-                .values()
-                .any(|s| s.connector == connector.handle())
-            {
+            if has_connector(
+                udev.devices[index].surfaces.values().map(|s| s.connector),
+                connector.handle(),
+            ) {
                 continue;
             }
+
+            // What the kernel calls this connector — and what the screen is
+            // called, unless another card has already taken the name.
+            //
+            // Connector names are handed out per card, so an integrated
+            // display controller and the discrete card beside it both have a
+            // `DP-1`. Everything downstream keys on the name and assumes it
+            // names one screen: the config file's per-output rules,
+            // `active_output`, the saved layout, `wl_output`'s name, the
+            // per-output vblank bookkeeping. See
+            // [`crate::multigpu::unique_output_name`] for what the collision
+            // costs and why the suffix is the card index.
+            //
+            // Read from every physical head, mapped or not — including the
+            // ones this pass has already brought up, because the `Ok` arm
+            // below maps each output before the next connector is looked at.
+            //
+            // Not from the space alone: a disabled output and a mirror sink
+            // are unmapped from the space by design, but both keep their
+            // Surface, their `wl_output` global and their name. A new output
+            // that took one of those names would leave two screens answering
+            // to it, and every name-keyed lookup downstream — HDR, gamma,
+            // output power, output management, the shell's own map — would
+            // resolve to whichever Surface it found first.
+            let name = unique_connector_name(
+                &connector,
+                index,
+                self.space.outputs(),
+                udev.surfaces().map(|surface| &surface.output),
+            );
 
             // What the configuration asks for, then what the display prefers.
             //
@@ -2071,6 +2075,7 @@ impl ViewportState {
     fn presentation_feedback(
         &self,
         udev: &Udev,
+        id: OutputId,
         output: &smithay::output::Output,
         states: &smithay::backend::renderer::element::RenderElementStates,
     ) -> smithay::desktop::utils::OutputPresentationFeedback {
@@ -2097,7 +2102,7 @@ impl ViewportState {
         // while the renderer is borrowed, so from inside the render pass —
         // which is where every frame's feedback is taken — the field reads
         // `None` and per-output dmabuf feedback was silently never sent.
-        self.send_dmabuf_feedback(udev, output);
+        self.send_dmabuf_feedback(udev, id, output);
 
         let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
         // One pass over the elements already tracked for this output, rather
@@ -2194,7 +2199,7 @@ impl ViewportState {
     /// because the only caller runs inside the render pass, where `render` has
     /// taken `self.udev` out to lend the renderer: reading the field there
     /// found `None` every time, and this never sent anything.
-    fn send_dmabuf_feedback(&self, udev: &Udev, output: &smithay::output::Output) {
+    fn send_dmabuf_feedback(&self, udev: &Udev, id: OutputId, output: &smithay::output::Output) {
         use smithay::desktop::utils::surface_primary_scanout_output;
 
         // This output's own feedback where there is one, because only that
@@ -2202,9 +2207,6 @@ impl ViewportState {
         // monitor's plane rather than being composited. The device's is the
         // fallback: right about which GPU to allocate against, silent about
         // scanout.
-        let Some(id) = udev.id_of(output) else {
-            return;
-        };
         let Some(feedback) = udev
             .surface(id)
             .and_then(|surface| surface.feedback.as_ref())
@@ -2689,18 +2691,17 @@ impl ViewportState {
         // rest of it. Nothing else touches them meanwhile — recovery runs
         // on the event loop, not mid-pass — and each goes back to its slot
         // below, the same contract the scanout renderer keeps.
-        let mut helpers: Vec<(usize, Gpu)> = udev
-            .devices
-            .iter_mut()
-            .enumerate()
-            .filter(|(index, device)| *index != id.device && device.online)
-            .map(|(index, device)| {
-                (
-                    index,
-                    std::mem::replace(&mut device.renderer, Gpu::Placeholder),
-                )
-            })
-            .collect();
+        let mut helpers: Vec<(usize, Gpu)> = Vec::new();
+        if udev.devices.len() > 1 {
+            for (index, device) in udev.devices.iter_mut().enumerate() {
+                if index != id.device && device.online {
+                    helpers.push((
+                        index,
+                        std::mem::replace(&mut device.renderer, Gpu::Placeholder),
+                    ));
+                }
+            }
+        }
         let cross_gbm = udev.devices[id.device].gbm.clone();
         let mut copies = std::mem::take(&mut udev.cross_gpu_copies);
         crate::with_gpu!(&mut gpu, |renderer| {
@@ -2961,10 +2962,12 @@ impl ViewportState {
         // Whether this call put a frame in the air, which decides whether the
         // clients on this output are invited to draw another one.
         //
-        // The mirror test is read once for the pass as well: `output_mirrors`
-        // is keyed by name, so each `contains_key(&output.name())` below would
-        // allocate a String per submitted frame on top of the hash lookup.
-        let mirrored = self.output_mirrors.contains_key(&output.name());
+        // Read `output.name()` once for the pass: Smithay clones its internal
+        // `String` on every call, so querying it separately for `output_mirrors`,
+        // `icc_cubes`, `icc_cube_for`, and logs allocated multiple Strings per
+        // frame.
+        let output_name = output.name();
+        let mirrored = self.output_mirrors.contains_key(&output_name);
         let mut submitted = false;
         // Whether the device refused it. See the error arms below.
         let mut failed = false;
@@ -2976,7 +2979,7 @@ impl ViewportState {
         // The assumption rides on a texture's description, stamped at import,
         // so it applies from each surface's next commit rather than
         // retroactively.
-        let sdr = if !self.cm_enabled || self.icc_cubes.contains_key(&output.name()) {
+        let sdr = if !self.cm_enabled || self.icc_cubes.contains_key(&output_name) {
             viewport_vulkan::color::SdrEotf::Srgb
         } else {
             self.cm_sdr_eotf
@@ -2988,7 +2991,7 @@ impl ViewportState {
         // output; the token makes it free while the profile has not changed.
         // Beyond this point the frame is drawn in the panel's own space rather
         // than sRGB.
-        let cube = self.icc_cube_for(&output.name());
+        let cube = self.icc_cube_for(&output_name);
         renderer.set_colour_cube(cube);
 
         let result = surface.drm_output.render_frame(
@@ -3038,7 +3041,7 @@ impl ViewportState {
                 let feedback = if mirrored {
                     smithay::desktop::utils::OutputPresentationFeedback::new(output)
                 } else {
-                    self.presentation_feedback(udev, output, &rendered.states)
+                    self.presentation_feedback(udev, id, output, &rendered.states)
                 };
                 let Some(surface) = udev.surface_mut(id) else {
                     return;
@@ -3086,14 +3089,12 @@ impl ViewportState {
                                 surface.output.current_mode(),
                             ));
                             tracing::warn!(
-                                "{}: the display refused a tearing flip three times, so it \
-                                 will not be asked again",
-                                output.name()
+                                "{output_name}: the display refused a tearing flip three times, so it \
+                                 will not be asked again"
                             );
                         } else {
                             tracing::warn!(
-                                "{}: the display refused a tearing flip ({} of 3)",
-                                output.name(),
+                                "{output_name}: the display refused a tearing flip ({} of 3)",
                                 surface.tearing_failures
                             );
                         }
@@ -3119,7 +3120,7 @@ impl ViewportState {
                     flipped_at = udev_commit_at.take();
                     if !surface.drawn {
                         surface.drawn = true;
-                        tracing::info!("{}: first frame queued", output.name());
+                        tracing::info!("{output_name}: first frame queued");
                     }
                     // The theme's delay for the frame that replaces the one
                     // just queued, now that there is one on its way to the
@@ -3157,7 +3158,7 @@ impl ViewportState {
                         log.empty_after_commit += 1;
                     }
                 }
-                tracing::debug!("{}: nothing to draw", output.name());
+                tracing::debug!("{output_name}: nothing to draw");
                 // The animated-cursor chain ends here too, unless it is
                 // re-armed: `arm_cursor_frame` only fired on a submitted
                 // flip, so an empty pass — the common case on a quiet
@@ -3539,6 +3540,35 @@ fn free_crtc(
 /// sink: those are unmapped on purpose, and only their `Surface` — and so
 /// their `wl_output` global and their name — is left saying the screen is
 /// still there.
+fn has_connector(
+    mut existing: impl Iterator<Item = connector::Handle>,
+    connector: connector::Handle,
+) -> bool {
+    existing.any(|handle| handle == connector)
+}
+
+fn unique_connector_name<'a>(
+    connector: &connector::Info,
+    index: usize,
+    mapped: impl IntoIterator<Item = &'a Output>,
+    physical: impl IntoIterator<Item = &'a Output>,
+) -> String {
+    let base = format!(
+        "{}-{}",
+        connector.interface().as_str(),
+        connector.interface_id()
+    );
+    let taken_names = names_in_use(mapped, physical);
+    let name = crate::multigpu::unique_output_name(&base, index, &taken_names);
+    if name != base {
+        tracing::info!(
+            "gpu {index}: another card already has a screen called {base}; \
+             this one is {name}"
+        );
+    }
+    name
+}
+
 fn names_in_use<'a>(
     mapped: impl IntoIterator<Item = &'a Output>,
     physical: impl IntoIterator<Item = &'a Output>,
@@ -3962,5 +3992,66 @@ mod tests {
             body.contains("!udev.active"),
             "render() must bail out early while the session is inactive"
         );
+    }
+
+    #[test]
+    fn render_pass_reuses_output_name_and_known_id() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source.find("fn render_pass<R>").expect("render_pass");
+        let end = start
+            + source[start..]
+                .find("fn render_frame_log")
+                .unwrap_or(source.len() - start);
+        let body = &source[start..end];
+        assert!(
+            body.contains("self.output_mirrors.contains_key(&output_name)")
+                && body.contains("self.icc_cubes.contains_key(&output_name)")
+                && body.contains("self.icc_cube_for(&output_name)"),
+            "render_pass must reuse the single output_name binding for mirror/ICC lookups"
+        );
+        assert!(
+            body.contains("self.presentation_feedback(udev, id, output, &rendered.states)"),
+            "render_pass must forward its known OutputId into presentation_feedback"
+        );
+        let dmabuf_start = source
+            .find("fn send_dmabuf_feedback(")
+            .expect("send_dmabuf_feedback");
+        let dmabuf_end = dmabuf_start
+            + source[dmabuf_start..]
+                .find("fn update_scanout_outputs(")
+                .expect("end of send_dmabuf_feedback");
+        assert!(
+            !source[dmabuf_start..dmabuf_end].contains("udev.id_of(output)"),
+            "send_dmabuf_feedback must use the passed OutputId rather than scanning with id_of"
+        );
+    }
+
+    #[test]
+    fn has_connector_skips_name_allocation_when_up() {
+        let a = connector::Handle::from(std::num::NonZeroU32::new(1).unwrap());
+        let b = connector::Handle::from(std::num::NonZeroU32::new(2).unwrap());
+        let c = connector::Handle::from(std::num::NonZeroU32::new(3).unwrap());
+        assert!(has_connector([a, b].into_iter(), b));
+        assert!(!has_connector([a, b].into_iter(), c));
+        assert!(!has_connector(std::iter::empty(), a));
+
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let end = start
+            + source[start..]
+                .find("fn finish_unplugged(")
+                .expect("end of scan_device");
+        let body = &source[start..end];
+        let up_check = body
+            .find("if has_connector(")
+            .expect("has_connector early continue in scan_device");
+        let name_after = body[up_check..]
+            .find("let name = unique_connector_name(")
+            .expect("unique_connector_name after has_connector");
+        assert!(name_after > 0);
     }
 }
