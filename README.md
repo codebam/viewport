@@ -246,9 +246,10 @@ The checks run in two places, and neither is a superset of the other.
 `.github/workflows/ci.yml` runs on every push and pull request: `shell` for the
 layout engine under Node plus version and vendored-asset checks, `rust` for
 `cargo fmt`, `cargo deny`, `cargo clippy`, unit tests, the Wayland integration
-suite and a packaged `.#chromium` build, `excluded-crates` for dependency
-advisories and the standalone CEF shell build, and `asan` for the Rust suite
-under AddressSanitizer. What CI cannot run is anything that needs WPE WebKit —
+suite and packaged `.#chromium`, `.#webkitgtk` and `.#servoshell` builds,
+`excluded-crates` for dependency advisories and the standalone CEF shell build,
+and `asan` for the Rust suite under AddressSanitizer. What CI cannot run is
+anything that needs WPE WebKit —
 four hours on a hosted runner against a build tree larger than the disk — so
 `--features wpe` is checked by the pre-commit hook below.
 

@@ -35,3 +35,6 @@ node_modules/
 .ripwire_quality_baseline
 
 .pi/
+
+# Playwright MCP browser logs and snapshots, never part of the tree.
+.playwright-mcp/

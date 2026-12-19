@@ -234,8 +234,9 @@ What has no setter yet, and why:
 
 ## OLED panel care and the extension ecosystem
 
-A focused batch, agreed all at once and being worked as one goal rather than
-rediscovered piecemeal. The thread through most of it is the OLED desk this
+A focused batch, agreed all at once and completed as one goal rather than
+rediscovered piecemeal. All seven entries below have landed. The thread
+through most of it is the OLED desk this
 compositor runs on: burn-in is exposure — light × time in one place — so the
 answers are dimness, motion that never settles, and spreading the load across
 subpixels. That is the same reasoning as the `border.animated` drift and the

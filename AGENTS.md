@@ -32,7 +32,7 @@
 - **Rule**: never copy GPL code from `crates/viewport` into MIT crates or upstream Smithay.
 
 ## Verification Gates
-- `scripts/check-versions.sh` (checks 6 version sites: root `Cargo.toml`, `viewport-shell-cef/Cargo.toml`, `viewport-shell-servo/Cargo.toml`, 2x `flake.nix`, `package.json`).
+- `scripts/check-versions.sh` (checks root `Cargo.toml`, `crates/viewport-shell-cef/Cargo.toml`, `crates/viewport-shell-servo/Cargo.toml`, both `flake.nix` derivations, `package.json`, both `package-lock.json` version fields, `docs/viewport.1`, and the six AUR recipes plus their `.SRCINFO` files, including tag/commit pins).
 - `scripts/vendor-shell-deps.sh --check`
 - `nix develop .#rust --command bash -c 'cargo fmt --all --check && cargo deny check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'`
 - Wayland integration suite: `cargo build --bin viewport --bin viewport-shell-gtk && scripts/integration.sh target/debug/viewport`

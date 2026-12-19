@@ -56,10 +56,9 @@ on:
 # groups, so neither cancels the other. github.head_ref is set only on
 # pull_request, which is exactly when the substitution is needed.
 #
-# Scheduled and dispatched runs get a group of their own. They carry
-# github.ref of the default branch, so without the suffix any push to main
-# would cancel-in-progress a WebKit build that has been running for hours and
-# is minutes from populating the cache.
+# Dispatched runs get a group of their own. They carry github.ref of the
+# default branch, so without the suffix any push to main would cancel one
+# in progress.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.head_ref || github.ref }}-${{
@@ -68,10 +67,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The tiling tree, the scrolling layout, and the restore-a-saved-session
-  # path. Nothing here touches Wayland or the compositor binary — the tests
-  # stub the DOM and run the real data/shell scripts, so a broken layout tree
-  # is caught here rather than by looking at screenshots.
+  # The five layout models (tiling, scrolling, solar, matrix, canvas), the
+  # restore-a-saved-session path for each, the kiosk example and the OLED
+  # snake wallpaper extension. Nothing here touches Wayland or the compositor
+  # binary — the tests stub the DOM and run the real data/shell scripts, so a
+  # broken layout tree is caught here rather than by looking at screenshots.
   #
   shell:
     name: Shell logic
@@ -105,9 +105,9 @@ jobs:
       # variant fails loudly instead of quietly not running.
       #
       # One per layout model, and the session path for each: restoring a saved
-      # layout is where the three of them are most likely to disagree, because
+      # layout is where the five of them are most likely to disagree, because
       # it is the one thing that writes the tree rather than reading it.
-      - name: Layout tests
+      - name: Layout and wallpaper tests
         run: |
           set -eux
           node tests/shell.test.js data/shell tiling
@@ -121,6 +121,7 @@ jobs:
           node tests/shell.test.js data/shell matrix session
           node tests/shell.test.js data/shell canvas session
           node tests/kiosk.test.js examples/kiosk
+          node tests/wallpaper-oled-snake.test.js
 
 
   # The Rust rewrite: fmt, clippy and the whole test suite, on every push.
@@ -355,7 +356,7 @@ jobs:
       #
       # `cargo deny` above reads this crate's lock; it never compiles the
       # crate. `nix build` does, against the flattened `cef-binary`
-      # distribution, and its check phase runs the crate's seven unit tests —
+      # distribution, and its check phase runs the crate's nine unit tests —
       # they exercise the bookkeeping adapter only, so they need neither an
       # engine nor a display, which is what makes them runnable in the
       # sandbox. The package also installs the engine beside the binary and
