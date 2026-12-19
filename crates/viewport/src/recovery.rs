@@ -229,6 +229,28 @@ pub fn offline_wait(attempts: u32, since: Duration) -> Duration {
     add_wait(attempts, since)
 }
 
+/// Watchdog pacing right after `reopen_device` finishes for a slot that was
+/// offline. A failed reopen leaves the slot offline with bumped `attempts` and
+/// a refreshed `offline_since`, so its new backoff must fold into
+/// `offline_wait_out` rather than letting another slot's longer wait overwrite
+/// `install_device`'s `TICK` arm (or waking needlessly at `TICK`). A reopen
+/// that succeeded enters `settle > 0` and needs `again = true` so the settle
+/// scan runs even if the card came up with no outputs yet.
+fn post_reopen_pacing(
+    online: bool,
+    settle: u32,
+    attempts: u32,
+    elapsed: Duration,
+) -> (bool, Option<Duration>) {
+    if !online {
+        (false, Some(offline_wait(attempts, elapsed)))
+    } else if settle > 0 {
+        (true, None)
+    } else {
+        (false, None)
+    }
+}
+
 /// The shortest the watchdog will sleep between two looks.
 ///
 /// The retry pacing [`next_tick`] works from can come out at zero — an entry
@@ -363,16 +385,38 @@ impl ViewportState {
                 // a card waiting out its backoff, and `again` alone paced it
                 // at TICK — two and a half wakeups a second for an unplugged
                 // card, for the rest of the session. The same arithmetic the
-                // never-opened cards use puts the wait where it belongs. Worked
-                // out before the reopen below, which borrows `self` mutably.
-                let wait = offline_wait(attempts, elapsed);
+                // never-opened cards use puts the wait where it belongs.
                 if due && !switched_away {
                     let card = device.node;
                     self.reopen_device(index, card);
-                    // The slot's attempts moved on the way through; the next
-                    // wait is read fresh on the next tick.
+                    // Read the slot again after the attempt, symmetric with
+                    // the `pending_adds` loop below: a failed reopen bumped
+                    // `attempts` and refreshed `offline_since`, so folding its
+                    // new backoff into `offline_wait_out` keeps another slot's
+                    // longer wait from overwriting `install_device`'s TICK arm
+                    // (and avoids waking at TICK when nothing else is due). A
+                    // reopen that succeeded enters `settle > 0` and keeps
+                    // `again = true` until outputs are scanned.
+                    if let Some(device) =
+                        self.udev.as_ref().and_then(|udev| udev.devices.get(index))
+                    {
+                        let elapsed = device
+                            .offline_since
+                            .map_or(Duration::ZERO, |at| at.elapsed());
+                        let (settle_again, next_wait) = post_reopen_pacing(
+                            device.online,
+                            device.settle,
+                            device.attempts,
+                            elapsed,
+                        );
+                        again |= settle_again;
+                        if let Some(wait) = next_wait {
+                            offline_wait_out = sooner_wait(offline_wait_out, wait);
+                        }
+                    }
                     continue;
                 }
+                let wait = offline_wait(attempts, elapsed);
                 offline_wait_out = sooner_wait(offline_wait_out, wait);
                 continue;
             }
@@ -1453,6 +1497,33 @@ mod tests {
         combined = sooner_wait(combined, Duration::from_secs(8));
         assert_eq!(combined, Some(Duration::from_secs(8)));
         assert_eq!(next_tick(false, combined), Some(Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn post_reopen_pacing_folds_failed_offline_backoff_and_settle() {
+        // Failed reopen leaves the slot offline: return its new backoff so
+        // `gpu_tick` folds it into `offline_wait_out` instead of letting
+        // another slot's longer wait overwrite `install_device`'s TICK arm.
+        assert_eq!(
+            post_reopen_pacing(false, 0, 1, Duration::ZERO),
+            (false, Some(backoff(1)))
+        );
+        let other_slot = Some(Duration::from_secs(30));
+        let (_, failed_wait) = post_reopen_pacing(false, 0, 1, Duration::ZERO);
+        let combined = sooner_wait(other_slot, failed_wait.unwrap());
+        assert_eq!(combined, Some(backoff(1)));
+        assert_eq!(next_tick(false, combined), Some(backoff(1)));
+
+        // High-attempt failed reopen wakes at backoff rather than TICK.
+        let (_, high_wait) = post_reopen_pacing(false, 0, 20, Duration::ZERO);
+        assert_eq!(next_tick(false, high_wait), Some(BACKOFF_MAX));
+
+        // Successful reopen enters settle > 0: keep `again = true`.
+        assert_eq!(post_reopen_pacing(true, 5, 0, Duration::ZERO), (true, None));
+        assert_eq!(
+            post_reopen_pacing(true, 0, 0, Duration::ZERO),
+            (false, None)
+        );
     }
 
     #[test]

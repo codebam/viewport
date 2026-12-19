@@ -117,6 +117,26 @@ fn valid_copy_size(size: Size<i32, BufferCoord>) -> bool {
         .is_some_and(|bytes| bytes <= MAX_COPIED_BYTES)
 }
 
+const INLINE_PLANES: usize = 4;
+
+#[derive(Debug, Clone)]
+enum BufferPlanes {
+    Inline {
+        len: u8,
+        planes: [(u64, u64); INLINE_PLANES],
+    },
+    Heap(Vec<(u64, u64)>),
+}
+
+impl BufferPlanes {
+    fn as_slice(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Inline { len, planes } => &planes[..usize::from(*len)],
+            Self::Heap(planes) => planes.as_slice(),
+        }
+    }
+}
+
 /// The identity of a client buffer, for the cache key.
 ///
 /// A dmabuf is handed over once and shown for as long as the client keeps
@@ -125,21 +145,54 @@ fn valid_copy_size(size: Size<i32, BufferCoord>) -> bool {
 /// are stable for the life of the buffer and distinct between buffers,
 /// where a pointer to the `Dmabuf` is neither (it is rebuilt from the
 /// protocol on every import).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BufferKey(Vec<(u64, u64)>);
+#[derive(Debug, Clone)]
+pub struct BufferKey(BufferPlanes);
+
+impl PartialEq for BufferKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice() == other.0.as_slice()
+    }
+}
+
+impl Eq for BufferKey {}
+
+impl std::hash::Hash for BufferKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_slice().hash(state);
+    }
+}
 
 impl BufferKey {
     /// The key of this buffer, or `None` if a plane cannot be stat'ed —
     /// a buffer with no readable identity is simply not cached.
     pub fn of(dmabuf: &Dmabuf) -> Option<Self> {
-        let mut planes = Vec::new();
+        let mut inline = [(0u64, 0u64); INLINE_PLANES];
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<(u64, u64)>> = None;
         for fd in dmabuf.handles() {
-            planes.push(fd_identity(fd)?);
+            let id = fd_identity(fd)?;
+            if let Some(planes) = overflow.as_mut() {
+                planes.push(id);
+            } else if count < INLINE_PLANES {
+                inline[count] = id;
+                count += 1;
+            } else {
+                let mut planes = Vec::with_capacity(INLINE_PLANES + 1);
+                planes.extend_from_slice(&inline);
+                planes.push(id);
+                overflow = Some(planes);
+            }
         }
-        if planes.is_empty() {
-            return None;
+        if let Some(planes) = overflow {
+            Some(Self(BufferPlanes::Heap(planes)))
+        } else if count == 0 {
+            None
+        } else {
+            Some(Self(BufferPlanes::Inline {
+                len: count as u8,
+                planes: inline,
+            }))
         }
-        Some(Self(planes))
     }
 }
 
@@ -705,8 +758,8 @@ where
             .clone()
     });
 
-    let shadow_format = crate::multigpu::shadow_format(&scanout.dmabuf_formats());
-    let mut allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING);
+    let mut shadow_format = None;
+    let mut allocator = None;
     let physical: Size<i32, Physical> = (size.w, size.h).into();
 
     // The GPU path: import on the helper, draw into a shadow on the scanout
@@ -742,7 +795,10 @@ where
                     cache.remove_for(key, device);
                 }
             }
-            let format = shadow_format?;
+            let format = (*shadow_format
+                .get_or_insert_with(|| crate::multigpu::shadow_format(&scanout.dmabuf_formats())))?;
+            let allocator = allocator
+                .get_or_insert_with(|| GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING));
             let mut shadow = allocator
                 .create_buffer(
                     size.w as u32,
@@ -926,9 +982,10 @@ mod tests {
         assert!(builder.add_plane(c.as_fd().try_clone_to_owned().unwrap(), 0, 256));
         let dmabuf = builder.build().unwrap();
         let key = BufferKey::of(&dmabuf).unwrap();
-        assert_eq!(key.0.len(), 2);
-        assert_eq!(key.0[0], fd_identity(a.as_fd()).unwrap());
-        assert_eq!(key.0[1], fd_identity(c.as_fd()).unwrap());
+        let planes = key.0.as_slice();
+        assert_eq!(planes.len(), 2);
+        assert_eq!(planes[0], fd_identity(a.as_fd()).unwrap());
+        assert_eq!(planes[1], fd_identity(c.as_fd()).unwrap());
         // Rebuilt from the same fds — the protocol rebuilds a Dmabuf on
         // every import — the key is unchanged.
         let mut builder = Dmabuf::builder(
@@ -964,6 +1021,24 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    impl BufferKey {
+        fn from_planes(planes: &[(u64, u64)]) -> Option<Self> {
+            if planes.is_empty() {
+                return None;
+            }
+            if planes.len() <= INLINE_PLANES {
+                let mut inline = [(0u64, 0u64); INLINE_PLANES];
+                inline[..planes.len()].copy_from_slice(planes);
+                Some(Self(BufferPlanes::Inline {
+                    len: planes.len() as u8,
+                    planes: inline,
+                }))
+            } else {
+                Some(Self(BufferPlanes::Heap(planes.to_vec())))
+            }
+        }
+    }
+
     #[test]
     fn the_cache_holds_at_most_the_cap() {
         let mut cache = CopyCache::default();
@@ -971,7 +1046,7 @@ mod tests {
         for n in 0..(MAX_COPIED_BUFFERS as u32 + 8) {
             // Distinct keys without distinct buffers: the eviction policy
             // is what is under test, not the identity.
-            let key = BufferKey(vec![(0, u64::from(n))]);
+            let key = BufferKey::from_planes(&[(0, u64::from(n))]).unwrap();
             let mut builder = Dmabuf::builder(
                 (4, 4),
                 Fourcc::Argb8888,
@@ -986,7 +1061,71 @@ mod tests {
         // The newest entries are the ones that survived.
         assert!(cache
             .entries
-            .contains_key(&BufferKey(vec![(0, MAX_COPIED_BUFFERS as u64 + 7)])));
+            .contains_key(&BufferKey::from_planes(&[(0, MAX_COPIED_BUFFERS as u64 + 7)]).unwrap()));
+    }
+
+    #[test]
+    fn buffer_key_inline_and_overflow_equality_and_hash() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        assert_eq!(BufferKey::from_planes(&[]), None);
+
+        let one = BufferKey::from_planes(&[(1, 10)]).unwrap();
+        let four = BufferKey::from_planes(&[(1, 10), (2, 20), (3, 30), (4, 40)]).unwrap();
+        let five = BufferKey::from_planes(&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]).unwrap();
+
+        assert!(matches!(one.0, BufferPlanes::Inline { len: 1, .. }));
+        assert!(matches!(four.0, BufferPlanes::Inline { len: 4, .. }));
+        assert!(matches!(five.0, BufferPlanes::Heap(_)));
+
+        // Inline and Heap representations with the same planes compare and hash identically.
+        let inline_dup = BufferKey(BufferPlanes::Inline {
+            len: 2,
+            planes: [(1, 10), (2, 20), (99, 99), (88, 88)],
+        });
+        let heap_dup = BufferKey(BufferPlanes::Heap(vec![(1, 10), (2, 20)]));
+        let canonical = BufferKey::from_planes(&[(1, 10), (2, 20)]).unwrap();
+        assert_eq!(inline_dup, canonical);
+        assert_eq!(heap_dup, canonical);
+        assert_eq!(hash_of(&inline_dup), hash_of(&canonical));
+        assert_eq!(hash_of(&heap_dup), hash_of(&canonical));
+
+        assert_ne!(four, five);
+        assert_eq!(
+            five,
+            BufferKey::from_planes(&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn shadow_format_and_allocator_are_lazy_after_cached_shadow() {
+        let source = include_str!("cross_gpu.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn copied_texture<R>(")
+            .expect("copied_texture");
+        let end = start + source[start..].find("fn read_back<H>(").expect("read_back");
+        let body = &source[start..end];
+        let cache_hit = body
+            .find("if let Some(mut shadow) = cached_shadow.take()")
+            .expect("cached shadow reuse branch");
+        let formats = body
+            .find("scanout.dmabuf_formats()")
+            .expect("lazy dmabuf_formats query");
+        let alloc = body
+            .find("GbmAllocator::new(")
+            .expect("lazy GbmAllocator construction");
+        assert!(
+            cache_hit < formats && formats < alloc,
+            "dmabuf_formats() and GbmAllocator::new() must run only after a cached_shadow miss/failure"
+        );
     }
 
     #[test]
