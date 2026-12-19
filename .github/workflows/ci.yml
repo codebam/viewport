@@ -68,10 +68,10 @@ concurrency:
 
 jobs:
   # The five layout models (tiling, scrolling, solar, matrix, canvas), the
-  # restore-a-saved-session path for each, and the kiosk example. Nothing here
-  # touches Wayland or the compositor binary — the tests stub the DOM and run
-  # the real data/shell scripts, so a broken layout tree is caught here rather
-  # than by looking at screenshots.
+  # restore-a-saved-session path for each, the kiosk example and the OLED
+  # snake wallpaper extension. Nothing here touches Wayland or the compositor
+  # binary — the tests stub the DOM and run the real data/shell scripts, so a
+  # broken layout tree is caught here rather than by looking at screenshots.
   #
   shell:
     name: Shell logic
@@ -107,7 +107,7 @@ jobs:
       # One per layout model, and the session path for each: restoring a saved
       # layout is where the five of them are most likely to disagree, because
       # it is the one thing that writes the tree rather than reading it.
-      - name: Layout tests
+      - name: Layout and wallpaper tests
         run: |
           set -eux
           node tests/shell.test.js data/shell tiling
@@ -121,6 +121,7 @@ jobs:
           node tests/shell.test.js data/shell matrix session
           node tests/shell.test.js data/shell canvas session
           node tests/kiosk.test.js examples/kiosk
+          node tests/wallpaper-oled-snake.test.js
 
 
   # The Rust rewrite: fmt, clippy and the whole test suite, on every push.

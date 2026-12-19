@@ -200,6 +200,7 @@ if $shell; then
         node tests/shell.test.js data/shell canvas
         node tests/shell.test.js data/shell canvas session
         node tests/kiosk.test.js examples/kiosk
+        node tests/wallpaper-oled-snake.test.js
     '
 fi
 

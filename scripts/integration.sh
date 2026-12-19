@@ -149,6 +149,10 @@ run ipc-trust-release "$root/tests/ipc-trust-release.test.sh"
 # The name in VIRTUAL_MONITORS_NAME is a root-owned path under configfs, and a
 # failed `up` has to put back what it had made. Neither needs a compositor.
 run virtual-monitors "$root/tests/virtual-monitors.test.sh"
+# What the stall capture refuses: a control socket, a gdb or an output path it
+# will not take, and the unit's own message when it cannot attach. Needs no
+# compositor, root or systemd.
+run stall-watch "$root/tests/stall-watch.test.sh"
 
 run capture-tiling "$root/tests/capture.test.sh" \
 	"$VIEWPORT" "$work/paint-client" "$work/capture-client" tiling
