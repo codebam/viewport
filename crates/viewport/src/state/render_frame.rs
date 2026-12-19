@@ -4,6 +4,46 @@
 
 use super::*;
 
+thread_local! {
+    static EMPTY_POPUP_ALPHAS: std::sync::Arc<std::collections::HashMap<ObjectId, f32>> =
+        std::sync::Arc::new(std::collections::HashMap::new());
+    static CACHED_POPUP_ALPHAS: std::cell::RefCell<
+        std::sync::Arc<std::collections::HashMap<ObjectId, f32>>,
+    > = std::cell::RefCell::new(std::sync::Arc::new(std::collections::HashMap::new()));
+}
+
+/// Share `FadeSnapshot::popups` as one `Arc` across all output/capture frames
+/// built from the same presented snapshot without editing `fade.rs`.
+fn shared_popup_alphas(
+    popups: &std::collections::HashMap<ObjectId, f32>,
+) -> std::sync::Arc<std::collections::HashMap<ObjectId, f32>> {
+    if popups.is_empty() {
+        let empty = EMPTY_POPUP_ALPHAS.with(std::sync::Arc::clone);
+        CACHED_POPUP_ALPHAS.with(|cache| {
+            let mut cached = cache.borrow_mut();
+            if !cached.is_empty() {
+                *cached = std::sync::Arc::clone(&empty);
+            }
+        });
+        return empty;
+    }
+    CACHED_POPUP_ALPHAS.with(|cache| {
+        let mut cached = cache.borrow_mut();
+        if cached.len() == popups.len()
+            && popups.iter().all(|(id, alpha)| {
+                cached
+                    .get(id)
+                    .is_some_and(|c| c.to_bits() == alpha.to_bits())
+            })
+        {
+            return std::sync::Arc::clone(&cached);
+        }
+        let next = std::sync::Arc::new(popups.clone());
+        *cached = std::sync::Arc::clone(&next);
+        next
+    })
+}
+
 struct X11CaptureRedactionId(smithay::backend::renderer::element::Id);
 
 /// The cached answer to whether an override-redirect X11 popup is related to
@@ -374,7 +414,6 @@ impl ViewportState {
         use smithay::reexports::wayland_server::Resource as _;
         use smithay::wayland::seat::WaylandFocus as _;
 
-        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         // Outputs a still-animating fade is visible on, collected first:
         // `mark_output_dirty` needs `&mut self`, and the walks below borrow
         // the views immutably.
@@ -434,15 +473,8 @@ impl ViewportState {
                     continue;
                 };
                 for (popup, _) in PopupManager::popups_for_surface(&surface) {
-                    live_popups.insert(popup.wl_surface().id());
-                }
-            }
-            for view in self.views.iter() {
-                let Some(surface) = view.window.wl_surface() else {
-                    continue;
-                };
-                for (popup, _) in PopupManager::popups_for_surface(&surface) {
                     let id = popup.wl_surface().id();
+                    live_popups.insert(id.clone());
                     let (alpha, animating) = self.fades.popup_fade_alpha(id.clone(), motion);
                     if animating {
                         popups_in_flight = true;
@@ -461,7 +493,7 @@ impl ViewportState {
         // Ghosts still fading (or closes still awaiting a snapshot) keep
         // their outputs presenting.
         if !self.ghosts.is_empty() || !self.closing_views.is_empty() {
-            for output in &outputs {
+            for output in self.space.outputs() {
                 let Some(geometry) = self.space.output_geometry(output) else {
                     continue;
                 };
@@ -970,45 +1002,44 @@ impl ViewportState {
             }
         };
 
-        // Both backends' pages, in one list: only one of them is ever running.
-        let mut drawn: Vec<(bool, crate::render::Shell)> = Vec::new();
-        #[cfg(feature = "wpe")]
-        for page in &self.shells {
-            if let Some((buffer, _)) = page.owned.as_ref() {
-                drawn.push((
-                    page.desktop,
-                    placed(
-                        buffer,
-                        page.region,
-                        page.damage.snapshot(),
-                        page.element_id.clone(),
-                    ),
-                ));
-            }
-        }
-        for page in &self.shell_clients {
-            if let Some((buffer, _)) = page.owned.as_ref() {
-                drawn.push((
-                    page.desktop,
-                    placed(
-                        buffer,
-                        page.region,
-                        page.damage.snapshot(),
-                        page.element_id.clone(),
-                    ),
-                ));
-            }
-        }
+        // Both backends' pages, in one pass: only one of them is ever running.
         // The desktop page is the one the overlays are cropped out of, so it is
         // the one that goes in `shell`; the rest are drawn beside it, under
         // everything, at their own corners.
         let mut shell = None;
         let mut pages = Vec::new();
-        for (desktop, element) in drawn {
+        let mut place_page = |desktop: bool, element: crate::render::Shell| {
             if desktop && shell.is_none() {
                 shell = Some(element);
             } else {
                 pages.push(element);
+            }
+        };
+        #[cfg(feature = "wpe")]
+        for page in &self.shells {
+            if let Some((buffer, _)) = page.owned.as_ref() {
+                place_page(
+                    page.desktop,
+                    placed(
+                        buffer,
+                        page.region,
+                        page.damage.snapshot(),
+                        page.element_id.clone(),
+                    ),
+                );
+            }
+        }
+        for page in &self.shell_clients {
+            if let Some((buffer, _)) = page.owned.as_ref() {
+                place_page(
+                    page.desktop,
+                    placed(
+                        buffer,
+                        page.region,
+                        page.damage.snapshot(),
+                        page.element_id.clone(),
+                    ),
+                );
             }
         }
 
@@ -1107,7 +1138,7 @@ impl ViewportState {
         // fadePopups: the alphas sampled once for this presented round by
         // `advance_fades` — see `fade_snapshot`. A popup not listed is fully
         // drawn, which is also the answer before the first presented round.
-        let popup_alphas = self.fade_snapshot.popups.clone();
+        let popup_alphas = shared_popup_alphas(&self.fade_snapshot.popups);
 
         crate::render::Frame {
             layers_above,
@@ -1656,6 +1687,67 @@ mod frame_tests {
         assert!(
             include_str!("../headless.rs").contains("advance_fades()"),
             "the headless tick must snapshot fades before servicing captures"
+        );
+    }
+
+    #[test]
+    fn shared_popup_alphas_shares_arc_and_resets_when_empty() {
+        use smithay::reexports::wayland_server::backend::ObjectId;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let empty_a = shared_popup_alphas(&HashMap::new());
+        let empty_b = shared_popup_alphas(&HashMap::new());
+        assert!(empty_a.is_empty());
+        assert!(Arc::ptr_eq(&empty_a, &empty_b));
+
+        let mut popups = HashMap::new();
+        popups.insert(ObjectId::null(), 0.5_f32);
+        let first = shared_popup_alphas(&popups);
+        let second = shared_popup_alphas(&popups);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.get(&ObjectId::null()), Some(&0.5_f32));
+
+        // Changing a value mints a new Arc instead of mutating the previous one.
+        popups.insert(ObjectId::null(), 0.75_f32);
+        let third = shared_popup_alphas(&popups);
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.get(&ObjectId::null()), Some(&0.75_f32));
+
+        // Returning to empty yields the shared empty Arc and drops the cached map.
+        let empty_c = shared_popup_alphas(&HashMap::new());
+        assert!(Arc::ptr_eq(&empty_a, &empty_c));
+        assert_eq!(Arc::strong_count(&third), 1);
+    }
+
+    #[test]
+    fn advance_fades_merges_popup_loop_and_frame_for_skips_drawn_vec() {
+        let source = include_str!("render_frame.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let advance_at = source.find("fn advance_fades(").expect("advance_fades");
+        let frame_for_at = source.find("pub fn frame_for(").expect("frame_for");
+        let advance = &source[advance_at..frame_for_at];
+        let cursor_for_at = source[frame_for_at..]
+            .find("fn cursor_for(")
+            .expect("cursor_for");
+        let frame_for = &source[frame_for_at..frame_for_at + cursor_for_at];
+
+        assert!(
+            !advance.contains("let outputs: Vec<Output>"),
+            "advance_fades must not eagerly collect outputs into a Vec"
+        );
+        assert_eq!(
+            advance.matches("PopupManager::popups_for_surface").count(),
+            1,
+            "advance_fades must walk PopupManager::popups_for_surface in a single loop"
+        );
+        assert!(
+            !frame_for.contains("let mut drawn:"),
+            "frame_for must populate shell/pages without an intermediate drawn Vec"
+        );
+        assert!(
+            frame_for.contains("shared_popup_alphas(&self.fade_snapshot.popups)"),
+            "frame_for must share popup_alphas as an Arc"
         );
     }
 }
