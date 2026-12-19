@@ -397,11 +397,13 @@ function settingsWallpaperIssue(text) {
 
 /* The compositor said something changed. Redraw if anybody is looking.
  *
- * Called for both `config` and `output.layout`, because the panel is drawn
- * entirely from those two and neither of them is the panel's own doing: a
- * config file reloaded from an editor, a monitor unplugged, another client
- * changing the wallpaper — all of them have to reach the switches.
- *
+ * Called for `config`, and for an `output.layout` only when the physical
+ * outputs or their modes actually changed (commands.js compares a signature),
+ * because the panel is drawn from those two and neither is the panel's own
+ * doing: a config file reloaded from an editor, a monitor unplugged, another
+ * client changing the wallpaper — all of them have to reach the switches. A
+ * layer surface merely arriving announces the same heads and must not reach
+ * this, so an open panel keeps its scroll, focus and half-typed field.
  * The whole dialog is rebuilt rather than diffed, which is what every other
  * picker in this shell does and is the right trade at this size. The one cost
  * worth knowing: a message arriving while the caret is in the wallpaper field

@@ -201,6 +201,39 @@ function redockOpenOverlays() {
   }
 }
 
+/* What the settings panel's Displays section draws from `physicalOutputs`,
+ * including mirrors and switched-off heads. Stable across the layer-shell
+ * announcements that leave every display alone. */
+function physicalOutputsSignature(list) {
+  const rawList = Array.isArray(list) ? list : [];
+  const entries = [];
+  for (const info of rawList) {
+    if (!info || typeof info.name !== 'string' || info.name === '') continue;
+    entries.push([
+      info.name, info.model ?? null, info.enabled !== false,
+      info.role ?? null, info.mirror_source ?? null, info.vrr ?? null,
+      info.scale ?? null, info.transform ?? null,
+      info.x, info.y, info.width, info.height,
+      info.pixel_width ?? null, info.pixel_height ?? null,
+      info.physical_width_mm ?? null, info.physical_height_mm ?? null,
+      info.hdr === true, info.hdr_capable === true, info.active === true,
+      Array.isArray(info.modes) ? info.modes.map((mode) => [
+        mode?.width, mode?.height, mode?.refresh,
+        mode?.preferred === true, mode?.current === true,
+      ]) : null,
+    ]);
+  }
+  return JSON.stringify(entries);
+}
+
+function setInlineStyle(style, name, value) {
+  if (style[name] !== value) style[name] = value;
+}
+
+function setInlineProperty(style, name, value) {
+  if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
+}
+
 function syncOutputs(list) {
   const rawList = Array.isArray(list) ? list : [];
   physicalOutputs.clear();
@@ -331,19 +364,21 @@ function syncOutputs(list) {
       x: info.x, y: info.y, width: info.width, height: info.height,
     };
 
-    Object.assign(output.el.style, {
-      left: `${info.x}px`,
-      top: `${info.y}px`,
-      width: `${info.width}px`,
-      height: `${info.height}px`,
-    });
+    const style = output.el.style;
+    setInlineStyle(style, 'left', `${info.x}px`);
+    setInlineStyle(style, 'top', `${info.y}px`);
+    setInlineStyle(style, 'width', `${info.width}px`);
+    setInlineStyle(style, 'height', `${info.height}px`);
     if (statusOsdOutput === info.name && !output.statusOsdEl.hidden) {
       setOverlay(`osd:${info.name}`, output.statusOsdEl, { passthrough: true });
     }
 
-    output.hdr = info.hdr === true;
+    const hdr = info.hdr === true;
+    if (output.hdr !== hdr) {
+      output.hdr = hdr;
+      output.el.classList.toggle('hdr', hdr);
+    }
     output.hdrCapable = info.hdr_capable === true;
-    output.el.classList.toggle('hdr', output.hdr);
 
     /* Panels reserve space through layer-shell exclusive zones; the compositor
        reports what is left. Expressed as insets so the bar and the tiling area
@@ -358,11 +393,13 @@ function syncOutputs(list) {
       height: Number.isFinite(info.usable_height) && info.usable_height >= 0
         ? info.usable_height : info.height,
     };
-    output.el.style.setProperty('--rsv-left', `${Math.max(0, usable.x - info.x)}px`);
-    output.el.style.setProperty('--rsv-top', `${Math.max(0, usable.y - info.y)}px`);
-    output.el.style.setProperty('--rsv-right',
+    setInlineProperty(style, '--rsv-left',
+      `${Math.max(0, usable.x - info.x)}px`);
+    setInlineProperty(style, '--rsv-top',
+      `${Math.max(0, usable.y - info.y)}px`);
+    setInlineProperty(style, '--rsv-right',
       `${Math.max(0, (info.x + info.width) - (usable.x + usable.width))}px`);
-    output.el.style.setProperty('--rsv-bottom',
+    setInlineProperty(style, '--rsv-bottom',
       `${Math.max(0, (info.y + info.height) - (usable.y + usable.height))}px`);
   }
 

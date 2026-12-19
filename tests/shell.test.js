@@ -1133,6 +1133,26 @@ if (sessionTest) {
       && m.command === 'echo switched').length === 1);
 
   {
+    /* The bounded session-map walk reads at most MAX_SESSION_ENTRIES values:
+       Object.entries() would have read every value before slice() could cap
+       the result, defeating the cap on a huge hand-edited session file. */
+    const limit = 4096;
+    const total = limit + 64;
+    let valueReads = 0;
+    const huge = new Proxy({}, {
+      ownKeys: () => Array.from({ length: total }, (_, i) => String(i + 1)),
+      getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
+      get: () => {
+        valueReads++;
+        return { x: 0, y: 0, zoom: 1 };
+      },
+    });
+    const sanitized = globalThis.__shell.canvasForTest.sanitize({ viewports: huge });
+    check('session map caps are applied without materialising every entry',
+      Object.keys(sanitized.viewports).length === limit && valueReads === limit);
+  }
+
+  {
     /* Session-specific degenerate/stale-slot check: restoring a session with
      * invalid floating bounds or non-positive/stale slot IDs must not throw or
      * pollute restored workspace state. */
@@ -9358,10 +9378,14 @@ if (mode === 'scrolling') {
     let driftTick = null;
     let timerCleared = false;
     let nowVal = 1000;
+    let computedReads = 0;
     global.setInterval = (fn) => { driftTick = fn; return 42; };
     global.clearInterval = () => { timerCleared = true; };
     global.getComputedStyle = () => ({
-      getPropertyValue: (k) => (k === '--border-focus' ? '#7aa2f7' : ''),
+      getPropertyValue: (k) => {
+        if (k === '--border-focus') computedReads++;
+        return k === '--border-focus' ? '#7aa2f7' : '';
+      },
     });
     global.performance.now = () => nowVal;
 
@@ -9377,12 +9401,16 @@ if (mode === 'scrolling') {
 
     /* The hue moves with time: the same tick five seconds on is a different
        colour, which is the whole point — a static colour is what ages a
-       subpixel. */
+       subpixel. The focus hue itself is cached, so the tick does not resolve
+       getComputedStyle again. */
+    const readsAfterEnable = computedReads;
     nowVal = 6000;
     if (driftTick) driftTick();
     const drift1 = gapsStyle.getPropertyValue('--border-focus-drift');
     check('the hue drifts as time passes',
       drift1 !== drift0 && /^hsl\(/.test(drift1));
+    check('the drift tick reuses the cached focus hue',
+      readsAfterEnable > 0 && computedReads === readsAfterEnable);
 
     emit({ type: 'config', layout: mode, border: { animated: false } });
     check('disabling takes the class away',
@@ -10508,12 +10536,13 @@ if (mode === 'scrolling') {
      would be describing a keyboard nobody has — and would be wrong in exactly
      the case someone is most likely to be reading it. */
   {
-    emit({ type: 'config', layout: mode, binds: [
+    const bindList = [
       { chord: 'Mod4+Return', action: 'exec foot', description: 'open a terminal' },
       { chord: 'Mod4+Shift+q', action: 'close' },
       { chord: 'Mod4+bracketleft', action: 'shell canvas.pan left' },
       { chord: 'h', action: 'shell layout.resize left', mode: 'resize' },
-    ] });
+    ];
+    emit({ type: 'config', layout: mode, binds: bindList });
     check('the shell keeps the keymap it was sent',
       globalThis.__shell.keybindsForTest().length === 4);
 
@@ -10530,6 +10559,13 @@ if (mode === 'scrolling') {
     check('a binding mode is left out: its keys are not live right now',
       [...rows].every((row) =>
         row.children[0].textContent !== 'h'));
+
+    /* Every Config after a layer-shell change carries the same keymap; an
+       unchanged list must not rebuild (and rebind) every tutorial row. */
+    const firstRow = rows[0];
+    emit({ type: 'config', layout: mode, binds: bindList });
+    check('an unchanged keymap reuses the tutorial rows',
+      keys.children.length === 3 && keys.children[0] === firstRow);
 
     /* A compositor that sends no keymap leaves the two lines the markup ships
        with, rather than emptying the box: a shell that cannot say what the
@@ -10879,8 +10915,9 @@ if (mode === 'scrolling') {
 
   /* Placed from `bar_widgets`: the shell builds the element, mounts the
      widget once, and updates it straight away. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+  const placeProbe = () => emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
     bar_widgets: [{ type: 'custom', name: 'probe', options: { tag: 'a' } }] });
+  placeProbe();
   const probeEl = (out.widgetsEls ?? [])[0];
   check('a custom widget is built on the bar',
     hasApi && out.widgetsEls?.length === 1 && probeEl !== undefined);
@@ -10890,6 +10927,16 @@ if (mode === 'scrolling') {
   check('and updated straight after mounting', hasApi && seen.updates >= 1);
   check('the context carries the widget name and its options',
     hasApi && seen.ctx?.name === 'probe' && seen.ctx?.options?.tag === 'a');
+
+  /* The Config reply to every output.layout carries the same two bar lists;
+     an unchanged list must not run renderBars() (twice) again. The one
+     relayout of the Config still updates the mounted widget once. */
+  const updatesBeforeRepeat = seen.updates;
+  const mountsBeforeRepeat = seen.mounts;
+  placeProbe();
+  check('an unchanged bar_widgets list does not re-render the bar',
+    hasApi && seen.updates - updatesBeforeRepeat <= 1
+      && seen.mounts === mountsBeforeRepeat);
 
   /* Every status sample updates it again, without remounting. */
   const updatesAfterPlace = seen.updates;
@@ -12987,6 +13034,37 @@ if (mode === 'scrolling') {
       scale: 1, transform: 'normal', modes: [], enabled: true },
   ] });
 }
+
+  {
+    /* W1E-12: an output.layout that leaves physical outputs and modes alone
+       still fires for every layer-shell surface. With settings open, only a
+       real display change may rebuild the dialog; the identical view.query
+       Config reply must not undo that guard either. */
+    const sh = globalThis.__shell;
+    const baseInfo = { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+      scale: 1, transform: 'normal', modes: [], enabled: true };
+    emit({ type: 'output.layout', outputs: [baseInfo] });
+    const wasOpen = !sh.settingsEl.hidden;
+    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
+    const beforePanel = sh.settingsEl.children[0];
+    const cfg = { type: 'config', layout: mode, rules: HARNESS_RULES };
+    emit(cfg);
+    const settledPanel = sh.settingsEl.children[0];
+    emit({ type: 'output.layout', outputs: [{ ...baseInfo }] });
+    check('an unchanged output.layout leaves an open settings panel in place',
+      settledPanel !== undefined && sh.settingsEl.children[0] === settledPanel);
+    emit(cfg);
+    check('the identical Config reply to view.query leaves it in place too',
+      sh.settingsEl.children[0] === settledPanel);
+    emit({ type: 'output.layout', outputs: [{ ...baseInfo,
+      modes: [{ width: 1920, height: 1080, refresh: 60000, current: true }] }] });
+    check('a changed physical output/modes list redraws the settings panel',
+      beforePanel !== undefined && sh.settingsEl.children[0] !== settledPanel);
+    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
+    emit({ type: 'output.layout', outputs: [baseInfo] });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  }
 
 /* --- the screen-share chooser ------------------------------------------
  *

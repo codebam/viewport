@@ -397,6 +397,12 @@ function guardWallpaperExtension(output, name) {
     });
 }
 
+/* The last still/video wallpaper state written to the root. Every `Config`
+ * carries the whole wallpaper block, including the Config reply to the
+ * view.query that follows every output.layout; keying the root writes means an
+ * unchanged selection does not invalidate the page or re-sync every desktop. */
+let wallpaperRootSignature = null;
+
 /* The desktop background: a picture the compositor resolved to a URL, a video
  * it resolved the same way, or a CSS value it passed through — `#1a1b26`,
  * `rgb(...)`, a gradient.
@@ -467,21 +473,40 @@ function applyWallpaperConfig(message) {
      elements are driven because a monitor that arrives later has to be given
      the same source. */
   wallpaperVideoSrc = video;
+  const signature = JSON.stringify([value, video, image, colour,
+    message.wallpaper_mode ?? null, message.background_terminal === true]);
+  if (signature === wallpaperRootSignature) {
+    /* The root classes and custom properties this call would put up are
+       already in force, and every output was synced when they last moved. */
+    return;
+  }
+  wallpaperRootSignature = signature;
   applyWallpaperMedia(video);
-  root.classList.toggle('wallpaper', value !== null);
+  const style = root.style;
+  let rootClassesChanged = false;
+  const setRootClass = (name, on) => {
+    if (root.classList.contains(name) === on) return;
+    root.classList.toggle(name, on);
+    rootClassesChanged = true;
+  };
+  setRootClass('wallpaper', value !== null);
   /* A film is the one wallpaper the page does not paint itself: its `.desktop`
      and the page behind it are made transparent so the negative-z element
      under the output's own children is visible. */
-  root.classList.toggle('wallpaper-video', video !== null);
+  setRootClass('wallpaper-video', video !== null);
   if (image !== null) {
-    root.style.setProperty('--wallpaper', image);
-  } else {
-    root.style.removeProperty('--wallpaper');
+    if (style.getPropertyValue('--wallpaper') !== image) {
+      style.setProperty('--wallpaper', image);
+    }
+  } else if (style.getPropertyValue('--wallpaper')) {
+    style.removeProperty('--wallpaper');
   }
   if (colour !== null) {
-    root.style.setProperty('--wallpaper-color', colour);
-  } else {
-    root.style.removeProperty('--wallpaper-color');
+    if (style.getPropertyValue('--wallpaper-color') !== colour) {
+      style.setProperty('--wallpaper-color', colour);
+    }
+  } else if (style.getPropertyValue('--wallpaper-color')) {
+    style.removeProperty('--wallpaper-color');
   }
   /* One class per fitting rather than a data attribute, to match the rest of
      the shell's styling, and all four removed first so switching mode does not
@@ -491,11 +516,15 @@ function applyWallpaperConfig(message) {
      saying what `background-size` says for a picture. */
   const fitted = image !== null || video !== null;
   for (const mode of WALLPAPER_MODES) {
-    root.classList.toggle(`wallpaper-${mode}`,
+    setRootClass(`wallpaper-${mode}`,
       fitted && message.wallpaper_mode === mode);
   }
   /* The root class is enough for a desktop that is still under `html`; copying
      it onto each output's own element is what lets the same rules match when
-     the element is handled on its own. */
-  for (const output of outputs.values()) syncOutputWallpaper(output);
+     the element is handled on its own. Only needed when a class actually
+     changed — a fitting stored on an image that did not move is already on
+     every output, and a newly added output syncs itself when it is built. */
+  if (rootClassesChanged) {
+    for (const output of outputs.values()) syncOutputWallpaper(output);
+  }
 }

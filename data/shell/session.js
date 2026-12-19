@@ -156,6 +156,22 @@ const MAX_SESSION_WEIGHT = 1000000;
  * one map is not a layout this shell wrote. */
 const MAX_SESSION_ENTRIES = 4096;
 
+/* Visit at most MAX_SESSION_ENTRIES own enumerable entries of a session map
+ * without materialising `Object.entries` first. A hand-edited or corrupt file
+ * can give a map an enormous key count; building every `[key, value]` pair
+ * before `slice()` drops the tail would defeat this cap and could stall or OOM
+ * startup, since `session.restore` arrives before the initial Config. */
+function forEachSessionEntry(map, visit) {
+  if (!map || typeof map !== 'object') return;
+  let count = 0;
+  for (const key in map) {
+    if (!Object.hasOwn(map, key)) continue;
+    if (count >= MAX_SESSION_ENTRIES) return;
+    count += 1;
+    if (visit(key, map[key]) === false) return;
+  }
+}
+
 /* The restore contract, and the part of it the compositor's checker
  * (`check_layout` in `crates/viewport/src/session.rs`) shares, enforced on
  * both sides of the file where they overlap:
@@ -394,14 +410,13 @@ function sanitizeCanvasState(saved) {
       x: slot.x, y: slot.y, width: slot.width, height: slot.height,
     }));
   const viewports = {};
-  for (const [workspace, viewport] of Object.entries(saved.viewports ?? {})
-    .slice(0, MAX_SESSION_ENTRIES)) {
+  forEachSessionEntry(saved.viewports, (workspace, viewport) => {
     if (!viewport || typeof viewport !== 'object'
-        || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) continue;
+        || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) return;
     viewports[workspace] = {
       x: viewport.x, y: viewport.y, zoom: viewport.zoom,
     };
-  }
+  });
   return { places, viewports };
 }
 
@@ -642,11 +657,10 @@ function restoreSessionImpl(text) {
   }
 
   const budget = { nodes: 0 };
-  for (const [n, tree] of Object.entries(saved.workspaces ?? {})
-    .slice(0, MAX_SESSION_ENTRIES)) {
-    if (budget.nodes >= MAX_SESSION_NODES) break;
+  forEachSessionEntry(saved.workspaces, (n, tree) => {
+    if (budget.nodes >= MAX_SESSION_NODES) return false;
     const workspace = ensureWorkspace(Number(n));
-    if (workspace === null || !tree || typeof tree !== 'object') continue;
+    if (workspace === null || !tree || typeof tree !== 'object') return;
 
     /* A workspace root is always a split — every function that touches the
        tree reads root.children without checking, because workspaceRoot() only
@@ -668,40 +682,37 @@ function restoreSessionImpl(text) {
       revived = null;
     }
     if (revived) workspaces.set(workspace, revived);
-  }
+  });
   floatSlots = (Array.isArray(saved.floating) ? saved.floating : [])
     .slice(0, MAX_SESSION_NODES)
     .filter((slot) => slot && typeof slot === 'object' && !Array.isArray(slot)
       && typeof slot.app === 'string' && slot.app
       && ensureWorkspace(Number(slot.workspace)) !== null)
     .map(sanitizeFloatingSlot);
-  for (const [n, name] of Object.entries(saved.workspace_homes ?? {})
-    .slice(0, MAX_SESSION_ENTRIES)) {
+  forEachSessionEntry(saved.workspace_homes, (n, name) => {
     const workspace = Number(n);
     if (ensureWorkspace(workspace) !== null
         && typeof name === 'string') workspaceHomes.set(workspace, name);
-  }
-  for (const [n, state] of Object.entries(saved.workspace_state ?? {})
-    .slice(0, MAX_SESSION_ENTRIES)) {
+  });
+  forEachSessionEntry(saved.workspace_state, (n, state) => {
     const workspace = Number(n);
-    if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') continue;
+    if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') return;
     const restored = {};
     if (LAYOUT_MODES.includes(state.layout)) restored.layout = state.layout;
     if (TILING_MODES.includes(state.tiling_mode)) restored.tiling_mode = state.tiling_mode;
     if (Object.keys(restored).length > 0) workspaceRuntime.set(workspace, restored);
-  }
+  });
   /* And the canvas's planes, whose places wait to be claimed by the windows as
      they are replayed exactly as the floating rects above do. A file written
      before this existed has no `canvas` key and restores nothing, which is the
      same as never having run the layout. */
   restoreCanvas(sanitizeCanvasState(saved.canvas));
 
-  for (const [name, state] of Object.entries(saved.outputs ?? {})
-    .slice(0, MAX_SESSION_ENTRIES)) {
-    if (!state || typeof state !== 'object') continue;
+  forEachSessionEntry(saved.outputs, (name, state) => {
+    if (!state || typeof state !== 'object') return;
     const output = outputs.get(name);
     const workspace = ensureWorkspace(Number(state.workspace));
-    if (workspace === null) continue;
+    if (workspace === null) return;
     /* Remembered even when the monitor is not attached right now — the file
        is read on a page that may have been reloaded while a DisplayPort
        screen was between drops, and the entry is what puts it back on its
@@ -712,7 +723,7 @@ function restoreSessionImpl(text) {
       const previous = ensureWorkspace(Number(state.previous));
       if (previous !== null) output.previous = previous;
     }
-  }
+  });
 
   /* Nothing is showing yet — every leaf is a slot — but the workspace
      assignment and the shape are in place for the windows to arrive into. */
