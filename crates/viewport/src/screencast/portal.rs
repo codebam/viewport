@@ -186,6 +186,18 @@ const FRONTEND_NAME: &str = "org.freedesktop.portal.Desktop";
 /// session left up for weeks accumulating one entry per share.
 const REMEMBERED_LIMIT: usize = 32;
 
+/// How many portal sessions may exist at once.
+///
+/// One table is shared by every portal conversation — screen shares, remote
+/// desktops and input captures — and a frontend that never Closes a session
+/// leaves its row and its bus object here for the session's lifetime. The
+/// ceiling matches `MAX_REMOTE_SESSIONS` and [`REMEMBERED_LIMIT`] (32); a new
+/// session past it is refused with `RESPONSE_FAILED`, while replacing an
+/// existing handle does not grow the table and still fits. The per-interface
+/// remote cap stays in `remote.rs`; this is the total-table backstop for the
+/// ScreenCast side.
+const MAX_SESSIONS: usize = 32;
+
 /// The application does not want the choice remembered.
 const PERSIST_NONE: u32 = 0;
 
@@ -458,6 +470,22 @@ impl Frontend {
             .find(|(minted, owner, _)| minted == token && owner == app_id)
             .map(|(_, _, remembered)| remembered.clone())
     }
+
+    /// Add one session row if the table has room, or replace the row already
+    /// at `path`. A replacement does not grow the table, so it is admitted at
+    /// the ceiling; a fresh handle past [`MAX_SESSIONS`] is refused (`None`)
+    /// and leaves the table unchanged. `Some(displaced)` is the row the insert
+    /// replaced, exactly as `HashMap::insert` would return.
+    fn insert_session(
+        &mut self,
+        path: OwnedObjectPath,
+        session: Session,
+    ) -> Option<Option<Session>> {
+        if !self.sessions.contains_key(&path) && self.sessions.len() >= MAX_SESSIONS {
+            return None;
+        }
+        Some(self.sessions.insert(path, session))
+    }
 }
 
 #[cfg(test)]
@@ -651,9 +679,26 @@ impl ScreenCast {
         // Out of the lock before anything is awaited: the guard is not Send,
         // and holding it across the bus call below would make this whole
         // future one that cannot be polled from the connection's executor.
-        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
-            .sessions
-            .insert(path.clone(), Session::new(app_id, owner, false));
+        //
+        // The cap is checked under the same lock, before the insert: a
+        // handle that is being *replaced* does not grow the table, so it is
+        // checked only when the path is new. Refusing past it is a
+        // `RESPONSE_FAILED`, matching the RemoteDesktop interface's ceiling on
+        // the other half of this shared table.
+        let displaced = {
+            let mut shared = crate::dbus_util::lock_unpoisoned(&self.sessions);
+            match shared.insert_session(path.clone(), Session::new(app_id, owner, false)) {
+                Some(displaced) => displaced,
+                None => {
+                    tracing::warn!(
+                        "screencast: refusing session {path} — {} sessions already exist, \
+                         which is the ceiling",
+                        shared.sessions.len()
+                    );
+                    return (RESPONSE_FAILED, HashMap::new());
+                }
+            }
+        };
         if let Some(displaced) = displaced {
             release_session(&displaced, &path, &self.sender);
             // And the old object off the bus, so the new one can take the
@@ -1418,6 +1463,58 @@ mod tests {
         let mut share = Session::new("app", None, false);
         assert!(!share.ask_for_clipboard());
         assert!(!share.clipboard);
+    }
+
+    /// The sessions table has a ceiling, counts every interface's rows in it,
+    /// admits a replacement at the ceiling, and frees a slot on Close — the
+    /// same shape as RemoteDesktop's cap, for the ScreenCast half.
+    #[test]
+    fn the_session_table_has_a_ceiling() {
+        let mut frontend = Frontend::default();
+        let path = |n: usize| {
+            OwnedObjectPath::try_from(format!("/org/freedesktop/portal/desktop/session/1_1/t{n}"))
+                .expect("a session path")
+        };
+        for n in 0..MAX_SESSIONS {
+            // Mix in rows created by the other interfaces sharing this table:
+            // the cap is over the whole table, not just screen shares.
+            let session = match n % 3 {
+                0 => Session::new("app", None, true),
+                1 => Session::new_input_capture("app", None, n as u64 + 1),
+                _ => Session::new("app", None, false),
+            };
+            frontend
+                .insert_session(path(n), session)
+                .expect("a row below the ceiling");
+        }
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
+        assert!(
+            frontend
+                .insert_session(path(MAX_SESSIONS), Session::new("app", None, false))
+                .is_none(),
+            "a new handle past the ceiling is refused"
+        );
+        assert_eq!(
+            frontend.sessions.len(),
+            MAX_SESSIONS,
+            "and the refusal leaves the table unchanged"
+        );
+
+        // Replacing an existing handle does not grow the table, so it fits.
+        let existing = path(0);
+        let replaced = frontend
+            .insert_session(existing.clone(), Session::new("other", None, false))
+            .expect("a replacement fits at the ceiling");
+        assert!(replaced.is_some());
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
+
+        // Close (or any removal) frees a slot for the next new handle.
+        frontend.sessions.remove(&existing);
+        let displaced = frontend
+            .insert_session(path(MAX_SESSIONS), Session::new("app", None, false))
+            .expect("a slot freed by a closed session is reusable");
+        assert!(displaced.is_none());
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
     }
 
     /// An input-capture session may ask too: it types into the machine
