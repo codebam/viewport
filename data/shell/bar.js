@@ -1109,6 +1109,7 @@ function wireTrayItem(el) {
  * Empty is the default bar, exactly as it shipped — nothing here changes what
  * the modules it was born with draw. */
 let barWidgets = [];
+let barWidgetsSignature = '[]';
 
 /* A full override of the right side of the bar, as `bar_items`: a bare string
  * names a built-in module (`"net"`, `"clock"`, ...), an object names a widget.
@@ -1116,23 +1117,60 @@ let barWidgets = [];
  * order, and nothing else — which is how a widget sits anywhere the built-ins
  * can, not just after them. */
 let barItems = null;
+let barItemsSignature = 'null';
+
+function setBarWidgets(widgets) {
+  const next = Array.isArray(widgets) ? widgets.slice() : [];
+  const signature = JSON.stringify(next);
+  if (signature === barWidgetsSignature) return false;
+  barWidgetsSignature = signature;
+  barWidgets = next;
+  return true;
+}
+
+function setBarItems(items) {
+  const next = Array.isArray(items) ? items : null;
+  const signature = JSON.stringify(next);
+  if (signature === barItemsSignature) return false;
+  barItemsSignature = signature;
+  barItems = next;
+  return true;
+}
+
+/* Apply both bar lists as one Config carries them. Each list is keyed by its
+ * serialised value so an unchanged re-application (the Config reply to
+ * `view.query` after every layer-shell announcement) rebuilds nothing, and
+ * when one or both did change the bars render once rather than once per list.
+ * `force` is for the async extension pass that arrives after a widget script
+ * finished loading: the list is unchanged but a newly registered descriptor
+ * still has to mount on the next sync. */
+function applyBarConfig(widgets, items, { force = false } = {}) {
+  const widgetsChanged = setBarWidgets(widgets);
+  const itemsChanged = setBarItems(items);
+  if (!force && !widgetsChanged && !itemsChanged) return false;
+  renderBars();
+  refreshWeather();
+  return true;
+}
 
 /* Called when the compositor sends them with the config. The elements are
  * built on the next chrome render, which every output hits when it is laid
  * out; the weather fetch is kicked off here because it owes nothing to any
  * output. */
 function applyBarWidgets(widgets) {
-  barWidgets = Array.isArray(widgets) ? widgets.slice() : [];
+  if (!setBarWidgets(widgets)) return false;
   renderBars();
   refreshWeather();
+  return true;
 }
 
 /* A full bar override, or the default bar when `items` is absent. Present but
  * empty draws nothing on the right — the user asked for no contents at all. */
 function applyBarItems(items) {
-  barItems = Array.isArray(items) ? items : null;
+  if (!setBarItems(items)) return false;
   renderBars();
   refreshWeather();
+  return true;
 }
 
 /* A widget definition's options, never null: the contract hands the ctx an
@@ -2349,6 +2387,9 @@ function clockTick() {
 /* Every chord the compositor will act on, as { chord, action, mode }. Replaced
  * whole on each `config`, which is sent on connect and on reload. */
 let keybinds = [];
+/* The serialised binds last applied, so an unchanged Config reply does not
+ * even allocate the filtered copy. */
+let keybindsSignature = null;
 
 /* Fill in every output's tutorial.
  *
@@ -2366,12 +2407,18 @@ function renderKeybinds() {
   const shown = keybinds.filter((bind) => !bind.mode);
   if (shown.length === 0) return;
 
+  /* A Config arrives after every layer-shell change (`output.layout` sends
+   * view.query), and the keymap almost never moves. Key the tutorial rows by
+   * the visible bindings so an unchanged keymap leaves every `.key` node in
+   * place; a newly created output has no marker yet and still gets its rows. */
+  const signature = JSON.stringify(shown);
+
   for (const [, output] of outputs) {
     const el = output.emptyEl?.querySelector('.keys');
     if (!el) continue;
+    if (el._keybindsSignature === signature) continue;
+    el._keybindsSignature = signature;
 
-    /* Rebuilt rather than diffed: this is drawn on a desktop with no windows
-       on it, and the compositor sends `config` twice a session. */
     el.replaceChildren();
     for (const bind of shown) {
       const row = document.createElement('div');

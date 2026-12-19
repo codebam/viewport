@@ -1121,6 +1121,8 @@ function applyTheme(theme) {
     if (typeof value !== 'string' || !/^[#a-zA-Z0-9(),.%\s/-]+$/.test(value)) continue;
     style.setProperty('--' + key, value);
   }
+  /* A theme may carry `--border-focus`; the drift hue read from it is stale. */
+  resetBorderFocusHue();
 }
 
 /* The gaps from the config file's `gaps` block — the first-class way to set
@@ -1182,11 +1184,20 @@ function applyWorkspaceRules(rules) {
 let borderAnimated = false;
 let borderDriftTimer = null;
 let borderDriftStart = 0;
+/* The rendered focus hue, resolved once per theme/border change rather than on
+ * every 200 ms tick: getComputedStyle forces style resolution, and the only
+ * thing that changes the answer is a `--border-focus` rewrite above. */
+let borderFocusCache = null;
+
+function resetBorderFocusHue() {
+  borderFocusCache = null;
+}
 
 /* The theme's focus colour as hue + saturation. Read from the document so a
  * theme that names its own focus colour is followed; the fallback is the
  * shell's own blue, for a desktop that has not themed it. */
 function borderFocusHue() {
+  if (borderFocusCache !== null) return borderFocusCache;
   let raw = '';
   if (typeof getComputedStyle === 'function') {
     raw = getComputedStyle(document.documentElement)
@@ -1203,7 +1214,10 @@ function borderFocusHue() {
   } else {
     const m = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
     if (m) { r = +m[1] / 255; g = +m[2] / 255; b = +m[3] / 255; }
-    else return { h: 220, s: 0.5 };
+    else {
+      borderFocusCache = { h: 220, s: 0.5 };
+      return borderFocusCache;
+    }
   }
   const max = Math.max(r, g, b), min = Math.min(r, g, b);
   const l = (max + min) / 2, d = max - min;
@@ -1215,7 +1229,8 @@ function borderFocusHue() {
     else h = (r - g) / d + 4;
     h *= 60;
   }
-  return { h, s };
+  borderFocusCache = { h, s };
+  return borderFocusCache;
 }
 
 function tickBorderDrift() {
@@ -1262,6 +1277,7 @@ function setBorderAnimated(on) {
    property as the stylesheet declares it. */
 function applyBorder(border) {
   if (border === undefined || border === null) return;
+  resetBorderFocusHue();
   const style = document.documentElement.style;
   if (border.radius !== null && border.radius !== undefined) {
     const px = Number(border.radius);

@@ -993,6 +993,16 @@ let wallpaperLoadGeneration = 0;
 let notificationLoadGeneration = 0;
 const pendingViewReplay = [];
 
+/* Set by `output.layout` when its own sync already ran relayoutAll() and a
+ * `view.query` was sent. The immediate Config reply can skip its duplicate
+ * relayout (and settings redraw) when it is identical to the previous Config;
+ * any intervening message clears it, and a changed Config always runs the
+ * pass. */
+let pendingOutputLayoutConfigSkip = false;
+let lastConfigSignature = null;
+/* What the settings panel's Displays section last drew from. */
+let lastSettingsOutputsSignature = null;
+
 const EXTENSION_SPECS = {
   layout: {
     kind: 'layout',
@@ -1142,25 +1152,25 @@ function loadExtensionManifest(spec, entries, generation) {
 function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = false } = {}) {
   const generation = spec.bumpGeneration();
   const loading = loadExtensionManifest(spec, entries, generation);
-  const run = (ok) => {
+  const run = (ok, afterLoad = false) => {
     if (generation !== spec.getGeneration()) return;
     /* Contained: async completions run after the config case has moved on, and
        a throw here would otherwise be an unhandled rejection nobody sees. */
     try {
-      applyFn(ok);
+      applyFn(ok, afterLoad);
     } catch (error) {
       console.error(`viewport: ${errorContext}: ${error?.message ?? error}`);
     }
   };
   if (applyNow) {
-    applyFn(true);
-    if (loading) loading.then(run);
+    applyFn(true, false);
+    if (loading) loading.then((ok) => run(ok, true));
     return;
   }
   if (loading) {
-    loading.then(run);
+    loading.then((ok) => run(ok, true));
   } else {
-    run(true);
+    run(true, false);
   }
 }
 
@@ -1254,7 +1264,7 @@ function applyGameMode(on) {
   if (typeof relayoutAll === 'function') relayoutAll();
 }
 
-function finishLayoutConfig(message) {
+function finishLayoutConfig(message, skipDuplicateConfig = false) {
   /* The gate at the bottom lives in a `finally`, deliberately: it must open
      even when the pass above throws. A layout extension's render, a rule's
      re-apply — anything that runs here is one more piece of code a throw can
@@ -1276,8 +1286,10 @@ function finishLayoutConfig(message) {
       normaliseForLayout();
     }
     reapplyWindowRules();
-    relayoutAll();
-    settingsChanged();
+    if (!skipDuplicateConfig) {
+      relayoutAll();
+      settingsChanged();
+    }
   } finally {
     if (!initialConfigReady) {
       initialConfigReady = true;
@@ -1299,10 +1311,14 @@ function finishLayoutConfig(message) {
   }
 }
 
-function applyConfigMessage(message) {
+function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* The whole message, kept as it arrived, for the settings panel to draw
      its switches from. Before anything below unpacks it: what the panel
      needs is what the compositor *said*, not what the page did with it. */
+  const configSignature = JSON.stringify(message);
+  const configDuplicate = configSignature === lastConfigSignature;
+  lastConfigSignature = configSignature;
+  const skipConfigReply = outputLayoutDuplicateAllowed && configDuplicate;
   shellConfig = message;
   /* Config is the base layer, but it is only a reset until the session has
      been restored. `session.restore` (which restores the persisted
@@ -1346,9 +1362,9 @@ function applyConfigMessage(message) {
   runExtensionConfig(
     EXTENSION_SPECS.widget,
     message.widget_extensions,
-    () => {
-      applyBarWidgets(message.bar_widgets);
-      applyBarItems(message.bar_items);
+    (ok, afterLoad) => {
+      applyBarConfig(message.bar_widgets, message.bar_items,
+        { force: afterLoad === true });
     },
     'bar widgets',
     { applyNow: true },
@@ -1393,9 +1409,14 @@ function applyConfigMessage(message) {
      on an empty desktop. Absent from an older compositor, which leaves the
      two lines the markup ships with rather than emptying the box. */
   if (Array.isArray(message.binds)) {
-    keybinds = message.binds.filter(
+    const next = message.binds.filter(
       (bind) => bind && typeof bind.chord === 'string'
         && typeof bind.action === 'string');
+    const signature = JSON.stringify(next);
+    if (signature !== keybindsSignature) {
+      keybinds = next;
+      keybindsSignature = signature;
+    }
     renderKeybinds();
   }
   /* Something is being drawn behind the page — a terminal, as the
@@ -1429,7 +1450,7 @@ function applyConfigMessage(message) {
   runExtensionConfig(
     EXTENSION_SPECS.layout,
     message.layout_extensions,
-    () => finishLayoutConfig(message),
+    () => finishLayoutConfig(message, skipConfigReply),
     'config',
     { applyNow: initialConfigReady },
   );
@@ -1442,9 +1463,11 @@ function applyConfigMessage(message) {
  * one case costs that message and nothing else. The listener is what keeps a
  * throw from skipping finishLayoutConfig or the replay gate; see it. */
 function dispatchViewport(message) {
+  const outputLayoutConfigSkip = pendingOutputLayoutConfigSkip;
+  pendingOutputLayoutConfigSkip = false;
   switch (message.type) {
     case 'config':
-      applyConfigMessage(message);
+      applyConfigMessage(message, outputLayoutConfigSkip);
       break;
 
     case 'modifiers':
@@ -1455,7 +1478,11 @@ function dispatchViewport(message) {
       }
       break;
 
-    case 'output.layout':
+    case 'output.layout': {
+      const settingsSignature = physicalOutputsSignature(message.outputs);
+      const settingsOutputsChanged =
+        settingsSignature !== lastSettingsOutputsSignature;
+      lastSettingsOutputsSignature = settingsSignature;
       syncOutputs(message.outputs);
       /* A lock screen is built from the outputs that exist when it goes up,
          and nothing re-sends the lock when one comes or goes: Rust
@@ -1465,11 +1492,21 @@ function dispatchViewport(message) {
          nobody can see. It is keyed, so a layout that changed nothing leaves
          the caret where it is. */
       refreshLockScreenForLayout();
-      if (initialConfigReady) send({ type: 'view.query' });
+      if (initialConfigReady) {
+        /* `syncOutputs` has already relaid out; an identical Config reply to
+           the view.query below skips a second full pass and a settings redraw. */
+        pendingOutputLayoutConfigSkip = true;
+        send({ type: 'view.query' });
+      } else {
+        pendingOutputLayoutConfigSkip = false;
+      }
       /* The panel's Displays section is drawn from these, so a monitor
-         unplugged — or a mode that has just been applied — redraws it. */
-      settingsChanged();
+         unplugged — or a mode that has just been applied — redraws it. A
+         layer surface arriving leaves the heads identical and must not
+         rebuild an open panel (and lose typed field state). */
+      if (settingsOutputsChanged) settingsChanged();
       break;
+    }
 
     /* The runtime settings were written down. Only the panel cares, and only
        so it can say so on the line along its bottom. */
