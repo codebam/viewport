@@ -106,7 +106,8 @@ pub fn init(
     // A GPU client cannot present without this, whatever the backend. Nested
     // is where most development happens, so it is worth as much here as on
     // real hardware.
-    {
+    #[cfg_attr(not(feature = "wpe"), allow(unused_variables))]
+    let render_node = {
         use smithay::backend::renderer::ImportDma as _;
         let formats: Vec<_> = backend
             .renderer()
@@ -130,7 +131,8 @@ pub fn init(
         // which is the only place this can be tested without a second
         // machine.
         state.capture_gpu = node.map(|node| (node, formats));
-    }
+        node
+    };
 
     // The ping the shell uses to wake the loop, as in `udev.rs`. It has to be
     // in place *before* `start_shell`, because that is where it gets handed
@@ -168,12 +170,7 @@ pub fn init(
     // host compositor is using, which is what the EGL device names.
     #[cfg(feature = "wpe")]
     {
-        let node = smithay::backend::egl::EGLDevice::device_for_display(
-            backend.renderer().egl_context().display(),
-        )
-        .ok()
-        .and_then(|device| device.try_get_render_node().ok().flatten());
-        match node {
+        match render_node {
             Some(render) => {
                 // The primary node, for WPE: wpe_drm_device_new asserts on a
                 // null one, so a render node alone is not enough.
@@ -561,4 +558,18 @@ pub fn init(
         .map_err(|e| anyhow::anyhow!("insert winit source: {e}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn egl_render_node_is_resolved_once() {
+        let source = include_str!("winit.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert_eq!(
+            source.matches("EGLDevice::device_for_display(").count(),
+            1,
+            "winit::run must resolve EGLDevice::device_for_display once and reuse it for WPE"
+        );
+    }
 }
