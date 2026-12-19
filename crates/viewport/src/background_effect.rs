@@ -161,6 +161,7 @@ struct SurfaceEffect {
     commit: CommitCounter,
     hook_registered: bool,
     forced: bool,
+    raw_region: Option<Vec<(RectangleKind, Rectangle<i32, Logical>)>>,
     rects: Option<Arc<Vec<Rectangle<i32, Logical>>>>,
     /// The region list at the last few commits, oldest first.
     ///
@@ -214,6 +215,32 @@ impl SurfaceEffect {
         }
     }
 
+    fn raw_matches(&self, raw: Option<&[(RectangleKind, Rectangle<i32, Logical>)]>) -> bool {
+        match (self.raw_region.as_deref(), raw) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.len() == right.len()
+                    && left.iter().zip(right.iter()).all(|((lk, lr), (rk, rr))| {
+                        matches!(
+                            (lk, rk),
+                            (RectangleKind::Add, RectangleKind::Add)
+                                | (RectangleKind::Subtract, RectangleKind::Subtract)
+                        ) && lr == rr
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn set_committed_with_raw(
+        &mut self,
+        raw: Option<Vec<(RectangleKind, Rectangle<i32, Logical>)>>,
+        rects: Option<Arc<Vec<Rectangle<i32, Logical>>>>,
+    ) -> bool {
+        self.raw_region = raw;
+        self.set_committed(rects)
+    }
+
     fn set_committed(&mut self, rects: Option<Arc<Vec<Rectangle<i32, Logical>>>>) -> bool {
         if self.rects == rects {
             return false;
@@ -249,6 +276,7 @@ impl Default for SurfaceEffectData {
             commit: CommitCounter::default(),
             hook_registered: false,
             forced: false,
+            raw_region: None,
             rects: None,
             history: RegionHistory::default(),
         }))
@@ -1011,6 +1039,9 @@ fn gather_damage(
     scratch: &mut Vec<Rectangle<i32, Physical>>,
 ) {
     scratch.clear();
+    if damage.is_empty() || regions.is_empty() {
+        return;
+    }
     for region in regions {
         let Some(mapped) = map_region(*region, src, dst_size) else {
             continue;
@@ -1125,34 +1156,42 @@ where
     let view = surface.view();
     let surface_geometry = surface.geometry(scale);
     let forced;
-    let rects = if force_blur {
-        forced = vec![Rectangle::from_size(view.dst)];
+    let rects: &[Rectangle<i32, Logical>] = if force_blur {
+        forced = [Rectangle::from_size(view.dst)];
         &forced
     } else {
         rects.as_deref()?
     };
-    let physical: Vec<_> = rects
-        .iter()
-        .filter_map(|rect| map_surface_region(*rect, view.dst, surface_geometry))
-        .filter(|rect| !rect.is_empty())
-        .collect();
-    let requested_geometry = physical
-        .iter()
-        .copied()
-        .reduce(|left, right| left.merge(right))?;
-    let geometry = expand_blur_geometry(requested_geometry);
+    let mut requested_geometry: Option<Rectangle<i32, Physical>> = None;
+    let mut count = 0usize;
+    for rect in rects {
+        let Some(mapped) = map_surface_region(*rect, view.dst, surface_geometry)
+            .filter(|mapped| !mapped.is_empty())
+        else {
+            continue;
+        };
+        requested_geometry = Some(match requested_geometry {
+            Some(acc) => acc.merge(mapped),
+            None => mapped,
+        });
+        count += 1;
+    }
+    let geometry = expand_blur_geometry(requested_geometry?);
     if !budget.take(geometry.size) {
         return None;
     }
-    let regions: Vec<Rectangle<i32, Buffer>> = physical
-        .into_iter()
-        .map(|rect| {
-            Rectangle::<i32, Buffer>::new(
-                (rect.loc.x - geometry.loc.x, rect.loc.y - geometry.loc.y).into(),
-                (rect.size.w, rect.size.h).into(),
-            )
-        })
-        .collect();
+    let mut regions = Vec::with_capacity(count);
+    for rect in rects {
+        let Some(mapped) = map_surface_region(*rect, view.dst, surface_geometry)
+            .filter(|mapped| !mapped.is_empty())
+        else {
+            continue;
+        };
+        regions.push(Rectangle::<i32, Buffer>::new(
+            (mapped.loc.x - geometry.loc.x, mapped.loc.y - geometry.loc.y).into(),
+            (mapped.size.w, mapped.size.h).into(),
+        ));
+    }
 
     Some(BackgroundEffectRenderElement {
         id,
@@ -1227,6 +1266,7 @@ fn map_surface_region(
     .intersection(surface_geometry)
 }
 
+#[cfg(test)]
 fn committed_region(states: &SurfaceData) -> Option<RegionAttributes> {
     if !states
         .cached_state
@@ -1249,28 +1289,40 @@ fn committed_region(states: &SurfaceData) -> Option<RegionAttributes> {
 }
 
 /// Resolve ordered region add/subtract operations into disjoint rectangles.
+#[cfg(test)]
 fn resolve_region(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical>> {
     resolve_region_within(region, MAX_REGION_WORK)
 }
 
 /// [`resolve_region`] with an explicit work budget, so a test can prove the
 /// budget — and not some other limit — is what refuses an expensive commit.
+#[cfg(test)]
 fn resolve_region_within(
     region: &RegionAttributes,
     work_budget: usize,
 ) -> Vec<Rectangle<i32, Logical>> {
-    if region.rects.len() > MAX_REGION_OPERATIONS {
+    resolve_region_rects(&region.rects, work_budget)
+}
+
+fn resolve_region_rects(
+    ops: &[(RectangleKind, Rectangle<i32, Logical>)],
+    work_budget: usize,
+) -> Vec<Rectangle<i32, Logical>> {
+    if ops.len() > MAX_REGION_OPERATIONS {
         return Vec::new();
     }
     let mut resolved = Vec::new();
+    let mut added = Vec::new();
+    let mut next = Vec::new();
     let mut work = 0usize;
-    for (kind, rect) in &region.rects {
+    for (kind, rect) in ops {
         if rect.is_empty() {
             continue;
         }
         match kind {
             RectangleKind::Add => {
-                let mut added = vec![*rect];
+                added.clear();
+                added.push(*rect);
                 for existing in &resolved {
                     // Charged per fragment the add still holds: that is the
                     // multiplication the old code did implicitly, one whole
@@ -1279,11 +1331,11 @@ fn resolve_region_within(
                     if work > work_budget {
                         return Vec::new();
                     }
-                    let mut next = Vec::with_capacity(added.len());
-                    for part in added.drain(..) {
-                        next.extend(subtract(part, *existing));
+                    next.clear();
+                    for &part in &added {
+                        subtract_into(part, *existing, &mut next);
                     }
-                    added = next;
+                    std::mem::swap(&mut added, &mut next);
                     if added.len() > MAX_RESOLVED_RECTS {
                         return Vec::new();
                     }
@@ -1291,18 +1343,18 @@ fn resolve_region_within(
                         break;
                     }
                 }
-                resolved.extend(added);
+                resolved.append(&mut added);
             }
             RectangleKind::Subtract => {
                 work = work.saturating_add(resolved.len());
                 if work > work_budget {
                     return Vec::new();
                 }
-                let mut next = Vec::with_capacity(resolved.len());
-                for part in resolved.drain(..) {
-                    next.extend(subtract(part, *rect));
+                next.clear();
+                for &part in &resolved {
+                    subtract_into(part, *rect, &mut next);
                 }
-                resolved = next;
+                std::mem::swap(&mut resolved, &mut next);
             }
         }
         if resolved.len() > MAX_RESOLVED_RECTS {
@@ -1312,11 +1364,117 @@ fn resolve_region_within(
     resolved
 }
 
+/// Subtract `cut` from `from` into at most 4 disjoint rectangles on the stack,
+/// using `i64` edge arithmetic so extreme `i32` coordinates cannot overflow.
+fn subtract_inline(
+    from: Rectangle<i32, Logical>,
+    cut: Rectangle<i32, Logical>,
+) -> ([Rectangle<i32, Logical>; 4], usize) {
+    let empty = Rectangle::default();
+    let mut out = [empty; 4];
+    let fx1 = i64::from(from.loc.x);
+    let fy1 = i64::from(from.loc.y);
+    let fx2 = fx1 + i64::from(from.size.w.max(0));
+    let fy2 = fy1 + i64::from(from.size.h.max(0));
+    if fx2 <= fx1 || fy2 <= fy1 {
+        return (out, 0);
+    }
+    let cx1 = i64::from(cut.loc.x);
+    let cy1 = i64::from(cut.loc.y);
+    let cx2 = cx1 + i64::from(cut.size.w.max(0));
+    let cy2 = cy1 + i64::from(cut.size.h.max(0));
+    let ix1 = fx1.max(cx1);
+    let iy1 = fy1.max(cy1);
+    let ix2 = fx2.min(cx2);
+    let iy2 = fy2.min(cy2);
+    if ix2 <= ix1 || iy2 <= iy1 {
+        out[0] = from;
+        return (out, 1);
+    }
+    let mut len = 0usize;
+    let mut push = |x1: i64, y1: i64, x2: i64, y2: i64| {
+        out[len] = Rectangle::new(
+            (x1 as i32, y1 as i32).into(),
+            ((x2 - x1) as i32, (y2 - y1) as i32).into(),
+        );
+        len += 1;
+    };
+    if fy1 < iy1 {
+        push(fx1, fy1, fx2, iy1);
+    }
+    if iy2 < fy2 {
+        push(fx1, iy2, fx2, fy2);
+    }
+    if fx1 < ix1 {
+        push(fx1, iy1, ix1, iy2);
+    }
+    if ix2 < fx2 {
+        push(ix2, iy1, fx2, iy2);
+    }
+    (out, len)
+}
+
+fn subtract_into(
+    from: Rectangle<i32, Logical>,
+    cut: Rectangle<i32, Logical>,
+    out: &mut Vec<Rectangle<i32, Logical>>,
+) {
+    let (rects, len) = subtract_inline(from, cut);
+    out.extend_from_slice(&rects[..len]);
+}
+
+#[cfg(test)]
 fn subtract(
     from: Rectangle<i32, Logical>,
     cut: Rectangle<i32, Logical>,
 ) -> Vec<Rectangle<i32, Logical>> {
-    from.subtract_rect(cut)
+    let (rects, len) = subtract_inline(from, cut);
+    rects[..len].to_vec()
+}
+
+fn sync_committed_region(states: &SurfaceData) -> bool {
+    let Some(data) = states.data_map.get::<SurfaceEffectData>() else {
+        return false;
+    };
+    let next_raw = if states
+        .cached_state
+        .has::<BackgroundEffectSurfaceCachedState>()
+    {
+        let mut cached = states
+            .cached_state
+            .get::<BackgroundEffectSurfaceCachedState>();
+        let current = cached.current();
+        if current
+            .blur_region
+            .as_ref()
+            .is_some_and(|region| region.rects.len() > MAX_REGION_OPERATIONS)
+        {
+            current.blur_region = None;
+        }
+        let raw_slice = current
+            .blur_region
+            .as_ref()
+            .map(|region| region.rects.as_slice());
+        let effect = data.0.lock().unwrap_or_else(|e| e.into_inner());
+        if effect.raw_matches(raw_slice) {
+            return false;
+        }
+        current
+            .blur_region
+            .as_ref()
+            .map(|region| region.rects.clone())
+    } else {
+        let effect = data.0.lock().unwrap_or_else(|e| e.into_inner());
+        if effect.raw_matches(None) {
+            return false;
+        }
+        None
+    };
+    let rects = next_raw
+        .as_deref()
+        .map(|ops| Arc::new(resolve_region_rects(ops, MAX_REGION_WORK)));
+    let mut effect = data.0.lock().unwrap_or_else(|e| e.into_inner());
+    effect.set_committed_with_raw(next_raw, rects)
 }
 
 fn ensure_commit_hook_for<D, F>(surface: &WlSurface, on_changed: F)
@@ -1334,15 +1492,7 @@ where
 
     if register_hook {
         add_post_commit_hook::<D, _>(surface, move |state, _, surface| {
-            let changed = with_states(surface, |states| {
-                let rects =
-                    committed_region(states).map(|region| Arc::new(resolve_region(&region)));
-                let Some(data) = states.data_map.get::<SurfaceEffectData>() else {
-                    return false;
-                };
-                let mut data = data.0.lock().unwrap_or_else(|e| e.into_inner());
-                data.set_committed(rects)
-            });
+            let changed = with_states(surface, sync_committed_region);
             if changed {
                 on_changed(state, surface);
             }
@@ -2147,6 +2297,101 @@ mod tests {
         assert!(cache.size.is_none());
         assert!(cache.captured.is_none());
         assert_eq!(cache.damage.capacity(), capacity);
+    }
+
+    #[test]
+    fn unchanged_raw_blur_region_skips_resolution() {
+        let data = SurfaceEffectData::default();
+        let mut effect = data.0.lock().unwrap();
+        let before = effect.commit;
+        let resolve_calls = std::cell::Cell::new(0usize);
+
+        let apply = |effect: &mut SurfaceEffect,
+                     raw: Option<&[(RectangleKind, Rectangle<i32, Logical>)]>|
+         -> bool {
+            if effect.raw_matches(raw) {
+                return false;
+            }
+            let next_raw = raw.map(|ops| ops.to_vec());
+            let rects = next_raw.as_deref().map(|ops| {
+                resolve_calls.set(resolve_calls.get() + 1);
+                Arc::new(resolve_region_rects(ops, MAX_REGION_WORK))
+            });
+            effect.set_committed_with_raw(next_raw, rects)
+        };
+
+        // Initially None -> committing None does not resolve or bump commit.
+        assert!(!apply(&mut effect, None));
+        assert_eq!(resolve_calls.get(), 0);
+        assert_eq!(effect.commit, before);
+
+        // First non-empty region resolves once and advances commit.
+        let first = [(RectangleKind::Add, rect(0, 0, 20, 10))];
+        assert!(apply(&mut effect, Some(&first)));
+        assert_eq!(resolve_calls.get(), 1);
+        let first_commit = effect.commit;
+        assert_ne!(first_commit, before);
+
+        // Identical raw region on subsequent commit skips resolution entirely.
+        assert!(!apply(&mut effect, Some(&first)));
+        assert_eq!(resolve_calls.get(), 1);
+        assert_eq!(effect.commit, first_commit);
+
+        // Different raw ops with the same resolved result resolve once,
+        // update the cached raw ops, and do not advance commit/damage.
+        let with_empty = [
+            (RectangleKind::Add, rect(0, 0, 20, 10)),
+            (RectangleKind::Add, rect(0, 0, 0, 0)),
+        ];
+        assert!(!apply(&mut effect, Some(&with_empty)));
+        assert_eq!(resolve_calls.get(), 2);
+        assert_eq!(effect.commit, first_commit);
+
+        // Repeating that raw list skips resolution again.
+        assert!(!apply(&mut effect, Some(&with_empty)));
+        assert_eq!(resolve_calls.get(), 2);
+
+        // Clearing back to None does not invoke resolve and advances commit.
+        assert!(apply(&mut effect, None));
+        assert_eq!(resolve_calls.get(), 2);
+        assert_ne!(effect.commit, first_commit);
+        assert!(!apply(&mut effect, None));
+        assert_eq!(resolve_calls.get(), 2);
+    }
+
+    #[test]
+    fn inline_subtract_produces_disjoint_difference_without_overflow() {
+        // Hole in the middle -> 4 disjoint strips summing to 100 - 16 = 84.
+        let (rects, len) = subtract_inline(rect(0, 0, 10, 10), rect(3, 3, 4, 4));
+        assert_eq!(len, 4);
+        assert_eq!(area(&rects[..len]), 84);
+        for (i, left) in rects[..len].iter().enumerate() {
+            for right in &rects[i + 1..len] {
+                assert!(!left.overlaps(*right), "{left:?} overlaps {right:?}");
+            }
+        }
+
+        // Disjoint cut returns the original rectangle unchanged.
+        let (rects, len) = subtract_inline(rect(0, 0, 10, 10), rect(20, 20, 5, 5));
+        assert_eq!(len, 1);
+        assert_eq!(rects[0], rect(0, 0, 10, 10));
+
+        // Complete cover returns 0 rectangles.
+        let (_, len) = subtract_inline(rect(2, 2, 4, 4), rect(0, 0, 10, 10));
+        assert_eq!(len, 0);
+
+        // Empty damage returns immediately and keeps scratch capacity.
+        let regions = [Rectangle::<i32, Buffer>::new(
+            (0, 0).into(),
+            (10, 10).into(),
+        )];
+        let src = Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (10.0, 10.0).into());
+        let clamp = Rectangle::<i32, Physical>::new((0, 0).into(), (10, 10).into());
+        let mut scratch = Vec::with_capacity(4);
+        let cap = scratch.capacity();
+        gather_damage(&regions, src, (10, 10).into(), &[], clamp, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), cap);
     }
 }
 

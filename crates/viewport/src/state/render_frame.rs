@@ -137,7 +137,11 @@ fn effective_opacity(
             } else {
                 policy.inactive
             };
-            finite_nonneg(v.min(f64::from(f32::MAX)) as f32, 1.0)
+            if v.is_finite() && v >= 0.0 {
+                v.min(f64::from(f32::MAX)) as f32
+            } else {
+                1.0
+            }
         })
         .unwrap_or(1.0);
     let base = finite_nonneg(base, 1.0).min(1.0);
@@ -1459,6 +1463,34 @@ mod frame_tests {
 
         let fs_inf = effective_opacity(0.5, 2.0, false, true, Some(&huge_policy));
         assert_eq!(fs_inf, 1.0);
+
+        // NaN, infinity, and negative policy values must fall back to 1.0,
+        // not clamp NaN to f32::MAX via f64::min.
+        assert_eq!(
+            effective_opacity(0.5, 1.0, false, false, Some(&huge_policy)),
+            0.5
+        );
+        assert_eq!(
+            effective_opacity(0.5, 1.0, false, true, Some(&huge_policy)),
+            0.5
+        );
+        let neg_policy = viewport_ipc::event::Opacity {
+            active: -0.25,
+            inactive: f64::NEG_INFINITY,
+            fullscreen: f64::NAN,
+        };
+        assert_eq!(
+            effective_opacity(0.5, 1.0, true, false, Some(&neg_policy)),
+            0.5
+        );
+        assert_eq!(
+            effective_opacity(0.5, 1.0, false, false, Some(&neg_policy)),
+            0.5
+        );
+        assert_eq!(
+            effective_opacity(0.5, 1.0, false, true, Some(&neg_policy)),
+            0.5
+        );
     }
 
     #[test]
