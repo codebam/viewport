@@ -307,6 +307,22 @@ impl ForeignToplevelState {
         }
     }
 
+    /// Whether a window is currently fullscreen, as last published.
+    ///
+    /// `None` when the id names no window in the list — one not announced
+    /// yet, or already gone. Read-only: callers outside the protocol side
+    /// (the X11 `_NET_WM_STATE` diff) need the shell's current state, not a
+    /// way to change it.
+    pub fn is_fullscreen(&self, id: u32) -> Option<bool> {
+        self.toplevels.get(&id).map(|toplevel| toplevel.fullscreen)
+    }
+
+    /// Whether a window is currently maximized, as last published. See
+    /// [`ForeignToplevelState::is_fullscreen`].
+    pub fn is_maximized(&self, id: u32) -> Option<bool> {
+        self.toplevels.get(&id).map(|toplevel| toplevel.maximized)
+    }
+
     /// The window this one belongs to changed.
     ///
     /// A toplevel may be given a parent after it mapped — an xdg-foreign
@@ -1459,6 +1475,30 @@ mod tests {
         assert!(h.log().states.is_empty());
         let toplevel = &h.state.foreign.toplevels[&1];
         assert!(!toplevel.minimized && !toplevel.fullscreen && !toplevel.activated);
+    }
+
+    #[test]
+    fn state_getters_report_fullscreen_and_maximized_for_a_window() {
+        let mut h = Harness::new();
+        h.bind_manager();
+        h.add(2, "Game", "wine", (true, true, false, false));
+        assert_eq!(h.state.foreign.is_fullscreen(2), Some(false));
+        assert_eq!(h.state.foreign.is_maximized(2), Some(true));
+
+        // A shell-initiated transition publishes the new state; the getters
+        // follow what was stored so the X11 diff can read it back.
+        h.state.foreign.set_state(2, true, false, false, true);
+        h.pump();
+        assert_eq!(h.state.foreign.is_fullscreen(2), Some(true));
+        assert_eq!(h.state.foreign.is_maximized(2), Some(false));
+
+        // A window that is not (or no longer) listed has no state to report.
+        assert_eq!(h.state.foreign.is_fullscreen(99), None);
+        assert_eq!(h.state.foreign.is_maximized(99), None);
+        h.state.foreign.remove(2);
+        h.pump();
+        assert_eq!(h.state.foreign.is_fullscreen(2), None);
+        assert_eq!(h.state.foreign.is_maximized(2), None);
     }
 
     #[test]

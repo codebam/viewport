@@ -51,9 +51,10 @@ const MAX_X11_CONFIGURE_DIMENSION: u32 = 32768;
 /// `_NET_WM_STATE_DEMANDS_ATTENTION`.
 ///
 /// Note: compositor-initiated updates in `apply/view.rs` write directly to
-/// `X11Surface` without updating this cache, so `property_notify` reads
-/// `view.minimized` directly for `hidden` when a view exists and falls back to
-/// this cache for `fullscreen`/`maximized` (and pre-view `hidden`).
+/// `X11Surface` without updating this cache, so `property_notify` refreshes
+/// the previous fullscreen/maximized flags from
+/// `ForeignToplevelState`'s getters (and `view.minimized` for `hidden`) when a
+/// view exists, falling back to this cache only for pre-view windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NetWmStateFlags {
     fullscreen: bool,
@@ -122,6 +123,29 @@ fn diff_net_wm_state(prev: NetWmStateFlags, next: NetWmStateFlags) -> NetWmState
         maximized: (prev.maximized != next.maximized).then_some(next.maximized),
         hidden: (prev.hidden != next.hidden).then_some(next.hidden),
     }
+}
+
+/// Refresh the cached "before" flags with the shell's current fullscreen and
+/// maximized state.
+///
+/// Shell-initiated transitions (`apply/view.rs::set_view_fullscreen` /
+/// `set_view_maximized`) write the X11 surface and update
+/// `ForeignToplevelState` but never touch `NetWmStateCache`. Without this,
+/// the next client `_NET_WM_STATE` notification diffs against a stale cache:
+/// a client leaving a shell-granted fullscreen looks unchanged and is
+/// suppressed, while an unrelated atom write looks like a spurious grant.
+fn refresh_net_wm_state_flags(
+    mut prev: NetWmStateFlags,
+    fullscreen: Option<bool>,
+    maximized: Option<bool>,
+) -> NetWmStateFlags {
+    if let Some(fullscreen) = fullscreen {
+        prev.fullscreen = fullscreen;
+    }
+    if let Some(maximized) = maximized {
+        prev.maximized = maximized;
+    }
+    prev
 }
 
 fn net_wm_state_cache(window: &X11Surface) -> &NetWmStateCache {
@@ -471,7 +495,14 @@ impl XwmHandler for ViewportState {
             WmWindowProperty::NetWmState => {
                 let mut prev = net_wm_state_cache(&window).get();
                 if let Some(view) = self.views.find_by_x11(&window) {
+                    let id = view.id;
                     prev.hidden = view.minimized;
+                    prev = refresh_net_wm_state_flags(
+                        prev,
+                        self.foreign_management_state.is_fullscreen(id),
+                        self.foreign_management_state.is_maximized(id),
+                    );
+                    net_wm_state_cache(&window).set(prev);
                 }
                 let next = NetWmStateFlags::from_window(&window);
                 let diff = diff_net_wm_state(prev, next);
@@ -1448,6 +1479,64 @@ mod drag_tests {
                 hidden: true,
             }
         );
+    }
+
+    #[test]
+    fn shell_initiated_state_stays_in_sync_before_net_wm_state_notify() {
+        // A shell-initiated fullscreen/maximize goes through `apply/view.rs`,
+        // which writes the X11 surface and `ForeignToplevelState` without
+        // touching `NetWmStateCache`.
+        let cache = NetWmStateCache::default();
+        let stale = cache.get();
+        assert!(!stale.fullscreen && !stale.maximized);
+
+        // property_notify refreshes `prev` from the foreign-toplevel getters
+        // before diffing. An unrelated atom write while fullscreen stays true
+        // must not look like a transition...
+        let refreshed = refresh_net_wm_state_flags(stale, Some(true), Some(false));
+        let next = NetWmStateFlags {
+            fullscreen: true,
+            maximized: false,
+            hidden: false,
+        };
+        assert_eq!(diff_net_wm_state(refreshed, next).fullscreen, None);
+        // ...and a client leaving the shell-granted fullscreen must not be
+        // suppressed by a stale `false` in the cache.
+        let next = NetWmStateFlags {
+            fullscreen: false,
+            maximized: false,
+            hidden: false,
+        };
+        assert_eq!(diff_net_wm_state(refreshed, next).fullscreen, Some(false));
+
+        // The same pair of mistakes for maximized.
+        let refreshed = refresh_net_wm_state_flags(stale, Some(false), Some(true));
+        let next = NetWmStateFlags {
+            fullscreen: false,
+            maximized: true,
+            hidden: false,
+        };
+        assert_eq!(diff_net_wm_state(refreshed, next).maximized, None);
+        let next = NetWmStateFlags {
+            fullscreen: false,
+            maximized: false,
+            hidden: false,
+        };
+        assert_eq!(diff_net_wm_state(refreshed, next).maximized, Some(false));
+
+        // No foreign entry (pre-view window) leaves the cache's own flags alone.
+        assert_eq!(refresh_net_wm_state_flags(stale, None, None), stale);
+
+        // property_notify actually consults both getters.
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("fn property_notify(").expect("property_notify");
+        let end = src[start..]
+            .find("\n    fn maximize_request(")
+            .expect("property_notify end");
+        let body = &src[start..start + end];
+        assert!(body.contains("self.foreign_management_state.is_fullscreen(id)"));
+        assert!(body.contains("self.foreign_management_state.is_maximized(id)"));
     }
 
     #[test]
