@@ -534,6 +534,9 @@ impl ViewportState {
         edges: (bool, bool),
         edge: Option<&'static str>,
     ) {
+        if self.locked {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat_resource) else {
             return;
         };
@@ -1429,6 +1432,45 @@ mod drag_tests {
         assert!(
             body.contains("self.auto_hdr_pending = true;"),
             "set_tag must arm the auto-HDR re-decision"
+        );
+    }
+
+    #[test]
+    fn start_xdg_drag_refuses_while_locked() {
+        use crate::handlers::test_client::Harness;
+
+        let mut h = Harness::new("xdg-drag-locked");
+        let (id, _surface, _xdg_surface, toplevel, _buf) = h.create_and_map(400, 300, "drag");
+        h.layout(id, 400, 300, false);
+        h.pump();
+
+        let seat = h.client.seat.clone().expect("client seat");
+        h.state.inject_pointer(100.0, 100.0);
+        h.pump();
+        h.state.inject_button(0x110, true);
+        h.pump();
+
+        let serial = h
+            .state
+            .user_action_serials
+            .last()
+            .expect("button press serial")
+            .0;
+
+        h.state.locked = true;
+        toplevel._move(&seat, serial.into());
+        h.pump();
+        assert!(
+            h.state.pointer_drag.is_none(),
+            "start_xdg_drag must refuse to start a move drag while locked"
+        );
+
+        h.state.locked = false;
+        toplevel._move(&seat, serial.into());
+        h.pump();
+        assert!(
+            h.state.pointer_drag.is_some(),
+            "the same valid grab serial starts a move drag once unlocked"
         );
     }
 }

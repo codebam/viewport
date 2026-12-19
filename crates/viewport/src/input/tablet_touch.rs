@@ -23,9 +23,7 @@ impl ViewportState {
         let Some(position) = self.touch_position(&event) else {
             return;
         };
-        let under = self.surface_under(position);
         let time = event.time();
-        let tool = self.seat.tablet_seat().get_tool(&event.tool());
 
         // The pointer moves too: a tablet is also how the cursor gets
         // around, and a client with no tablet support still sees it.
@@ -36,18 +34,21 @@ impl ViewportState {
         // pointer, and moved the cursor while the session was locked.
         self.pointer_absolute_to(position, time);
 
-        if let Some(tool) = tool {
-            tool.axis(self, axis_frame(&event));
-            tool.motion(
-                self,
-                under,
-                &smithay::input::tablet::tool::MotionEvent {
-                    location: position,
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-            tool.frame(self, time);
+        if !self.locked {
+            let under = self.surface_under(position);
+            if let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) {
+                tool.axis(self, axis_frame(&event));
+                tool.motion(
+                    self,
+                    under,
+                    &smithay::input::tablet::tool::MotionEvent {
+                        location: position,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                tool.frame(self, time);
+            }
         }
         self.needs_render = true;
     }
@@ -60,6 +61,9 @@ impl ViewportState {
         &mut self,
         event: E,
     ) {
+        if self.locked && matches!(event.state(), smithay::backend::input::ProximityState::In) {
+            return;
+        }
         let Some(position) = self.touch_position(&event) else {
             return;
         };
@@ -127,7 +131,6 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
-        self.note_user_action_serial(serial);
         let time = event.time();
         match event.tip_state() {
             smithay::backend::input::TabletToolTipState::Down => {
@@ -141,6 +144,7 @@ impl ViewportState {
                 // that landed before the lock, and swallowing it would leave
                 // the client believing the pen is still down.
                 if !self.locked {
+                    self.note_user_action_serial(serial);
                     tool.down(
                         self,
                         &smithay::input::tablet::tool::DownEvent { serial, time },
@@ -157,10 +161,15 @@ impl ViewportState {
                     }
                 }
             }
-            smithay::backend::input::TabletToolTipState::Up => tool.up(
-                self,
-                &smithay::input::tablet::tool::UpEvent { serial, time },
-            ),
+            smithay::backend::input::TabletToolTipState::Up => {
+                if !self.locked {
+                    self.note_user_action_serial(serial);
+                }
+                tool.up(
+                    self,
+                    &smithay::input::tablet::tool::UpEvent { serial, time },
+                );
+            }
         }
         tool.frame(self, time);
     }
@@ -177,7 +186,6 @@ impl ViewportState {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
-        self.note_user_action_serial(serial);
         let time = event.time();
         // A button on the pen is a click, and it goes to the tool's last
         // reported focus like the tip does — a window a lock screen now
@@ -186,6 +194,9 @@ impl ViewportState {
         // would leave the client believing a button pressed before the lock
         // is still down.
         if !(self.locked && event.button_state() == ButtonState::Pressed) {
+            if !self.locked {
+                self.note_user_action_serial(serial);
+            }
             tool.button(
                 self,
                 &smithay::input::tablet::tool::ButtonEvent {
@@ -540,6 +551,7 @@ impl ViewportState {
             .find(|window| {
                 window
                     .x11_surface()
+                    .filter(|x11| x11.is_override_redirect())
                     .and_then(|x11| x11.wl_surface())
                     .is_some_and(|wl| &wl == surface)
             })
@@ -886,5 +898,85 @@ mod tests {
                 "the keyboard left the window behind the lock screen"
             );
         }
+    }
+
+    #[test]
+    fn override_redirect_window_of_checks_is_override_redirect() {
+        let src = include_str!("tablet_touch.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn override_redirect_window_of(")
+            .expect("override_redirect_window_of");
+        let body = &src[start..];
+        assert!(
+            body.contains("x11.is_override_redirect()"),
+            "override_redirect_window_of must skip managed X11 windows so touch/pen taps focus them"
+        );
+    }
+
+    #[test]
+    fn locked_tablet_axis_proximity_and_serials_are_guarded() {
+        let src = include_str!("tablet_touch.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let axis_start = src
+            .find("fn on_tablet_tool_axis")
+            .expect("on_tablet_tool_axis");
+        let axis_end = src[axis_start..]
+            .find("fn on_tablet_tool_proximity")
+            .expect("on_tablet_tool_proximity after axis");
+        let axis_body = &src[axis_start..axis_start + axis_end];
+        let lock_idx = axis_body
+            .find("if !self.locked")
+            .expect("lock guard in on_tablet_tool_axis");
+        let tool_axis_idx = axis_body.find("tool.axis(").expect("tool.axis call");
+        assert!(
+            lock_idx < tool_axis_idx,
+            "tool.axis must be gated behind !self.locked"
+        );
+
+        let prox_start = axis_start + axis_end;
+        let prox_end = src[prox_start..]
+            .find("fn on_tablet_tool_tip")
+            .expect("on_tablet_tool_tip after proximity");
+        let prox_body = &src[prox_start..prox_start + prox_end];
+        assert!(
+            prox_body.contains("self.locked") && prox_body.contains("ProximityState::In"),
+            "on_tablet_tool_proximity must guard ProximityState::In when locked"
+        );
+        let prox_guard = prox_body
+            .find("if self.locked")
+            .expect("proximity lock guard");
+        let prox_in = prox_body
+            .find("tool.proximity_in(")
+            .expect("tool.proximity_in call");
+        assert!(
+            prox_guard < prox_in,
+            "ProximityState::In lock guard must precede tool.proximity_in"
+        );
+
+        let tip_start = prox_start + prox_end;
+        let tip_end = src[tip_start..]
+            .find("fn on_tablet_tool_button")
+            .expect("on_tablet_tool_button after tip");
+        let tip_body = &src[tip_start..tip_start + tip_end];
+        assert!(
+            tip_body.contains("if !self.locked")
+                && tip_body.find("if !self.locked").unwrap()
+                    < tip_body.find("note_user_action_serial").unwrap(),
+            "on_tablet_tool_tip must only record user-action serial while unlocked"
+        );
+
+        let btn_start = tip_start + tip_end;
+        let btn_end = src[btn_start..]
+            .find("fn on_touch_down")
+            .expect("on_touch_down after button");
+        let btn_body = &src[btn_start..btn_start + btn_end];
+        assert!(
+            btn_body.contains("if !self.locked")
+                && btn_body.find("if !self.locked").unwrap()
+                    < btn_body.find("note_user_action_serial").unwrap(),
+            "on_tablet_tool_button must only record user-action serial while unlocked"
+        );
     }
 }
