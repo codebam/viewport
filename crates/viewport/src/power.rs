@@ -93,6 +93,9 @@ pub enum Message {
     /// it is what frees the compositor's one-in-flight gate, and a refusal
     /// that left the gate set would bar every later action for the session.
     ActionDone,
+    /// The worker's bus connection or signal feed ended, so its handle and
+    /// in-flight gate should be cleared for respawn on the next request.
+    WorkerEnded,
 }
 
 /// The half the compositor keeps.
@@ -260,6 +263,19 @@ impl Power {
         self.action_in_flight = false;
     }
 
+    /// The worker reported its bus stream ended (or failed to connect): drop
+    /// the handle, clear the in-flight gate, and reset the refresh coalescing
+    /// bit so the next request spawns a fresh worker.
+    pub fn worker_ended(&mut self) {
+        tracing::warn!(
+            "power: the worker reported its bus stream ended; the next request restarts it"
+        );
+        self.worker = None;
+        self.worker_alive = None;
+        self.action_in_flight = false;
+        POWER_REFRESH_PENDING.store(false, Ordering::Release);
+    }
+
     fn worker_dead(&self) -> bool {
         match &self.worker_alive {
             Some(alive) => !alive.load(Ordering::Acquire),
@@ -288,14 +304,24 @@ impl Power {
     /// connection made on the worker's own time — so this can be called from
     /// the shutdown path without anyone waiting on dbus-daemon.
     fn ensure_worker(&mut self) -> bool {
-        if self.worker.is_some() {
+        if self.worker.is_some() && !self.worker_dead() {
             return true;
         }
+        self.worker = None;
+        self.worker_alive = None;
+        self.respawn()
+    }
+
+    fn respawn(&mut self) -> bool {
         let Some(events) = self.events.clone() else {
             return false;
         };
+        POWER_REFRESH_PENDING.store(false, Ordering::Release);
         match start(events) {
             Ok((worker, alive)) => {
+                if self.enabled {
+                    let _ = worker.send(Command::Enable(true));
+                }
                 self.worker = Some(worker);
                 self.worker_alive = Some(alive);
                 true
@@ -308,17 +334,33 @@ impl Power {
     }
 
     fn send(&mut self, command: Command) {
-        let Some(worker) = self.worker.as_ref() else {
+        if self.worker.is_none() {
+            if !worth_respawning(&command) || !self.respawn() {
+                return;
+            }
+        }
+        let Some(worker) = self.worker.take() else {
             return;
         };
         // A failed send means the worker thread is gone — the system bus never
-        // answered, most likely. Dropping the handle here is what makes the
-        // next action respawn one, rather than every suspend for the rest of
-        // the session vanishing into a channel nobody reads.
-        if let Err(e) = worker.send(command) {
-            tracing::warn!("power: the power worker is gone ({e}); the next action restarts it");
-            self.worker = None;
-            self.worker_alive = None;
+        // answered, or a signal feed ended. Drop the handle and, for commands
+        // worth a fresh worker, respawn immediately so a profile switch or
+        // re-enable is not lost.
+        match worker.send(command) {
+            Ok(()) => {
+                self.worker = Some(worker);
+            }
+            Err(mpsc::SendError(command)) => {
+                tracing::warn!("power: the power worker is gone; the next action restarts it");
+                self.worker_alive = None;
+                self.action_in_flight = false;
+                POWER_REFRESH_PENDING.store(false, Ordering::Release);
+                if worth_respawning(&command) && self.respawn() {
+                    if let Some(worker) = self.worker.as_ref() {
+                        let _ = worker.send(command);
+                    }
+                }
+            }
         }
     }
 }
@@ -502,11 +544,31 @@ fn note_refresh(commands: &mpsc::Sender<Command>) {
     }
 }
 
+/// Note that one of the worker's signal feeds ended so the worker stops and
+/// the compositor can respawn it on a fresh connection.
+fn note_feed_ended(commands: &mpsc::Sender<Command>) {
+    let _ = commands.send(Command::StreamEnded);
+}
+
+fn stream_ended(command: &Command) -> bool {
+    matches!(command, Command::StreamEnded)
+}
+
+fn worth_respawning(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Enable(true) | Command::SetProfile(_) | Command::Action(_)
+    )
+}
+
 enum Command {
     Refresh,
     Enable(bool),
     SetProfile(String),
     Action(Action),
+    /// A signal feed ended: the bus connection is gone, so stop the worker
+    /// rather than answering future commands over a dead connection.
+    StreamEnded,
     /// Not work: the compositor's liveness probe. A `mpsc` send is the only
     /// question a `Sender` answers about a dropped receiver, and the one
     /// moment the compositor has to ask is while an action is in flight —
@@ -545,6 +607,7 @@ fn start(
                     Ok(connection) => connection,
                     Err(e) => {
                         tracing::warn!("power: the system bus is unavailable: {e:#}");
+                        let _ = events.send(Message::WorkerEnded);
                         return;
                     }
                 };
@@ -555,7 +618,14 @@ fn start(
                 // cannot be set up costs its signals only — suspend and profile
                 // switches are answered without any of them.
                 for (rule, what) in FEEDS {
-                    if let Err(e) = pump(connection.clone(), commands.clone(), rule.to_owned()) {
+                    if let Err(e) = crate::dbus_util::pump(
+                        connection.clone(),
+                        commands.clone(),
+                        "power-signals",
+                        rule.to_owned(),
+                        |_, commands| note_refresh(commands),
+                        note_feed_ended,
+                    ) {
                         tracing::warn!("power: no signal feed from {what}: {e}");
                     }
                 }
@@ -573,42 +643,6 @@ impl Drop for WorkerAlive {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-/// One thread reading one match rule, turning messages into commands.
-///
-/// The subscription is made on the reader thread rather than before spawning
-/// it: registering a match rule is another blocking round trip to the bus
-/// daemon, and the worker has suspend requests waiting behind it.
-fn pump(
-    connection: crate::dbus::sync::Connection,
-    commands: mpsc::Sender<Command>,
-    rule: String,
-) -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("power-signals".to_owned())
-        .spawn(move || {
-            let parsed = match zbus::MatchRule::try_from(rule.as_str()) {
-                Ok(parsed) => parsed.to_owned(),
-                Err(e) => {
-                    tracing::warn!("power: unreadable match rule {rule:?}: {e}");
-                    return;
-                }
-            };
-            let messages =
-                match crate::dbus::sync::MessageIterator::for_match_rule(parsed, &connection, None)
-                {
-                    Ok(messages) => messages,
-                    Err(e) => {
-                        tracing::warn!("power: could not subscribe to {rule:?}: {e}");
-                        return;
-                    }
-                };
-            for _ in messages.flatten() {
-                note_refresh(&commands);
-            }
-        })?;
-    Ok(())
 }
 
 struct Worker {
@@ -633,6 +667,13 @@ impl Worker {
 
     fn run(mut self, inbox: &mpsc::Receiver<Command>) {
         while let Ok(command) = inbox.recv() {
+            if stream_ended(&command) {
+                tracing::warn!(
+                    "power: the bus connection is gone; the next request restarts the worker"
+                );
+                let _ = self.events.send(Message::WorkerEnded);
+                return;
+            }
             match command {
                 Command::Enable(enabled) => {
                     self.enabled = enabled;
@@ -676,6 +717,8 @@ impl Worker {
                         self.refresh();
                     }
                 }
+                // Handled before the match above; kept for exhaustiveness.
+                Command::StreamEnded => {}
                 // Only its arrival matters: it is how the compositor learns
                 // this queue still has a reader.
                 Command::Ping => {}
@@ -860,23 +903,55 @@ fn proxy(
 /// backend, the same rule the tray and the notification daemon follow. A
 /// nested or headless instance is a client of the session around it, and an
 /// inhibitor held by a leftover test would delay the desktop's own suspend.
+/// Minimum and maximum reconnect backoff for `watch_sleep` when the system bus
+/// connection or `PrepareForSleep` feed drops.
+const SLEEP_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const SLEEP_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Short bounded retries when (re-)taking the logind sleep delay inhibitor
+/// after connect or resume, so a briefly restarting logind does not cost the
+/// session its pre-sleep lock.
+const INHIBITOR_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+];
+
+fn next_backoff(current: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(SLEEP_BACKOFF_MAX)
+}
+
+fn retry_inhibitor<T>(
+    backoffs: &[std::time::Duration],
+    mut attempt: impl FnMut() -> Option<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Option<T> {
+    if let Some(fd) = attempt() {
+        return Some(fd);
+    }
+    for &delay in backoffs {
+        sleep(delay);
+        if let Some(fd) = attempt() {
+            return Some(fd);
+        }
+    }
+    None
+}
+
+fn take_sleep_inhibitor_with_backoff(
+    connection: &crate::dbus::sync::Connection,
+) -> Option<zbus::OwnedFd> {
+    retry_inhibitor(
+        &INHIBITOR_BACKOFFS,
+        || take_sleep_inhibitor(connection),
+        std::thread::sleep,
+    )
+}
+
 pub fn watch_sleep(events: smithay::reexports::calloop::channel::Sender<Message>) {
     let spawned = std::thread::Builder::new()
         .name("sleep-lock".to_owned())
         .spawn(move || {
-            let connection = match crate::dbus::sync::connection::Builder::system()
-                .method_timeout(CALL_TIMEOUT)
-                .build_blocking()
-            {
-                Ok(connection) => connection,
-                Err(e) => {
-                    tracing::warn!("sleep: the system bus is unavailable: {e:#}");
-                    return;
-                }
-            };
-
-            let mut inhibitor = take_sleep_inhibitor(&connection);
-
             let parsed = match zbus::MatchRule::try_from(SLEEP_FEED) {
                 Ok(parsed) => parsed.to_owned(),
                 Err(e) => {
@@ -884,34 +959,97 @@ pub fn watch_sleep(events: smithay::reexports::calloop::channel::Sender<Message>
                     return;
                 }
             };
-            let messages =
-                match crate::dbus::sync::MessageIterator::for_match_rule(parsed, &connection, None)
-                {
-                    Ok(messages) => messages,
-                    Err(e) => {
-                        tracing::warn!("sleep: could not subscribe to PrepareForSleep: {e}");
-                        return;
+            let mut backoff = SLEEP_BACKOFF_MIN;
+            loop {
+                let connection = match crate::dbus_util::with_deadline(
+                    READ_TIMEOUT,
+                    "sleep-connect",
+                    || {
+                        crate::dbus::sync::connection::Builder::system()
+                            .method_timeout(CALL_TIMEOUT)
+                            .build_blocking()
+                    },
+                ) {
+                    Deadline::Answered(Ok(connection)) => connection,
+                    Deadline::Answered(Err(e)) => {
+                        tracing::warn!(
+                            "sleep: the system bus is unavailable ({e:#}); retrying in {backoff:?}"
+                        );
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
+                    Deadline::Expired => {
+                        tracing::warn!(
+                            "sleep: the system bus did not answer within {READ_TIMEOUT:?}; retrying in {backoff:?}"
+                        );
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
+                    Deadline::Unspawned(error) => {
+                        tracing::warn!(
+                            "sleep: could not connect (no deadline thread: {error}); retrying in {backoff:?}"
+                        );
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
                     }
                 };
 
-            for message in messages.flatten() {
-                let Ok(active) = message.body().deserialize::<bool>() else {
-                    continue;
-                };
-                if active {
-                    let (ack, answer) = mpsc::channel();
-                    if events.send(Message::PrepareForSleep { ack }).is_ok() {
-                        // A timeout means the compositor never answered — wedged,
-                        // or gone. Let go anyway; holding longer only delays the
-                        // sleep past the point of the lock.
-                        let _ = answer.recv_timeout(SLEEP_LOCK_ACK);
+                let messages = match crate::dbus::sync::MessageIterator::for_match_rule(
+                    parsed.clone(),
+                    &connection,
+                    None,
+                ) {
+                    Ok(messages) => messages,
+                    Err(e) => {
+                        tracing::warn!(
+                            "sleep: could not subscribe to PrepareForSleep ({e}); retrying in {backoff:?}"
+                        );
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
                     }
-                    // Closing the fd is what lets logind proceed; the hold
-                    // itself is the value, so the drop is said out loud.
-                    drop(inhibitor.take());
-                } else {
-                    inhibitor = take_sleep_inhibitor(&connection);
+                };
+
+                let mut inhibitor = take_sleep_inhibitor_with_backoff(&connection);
+                let connected_at = std::time::Instant::now();
+                let mut saw_message = false;
+
+                crate::dbus_util::drive(
+                    "sleep-lock",
+                    messages,
+                    |message| {
+                        saw_message = true;
+                        let Ok(active) = message.body().deserialize::<bool>() else {
+                            return;
+                        };
+                        if active {
+                            let (ack, answer) = mpsc::channel();
+                            if events.send(Message::PrepareForSleep { ack }).is_ok() {
+                                // A timeout means the compositor never answered — wedged,
+                                // or gone. Let go anyway; holding longer only delays the
+                                // sleep past the point of the lock.
+                                let _ = answer.recv_timeout(SLEEP_LOCK_ACK);
+                            }
+                            // Closing the fd is what lets logind proceed; the hold
+                            // itself is the value, so the drop is said out loud.
+                            drop(inhibitor.take());
+                        } else {
+                            inhibitor = take_sleep_inhibitor_with_backoff(&connection);
+                        }
+                    },
+                    || {},
+                );
+
+                drop(inhibitor);
+                if saw_message || connected_at.elapsed() >= SLEEP_BACKOFF_MAX {
+                    backoff = SLEEP_BACKOFF_MIN;
                 }
+                tracing::warn!("sleep: PrepareForSleep feed ended; reconnecting in {backoff:?}");
+                std::thread::sleep(backoff);
+                backoff = next_backoff(backoff);
             }
         });
     if let Err(e) = spawned {
@@ -1413,5 +1551,73 @@ mod tests {
         assert_eq!(power.act("reboot"), Err(Refusal::Unavailable));
         assert!(power.worker.is_none());
         assert!(!power.action_in_flight);
+    }
+
+    #[test]
+    fn stream_ended_signal_stops_and_clears_worker_state() {
+        let (commands, inbox) = mpsc::channel();
+        note_feed_ended(&commands);
+        let command = inbox.recv().expect("StreamEnded queued");
+        assert!(stream_ended(&command));
+        assert!(!stream_ended(&Command::Refresh));
+        assert!(!stream_ended(&Command::Ping));
+
+        let (commands2, _inbox2) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut power = Power {
+            worker: Some(commands2),
+            worker_alive: Some(alive),
+            action_in_flight: true,
+            ..Power::default()
+        };
+        POWER_REFRESH_PENDING.store(true, Ordering::Release);
+        power.worker_ended();
+        assert!(power.worker.is_none());
+        assert!(power.worker_alive.is_none());
+        assert!(!power.action_in_flight);
+        assert!(!POWER_REFRESH_PENDING.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sleep_backoff_doubles_and_caps() {
+        let d1 = next_backoff(SLEEP_BACKOFF_MIN);
+        assert_eq!(d1, SLEEP_BACKOFF_MIN * 2);
+        assert_eq!(next_backoff(SLEEP_BACKOFF_MAX), SLEEP_BACKOFF_MAX);
+        assert_eq!(
+            next_backoff(std::time::Duration::from_secs(20)),
+            SLEEP_BACKOFF_MAX
+        );
+    }
+
+    #[test]
+    fn retry_inhibitor_succeeds_after_transient_failures_with_backoff() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let backoffs = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(40),
+        ];
+        let got = retry_inhibitor(
+            &backoffs,
+            || {
+                attempts += 1;
+                if attempts == 3 {
+                    Some("fd")
+                } else {
+                    None
+                }
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(got, Some("fd"));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, backoffs[..2]);
+
+        let mut fail_sleeps = Vec::new();
+        let missed: Option<&str> =
+            retry_inhibitor(&backoffs, || None, |delay| fail_sleeps.push(delay));
+        assert_eq!(missed, None);
+        assert_eq!(fail_sleeps, backoffs);
     }
 }

@@ -1034,6 +1034,7 @@ fn run() -> Result<()> {
                 match message {
                     crate::power::Message::Snapshot(snapshot) => state.handle_power(snapshot),
                     crate::power::Message::ActionDone => state.power.complete_action(),
+                    crate::power::Message::WorkerEnded => state.power.worker_ended(),
                     crate::power::Message::PrepareForSleep { ack } => {
                         state.lock_before_sleep();
                         let _ = ack.send(());
@@ -1219,6 +1220,7 @@ fn run() -> Result<()> {
                 let Event::Msg(crate::inhibit::Message::Activity) = event else {
                     return;
                 };
+                state.bus_inhibitors.clear_activity();
                 // The same path a keypress takes, including bringing blanked
                 // screens back: a program saying somebody is there means the
                 // same thing as somebody being there.

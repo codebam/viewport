@@ -36,8 +36,9 @@
 use crate::dbus::sync::{EmitSignalExt as _, ObjectServerExt as _};
 use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use smithay::input::keyboard::Keysym;
 use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
@@ -58,6 +59,14 @@ const RESPONSE_FAILED: u32 = 2;
 /// shortcuts before the cap are still shortcuts somebody may want — and the
 /// frontend is told only what survived, which the interface already allows.
 const MAX_SHORTCUTS_PER_PICKER: usize = 64;
+
+/// The most live GlobalShortcuts sessions kept at once, matching
+/// `MAX_REMOTE_SESSIONS` in `screencast::remote`.
+const MAX_SHORTCUT_SESSIONS: usize = 32;
+
+/// How long the event loop waits for the bus to take one shortcut signal.
+/// Matches `notification.rs`.
+const SIGNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const INTERFACE: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -240,14 +249,223 @@ impl Signals {
             "Deactivated"
         };
         let options: HashMap<String, OwnedVariant> = HashMap::new();
-        if let Err(e) = connection.emit_blocking(
-            None::<&str>,
-            OBJECT_PATH,
-            INTERFACE,
-            member,
-            &(session.as_ref(), id, timestamp, options),
-        ) {
+        let session = session.clone();
+        let id_owned = id.to_owned();
+        emit_with_timeout(SIGNAL_TIMEOUT, member, id, move || {
+            connection.emit_blocking(
+                None::<&str>,
+                OBJECT_PATH,
+                INTERFACE,
+                member,
+                &(session.as_ref(), id_owned.as_str(), timestamp, options),
+            )
+        });
+    }
+}
+
+/// Run one blocking shortcut signal emit on a deadline thread so a wedged
+/// session bus cannot stall input and rendering on the event loop.
+fn emit_with_timeout(
+    timeout: std::time::Duration,
+    member: &'static str,
+    id: &str,
+    emit: impl FnOnce() -> zbus::Result<()> + Send + 'static,
+) -> bool {
+    match crate::dbus_util::with_deadline(timeout, "shortcut-signal", emit) {
+        crate::dbus_util::Deadline::Answered(Ok(())) => true,
+        crate::dbus_util::Deadline::Answered(Err(e)) => {
             tracing::warn!("shortcuts: could not say {member} for {id}: {e}");
+            false
+        }
+        crate::dbus_util::Deadline::Expired => {
+            tracing::warn!(
+                "shortcuts: could not say {member} for {id}: the bus did not take it within {timeout:?}"
+            );
+            false
+        }
+        crate::dbus_util::Deadline::Unspawned(error) => {
+            tracing::warn!(
+                "shortcuts: could not say {member} for {id}: no deadline thread: {error}"
+            );
+            false
+        }
+    }
+}
+
+/// Counter for temporary save filenames, so two saves in the same nanosecond
+/// still differ. Matches `settings.rs`.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(path: &Path) -> PathBuf {
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    path.with_file_name(format!(
+        ".{}.{}.{unique:x}-{nanos:x}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("shortcuts"),
+        std::process::id()
+    ))
+}
+
+/// Write `text` to `path` atomically via a unique 0600 temp file created with
+/// `O_NOFOLLOW`, syncing both file contents and parent directory entry.
+/// Refuses to overwrite a symlink or non-regular file, matching `settings.rs`.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite a symbolic link",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite a non-regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    let temp = temp_path(path);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SaveJob {
+    path: PathBuf,
+    text: String,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Bounded single-slot queue: rapid saves overwrite the pending snapshot
+    /// so the writer thread always persists the latest state without growing
+    /// memory or blocking the compositor event loop.
+    pending: Option<SaveJob>,
+    writing: bool,
+    stop: bool,
+}
+
+/// Bounded background writer for [`Store`], spawned lazily on the first save
+/// and flushed/joined on drop.
+#[derive(Default)]
+struct Writer {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("running", &self.handle.is_some())
+            .finish()
+    }
+}
+
+impl Writer {
+    fn enqueue(&mut self, job: SaveJob) {
+        if self.handle.is_none() {
+            let shared = self.shared.clone();
+            match std::thread::Builder::new()
+                .name("shortcuts-save".to_owned())
+                .spawn(move || {
+                    let (lock, cv) = &*shared;
+                    loop {
+                        let job = {
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = state.pending.take() {
+                                    state.writing = true;
+                                    break job;
+                                }
+                                if state.stop {
+                                    return;
+                                }
+                                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if let Err(e) = write_atomic(&job.path, &job.text) {
+                            tracing::warn!(
+                                "shortcuts: could not write {}: {e}",
+                                job.path.display()
+                            );
+                        }
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        state.writing = false;
+                        cv.notify_all();
+                    }
+                }) {
+                Ok(handle) => self.handle = Some(handle),
+                Err(e) => {
+                    tracing::warn!("shortcuts: could not start save writer: {e}");
+                    return;
+                }
+            }
+        }
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(job);
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending.is_some() || state.writing {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let (lock, cv) = &*self.shared;
+            {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.stop = true;
+                cv.notify_all();
+            }
+            let _ = handle.join();
         }
     }
 }
@@ -265,6 +483,7 @@ pub struct Store {
     /// app id → shortcut id → the chord that was agreed to.
     granted: HashMap<String, HashMap<String, String>>,
     path: Option<PathBuf>,
+    writer: Writer,
 }
 
 impl Store {
@@ -280,7 +499,11 @@ impl Store {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
-        Self { granted, path }
+        Self {
+            granted,
+            path,
+            writer: Writer::default(),
+        }
     }
 
     /// Where the record lives, beside the saved layout.
@@ -340,44 +563,20 @@ impl Store {
         self.save();
     }
 
-    fn save(&self) {
-        let Some(path) = self.path.as_ref() else {
+    fn save(&mut self) {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let text = match serde_json::to_string_pretty(&self.granted) {
             Ok(text) => text,
             Err(e) => return tracing::warn!("shortcuts: could not describe what was granted: {e}"),
         };
-        // Beside the file and renamed over it, the way the control socket is
-        // staged in a private directory before it takes its well-known name:
-        // a bare `fs::write` truncates the live file first, so a crash or a
-        // full disk between that and the last byte destroys the grants it took
-        // dialogues to collect. The temp is born fail-if-exists and 0600, and
-        // synced before the rename — without that the rename can land while
-        // the data is still only in page cache, and a power cut after a
-        // successful save would rename onto nothing.
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".tmp");
-        let temp = std::path::PathBuf::from(name);
-        let _ = std::fs::remove_file(&temp);
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .and_then(|mut file| {
-                use std::io::Write as _;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&temp, path));
-        if let Err(e) = written {
-            tracing::warn!("shortcuts: could not write {}: {e}", path.display());
-            let _ = std::fs::remove_file(&temp);
-        }
+        self.writer.enqueue(SaveJob { path, text });
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        self.writer.flush();
     }
 }
 
@@ -489,6 +688,23 @@ impl GlobalShortcuts {
             .map(|info| info.app_id.clone())
     }
 
+    /// Insert a session into `infos` unless the table is already at
+    /// [`MAX_SHORTCUT_SESSIONS`]. Replacing an existing path does not grow the
+    /// table and is allowed even at the ceiling; returns `Ok(displaced)` on
+    /// success or `Err(())` when full.
+    fn register_session(&self, path: OwnedObjectPath, info: SessionInfo) -> Result<bool, ()> {
+        let mut infos = crate::dbus_util::lock_unpoisoned(&self.infos);
+        let replacing = infos.contains_key(&path);
+        if !replacing && infos.len() >= MAX_SHORTCUT_SESSIONS {
+            tracing::warn!(
+                "shortcuts: refusing session {path} — {} sessions already exist, which is the ceiling",
+                infos.len()
+            );
+            return Err(());
+        }
+        Ok(infos.insert(path, info).is_some())
+    }
+
     fn called_by_frontend(&self, header: &zbus::message::Header<'_>) -> bool {
         called_by_frontend(&self.sessions, "global shortcuts", header)
     }
@@ -563,16 +779,17 @@ impl GlobalShortcuts {
         // interface that is already there is quietly refused, and a `Close`
         // from the frontend would then be answered by the previous
         // conversation's object. Same shape as `screencast::portal`.
-        let displaced = crate::dbus_util::lock_unpoisoned(&self.infos)
-            .insert(
-                path.clone(),
-                SessionInfo {
-                    app_id: app_id.to_owned(),
-                    owner,
-                },
-            )
-            .map(|_| ());
-        if displaced.is_some() {
+        let displaced = match self.register_session(
+            path.clone(),
+            SessionInfo {
+                app_id: app_id.to_owned(),
+                owner,
+            },
+        ) {
+            Ok(displaced) => displaced,
+            Err(()) => return (RESPONSE_FAILED, HashMap::new()),
+        };
+        if displaced {
             let _ = self.sender.send(Message::Close {
                 session: path.clone(),
             });
@@ -1056,21 +1273,110 @@ mod tests {
         let path = dir.join("shortcuts.json");
         let mut store = Store::load(Some(path.clone()));
         store.remember("discord", &[granted("talk", "Mod4+grave")]);
+        store.flush();
 
         let text = std::fs::read_to_string(&path).expect("the grant, written");
         assert!(text.contains("discord"), "what was agreed is in it");
-        // The temp went with the rename.
-        let mut temp = path.clone().into_os_string();
-        temp.push(".tmp");
-        assert!(!std::path::Path::new(&temp).exists(), "no staging left");
+        // No staging temp file left beside it.
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir readable")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "no staging left: {leftover:?}");
 
         // And a second save replaces rather than collides with the first.
         store.remember("obs", &[granted("mute", "Mod4+m")]);
+        store.flush();
         let text = std::fs::read_to_string(&path).expect("the grants, rewritten");
         assert!(text.contains("discord") && text.contains("obs"));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn temp_paths_are_unique_across_consecutive_saves() {
+        let path = PathBuf::from("/tmp/viewport/shortcuts.json");
+        let first = temp_path(&path);
+        let second = temp_path(&path);
+        assert_ne!(
+            first, second,
+            "consecutive saves must not share a temp name"
+        );
+        assert_eq!(first.parent(), path.parent());
+        assert!(first.to_string_lossy().ends_with(".tmp"));
+    }
+
+    #[test]
+    fn emit_with_timeout_returns_false_when_deadline_expires() {
+        let ok = emit_with_timeout(
+            std::time::Duration::from_secs(1),
+            "Activated",
+            "fast",
+            || Ok(()),
+        );
+        assert!(ok);
+
+        let timed_out = emit_with_timeout(
+            std::time::Duration::from_millis(20),
+            "Activated",
+            "slow",
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(())
+            },
+        );
+        assert!(!timed_out, "a stalled emit must expire at the deadline");
+    }
+
+    #[test]
+    fn sessions_are_capped_at_max_and_allow_replacement() {
+        let (table, _receiver) = bus_table();
+        for i in 0..MAX_SHORTCUT_SESSIONS {
+            let res = table.register_session(
+                session_path(&format!("s{i}")),
+                SessionInfo {
+                    app_id: "app".to_owned(),
+                    owner: Some(":1.7".to_owned()),
+                },
+            );
+            assert_eq!(res, Ok(false), "session {i} should fit");
+        }
+        // New session beyond the ceiling is refused.
+        assert_eq!(
+            table.register_session(
+                session_path("overflow"),
+                SessionInfo {
+                    app_id: "app".to_owned(),
+                    owner: Some(":1.7".to_owned()),
+                },
+            ),
+            Err(())
+        );
+        assert_eq!(
+            crate::dbus_util::lock_unpoisoned(&table.infos).len(),
+            MAX_SHORTCUT_SESSIONS
+        );
+        // Replacing an existing session at the ceiling still succeeds.
+        assert_eq!(
+            table.register_session(
+                session_path("s0"),
+                SessionInfo {
+                    app_id: "replaced".to_owned(),
+                    owner: Some(":1.8".to_owned()),
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            table.app_id_for(&session_path("s0")).as_deref(),
+            Some("replaced")
+        );
+        assert_eq!(
+            crate::dbus_util::lock_unpoisoned(&table.infos).len(),
+            MAX_SHORTCUT_SESSIONS
+        );
     }
 
     /// A session path under the portal object. Path elements are

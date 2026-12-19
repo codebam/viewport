@@ -68,6 +68,19 @@ impl Default for Settings {
 /// and a setting is never one.
 pub use crate::dbus_util::owned;
 
+/// How long any single call on the portal connection may run.
+///
+/// zbus's default is no bound at all, so a bus daemon that stopped answering
+/// left calling threads waiting forever. Matches `notification.rs`.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long startup waits for the bus before giving up on the portals.
+///
+/// Connecting, serving the interfaces and claiming the name are round trips to
+/// the daemon on the compositor's main thread on the way into the event loop.
+/// Matches `notification.rs`.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether a wedged session bus may stall the compositor this long while
 /// announcing a setting change. An emit that outlives it is abandoned on
 /// its throwaway thread (collected by zbus's own method timeout) rather
@@ -248,30 +261,54 @@ impl Appearance {
             input_capture_shared,
         );
 
-        let connection = crate::dbus::sync::connection::Builder::session()
-            .serve_at(OBJECT_PATH, portal)
-            .serve_at(OBJECT_PATH, screencast)
-            .serve_at(OBJECT_PATH, remote)
-            .serve_at(OBJECT_PATH, clipboard)
-            .serve_at(OBJECT_PATH, input_capture)
-            .serve_at(OBJECT_PATH, screenshot)
-            .serve_at(OBJECT_PATH, inhibit)
-            .serve_at(OBJECT_PATH, shortcuts.clone())
-            .build_blocking()?;
+        let portal_shortcuts = shortcuts.clone();
+        let built = crate::dbus_util::with_deadline(
+            START_TIMEOUT,
+            "portal-bus",
+            move || -> anyhow::Result<crate::dbus::sync::Connection> {
+                let connection = crate::dbus::sync::connection::Builder::session()
+                    .method_timeout(CALL_TIMEOUT)
+                    .serve_at(OBJECT_PATH, portal)
+                    .serve_at(OBJECT_PATH, screencast)
+                    .serve_at(OBJECT_PATH, remote)
+                    .serve_at(OBJECT_PATH, clipboard)
+                    .serve_at(OBJECT_PATH, input_capture)
+                    .serve_at(OBJECT_PATH, screenshot)
+                    .serve_at(OBJECT_PATH, inhibit)
+                    .serve_at(OBJECT_PATH, portal_shortcuts)
+                    .build_blocking()?;
 
-        // Asked for with `crate::dbus::name_flags` rather than the builder's
-        // `.name()`, which is what made the paragraph above false: zbus's
-        // default carries `ReplaceExisting`, so this did take the name from
-        // whoever held it — including from the session a nested compositor was
-        // started inside.
-        // Asked for at all only by the session's own compositor — see
-        // `crate::dbus::may_claim`, the rule this obeys like every other name.
-        if crate::dbus::may_claim(session_compositor) {
-            let reply = connection.take_name(BUS_NAME, crate::dbus::name_flags());
-            crate::dbus::log_name_reply(BUS_NAME, reply);
-        } else {
-            crate::dbus::log_name_skipped(BUS_NAME);
-        }
+                // Asked for with `crate::dbus::name_flags` rather than the builder's
+                // `.name()`, which is what made the paragraph above false: zbus's
+                // default carries `ReplaceExisting`, so this did take the name from
+                // whoever held it — including from the session a nested compositor was
+                // started inside.
+                // Asked for at all only by the session's own compositor — see
+                // `crate::dbus::may_claim`, the rule this obeys like every other name.
+                if crate::dbus::may_claim(session_compositor) {
+                    let reply = connection.take_name(BUS_NAME, crate::dbus::name_flags());
+                    crate::dbus::log_name_reply(BUS_NAME, reply);
+                } else {
+                    crate::dbus::log_name_skipped(BUS_NAME);
+                }
+
+                Ok(connection)
+            },
+        );
+        let connection = match built {
+            Deadline::Answered(Ok(connection)) => connection,
+            Deadline::Answered(Err(e)) => return Err(e),
+            Deadline::Expired => {
+                return Err(anyhow::anyhow!(
+                    "the session bus did not answer within {START_TIMEOUT:?}"
+                ));
+            }
+            Deadline::Unspawned(error) => {
+                return Err(anyhow::anyhow!(
+                    "the session bus could not be asked: no deadline thread: {error}"
+                ));
+            }
+        };
 
         crate::screencast::portal::watch_frontend(connection.clone(), sessions, closer);
         // And the shortcuts sessions a dead frontend created, which the
