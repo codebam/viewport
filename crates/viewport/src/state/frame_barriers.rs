@@ -41,6 +41,20 @@ impl ViewportState {
             .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
     }
 
+    fn live_shell_pages(&self) -> impl Iterator<Item = &WlSurface> + '_ {
+        self.shell_clients
+            .iter()
+            .filter_map(|shell| shell.surface())
+            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+    }
+
+    fn live_wallpapers(&self) -> impl Iterator<Item = &WlSurface> + '_ {
+        self.background_terminals
+            .iter()
+            .filter_map(|background| background.surface())
+            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+    }
+
     /// Let go of everything a client is waiting on for this frame.
     ///
     /// Two protocols block a commit until the compositor says so: wp-fifo,
@@ -230,16 +244,19 @@ impl ViewportState {
         // A locker that exited leaves its surfaces behind until the next
         // housekeeping tick, and a destroyed `WlSurface` has no user data to
         // walk — `with_surfaces_surface_tree` would panic on it. Only the
-        // live ones are released.
-        for lock in self
-            .lock_surfaces
-            .values()
-            .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
-        {
-            with_surfaces_surface_tree(lock.wl_surface(), &release);
+        // live lock surface for this output is released.
+        if !self.lock_surfaces.is_empty() {
+            let output_name = output.name();
+            if let Some(lock) = self
+                .lock_surfaces
+                .get(&output_name)
+                .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
+            {
+                with_surfaces_surface_tree(lock.wl_surface(), &release);
+            }
         }
-        for surface in live_surfaces(self.shell_client_surfaces()) {
-            with_surfaces_surface_tree(&surface, &release);
+        for surface in self.live_shell_pages() {
+            with_surfaces_surface_tree(surface, &release);
         }
         // And the wallpaper terminal, which is in none of the four collections
         // above and is as entitled to be paced as anything else that paints.
@@ -252,8 +269,8 @@ impl ViewportState {
         // precisely like the wallpaper not being drawn at all — which is what
         // it was reported as — and foot hid it, because foot paints into
         // shared memory and asks for no pacing.
-        for surface in live_surfaces(self.background_surfaces()) {
-            with_surfaces_surface_tree(&surface, &release);
+        for surface in self.live_wallpapers() {
+            with_surfaces_surface_tree(surface, &release);
         }
         // After the walks, so the closure's borrows are done with.
         let signalled = signalled.get();
@@ -313,11 +330,11 @@ impl ViewportState {
             return true;
         }
 
-        let mut waiting = false;
+        let waiting = std::cell::Cell::new(false);
         {
             let mut look =
                 |_surface: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
-                    if waiting {
+                    if waiting.get() {
                         return;
                     }
                     // Not "is a barrier sitting here" — that misses the case
@@ -350,11 +367,14 @@ impl ViewportState {
                             .get::<CommitTimerBarrierStateUserData>()
                             .is_some()
                     {
-                        waiting = true;
+                        waiting.set(true);
                     }
                 };
             for window in self.space.elements() {
                 window.with_surfaces(&mut look);
+                if waiting.get() {
+                    break;
+                }
             }
             // And the surfaces that are not in the space. A layer surface, the
             // shell's own client surfaces and a live lock screen can set a fifo
@@ -362,16 +382,34 @@ impl ViewportState {
             // is what releases them — but only if the tick the detector arms
             // ever runs. A blocked commit makes no damage, so if this walk
             // misses the surface there is no frame and no vblank to lift it.
-            for output in self.space.outputs() {
-                for layer in smithay::desktop::layer_map_for_output(output).layers() {
-                    layer.with_surfaces(&mut look);
+            if !waiting.get() {
+                'outputs: for output in self.space.outputs() {
+                    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+                        layer.with_surfaces(&mut look);
+                        if waiting.get() {
+                            break 'outputs;
+                        }
+                    }
                 }
             }
-            for surface in live_surfaces(self.shell_client_surfaces()) {
-                smithay::desktop::utils::with_surfaces_surface_tree(&surface, &mut look);
+            if !waiting.get() {
+                for surface in self.live_shell_pages() {
+                    smithay::desktop::utils::with_surfaces_surface_tree(surface, &mut look);
+                    if waiting.get() {
+                        break;
+                    }
+                }
             }
-            for lock in self.live_lock_surfaces() {
-                smithay::desktop::utils::with_surfaces_surface_tree(lock.wl_surface(), &mut look);
+            if !waiting.get() {
+                for lock in self.live_lock_surfaces() {
+                    smithay::desktop::utils::with_surfaces_surface_tree(
+                        lock.wl_surface(),
+                        &mut look,
+                    );
+                    if waiting.get() {
+                        break;
+                    }
+                }
             }
             // And the wallpaper terminal, which is not in the space.
             //
@@ -379,10 +417,16 @@ impl ViewportState {
             // else on an otherwise empty desktop is waiting, so the tick
             // decides there is nothing to keep running for and the one client
             // that needed the next round never gets it.
-            for surface in live_surfaces(self.background_surfaces()) {
-                smithay::desktop::utils::with_surfaces_surface_tree(&surface, &mut look);
+            if !waiting.get() {
+                for surface in self.live_wallpapers() {
+                    smithay::desktop::utils::with_surfaces_surface_tree(surface, &mut look);
+                    if waiting.get() {
+                        break;
+                    }
+                }
             }
         }
+        let waiting = waiting.get();
         if waiting {
             self.barrier_ever_armed.set(true);
         }
@@ -734,10 +778,11 @@ impl ViewportState {
         // A mirror sink is not in `Space`, so `outputs_for_element` cannot
         // discover it. It still needs every frame its source receives.
         if !self.output_mirrors.is_empty() {
+            let name = output.name();
             let sinks: Vec<Output> = self
                 .output_mirrors
                 .iter()
-                .filter(|(_, source)| source.as_str() == output.name())
+                .filter(|(_, source)| source.as_str() == name)
                 .filter_map(|(sink, _)| self.any_output_by_name(sink))
                 .collect();
             for sink in sinks {
@@ -1055,15 +1100,59 @@ mod barrier_walk_tests {
         for needle in [
             "self.space.elements()",
             "layer_map_for_output",
-            "self.shell_client_surfaces()",
+            "self.live_shell_pages()",
             "self.live_lock_surfaces()",
-            "self.background_surfaces()",
+            "self.live_wallpapers()",
         ] {
             assert!(
                 body.contains(needle),
                 "barriers_outstanding does not look at {needle}"
             );
         }
+    }
+
+    #[test]
+    fn barriers_outstanding_short_circuits_and_avoids_per_frame_surface_vecs() {
+        let source = include_str!("frame_barriers.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let detector = method(source, "pub fn barriers_outstanding");
+        assert!(
+            detector.matches("if !waiting.get() {").count() >= 4,
+            "barriers_outstanding must guard subsequent collection walks with `if !waiting.get()`"
+        );
+        assert!(
+            detector.matches("break").count() >= 5,
+            "barriers_outstanding must break out of every outer loop once waiting == true"
+        );
+        assert!(
+            !detector.contains("shell_client_surfaces()")
+                && !detector.contains("background_surfaces()"),
+            "barriers_outstanding must use borrowed iterators instead of allocating Vec<WlSurface>"
+        );
+
+        let releaser = method(source, "fn released_barriers");
+        assert!(
+            releaser.contains("self.lock_surfaces")
+                && releaser.contains("let output_name = output.name();")
+                && releaser.contains(".get(&output_name)")
+                && !releaser.contains(".lock_surfaces\n            .values()"),
+            "released_barriers must filter lock_surfaces to output.name() instead of scanning all outputs"
+        );
+        assert!(
+            !releaser.contains("shell_client_surfaces()")
+                && !releaser.contains("background_surfaces()"),
+            "released_barriers must use borrowed iterators instead of allocating Vec<WlSurface>"
+        );
+
+        let dirty = method(source, "pub fn mark_output_dirty");
+        let name_at = dirty
+            .find("let name = output.name();")
+            .expect("hoisted output name");
+        let filter_at = dirty.find(".filter(|(_, source)|").expect("mirror filter");
+        assert!(
+            name_at < filter_at,
+            "mark_output_dirty must hoist output.name() outside the iterator filter"
+        );
     }
 
     /// The text of one method, from its signature to the closing brace at

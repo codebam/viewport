@@ -254,6 +254,12 @@ pub const GHOST_BUDGET_BYTES: usize = 64 << 20;
 /// on the count axis either.
 pub const GHOST_MAX: usize = 16;
 
+fn pixel_bytes(width: i32, height: i32) -> usize {
+    (width.max(0) as usize)
+        .saturating_mul(height.max(0) as usize)
+        .saturating_mul(4)
+}
+
 /// The pixel bytes a layout box pins at four bytes a pixel: the figure both
 /// the kept-frame budget above and the closing-queue bound
 /// (`state::ghost::trim_closing_views`) read, so the two count the same
@@ -263,9 +269,7 @@ pub const GHOST_MAX: usize = 16;
 /// overflow it on any target: the same wide-edge discipline as
 /// `views::clip_covers`, for the same reason.
 pub fn closing_box_bytes(box_: viewport_ipc::geometry::Box) -> usize {
-    (box_.width.max(0) as usize)
-        .saturating_mul(box_.height.max(0) as usize)
-        .saturating_mul(4)
+    pixel_bytes(box_.width, box_.height)
 }
 
 /// How many of the oldest kept frames in `sizes` (oldest first) have to go for
@@ -359,7 +363,7 @@ impl Ghost {
             location,
             size: drawn,
             src: Rectangle::from_size((size.w as f64, size.h as f64).into()),
-            bytes: (size.w.max(0) as usize) * (size.h.max(0) as usize) * 4,
+            bytes: pixel_bytes(size.w, size.h),
             id: Id::new(),
             started,
             motion,
@@ -804,6 +808,33 @@ mod tests {
             0.0,
         );
         assert_eq!(ghost.bytes, 32 * 8 * 4);
+        assert_eq!(ghost.bytes, pixel_bytes(32, 8));
+    }
+
+    #[test]
+    fn pixel_bytes_saturates_and_clamps_negative_dimensions() {
+        assert_eq!(pixel_bytes(0, 100), 0);
+        assert_eq!(pixel_bytes(-10, 20), 0);
+        assert_eq!(pixel_bytes(20, -10), 0);
+        assert_eq!(pixel_bytes(1920, 1080), 1920 * 1080 * 4);
+        let expected_huge = (i32::MAX as usize)
+            .saturating_mul(i32::MAX as usize)
+            .saturating_mul(4);
+        assert_eq!(pixel_bytes(i32::MAX, i32::MAX), expected_huge);
+
+        // Guard Ghost::new_at against regressing to unchecked `*`.
+        let source = include_str!("ghost.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source.find("pub fn new_at(").expect("Ghost::new_at");
+        let body = &source[start..];
+        let end = body
+            .find("\n    pub fn new(")
+            .expect("end of Ghost::new_at");
+        let new_at = &body[..end];
+        assert!(
+            new_at.contains("pixel_bytes(size.w, size.h)") || new_at.contains("saturating_mul"),
+            "Ghost::new_at must compute bytes with saturating arithmetic"
+        );
     }
 
     /// A queued close reports the box it will pin once photographed, in the
