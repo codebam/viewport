@@ -1522,6 +1522,7 @@ fn run() -> Result<()> {
     // it — every way out passes here, and the shell flushes its own pending
     // save on the way down. `_exit` is next: nothing else would flush it.
     crate::session::flush();
+    crate::settings::flush_async_saves();
     Ok(())
 }
 

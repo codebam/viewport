@@ -334,10 +334,8 @@ impl Power {
     }
 
     fn send(&mut self, command: Command) {
-        if self.worker.is_none() {
-            if !worth_respawning(&command) || !self.respawn() {
-                return;
-            }
+        if self.worker.is_none() && (!worth_respawning(&command) || !self.respawn()) {
+            return;
         }
         let Some(worker) = self.worker.take() else {
             return;
