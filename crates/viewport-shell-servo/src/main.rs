@@ -53,6 +53,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -115,6 +116,29 @@ fn forward_line(tx: &mpsc::SyncSender<Line>, line: Line) -> bool {
     }
 }
 
+/// Set once a full inbound queue episode has warned, cleared when a line gets
+/// through again.
+///
+/// The reader callback runs per dropped line: a wedged event loop behind a
+/// busy desktop keeps the queue full and used to emit one warning per event,
+/// hundreds a second, adding log-IO pressure precisely during the stall. One
+/// warning per episode says the same thing without the flood; a line getting
+/// through ends the episode, so a later stall is still reported once.
+static QUEUE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a dropped line is the first of a full-queue episode and should be
+/// logged; the rest of that episode stay quiet.
+fn warn_queue_full(warned: &AtomicBool) -> bool {
+    !warned.swap(true, Ordering::Relaxed)
+}
+
+/// A line got through the inbound queue again, ending any full-queue episode.
+fn note_queue_drained(warned: &AtomicBool) {
+    if warned.load(Ordering::Relaxed) {
+        warned.store(false, Ordering::Relaxed);
+    }
+}
+
 fn main() -> Result<()> {
     viewport_shell_bridge::init_tracing();
 
@@ -143,11 +167,12 @@ fn main() -> Result<()> {
         let proxy = proxy.clone();
         viewport_shell_bridge::connect(&options.socket, move |line| {
             if forward_line(&tx, line) {
+                note_queue_drained(&QUEUE_FULL_WARNED);
                 // The event loop is asleep until something wakes it, and a
                 // layout event that arrives on a quiet desktop is exactly the
                 // case that matters.
                 let _ = proxy.send_event(Wake::Compositor);
-            } else {
+            } else if warn_queue_full(&QUEUE_FULL_WARNED) {
                 tracing::warn!("the shell's incoming queue is full; dropping a message");
             }
         })?
@@ -617,10 +642,11 @@ impl Shell {
     /// that arrive meanwhile: they wait in the bounded queue in arrival order
     /// and are drained when the page reports `LoadStatus::Complete` (see
     /// [`drain_queue`]). A loaded, allowed page takes the event directly —
-    /// unless older events are still queued, in which case this one joins the
-    /// back of the queue rather than overtaking them. What used to happen
-    /// here was every event being dropped on the floor whenever the page was
-    /// not ready yet, which is the whole startup window of the compositor.
+    /// unless a drain pass is still in flight or older events are still
+    /// queued, in which case this one joins the back of the queue rather than
+    /// overtaking them. What used to happen here was every event being dropped
+    /// on the floor whenever the page was not ready yet, which is the whole
+    /// startup window of the compositor.
     fn deliver(&self, webview: &WebView, json: String) {
         if !self.page.borrow().origin_allowed() {
             static DROP_WARNED: std::sync::atomic::AtomicBool =
@@ -634,8 +660,9 @@ impl Shell {
             }
             return;
         }
+        let loaded = self.page.borrow().loaded;
         let mut queue = self.queue.borrow_mut();
-        if !self.page.borrow().loaded || !queue.is_empty() {
+        if live_must_queue(loaded, self.drain.is_active(), queue.is_empty()) {
             queue.push(json);
             return;
         }
@@ -729,6 +756,15 @@ struct Drain {
 }
 
 impl Drain {
+    /// Whether a pass is handing the queue over right now.
+    ///
+    /// True from the claim until the pass ends — including while a delivery
+    /// waits for the document's answer, which is exactly when a live event
+    /// must queue behind it rather than overtake the event in flight.
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
     /// Claim the pass for a new drain, answering whether it was claimed.
     fn claim(&self) -> bool {
         if self.active.replace(true) {
@@ -745,6 +781,21 @@ impl Drain {
         self.active.set(false);
         self.again.replace(false)
     }
+}
+
+/// Whether a live compositor event has to join the queue instead of going
+/// straight into the page: the page is not loaded, a drain pass is still
+/// handing queued events over, or older events are still waiting.
+///
+/// A drain pass is a chain of asynchronous deliveries, so `loaded` is already
+/// true for the document that completed while the pass in flight has not
+/// finished — and the queue can even be empty between popping the last event
+/// and its answer arriving. Evaluating a live event in that window overtakes
+/// the event the page has not answered for yet (and inverts arrival order if
+/// that event is refused and requeued). GTK fixed the same hole with
+/// `Drain::is_active()` in `deliver_live`.
+fn live_must_queue(loaded: bool, drain_active: bool, queue_empty: bool) -> bool {
+    !loaded || drain_active || !queue_empty
 }
 
 /// Hand the page the events that queued while it could not take them.
@@ -1122,6 +1173,83 @@ fn named_key(named: WinitNamedKey) -> NamedKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wedged event loop behind a busy desktop keeps the reader queue full:
+    /// the warning has to fire once for the episode, not once per dropped
+    /// event, and fire again only after a line gets through and a new stall
+    /// starts.
+    #[test]
+    fn a_full_inbound_queue_warns_once_per_episode() {
+        let warned = AtomicBool::new(false);
+        assert!(
+            warn_queue_full(&warned),
+            "the first drop of a full-queue episode is worth a warning"
+        );
+        assert!(
+            !warn_queue_full(&warned),
+            "the rest of the same episode must stay quiet"
+        );
+        assert!(!warn_queue_full(&warned));
+
+        // A line gets through, so the queue is no longer full: the next stall
+        // is a new episode and warns again.
+        note_queue_drained(&warned);
+        assert!(warn_queue_full(&warned));
+        assert!(!warn_queue_full(&warned));
+
+        // Resetting a queue that was never full is a no-op as well.
+        let fresh = AtomicBool::new(false);
+        note_queue_drained(&fresh);
+        assert!(warn_queue_full(&fresh));
+    }
+
+    /// The ordering hole `Drain::is_active` closes, mirroring GTK's
+    /// `a_live_event_during_an_active_drain_waits_behind_the_queued_events`.
+    ///
+    /// A drain pass hands queued events over one asynchronous answer at a
+    /// time. Between popping the last queued event and the page answering for
+    /// it the queue is empty while `loaded` is already true and the pass is
+    /// still active; a live event arriving in that window used to be evaluated
+    /// straight into the page and overtake the event in flight (and invert
+    /// arrival order if that event was refused and requeued). It must join the
+    /// back of the queue instead.
+    #[test]
+    fn a_live_event_during_an_active_drain_waits_behind_the_queued_events() {
+        let mut queue = viewport_shell_bridge::EventQueue::new(4);
+        queue.push("queued".to_owned());
+        let drain = Drain::default();
+
+        // The page's load completed and started a pass: the only queued event
+        // has been popped and its delivery is in flight, so the queue is empty
+        // while the pass is still active and the page is loaded.
+        assert!(drain.claim());
+        let in_flight = queue.pop().expect("the drained event");
+        assert_eq!(in_flight, "queued");
+        assert!(queue.is_empty());
+        assert!(drain.is_active());
+
+        // A live event lands in that window: the queue decision must send it
+        // behind the in-flight event rather than directly into the page.
+        let must_queue = live_must_queue(true, drain.is_active(), queue.is_empty());
+        assert!(
+            must_queue,
+            "a live event was evaluated ahead of the event the active drain had in flight"
+        );
+        if must_queue {
+            queue.push("live".to_owned());
+        }
+
+        // The in-flight delivery succeeds: the pass takes the live event next,
+        // so the page sees both in arrival order.
+        assert_eq!(queue.pop().as_deref(), Some("live"));
+        assert!(!drain.finish());
+        assert!(!drain.is_active());
+
+        // With nothing queued and no pass running, a live event goes straight
+        // in again; a page that is still loading always queues.
+        assert!(!live_must_queue(true, drain.is_active(), queue.is_empty()));
+        assert!(live_must_queue(false, false, true));
+    }
 
     /// The page is written against WebKit's name for the bridge and this
     /// engine has none, so the shim is the only thing that makes `postMessage`

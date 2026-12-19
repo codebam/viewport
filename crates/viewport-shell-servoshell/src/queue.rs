@@ -19,7 +19,31 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(25);
 /// for a page that is merely behind.
 const QUEUE_LIMIT: usize = 4096;
 
+/// How many bytes of event JSON the log may hold.
+///
+/// The same budget `viewport_shell_bridge::EventQueue` spends, and for the
+/// same reason: a count of 4096 is a memory bound only when the messages are
+/// small. The protocol permits a compositor line up to 64 MiB (`MAX_LINE`),
+/// and `session.restore` and `extensions.list` carry whole documents, so a
+/// page that stopped polling could otherwise retain gigabytes here.
+const QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many items one poll response may carry.
+///
+/// The page polls straight back after a full batch, so a backlog drains over
+/// several answers rather than one response that holds the queue's lock (or
+/// allocates its whole serialized form) for as long as the backlog is.
+const BATCH_LIMIT: usize = 512;
+
+/// How many bytes of encoded items one poll response may carry.
+///
+/// One item is always delivered even if it is larger than this — the
+/// oversized-single-item rule [`QUEUE_BYTES`] already follows — because
+/// refusing it would starve the page of the one message it most needs.
+const BATCH_BYTES: usize = 1024 * 1024;
+
 /// One thing the page has to be told.
+#[derive(Clone)]
 pub(crate) enum Item {
     /// An event, as JSON, exactly as it came off the compositor's socket.
     Event(String),
@@ -28,6 +52,17 @@ pub(crate) enum Item {
 }
 
 impl Item {
+    /// How many bytes of event JSON this item holds against the byte budget.
+    ///
+    /// Only the event payload is counted: a reload carries no document, and
+    /// the count bound keeps a run of them from adding up anyway.
+    fn size(&self) -> usize {
+        match self {
+            Item::Event(json) => json.len(),
+            Item::Reload => 0,
+        }
+    }
+
     /// Append the item as the injected script reads it.
     fn append_json(&self, out: &mut String) {
         match self {
@@ -82,11 +117,21 @@ pub(crate) struct Queue {
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct QueueState {
     items: Vec<Item>,
     /// The absolute mark of `items[0]`: how many have been trimmed away.
     base: usize,
+    /// Bytes of event JSON currently held, which the byte budget bounds.
+    bytes: usize,
+    /// The most items the log may hold.
+    limit: usize,
+    /// The most event JSON bytes the log may hold; zero means no byte bound
+    /// (only for tests that are about the count).
+    bytes_limit: usize,
+    /// The most items one poll response may carry.
+    batch_limit: usize,
+    /// The most encoded bytes one poll response may carry.
+    batch_bytes: usize,
     closed: bool,
     /// Where the most recent [`Item::Reload`] sits, absolutely, if there has
     /// been one. The floor for a page that has just started.
@@ -97,9 +142,52 @@ struct QueueState {
 }
 
 impl QueueState {
+    fn new(limit: usize, bytes_limit: usize, batch_limit: usize, batch_bytes: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            base: 0,
+            bytes: 0,
+            limit,
+            bytes_limit,
+            batch_limit,
+            batch_bytes,
+            closed: false,
+            reloaded_at: None,
+            delivered: 0,
+        }
+    }
+
     /// One past the last item, absolutely.
     fn end(&self) -> usize {
         self.base + self.items.len()
+    }
+
+    /// Whether adding `size` more bytes would put the log past its budget.
+    fn over_bytes(&self, size: usize) -> bool {
+        self.bytes_limit != 0 && self.bytes.saturating_add(size) > self.bytes_limit
+    }
+
+    /// Drop the oldest item, advancing the mark with it.
+    ///
+    /// `base` advances with every drop, so a page that asks later gets what is
+    /// left rather than a gap it cannot see. A delivery that was only
+    /// acknowledged below the new floor is raised to it — those items are
+    /// gone. A reload mark that fell off the front is cleared: there is no
+    /// longer anything before it to keep a new page from reading.
+    fn shed_oldest(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let dropped = self.items.remove(0);
+        self.bytes = self.bytes.saturating_sub(dropped.size());
+        self.base += 1;
+        if self.delivered < self.base {
+            self.delivered = self.base;
+        }
+        if self.reloaded_at.is_some_and(|at| at < self.base) {
+            self.reloaded_at = None;
+        }
+        true
     }
 
     /// Forget what has been delivered and nobody can be handed again.
@@ -122,15 +210,32 @@ impl QueueState {
             return;
         }
         let gone = (floor - self.base).min(self.items.len());
-        self.items.drain(..gone);
+        let freed: usize = self.items.drain(..gone).map(|item| item.size()).sum();
+        self.bytes = self.bytes.saturating_sub(freed);
         self.base += gone;
     }
 }
 
 impl Queue {
     pub(crate) fn new() -> Self {
+        Self::with_limits(QUEUE_LIMIT, QUEUE_BYTES, BATCH_LIMIT, BATCH_BYTES)
+    }
+
+    /// A queue with explicit bounds, for tests that need to cross them without
+    /// allocating a session's worth of events.
+    fn with_limits(
+        limit: usize,
+        bytes_limit: usize,
+        batch_limit: usize,
+        batch_bytes: usize,
+    ) -> Self {
         Self {
-            state: Mutex::new(QueueState::default()),
+            state: Mutex::new(QueueState::new(
+                limit,
+                bytes_limit,
+                batch_limit,
+                batch_bytes,
+            )),
             changed: Condvar::new(),
         }
     }
@@ -144,19 +249,24 @@ impl Queue {
             state.reloaded_at = Some(state.end());
         }
         // A page that stopped polling must not grow this for the life of the
-        // session. The oldest go, and `base` advances with them, so a page
-        // that does ask gets what is left rather than a gap it cannot see.
-        if state.items.len() >= QUEUE_LIMIT {
-            let drop = state.items.len() - QUEUE_LIMIT + 1;
-            state.items.drain(..drop);
-            state.base += drop;
-            if state.delivered < state.base {
-                state.delivered = state.base;
-            }
-            if state.reloaded_at.is_some_and(|at| at < state.base) {
-                state.reloaded_at = None;
+        // session. The oldest go while either bound is exceeded, and `base`
+        // advances with them, so a page that does ask gets what is left rather
+        // than a gap it cannot see.
+        //
+        // A single item larger than the whole byte budget is still queued: it
+        // is admitted while the log is otherwise empty, and only evicted by an
+        // event that arrives after it. Refusing it would trade a bounded
+        // amount of memory for losing the one message the page most needs, and
+        // the inbound reader has already capped a single line at `MAX_LINE`.
+        let size = item.size();
+        while !state.items.is_empty()
+            && (state.items.len() >= state.limit || state.over_bytes(size))
+        {
+            if !state.shed_oldest() {
+                break;
             }
         }
+        state.bytes = state.bytes.saturating_add(size);
         state.items.push(item);
         drop(state);
         self.changed.notify_all();
@@ -226,19 +336,63 @@ impl Queue {
         // Clamped to `base` as well as to the end: another page's poll can
         // have trimmed past `start` while this one waited, and what is left is
         // the oldest anyone can still be given.
-        let from = start.clamp(state.base, state.end()) - state.base;
-        // The log holds already-serialized events; the answer is assembled,
-        // not re-serialized: wrapping each one in a Value and serializing the
-        // batch would re-escape and re-allocate the whole stream a second
-        // time per delivery, and again on every retry.
-        let mut items = String::new();
+        let from_abs = start.clamp(state.base, state.end());
+        let from = from_abs - state.base;
+
+        // Take a bounded run of items out from under the lock, then release
+        // it before assembling the response. The log holds already-serialized
+        // events, and concatenating the whole backlog while holding the mutex
+        // blocked the socket reader's `push` — and any other poll — for as
+        // long as the response took to build. The raw-size bound is a
+        // conservative first pass; the exact encoded bound is applied below,
+        // outside the lock.
+        let batch_limit = state.batch_limit;
+        let batch_bytes = state.batch_bytes;
+        let mut batch = Vec::new();
+        let mut raw_bytes = 0usize;
         for item in &state.items[from..] {
-            if !items.is_empty() {
+            let size = item.size();
+            if !batch.is_empty()
+                && (batch.len() >= batch_limit || raw_bytes.saturating_add(size) > batch_bytes)
+            {
+                break;
+            }
+            raw_bytes = raw_bytes.saturating_add(size);
+            batch.push(item.clone());
+        }
+        drop(state);
+
+        // The answer is assembled, not re-serialized: wrapping each one in a
+        // Value and serializing the batch would re-escape and re-allocate the
+        // whole stream a second time per delivery, and again on every retry.
+        // `next` is the mark just past the last item actually included, so a
+        // bounded batch resumes from the next one on the page's immediate
+        // re-poll. One item is always included even if it is over the byte
+        // bound, the same oversized-single-item rule the log follows.
+        let mut items = String::new();
+        let mut encoded = String::new();
+        let mut count = 0usize;
+        for item in &batch {
+            encoded.clear();
+            item.append_json(&mut encoded);
+            let separator = usize::from(count > 0);
+            if count > 0
+                && (count >= batch_limit
+                    || items
+                        .len()
+                        .saturating_add(separator)
+                        .saturating_add(encoded.len())
+                        > batch_bytes)
+            {
+                break;
+            }
+            if count > 0 {
                 items.push(',');
             }
-            item.append_json(&mut items);
+            items.push_str(&encoded);
+            count += 1;
         }
-        (state.end(), items)
+        (from_abs + count, items)
     }
 }
 
@@ -519,5 +673,128 @@ mod tests {
         let (_, items) = handle.join().expect("the poll returns");
         assert!(items.is_empty());
         assert!(queue.is_closed());
+    }
+
+    /// The reason the byte budget exists: 4096 messages is only a memory bound
+    /// if the messages are small. Three payloads past the budget shed the
+    /// oldest even though the count limit is nowhere near reached, and the
+    /// mark advances with them so the page sees what is left rather than a gap.
+    #[test]
+    fn the_log_is_bounded_by_bytes_and_not_only_by_its_message_count() {
+        let queue = Queue::with_limits(8, 100, 8, 1000);
+        for payload in ["a".repeat(40), "b".repeat(40), "c".repeat(40)] {
+            queue.push(Item::Event(payload));
+        }
+        {
+            let state = queue
+                .state
+                .lock()
+                .expect("the queue lock is never poisoned");
+            assert_eq!(state.items.len(), 2, "the count limit never bound");
+            assert_eq!(state.bytes, 80, "the byte total follows the shed items");
+            assert_eq!(state.base, 1, "the oldest went and the mark moved with it");
+        }
+
+        let (next, items) = queue.since(0, false);
+        let items = items_of(&items);
+        assert_eq!(next, 3, "the mark is still absolute");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["data"], "b".repeat(40));
+        assert_eq!(items[1]["data"], "c".repeat(40));
+
+        // Acknowledging the two items gives their bytes back: the next event
+        // makes the poll answer immediately, and the trim drops the read pair.
+        queue.push(Item::Event("d".repeat(10)));
+        let (next, items) = queue.since(3, false);
+        let items = items_of(&items);
+        assert_eq!(next, 4);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["data"], "d".repeat(10));
+        let state = queue
+            .state
+            .lock()
+            .expect("the queue lock is never poisoned");
+        assert_eq!(state.bytes, 10, "trimmed events were still counted");
+        assert_eq!(state.items.len(), 1);
+    }
+
+    /// One payload larger than the whole budget is still the page's event: it
+    /// is admitted while the log is otherwise empty, and only the next arrival
+    /// pushes it out.
+    #[test]
+    fn a_single_event_larger_than_the_byte_budget_is_still_queued() {
+        let queue = Queue::with_limits(8, 100, 8, 1000);
+        queue.push(Item::Event("y".repeat(400)));
+        {
+            let state = queue
+                .state
+                .lock()
+                .expect("the queue lock is never poisoned");
+            assert_eq!(state.items.len(), 1);
+            assert_eq!(state.bytes, 400);
+            assert_eq!(state.base, 0, "nothing was shed to make room");
+        }
+
+        queue.push(Item::Event("z".repeat(10)));
+        let state = queue
+            .state
+            .lock()
+            .expect("the queue lock is never poisoned");
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.bytes, 10);
+        assert_eq!(state.base, 1, "the next arrival shed the oversized one");
+    }
+
+    /// A backlog is handed over in bounded batches, and `next` is the mark
+    /// after the last item actually included — not the end of the log — so the
+    /// page's immediate re-poll resumes exactly where this batch stopped.
+    #[test]
+    fn a_batch_is_bounded_and_next_resumes_where_it_stopped() {
+        let queue = Queue::with_limits(64, 0, 2, 100_000);
+        for i in 0..5 {
+            queue.push(Item::Event(format!(r#"{{"type":"e{i}"}}"#)));
+        }
+
+        let (next, items) = queue.since(0, false);
+        let items = items_of(&items);
+        assert_eq!(next, 2, "the next mark is past the last included item");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["data"], r#"{"type":"e0"}"#);
+        assert_eq!(items[1]["data"], r#"{"type":"e1"}"#);
+
+        let (next, items) = queue.since(next, false);
+        let items = items_of(&items);
+        assert_eq!(next, 4);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["data"], r#"{"type":"e2"}"#);
+        assert_eq!(items[1]["data"], r#"{"type":"e3"}"#);
+
+        let (next, items) = queue.since(next, false);
+        let items = items_of(&items);
+        assert_eq!(next, 5);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["data"], r#"{"type":"e4"}"#);
+    }
+
+    /// The batch byte budget is applied to what is actually encoded into the
+    /// response, and one item larger than the budget is still delivered alone
+    /// rather than starving the page.
+    #[test]
+    fn a_batch_byte_budget_still_delivers_one_oversized_item_alone() {
+        let queue = Queue::with_limits(64, 0, 64, 50);
+        queue.push(Item::Event("a".repeat(200)));
+        queue.push(Item::Event("b".repeat(10)));
+
+        let (next, items) = queue.since(0, false);
+        let items = items_of(&items);
+        assert_eq!(next, 1, "the oversized item was delivered by itself");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["data"], "a".repeat(200));
+
+        let (next, items) = queue.since(next, false);
+        let items = items_of(&items);
+        assert_eq!(next, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["data"], "b".repeat(10));
     }
 }

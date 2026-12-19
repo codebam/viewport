@@ -189,6 +189,29 @@ fn forward_compositor(tx: &mpsc::SyncSender<Incoming>, line: Line) -> bool {
     }
 }
 
+/// Set once a full inbound queue episode has warned, cleared when a line gets
+/// through again.
+///
+/// The reader callback runs per dropped line: a wedged page behind a busy
+/// desktop keeps the queue full and used to emit one warning per event,
+/// hundreds a second, adding log-IO pressure precisely during the stall. One
+/// warning per episode says the same thing without the flood; a line getting
+/// through ends the episode, so a later stall is still reported once.
+static QUEUE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a dropped line is the first of a full-queue episode and should be
+/// logged; the rest of that episode stay quiet.
+fn warn_queue_full(warned: &AtomicBool) -> bool {
+    !warned.swap(true, Ordering::Relaxed)
+}
+
+/// A line got through the inbound queue again, ending any full-queue episode.
+fn note_queue_drained(warned: &AtomicBool) {
+    if warned.load(Ordering::Relaxed) {
+        warned.store(false, Ordering::Relaxed);
+    }
+}
+
 impl CdpSink for Browser {
     fn send(&mut self, message: &Value) -> Result<()> {
         Browser::send(self, message)
@@ -219,7 +242,9 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
     let out = {
         let tx = tx.clone();
         viewport_shell_bridge::connect(&options.socket, move |line| {
-            if !forward_compositor(&tx, line) {
+            if forward_compositor(&tx, line) {
+                note_queue_drained(&QUEUE_FULL_WARNED);
+            } else if warn_queue_full(&QUEUE_FULL_WARNED) {
                 tracing::warn!("the shell's incoming queue is full; dropping a message");
             }
         })?
@@ -1102,6 +1127,34 @@ mod tests {
         });
         assert!(forward_compositor(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// A wedged page behind a busy desktop keeps the reader queue full: the
+    /// warning has to fire once for the episode, not once per dropped event,
+    /// and fire again only after a line gets through and a new stall starts.
+    #[test]
+    fn a_full_inbound_queue_warns_once_per_episode() {
+        let warned = AtomicBool::new(false);
+        assert!(
+            warn_queue_full(&warned),
+            "the first drop of a full-queue episode is worth a warning"
+        );
+        assert!(
+            !warn_queue_full(&warned),
+            "the rest of the same episode must stay quiet"
+        );
+        assert!(!warn_queue_full(&warned));
+
+        // A line gets through, so the queue is no longer full: the next stall
+        // is a new episode and warns again.
+        note_queue_drained(&warned);
+        assert!(warn_queue_full(&warned));
+        assert!(!warn_queue_full(&warned));
+
+        // Resetting a queue that was never full is a no-op as well.
+        let fresh = AtomicBool::new(false);
+        note_queue_drained(&fresh);
+        assert!(warn_queue_full(&fresh));
     }
 
     /// The reader is what decides a loss from a message, and a pipe is all it

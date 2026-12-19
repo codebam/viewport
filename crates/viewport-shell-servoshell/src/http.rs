@@ -66,6 +66,52 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// log, and the first refusal says everything the rest would.
 static TOKEN_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// How long the accept loop waits before trying again after a transient
+/// `accept` failure.
+///
+/// Long enough that a persistent resource shortage (EMFILE/ENFILE, ENOBUFS)
+/// is a trickle rather than a pegged core and a flood of log lines; short
+/// enough that a one-off abort is not a noticeable gap in the bridge.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Whether a transient accept failure has already been logged in this run of
+/// failures. Cleared when a connection is accepted again.
+static ACCEPT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// What an `accept` failure means for the loop.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    /// The error can clear on its own (a resource shortage, an interrupted or
+    /// aborted connection). Wait this long before accepting again.
+    RetryAfter(Duration),
+    /// The listener itself is broken; no later accept can succeed.
+    Stop,
+}
+
+/// Classify an `accept` error: back off briefly on a transient one, and end
+/// the loop on a permanent one instead of spinning and flooding the log.
+fn accept_failure(error: &std::io::Error) -> AcceptFailure {
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        // A signal interrupted the call, not a resource problem: try again.
+        return AcceptFailure::RetryAfter(Duration::ZERO);
+    }
+    match error.raw_os_error() {
+        // The listener is closed, is not a socket, or cannot accept at all.
+        Some(
+            libc::EBADF
+            | libc::EINVAL
+            | libc::ENOTSOCK
+            | libc::EOPNOTSUPP
+            | libc::ENOSYS
+            | libc::EFAULT,
+        ) => AcceptFailure::Stop,
+        // Everything else — ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM,
+        // EAGAIN — is treated as transient: the peer can retry and a spent
+        // resource can come back.
+        _ => AcceptFailure::RetryAfter(ACCEPT_BACKOFF),
+    }
+}
+
 pub(crate) struct Bridge {
     pub(crate) queue: Arc<Queue>,
     /// The shared secret in every request. See the crate header.
@@ -164,11 +210,38 @@ pub(crate) fn serve(listener: TcpListener, bridge: Arc<Bridge>) -> Result<()> {
         .spawn(move || {
             for stream in listener.incoming() {
                 let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        tracing::error!("accepting a bridge connection: {e}");
-                        continue;
+                    Ok(stream) => {
+                        if ACCEPT_WARNED.load(Ordering::Relaxed) {
+                            ACCEPT_WARNED.store(false, Ordering::Relaxed);
+                        }
+                        stream
                     }
+                    Err(e) => match accept_failure(&e) {
+                        AcceptFailure::RetryAfter(delay) => {
+                            // One line per run of failures, not one per retry:
+                            // a persistent resource shortage is exactly the
+                            // case this loop backs off for, and it must not
+                            // turn into a log flood while it waits.
+                            if !ACCEPT_WARNED.swap(true, Ordering::Relaxed) {
+                                tracing::warn!("accepting a bridge connection: {e}");
+                            }
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            continue;
+                        }
+                        AcceptFailure::Stop => {
+                            tracing::error!(
+                                "accepting a bridge connection failed permanently: {e}"
+                            );
+                            // The listener is unusable, so the bridge is over:
+                            // close the queue so the main loop stops the
+                            // browser cleanly instead of leaving it attached to
+                            // a dead bridge, and stop accepting.
+                            bridge.queue.close();
+                            break;
+                        }
+                    },
                 };
 
                 // Bound every way a connection can spend this process's
@@ -1285,5 +1358,52 @@ mod tests {
         // returned 1000 (this process); the transpose finds nothing.
         let only_ours = format!("  sl  local_address rem_address ...\n{own}\n");
         assert_eq!(peer_uid_from_table(&only_ours, local, remote), None);
+    }
+
+    /// A transient accept failure backs off briefly instead of spinning, and a
+    /// permanent one stops the loop instead of flooding the log forever.
+    #[test]
+    fn accept_failures_back_off_when_transient_and_stop_when_permanent() {
+        for code in [
+            libc::ECONNABORTED,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+        ] {
+            assert_eq!(
+                accept_failure(&std::io::Error::from_raw_os_error(code)),
+                AcceptFailure::RetryAfter(ACCEPT_BACKOFF),
+                "errno {code} must back off, not stop the bridge"
+            );
+        }
+        // An interrupted accept is retried at once rather than slept behind.
+        assert_eq!(
+            accept_failure(&std::io::Error::from_raw_os_error(libc::EINTR)),
+            AcceptFailure::RetryAfter(Duration::ZERO)
+        );
+        assert_eq!(
+            accept_failure(&std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "interrupted"
+            )),
+            AcceptFailure::RetryAfter(Duration::ZERO)
+        );
+        // An error with no errno is still backed off rather than spun on.
+        assert_eq!(
+            accept_failure(&std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "unknown accept failure"
+            )),
+            AcceptFailure::RetryAfter(ACCEPT_BACKOFF)
+        );
+        // A listener that is closed or not a socket cannot accept again.
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::ENOSYS] {
+            assert_eq!(
+                accept_failure(&std::io::Error::from_raw_os_error(code)),
+                AcceptFailure::Stop,
+                "errno {code} must stop the accept loop"
+            );
+        }
     }
 }
