@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 use viewport_ipc::event::{ExtensionSlot, ShellExtension};
@@ -125,9 +126,12 @@ pub fn verify_asset_path(canonical_ext_dir: &Path, relative: &str) -> anyhow::Re
         !rel_path.is_absolute(),
         "extension asset path must be relative to the extension directory"
     );
+    let mut normal_components = 0usize;
+    let mut has_cur_dir = false;
     for component in rel_path.components() {
         match component {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(_) => normal_components += 1,
+            Component::CurDir => has_cur_dir = true,
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 anyhow::bail!("path traversal is not allowed in extension asset path {trimmed:?}");
             }
@@ -135,6 +139,18 @@ pub fn verify_asset_path(canonical_ext_dir: &Path, relative: &str) -> anyhow::Re
     }
 
     let candidate = canonical_ext_dir.join(rel_path);
+    // A single normal component names a direct child of an already-canonical
+    // directory. If it is a regular file and not a symlink, its canonical path
+    // is this join; the canonicalize walk would only repeat what the metadata
+    // check below already established. Symlinks, nested paths and missing
+    // files still go through canonicalize so containment is checked in full.
+    if normal_components == 1 && !has_cur_dir {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
     let canonical = std::fs::canonicalize(&candidate)
         .map_err(|e| anyhow::anyhow!("cannot resolve asset {trimmed:?}: {e}"))?;
     anyhow::ensure!(
@@ -197,6 +213,150 @@ impl Fnv64 {
     }
 }
 
+/// Maximum roots kept in [`ScanCache`], so scanning many transient directories
+/// does not retain their listings forever.
+const MAX_CACHED_ROOTS: usize = 64;
+
+/// Metadata of a directory, enough to notice an added, removed or renamed
+/// child without invoking `read_dir` again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirSignature {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn dir_signature(path: &Path) -> std::io::Result<DirSignature> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(DirSignature {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DirSignature {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+/// One extension-root child directory in the shape the discovery loop needs.
+#[derive(Debug, Clone)]
+struct ScannedChild {
+    /// Path as `read_dir` reported it, for warning messages.
+    path: PathBuf,
+    canonical_dir: PathBuf,
+    /// Whether the directory is a symlink resolving outside the root.
+    escapes: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRoot {
+    signature: DirSignature,
+    children: Vec<ScannedChild>,
+}
+
+/// Cached directory listings for extension roots.
+///
+/// Editing a file inside an extension directory does not change the root's
+/// own metadata, so its child list is reused while the files are still read
+/// and re-fingerprinted every scan. Adding or removing a child changes the
+/// directory's metadata and forces a fresh `read_dir`, preserving what hot
+/// reload observes.
+#[derive(Default)]
+struct ScanCache {
+    roots: HashMap<PathBuf, CachedRoot>,
+    #[cfg(test)]
+    read_dirs: usize,
+    #[cfg(test)]
+    child_canonicalizes: usize,
+}
+
+fn scan_root_children(cache: &mut ScanCache, canonical_root: &Path) -> Option<Vec<ScannedChild>> {
+    #[cfg(test)]
+    {
+        cache.read_dirs += 1;
+    }
+    let entries = std::fs::read_dir(canonical_root).ok()?;
+    let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                return None;
+            }
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .or_else(|_| std::fs::symlink_metadata(&path).map(|meta| meta.file_type()))
+                .ok()?;
+            Some((path, file_type))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut children = Vec::new();
+    for (path, file_type) in entries {
+        let canonical_dir = if file_type.is_dir() {
+            // The parent is canonical and this entry is not a symlink, so the
+            // canonical path is the parent joined with its own name.
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            canonical_root.join(name)
+        } else if file_type.is_symlink() {
+            // A symlink may point at a directory inside or outside the root;
+            // only directory targets are walked, and canonicalisation is what
+            // makes the containment check meaningful.
+            if !std::fs::metadata(&path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                cache.child_canonicalizes += 1;
+            }
+            match std::fs::canonicalize(&path) {
+                Ok(dir) => dir,
+                Err(_) => continue,
+            }
+        } else {
+            continue;
+        };
+        let escapes = !canonical_dir.starts_with(canonical_root);
+        children.push(ScannedChild {
+            path,
+            canonical_dir,
+            escapes,
+        });
+    }
+    Some(children)
+}
+
+static SCAN_CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+
+fn scan_cache() -> &'static Mutex<ScanCache> {
+    SCAN_CACHE.get_or_init(|| Mutex::new(ScanCache::default()))
+}
+
 /// Discover and validate all enabled user shell extensions across `dirs`.
 ///
 /// Invalid manifests, escaping symlinks, missing scripts, or unknown slots are
@@ -216,6 +376,20 @@ pub fn discover(
     if !policy.enabled {
         return Vec::new();
     }
+    let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    discover_with_cache(&mut cache, dirs, policy, force_gen, force_id)
+}
+
+fn discover_with_cache(
+    cache: &mut ScanCache,
+    dirs: &[PathBuf],
+    policy: &Policy,
+    force_gen: u64,
+    force_id: Option<&str>,
+) -> Vec<ShellExtension> {
+    if !policy.enabled {
+        return Vec::new();
+    }
 
     let mut found: Vec<ShellExtension> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -224,36 +398,50 @@ pub fn discover(
         let Ok(canonical_root) = std::fs::canonicalize(root) else {
             continue;
         };
-        let Ok(entries) = std::fs::read_dir(&canonical_root) else {
-            continue;
-        };
-        let mut child_paths: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                !name_str.starts_with('.')
-            })
-            .map(|entry| entry.path())
-            .collect();
-        child_paths.sort();
-
-        for child in child_paths {
-            let Ok(canonical_ext_dir) = std::fs::canonicalize(&child) else {
-                continue;
-            };
-            if !canonical_ext_dir.is_dir() {
-                continue;
+        let signature = dir_signature(&canonical_root).ok();
+        let cached = signature.as_ref().and_then(|signature| {
+            cache
+                .roots
+                .get(&canonical_root)
+                .filter(|cached| &cached.signature == signature)
+                .map(|cached| cached.children.clone())
+        });
+        let children = match cached {
+            Some(children) => children,
+            None => {
+                let Some(children) = scan_root_children(cache, &canonical_root) else {
+                    continue;
+                };
+                if let Some(signature) = signature {
+                    if cache.roots.len() >= MAX_CACHED_ROOTS
+                        && !cache.roots.contains_key(&canonical_root)
+                    {
+                        if let Some(evict) = cache.roots.keys().next().cloned() {
+                            cache.roots.remove(&evict);
+                        }
+                    }
+                    cache.roots.insert(
+                        canonical_root.clone(),
+                        CachedRoot {
+                            signature,
+                            children: children.clone(),
+                        },
+                    );
+                }
+                children
             }
-            // Reject directory symlinks that escape the configured extensions root.
-            if !canonical_ext_dir.starts_with(&canonical_root) {
+        };
+
+        for child in children {
+            if child.escapes {
                 tracing::warn!(
                     "shell extension: skipping {} (escapes extensions directory {})",
-                    child.display(),
+                    child.path.display(),
                     canonical_root.display()
                 );
                 continue;
             }
+            let canonical_ext_dir = child.canonical_dir;
 
             let manifest_rel = "extension.json";
             let manifest_path = match verify_asset_path(&canonical_ext_dir, manifest_rel) {
@@ -976,5 +1164,125 @@ mod tests {
         assert!(discovered_ids(&root, &master_off).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Re-scanning the same unchanged extension root must reuse its child
+    /// listing — and must not canonicalise every plain child directory again.
+    /// Hashing an edited asset is still done per scan so hot reload sees the
+    /// new revision, and adding or removing a root child invalidates the list.
+    #[test]
+    fn unchanged_roots_reuse_the_directory_listing_but_still_rehash_assets() {
+        let root = temp_root("scan-cache");
+        let make_ext = |id: &str| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.js"), format!("// {id} v1")).unwrap();
+            std::fs::write(
+                dir.join("extension.json"),
+                format!(r#"{{"id":"{id}","slot":"bar-center","script":"index.js"}}"#),
+            )
+            .unwrap();
+        };
+        make_ext("one");
+
+        let mut cache = ScanCache::default();
+        let first = discover_with_cache(
+            &mut cache,
+            std::slice::from_ref(&root),
+            &Policy::default(),
+            0,
+            None,
+        );
+        assert_eq!(
+            first.iter().map(|ext| ext.id.as_str()).collect::<Vec<_>>(),
+            vec!["one"]
+        );
+        assert_eq!(cache.read_dirs, 1);
+        assert_eq!(
+            cache.child_canonicalizes, 0,
+            "a plain child directory needs no canonicalize walk"
+        );
+
+        let second = discover_with_cache(
+            &mut cache,
+            std::slice::from_ref(&root),
+            &Policy::default(),
+            0,
+            None,
+        );
+        assert_eq!(second, first);
+        assert_eq!(
+            cache.read_dirs, 1,
+            "an unchanged root must not be read_dir'd again"
+        );
+
+        // Editing an asset changes the revision without changing the root's
+        // own listing, so the cached children are reused and the bytes are
+        // hashed again.
+        std::fs::write(root.join("one/index.js"), "// one v2 edited").unwrap();
+        let edited = discover_with_cache(
+            &mut cache,
+            std::slice::from_ref(&root),
+            &Policy::default(),
+            0,
+            None,
+        );
+        assert_ne!(
+            edited[0].revision, first[0].revision,
+            "an edited asset still changes its revision"
+        );
+        assert_eq!(
+            cache.read_dirs, 1,
+            "an in-place edit leaves the root list valid"
+        );
+
+        // A new child directory changes the root's metadata and rescans it.
+        make_ext("two");
+        let bump = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let _ = std::fs::File::open(&root)
+            .and_then(|dir| dir.set_times(std::fs::FileTimes::new().set_modified(bump)));
+        let added = discover_with_cache(
+            &mut cache,
+            std::slice::from_ref(&root),
+            &Policy::default(),
+            0,
+            None,
+        );
+        assert_eq!(
+            added.iter().map(|ext| ext.id.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        assert_eq!(cache.read_dirs, 2, "a changed root is read_dir'd again");
+
+        // A symlink child still goes through canonicalize for containment and
+        // an escaping one is skipped on every scan.
+        let outside = temp_root("scan-cache-outside");
+        symlink(&outside, root.join("escape")).unwrap();
+        let bump = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let _ = std::fs::File::open(&root)
+            .and_then(|dir| dir.set_times(std::fs::FileTimes::new().set_modified(bump)));
+        let with_escape = discover_with_cache(
+            &mut cache,
+            std::slice::from_ref(&root),
+            &Policy::default(),
+            0,
+            None,
+        );
+        assert_eq!(
+            with_escape
+                .iter()
+                .map(|ext| ext.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two"],
+            "an escaping directory symlink must still be rejected"
+        );
+        assert_eq!(cache.read_dirs, 3);
+        assert_eq!(
+            cache.child_canonicalizes, 1,
+            "only a symlink child is canonicalized"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

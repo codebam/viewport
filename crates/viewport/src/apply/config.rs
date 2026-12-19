@@ -1368,6 +1368,7 @@ pub(super) fn apply_config(
                     }
                 }
             }
+            let policy_before = state.extensions_policy.clone();
             let changed =
                 enabled.is_some() || hot_reload.is_some() || enable.is_some() || disable.is_some();
             if let Some(enabled) = enabled {
@@ -1389,7 +1390,13 @@ pub(super) fn apply_config(
             // existed to avoid. The `config` event carries the same values
             // (`notify_config` stamps the live policy), so the panel reads
             // back what it just set.
-            state.sync_shell_extensions(None, false);
+            //
+            // Only a policy that actually moved rescans the extension roots:
+            // a repeated no-op setter must not walk canonical paths and
+            // directories again for a list it already has.
+            if state.extensions_policy != policy_before {
+                state.sync_shell_extensions(None, false);
+            }
             if changed {
                 state.settings_touched.insert(SettingKey::Extensions);
                 state.config.extensions = Some(viewport_ipc::event::Extensions {
@@ -1687,10 +1694,10 @@ fn config_save(state: &mut ViewportState) {
             .insert(name, state.output_overlay_for(&output));
     }
 
-    match crate::settings::save(&path, &overlay) {
+    match crate::settings::save_async(&path, &overlay) {
         Ok(()) => {
             state.saved_output_overlays = overlay.outputs;
-            tracing::info!("saved the runtime settings to {}", path.display());
+            tracing::info!("queued the runtime settings save to {}", path.display());
             let event = Event::ConfigSaved {
                 path: path.to_string_lossy().into_owned(),
             };
@@ -1789,6 +1796,11 @@ mod tests {
         crate::apply::apply(&mut state, mirror(&sink, Some("")));
         assert!(state.output_revert.is_some());
         crate::apply::apply(&mut state, Request::ConfigSave);
+        let failures = crate::settings::flush();
+        assert!(
+            failures.is_empty(),
+            "unexpected save failures: {failures:?}"
+        );
 
         let saved = std::fs::read_to_string(crate::settings::path(&config_path))
             .expect("settings.json was written");
@@ -1997,6 +2009,11 @@ mod tests {
         );
         apply_config(&mut state, viewport_ipc::Request::ConfigSave)
             .expect("config.save is handled");
+        let failures = crate::settings::flush();
+        assert!(
+            failures.is_empty(),
+            "unexpected save failures: {failures:?}"
+        );
 
         let saved = std::fs::read_to_string(crate::settings::path(&config_path))
             .expect("settings.json was written");

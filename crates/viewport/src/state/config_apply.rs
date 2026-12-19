@@ -54,6 +54,31 @@ fn hide_after_reload_ms(file_ms: Option<i64>) -> Option<i64> {
     file_ms.filter(|&v| v >= 0)
 }
 
+/// The `(theme, size, hyprcursor)` triple a reload applies to the cursor.
+///
+/// `theme`/`size` keep the live values when the file omits them, exactly as
+/// before. `enable_hyprcursor` follows the same patch rule instead of falling
+/// back to the file's startup default (`true`): a session that switched the
+/// format off and then reloaded a file without the key was rebuilding the
+/// whole cursor theme on every reload, because `true` no longer matched the
+/// live `false` and `apply_cursor_theme` rightly saw a moved triple.
+fn cursor_reload_target(
+    file_theme: Option<&str>,
+    file_size: Option<u32>,
+    file_hyprcursor: Option<bool>,
+    live_theme: &str,
+    live_size: u32,
+    live_hyprcursor: bool,
+) -> (String, u32, bool) {
+    (
+        file_theme
+            .map(str::to_owned)
+            .unwrap_or_else(|| live_theme.to_owned()),
+        file_size.unwrap_or(live_size),
+        file_hyprcursor.unwrap_or(live_hyprcursor),
+    )
+}
+
 /// The heads a reload has to reap a per-head policy for: named by the
 /// previous block, and either still named without that policy or not named
 /// by the new block at all.
@@ -969,17 +994,24 @@ impl ViewportState {
         // and reading it is undefined — glibc may free or rehash it under a
         // concurrent getenv — and every reload used to do exactly that,
         // twice, whether anything had changed or not.
-        let theme = file
-            .cursor
-            .theme
-            .clone()
-            .unwrap_or_else(|| self.cursor_theme.name().to_owned());
-        let size = file.cursor.size.unwrap_or(self.cursor_theme.size());
-        // Only when one of those two moved, and only then: rebuilding on
+        //
+        // Absent cursor fields keep the live values (the same patch rule as
+        // the deadline below), so an unchanged reload resolves to the current
+        // triple and `apply_cursor_theme` skips rebuilding and preloading the
+        // theme entirely.
+        let (theme, size, hyprcursor) = cursor_reload_target(
+            file.cursor.theme.as_deref(),
+            file.cursor.size,
+            file.cursor.enable_hyprcursor,
+            self.cursor_theme.name(),
+            self.cursor_theme.size(),
+            self.cursor_theme.hyprcursor_enabled(),
+        );
+        // Only when one of those moved, and only then: rebuilding on
         // any change to the block would throw the loaded images away
         // because a reload touched the hide deadline, which has nothing to
         // do with what they look like.
-        self.apply_cursor_theme(theme, size, file.cursor.enable_hyprcursor.unwrap_or(true));
+        self.apply_cursor_theme(theme, size, hyprcursor);
         // The magnifier's step and its ceiling. A reload that lowers the
         // ceiling below where the screen is brings the picture back down to
         // meet it, which is a repaint nothing else here would ask for.
@@ -2042,7 +2074,7 @@ mod icc_reload_tests {
 
 #[cfg(test)]
 mod reload_patch_tests {
-    use super::{hide_after_reload_ms, stale_output_names};
+    use super::{cursor_reload_target, hide_after_reload_ms, stale_output_names};
 
     /// The deadline a reload applies is the file's, guarded: absent leaves
     /// the live (runtime-set) deadline alone, a negative is refused the same
@@ -2069,6 +2101,78 @@ mod reload_patch_tests {
             !source.contains("set_after_ms(file.cursor.hide_after_ms)"),
             "an absent or negative hide_after_ms must not clear the live deadline"
         );
+    }
+
+    /// Absent cursor fields keep the live triple, `enable_hyprcursor`
+    /// included. The old default to `true` made every reload rebuild and
+    /// preload the cursor theme in a session that had switched hyprcursor off
+    /// in the config file.
+    #[test]
+    fn cursor_reload_target_preserves_live_values_for_absent_fields() {
+        assert_eq!(
+            cursor_reload_target(None, None, None, "Adwaita", 32, false),
+            ("Adwaita".to_owned(), 32, false)
+        );
+        assert_eq!(
+            cursor_reload_target(Some("Bibata"), Some(48), Some(true), "Adwaita", 32, false),
+            ("Bibata".to_owned(), 48, true)
+        );
+        let (theme, size, hyprcursor) =
+            cursor_reload_target(Some("Adwaita"), Some(32), None, "Adwaita", 32, false);
+        assert_eq!(
+            (theme.as_str(), size, hyprcursor),
+            ("Adwaita", 32, false),
+            "a reload without enable_hyprcursor must not flip a disabled live theme back on"
+        );
+
+        let source = include_str!("config_apply.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            source.contains("cursor_reload_target("),
+            "the cursor reload resolves through the patch helper"
+        );
+        assert!(
+            !source.contains("enable_hyprcursor.unwrap_or(true)"),
+            "an absent enable_hyprcursor must keep the live choice, not default to true"
+        );
+    }
+
+    /// An unchanged reload must not rebuild the theme or mark damage; a moved
+    /// theme, size or hyprcursor choice still does.
+    #[test]
+    fn apply_cursor_theme_skips_when_the_triple_is_unchanged() {
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<crate::state::ViewportState>::try_new()
+                .expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<crate::state::ViewportState>::new()
+                .expect("display");
+        let mut state =
+            crate::state::ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        state.cursor_theme = crate::cursor::Theme::named("Adwaita", 24, false);
+
+        state.needs_render = false;
+        state.apply_cursor_theme("Adwaita".to_owned(), 24, false);
+        assert!(
+            !state.needs_render,
+            "an unchanged cursor triple must not reload or repaint"
+        );
+
+        state.apply_cursor_theme("Adwaita".to_owned(), 32, false);
+        assert!(
+            state.needs_render,
+            "a moved size reloads the theme and requests a frame"
+        );
+
+        state.needs_render = false;
+        state.apply_cursor_theme("Adwaita".to_owned(), 32, false);
+        assert!(
+            !state.needs_render,
+            "a second reload with the new values is a no-op"
+        );
+
+        state.apply_cursor_theme("Bibata".to_owned(), 32, false);
+        assert!(state.needs_render, "a moved theme reloads");
     }
 
     fn output_with(mirror: Option<&str>, vrr: bool) -> crate::config::OutputConfig {
