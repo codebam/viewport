@@ -553,6 +553,50 @@ fn unknown_names_over_the_socket_are_refused_not_warned() {
     assert_eq!(config["osk"], "auto");
 }
 
+#[cfg(unix)]
+type OverlayStamp = (u64, Option<std::time::SystemTime>);
+#[cfg(not(unix))]
+type OverlayStamp = Option<std::time::SystemTime>;
+
+fn overlay_stamp(path: &std::path::Path) -> Option<OverlayStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.ino(), modified))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(modified)
+    }
+}
+
+/// Issue `config.save`, wait for `config.saved`, and wait until the deferred
+/// atomic rename actually replaces `path` on disk.
+///
+/// Checking the file stamp (inode + mtime on Unix) rather than file existence
+/// guarantees subsequent saves and identical-content saves are observed too,
+/// and prevents `Compositor::drop` (SIGKILL) from cutting off the writer.
+fn save_and_wait_for_overlay(client: &mut Client, path: &std::path::Path) -> serde_json::Value {
+    let before = overlay_stamp(path);
+    client.send(r#"{"type":"config.save"}"#);
+    let saved = client.wait_for("config.saved");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(after) = overlay_stamp(path) {
+            if Some(after) != before {
+                return saved;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "timed out waiting for deferred settings save to land at {}",
+        path.display()
+    );
+}
+
 /// The whole of the persistence answer, end to end: set something at runtime,
 /// save, restart, and find it still there.
 ///
@@ -579,8 +623,7 @@ fn saved_settings_come_back_after_a_restart() {
 
         client.send(r#"{"type":"config.gaps","inner":21,"outer":7}"#);
         client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let saved = client.wait_for("config.saved");
+        let saved = save_and_wait_for_overlay(&mut client, &overlay);
         assert_eq!(saved["path"], overlay.to_string_lossy().as_ref());
     }
 
@@ -659,8 +702,7 @@ fn saving_only_writes_touched_settings_and_preserves_prior_overlay() {
         let mut client = compositor.connect();
 
         client.send(r#"{"type":"config.gaps","inner":21}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let saved = client.wait_for("config.saved");
+        let saved = save_and_wait_for_overlay(&mut client, &overlay);
         assert_eq!(saved["path"], overlay.to_string_lossy().as_ref());
     }
 
@@ -710,8 +752,7 @@ fn saving_only_writes_touched_settings_and_preserves_prior_overlay() {
         );
 
         client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let _ = client.wait_for("config.saved");
+        let _ = save_and_wait_for_overlay(&mut client, &overlay);
     }
 
     let written2: serde_json::Value =
@@ -811,8 +852,7 @@ fn saving_preserves_unplugged_confirmed_outputs_and_prior_startup_outputs() {
 
         client.send(r#"{"type":"output.configure","name":"HEADLESS-2","scale":2.0}"#);
         client.send(r#"{"type":"output.confirm"}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let _ = client.wait_for("config.saved");
+        let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 1"))
@@ -824,8 +864,7 @@ fn saving_preserves_unplugged_confirmed_outputs_and_prior_startup_outputs() {
         assert_eq!(removed["outputs"].as_array().map(Vec::len), Some(1));
 
         client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let _ = client.wait_for("config.saved");
+        let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
     }
 
     let mut written_after_unplug: serde_json::Value =
@@ -856,8 +895,7 @@ fn saving_preserves_unplugged_confirmed_outputs_and_prior_startup_outputs() {
         let mut client = compositor.connect();
 
         client.send(r#"{"type":"config.gaps","inner":12}"#);
-        client.send(r#"{"type":"config.save"}"#);
-        let _ = client.wait_for("config.saved");
+        let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
     }
 
     let written_after_restart: serde_json::Value =
@@ -911,8 +949,7 @@ fn saving_during_unconfirmed_or_reverted_output_change_does_not_leak_or_wipe() {
     }
 
     client.send(r#"{"type":"config.gaps","inner":14}"#);
-    client.send(r#"{"type":"config.save"}"#);
-    let _ = client.wait_for("config.saved");
+    let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
 
     let written1: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 1"))
@@ -928,8 +965,7 @@ fn saving_during_unconfirmed_or_reverted_output_change_does_not_leak_or_wipe() {
     // it nor saving the unconfirmed value (2.0).
     client.send(r#"{"type":"output.configure","name":"HEADLESS-1","scale":1.5}"#);
     client.send(r#"{"type":"output.confirm"}"#);
-    client.send(r#"{"type":"config.save"}"#);
-    let _ = client.wait_for("config.saved");
+    let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
 
     let written2: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 2"))
@@ -944,8 +980,7 @@ fn saving_during_unconfirmed_or_reverted_output_change_does_not_leak_or_wipe() {
     }
 
     client.send(r#"{"type":"config.dark_mode","enabled":false}"#);
-    client.send(r#"{"type":"config.save"}"#);
-    let _ = client.wait_for("config.saved");
+    let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
 
     let written3: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 3"))
@@ -963,8 +998,7 @@ fn saving_during_unconfirmed_or_reverted_output_change_does_not_leak_or_wipe() {
         back_to_confirmed = client.wait_for("output.layout");
     }
 
-    client.send(r#"{"type":"config.save"}"#);
-    let _ = client.wait_for("config.saved");
+    let _ = save_and_wait_for_overlay(&mut client, &overlay_path);
 
     let written4: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&overlay_path).expect("read overlay 4"))

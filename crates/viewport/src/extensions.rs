@@ -293,6 +293,8 @@ fn scan_root_children(cache: &mut ScanCache, canonical_root: &Path) -> Option<Ve
     {
         cache.read_dirs += 1;
     }
+    #[cfg(not(test))]
+    let _ = cache;
     let entries = std::fs::read_dir(canonical_root).ok()?;
     let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
         .flatten()
