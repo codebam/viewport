@@ -829,6 +829,16 @@ where
                 let name = head_name(&head);
                 let mut changes = crate::dbus_util::lock_unpoisoned(&data.changes);
                 if changes.iter().any(|change| change.name == name) {
+                    drop(changes);
+                    // `enable_head`'s new id must be initialised before this
+                    // returns or wayland-backend treats it as fatal.
+                    data_init.init(
+                        id,
+                        ConfigurationHeadData {
+                            configuration: configuration.clone(),
+                            name,
+                        },
+                    );
                     configuration.post_error(
                         zwlr_output_configuration_v1::Error::AlreadyConfiguredHead,
                         "this head is already in the configuration",

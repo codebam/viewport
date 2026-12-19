@@ -363,6 +363,22 @@ impl Gpu {
 /// between a reset costing a frame and costing the session. See
 /// [`crate::recovery::Step::Rebuild`].
 pub fn build_renderer(gbm: &GbmDevice<DrmDeviceFd>, render: &DrmNode) -> Result<Gpu> {
+    // Vulkan unless it cannot serve this display, or unless told otherwise.
+    //
+    // VIEWPORT_RENDERER=gles forces the OpenGL path and =vulkan refuses to fall
+    // back, which is what a bug report needs: "it works with the other one" is
+    // the first thing worth knowing and should not require a rebuild.
+    let asked = std::env::var("VIEWPORT_RENDERER").unwrap_or_default();
+    // Through `renderer_forced_gles` rather than matching the names here,
+    // because the shell's copy renderer asks the same question and the two
+    // answering differently is a bug in its own right — see there.
+    // Checked before `vulkan::Instance::new` so a forced GLES session does not
+    // require `libvulkan.so.1` to be loadable.
+    if renderer_forced_gles() {
+        tracing::info!("VIEWPORT_RENDERER={asked}: the OpenGL renderer");
+        return Ok(Gpu::Gles(Box::new(gles_renderer(gbm)?)));
+    }
+
     // The Vulkan device has to be the same GPU, or every imported buffer is a
     // copy over PCIe. Selecting by node is what viewport_vulkan::open does.
     let instance = smithay::backend::vulkan::Instance::new(
@@ -395,87 +411,72 @@ pub fn build_renderer(gbm: &GbmDevice<DrmDeviceFd>, render: &DrmNode) -> Result<
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     );
 
-    // Vulkan unless it cannot serve this display, or unless told otherwise.
-    //
-    // VIEWPORT_RENDERER=gles forces the OpenGL path and =vulkan refuses to fall
-    // back, which is what a bug report needs: "it works with the other one" is
-    // the first thing worth knowing and should not require a rebuild.
-    let asked = std::env::var("VIEWPORT_RENDERER").unwrap_or_default();
-    let renderer = match asked.as_str() {
-        // Through `renderer_forced_gles` rather than matching the names here,
-        // because the shell's copy renderer asks the same question and the two
-        // answering differently is a bug in its own right — see there.
-        _ if renderer_forced_gles() => {
-            tracing::info!("VIEWPORT_RENDERER={asked}: the OpenGL renderer");
-            Gpu::Gles(Box::new(gles_renderer(gbm)?))
-        }
-        _ => {
-            // `for_node_exactly`, not `for_node`. The loose version falls back
-            // to whatever Vulkan device exists when none of them owns this
-            // display's node, and in a virtual machine that is lavapipe — which
-            // opens, builds a renderer, reports success, and then cannot
-            // allocate anything the display controller will scan out:
-            //
-            //   Virtual-1: could not initialise: llvmpipe does not support
-            //   DrmFourcc(AR24) with modifier 0xff
-            //
-            // Every output fails that way, the compositor comes up with no
-            // outputs, nothing is ever committed, and the screen stays black
-            // while the log says the renderer was created. GLES on this GPU's
-            // own GBM device draws that same display without complaint, so a
-            // Vulkan device that is not this GPU is worth less than OpenGL that
-            // is.
-            let vulkan = VulkanDevice::for_node_exactly(&instance, render)
-                .context("opening a vulkan device on the primary GPU")
-                .and_then(|device| {
+    let renderer = {
+        // `for_node_exactly`, not `for_node`. The loose version falls back
+        // to whatever Vulkan device exists when none of them owns this
+        // display's node, and in a virtual machine that is lavapipe — which
+        // opens, builds a renderer, reports success, and then cannot
+        // allocate anything the display controller will scan out:
+        //
+        //   Virtual-1: could not initialise: llvmpipe does not support
+        //   DrmFourcc(AR24) with modifier 0xff
+        //
+        // Every output fails that way, the compositor comes up with no
+        // outputs, nothing is ever committed, and the screen stays black
+        // while the log says the renderer was created. GLES on this GPU's
+        // own GBM device draws that same display without complaint, so a
+        // Vulkan device that is not this GPU is worth less than OpenGL that
+        // is.
+        let vulkan = VulkanDevice::for_node_exactly(&instance, render)
+            .context("opening a vulkan device on the primary GPU")
+            .and_then(|device| {
+                VulkanRenderer::with_allocator(&device, allocator.clone())
+                    .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))
+            });
+        match vulkan {
+            Ok(renderer) => Gpu::Vulkan(renderer),
+            // Asked for Vulkan by name: any Vulkan device, including a
+            // software one on another node, because that is what was asked
+            // for and the alternative is refusing to start.
+            Err(e) if asked == "vulkan" => {
+                tracing::warn!(
+                    "VIEWPORT_RENDERER=vulkan: no Vulkan on this GPU ({e:#}); \
+                     taking whatever device there is"
+                );
+                let device = VulkanDevice::for_node(&instance, render)
+                    .context("opening any vulkan device")?;
+                Gpu::Vulkan(
                     VulkanRenderer::with_allocator(&device, allocator.clone())
-                        .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))
-                });
-            match vulkan {
-                Ok(renderer) => Gpu::Vulkan(renderer),
-                // Asked for Vulkan by name: any Vulkan device, including a
-                // software one on another node, because that is what was asked
-                // for and the alternative is refusing to start.
-                Err(e) if asked == "vulkan" => {
-                    tracing::warn!(
-                        "VIEWPORT_RENDERER=vulkan: no Vulkan on this GPU ({e:#}); \
-                         taking whatever device there is"
-                    );
-                    let device = VulkanDevice::for_node(&instance, render)
-                        .context("opening any vulkan device")?;
-                    Gpu::Vulkan(
-                        VulkanRenderer::with_allocator(&device, allocator.clone())
-                            .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))?,
-                    )
-                }
-                Err(e) => {
-                    // A virtual machine is the usual reason, and OpenGL is the
-                    // answer there rather than the software Vulkan device that
-                    // is also on offer: virgl gives OpenGL ES on the GBM
-                    // platform and draws the display, while lavapipe owns no
-                    // DRM node and cannot allocate anything the display
-                    // controller will take.
-                    tracing::warn!("no usable Vulkan renderer ({e:#}); falling back to OpenGL");
-                    match gles_renderer(gbm) {
-                        Ok(gles) => Gpu::Gles(Box::new(gles)),
-                        // Neither this GPU's Vulkan nor its OpenGL. Software
-                        // Vulkan last, because it is the only thing left and a
-                        // session that draws slowly beats one that does not
-                        // start — the order being what matters: OpenGL on the
-                        // real device before Vulkan on a pretend one.
-                        Err(gles_error) => {
-                            tracing::warn!(
-                                "OpenGL would not start either ({gles_error:#}); \
-                                 taking whatever Vulkan device there is, which \
-                                 is likely to be software"
-                            );
-                            let device = VulkanDevice::for_node(&instance, render)
-                                .context("opening any vulkan device")?;
-                            Gpu::Vulkan(
-                                VulkanRenderer::with_allocator(&device, allocator.clone())
-                                    .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))?,
-                            )
-                        }
+                        .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))?,
+                )
+            }
+            Err(e) => {
+                // A virtual machine is the usual reason, and OpenGL is the
+                // answer there rather than the software Vulkan device that
+                // is also on offer: virgl gives OpenGL ES on the GBM
+                // platform and draws the display, while lavapipe owns no
+                // DRM node and cannot allocate anything the display
+                // controller will take.
+                tracing::warn!("no usable Vulkan renderer ({e:#}); falling back to OpenGL");
+                match gles_renderer(gbm) {
+                    Ok(gles) => Gpu::Gles(Box::new(gles)),
+                    // Neither this GPU's Vulkan nor its OpenGL. Software
+                    // Vulkan last, because it is the only thing left and a
+                    // session that draws slowly beats one that does not
+                    // start — the order being what matters: OpenGL on the
+                    // real device before Vulkan on a pretend one.
+                    Err(gles_error) => {
+                        tracing::warn!(
+                            "OpenGL would not start either ({gles_error:#}); \
+                             taking whatever Vulkan device there is, which \
+                             is likely to be software"
+                        );
+                        let device = VulkanDevice::for_node(&instance, render)
+                            .context("opening any vulkan device")?;
+                        Gpu::Vulkan(
+                            VulkanRenderer::with_allocator(&device, allocator.clone())
+                                .map_err(|e| anyhow!("creating the vulkan renderer: {e}"))?,
+                        )
                     }
                 }
             }
@@ -631,6 +632,26 @@ mod tests {
         assert_eq!(first_occurrences([2, 1, 2, 3]), vec![2, 1, 3]);
         assert_eq!(first_occurrences([7, 7, 7]), vec![7]);
         assert!(first_occurrences(Vec::<u8>::new()).is_empty());
+    }
+
+    #[test]
+    fn forced_gles_is_checked_before_vulkan_instance() {
+        let source = include_str!("gpu.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("pub fn build_renderer(")
+            .expect("build_renderer");
+        let body = &source[start..];
+        let gles = body
+            .find("if renderer_forced_gles()")
+            .expect("renderer_forced_gles guard");
+        let instance = body
+            .find("vulkan::Instance::new(")
+            .expect("vulkan::Instance::new");
+        assert!(
+            gles < instance,
+            "forced GLES must return before loading libvulkan.so.1"
+        );
     }
 
     #[test]

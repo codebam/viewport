@@ -686,6 +686,10 @@ impl ViewportState {
         // so the arrangement has to be put back before the file is applied.
         self.restore_output_layout();
         self.apply_output_config();
+        // The reset cleared gamma ramps and HDR connector properties, same as
+        // a VT switch or reactivation.
+        self.restore_gamma();
+        self.restore_hdr();
     }
 
     /// Step four: close the card and open it again.
@@ -923,6 +927,7 @@ impl ViewportState {
         self.restore_output_layout();
         self.apply_output_config();
         self.restore_gamma();
+        self.restore_hdr();
         true
     }
 
@@ -1448,5 +1453,32 @@ mod tests {
         combined = sooner_wait(combined, Duration::from_secs(8));
         assert_eq!(combined, Some(Duration::from_secs(8)));
         assert_eq!(next_tick(false, combined), Some(Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn rebuild_and_install_restore_gamma_and_hdr() {
+        let source = include_str!("recovery.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        for (start_marker, end_marker) in [
+            ("fn rebuild_renderer(", "fn reopen_device("),
+            ("fn install_device(", "fn unwatch_device("),
+        ] {
+            let start = source.find(start_marker).expect(start_marker);
+            let end = start + source[start..].find(end_marker).expect(end_marker);
+            let body = &source[start..end];
+            let apply = body
+                .find("self.apply_output_config();")
+                .expect("apply_output_config in recovery path");
+            let gamma = body
+                .find("self.restore_gamma();")
+                .expect("restore_gamma in recovery path");
+            let hdr = body
+                .find("self.restore_hdr();")
+                .expect("restore_hdr in recovery path");
+            assert!(
+                apply < gamma && gamma < hdr,
+                "{start_marker} must restore gamma and HDR after apply_output_config"
+            );
+        }
     }
 }
