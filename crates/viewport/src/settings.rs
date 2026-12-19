@@ -525,6 +525,7 @@ pub struct OutputOverlay {
 /// `rename(2)` would silently replace a declarative symlink managed by
 /// Home Manager, Nix, or a dotfile manager, and [`load`] already refuses to
 /// follow a symlink at `path` via `O_NOFOLLOW`.
+#[cfg(test)]
 pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
     let text = prepare(path, overlay)?;
     write_prepared(path, &text)
@@ -766,7 +767,6 @@ impl Writer {
         Ok(())
     }
 
-    #[cfg(test)]
     fn wait_idle(&self) {
         if self.handle.is_none() {
             return;
@@ -842,6 +842,18 @@ pub fn save_async(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .enqueue(job)
+}
+
+/// Wait for every deferred settings save to finish before process exit.
+///
+/// The compositor leaves via `_exit` (skipping static `Drop` handlers), so
+/// shutdown calls this explicitly after stopping the event loop — the same
+/// reason `session::flush()` exists.
+pub fn flush_async_saves() {
+    if let Some(writer) = SETTINGS_WRITER.get() {
+        let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.wait_idle();
+    }
 }
 
 /// Wait for every deferred save to finish and return any worker failures.
