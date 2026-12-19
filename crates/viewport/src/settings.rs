@@ -50,6 +50,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -525,6 +526,13 @@ pub struct OutputOverlay {
 /// Home Manager, Nix, or a dotfile manager, and [`load`] already refuses to
 /// follow a symlink at `path` via `O_NOFOLLOW`.
 pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
+    let text = prepare(path, overlay)?;
+    write_prepared(path, &text)
+}
+
+/// Validate and serialise the overlay without doing any of the slow disk
+/// work, so a caller can report a refusal immediately.
+fn prepare(path: &Path, overlay: &Overlay) -> anyhow::Result<String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(anyhow::anyhow!(
@@ -541,13 +549,6 @@ pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
-    }
-
-    if let Some(dir) = path.parent() {
-        // A single-component relative path has no parent to create.
-        if !dir.as_os_str().is_empty() {
-            create_overlay_dir(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
-        }
     }
 
     // Pretty, with a trailing newline. This is a file a person will open to
@@ -573,6 +574,39 @@ pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
     let mut text = serde_json::to_string_pretty(overlay)
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     text.push('\n');
+    Ok(text)
+}
+
+/// Write already-prepared text atomically.
+///
+/// The checks and directory creation happen here rather than only in
+/// [`prepare`] because a deferred save can sit behind an earlier write: the
+/// path must still be a regular file when the bytes are actually published.
+fn write_prepared(path: &Path, text: &str) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(anyhow::anyhow!(
+                "{}: refusing to overwrite a symbolic link",
+                path.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(anyhow::anyhow!(
+                "{}: refusing to overwrite a non-regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+    }
+
+    if let Some(dir) = path.parent() {
+        // A single-component relative path has no parent to create.
+        if !dir.as_os_str().is_empty() {
+            create_overlay_dir(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        }
+    }
 
     // Unique per save: the pid separates processes and the counter separates
     // two saves inside one, so a fixed name cannot be planted ahead of the
@@ -618,6 +652,204 @@ pub fn save(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A validated snapshot waiting for the background writer.
+struct SaveJob {
+    path: PathBuf,
+    text: String,
+}
+
+/// More distinct settings files waiting than any session can meaningfully
+/// have at once; a bound so the queue cannot grow without limit.
+const MAX_PENDING_SETTINGS_FILES: usize = 64;
+
+#[derive(Default)]
+struct WriterState {
+    /// Latest snapshot per path. A newer save for a path replaces one the
+    /// writer has not picked up yet, so a burst writes only the latest.
+    pending: BTreeMap<PathBuf, String>,
+    writing: bool,
+    stop: bool,
+    #[cfg(test)]
+    paused: bool,
+    #[cfg(test)]
+    writes: u64,
+    #[cfg(test)]
+    failures: Vec<(PathBuf, String)>,
+}
+
+/// Bounded background writer for settings overlays.
+///
+/// Spawned lazily on the first deferred save. The worker writes the latest
+/// queued snapshot for each path and flushes everything pending on drop.
+#[derive(Default)]
+struct Writer {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    fn enqueue(&mut self, job: SaveJob) -> anyhow::Result<()> {
+        if self.handle.is_none() {
+            let shared = self.shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("settings-save".to_owned())
+                .spawn(move || {
+                    let (lock, cv) = &*shared;
+                    loop {
+                        let job = {
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                #[cfg(test)]
+                                if state.paused && !state.stop {
+                                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                }
+                                if !state.pending.is_empty() {
+                                    let path = state
+                                        .pending
+                                        .keys()
+                                        .next()
+                                        .cloned()
+                                        .expect("the pending map is not empty");
+                                    let text = state
+                                        .pending
+                                        .remove(&path)
+                                        .expect("the chosen path is pending");
+                                    state.writing = true;
+                                    break SaveJob { path, text };
+                                }
+                                if state.stop {
+                                    return;
+                                }
+                                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let result = write_prepared(&job.path, &job.text);
+                        if let Err(e) = &result {
+                            tracing::warn!(
+                                "could not save the runtime settings to {}: {e:#}",
+                                job.path.display()
+                            );
+                        }
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        #[cfg(test)]
+                        {
+                            state.writes += 1;
+                            if let Err(e) = &result {
+                                state.failures.push((job.path.clone(), format!("{e:#}")));
+                            }
+                        }
+                        state.writing = false;
+                        cv.notify_all();
+                    }
+                })
+                .map_err(|e| anyhow::anyhow!("could not start the settings writer: {e}"))?;
+            self.handle = Some(handle);
+        }
+
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            return Err(anyhow::anyhow!("the settings writer has stopped"));
+        }
+        if !state.pending.contains_key(&job.path)
+            && state.pending.len() >= MAX_PENDING_SETTINGS_FILES
+        {
+            return Err(anyhow::anyhow!(
+                "too many settings files are waiting to be saved"
+            ));
+        }
+        state.pending.insert(job.path, job.text);
+        cv.notify_all();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.pending.is_empty() || state.writing {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn pause(&self) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).paused = true;
+    }
+
+    #[cfg(test)]
+    fn resume(&self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).paused = false;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn writes(&self) -> u64 {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).writes
+    }
+
+    #[cfg(test)]
+    fn take_failures(&self) -> Vec<(PathBuf, String)> {
+        let (lock, _) = &*self.shared;
+        std::mem::take(&mut lock.lock().unwrap_or_else(|e| e.into_inner()).failures)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let (lock, cv) = &*self.shared;
+            {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.stop = true;
+                cv.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+static SETTINGS_WRITER: OnceLock<Mutex<Writer>> = OnceLock::new();
+
+fn settings_writer() -> &'static Mutex<Writer> {
+    SETTINGS_WRITER.get_or_init(|| Mutex::new(Writer::default()))
+}
+
+/// Validate and serialise `overlay` now, then write it off the event loop.
+///
+/// Refusals that can be decided immediately — a symlink target, an
+/// unrepresentable or oversized value — are returned here so a caller can
+/// report them as before. The directory creation, unique temp file, `fsync`,
+/// rename and parent-directory sync run on a bounded writer thread that
+/// coalesces rapid saves to the latest overlay per path. A write failure on
+/// the worker is logged and leaves the previous file untouched.
+pub fn save_async(path: &Path, overlay: &Overlay) -> anyhow::Result<()> {
+    let text = prepare(path, overlay)?;
+    let job = SaveJob {
+        path: path.to_path_buf(),
+        text,
+    };
+    settings_writer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .enqueue(job)
+}
+
+/// Wait for every deferred save to finish and return any worker failures.
+#[cfg(test)]
+pub(crate) fn flush() -> Vec<(PathBuf, String)> {
+    let writer = settings_writer().lock().unwrap_or_else(|e| e.into_inner());
+    writer.wait_idle();
+    writer.take_failures()
 }
 
 /// Counter for temporary names, so two saves in the same nanosecond differ.
@@ -2061,5 +2293,211 @@ mod tests {
         );
         assert!(!all.touched_inputs().is_empty());
         assert!(all.touched_outputs().contains("DP-1"));
+    }
+
+    fn async_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "viewport-settings-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn async_save_coalesces_to_the_latest_overlay_and_writes_atomically() {
+        let dir = async_dir("async-coalesce");
+        let file = dir.join("viewport/settings.json");
+
+        let first = Overlay {
+            dark_mode: Some(false),
+            wallpaper: Some("file:///old/wallpaper.png".to_owned()),
+            ..Default::default()
+        };
+        let middle = Overlay::default();
+        let latest = Overlay {
+            dark_mode: Some(true),
+            gaps: Some(viewport_ipc::event::Gaps {
+                inner: Some(9),
+                outer: Some(2),
+                smart: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        let mut writer = Writer::default();
+        // Hold the worker so a burst for the same path is guaranteed to pile
+        // up in the single pending slot before any write starts.
+        writer.pause();
+        for overlay in [&first, &middle, &latest] {
+            let text = prepare(&file, overlay).expect("prepare");
+            writer
+                .enqueue(SaveJob {
+                    path: file.clone(),
+                    text,
+                })
+                .expect("enqueue");
+        }
+        {
+            let (lock, _) = &*writer.shared;
+            assert_eq!(
+                lock.lock().unwrap_or_else(|e| e.into_inner()).pending.len(),
+                1,
+                "rapid saves for one path coalesce into one pending snapshot"
+            );
+        }
+        assert_eq!(writer.writes(), 0, "nothing is written while held");
+
+        writer.resume();
+        writer.wait_idle();
+
+        assert_eq!(writer.writes(), 1, "only the latest snapshot was written");
+        assert!(writer.take_failures().is_empty());
+        let text = std::fs::read_to_string(&file).expect("settings.json");
+        let read: Overlay = serde_json::from_str(&text).expect("valid overlay");
+        assert_eq!(read, latest, "the last queued overlay won");
+        assert_eq!(
+            std::fs::read_dir(file.parent().expect("parent"))
+                .expect("the directory")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count(),
+            0,
+            "the unique temporary was renamed, not left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_save_reports_invalid_overlay_immediately_and_never_enqueues() {
+        let dir = async_dir("async-invalid");
+        let file = dir.join("settings.json");
+        let big = serde_json::Value::String(
+            "x".repeat(viewport_ipc::request::MAX_CONFIG_VALUE_BYTES + 1),
+        );
+        let overlay = Overlay {
+            theme: Some(big),
+            ..Default::default()
+        };
+        let error = save_async(&file, &overlay)
+            .expect_err("an over-cap value is refused before enqueue")
+            .to_string();
+        assert!(error.contains("theme"), "{error}");
+        assert!(!file.exists(), "no file was written");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.json");
+            std::fs::write(&target, "{}\n").expect("target");
+            let link = dir.join("linked.json");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            let error = save_async(&link, &Overlay::default())
+                .expect_err("a symlink target is refused immediately")
+                .to_string();
+            assert!(error.contains("symbolic link"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("target intact"),
+                "{}\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_save_failure_is_recorded_and_the_writer_keeps_working() {
+        use std::os::unix::fs::symlink;
+
+        let dir = async_dir("async-failure");
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, "outside\n").expect("victim");
+        let file = dir.join("settings.json");
+
+        // Prepare against a regular file, then let the destination become a
+        // symlink before the worker gets to it. The write-time check has to
+        // re-refuse it and leave the link and its target alone.
+        let overlay = Overlay {
+            dark_mode: Some(true),
+            ..Default::default()
+        };
+        let text = prepare(&file, &overlay).expect("prepare");
+        symlink(&victim, &file).expect("symlink");
+
+        let mut writer = Writer::default();
+        writer.pause();
+        writer
+            .enqueue(SaveJob {
+                path: file.clone(),
+                text,
+            })
+            .expect("enqueue");
+        writer.resume();
+        writer.wait_idle();
+
+        let failures = writer.take_failures();
+        assert_eq!(failures.len(), 1, "the async failure was recorded");
+        assert_eq!(failures[0].0, file);
+        assert!(
+            failures[0].1.contains("symbolic link"),
+            "unexpected failure: {}",
+            failures[0].1
+        );
+        assert!(std::fs::symlink_metadata(&file)
+            .expect("the link still exists")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim intact"),
+            "outside\n"
+        );
+
+        // The worker thread survives the failure and still writes later jobs.
+        std::fs::remove_file(&file).expect("remove link");
+        let recovered = dir.join("recovered.json");
+        let text = prepare(&recovered, &overlay).expect("prepare recovery");
+        writer
+            .enqueue(SaveJob {
+                path: recovered.clone(),
+                text,
+            })
+            .expect("enqueue recovery");
+        writer.wait_idle();
+        assert_eq!(writer.writes(), 2);
+        assert!(writer.take_failures().is_empty());
+        let read: Overlay =
+            serde_json::from_str(&std::fs::read_to_string(&recovered).expect("recovered settings"))
+                .expect("valid overlay");
+        assert_eq!(read, overlay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_async_lands_on_disk_when_flushed() {
+        let dir = async_dir("async-flush");
+        let file = dir.join("viewport/settings.json");
+        let overlay = full();
+
+        save_async(&file, &overlay).expect("deferred save");
+        let failures = flush();
+        assert!(
+            failures.is_empty(),
+            "unexpected settings writer failures: {failures:?}"
+        );
+        let read = load(&file).expect("load").expect("written");
+        assert_eq!(read, overlay);
+        assert_eq!(
+            std::fs::read_dir(file.parent().expect("parent"))
+                .expect("the directory")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
