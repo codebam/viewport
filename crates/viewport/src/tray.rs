@@ -36,7 +36,7 @@ use crate::dbus::sync::proxy::BuildBlocking as _;
 use crate::dbus::sync::NameRequestExt as _;
 use crate::dbus::sync::ProxyExt as _;
 use crate::dbus_util::Deadline;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -580,6 +580,29 @@ struct PendingChange {
 
 type PendingItems = std::sync::Arc<std::sync::Mutex<HashMap<ItemKey, PendingChange>>>;
 
+/// One queued `Register` per item key, shared with the watcher so a
+/// registration loop is one command rather than one per call.
+type PendingRegisters = std::sync::Arc<std::sync::Mutex<HashSet<ItemKey>>>;
+
+/// One queued `LayoutUpdated` per `(sender, menu_path)`, shared with the menu
+/// signal feed. The rule that feeds this has no sender filter, so the set is
+/// capped at [`MAX_PENDING_LAYOUTS`]: a peer that never repeats a path must
+/// still not be able to grow either the set or the worker queue without bound.
+type PendingLayouts = std::sync::Arc<std::sync::Mutex<HashSet<(String, String)>>>;
+
+/// The ceiling on pending layout updates, the same as the item registry's.
+/// Even an unfiltered peer can fill at most this many slots; the worker drains
+/// each command when it reaches it.
+const MAX_PENDING_LAYOUTS: usize = MAX_ITEMS;
+
+/// The coalescing sets shared between the bus-facing threads and the worker.
+#[derive(Clone, Default)]
+struct PendingSets {
+    items: PendingItems,
+    registers: PendingRegisters,
+    layouts: PendingLayouts,
+}
+
 /// The gate the watcher registration path consults before it records
 /// anything: shared with the worker, which opens it in `claim` and closes
 /// it in `release`. A registration that arrives while the tray is disabled
@@ -642,6 +665,80 @@ fn queue_item_change(
     if wake {
         let _ = commands.send(Command::ItemChanged { key, force });
     }
+}
+
+/// Queue a `Register` for `key`, coalescing repeats.
+///
+/// A repeat (`Admission::Known`) for a key whose `Register` is already queued
+/// coalesces into that one command: an item that calls
+/// `RegisterStatusNotifierItem` in a loop can hold at most one queued command
+/// per key (plus the one the worker may be handling), bounded by [`MAX_ITEMS`]
+/// over all keys. A first admission (`Admission::Added`, `repeat == false`) is
+/// always queued even if a slot is present — its registration is what makes
+/// the item appear, and must not be lost behind an earlier command that a
+/// `NameLost` may have overtaken.
+fn queue_register(
+    pending: &PendingRegisters,
+    commands: &mpsc::Sender<Command>,
+    key: ItemKey,
+    repeat: bool,
+) {
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if repeat && pending.contains(&key) {
+            return;
+        }
+        if !pending.contains(&key) {
+            if pending.len() >= MAX_ITEMS {
+                return;
+            }
+            pending.insert(key.clone());
+        }
+    }
+    let _ = commands.send(Command::Register { key });
+}
+
+/// Take a key out of the pending-register set when the worker handles it.
+fn take_pending_register(pending: &PendingRegisters, key: &ItemKey) -> bool {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key)
+}
+
+/// Queue one `LayoutUpdated`, coalescing repeats by `(sender, menu_path)`.
+///
+/// Only one command per pair is in the channel at a time: a menu that fires a
+/// burst of layout signals costs the worker one re-fetch, and the worker takes
+/// the pair back out when it handles the command so a later change queues
+/// again. `MAX_PENDING_LAYOUTS` bounds the set and the queue together.
+fn queue_layout_update(
+    pending: &PendingLayouts,
+    commands: &mpsc::Sender<Command>,
+    sender: String,
+    menu_path: String,
+) {
+    let key = (sender.clone(), menu_path.clone());
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains(&key) {
+            return;
+        }
+        if pending.len() >= MAX_PENDING_LAYOUTS {
+            return;
+        }
+        pending.insert(key);
+    }
+    let _ = commands.send(Command::LayoutUpdated { sender, menu_path });
+}
+
+/// Take one `(sender, menu_path)` out of the pending-layout set when the
+/// worker handles it.
+fn take_layout_update(pending: &PendingLayouts, sender: &str, menu_path: &str) -> bool {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(sender.to_owned(), menu_path.to_owned()))
 }
 
 /// Take a key out of the pending set. An absent key is an unforced change
@@ -899,8 +996,10 @@ fn start(
     // and the worker does the pruning.
     let items: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>> = std::sync::Arc::default();
     // One queued change per item key, shared with the signal feed so a burst
-    // from one item is one command rather than one per message.
-    let pending: PendingItems = std::sync::Arc::default();
+    // from one item is one command rather than one per message; with it the
+    // pending-register and pending-layout sets that keep repeat registrations
+    // and menu layout signals from growing the worker queue.
+    let pending: PendingSets = PendingSets::default();
     // The enabled gate shared with the watcher: the watcher is served as
     // soon as the connection is built, before the worker has processed
     // `Enable`, so it must refuse — without recording — any registration
@@ -922,6 +1021,7 @@ fn start(
                     Watcher {
                         commands: worker_commands.clone(),
                         items: items.clone(),
+                        registers: pending.registers.clone(),
                         enabled: enabled_gate.clone(),
                     },
                 )
@@ -941,7 +1041,7 @@ fn start(
             // refresh whichever item and whichever signal it was.
             {
                 let items = items.clone();
-                let pending = pending.clone();
+                let pending = pending.items.clone();
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
@@ -1034,6 +1134,7 @@ fn start(
             // which menus are open, and a signal from a menu that is not open
             // costs a key build and a miss.
             {
+                let pending_layouts = pending.layouts.clone();
                 if let Err(e) = pump_signals(
                     connection.clone(),
                     worker_commands.clone(),
@@ -1050,11 +1151,15 @@ fn start(
                         // not the name the item was registered under. Neither
                         // half alone names the item, so both travel as
                         // separate typed fields and the worker resolves them
-                        // against its registry and open menus.
-                        let _ = commands.send(Command::LayoutUpdated {
-                            sender: sender.as_str().to_owned(),
-                            menu_path: menu_path.as_str().to_owned(),
-                        });
+                        // against its registry and open menus. The pair is
+                        // coalesced here: a menu firing a burst is one
+                        // queued re-fetch, not one command per signal.
+                        queue_layout_update(
+                            &pending_layouts,
+                            commands,
+                            sender.as_str().to_owned(),
+                            menu_path.as_str().to_owned(),
+                        );
                     },
                 ) {
                     tracing::warn!("the system tray: could not follow menu layouts: {e:#}");
@@ -1145,6 +1250,10 @@ struct Watcher {
     /// that a name the worker watches die is pruned from it instead of being
     /// reported until the session ends.
     items: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
+    /// One queued `Register` per key, shared with the worker so a repeat
+    /// registration while one is already waiting coalesces instead of queueing
+    /// another full fetch.
+    registers: PendingRegisters,
     /// The shared enabled gate: a registration is only recorded while the
     /// tray is on. See [`EnabledGate`].
     enabled: EnabledGate,
@@ -1232,8 +1341,15 @@ impl Watcher {
             // where the first `Register` was dropped while disabled — it
             // creates the missing entry instead of stranding the item on a
             // refresh that has nothing to refresh.
-            Admission::Added | Admission::Known => {
-                let _ = self.commands.send(Command::Register { key: key.clone() });
+            //
+            // A repeat coalesces when its key already has a `Register`
+            // queued: an item calling this in a loop keeps at most one
+            // command in flight rather than filling the worker channel.
+            Admission::Added => {
+                queue_register(&self.registers, &self.commands, key.clone(), false);
+            }
+            Admission::Known => {
+                queue_register(&self.registers, &self.commands, key.clone(), true);
             }
             Admission::OwnerFull => {
                 // Not an error on the peer's part that anything here can fix,
@@ -1410,8 +1526,8 @@ fn with_deadline<T: Send + 'static>(io: impl FnOnce() -> T + Send + 'static) -> 
 /// [`with_deadline`]'s async twin, for the one call made from zbus's own
 /// executor: the watcher's ownership check. Blocking that thread on a
 /// sync deadline would wait for a connection only that executor makes
-/// progress on, so the deadline is taken around the future instead — a
-/// timer thread wakes the poll at `timeout`, and an answer that arrives
+/// progress on, so the deadline is taken around the future instead — the
+/// shared timer wakes the poll at `timeout`, and an answer that arrives
 /// after it is an answer not received, exactly as in [`with_deadline`].
 /// The future is dropped at the deadline; the call it had in flight is
 /// collected by the connection's own method timeout, as in
@@ -1422,29 +1538,171 @@ where
 {
     let mut fut = Box::pin(fut);
     let deadline = std::time::Instant::now() + timeout;
-    let waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let timer_waker = waker.clone();
-    let _ = std::thread::Builder::new()
-        .name("tray-item-deadline".to_owned())
-        .spawn(move || {
-            std::thread::sleep(timeout);
-            if let Some(wake) = timer_waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                wake.wake();
-            }
-        });
+    let mut guard = DeadlineGuard {
+        slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        timer: None,
+        entry: None,
+    };
+    let mut fallback_spawned = false;
     std::future::poll_fn(|cx| {
         if let std::task::Poll::Ready(value) = fut.as_mut().poll(cx) {
+            guard.cancel();
             return std::task::Poll::Ready(Some(value));
         }
-        *waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
         if std::time::Instant::now() >= deadline {
-            std::task::Poll::Ready(None)
-        } else {
-            std::task::Poll::Pending
+            guard.cancel();
+            return std::task::Poll::Ready(None);
         }
+        // The waker is refreshed on every poll so a task moved between
+        // executors still wakes on the right one.
+        *crate::dbus_util::lock_unpoisoned(&guard.slot) = Some(cx.waker().clone());
+        if guard.entry.is_none() && !fallback_spawned {
+            if let Some(timer) = deadline_timer() {
+                let key = {
+                    let mut wheel = crate::dbus_util::lock_unpoisoned(&timer.wheel);
+                    wheel.next_id = wheel.next_id.wrapping_add(1);
+                    let key = (deadline, wheel.next_id);
+                    wheel.entries.insert(key, guard.slot.clone());
+                    key
+                };
+                timer.wake.notify_one();
+                guard.timer = Some(timer);
+                guard.entry = Some(key);
+            } else {
+                // No timer thread could be started (thread exhaustion). Keep
+                // the old per-call fallback so the await is still bounded;
+                // only this failure path leaves a sleeping thread behind.
+                fallback_spawned = true;
+                let slot = guard.slot.clone();
+                let _ = std::thread::Builder::new()
+                    .name("tray-item-deadline".to_owned())
+                    .spawn(move || {
+                        std::thread::sleep(timeout);
+                        if let Some(wake) = crate::dbus_util::lock_unpoisoned(&slot).take() {
+                            wake.wake();
+                        }
+                    });
+            }
+        }
+        std::task::Poll::Pending
     })
     .await
+}
+
+/// One pending deadline's wake slot: the shared timer takes the waker at the
+/// deadline, and a settled future removes its entry before the timer sees it.
+type DeadlineSlot = std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>;
+
+/// The entries the shared deadline timer waits on, keyed by `(deadline, id)` so
+/// two awaits at the same instant stay apart.
+struct DeadlineWheel {
+    entries: BTreeMap<(std::time::Instant, u64), DeadlineSlot>,
+    next_id: u64,
+}
+
+/// The process-wide timer behind [`bounded_await`].
+struct DeadlineTimer {
+    wheel: std::sync::Mutex<DeadlineWheel>,
+    wake: std::sync::Condvar,
+}
+
+/// The one timer thread every [`bounded_await`] shares.
+///
+/// A thread per call slept the full [`ITEM_TIMEOUT`] even when the answer came
+/// back in microseconds, so a registration loop accumulated sleeping threads.
+/// Here a fast reply cancels its entry before the timer reaches it, and this
+/// thread only wakes when the earliest remaining deadline is due.
+fn deadline_timer() -> Option<&'static std::sync::Arc<DeadlineTimer>> {
+    static TIMER: std::sync::OnceLock<Option<std::sync::Arc<DeadlineTimer>>> =
+        std::sync::OnceLock::new();
+    TIMER
+        .get_or_init(|| {
+            let timer = std::sync::Arc::new(DeadlineTimer {
+                wheel: std::sync::Mutex::new(DeadlineWheel {
+                    entries: BTreeMap::new(),
+                    next_id: 0,
+                }),
+                wake: std::sync::Condvar::new(),
+            });
+            let running = timer.clone();
+            std::thread::Builder::new()
+                .name("tray-deadline".to_owned())
+                .spawn(move || deadline_loop(running))
+                .ok()
+                .map(|_| timer)
+        })
+        .as_ref()
+}
+
+/// Wait on the earliest entry until it falls due, then take its waker and wake
+/// it. The lock is dropped before waking so a woken future can cancel or arm
+/// its next deadline without contending with the timer.
+fn deadline_loop(timer: std::sync::Arc<DeadlineTimer>) {
+    let mut wheel = crate::dbus_util::lock_unpoisoned(&timer.wheel);
+    loop {
+        let now = std::time::Instant::now();
+        let mut due: Vec<DeadlineSlot> = Vec::new();
+        while let Some((&(at, _), _)) = wheel.entries.iter().next() {
+            if at > now {
+                break;
+            }
+            let (_, slot) = wheel
+                .entries
+                .pop_first()
+                .expect("the deadline entry just seen");
+            due.push(slot);
+        }
+        if !due.is_empty() {
+            drop(wheel);
+            for slot in due {
+                if let Some(wake) = crate::dbus_util::lock_unpoisoned(&slot).take() {
+                    wake.wake();
+                }
+            }
+            wheel = crate::dbus_util::lock_unpoisoned(&timer.wheel);
+            continue;
+        }
+        match wheel.entries.iter().next().map(|(&(at, _), _)| at) {
+            Some(at) => {
+                let wait = at.saturating_duration_since(now);
+                let (guard, _) = timer
+                    .wake
+                    .wait_timeout(wheel, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                wheel = guard;
+            }
+            None => {
+                wheel = timer.wake.wait(wheel).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// The deadline entry one [`bounded_await`] call owns.
+///
+/// Dropping the guard removes the entry: a future that settles quickly — or a
+/// call whose own future is dropped at an await point — leaves nothing on the
+/// wheel for the timer to wake later.
+struct DeadlineGuard {
+    slot: DeadlineSlot,
+    timer: Option<&'static std::sync::Arc<DeadlineTimer>>,
+    entry: Option<(std::time::Instant, u64)>,
+}
+
+impl DeadlineGuard {
+    fn cancel(&mut self) {
+        if let (Some(timer), Some(key)) = (self.timer, self.entry.take()) {
+            crate::dbus_util::lock_unpoisoned(&timer.wheel)
+                .entries
+                .remove(&key);
+        }
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Say, once, that an item stopped answering.
@@ -1705,6 +1963,13 @@ struct Worker {
     /// One queued change per item key, shared with the signal feed. Taken out
     /// when the command is handled so a later change queues again.
     pending: PendingItems,
+    /// One queued `Register` per key, shared with the watcher. Taken out when
+    /// the worker handles the command so a repeat that arrives while the fetch
+    /// is running queues one more and the rest coalesce behind it.
+    pending_registers: PendingRegisters,
+    /// One queued `LayoutUpdated` per `(sender, menu_path)`, shared with the
+    /// menu signal feed. Taken out when the command is handled.
+    pending_layouts: PendingLayouts,
     /// Icon names already resolved to a data URL, because resolving one walks
     /// the icon theme directories and an item that says its icon changed
     /// usually means its *status* changed and the icon with it — between two
@@ -1761,7 +2026,7 @@ impl Worker {
         connection: crate::dbus::sync::Connection,
         events: smithay::reexports::calloop::channel::Sender<Message>,
         registry: std::sync::Arc<std::sync::Mutex<Vec<RegisteredItem>>>,
-        pending: PendingItems,
+        pending: PendingSets,
         session_compositor: bool,
         enabled_gate: EnabledGate,
     ) -> Self {
@@ -1774,7 +2039,9 @@ impl Worker {
             events,
             entries: Vec::new(),
             registry,
-            pending,
+            pending: pending.items,
+            pending_registers: pending.registers,
+            pending_layouts: pending.layouts,
             icons: HashMap::new(),
             icon_bytes: 0,
             names: HashMap::new(),
@@ -1832,12 +2099,27 @@ impl Worker {
                 // out even while the tray is off, or the first signal after it
                 // is enabled would be the last one ever queued.
                 Command::ItemChanged { key, force } => self.item_changed(&key, force),
+                // These two also have to clear their pending bits while the
+                // tray is off: a command queued before it was disabled must
+                // not leave a key that forever suppresses later ones. The work
+                // itself stays gated on `enabled`.
+                Command::Register { key } => {
+                    let _ = take_pending_register(&self.pending_registers, &key);
+                    if self.enabled {
+                        self.register(key);
+                    }
+                }
+                Command::LayoutUpdated { sender, menu_path } => {
+                    let _ = take_layout_update(&self.pending_layouts, &sender, &menu_path);
+                    if self.enabled {
+                        self.refresh_open_menu(&sender, &menu_path);
+                    }
+                }
                 // Everything below is a no-op while the tray is off. A
                 // registration cannot arrive then — the name is not held — but
                 // a signal from an item registered before it was turned off
                 // can.
                 _ if !self.enabled => {}
-                Command::Register { key } => self.register(key),
                 Command::NameLost(name) => self.drop_owner(&name),
                 Command::SignalFeedLost { feed } => self.feed_lost(feed),
                 Command::Activate { id, button, x, y } => {
@@ -1884,9 +2166,6 @@ impl Worker {
                     self.forget_menu(&id);
                 }
                 Command::MenuKey { id, key, item } => self.menu_key(&id, &key, item),
-                Command::LayoutUpdated { sender, menu_path } => {
-                    self.refresh_open_menu(&sender, &menu_path)
-                }
                 Command::MenuClosed { id } => {
                     // Closing is reported against the root, because that is
                     // what was opened, and every submenu still open is closed
@@ -4193,6 +4472,132 @@ mod tests {
         ));
     }
 
+    /// A burst of `LayoutUpdated` signals for one menu is one command, and
+    /// distinct `(sender, menu_path)` pairs keep their own slots; the worker
+    /// takes the pair out when it handles it, and the set is capped so even
+    /// an unfiltered peer cannot grow the queue without bound.
+    #[test]
+    fn layout_updates_are_coalesced_by_sender_and_menu_path() {
+        let pending: PendingLayouts = std::sync::Arc::default();
+        let (commands, inbox) = mpsc::channel();
+        queue_layout_update(
+            &pending,
+            &commands,
+            ":1.7".to_owned(),
+            "/MenuBar".to_owned(),
+        );
+        queue_layout_update(
+            &pending,
+            &commands,
+            ":1.7".to_owned(),
+            "/MenuBar".to_owned(),
+        );
+        queue_layout_update(
+            &pending,
+            &commands,
+            ":1.8".to_owned(),
+            "/MenuBar".to_owned(),
+        );
+        queue_layout_update(&pending, &commands, ":1.7".to_owned(), "/Other".to_owned());
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::LayoutUpdated { sender, menu_path })
+                if sender == ":1.7" && menu_path == "/MenuBar"
+        ));
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::LayoutUpdated { sender, menu_path })
+                if sender == ":1.8" && menu_path == "/MenuBar"
+        ));
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::LayoutUpdated { sender, menu_path })
+                if sender == ":1.7" && menu_path == "/Other"
+        ));
+        assert!(inbox.try_recv().is_err(), "the repeat was coalesced");
+
+        assert!(take_layout_update(&pending, ":1.7", "/MenuBar"));
+        assert!(!take_layout_update(&pending, ":1.7", "/MenuBar"));
+        queue_layout_update(
+            &pending,
+            &commands,
+            ":1.7".to_owned(),
+            "/MenuBar".to_owned(),
+        );
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::LayoutUpdated { .. })),
+            "once handled, the next change queues again"
+        );
+
+        // Past the ceiling a fresh pair is dropped rather than growing the set
+        // without bound; taking a pending pair frees a slot for a later one.
+        let pending: PendingLayouts = std::sync::Arc::default();
+        let (commands, inbox) = mpsc::channel();
+        for n in 0..MAX_PENDING_LAYOUTS {
+            queue_layout_update(&pending, &commands, format!(":1.{n}"), "/Menu".to_owned());
+        }
+        assert_eq!(
+            pending.lock().expect("the pending layouts").len(),
+            MAX_PENDING_LAYOUTS
+        );
+        queue_layout_update(&pending, &commands, ":1.999".to_owned(), "/Menu".to_owned());
+        assert_eq!(
+            inbox.try_iter().count(),
+            MAX_PENDING_LAYOUTS,
+            "the set and queue are both capped"
+        );
+        assert!(take_layout_update(&pending, ":1.0", "/Menu"));
+        queue_layout_update(&pending, &commands, ":1.999".to_owned(), "/Menu".to_owned());
+        assert_eq!(
+            pending.lock().expect("the pending layouts").len(),
+            MAX_PENDING_LAYOUTS,
+            "a drained slot admits the next pair"
+        );
+    }
+
+    /// Repeat registrations for one key coalesce while a `Register` is
+    /// waiting; a first admission is never coalesced away, and once the worker
+    /// takes the key out the next repeat queues again.
+    #[test]
+    fn repeat_registrations_are_coalesced_per_key() {
+        let pending: PendingRegisters = std::sync::Arc::default();
+        let (commands, inbox) = mpsc::channel();
+        let key = ItemKey::new("org.kde.StatusNotifierItem-1", DEFAULT_PATH);
+        queue_register(&pending, &commands, key.clone(), false);
+        queue_register(&pending, &commands, key.clone(), true);
+        queue_register(&pending, &commands, key.clone(), true);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::Register { key: got }) if got == key
+        ));
+        assert!(
+            inbox.try_recv().is_err(),
+            "repeats coalesced into the first Register"
+        );
+
+        // The worker handles the command: the slot frees.
+        assert!(take_pending_register(&pending, &key));
+        assert!(!take_pending_register(&pending, &key));
+
+        // A repeat now queues again, and the next repeat coalesces behind it.
+        queue_register(&pending, &commands, key.clone(), true);
+        queue_register(&pending, &commands, key.clone(), true);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::Register { key: got }) if got == key
+        ));
+        assert!(inbox.try_recv().is_err());
+
+        // A first admission is queued even while the key is pending: it must
+        // not be lost behind a command a NameLost may have overtaken.
+        queue_register(&pending, &commands, key.clone(), false);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::Register { key: got }) if got == key
+        ));
+        assert!(inbox.try_recv().is_err());
+    }
+
     /// The coalescing timer's seam, without a worker: a throttled change
     /// deferred into its slot joins a burst silently, a registration
     /// behind it wakes the worker at once, and the flush takes exactly
@@ -4293,6 +4698,46 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "and the refusal comes at the deadline, not at the call's leisure"
         );
+    }
+
+    /// A fast reply cancels its entry on the shared deadline wheel, so it
+    /// leaves no sleeping thread behind. Pending once forces `bounded_await`
+    /// to arm a deadline, as a real bus wait would, before it answers.
+    #[test]
+    fn a_fast_reply_clears_its_deadline_entry() {
+        struct PendingOnce(bool);
+        impl std::future::Future for PendingOnce {
+            type Output = u32;
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<u32> {
+                if self.0 {
+                    std::task::Poll::Ready(42)
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        let answered = crate::dbus::sync::block_on(bounded_await(
+            // Long enough that a leaked entry is unmistakable against the
+            // other tests' short deadlines.
+            std::time::Duration::from_secs(30),
+            PendingOnce(false),
+        ));
+        assert_eq!(answered, Some(42));
+
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let timer = deadline_timer().expect("the shared timer starts for tests");
+        let long_lived = crate::dbus_util::lock_unpoisoned(&timer.wheel)
+            .entries
+            .keys()
+            .filter(|(at, _)| *at > far)
+            .count();
+        assert_eq!(long_lived, 0, "the settled await left no deadline behind");
     }
 
     /// A signal inside [`MIN_REFRESH_INTERVAL`] of the last refresh is
@@ -5166,7 +5611,7 @@ mod tests {
             connection,
             events,
             Arc::default(),
-            Arc::default(),
+            PendingSets::default(),
             false,
             Arc::default(),
         );
@@ -5369,7 +5814,7 @@ mod tests {
                     bus.connection(),
                     events,
                     registry.clone(),
-                    PendingItems::default(),
+                    PendingSets::default(),
                     // A bus of one's own is one where this instance is the
                     // desktop, and the names are this test's to hold.
                     true,
@@ -5750,12 +6195,14 @@ mod tests {
         let (commands, inbox) = mpsc::channel();
         let items = Arc::new(std::sync::Mutex::new(Vec::new()));
         let gate: EnabledGate = Arc::default();
+        let registers: PendingRegisters = Arc::default();
         let serving = crate::dbus::sync::connection::Builder::address(bus.address.as_str())
             .serve_at(
                 WATCHER_PATH,
                 Watcher {
                     commands,
                     items: items.clone(),
+                    registers: registers.clone(),
                     enabled: gate.clone(),
                 },
             )
@@ -5801,16 +6248,26 @@ mod tests {
 
         // A repeat is Known — and still queues the full fetch, so an item
         // whose first fetch was dropped gets its entry rather than a
-        // refresh of nothing.
+        // refresh of nothing. While that first `Register` is still waiting
+        // for the worker, the repeat coalesces rather than queueing a second
+        // full fetch.
         register().expect("a re-registration");
         assert!(
-            matches!(inbox.try_recv(), Ok(Command::Register { key: got }) if got == key),
-            "a known re-registration queues the full Register fetch"
+            inbox.try_recv().is_err(),
+            "a repeat behind a waiting Register coalesces"
         );
         assert_eq!(
             items.lock().expect("the registry").len(),
             1,
             "still one registry row"
+        );
+        // Once the worker has taken the queued `Register`, another repeat
+        // queues again: the item still gets its full fetch.
+        assert!(take_pending_register(&registers, &key));
+        register().expect("a re-registration after the queue drained");
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Register { key: got }) if got == key),
+            "a known re-registration queues the full Register fetch"
         );
 
         // …and that fetch makes the item appear.
