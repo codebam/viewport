@@ -283,39 +283,42 @@ check('loading the file is additive: no globals leak beyond registerWallpaper',
   env.leakedGlobals.length === 0);
 
 /* The change that introduced the extension must itself be additive: only new
- * files added, no unrelated tracked file modified or deleted. Look at the
- * introducing commit rather than the branch tip, so normal later edits on a
- * branch do not turn this check red. */
-function gitOut(args) {
-  try {
-    return execFileSync('git', args, {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch (_) {
-    return null;
+ * files added, no unrelated tracked file modified or deleted. Opt-in via
+ * OLED_SNAKE_CHECK_DIFF=1 because CI checks out with fetch-depth: 1, where
+ * git log --diff-filter=A resolves to HEAD (a merge/later commit) rather than
+ * the introducing commit. */
+if (process.env.OLED_SNAKE_CHECK_DIFF === '1') {
+  function gitOut(args) {
+    try {
+      return execFileSync('git', args, {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch (_) {
+      return null;
+    }
   }
-}
-const introCommit = (gitOut(['log', '--diff-filter=A', '--format=%H', '--', extensionRel]) || '')
-  .split('\n')[0];
-let introEntries = null;
-if (introCommit) {
-  const status = gitOut(['diff-tree', '--no-commit-id', '--name-status', '-r', introCommit]);
-  if (status !== null) {
-    introEntries = status.split('\n').filter(Boolean).map((line) => {
-      const [code, ...rest] = line.split('\t');
-      return { code, file: rest.join('\t') };
-    });
+  const introCommit = (gitOut(['log', '--diff-filter=A', '--format=%H', '--', extensionRel]) || '')
+    .split('\n')[0];
+  let introEntries = null;
+  if (introCommit) {
+    const status = gitOut(['diff-tree', '--no-commit-id', '--name-status', '-r', introCommit]);
+    if (status !== null) {
+      introEntries = status.split('\n').filter(Boolean).map((line) => {
+        const [code, ...rest] = line.split('\t');
+        return { code, file: rest.join('\t') };
+      });
+    }
   }
+  const introFiles = (introEntries ?? []).map((entry) => entry.file);
+  const isShallow = gitOut(['rev-parse', '--is-shallow-repository']) === 'true';
+  check('the introducing change is additive-only: no unrelated tracked file modified',
+    !!introCommit && !!introEntries
+      && introEntries.every((entry) => entry.code === 'A')
+      && introFiles.includes(extensionRel) && introFiles.includes(testRel)
+      && (isShallow || introEntries.length === 2));
 }
-const introFiles = (introEntries ?? []).map((entry) => entry.file);
-const isShallow = gitOut(['rev-parse', '--is-shallow-repository']) === 'true';
-check('the introducing change is additive-only: no unrelated tracked file modified',
-  !!introCommit && !!introEntries
-    && introEntries.every((entry) => entry.code === 'A')
-    && introFiles.includes(extensionRel) && introFiles.includes(testRel)
-    && (isShallow || introEntries.length === 2));
 
 const header = source.slice(0, source.indexOf('*/') + 2);
 const panelSource = fs.readFileSync(path.join(repoRoot, 'data', 'shell', 'panel.js'), 'utf8');
