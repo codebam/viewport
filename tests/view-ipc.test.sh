@@ -698,12 +698,18 @@ if [ -n "$UVID" ]; then
 	echo "ok: unmap-remap test window mapped as view $UVID"
 	msg -t view.layout --id "$UVID" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1
 	msg -t view.focus --id "$UVID" >/dev/null 2>&1
+	# Let paint-client read and ack the configures queued by view.layout and
+	# view.focus before SIGUSR2 marks it unmapped (paint-client exits on any
+	# configure that arrives after unmapped is set, since it polls every 50ms).
+	wait_for_both "$SUB_OUT" '"type":"view.focused"' "\"id\":$UVID" 50 || true
+	sleep 0.5
 	kill -USR2 "$UNMAP_PID"
 	if wait_for "$WORK/unmap-paint.log" '^unmapped$' 50 &&
 		wait_for_both "$SUB_OUT" '"type":"view.removed"' "\"id\":$UVID" 50; then
 		echo "ok: null-buffer commit unmapped view $UVID and emitted view.removed"
 	else
 		echo "FAIL: null-buffer commit did not unmap view $UVID" >&2
+		cat "$WORK/unmap-paint.log" >&2 || true
 		failures=$((failures + 1))
 	fi
 	check "unmapped view is omitted from view.query" "" "$(view_id_for "viewport-unmap-test")"
@@ -711,31 +717,38 @@ if [ -n "$UVID" ]; then
 	msg -t view.layout --id "$UVID" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1
 	msg -t view.focus --id "$UVID" >/dev/null 2>&1
 	check "stale layout/focus does not resurrect unmapped view" "" "$(view_id_for "viewport-unmap-test")"
-	kill -USR2 "$UNMAP_PID"
-	UVID_REMAP=
-	for _ in $(seq 1 100); do
-		UVID_REMAP=$(view_id_for "viewport-unmap-test")
-		[ -n "$UVID_REMAP" ] && break
-		kill -0 "$UNMAP_PID" 2>/dev/null || break
-		sleep 0.1
-	done
-	if [ -n "$UVID_REMAP" ]; then
-		echo "ok: re-committing a buffer re-announced view $UVID_REMAP"
-		if msg -t view.layout --id "$UVID_REMAP" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1 &&
-			msg -t view.focus --id "$UVID_REMAP" >/dev/null 2>&1; then
-			echo "ok: re-mapped view accepted view.layout and view.focus"
-		else
-			echo "FAIL: re-mapped view rejected layout or focus" >&2
-			failures=$((failures + 1))
-		fi
-		msg -t view.close --id "$UVID_REMAP" >/dev/null 2>&1
-		for _ in $(seq 1 50); do
+	if ! kill -0 "$UNMAP_PID" 2>/dev/null; then
+		echo "FAIL: unmap-remap test client exited before remap signal" >&2
+		cat "$WORK/unmap-paint.log" >&2 || true
+		failures=$((failures + 1))
+	else
+		kill -USR2 "$UNMAP_PID"
+		UVID_REMAP=
+		for _ in $(seq 1 100); do
+			UVID_REMAP=$(view_id_for "viewport-unmap-test")
+			[ -n "$UVID_REMAP" ] && break
 			kill -0 "$UNMAP_PID" 2>/dev/null || break
 			sleep 0.1
 		done
-	else
-		echo "FAIL: re-committing a buffer never re-announced the view" >&2
-		failures=$((failures + 1))
+		if [ -n "$UVID_REMAP" ]; then
+			echo "ok: re-committing a buffer re-announced view $UVID_REMAP"
+			if msg -t view.layout --id "$UVID_REMAP" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1 &&
+				msg -t view.focus --id "$UVID_REMAP" >/dev/null 2>&1; then
+				echo "ok: re-mapped view accepted view.layout and view.focus"
+			else
+				echo "FAIL: re-mapped view rejected layout or focus" >&2
+				failures=$((failures + 1))
+			fi
+			msg -t view.close --id "$UVID_REMAP" >/dev/null 2>&1
+			for _ in $(seq 1 50); do
+				kill -0 "$UNMAP_PID" 2>/dev/null || break
+				sleep 0.1
+			done
+		else
+			echo "FAIL: re-committing a buffer never re-announced the view" >&2
+			cat "$WORK/unmap-paint.log" >&2 || true
+			failures=$((failures + 1))
+		fi
 	fi
 else
 	echo "FAIL: unmap-remap test window never mapped" >&2

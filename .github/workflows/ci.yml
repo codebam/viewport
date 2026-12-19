@@ -209,6 +209,11 @@ jobs:
           # under this flag rather than reporting a fallback layout's
           # answers as the rule's.
           VIEWPORT_RULE_TEST_SKIP_SHELL: '1'
+          # Keep the other headless integration suites from auto-spawning
+          # the sibling target/debug/viewport-shell-gtk and hitting the
+          # same bwrap SIGABRT restart loop. shell-stop.test.sh overrides
+          # VIEWPORT_SHELL_BIN with its own stub.
+          VIEWPORT_SHELL_BIN: /nonexistent
         run: |
           nix develop .#rust --command bash -euo pipefail -c '
             cargo build --bin viewport --bin viewport-shell-gtk
