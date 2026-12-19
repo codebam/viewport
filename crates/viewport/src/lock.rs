@@ -360,6 +360,63 @@ struct Library {
 // leaves the thread that made it.
 unsafe impl Send for Library {}
 
+/// Turn a `dlerror()` return value into an owned message without
+/// dereferencing a null pointer.
+///
+/// # Safety
+///
+/// `err` must be either null or a valid NUL-terminated C string.
+unsafe fn dlerror_string(err: *const c_char) -> String {
+    if err.is_null() {
+        "unknown error".to_owned()
+    } else {
+        // SAFETY: checked non-null above; caller guarantees NUL termination.
+        unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Overwrite a NUL-terminated C string's bytes with zeros without letting the
+/// compiler elide the wipe before `free`.
+///
+/// # Safety
+///
+/// `ptr` must be a valid, writable, NUL-terminated C string.
+unsafe fn zero_cstr(ptr: *mut c_char) {
+    // SAFETY: caller guarantees `ptr` is a valid writable NUL-terminated string.
+    unsafe {
+        let len = libc::strlen(ptr);
+        for i in 0..len {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Zero and free previously populated response strings (`0..filled`) and the
+/// outer `calloc`'d response array.
+///
+/// # Safety
+///
+/// `array` must have been allocated with `calloc` for at least `filled`
+/// `PamResponse` slots, and every non-null `resp` in `0..filled` must be a
+/// `malloc`/`strdup` allocation holding a NUL-terminated C string.
+unsafe fn free_responses(array: *mut PamResponse, filled: isize) {
+    // SAFETY: caller guarantees `array` and each non-null `resp` satisfy the
+    // ownership contract above.
+    unsafe {
+        for prev in 0..filled {
+            let resp = (*array.offset(prev)).resp;
+            if !resp.is_null() {
+                zero_cstr(resp);
+                libc::free(resp.cast());
+            }
+        }
+        libc::free(array.cast());
+    }
+}
+
 impl Library {
     fn open() -> Result<Self, String> {
         // SAFETY: a plain dlopen/dlsym of a library by soname. Every symbol is
@@ -375,9 +432,7 @@ impl Library {
                 libc::RTLD_NOW | libc::RTLD_GLOBAL,
             );
             if handle.is_null() {
-                let reason = CStr::from_ptr(libc::dlerror())
-                    .to_string_lossy()
-                    .into_owned();
+                let reason = dlerror_string(libc::dlerror());
                 return Err(format!(
                     "libpam.so.0 could not be loaded, so no password can be checked: {reason}"
                 ));
@@ -459,7 +514,7 @@ unsafe extern "C" fn converse(
                     PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
                         let copy = libc::strdup(password.as_ptr());
                         if copy.is_null() {
-                            libc::free(array.cast());
+                            free_responses(array, at);
                             return PAM_BUF_ERR;
                         }
                         (*slot).resp = copy;
@@ -717,5 +772,36 @@ mod tests {
             },
             PAM_CONV_ERR
         );
+    }
+
+    #[test]
+    fn dlerror_string_handles_null_and_messages() {
+        // SAFETY: null is explicitly handled; the C literal is NUL-terminated.
+        unsafe {
+            assert_eq!(dlerror_string(std::ptr::null()), "unknown error");
+            assert_eq!(dlerror_string(c"libpam missing".as_ptr()), "libpam missing");
+        }
+    }
+
+    #[test]
+    fn zero_cstr_and_free_responses_wipe_prior_buffers() {
+        // SAFETY: every allocation comes from libc calloc/strdup and is freed
+        // once, matching `converse`'s cleanup contract.
+        unsafe {
+            let secret = libc::strdup(c"hunter2".as_ptr());
+            assert!(!secret.is_null());
+            zero_cstr(secret);
+            assert_eq!(std::slice::from_raw_parts(secret.cast::<u8>(), 7), [0; 7]);
+            libc::free(secret.cast());
+
+            let array = libc::calloc(3, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
+            assert!(!array.is_null());
+            (*array.offset(0)).resp = libc::strdup(c"first".as_ptr());
+            (*array.offset(1)).resp = std::ptr::null_mut();
+            (*array.offset(2)).resp = libc::strdup(c"third".as_ptr());
+            assert!(!(*array.offset(0)).resp.is_null());
+            assert!(!(*array.offset(2)).resp.is_null());
+            free_responses(array, 3);
+        }
     }
 }

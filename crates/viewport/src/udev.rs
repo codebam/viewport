@@ -432,6 +432,10 @@ pub struct Udev {
     /// newest: a client that commits twice before either is drawn has waited
     /// since the first.
     pub first_commit_at: Option<std::time::Instant>,
+    /// The `zwp_linux_dmabuf_v1` global registered by the DRM backend, kept so
+    /// its default feedback can be updated in place if the primary GPU falls
+    /// back from Vulkan to OpenGL ES.
+    pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
     /// Buffers already reported as unreadable by some card, so a client
     /// painting at the refresh rate says it once. See
     /// [`crate::multigpu::Reported`].
@@ -742,22 +746,9 @@ pub fn init(
     let (manager, mut renderer, gbm, drm_notifier, seat_fd) =
         open_device(&mut session, &card, &render)?;
 
-    // `ext-background-effect-v1` is offered only where the renderer can draw
-    // the blur behind a surface. Vulkan has a blur pipeline built in; GLES has
-    // to compile and blit, which is what its own advertisement checks. The DRM
-    // backend asked neither before this, so the global existed on nested and
-    // headless sessions and nowhere a client could see it on real hardware.
-    match &mut renderer {
-        Gpu::Vulkan(_) => state.advertise_background_effects_vulkan(),
-        Gpu::Gles(gles) => {
-            if let Err(e) = state.advertise_background_effects(gles) {
-                tracing::warn!("{e:#}");
-            }
-        }
-        // Only ever here while a frame has the real renderer on the stack, and
-        // this runs before any frame exists.
-        Gpu::Placeholder => {}
-    }
+    // `ext-background-effect-v1` is deferred until after the initial connector
+    // scan below so a Vulkan→GLES fallback does not leave the global advertised
+    // against a discarded Vulkan renderer.
 
     // Input.
     let mut libinput = smithay::reexports::input::Libinput::new_with_udev::<
@@ -924,6 +915,7 @@ pub fn init(
         last_vblank_by_output: HashMap::new(),
         committed_since_flip: false,
         first_commit_at: None,
+        dmabuf_global: None,
         cross_gpu_reported: Default::default(),
         cross_gpu_copies: Default::default(),
         pending_adds: Vec::new(),
@@ -1070,8 +1062,13 @@ pub fn init(
         }
     }
 
-    // Now that there is a renderer, clients can be told which formats they may
-    // allocate — and on which GPU.
+    // Bring up outputs before advertising dmabuf formats, capture formats, or
+    // `ext-background-effect-v1`: `scan_device` may fall back from Vulkan to
+    // OpenGL ES if every connector fails to initialise on Vulkan.
+    state.on_connectors_changed();
+
+    // Now that each GPU's final renderer is known, clients can be told which
+    // formats they may allocate — and on which GPU.
     //
     // The default tranche names one device, because that is all the protocol's
     // default is: a client with no surface yet has nowhere to be shown, so
@@ -1083,43 +1080,8 @@ pub fn init(
     // opened; under `"portable"` only what every card can import, for the desk
     // where they do not and for the client that ignores the per-surface
     // feedback that would otherwise have told it to reallocate.
-    {
-        let policy = cross_gpu_policy();
-        let per_device: Vec<Vec<smithay::backend::allocator::Format>> = state
-            .udev
-            .as_ref()
-            .map(|udev| {
-                udev.devices
-                    .iter()
-                    .filter(|device| device.online)
-                    .map(|device| device.renderer.dmabuf_formats().iter().copied().collect())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let formats = crate::multigpu::default_formats(policy, &per_device);
-        // Only when it changed anything, and only when there was a choice: on
-        // a single-GPU machine the intersection is the primary's own list and
-        // saying so would be noise in every log on the only path anyone runs.
-        if per_device.len() > 1 {
-            let primary = per_device.first().map(Vec::len).unwrap_or(0);
-            tracing::info!(
-                "cross_gpu={policy:?}: advertising {} of the primary's {primary} \
-                 format/modifier pairs across {} cards",
-                formats.len(),
-                per_device.len(),
-            );
-            if policy == crate::multigpu::CrossGpu::Portable && formats.len() == primary {
-                tracing::warn!(
-                    "cross_gpu=\"portable\" narrowed nothing — either the cards share \
-                     everything, or one of them imports nothing and the intersection was \
-                     empty and fell back. Check the per-card format counts above this line."
-                );
-            }
-        }
-        state.advertise_dmabuf(Some(render.dev_id()), formats);
-    }
-
-    state.on_connectors_changed();
+    state.sync_primary_background_effects();
+    state.update_udev_dmabuf_feedback();
 
     // Now that the outputs exist, the config file can say what they should be.
     // The restore is what notes down where they started, so a later unplug has
@@ -1134,30 +1096,7 @@ pub fn init(
     // What a capture client may allocate on: the render node, not the card.
     // Allocation happens there, and it is the node a client may open without
     // being the session's master.
-    {
-        // Colour only. A capture buffer is copied *into*, and the importable
-        // set now carries the YUV formats a video decoder produces — which can
-        // be sampled and not written. Offering one would let a client allocate
-        // a buffer every capture then fails against.
-        let formats: Vec<_> = state
-            .udev
-            .as_ref()
-            .map(|udev| {
-                udev.primary()
-                    .renderer
-                    .dmabuf_formats()
-                    .iter()
-                    .copied()
-                    .filter(|format| !viewport_vulkan::format::is_yuv(format.code))
-                    .collect()
-            })
-            .unwrap_or_default();
-        state.capture_gpu = render
-            .node_with_type(NodeType::Render)
-            .and_then(|node| node.ok())
-            .or(Some(render))
-            .map(|node| (node, formats));
-    }
+    state.update_capture_gpu();
 
     // Explicit synchronisation, if this GPU can do it.
     //
@@ -1341,6 +1280,130 @@ impl ViewportState {
         for index in 0..count {
             self.scan_device(index);
         }
+    }
+
+    /// Publish or withdraw `ext-background-effect-v1` to match device 0's
+    /// current renderer.
+    ///
+    /// Vulkan has a blur pipeline built in; GLES has to compile the shader and
+    /// support framebuffer blits. If a Vulkan→GLES fallback runs after the
+    /// global was already published and the GLES renderer cannot blur, the
+    /// global is removed rather than left falsely advertised.
+    fn sync_primary_background_effects(&mut self) {
+        let Some(mut udev) = self.udev.take() else {
+            return;
+        };
+        if let Some(primary) = udev.devices.first_mut() {
+            match &mut primary.renderer {
+                Gpu::Vulkan(_) => self.advertise_background_effects_vulkan(),
+                Gpu::Gles(gles) => {
+                    if let Err(e) = self.advertise_background_effects(gles) {
+                        tracing::warn!("{e:#}");
+                        if let Some(bg) = self.background_effect_state.take() {
+                            self.display_handle.remove_global::<Self>(bg.global());
+                        }
+                    }
+                }
+                Gpu::Placeholder => {}
+            }
+        }
+        self.udev = Some(udev);
+    }
+
+    /// Publish the DRM backend's `zwp_linux_dmabuf_v1` global, or update its
+    /// default feedback in place if it was already created.
+    fn update_udev_dmabuf_feedback(&mut self) {
+        let policy = cross_gpu_policy();
+        let Some((render, per_device)) = self.udev.as_ref().and_then(|udev| {
+            let render = udev.devices.first()?.render_node;
+            let per_device: Vec<Vec<smithay::backend::allocator::Format>> = udev
+                .devices
+                .iter()
+                .filter(|device| device.online)
+                .map(|device| device.renderer.dmabuf_formats().iter().copied().collect())
+                .collect();
+            Some((render, per_device))
+        }) else {
+            return;
+        };
+        let formats = crate::multigpu::default_formats(policy, &per_device);
+        // Only when it changed anything, and only when there was a choice: on
+        // a single-GPU machine the intersection is the primary's own list and
+        // saying so would be noise in every log on the only path anyone runs.
+        if per_device.len() > 1 {
+            let primary = per_device.first().map(Vec::len).unwrap_or(0);
+            tracing::info!(
+                "cross_gpu={policy:?}: advertising {} of the primary's {primary} \
+                 format/modifier pairs across {} cards",
+                formats.len(),
+                per_device.len(),
+            );
+            if policy == crate::multigpu::CrossGpu::Portable && formats.len() == primary {
+                tracing::warn!(
+                    "cross_gpu=\"portable\" narrowed nothing — either the cards share \
+                     everything, or one of them imports nothing and the intersection was \
+                     empty and fell back. Check the per-card format counts above this line."
+                );
+            }
+        }
+        if formats.is_empty() {
+            tracing::warn!("the renderer imports no dmabuf format; not advertising linux-dmabuf");
+            return;
+        }
+        let count = formats.len();
+        let Some(table) = crate::handlers::dmabuf::Table::for_device(render.dev_id(), &formats)
+        else {
+            return;
+        };
+        let feedback = match table.build() {
+            Ok(feedback) => feedback,
+            Err(e) => {
+                tracing::error!("could not build dmabuf feedback: {e}");
+                return;
+            }
+        };
+        let existing = self.udev.as_ref().and_then(|udev| udev.dmabuf_global);
+        if let Some(global) = existing {
+            self.dmabuf_state.set_default_feedback(&global, &feedback);
+            tracing::info!(
+                "linux-dmabuf: updated default feedback to {count} format/modifier pair(s)"
+            );
+        } else {
+            let global = self
+                .dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+            if let Some(udev) = self.udev.as_mut() {
+                udev.dmabuf_global = Some(global);
+            }
+            tracing::info!("linux-dmabuf: {count} format/modifier pair(s)");
+        }
+    }
+
+    /// Refresh the render node and colour-only format list capture clients may
+    /// allocate against.
+    fn update_capture_gpu(&mut self) {
+        // Colour only. A capture buffer is copied *into*, and the importable
+        // set now carries the YUV formats a video decoder produces — which can
+        // be sampled and not written. Offering one would let a client allocate
+        // a buffer every capture then fails against.
+        let Some((render, formats)) = self.udev.as_ref().map(|udev| {
+            let primary = udev.primary();
+            let formats: Vec<_> = primary
+                .renderer
+                .dmabuf_formats()
+                .iter()
+                .copied()
+                .filter(|format| !viewport_vulkan::format::is_yuv(format.code))
+                .collect();
+            (primary.render_node, formats)
+        }) else {
+            return;
+        };
+        self.capture_gpu = render
+            .node_with_type(NodeType::Render)
+            .and_then(|node| node.ok())
+            .or(Some(render))
+            .map(|node| (node, formats));
     }
 
     /// One GPU's connectors.
@@ -1858,7 +1921,12 @@ impl ViewportState {
                         "no output could be initialised with Vulkan on gpu {index}; \
                          drawing with OpenGL instead"
                     );
-                    udev.devices[index].renderer = Gpu::Gles(Box::new(gles));
+                    let render_node = udev.devices[index].render_node;
+                    let mut renderer = Gpu::Gles(Box::new(gles));
+                    let feedback = device_feedback(&render_node, &mut renderer);
+                    udev.devices[index].renderer = renderer;
+                    udev.devices[index].feedback = feedback;
+                    let dmabuf_published = udev.dmabuf_global.is_some();
                     // The outputs that went away are finished here, before
                     // the restart: the recursive pass recomputes `gone` from
                     // a surface map this one has already emptied, so an
@@ -1866,6 +1934,21 @@ impl ViewportState {
                     // out of the space at all — a phantom monitor with a
                     // live `wl_output` global for the rest of the session.
                     self.finish_unplugged(std::mem::take(&mut gone));
+                    if index == 0 {
+                        // On a later hotplug fallback these globals already
+                        // exist, so refresh them in place. On initial startup
+                        // `init` publishes them right after
+                        // `on_connectors_changed()`.
+                        if dmabuf_published {
+                            self.update_udev_dmabuf_feedback();
+                        }
+                        if self.capture_gpu.is_some() {
+                            self.update_capture_gpu();
+                        }
+                        if self.background_effect_state.is_some() {
+                            self.sync_primary_background_effects();
+                        }
+                    }
                     // Once: the renderer is OpenGL now, so this cannot arrive
                     // back here and swap again.
                     self.scan_device(index);
@@ -2515,10 +2598,11 @@ impl ViewportState {
         // and it would otherwise clone an `Output` and look the surface up a
         // second time only to throw both away.
         let skip = self.udev.as_ref().and_then(|udev| {
+            let inactive = !udev.active;
             let blanked = udev.blanked;
             udev.surface(id).map(|surface| {
                 (
-                    blanked || !surface.powered || !surface.enabled,
+                    inactive || blanked || !surface.powered || !surface.enabled,
                     surface.pending,
                 )
             })
@@ -3817,6 +3901,66 @@ mod tests {
         assert!(
             rest[..end].contains("self.preload_cursors()"),
             "a hotplug that maps an output directly must preload its cursor shapes"
+        );
+    }
+
+    #[test]
+    fn vulkan_to_gles_fallback_refreshes_feedback_and_globals() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let run_start = source.find("pub fn init(").expect("udev::init");
+        let scan_start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let run_body = &source[run_start..scan_start];
+        let connectors = run_body
+            .find("state.on_connectors_changed();")
+            .expect("on_connectors_changed in run");
+        let bg = run_body
+            .find("state.sync_primary_background_effects();")
+            .expect("sync_primary_background_effects in run");
+        let dmabuf = run_body
+            .find("state.update_udev_dmabuf_feedback();")
+            .expect("update_udev_dmabuf_feedback in run");
+        let capture = run_body
+            .find("state.update_capture_gpu();")
+            .expect("update_capture_gpu in run");
+        assert!(
+            connectors < bg && connectors < dmabuf && connectors < capture,
+            "globals must be published after the initial connector scan"
+        );
+
+        let end = source[scan_start..]
+            .find("fn finish_unplugged(")
+            .expect("end of scan_device");
+        let scan_body = &source[scan_start..scan_start + end];
+        assert!(
+            scan_body.contains("device_feedback(&render_node, &mut renderer)"),
+            "fallback must recompute device.feedback for the GLES renderer"
+        );
+        assert!(
+            scan_body.contains("self.update_udev_dmabuf_feedback();")
+                && scan_body.contains("self.update_capture_gpu();")
+                && scan_body.contains("self.sync_primary_background_effects();"),
+            "fallback on device 0 must refresh dmabuf, capture_gpu, and background effects"
+        );
+    }
+
+    #[test]
+    fn render_skips_early_when_session_is_inactive() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn render(&mut self, id: OutputId)")
+            .expect("render");
+        let end = start
+            + source[start..]
+                .find("let frame = self.frame_for(")
+                .expect("frame_for inside render");
+        let body = &source[start..end];
+        assert!(
+            body.contains("!udev.active"),
+            "render() must bail out early while the session is inactive"
         );
     }
 }
