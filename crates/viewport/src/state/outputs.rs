@@ -158,6 +158,14 @@ impl ViewportState {
         // frame: on the default `Off` desktop every window's whole surface
         // tree — popups and subsurfaces included — was locked and read
         // sixty times a second for a boolean that could not change the answer.
+        if self.output_vrr.is_empty() {
+            let configured = if self.adaptive_sync {
+                viewport_ipc::event::VrrMode::Always
+            } else {
+                viewport_ipc::event::VrrMode::Off
+            };
+            return crate::output_topology::vrr_effective(configured, false, false);
+        }
         let configured = self.configured_vrr(&target.name());
         if matches!(
             configured,
@@ -2498,6 +2506,41 @@ mod output_mode_tests {
              is set while the window is still drawn at its old size on its old \
              output, and stays set until an un-fullscreen configure is acked"
         );
+        let empty_at = body
+            .find("if self.output_vrr.is_empty()")
+            .expect("desired_vrr fast-paths empty output_vrr");
+        let name_at = body
+            .find("target.name()")
+            .expect("desired_vrr looks up target.name() when overrides exist");
+        assert!(
+            empty_at < name_at,
+            "desired_vrr must fast-path empty output_vrr before allocating target.name()"
+        );
+    }
+
+    #[test]
+    fn desired_vrr_fast_path_respects_adaptive_sync_and_overrides() {
+        use crate::ViewportState;
+        use viewport_ipc::event::VrrMode;
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<ViewportState>::try_new().expect("event loop");
+        let display =
+            smithay::reexports::wayland_server::Display::<ViewportState>::new().expect("display");
+        let mut state = ViewportState::new(&mut event_loop, display, None, false).expect("state");
+        crate::headless::ensure_subsystem(&mut state).expect("headless subsystem");
+        let name = crate::headless::add(&mut state).expect("an output");
+        let output = state.any_output_by_name(&name).expect("output handle");
+
+        assert!(state.output_vrr.is_empty());
+        state.adaptive_sync = false;
+        assert!(!state.desired_vrr(&output));
+        state.adaptive_sync = true;
+        assert!(state.desired_vrr(&output));
+
+        // Explicit per-output override still wins over adaptive_sync.
+        state.output_vrr.insert(name, VrrMode::Off);
+        assert!(!state.desired_vrr(&output));
     }
 
     /// A profile whose bytes did not change is not re-applied: no re-parse,

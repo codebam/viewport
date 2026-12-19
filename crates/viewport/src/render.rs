@@ -453,7 +453,7 @@ pub struct Frame {
     /// Per-popup fade-in alpha (fadePopups), by popup surface `ObjectId` — not
     /// `protocol_id()`, which every client numbers from 1. A popup not listed
     /// is fully drawn. See `crate::fade`.
-    pub popup_alphas: std::collections::HashMap<ObjectId, f32>,
+    pub popup_alphas: std::sync::Arc<std::collections::HashMap<ObjectId, f32>>,
     pub layers_below: Vec<LayerFrame>,
     /// The page that runs the desktop. Windows are holes in it, and
     /// `overlay` is cropped out of it.
@@ -709,6 +709,15 @@ where
 
     push_cursor(&mut elements, frame, renderer, scale, effects);
 
+    // Import the shell's DMA-BUF once for the unlocked pass and clone the
+    // texture handle across overlay rects, border sides, corners, and the base
+    // shell element instead of re-entering `renderer.import_dmabuf`.
+    let shell_texture = frame
+        .shell
+        .as_ref()
+        .and_then(|shell| import_shell_texture(renderer, shell));
+    let mut surface_buf: Vec<SurfaceElement<R>> = Vec::new();
+
     for layer in &frame.layers_above {
         push_layer(
             &mut elements,
@@ -727,15 +736,13 @@ where
     // again and cropped to the part that has to be in front. A chooser asking
     // which window to share cannot be behind the windows it is asking about,
     // and the shell has no way to be in front on its own.
-    if let Some(shell) = frame.shell.as_ref() {
+    if let (Some(shell), Some(texture)) = (frame.shell.as_ref(), shell_texture.as_ref()) {
         // Asked once for the whole list rather than per rectangle: the answer
         // cannot change between them, and on the render path the call is a
         // user-data lookup.
         let effects_available = renderer.background_effects_available();
         for (id, crop, blur) in &frame.overlay {
-            let Some(element) = shell_element(renderer, shell, id.clone()) else {
-                break;
-            };
+            let element = shell_element_from_texture(renderer, shell, texture.clone(), id.clone());
             // Cropped away to nothing is a notification on another monitor,
             // not a fault.
             if let Some(cropped) = CropRenderElement::from_element(element, scale, *crop) {
@@ -854,7 +861,8 @@ where
                     .get(&popup.wl_surface().id())
                     .copied()
                     .unwrap_or(1.0);
-                let drawn = render_surface_tree_with_effect(
+                surface_buf.clear();
+                render_surface_tree_with_effect(
                     renderer,
                     popup.wl_surface(),
                     at,
@@ -866,12 +874,13 @@ where
                     // glass does not end at the window's own surface.
                     *blur,
                     effects,
+                    &mut surface_buf,
                 );
                 // Shrunk with the window it belongs to. Uncropped still — a
                 // menu is entitled to overflow its window — but a full-size
                 // menu over a thumbnail belongs to neither.
                 if (*window_scale - 1.0).abs() > f64::EPSILON {
-                    elements.extend(drawn.into_iter().map(|element| {
+                    elements.extend(surface_buf.drain(..).map(|element| {
                         OutputElement::from(RescaleRenderElement::from_element(
                             element,
                             *origin,
@@ -879,7 +888,7 @@ where
                         ))
                     }));
                 } else {
-                    elements.extend(drawn.into_iter().map(OutputElement::from));
+                    elements.extend(surface_buf.drain(..).map(OutputElement::from));
                 }
             }
         }
@@ -889,11 +898,10 @@ where
         // and the shell's buffer has the desktop behind it rather than a hole.
         // Pushed after popups (front-to-back order) so menus opening across a
         // floating window's edge are never painted over by the border stripe.
-        if let Some(shell) = frame.shell.as_ref() {
+        if let (Some(shell), Some(texture)) = (frame.shell.as_ref(), shell_texture.as_ref()) {
             for (id, side) in overlay {
-                let Some(element) = shell_element(renderer, shell, id.clone()) else {
-                    break;
-                };
+                let element =
+                    shell_element_from_texture(renderer, shell, texture.clone(), id.clone());
                 let Some(cropped) = CropRenderElement::from_element(element, scale, *side) else {
                     continue;
                 };
@@ -925,32 +933,40 @@ where
         // also keep it because it carries no per-surface effect metadata for
         // a forced blur to hang off — an X11 window asked for none.
         let alpha = frame_opacity.clamp(0.0, 1.0);
-        let surfaces: Vec<SurfaceElement<R>> = match window.wl_surface() {
-            Some(surface) if window.toplevel().is_some() => render_surface_tree_with_effect(
-                renderer,
-                &surface,
-                *location,
-                scale,
-                alpha,
-                Kind::Unspecified,
-                // The rule's answer, the same effect a client's
-                // `ext-background-effect-v1` request gets, whether or not
-                // this one asked: `render_surface_tree_with_effect` drops it
-                // where the renderer cannot draw the effect.
-                *blur,
-                effects,
-            ),
-            _ => window
-                .render_elements::<WaylandSurfaceRenderElement<R>>(
+        let surfaces: Vec<SurfaceElement<R>> = {
+            let mut out = std::mem::take(&mut surface_buf);
+            out.clear();
+            match window.wl_surface() {
+                Some(surface) if window.toplevel().is_some() => render_surface_tree_with_effect(
                     renderer,
+                    &surface,
                     *location,
-                    scale.into(),
+                    scale,
                     alpha,
-                )
-                .into_iter()
-                .map(SurfaceElement::from)
-                .collect(),
+                    Kind::Unspecified,
+                    // The rule's answer, the same effect a client's
+                    // `ext-background-effect-v1` request gets, whether or not
+                    // this one asked: `render_surface_tree_with_effect` drops it
+                    // where the renderer cannot draw the effect.
+                    *blur,
+                    effects,
+                    &mut out,
+                ),
+                _ => out.extend(
+                    window
+                        .render_elements::<WaylandSurfaceRenderElement<R>>(
+                            renderer,
+                            *location,
+                            scale.into(),
+                            alpha,
+                        )
+                        .into_iter()
+                        .map(SurfaceElement::from),
+                ),
+            }
+            out
         };
+        let mut surfaces = surfaces;
 
         // Cropped first and scaled after, which is the order the shell's
         // arithmetic assumes: it sends the clip in the window's own unscaled
@@ -967,7 +983,7 @@ where
         // half off its column — is not part of a window with corners.
         if let Some((rect, radius)) = rounded {
             let crop = clip.unwrap_or(*rect);
-            elements.extend(surfaces.into_iter().filter_map(|surface| {
+            elements.extend(surfaces.drain(..).filter_map(|surface| {
                 let cropped = crop_surface_element(surface, scale, crop)?;
                 let rounded = RoundedRenderElement::from_element(cropped, scale, *rect, *radius)?;
                 Some(if shrink {
@@ -985,12 +1001,10 @@ where
                 // Cropped to the hole the shell drew. Without this a window
                 // mid-animation, or one scrolled half off its column, covers the
                 // bar and the wallpaper with its own background.
-                (Some(clip), false) => {
-                    elements.extend(surfaces.into_iter().filter_map(|surface| {
-                        crop_surface_element(surface, scale, *clip).map(OutputElement::from)
-                    }))
-                }
-                (Some(clip), true) => elements.extend(surfaces.into_iter().filter_map(|surface| {
+                (Some(clip), false) => elements.extend(surfaces.drain(..).filter_map(|surface| {
+                    crop_surface_element(surface, scale, *clip).map(OutputElement::from)
+                })),
+                (Some(clip), true) => elements.extend(surfaces.drain(..).filter_map(|surface| {
                     crop_surface_element(surface, scale, *clip).map(|cropped| {
                         OutputElement::from(RescaleRenderElement::from_element(
                             cropped,
@@ -999,8 +1013,8 @@ where
                         ))
                     })
                 })),
-                (None, false) => elements.extend(surfaces.into_iter().map(OutputElement::from)),
-                (None, true) => elements.extend(surfaces.into_iter().map(|surface| {
+                (None, false) => elements.extend(surfaces.drain(..).map(OutputElement::from)),
+                (None, true) => elements.extend(surfaces.drain(..).map(|surface| {
                     OutputElement::from(RescaleRenderElement::from_element(
                         surface,
                         *origin,
@@ -1009,6 +1023,7 @@ where
                 })),
             }
         }
+        surface_buf = surfaces;
 
         // The corners of this window's border, under its own surface and over
         // the windows it is stacked above.
@@ -1018,20 +1033,22 @@ where
         // part of each square the client actually fills stays the client —
         // what shows is the sliver its rounded corner leaves, which is the
         // border, and which without this is the window underneath.
-        if let (Some(shell), Some((id, wedges))) = (frame.shell.as_ref(), corners) {
+        if let (Some(shell), Some(texture), Some((id, wedges))) =
+            (frame.shell.as_ref(), shell_texture.as_ref(), corners)
+        {
             // Bounded first, so the texture is not carried around whole, and
             // then cut to the wedges: what is drawn is the curve of the
             // border and not the hole it curves into. The hole in the shell's
             // buffer is the desktop's own background, and this is drawn over
             // whatever the window is lifted above.
             if let Some(bounds) = bounding(wedges) {
-                if let Some(element) = shell_element(renderer, shell, id.clone()) {
-                    if let Some(cropped) = CropRenderElement::from_element(element, scale, bounds) {
-                        if let Some(rounded) =
-                            crate::rounded::RoundedRenderElement::from_bands(cropped, scale, wedges)
-                        {
-                            elements.push(OutputElement::from(rounded));
-                        }
+                let element =
+                    shell_element_from_texture(renderer, shell, texture.clone(), id.clone());
+                if let Some(cropped) = CropRenderElement::from_element(element, scale, bounds) {
+                    if let Some(rounded) =
+                        crate::rounded::RoundedRenderElement::from_bands(cropped, scale, wedges)
+                    {
+                        elements.push(OutputElement::from(rounded));
                     }
                 }
             }
@@ -1051,10 +1068,9 @@ where
     }
 
     // The shell itself, under everything. Every window is a hole in it.
-    if let Some(shell) = frame.shell.as_ref() {
-        if let Some(element) = shell_element(renderer, shell, shell.id.clone()) {
-            elements.push(OutputElement::from(element));
-        }
+    if let (Some(shell), Some(texture)) = (frame.shell.as_ref(), shell_texture) {
+        let element = shell_element_from_texture(renderer, shell, texture, shell.id.clone());
+        elements.push(OutputElement::from(element));
     }
     // And any page beside it — a `--url` page on the first monitor while the
     // desktop has the rest. At the same depth, because they cover different
@@ -1072,19 +1088,19 @@ where
     // screen the shell is in front of — and it is drawn at all only because
     // the shell has been told to leave its own background transparent.
     if let Some((surface, location)) = frame.background.as_ref() {
-        elements.extend(
-            render_surface_tree(
-                renderer,
-                surface,
-                *location,
-                scale,
-                1.0,
-                Kind::Unspecified,
-                effects,
-            )
-            .into_iter()
-            .map(OutputElement::from),
+        surface_buf.clear();
+        render_surface_tree_with_effect(
+            renderer,
+            surface,
+            *location,
+            scale,
+            1.0,
+            Kind::Unspecified,
+            false,
+            effects,
+            &mut surface_buf,
         );
+        elements.extend(surface_buf.drain(..).map(OutputElement::from));
     }
 
     elements
@@ -1133,6 +1149,42 @@ fn push_layer<R>(
     );
 }
 
+#[derive(Default)]
+struct NodeLocationStack {
+    depth: usize,
+    root: Point<f64, Physical>,
+    nested: Vec<Point<f64, Physical>>,
+}
+
+impl NodeLocationStack {
+    fn push(&mut self, location: Point<f64, Physical>) {
+        if self.depth == 0 {
+            self.root = location;
+        } else {
+            self.nested.push(location);
+        }
+        self.depth += 1;
+    }
+
+    fn last(&self) -> Option<Point<f64, Physical>> {
+        match self.depth {
+            0 => None,
+            1 => Some(self.root),
+            _ => self.nested.last().copied(),
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.depth == 0 {
+            return;
+        }
+        self.depth -= 1;
+        if self.depth >= 1 {
+            self.nested.pop();
+        }
+    }
+}
+
 /// Render a Wayland surface tree and put each requested framebuffer effect
 /// directly behind the surface that owns it.
 ///
@@ -1153,12 +1205,22 @@ where
     R: Renderer + ImportAll + ImportMem + BackgroundEffectRenderer,
     <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
 {
+    let mut surfaces = Vec::new();
     render_surface_tree_with_effect(
-        renderer, surface, location, scale, alpha, kind, false, effects,
-    )
+        renderer,
+        surface,
+        location,
+        scale,
+        alpha,
+        kind,
+        false,
+        effects,
+        &mut surfaces,
+    );
+    surfaces
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors Smithay traversal inputs plus one shared frame budget.
+#[allow(clippy::too_many_arguments)] // Mirrors Smithay traversal inputs plus shared budget and sink.
 fn render_surface_tree_with_effect<R>(
     renderer: &mut R,
     surface: &WlSurface,
@@ -1168,8 +1230,8 @@ fn render_surface_tree_with_effect<R>(
     kind: Kind,
     force_blur: bool,
     effects: &mut BackgroundEffectBudget,
-) -> Vec<SurfaceElement<R>>
-where
+    out: &mut Vec<SurfaceElement<R>>,
+) where
     R: Renderer + ImportAll + ImportMem + BackgroundEffectRenderer,
     <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
 {
@@ -1177,45 +1239,42 @@ where
     let force_blur = force_blur && effects_available;
     let location = location.to_f64();
     let scale = Scale::from(scale);
-    let mut surfaces = Vec::new();
+    // Avoid double-locking `RendererSurfaceStateUserData` per node: Smithay's
+    // `map_tree` passes the parent's `initial` (not `DoChildren`'s value) to
+    // `processor` for the node itself and still calls `processor` immediately
+    // after `SkipChildren`. Push offset-adjusted locations in `filter`, pop in
+    // `post_filter`, and skip `processor` via `pending_skip` when invalid.
+    let active_locations = std::cell::RefCell::new(NodeLocationStack::default());
+    let pending_skip = std::cell::Cell::new(false);
 
     smithay::wayland::compositor::with_surface_tree_downward(
         surface,
         location,
         |_, states, location| {
-            let mut location = *location;
-            let data = states.data_map.get::<RendererSurfaceStateUserData>();
-            if let Some(data) = data {
-                let guard = data.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(view) = guard
-                    .view()
-                    .filter(|view| crate::handlers::compositor::surface_view_is_valid(&guard, view))
-                {
-                    location += view.offset.to_f64().to_physical(scale);
-                    TraversalAction::DoChildren(location)
-                } else {
-                    TraversalAction::SkipChildren
-                }
-            } else {
-                TraversalAction::SkipChildren
-            }
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                pending_skip.set(true);
+                return TraversalAction::SkipChildren;
+            };
+            let guard = data.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(view) = guard
+                .view()
+                .filter(|view| crate::handlers::compositor::surface_view_is_valid(&guard, view))
+            else {
+                pending_skip.set(true);
+                return TraversalAction::SkipChildren;
+            };
+            let node_location = *location + view.offset.to_f64().to_physical(scale);
+            drop(guard);
+            active_locations.borrow_mut().push(node_location);
+            TraversalAction::DoChildren(node_location)
         },
-        |surface, states, location| {
-            let mut location = *location;
-            let data = states.data_map.get::<RendererSurfaceStateUserData>();
-            let has_view = data.is_some_and(|data| {
-                let guard = data.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(view) = guard.view().filter(|view| {
-                    crate::handlers::compositor::surface_view_is_valid(&guard, view)
-                }) else {
-                    return false;
-                };
-                location += view.offset.to_f64().to_physical(scale);
-                true
-            });
-            if !has_view {
+        |surface, states, _location| {
+            if pending_skip.replace(false) {
                 return;
             }
+            let Some(location) = active_locations.borrow().last() else {
+                return;
+            };
 
             match WaylandSurfaceRenderElement::from_surface(
                 renderer, surface, states, location, alpha, kind,
@@ -1228,19 +1287,20 @@ where
                             )
                         })
                         .flatten();
-                    surfaces.push(SurfaceElement::from(surface));
+                    out.push(SurfaceElement::from(surface));
                     if let Some(effect) = effect {
-                        surfaces.push(SurfaceElement::from(effect));
+                        out.push(SurfaceElement::from(effect));
                     }
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!("failed to import surface: {error}"),
             }
         },
-        |_, _, _| true,
+        |_, _, _| {
+            active_locations.borrow_mut().pop();
+            true
+        },
     );
-
-    surfaces
 }
 
 fn crop_surface_element<R>(
@@ -1377,7 +1437,7 @@ where
             PopupPlacement::Smithay => location + offset,
             PopupPlacement::Elsewhere => continue,
         };
-        elements.extend(render_surface_tree_with_effect(
+        render_surface_tree_with_effect(
             renderer,
             popup.wl_surface(),
             at,
@@ -1386,9 +1446,10 @@ where
             Kind::Unspecified,
             force_blur,
             effects,
-        ));
+            &mut elements,
+        );
     }
-    elements.extend(render_surface_tree_with_effect(
+    render_surface_tree_with_effect(
         renderer,
         layer.wl_surface(),
         location,
@@ -1397,7 +1458,8 @@ where
         Kind::Unspecified,
         force_blur,
         effects,
-    ));
+        &mut elements,
+    );
     elements
 }
 
@@ -1512,36 +1574,19 @@ fn push_cursor<R>(
     }
 }
 
-/// The shell's frame as one texture, under the id it is drawn with.
-///
-/// Imported here rather than held as a texture, because which renderer it
-/// belongs to is the backend's business. Renderers cache the import, so this is
-/// not a copy per frame — and not per call either, which is what makes drawing
-/// it twice affordable.
-fn shell_element<R>(
+/// Import the shell's DMA-BUF once per frame so overlay rects, border sides,
+/// corners, and the base shell element clone the texture handle instead of
+/// re-entering `renderer.import_dmabuf`.
+fn import_shell_texture<R>(
     renderer: &mut R,
     shell: &Shell,
-    id: Id,
-) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
+) -> Option<<R as RendererSuper>::TextureId>
 where
-    R: Renderer + ImportAll + ImportMem + ImportDma,
+    R: Renderer + ImportDma,
     <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
 {
     match renderer.import_dmabuf(&shell.buffer, None) {
-        Ok(texture) => Some(TextureRenderElement::from_texture_with_damage(
-            id,
-            renderer.context_id(),
-            shell.location,
-            texture,
-            1,
-            Transform::Normal,
-            None,
-            None,
-            None,
-            None,
-            shell.damage.clone(),
-            Kind::Unspecified,
-        )),
+        Ok(texture) => Some(texture),
         Err(e) => {
             // Once in a while, not once a frame.
             //
@@ -1581,6 +1626,45 @@ where
             None
         }
     }
+}
+
+fn shell_element_from_texture<R>(
+    renderer: &R,
+    shell: &Shell,
+    texture: <R as RendererSuper>::TextureId,
+    id: Id,
+) -> TextureRenderElement<<R as RendererSuper>::TextureId>
+where
+    R: Renderer,
+    <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+{
+    TextureRenderElement::from_texture_with_damage(
+        id,
+        renderer.context_id(),
+        shell.location,
+        texture,
+        1,
+        Transform::Normal,
+        None,
+        None,
+        None,
+        None,
+        shell.damage.clone(),
+        Kind::Unspecified,
+    )
+}
+
+fn shell_element<R>(
+    renderer: &mut R,
+    shell: &Shell,
+    id: Id,
+) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
+where
+    R: Renderer + ImportAll + ImportMem + ImportDma,
+    <R as RendererSuper>::TextureId: Clone + Send + Sync + 'static,
+{
+    let texture = import_shell_texture(renderer, shell)?;
+    Some(shell_element_from_texture(renderer, shell, texture, id))
 }
 
 /// One side of a border, held to the output it is being drawn on.
@@ -2465,5 +2549,105 @@ mod tests {
             overlay_at < surface_at,
             "floating border overlay sides must be pushed before the window's own surface"
         );
+    }
+
+    #[test]
+    fn node_location_stack_tracks_depth_without_heap_for_root() {
+        let mut stack = NodeLocationStack::default();
+        assert_eq!(stack.last(), None);
+        stack.pop(); // underflow is a no-op
+        assert_eq!(stack.last(), None);
+
+        let root = Point::from((10.0, 20.0));
+        stack.push(root);
+        assert_eq!(stack.last(), Some(root));
+        assert_eq!(stack.nested.capacity(), 0);
+
+        let child = Point::from((30.0, 40.0));
+        let grandchild = Point::from((50.0, 60.0));
+        stack.push(child);
+        assert_eq!(stack.last(), Some(child));
+        stack.push(grandchild);
+        assert_eq!(stack.last(), Some(grandchild));
+
+        stack.pop();
+        assert_eq!(stack.last(), Some(child));
+        stack.pop();
+        assert_eq!(stack.last(), Some(root));
+        stack.pop();
+        assert_eq!(stack.last(), None);
+    }
+
+    #[test]
+    fn layers_imports_shell_buffer_once_and_reuses_texture_handle() {
+        let source = include_str!("render.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let layers_at = source.find("fn layers<R>(").expect("layers");
+        let push_layer_at = source[layers_at..]
+            .find("\nfn push_layer<R>(")
+            .expect("push_layer");
+        let layers_body = &source[layers_at..layers_at + push_layer_at];
+
+        assert_eq!(
+            layers_body.matches("import_shell_texture(").count(),
+            1,
+            "layers() must import frame.shell DMA-BUF at most once"
+        );
+        assert!(
+            layers_body.matches("shell_element_from_texture(").count() >= 4,
+            "overlay, border sides, corners, and base shell must reuse the imported texture"
+        );
+        // Only the early-return shell_lock branch and separate frame.pages may call shell_element.
+        let unlocked_start = layers_body
+            .find("let shell_texture =")
+            .expect("shell_texture import");
+        let pages_start = layers_body
+            .find("for page in &frame.pages")
+            .expect("frame.pages loop");
+        assert!(
+            !layers_body[unlocked_start..pages_start].contains("shell_element("),
+            "unlocked frame.shell paths must not re-enter shell_element/import_dmabuf"
+        );
+    }
+
+    #[test]
+    fn render_surface_tree_locks_user_data_once_and_writes_to_sink() {
+        let source = include_str!("render.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn render_surface_tree_with_effect<R>(")
+            .expect("render_surface_tree_with_effect");
+        let end = source[start..]
+            .find("\nfn crop_surface_element<R>(")
+            .expect("crop_surface_element");
+        let body = &source[start..start + end];
+
+        assert!(
+            body.contains("out: &mut Vec<SurfaceElement<R>>"),
+            "render_surface_tree_with_effect must emit into a caller-supplied sink"
+        );
+        assert_eq!(
+            body.matches("data_map.get::<RendererSurfaceStateUserData>()")
+                .count(),
+            1,
+            "render_surface_tree_with_effect must lock RendererSurfaceStateUserData once per node"
+        );
+        assert!(
+            !body.contains("let mut surfaces = Vec::new();"),
+            "render_surface_tree_with_effect must not allocate a temporary Vec per call"
+        );
+    }
+
+    #[test]
+    fn frame_popup_alphas_is_arc_shared() {
+        let mut frame = Frame::default();
+        let clone = std::sync::Arc::clone(&frame.popup_alphas);
+        assert!(std::sync::Arc::ptr_eq(&frame.popup_alphas, &clone));
+        let mut map = std::collections::HashMap::new();
+        map.insert(ObjectId::null(), 0.25_f32);
+        frame.popup_alphas = std::sync::Arc::new(map);
+        let shared = std::sync::Arc::clone(&frame.popup_alphas);
+        assert!(std::sync::Arc::ptr_eq(&frame.popup_alphas, &shared));
+        assert_eq!(shared.get(&ObjectId::null()), Some(&0.25_f32));
     }
 }
