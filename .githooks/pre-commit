@@ -176,7 +176,9 @@ step() {
     fi
 }
 
-# The version is written in six places; this is what ties them together.
+# The version is written across manifests, flakes, lockfiles, the manual page
+# and the AUR recipes; this is what ties them together (scripts/check-versions.sh
+# reads every site).
 # Text-only and instant, so it runs whenever anything the version touches
 # is staged rather than only when one half needs compiling.
 if $versions || $rust || $shell; then
