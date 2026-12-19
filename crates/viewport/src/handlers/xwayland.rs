@@ -45,6 +45,95 @@ use crate::state::ViewportState;
 /// any real output.
 const MAX_X11_CONFIGURE_DIMENSION: u32 = 32768;
 
+/// Last-known `_NET_WM_STATE` flags tracked for an X11 window so
+/// `WmWindowProperty::NetWmState` notifications only trigger `answer_x11_*`
+/// handlers on real transitions rather than unrelated atom changes such as
+/// `_NET_WM_STATE_DEMANDS_ATTENTION`.
+///
+/// Note: compositor-initiated updates in `apply/view.rs` write directly to
+/// `X11Surface` without updating this cache, so `property_notify` reads
+/// `view.minimized` directly for `hidden` when a view exists and falls back to
+/// this cache for `fullscreen`/`maximized` (and pre-view `hidden`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NetWmStateFlags {
+    fullscreen: bool,
+    maximized: bool,
+    hidden: bool,
+}
+
+impl NetWmStateFlags {
+    const FULLSCREEN: u8 = 1 << 0;
+    const MAXIMIZED: u8 = 1 << 1;
+    const HIDDEN: u8 = 1 << 2;
+
+    fn from_window(window: &X11Surface) -> Self {
+        Self {
+            fullscreen: window.is_fullscreen(),
+            maximized: window.is_maximized(),
+            hidden: window.is_hidden(),
+        }
+    }
+
+    fn bits(self) -> u8 {
+        (u8::from(self.fullscreen) * Self::FULLSCREEN)
+            | (u8::from(self.maximized) * Self::MAXIMIZED)
+            | (u8::from(self.hidden) * Self::HIDDEN)
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            fullscreen: bits & Self::FULLSCREEN != 0,
+            maximized: bits & Self::MAXIMIZED != 0,
+            hidden: bits & Self::HIDDEN != 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NetWmStateCache(std::sync::atomic::AtomicU8);
+
+impl NetWmStateCache {
+    fn get(&self) -> NetWmStateFlags {
+        NetWmStateFlags::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn set(&self, flags: NetWmStateFlags) {
+        self.0
+            .store(flags.bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn update(&self, f: impl FnOnce(&mut NetWmStateFlags)) {
+        let mut flags = self.get();
+        f(&mut flags);
+        self.set(flags);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NetWmStateDiff {
+    fullscreen: Option<bool>,
+    maximized: Option<bool>,
+    hidden: Option<bool>,
+}
+
+fn diff_net_wm_state(prev: NetWmStateFlags, next: NetWmStateFlags) -> NetWmStateDiff {
+    NetWmStateDiff {
+        fullscreen: (prev.fullscreen != next.fullscreen).then_some(next.fullscreen),
+        maximized: (prev.maximized != next.maximized).then_some(next.maximized),
+        hidden: (prev.hidden != next.hidden).then_some(next.hidden),
+    }
+}
+
+fn net_wm_state_cache(window: &X11Surface) -> &NetWmStateCache {
+    window
+        .user_data()
+        .insert_if_missing_threadsafe(NetWmStateCache::default);
+    window
+        .user_data()
+        .get::<NetWmStateCache>()
+        .expect("inserted above")
+}
+
 /// The xwayland-shell protocol, which is how Xwayland tells the compositor
 /// that a wl_surface belongs to a given X window. Nothing to decide here but
 /// the one callback below; the state is the rest of it.
@@ -201,6 +290,7 @@ impl XwmHandler for ViewportState {
             return;
         }
         let is_fullscreen = window.is_fullscreen();
+        net_wm_state_cache(&window).set(NetWmStateFlags::from_window(&window));
         // `_NET_WM_PID` is supplied by the X client and is not proof of process
         // ownership. Leave identity absent rather than enabling unsafe swallow.
         //
@@ -379,7 +469,21 @@ impl XwmHandler for ViewportState {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         match property {
             WmWindowProperty::NetWmState => {
-                self.answer_x11_fullscreen(&window, window.is_fullscreen());
+                let mut prev = net_wm_state_cache(&window).get();
+                if let Some(view) = self.views.find_by_x11(&window) {
+                    prev.hidden = view.minimized;
+                }
+                let next = NetWmStateFlags::from_window(&window);
+                let diff = diff_net_wm_state(prev, next);
+                if let Some(fullscreen) = diff.fullscreen {
+                    self.answer_x11_fullscreen(&window, fullscreen);
+                }
+                if let Some(maximized) = diff.maximized {
+                    self.answer_x11_maximized(&window, maximized);
+                }
+                if let Some(hidden) = diff.hidden {
+                    self.answer_x11_minimized(&window, hidden);
+                }
             }
             WmWindowProperty::Title | WmWindowProperty::Class => {
                 // `no_auto_hdr` matches on both, so a fullscreen X11 window
@@ -795,6 +899,9 @@ impl ViewportState {
         edges: (bool, bool),
         edge: Option<&'static str>,
     ) {
+        if self.locked {
+            return;
+        }
         if self.pointer_drag.is_some() {
             return;
         }
@@ -858,6 +965,7 @@ impl ViewportState {
             tracing::warn!("could not set fullscreen on an X11 window: {e}");
             return;
         }
+        net_wm_state_cache(window).update(|flags| flags.fullscreen = fullscreen);
         let Some(view) = self.views.find_by_x11(window) else {
             // Not mapped/inserted yet, so no view and nothing announced. The
             // state is on the window now and `map_window_request` /
@@ -889,10 +997,8 @@ impl ViewportState {
             tracing::warn!("could not set maximized on an X11 window: {e}");
             return;
         }
-        let Some(surface) = window.wl_surface() else {
-            return;
-        };
-        let Some(view) = self.views.find_by_surface(&surface) else {
+        net_wm_state_cache(window).update(|flags| flags.maximized = maximized);
+        let Some(view) = self.views.find_by_x11(window) else {
             return;
         };
         let (id, mapped) = (view.id, view.mapped);
@@ -909,17 +1015,19 @@ impl ViewportState {
     }
 
     fn answer_x11_minimized(&mut self, window: &X11Surface, minimized: bool) {
-        let Some(surface) = window.wl_surface() else {
+        let Some(view) = self.views.find_by_x11(window) else {
             if let Err(e) = window.set_hidden(minimized) {
                 tracing::warn!("could not set hidden state on an X11 window: {e}");
+                return;
             }
-            return;
-        };
-        let Some(view) = self.views.find_by_surface(&surface) else {
+            net_wm_state_cache(window).update(|flags| flags.hidden = minimized);
             return;
         };
         let (id, mapped) = (view.id, view.mapped);
-        crate::apply::set_view_minimized(self, id, minimized);
+        if !crate::apply::set_view_minimized(self, id, minimized) {
+            return;
+        }
+        net_wm_state_cache(window).update(|flags| flags.hidden = minimized);
         if mapped {
             self.notify_minimized(id, minimized);
         }
@@ -1295,5 +1403,133 @@ mod drag_tests {
             !body.contains("window.geometry()"),
             "configure_request must not overwrite last_configure with window.geometry()"
         );
+    }
+
+    #[test]
+    fn net_wm_state_diff_only_reports_real_transitions() {
+        let base = NetWmStateFlags {
+            fullscreen: true,
+            maximized: false,
+            hidden: false,
+        };
+        // Unrelated atom write (e.g. DEMANDS_ATTENTION): no state changed.
+        assert_eq!(
+            diff_net_wm_state(base, base),
+            NetWmStateDiff {
+                fullscreen: None,
+                maximized: None,
+                hidden: None,
+            }
+        );
+        // Simultaneous maximize + hide while fullscreen stays unchanged.
+        let next = NetWmStateFlags {
+            fullscreen: true,
+            maximized: true,
+            hidden: true,
+        };
+        assert_eq!(
+            diff_net_wm_state(base, next),
+            NetWmStateDiff {
+                fullscreen: None,
+                maximized: Some(true),
+                hidden: Some(true),
+            }
+        );
+        // Bitflag cache roundtrip preserves all three flags.
+        let cache = NetWmStateCache::default();
+        cache.set(next);
+        assert_eq!(cache.get(), next);
+        cache.update(|flags| flags.fullscreen = false);
+        assert_eq!(
+            cache.get(),
+            NetWmStateFlags {
+                fullscreen: false,
+                maximized: true,
+                hidden: true,
+            }
+        );
+    }
+
+    #[test]
+    fn net_wm_state_property_notify_diffs_and_handles_all_three_states() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let start = src.find("fn property_notify(").expect("property_notify");
+        let end = src[start..]
+            .find("\n    fn maximize_request(")
+            .expect("property_notify end");
+        let body = &src[start..start + end];
+        for needle in [
+            "diff_net_wm_state(prev, next)",
+            "prev.hidden = view.minimized;",
+            "if let Some(fullscreen) = diff.fullscreen",
+            "self.answer_x11_fullscreen(&window, fullscreen)",
+            "if let Some(maximized) = diff.maximized",
+            "self.answer_x11_maximized(&window, maximized)",
+            "if let Some(hidden) = diff.hidden",
+            "self.answer_x11_minimized(&window, hidden)",
+        ] {
+            assert!(
+                body.contains(needle),
+                "property_notify must contain {needle}"
+            );
+        }
+
+        let map_start = src
+            .find("fn map_window_request(")
+            .expect("map_window_request");
+        let map_end = src[map_start..]
+            .find("\n    fn mapped_override_redirect_window(")
+            .expect("map_window_request end");
+        let map_body = &src[map_start..map_start + map_end];
+        assert!(
+            map_body
+                .contains("net_wm_state_cache(&window).set(NetWmStateFlags::from_window(&window))"),
+            "map_window_request must seed NetWmStateCache"
+        );
+    }
+
+    #[test]
+    fn start_x11_drag_refuses_when_locked() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("fn start_x11_drag(").expect("start_x11_drag");
+        let end = src[start..]
+            .find("\n    /// Grant an X11 fullscreen request")
+            .expect("start_x11_drag end");
+        let body = &src[start..start + end];
+        let lock_idx = body
+            .find("if self.locked {\n            return;\n        }")
+            .expect("lock guard at top of start_x11_drag");
+        let drag_idx = body
+            .find("if self.pointer_drag.is_some()")
+            .expect("pointer_drag check after lock guard");
+        assert!(
+            lock_idx < drag_idx,
+            "start_x11_drag must return early when locked before touching drag state"
+        );
+    }
+
+    #[test]
+    fn answer_x11_maximized_and_minimized_use_find_by_x11() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for (name, end_marker) in [
+            ("fn answer_x11_maximized(", "\n    fn answer_x11_minimized("),
+            ("fn answer_x11_minimized(", "\n}\n\n/// Compare"),
+        ] {
+            let start = src.find(name).expect(name);
+            let end = src[start..].find(end_marker).expect(end_marker);
+            let body = &src[start..start + end];
+            assert!(
+                body.contains("self.views.find_by_x11(window)"),
+                "{name} must look up the view via find_by_x11"
+            );
+            assert!(
+                !body.contains("find_by_surface"),
+                "{name} must not require wl_surface association"
+            );
+        }
     }
 }

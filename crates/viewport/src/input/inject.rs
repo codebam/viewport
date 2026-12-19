@@ -346,6 +346,11 @@ impl ViewportState {
 
     /// A pointer button from the control socket rather than from libinput.
     pub fn inject_button(&mut self, button: u32, pressed: bool) {
+        // The same floor as the physical button path: a grab installed after
+        // the lock must not receive injected clicks either.
+        if self.locked {
+            self.release_input_grabs();
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -413,48 +418,11 @@ impl ViewportState {
     /// first. Coordinates are the layout's, not a fraction of the output —
     /// a script already thinks in those.
     pub fn inject_touch_down(&mut self, slot: u32, x: f64, y: f64) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        let Some(touch) = self.seat.get_touch() else {
-            return;
-        };
-        let position = (x, y).into();
-        let serial = SERIAL_COUNTER.next_serial();
-        self.note_user_action_serial(serial);
-        let under = self.surface_under(position);
-        self.focus_touch_target(under.as_ref(), position, serial);
-        touch.down(
-            self,
-            under,
-            &smithay::input::touch::DownEvent {
-                slot: inject_touch_slot(slot),
-                location: position,
-                serial,
-                time: InputTime::now(),
-            },
-        );
-        self.needs_render = true;
+        self.touch_down_at(inject_touch_slot(slot), (x, y).into(), InputTime::now());
     }
 
     pub fn inject_touch_motion(&mut self, slot: u32, x: f64, y: f64) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        let Some(touch) = self.seat.get_touch() else {
-            return;
-        };
-        let position = (x, y).into();
-        let under = self.surface_under(position);
-        touch.motion(
-            self,
-            under,
-            &smithay::input::touch::MotionEvent {
-                slot: inject_touch_slot(slot),
-                location: position,
-                time: InputTime::now(),
-            },
-        );
+        self.touch_motion_at(inject_touch_slot(slot), (x, y).into(), InputTime::now());
     }
 
     pub fn inject_touch_up(&mut self, slot: u32) {
@@ -865,5 +833,295 @@ mod tests {
             inject_touch_slot(1),
             smithay::backend::input::TouchSlot::from(Some(1))
         );
+    }
+
+    mod locked_grabs {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use smithay::input::pointer::{
+            ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+        };
+        use smithay::input::touch::{
+            DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent,
+            OrientationEvent, ShapeEvent, TouchGrab, TouchInnerHandle, UpEvent,
+        };
+        use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+        use smithay::utils::{Logical, Point};
+
+        use super::*;
+        use crate::handlers::test_client::Harness;
+
+        struct RecordingPointerGrab {
+            start: PointerGrabStartData<ViewportState>,
+            saw_button: Arc<AtomicBool>,
+            unset: Arc<AtomicBool>,
+        }
+
+        impl PointerGrab<ViewportState> for RecordingPointerGrab {
+            fn motion(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _focus: Option<(WlSurface, Point<f64, Logical>)>,
+                _event: &MotionEvent,
+            ) {
+            }
+            fn relative_motion(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _focus: Option<(WlSurface, Point<f64, Logical>)>,
+                _event: &RelativeMotionEvent,
+            ) {
+            }
+            fn button(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &ButtonEvent,
+            ) {
+                self.saw_button.store(true, Ordering::SeqCst);
+            }
+            fn axis(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _details: AxisFrame,
+            ) {
+            }
+            fn frame(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+            ) {
+            }
+            fn gesture_swipe_begin(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GestureSwipeBeginEvent,
+            ) {
+            }
+            fn gesture_swipe_update(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GestureSwipeUpdateEvent,
+            ) {
+            }
+            fn gesture_swipe_end(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GestureSwipeEndEvent,
+            ) {
+            }
+            fn gesture_pinch_begin(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GesturePinchBeginEvent,
+            ) {
+            }
+            fn gesture_pinch_update(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GesturePinchUpdateEvent,
+            ) {
+            }
+            fn gesture_pinch_end(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GesturePinchEndEvent,
+            ) {
+            }
+            fn gesture_hold_begin(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GestureHoldBeginEvent,
+            ) {
+            }
+            fn gesture_hold_end(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut PointerInnerHandle<'_, ViewportState>,
+                _event: &GestureHoldEndEvent,
+            ) {
+            }
+            fn start_data(&self) -> &PointerGrabStartData<ViewportState> {
+                &self.start
+            }
+            fn unset(&mut self, _data: &mut ViewportState) {
+                self.unset.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct RecordingTouchGrab {
+            start: TouchGrabStartData<ViewportState>,
+            saw_down: Arc<AtomicBool>,
+            saw_motion: Arc<AtomicBool>,
+            unset: Arc<AtomicBool>,
+        }
+
+        impl TouchGrab<ViewportState> for RecordingTouchGrab {
+            fn down(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+                _focus: Option<(WlSurface, Point<f64, Logical>)>,
+                _event: &DownEvent,
+            ) {
+                self.saw_down.store(true, Ordering::SeqCst);
+            }
+            fn up(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+                _event: &UpEvent,
+            ) {
+            }
+            fn motion(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+                _focus: Option<(WlSurface, Point<f64, Logical>)>,
+                _event: &TouchMotionEvent,
+            ) {
+                self.saw_motion.store(true, Ordering::SeqCst);
+            }
+            fn frame(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+            ) {
+            }
+            fn cancel(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+            ) {
+            }
+            fn shape(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+                _event: &ShapeEvent,
+            ) {
+            }
+            fn orientation(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut TouchInnerHandle<'_, ViewportState>,
+                _event: &OrientationEvent,
+            ) {
+            }
+            fn start_data(&self) -> &TouchGrabStartData<ViewportState> {
+                &self.start
+            }
+            fn unset(&mut self, _data: &mut ViewportState) {
+                self.unset.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn install_touch_grab(
+            h: &mut Harness,
+        ) -> (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>) {
+            let touch = h.state.seat.get_touch().expect("touch");
+            let saw_down = Arc::new(AtomicBool::new(false));
+            let saw_motion = Arc::new(AtomicBool::new(false));
+            let unset = Arc::new(AtomicBool::new(false));
+            touch.set_grab(
+                &mut h.state,
+                RecordingTouchGrab {
+                    start: TouchGrabStartData {
+                        focus: None,
+                        slot: inject_touch_slot(0),
+                        location: (0.0, 0.0).into(),
+                    },
+                    saw_down: saw_down.clone(),
+                    saw_motion: saw_motion.clone(),
+                    unset: unset.clone(),
+                },
+                SERIAL_COUNTER.next_serial(),
+            );
+            (saw_down, saw_motion, unset)
+        }
+
+        #[test]
+        fn inject_button_releases_grabs_when_locked() {
+            let mut h = Harness::new("inject-btn-locked");
+            let pointer = h.state.seat.get_pointer().expect("pointer");
+            let saw_button = Arc::new(AtomicBool::new(false));
+            let unset = Arc::new(AtomicBool::new(false));
+            pointer.set_grab(
+                &mut h.state,
+                RecordingPointerGrab {
+                    start: PointerGrabStartData {
+                        focus: None,
+                        button: 0x110,
+                        location: (0.0, 0.0).into(),
+                    },
+                    saw_button: saw_button.clone(),
+                    unset: unset.clone(),
+                },
+                SERIAL_COUNTER.next_serial(),
+                Focus::Clear,
+            );
+
+            h.state.locked = true;
+            h.state.inject_button(0x110, true);
+
+            assert!(
+                unset.load(Ordering::SeqCst),
+                "pointer grab must be released on locked inject_button"
+            );
+            assert!(
+                !saw_button.load(Ordering::SeqCst),
+                "locked inject_button must not hit a lingering grab"
+            );
+        }
+
+        #[test]
+        fn inject_touch_down_releases_grabs_when_locked() {
+            let mut h = Harness::new("inject-td-locked");
+            let (saw_down, _saw_motion, unset) = install_touch_grab(&mut h);
+
+            h.state.locked = true;
+            h.state.inject_touch_down(0, 10.0, 10.0);
+
+            assert!(
+                unset.load(Ordering::SeqCst),
+                "touch grab must be released on locked inject_touch_down"
+            );
+            assert!(
+                !saw_down.load(Ordering::SeqCst),
+                "locked inject_touch_down must not hit a lingering grab"
+            );
+        }
+
+        #[test]
+        fn inject_touch_motion_releases_grabs_when_locked() {
+            let mut h = Harness::new("inject-tm-locked");
+            let (_saw_down, saw_motion, unset) = install_touch_grab(&mut h);
+
+            h.state.locked = true;
+            h.state.inject_touch_motion(0, 20.0, 20.0);
+
+            assert!(
+                unset.load(Ordering::SeqCst),
+                "touch grab must be released on locked inject_touch_motion"
+            );
+            assert!(
+                !saw_motion.load(Ordering::SeqCst),
+                "locked inject_touch_motion must not hit a lingering grab"
+            );
+        }
     }
 }
