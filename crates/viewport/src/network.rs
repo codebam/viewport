@@ -162,24 +162,43 @@ impl Network {
         self.send(Command::Radio(enabled));
     }
 
-    /// Hand a command to the worker, starting it if this is the first one.
-    ///
-    /// A worker that has gone — the thread ended because the channel closed —
-    /// is not restarted. There is one way for that to happen and it is the
-    /// compositor shutting down; the other way a worker ends, a system bus it
-    /// could not reach, is reported by the worker itself, over the events
-    /// channel, and is not retried — a machine with no NetworkManager does not
-    /// grow one because the picker asked again.
+    /// Hand a command to the worker, starting it if none is running or if the
+    /// previous worker ended because its bus stream closed.
     fn send(&mut self, command: Command) {
         if self.worker.is_none() {
+            if !worth_a_replacement(&command) {
+                return;
+            }
             let Some(events) = self.events.clone() else {
                 return;
             };
+            NETWORK_REFRESH_PENDING.store(false, Ordering::Release);
             self.worker = Some(start(events));
         }
-        if let Some(worker) = self.worker.as_ref() {
-            let _ = worker.send(command);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let command = match worker.send(command) {
+            Ok(()) => {
+                self.worker = Some(worker);
+                return;
+            }
+            Err(mpsc::SendError(command)) => command,
+        };
+        if !worth_a_replacement(&command) {
+            tracing::debug!(
+                "network: the worker had ended; ignoring command that needs no replacement"
+            );
+            return;
         }
+        tracing::warn!("network: the worker had ended; starting another");
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        NETWORK_REFRESH_PENDING.store(false, Ordering::Release);
+        let worker = start(events);
+        let _ = worker.send(command);
+        self.worker = Some(worker);
     }
 }
 
@@ -193,6 +212,9 @@ enum Command {
     },
     Disconnect,
     Radio(Option<bool>),
+    /// The signal feed ended: the bus connection is gone, so stop the worker
+    /// and let the compositor's next command respawn it on a fresh connection.
+    StreamEnded,
 }
 
 impl Command {
@@ -231,6 +253,23 @@ fn note_refresh(commands: &mpsc::Sender<Command>) {
     if !NETWORK_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
         let _ = commands.send(Command::Refresh);
     }
+}
+
+/// Tell the worker its signal feed ended so it exits and the compositor's next
+/// command respawns it on a fresh connection. Matches `bluetooth.rs`.
+fn note_feed_ended(commands: &mpsc::Sender<Command>) {
+    let _ = commands.send(Command::StreamEnded);
+}
+
+fn stream_ended(command: &Command) -> bool {
+    matches!(command, Command::StreamEnded)
+}
+
+fn worth_a_replacement(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Watch(false) | Command::Refresh | Command::StreamEnded
+    )
 }
 
 /// Take the coalescing bit for the `Refresh` that [`note_refresh`] queued,
@@ -311,7 +350,7 @@ fn start(events: smithay::reexports::calloop::channel::Sender<Message>) -> mpsc:
                 "network-signals",
                 format!("type='signal',interface='org.freedesktop.DBus.Properties',sender='{NM}'"),
                 |_, commands| note_refresh(commands),
-                |_| {},
+                note_feed_ended,
             ) {
                 tracing::warn!("network: could not follow NetworkManager's signals: {e:#}");
             }
@@ -468,6 +507,20 @@ impl Worker {
                     }
                 }
             };
+            // Checked before the not-watching gate: a bus disconnect while no
+            // picker is open still must stop the worker so the next command
+            // starts a replacement on a fresh connection.
+            if stream_ended(&command) {
+                tracing::warn!(
+                    "network: the bus connection is gone; the next request restarts the worker"
+                );
+                self.error = None;
+                self.cache.scan_asked = None;
+                let _ = self
+                    .events
+                    .send(Message::Snapshot(NetworkSnapshot::default()));
+                return;
+            }
             match command {
                 Command::Watch(on) => {
                     self.watching = on;
@@ -554,6 +607,8 @@ impl Worker {
                     self.error = self.set_radio(enabled).err();
                     self.refresh();
                 }
+                // Handled before the match above; kept for exhaustiveness.
+                Command::StreamEnded => {}
             }
         }
     }
@@ -667,135 +722,39 @@ impl Worker {
         security: Option<&str>,
     ) -> Result<(), String> {
         validate_ssid(ssid)?;
-        let manager = proxy(&self.connection, MANAGER_PATH, NM)
-            .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        let device = wireless_device(&self.connection)
-            .ok_or_else(|| "there is no wireless device".to_owned())?;
-
-        // Read or re-read before the join: the answer is which saved
-        // connection this network already has, if any.
-        known_networks(&self.connection, &mut self.cache);
-        if let Some(saved) = self.cache.known.get(ssid).cloned() {
-            // A passphrase was supplied for a network that already has a
-            // saved connection. Activating the saved profile as-is would
-            // ignore it, so a corrected secret could never replace a wrong
-            // one stored by a failed first join — the only way back would
-            // be deleting the profile by hand. The new secret is written
-            // into the saved connection and then activated; the scheme it
-            // goes under is the one the saved profile already uses, so an
-            // enterprise profile (which has no PSK slot to write) is
-            // refused rather than silently keeping its stored secret.
-            if let Some(passphrase) = passphrase {
-                if !passphrase.is_empty() {
-                    self.update_saved_secret(&saved, ssid, passphrase)?;
-                }
+        let connection = self.connection.clone();
+        let mut cache = self.cache.clone();
+        let ssid_owned = ssid.to_owned();
+        let passphrase_owned = passphrase.map(str::to_owned);
+        let security_owned = security.map(str::to_owned);
+        let answered = crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-join", move || {
+            let result = connect_now(
+                &connection,
+                &mut cache,
+                &ssid_owned,
+                passphrase_owned.as_deref(),
+                security_owned.as_deref(),
+            );
+            (result, cache)
+        });
+        match answered {
+            Deadline::Answered((result, cache)) => {
+                self.cache = cache;
+                result
             }
-            // `"/"` for the specific object: any access point publishing this
-            // network will do, which is the whole point of a mesh.
-            let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
-            return manager
-                .method::<_, zbus::OwnedObjectPath>(
-                    "ActivateConnection",
-                    &(saved.as_ref(), device.as_ref(), root),
-                )
-                .map(|_| ())
-                .map_err(crate::dbus_util::complaint);
-        }
-
-        // No saved connection. A join with no passphrase for a name the scan
-        // never classified is refused here rather than handed to
-        // NetworkManager as an open profile (see `new_connection`): with no
-        // row behind it, this compositor does not know whether the network
-        // is open at all, and storing an open one under a secured name would
-        // shadow the real join for that name. A classified-open name
-        // (`Some("")`) and a name with a passphrase are both fine.
-        let passphrase = passphrase.unwrap_or_default();
-        let settings = new_connection(ssid, passphrase, security)?;
-        let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
-        // The `Ok` here is the daemon storing a connection for this network.
-        manager
-            .method::<_, (zbus::OwnedObjectPath, zbus::OwnedObjectPath)>(
-                "AddAndActivateConnection",
-                &(settings, device.as_ref(), root),
-            )
-            .map_err(crate::dbus_util::complaint)?;
-        // ...and the map this join was decided from was read before that, so
-        // for `KNOWN_TTL` it keeps saying the network is not saved: the row
-        // the join was clicked from would still read `known: false`, and a
-        // second click would come back here and call
-        // `AddAndActivateConnection` again, leaving two profiles for one
-        // network. Dropped rather than patched by hand so that the next read
-        // takes the daemon's answer — including whatever name it gave the
-        // connection it just created.
-        self.cache.known_at = None;
-        Ok(())
-    }
-
-    /// Write a supplied passphrase into a saved connection, so that
-    /// activating it uses the corrected secret instead of the stored one.
-    ///
-    /// The scheme the secret goes under is the one the saved profile
-    /// already uses, read back out of it: an `802.11` profile's key
-    /// management says which secret slot there is (`psk` for wpa-psk and
-    /// sae, `wep-key0` for WEP), and writing the same slot keeps the
-    /// profile the same kind of connection it was. A profile with no
-    /// passphrase slot — enterprise, or open — has nowhere for the secret
-    /// to go, so the update is refused with a sentence rather than
-    /// silently leaving the stored secret in place to fail again.
-    ///
-    /// The length rules are the same ones a fresh join takes
-    /// ([`passphrase_ok_for`]), checked against the profile's scheme, so a
-    /// corrected secret is held to what a first secret is.
-    fn update_saved_secret(
-        &self,
-        saved: &zbus::OwnedObjectPath,
-        ssid: &str,
-        passphrase: &str,
-    ) -> Result<(), String> {
-        let saved_proxy = proxy(
-            &self.connection,
-            saved.as_str(),
-            "org.freedesktop.NetworkManager.Settings.Connection",
-        )
-        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        type Settings = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
-        let sections: Settings = saved_proxy
-            .method("GetSettings", &())
-            .map_err(crate::dbus_util::complaint)?;
-        let scheme = sections
-            .get("802-11-wireless-security")
-            .and_then(|section| section.get("key-mgmt"))
-            .and_then(|value| String::try_from(value.clone()).ok())
-            .unwrap_or_default();
-        let (slot, scheme_security) = match secret_slot_for(scheme.as_str()) {
-            Some(pair) => pair,
-            None => {
-                return Err(format!(
-                    "failed to join {ssid:?}: the saved connection for it takes no \
-                     passphrase (key management {scheme:?}); a typed passphrase cannot \
-                     replace its secret"
-                ));
+            Deadline::Expired => {
+                tracing::warn!("network: joining did not answer within {BUS_TIMEOUT:?}");
+                Err(format!(
+                    "NetworkManager is not answering within {BUS_TIMEOUT:?}"
+                ))
             }
-        };
-        if !passphrase_ok_for(passphrase, scheme_security) {
-            let what = if scheme_security == "wep" {
-                "a WEP key must be 5, 13, 16 or 29 characters, or 10, 26, 32 or 58 hex digits"
-            } else {
-                "a passphrase must be between 8 and 63 characters"
-            };
-            return Err(format!("failed to join {ssid:?}: {what}"));
+            Deadline::Unspawned(error) => {
+                tracing::warn!("network: joining could not be asked: no deadline thread: {error}");
+                Err(format!(
+                    "NetworkManager is not answering: no deadline thread: {error}"
+                ))
+            }
         }
-        let mut section: HashMap<&str, zbus::Variant> = HashMap::new();
-        section.insert(slot, zbus::Variant::from(passphrase));
-        // `Update` takes the whole connection; a partial write is
-        // `Update2` with a flags argument. The daemon merges a settings
-        // document given here into the stored one, so the one section is
-        // enough — the same shape `AddAndActivateConnection` took above.
-        let mut document: HashMap<&str, HashMap<&str, zbus::Variant>> = HashMap::new();
-        document.insert("802-11-wireless-security", section);
-        saved_proxy
-            .method::<_, ()>("Update", &(document,))
-            .map_err(crate::dbus_util::complaint)
     }
 
     /// Leave the network in use.
@@ -805,17 +764,28 @@ impl Worker {
     /// the radio should stop being on it, and `Disconnect` is the one call
     /// that says exactly that whatever is currently active.
     fn disconnect(&self) -> Result<(), String> {
-        let device = wireless_device(&self.connection)
-            .ok_or_else(|| "there is no wireless device".to_owned())?;
-        let device_proxy = proxy(
-            &self.connection,
-            device.as_str(),
-            "org.freedesktop.NetworkManager.Device",
-        )
-        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        device_proxy
-            .method::<(), ()>("Disconnect", &())
-            .map_err(crate::dbus_util::complaint)
+        let connection = self.connection.clone();
+        let answered =
+            crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-disconnect", move || {
+                disconnect_now(&connection)
+            });
+        match answered {
+            Deadline::Answered(result) => result,
+            Deadline::Expired => {
+                tracing::warn!("network: disconnect did not answer within {BUS_TIMEOUT:?}");
+                Err(format!(
+                    "NetworkManager is not answering within {BUS_TIMEOUT:?}"
+                ))
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "network: disconnect could not be asked: no deadline thread: {error}"
+                );
+                Err(format!(
+                    "NetworkManager is not answering: no deadline thread: {error}"
+                ))
+            }
+        }
     }
 
     /// Switch the radio on or off. `None` is a toggle, read from what the
@@ -823,16 +793,195 @@ impl Worker {
     /// flicked on the side of a laptop changes this without anything on screen
     /// hearing about it first.
     fn set_radio(&self, enabled: Option<bool>) -> Result<(), String> {
-        let manager = proxy(&self.connection, MANAGER_PATH, NM)
-            .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
-        let enabled = match enabled {
-            Some(enabled) => enabled,
-            None => !manager.property::<bool>("WirelessEnabled").unwrap_or(false),
-        };
-        manager
-            .put_property("WirelessEnabled", enabled)
-            .map_err(crate::dbus_util::complaint)
+        let connection = self.connection.clone();
+        let answered = crate::dbus_util::with_deadline(BUS_TIMEOUT, "network-radio", move || {
+            set_radio_now(&connection, enabled)
+        });
+        match answered {
+            Deadline::Answered(result) => result,
+            Deadline::Expired => {
+                tracing::warn!("network: radio toggle did not answer within {BUS_TIMEOUT:?}");
+                Err(format!(
+                    "NetworkManager is not answering within {BUS_TIMEOUT:?}"
+                ))
+            }
+            Deadline::Unspawned(error) => {
+                tracing::warn!(
+                    "network: radio toggle could not be asked: no deadline thread: {error}"
+                );
+                Err(format!(
+                    "NetworkManager is not answering: no deadline thread: {error}"
+                ))
+            }
+        }
     }
+}
+
+fn connect_now(
+    connection: &crate::dbus::sync::Connection,
+    cache: &mut Cache,
+    ssid: &str,
+    passphrase: Option<&str>,
+    security: Option<&str>,
+) -> Result<(), String> {
+    let manager = proxy(connection, MANAGER_PATH, NM)
+        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+    let device =
+        wireless_device(connection).ok_or_else(|| "there is no wireless device".to_owned())?;
+
+    // Read or re-read before the join: the answer is which saved
+    // connection this network already has, if any.
+    known_networks(connection, cache);
+    if let Some(saved) = cache.known.get(ssid).cloned() {
+        // A passphrase was supplied for a network that already has a
+        // saved connection. Activating the saved profile as-is would
+        // ignore it, so a corrected secret could never replace a wrong
+        // one stored by a failed first join — the only way back would
+        // be deleting the profile by hand. The new secret is written
+        // into the saved connection and then activated; the scheme it
+        // goes under is the one the saved profile already uses, so an
+        // enterprise profile (which has no PSK slot to write) is
+        // refused rather than silently keeping its stored secret.
+        if let Some(passphrase) = passphrase {
+            if !passphrase.is_empty() {
+                update_saved_secret(connection, &saved, ssid, passphrase)?;
+            }
+        }
+        // `"/"` for the specific object: any access point publishing this
+        // network will do, which is the whole point of a mesh.
+        let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
+        return manager
+            .method::<_, zbus::OwnedObjectPath>(
+                "ActivateConnection",
+                &(saved.as_ref(), device.as_ref(), root),
+            )
+            .map(|_| ())
+            .map_err(crate::dbus_util::complaint);
+    }
+
+    // No saved connection. A join with no passphrase for a name the scan
+    // never classified is refused here rather than handed to
+    // NetworkManager as an open profile (see `new_connection`): with no
+    // row behind it, this compositor does not know whether the network
+    // is open at all, and storing an open one under a secured name would
+    // shadow the real join for that name. A classified-open name
+    // (`Some("")`) and a name with a passphrase are both fine.
+    let passphrase = passphrase.unwrap_or_default();
+    let settings = new_connection(ssid, passphrase, security)?;
+    let root = zbus::ObjectPath::try_from("/").expect("\"/\" is an object path");
+    // The `Ok` here is the daemon storing a connection for this network.
+    manager
+        .method::<_, (zbus::OwnedObjectPath, zbus::OwnedObjectPath)>(
+            "AddAndActivateConnection",
+            &(settings, device.as_ref(), root),
+        )
+        .map_err(crate::dbus_util::complaint)?;
+    // ...and the map this join was decided from was read before that, so
+    // for `KNOWN_TTL` it keeps saying the network is not saved: the row
+    // the join was clicked from would still read `known: false`, and a
+    // second click would come back here and call
+    // `AddAndActivateConnection` again, leaving two profiles for one
+    // network. Dropped rather than patched by hand so that the next read
+    // takes the daemon's answer — including whatever name it gave the
+    // connection it just created.
+    cache.known_at = None;
+    Ok(())
+}
+
+/// Write a supplied passphrase into a saved connection, so that
+/// activating it uses the corrected secret instead of the stored one.
+///
+/// The scheme the secret goes under is the one the saved profile
+/// already uses, read back out of it: an `802.11` profile's key
+/// management says which secret slot there is (`psk` for wpa-psk and
+/// sae, `wep-key0` for WEP), and writing the same slot keeps the
+/// profile the same kind of connection it was. A profile with no
+/// passphrase slot — enterprise, or open — has nowhere for the secret
+/// to go, so the update is refused with a sentence rather than
+/// silently leaving the stored secret in place to fail again.
+///
+/// The length rules are the same ones a fresh join takes
+/// ([`passphrase_ok_for`]), checked against the profile's scheme, so a
+/// corrected secret is held to what a first secret is.
+fn update_saved_secret(
+    connection: &crate::dbus::sync::Connection,
+    saved: &zbus::OwnedObjectPath,
+    ssid: &str,
+    passphrase: &str,
+) -> Result<(), String> {
+    let saved_proxy = proxy(
+        connection,
+        saved.as_str(),
+        "org.freedesktop.NetworkManager.Settings.Connection",
+    )
+    .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+    type Settings = HashMap<String, HashMap<String, zbus::OwnedVariant>>;
+    let sections: Settings = saved_proxy
+        .method("GetSettings", &())
+        .map_err(crate::dbus_util::complaint)?;
+    let scheme = sections
+        .get("802-11-wireless-security")
+        .and_then(|section| section.get("key-mgmt"))
+        .and_then(|value| String::try_from(value.clone()).ok())
+        .unwrap_or_default();
+    let (slot, scheme_security) = match secret_slot_for(scheme.as_str()) {
+        Some(pair) => pair,
+        None => {
+            return Err(format!(
+                "failed to join {ssid:?}: the saved connection for it takes no \
+                 passphrase (key management {scheme:?}); a typed passphrase cannot \
+                 replace its secret"
+            ));
+        }
+    };
+    if !passphrase_ok_for(passphrase, scheme_security) {
+        let what = if scheme_security == "wep" {
+            "a WEP key must be 5, 13, 16 or 29 characters, or 10, 26, 32 or 58 hex digits"
+        } else {
+            "a passphrase must be between 8 and 63 characters"
+        };
+        return Err(format!("failed to join {ssid:?}: {what}"));
+    }
+    let mut section: HashMap<&str, zbus::Variant> = HashMap::new();
+    section.insert(slot, zbus::Variant::from(passphrase));
+    // `Update` takes the whole connection; a partial write is
+    // `Update2` with a flags argument. The daemon merges a settings
+    // document given here into the stored one, so the one section is
+    // enough — the same shape `AddAndActivateConnection` took above.
+    let mut document: HashMap<&str, HashMap<&str, zbus::Variant>> = HashMap::new();
+    document.insert("802-11-wireless-security", section);
+    saved_proxy
+        .method::<_, ()>("Update", &(document,))
+        .map_err(crate::dbus_util::complaint)
+}
+
+fn disconnect_now(connection: &crate::dbus::sync::Connection) -> Result<(), String> {
+    let device =
+        wireless_device(connection).ok_or_else(|| "there is no wireless device".to_owned())?;
+    let device_proxy = proxy(
+        connection,
+        device.as_str(),
+        "org.freedesktop.NetworkManager.Device",
+    )
+    .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+    device_proxy
+        .method::<(), ()>("Disconnect", &())
+        .map_err(crate::dbus_util::complaint)
+}
+
+fn set_radio_now(
+    connection: &crate::dbus::sync::Connection,
+    enabled: Option<bool>,
+) -> Result<(), String> {
+    let manager = proxy(connection, MANAGER_PATH, NM)
+        .ok_or_else(|| "NetworkManager is not answering".to_owned())?;
+    let enabled = match enabled {
+        Some(enabled) => enabled,
+        None => !manager.property::<bool>("WirelessEnabled").unwrap_or(false),
+    };
+    manager
+        .put_property("WirelessEnabled", enabled)
+        .map_err(crate::dbus_util::complaint)
 }
 
 /// Read the daemon, on the thread [`Worker::read`] hands the work to.
@@ -2577,5 +2726,31 @@ mod tests {
         assert!(snapshot.available, "answering false is still answering");
         assert!(!snapshot.enabled, "`WirelessEnabled` answered false");
         assert_eq!(snapshot.state, "disconnected");
+    }
+
+    #[test]
+    fn stream_ended_queues_and_drives_respawn_policy() {
+        let (commands, inbox) = mpsc::channel();
+        note_feed_ended(&commands);
+        let command = inbox.recv().expect("StreamEnded queued");
+        assert!(stream_ended(&command));
+        assert!(!stream_ended(&Command::Refresh));
+        assert!(!stream_ended(&Command::Watch(true)));
+
+        assert!(!worth_a_replacement(&Command::Watch(false)));
+        assert!(!worth_a_replacement(&Command::Refresh));
+        assert!(!worth_a_replacement(&Command::StreamEnded));
+        assert!(worth_a_replacement(&Command::Watch(true)));
+        assert!(worth_a_replacement(&Command::Disconnect));
+        assert!(worth_a_replacement(&Command::Radio(None)));
+        assert!(worth_a_replacement(&Command::Connect {
+            ssid: "wifi".to_owned(),
+            passphrase: None,
+        }));
+
+        // Timeout wording passes through `connect_error` without being
+        // mislabelled as a daemon refusal.
+        let timeout_err = format!("NetworkManager is not answering within {BUS_TIMEOUT:?}");
+        assert_eq!(connect_error(timeout_err.clone()), timeout_err);
     }
 }

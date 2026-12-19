@@ -34,7 +34,9 @@ use crate::dbus::sync::ObjectServerExt as _;
 // calloop nested inside it.
 
 use crate::dbus::sync::NameRequestExt as _;
+use crate::dbus_util::Deadline;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant};
@@ -123,7 +125,7 @@ struct Inner {
 
 /// Everything holding idle off, shared between the two interfaces.
 #[derive(Clone, Default)]
-pub struct Registry(Arc<Mutex<Inner>>);
+pub struct Registry(Arc<Mutex<Inner>>, Arc<AtomicBool>);
 
 /// One row, with the client's own strings bounded before they are stored or
 /// logged.
@@ -302,6 +304,37 @@ impl Registry {
         self.inner().portal.clone()
     }
 
+    /// Record a `SimulateUserActivity` call, returning `true` only when this
+    /// caller transitioned the pending bit from false to true and should send
+    /// [`Message::Activity`] on the calloop channel.
+    fn note_activity(&self) -> bool {
+        !self.1.swap(true, Ordering::AcqRel)
+    }
+
+    /// Clear the coalescing bit once the compositor has received
+    /// [`Message::Activity`], so the next call sends again.
+    pub fn clear_activity(&self) {
+        self.1.store(false, Ordering::Release);
+    }
+
+    /// Coalesced send helper for `SimulateUserActivity`: at most one
+    /// [`Message::Activity`] is queued while the compositor has not yet
+    /// drained the channel. Clears the bit on send failure so a transient
+    /// disconnect or error does not latch it permanently.
+    fn send_activity(
+        &self,
+        sender: &smithay::reexports::calloop::channel::Sender<Message>,
+    ) -> bool {
+        if !self.note_activity() {
+            return false;
+        }
+        if sender.send(Message::Activity).is_err() {
+            self.clear_activity();
+            return false;
+        }
+        true
+    }
+
     #[cfg(test)]
     fn holds(&self) -> usize {
         let inner = self.inner();
@@ -393,7 +426,7 @@ impl ScreenSaver {
     /// back. It goes through the same path a keypress does, so a blanked
     /// screen comes back on.
     fn simulate_user_activity(&self) {
-        let _ = self.sender.send(Message::Activity);
+        self.registry.send_activity(&self.sender);
     }
 }
 
@@ -605,6 +638,16 @@ impl RequestObject {
     }
 }
 
+/// How long any single call on the ScreenSaver connection may run.
+///
+/// zbus's default is no bound at all, so a bus daemon that stopped answering
+/// left calling threads waiting forever. Matches `notification.rs`.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long startup waits for the bus before giving up on the ScreenSaver
+/// interface. Matches `notification.rs`.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Claim `org.freedesktop.ScreenSaver` and start answering.
 ///
 /// A failure is not fatal, on the same terms as every other bus service here:
@@ -616,29 +659,53 @@ pub fn start(
     sender: smithay::reexports::calloop::channel::Sender<Message>,
     session_compositor: bool,
 ) -> anyhow::Result<crate::dbus::sync::Connection> {
-    let mut builder = crate::dbus::sync::connection::Builder::session();
-    for path in SCREENSAVER_PATHS {
-        builder = builder.serve_at(
-            path,
-            ScreenSaver {
-                registry: registry.clone(),
-                sender: sender.clone(),
-            },
-        );
-    }
-    let connection = builder.build_blocking()?;
+    let server_registry = registry.clone();
+    let built = crate::dbus_util::with_deadline(
+        START_TIMEOUT,
+        "inhibit-bus",
+        move || -> anyhow::Result<crate::dbus::sync::Connection> {
+            let mut builder =
+                crate::dbus::sync::connection::Builder::session().method_timeout(CALL_TIMEOUT);
+            for path in SCREENSAVER_PATHS {
+                builder = builder.serve_at(
+                    path,
+                    ScreenSaver {
+                        registry: server_registry.clone(),
+                        sender: sender.clone(),
+                    },
+                );
+            }
+            let connection = builder.build_blocking()?;
 
-    // With `crate::dbus::name_flags`, like every other name here: queued for
-    // rather than taken, so a screensaver daemon somebody started on purpose
-    // wins and this gets the name back when that daemon exits.
-    // Asked for at all only by the session's own compositor — see
-    // `crate::dbus::may_claim`, the rule this obeys like every other name.
-    if crate::dbus::may_claim(session_compositor) {
-        let reply = connection.take_name(SCREENSAVER_NAME, crate::dbus::name_flags());
-        crate::dbus::log_name_reply(SCREENSAVER_NAME, reply);
-    } else {
-        crate::dbus::log_name_skipped(SCREENSAVER_NAME);
-    }
+            // With `crate::dbus::name_flags`, like every other name here: queued for
+            // rather than taken, so a screensaver daemon somebody started on purpose
+            // wins and this gets the name back when that daemon exits.
+            // Asked for at all only by the session's own compositor — see
+            // `crate::dbus::may_claim`, the rule this obeys like every other name.
+            if crate::dbus::may_claim(session_compositor) {
+                let reply = connection.take_name(SCREENSAVER_NAME, crate::dbus::name_flags());
+                crate::dbus::log_name_reply(SCREENSAVER_NAME, reply);
+            } else {
+                crate::dbus::log_name_skipped(SCREENSAVER_NAME);
+            }
+
+            Ok(connection)
+        },
+    );
+    let connection = match built {
+        Deadline::Answered(Ok(connection)) => connection,
+        Deadline::Answered(Err(e)) => return Err(e),
+        Deadline::Expired => {
+            return Err(anyhow::anyhow!(
+                "the session bus did not answer within {START_TIMEOUT:?}"
+            ));
+        }
+        Deadline::Unspawned(error) => {
+            return Err(anyhow::anyhow!(
+                "the session bus could not be asked: no deadline thread: {error}"
+            ));
+        }
+    };
 
     watch_owners(connection.clone(), registry);
     Ok(connection)
@@ -1176,5 +1243,36 @@ mod tests {
         );
         assert_eq!(registry.holds(), MAX_HOLDS_PER_OWNER);
         assert!(registry.inhibited(), "the holds already taken still stand");
+    }
+
+    /// A burst of `SimulateUserActivity` calls queues a single message until
+    /// the compositor drains it and clears the pending bit; a send failure
+    /// clears the bit so it cannot latch permanently.
+    #[test]
+    fn simulate_user_activity_coalesces_until_cleared() {
+        let registry = registry();
+        let (sender, receiver) = smithay::reexports::calloop::channel::channel();
+
+        assert!(registry.send_activity(&sender));
+        assert!(!registry.send_activity(&sender));
+        assert!(!registry.send_activity(&sender));
+        assert!(matches!(receiver.try_recv(), Ok(Message::Activity)));
+        assert!(receiver.try_recv().is_err(), "burst must coalesce to one");
+
+        // Still latched until the compositor clears it.
+        assert!(!registry.send_activity(&sender));
+        assert!(receiver.try_recv().is_err());
+
+        registry.clear_activity();
+        assert!(registry.send_activity(&sender));
+        assert!(matches!(receiver.try_recv(), Ok(Message::Activity)));
+
+        // A failed send must not leave the bit stuck true.
+        registry.clear_activity();
+        drop(receiver);
+        assert!(!registry.send_activity(&sender));
+        let (sender2, receiver2) = smithay::reexports::calloop::channel::channel();
+        assert!(registry.send_activity(&sender2));
+        assert!(matches!(receiver2.try_recv(), Ok(Message::Activity)));
     }
 }
