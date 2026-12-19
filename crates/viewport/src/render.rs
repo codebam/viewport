@@ -804,36 +804,6 @@ where
                 continue;
             }
         }
-        // This window's border, above the windows it is stacked over and below
-        // its own surface's popups. The sides only: the middle is the client,
-        // and the shell's buffer has the desktop behind it rather than a hole.
-        if let Some(shell) = frame.shell.as_ref() {
-            for (id, side) in overlay {
-                let Some(element) = shell_element(renderer, shell, id.clone()) else {
-                    break;
-                };
-                let Some(cropped) = CropRenderElement::from_element(element, scale, *side) else {
-                    continue;
-                };
-                match overlay_rounded {
-                    Some((rect, radius)) => {
-                        // `within`, not the window cut: a side is a piece of
-                        // the shell's buffer, and past the frame's antialiased
-                        // outer arc that buffer is whatever the page drew
-                        // behind the frame — over another window, wallpaper.
-                        // The staircase stays a hair inside the arc rather
-                        // than a hair past it.
-                        if let Some(rounded) = RoundedRenderElement::from_element_within(
-                            cropped, scale, *rect, *radius,
-                        ) {
-                            elements.push(OutputElement::from(rounded));
-                        }
-                    }
-                    None => elements.push(OutputElement::from(cropped)),
-                }
-            }
-        }
-
         // Popups first and unclipped, drawn over everything below.
         //
         // A menu overflows the window that opened it — that is what a menu is
@@ -910,6 +880,38 @@ where
                     }));
                 } else {
                     elements.extend(drawn.into_iter().map(OutputElement::from));
+                }
+            }
+        }
+
+        // This window's border, above the windows it is stacked over and below
+        // its own surface's popups. The sides only: the middle is the client,
+        // and the shell's buffer has the desktop behind it rather than a hole.
+        // Pushed after popups (front-to-back order) so menus opening across a
+        // floating window's edge are never painted over by the border stripe.
+        if let Some(shell) = frame.shell.as_ref() {
+            for (id, side) in overlay {
+                let Some(element) = shell_element(renderer, shell, id.clone()) else {
+                    break;
+                };
+                let Some(cropped) = CropRenderElement::from_element(element, scale, *side) else {
+                    continue;
+                };
+                match overlay_rounded {
+                    Some((rect, radius)) => {
+                        // `within`, not the window cut: a side is a piece of
+                        // the shell's buffer, and past the frame's antialiased
+                        // outer arc that buffer is whatever the page drew
+                        // behind the frame — over another window, wallpaper.
+                        // The staircase stays a hair inside the arc rather
+                        // than a hair past it.
+                        if let Some(rounded) = RoundedRenderElement::from_element_within(
+                            cropped, scale, *rect, *radius,
+                        ) {
+                            elements.push(OutputElement::from(rounded));
+                        }
+                    }
+                    None => elements.push(OutputElement::from(cropped)),
                 }
             }
         }
@@ -2431,5 +2433,37 @@ mod tests {
         assert!(extreme.size.w >= 0 && extreme.size.h >= 0);
         let pt = point_to_physical_i64((i32::MIN, i32::MAX).into(), (500, -500).into(), 2.0);
         assert_eq!(pt, Point::from((i32::MIN, i32::MAX)));
+    }
+
+    /// `layers()` builds elements front-to-back (cursor first, shell last).
+    /// A floating window's border `overlay` sides must be pushed after the
+    /// window's own popups and before the window's own surface elements, so a
+    /// menu opening across the window's edge is never covered by the border.
+    #[test]
+    fn floating_border_overlay_is_pushed_after_popups_and_before_window_surface() {
+        let source = include_str!("render.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let layers_at = source.find("fn layers<R>(").expect("the layers function");
+        let window_loop = source[layers_at..]
+            .find("for WindowFrame {")
+            .expect("the window loop in layers");
+        let body = &source[layers_at + window_loop..];
+        let popups_at = body
+            .find("PopupManager::popups_for_surface")
+            .expect("the popup push block");
+        let overlay_at = body
+            .find("for (id, side) in overlay {")
+            .expect("the floating border overlay push block");
+        let surface_at = body
+            .find("let surfaces: Vec<SurfaceElement<R>> =")
+            .expect("the window surface push block");
+        assert!(
+            popups_at < overlay_at,
+            "popups must be pushed before floating border overlay sides in front-to-back order"
+        );
+        assert!(
+            overlay_at < surface_at,
+            "floating border overlay sides must be pushed before the window's own surface"
+        );
     }
 }
