@@ -1391,10 +1391,7 @@ mod tests {
         );
         // An error with no errno is still backed off rather than spun on.
         assert_eq!(
-            accept_failure(&std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "unknown accept failure"
-            )),
+            accept_failure(&std::io::Error::other("unknown accept failure")),
             AcceptFailure::RetryAfter(ACCEPT_BACKOFF)
         );
         // A listener that is closed or not a socket cannot accept again.
