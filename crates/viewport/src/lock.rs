@@ -300,6 +300,9 @@ const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_BUF_ERR: c_int = 5;
 const PAM_CONV_ERR: c_int = 19;
+/// libpam's documented maximum conversation batch. Checking it before the
+/// allocation also makes every conversion and pointer offset below bounded.
+const PAM_MAX_NUM_MSG: c_int = 32;
 /// Refuse an empty password outright rather than letting a module decide that
 /// a blank one is fine. A lock screen where Enter is the password is not one.
 const PAM_DISALLOW_NULL_AUTHTOK: c_int = 0x0001;
@@ -487,7 +490,12 @@ unsafe extern "C" fn converse(
     // response array is only handed to PAM on the success path, so a panic
     // before that leaks it at worst and fails the conversation cleanly.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if count <= 0 || messages.is_null() || responses.is_null() || appdata.is_null() {
+        if count <= 0
+            || count > PAM_MAX_NUM_MSG
+            || messages.is_null()
+            || responses.is_null()
+            || appdata.is_null()
+        {
             return PAM_CONV_ERR;
         }
         // SAFETY: the contract above.
@@ -561,6 +569,13 @@ fn authenticate(
     user: &str,
     password: &Secret,
 ) -> Result<(), String> {
+    // The flag passed to pam_authenticate below asks modules to reject an
+    // empty token; it is not an application-side guarantee. Fail closed here,
+    // before any module gets to apply a more permissive policy of its own.
+    if password.expose().is_empty() {
+        return Err("an empty password cannot unlock this session".to_owned());
+    }
+
     let (Ok(service_c), Ok(user_c), Ok(password_c)) = (
         CString::new(service),
         CString::new(user),
@@ -772,6 +787,273 @@ mod tests {
             },
             PAM_CONV_ERR
         );
+    }
+
+    /// Invalid counts and null hands fail before any pointer is followed or an
+    /// answer is allocated. Use valid pointers wherever one argument is not
+    /// under test so each rejection names its own precondition.
+    #[test]
+    fn invalid_conversation_arguments_are_refused_without_answers() {
+        let password = CString::new("hunter2").unwrap();
+        let prompt = PamMessage {
+            style: PAM_PROMPT_ECHO_OFF,
+            msg: c"Password:".as_ptr(),
+        };
+        let messages: [*const PamMessage; 1] = [&prompt];
+        let appdata = &password as *const CString as *mut c_void;
+        let mut responses: *mut PamResponse = std::ptr::null_mut();
+
+        // SAFETY: every call supplies valid storage for the arguments that are
+        // not deliberately null; the callback must reject the invalid one.
+        unsafe {
+            assert_eq!(
+                converse(1, std::ptr::null(), &mut responses, appdata),
+                PAM_CONV_ERR
+            );
+            assert_eq!(
+                converse(1, messages.as_ptr(), std::ptr::null_mut(), appdata),
+                PAM_CONV_ERR
+            );
+            assert_eq!(
+                converse(1, messages.as_ptr(), &mut responses, std::ptr::null_mut()),
+                PAM_CONV_ERR
+            );
+            for count in [0, -1] {
+                assert_eq!(
+                    converse(count, messages.as_ptr(), &mut responses, appdata),
+                    PAM_CONV_ERR
+                );
+            }
+        }
+        assert!(responses.is_null());
+    }
+
+    /// A mixed PAM batch owns one response slot per question, including empty
+    /// slots for notices and null messages. Every prompt receives its own
+    /// C-allocated copy, and cleanup visits each allocation exactly once.
+    #[test]
+    fn a_multi_question_conversation_has_independent_complete_responses() {
+        const PAM_ERROR_MSG: c_int = 3;
+        const PAM_TEXT_INFO: c_int = 4;
+
+        let password = CString::new("hunter2").unwrap();
+        let prompts = [
+            PamMessage {
+                style: PAM_PROMPT_ECHO_OFF,
+                msg: c"Password:".as_ptr(),
+            },
+            PamMessage {
+                style: PAM_ERROR_MSG,
+                msg: c"first factor failed".as_ptr(),
+            },
+            PamMessage {
+                style: PAM_PROMPT_ECHO_ON,
+                msg: c"One-time code:".as_ptr(),
+            },
+            PamMessage {
+                style: PAM_TEXT_INFO,
+                msg: c"try again".as_ptr(),
+            },
+        ];
+        let messages = [
+            &prompts[0] as *const PamMessage,
+            &prompts[1] as *const PamMessage,
+            std::ptr::null(),
+            &prompts[2] as *const PamMessage,
+            &prompts[3] as *const PamMessage,
+        ];
+        let mut responses: *mut PamResponse = std::ptr::null_mut();
+
+        // SAFETY: all five message slots and the output pointer are valid for
+        // the call, and `password` outlives it as libpam requires.
+        let outcome = unsafe {
+            converse(
+                messages.len() as c_int,
+                messages.as_ptr(),
+                &mut responses,
+                &password as *const CString as *mut c_void,
+            )
+        };
+        assert_eq!(outcome, PAM_SUCCESS);
+        assert!(!responses.is_null());
+
+        // SAFETY: a successful conversation returned `messages.len()` slots.
+        // Inspect them before handing the whole allocation to its one cleanup.
+        unsafe {
+            for at in [0_isize, 3] {
+                let response = &*responses.offset(at);
+                assert_eq!(CStr::from_ptr(response.resp), c"hunter2");
+                assert_eq!(response.retcode, 0);
+            }
+            assert_ne!((*responses).resp, (*responses.offset(3)).resp);
+            for at in [1_isize, 2, 4] {
+                let response = &*responses.offset(at);
+                assert!(response.resp.is_null());
+                assert_eq!(response.retcode, 0);
+            }
+            free_responses(responses, messages.len() as isize);
+        }
+    }
+
+    /// Empty is still a C string: the response pointer must not be confused
+    /// with allocation failure merely because its first byte is the NUL.
+    #[test]
+    fn an_empty_password_has_a_present_but_empty_c_response() {
+        let password = CString::new("").unwrap();
+        let prompt = PamMessage {
+            style: PAM_PROMPT_ECHO_OFF,
+            msg: c"Password:".as_ptr(),
+        };
+        let messages: [*const PamMessage; 1] = [&prompt];
+        let mut responses: *mut PamResponse = std::ptr::null_mut();
+
+        // SAFETY: the prompt, output slot and password satisfy the callback's
+        // contract. A successful response is cleaned up with its C allocator.
+        unsafe {
+            assert_eq!(
+                converse(
+                    1,
+                    messages.as_ptr(),
+                    &mut responses,
+                    &password as *const CString as *mut c_void,
+                ),
+                PAM_SUCCESS
+            );
+            assert!(!responses.is_null());
+            assert!(!(*responses).resp.is_null());
+            assert_eq!(CStr::from_ptr((*responses).resp), c"");
+            free_responses(responses, 1);
+        }
+    }
+
+    /// libpam's PAM_MAX_NUM_MSG is 32. Larger batches are malformed and must
+    /// be refused before they turn into an attacker-sized allocation and walk.
+    #[test]
+    fn an_excessive_prompt_count_is_refused_before_allocation() {
+        let password = CString::new("hunter2").unwrap();
+        let prompts: Vec<PamMessage> = (0..33)
+            .map(|_| PamMessage {
+                style: 3, // PAM_ERROR_MSG: no response string to allocate.
+                msg: c"notice".as_ptr(),
+            })
+            .collect();
+        let messages: Vec<*const PamMessage> = prompts
+            .iter()
+            .map(|prompt| prompt as *const PamMessage)
+            .collect();
+        let mut responses: *mut PamResponse = std::ptr::null_mut();
+
+        // The documented maximum itself remains valid.
+        // SAFETY: the arrays have more than enough entries for this call, and
+        // the successful response is reclaimed immediately below.
+        assert_eq!(
+            unsafe {
+                converse(
+                    PAM_MAX_NUM_MSG,
+                    messages.as_ptr(),
+                    &mut responses,
+                    &password as *const CString as *mut c_void,
+                )
+            },
+            PAM_SUCCESS
+        );
+        // SAFETY: the boundary call returned 32 calloc'd notice slots.
+        unsafe { free_responses(responses, PAM_MAX_NUM_MSG as isize) };
+        responses = std::ptr::null_mut();
+
+        // SAFETY: the arrays really have 33 entries, so this also demonstrates
+        // that the count itself, not a short messages array, is rejected.
+        let outcome = unsafe {
+            converse(
+                messages.len() as c_int,
+                messages.as_ptr(),
+                &mut responses,
+                &password as *const CString as *mut c_void,
+            )
+        };
+        if outcome == PAM_SUCCESS {
+            // SAFETY: this is the old successful result; clean it up before
+            // asserting the required refusal so the red regression has no leak.
+            unsafe { free_responses(responses, messages.len() as isize) };
+            responses = std::ptr::null_mut();
+        }
+        assert_eq!(outcome, PAM_CONV_ERR);
+        assert!(responses.is_null());
+
+        // A huge count must take the same early exit, without first attempting
+        // a near-address-space-sized calloc or walking beyond this short array.
+        // SAFETY: the rejection above is count-only and happens before the
+        // messages pointer is dereferenced or used for pointer arithmetic.
+        assert_eq!(
+            unsafe {
+                converse(
+                    c_int::MAX,
+                    messages.as_ptr(),
+                    &mut responses,
+                    &password as *const CString as *mut c_void,
+                )
+            },
+            PAM_CONV_ERR
+        );
+        assert!(responses.is_null());
+    }
+
+    static PAM_START_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn counting_pam_start(
+        _service: *const c_char,
+        _user: *const c_char,
+        _conversation: *const PamConv,
+        _handle: *mut *mut c_void,
+    ) -> c_int {
+        PAM_START_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PAM_CONV_ERR
+    }
+
+    unsafe extern "C" fn unused_pam_call(_handle: *mut c_void, _flags: c_int) -> c_int {
+        PAM_CONV_ERR
+    }
+
+    unsafe extern "C" fn unused_pam_strerror(_handle: *mut c_void, _code: c_int) -> *const c_char {
+        std::ptr::null()
+    }
+
+    fn library_that_counts_start_calls() -> Library {
+        Library {
+            start: counting_pam_start,
+            authenticate: unused_pam_call,
+            acct_mgmt: unused_pam_call,
+            setcred: unused_pam_call,
+            end: unused_pam_call,
+            strerror: unused_pam_strerror,
+        }
+    }
+
+    /// Interior NULs cannot be represented by PAM's C API and never reach it.
+    #[test]
+    fn a_password_with_an_interior_nul_is_refused_before_pam() {
+        PAM_START_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let library = library_that_counts_start_calls();
+        let password = Secret("hunter\0two".to_owned());
+        assert_eq!(
+            authenticate(&library, "login", "user", &password),
+            Err("that is not a password this machine could have".to_owned())
+        );
+        assert_eq!(PAM_START_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// PAM_DISALLOW_NULL_AUTHTOK is a flag modules may honor, not an
+    /// application-side check. The lock screen itself must refuse empty input.
+    #[test]
+    fn an_empty_password_is_refused_before_pam() {
+        PAM_START_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let library = library_that_counts_start_calls();
+        let password = Secret(String::new());
+        assert_eq!(
+            authenticate(&library, "login", "user", &password),
+            Err("an empty password cannot unlock this session".to_owned())
+        );
+        assert_eq!(PAM_START_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
