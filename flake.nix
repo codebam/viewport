@@ -64,7 +64,7 @@
         # ships the GTK port only (no Source/WebKit/UIProcess/API/wpe, no
         # Source/cmake/OptionsWPE.cmake). WPE is a separate upstream release.
         #
-        # So: same WebKit base version as nixpkgs' webkitgtk (2.54.2), but the
+        # So: same WebKit base version as nixpkgs' webkitgtk (2.54.3), but the
         # WPE tarball, and we inherit nixpkgs' dependency closure rather than
         # re-deriving ~40 buildInputs by hand.
         #
@@ -79,7 +79,7 @@
         # 2.0 and gives us WPEDisplay/WPEView subclassing plus WPEBufferDMABuf.
         # That drops libwpe and libwpe-fdo from the graph entirely.
         # ------------------------------------------------------------------
-        wpewebkitVersion = "2.54.2";
+        wpewebkitVersion = "2.54.3";
         wpewebkit = assert pkgs.lib.assertMsg
           (wpewebkitVersion == pkgs.webkitgtk_6_0.version)
           "wpewebkit pins WebKit ${wpewebkitVersion}, but nixpkgs' webkitgtk is ${pkgs.webkitgtk_6_0.version}: the WPE backend would silently stay on an old WebKit while every other backend tracks nixpkgs. Bump wpewebkitVersion (name, version, src url, and the tarball hash) together with nixpkgs, or pin nixpkgs.";
@@ -102,7 +102,7 @@
 
           src = pkgs.fetchurl {
             url = "https://wpewebkit.org/releases/wpewebkit-${wpewebkitVersion}.tar.xz";
-            hash = "sha256-8yhOGeR/y1rIxjwuHBE9vWWyQj64pUX1s0VweCkAT1Y=";
+            hash = "sha256-eHr9Mq4j6sBhYhRlOQ9EpGLodKnrq6C2VSHXI3+opeQ=";
           };
 
           # Most of nixpkgs' webkitgtk patches target the GTK port's layout,
@@ -979,7 +979,7 @@
             # Both are prebuilt in cache.nixos.org, which is the entire point
             # of that backend: it costs this shell a download, where the WPE
             # backend costs a four-hour WebKit build no cache has. Same WebKit
-            # version underneath — 2.54.2 — different port.
+            # version underneath — 2.54.3 — different port.
             gtk4
             webkitgtk_6_0
 
