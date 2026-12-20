@@ -352,6 +352,10 @@ impl WebView {
             // struct would let WebKit emit into freed memory.
             let signal = CString::new("script-message-received::viewport").unwrap();
             let messages = Box::into_raw(messages);
+            // `GCallback` erases the concrete function signature at this API
+            // boundary. GLib's marshaller for this signal calls the handler
+            // with `(manager, JSCValue, user_data)`, exactly the concrete ABI
+            // of `on_script_message`; it never calls the erased no-arg type.
             let script_handler = g_signal_connect_data(
                 manager,
                 signal.as_ptr(),
@@ -409,6 +413,9 @@ impl WebView {
             // `Box<Box<dyn CrashSink>>` through its destroy notifier.
             let terminated = CString::new("web-process-terminated").unwrap();
             let crash = Box::into_raw(crash);
+            // The same `GCallback` erasure is sound here: this signal's
+            // marshaller supplies `(view, reason, user_data)`, where `reason`
+            // is WebKit's 32-bit C enum, matching the concrete callback ABI.
             let terminated_handler = g_signal_connect_data(
                 view,
                 terminated.as_ptr(),
@@ -696,7 +703,8 @@ unsafe extern "C" fn on_script_message(
 
         // Accept either a JSON string or a live object, so page authors can
         // call postMessage({...}) without stringifying by hand — same as the
-        // C build.
+        // C build. Both conversions return a newly allocated, nul-terminated
+        // string (or null): `CStr` only borrows it until the `g_free` below.
         let text = if jsc_value_is_string(value) != 0 {
             jsc_value_to_string(value)
         } else {

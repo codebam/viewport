@@ -420,7 +420,9 @@ impl std::fmt::Debug for Display {
 /// than [`ShimFrame`] carries, a negative fd — which is not a valid
 /// `BorrowedFd` and would be immediate UB in `borrow_raw` — or a duplicate
 /// that failed. The fds are borrowed for the duration of the callback, so
-/// anything kept has to be duplicated.
+/// anything kept has to be duplicated. The `Vec` owns each clone made so far,
+/// so every early return closes those clones exactly once and never closes
+/// the shim's originals.
 ///
 /// # Safety
 ///
@@ -499,6 +501,10 @@ unsafe extern "C" fn render_frame(user: *mut c_void, frame: *const ShimFrame) ->
             None
         };
 
+        // WebKit retains the `WPEBuffer` behind `raw.token`; Rust never unrefs
+        // or frees that borrowed handle here. A sink that accepts the frame
+        // takes its done/release obligation. A false return or unwind drops
+        // only the owned fd clones while C takes the failed-frame path.
         (*user).sink.frame(
             Frame {
                 planes,
