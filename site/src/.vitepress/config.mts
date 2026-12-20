@@ -108,6 +108,7 @@ export default defineConfig({
         items: [
           { text: 'Stability', link: '/docs/stability' },
           { text: 'Roadmap', link: '/docs/roadmap' },
+          { text: 'Roadmap history', link: '/docs/roadmap-history' },
           { text: 'Glossary', link: '/docs/glossary' },
           {
             text: 'Audits',
