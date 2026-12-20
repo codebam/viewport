@@ -124,7 +124,7 @@ neither is a browser engine — `libWPEBackend-fdo-1.0.so` contains zero WebKit
 symbols. They are the backend ABI and one implementation of it. The engine,
 `libWPEWebKit`, is not packaged in nixpkgs at all, and the `webkitgtk` tarball
 cannot be rebuilt with `-DPORT=WPE` because it ships the GTK port only. So the
-flake builds WPE WebKit from the separate upstream `wpewebkit-2.54.2.tar.xz`.
+flake builds WPE WebKit from the separate upstream `wpewebkit-2.54.3.tar.xz`.
 
 Since we compile the engine either way, we build it with
 `-DENABLE_WPE_PLATFORM=ON`. That drops `libwpe` and `libwpe-fdo` entirely and
