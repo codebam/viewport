@@ -11,6 +11,98 @@ to summarise rather than to duplicate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Menus and other popups belonging to a floating window now draw above its
+  border sides instead of being painted over by the border stripe. A
+  non-finite or negative policy opacity also falls back to the default instead
+  of feeding `NaN` into the renderer's opacity arithmetic.
+- Touch and tablet taps focus managed X11 windows rather than mistaking them
+  for override-redirect windows. X11 fullscreen, maximized and hidden state is
+  now answered only on real transitions, including transitions initiated by
+  the shell, and maximize/minimize requests look up the intended X11 view.
+- Synthetic button injection now releases input grabs while locked, touch
+  injection uses the lock-aware helpers, and tablet motion/proximity and drag
+  starts are guarded while locked. Tablet actions in a locked session no
+  longer count as deliberate user activity.
+- The built-in lock zeroes and frees partially allocated PAM response buffers
+  on an allocation failure, and handles a null dynamic-loader error pointer
+  instead of constructing a C string from it.
+- Forcing GLES no longer requires `libvulkan.so.1`. A Vulkan-to-GLES fallback
+  now recomputes dmabuf feedback and capture capability, and removes the
+  background-effect global when the surviving renderer cannot provide blur,
+  rather than leaving clients with the old renderer's advertised features.
+- Renderer and device recovery restores output gamma and HDR state, and an
+  inactive DRM device is skipped before rendering. Recovery also carries the
+  reopened device's updated backoff state instead of making a pacing decision
+  from the pre-reopen slot.
+- D-Bus work that could wedge a worker now has deadlines and reconnect paths:
+  GlobalShortcuts signals, portal and ScreenSaver connection setup,
+  NetworkManager connect/disconnect/radio operations, and the power/logind
+  sleep watcher. A disconnected NetworkManager or power worker exits cleanly
+  and can be spawned again by the next request.
+- GlobalShortcuts persistence uses a unique mode-0600, no-follow temporary
+  file, refuses symlink targets, and fsyncs both the file and its parent
+  directory. Saves share a bounded writer, repeated idle-activity simulation
+  is coalesced, and GlobalShortcuts and ScreenCast session tables are capped
+  at 32 entries with the protocol's failure response at the ceiling.
+- Tray menu updates and repeated registrations are coalesced instead of
+  growing an unbounded worker queue, and D-Bus deadline waits share one timer
+  thread rather than leaving a sleeping thread behind for every fast reply.
+- The servoshell event log and returned batches are bounded by bytes as well
+  as item count. Transient HTTP accept failures back off, permanent listener
+  failures stop the accept loop, embedded Servo queues live events during a
+  drain, and GTK, Chromium and Servo rate-limit queue-full warnings.
+- Graceful shutdown drains pending asynchronous `settings.json` writes before
+  the compositor's final `_exit`, so a last-moment `config.save` is not lost
+  behind the settings writer's queue.
+
+### Changed
+
+- Rendering and frame pacing avoid repeated work on hot paths: the shell
+  DMA-BUF is imported once per unlocked render pass, surface-tree traversal
+  reuses its output buffers and avoids double-locking surface state, popup
+  alpha maps are shared, frame-barrier walks short-circuit once waiting is
+  known, and empty VRR/damage cases return before allocating.
+- Background-effect commits compare raw blur-region operations before cloning
+  or resolving them. Region subtraction uses inline rectangles and reused
+  scratch storage, and elements rejected by the effects budget no longer
+  allocate their region lists first.
+- Cross-GPU cache hits skip dmabuf-format queries and allocator construction,
+  common buffer keys keep up to four planes inline, and single-GPU DRM render
+  passes avoid secondary-GPU temporary lists. Connector scans defer naming
+  work for connector-less devices, and nested WPE startup reuses the resolved
+  EGL render node.
+- The shell skips duplicate relayouts and settings redraws for an unchanged
+  config, writes only changed output styles, and caches bar, keybinding,
+  wallpaper and animated-border rebuild inputs. Session-restore map walks
+  apply their entry budgets before materialising values.
+- `config.save` prepares and validates the overlay on the caller thread, then
+  coalesces the atomic write, fsync, rename and directory fsync on a bounded
+  per-path writer. Immediate validation and enqueue failures are still
+  refused; a later worker failure is logged and leaves the previous file
+  untouched. Unchanged extension roots skip directory rescans, no-op extension
+  updates do no rescan, and unchanged cursor themes are not rebuilt on reload.
+- CI now runs the OLED wallpaper and stall-watch refusal tests in their
+  intended suites and builds the documentation site on pull requests without
+  deployment credentials. Headless integration runs no longer auto-spawn a
+  WebKitGTK shell that cannot enter its bubblewrap sandbox, and the view IPC
+  harness drains pending configures around its unmap probe.
+- Rebased the Smithay fork onto upstream `ac5991ed` (fork tip `365144ae`) and
+  moved `viewport-vulkan` to `d9088a47`. Upstream now carries the X11
+  `_NET_WM_DESKTOP` unmap-deadlock fix, and the optional DRM-lease handler
+  interface replaces Viewport's obsolete dummy lease fallback.
+- Updated the root workspace lockfile (68 packages), the CEF lockfile (49
+  updates and nine additions), and the Servo lockfile. CEF remains on the 151
+  API line; Servo's source revision and its `winit`, `url` and `euclid` pins
+  are unchanged.
+- Updated the documentation toolchain to VitePress 1.6.4, Wrangler 4.176.0
+  and Vite 7.3.8. GitHub Actions now use `setup-node` 7.2.0, `checkout` 7.0.1
+  and `wrangler-action` 4.1.3, with Dependabot coverage and grouping added for
+  the site and Cargo lockfiles.
+- Refreshed the flake's `nixpkgs`, `crane` and `rust-overlay` inputs. The WPE
+  WebKit source pin follows nixpkgs' WebKit from 2.54.2 to 2.54.3.
+
 ## [0.13.0] - 2026-12-16
 
 ### Fixed

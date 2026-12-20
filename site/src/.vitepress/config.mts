@@ -113,6 +113,7 @@ export default defineConfig({
             text: 'Audits',
             collapsed: true,
             items: [
+              { text: 'Audit — 2026-12-19', link: '/docs/audit-2026-12-19' },
               { text: 'Audit — 2026-11-25', link: '/docs/audit-2026-11-25' },
               { text: 'Audit — 2026-11-24', link: '/docs/audit-2026-11-24' },
               { text: 'Audit — 2026-11-13', link: '/docs/audit-2026-11-13' },
