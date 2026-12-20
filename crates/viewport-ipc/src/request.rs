@@ -32,7 +32,8 @@ pub struct GestureCaptureSpec {
 /// placeholder, and reading the value takes naming the field.
 ///
 /// Serialisation is transparent, because the wire format is a JSON string and
-/// the page knows nothing about this type.
+/// the page knows nothing about this type. A clone owns a separate `String`,
+/// and both it and the original run the same wipe before deallocation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(pub String);
@@ -47,6 +48,129 @@ impl Secret {
     /// The value itself, for the one caller that has to hand it to PAM.
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: NUL is valid UTF-8, so overwriting initialized bytes cannot
+        // violate `String`'s invariant. Every pointer comes from the live,
+        // exclusively borrowed buffer; volatile writes survive optimization.
+        unsafe {
+            for byte in self.0.as_mut_vec() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod secret_drop_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+    const PROBE_LEN: usize = 7;
+    static WATCHED_PTR: AtomicUsize = AtomicUsize::new(0);
+    static OBSERVED_READY: AtomicBool = AtomicBool::new(false);
+    static OBSERVED_BYTES: [AtomicU8; PROBE_LEN] = [
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+    ];
+
+    /// Observe the bytes at the allocator boundary, before `System::dealloc`
+    /// invalidates the pointer. Reading a freed heap allocation in the test
+    /// would make the repro itself undefined behaviour.
+    struct DropObserver;
+
+    unsafe impl GlobalAlloc for DropObserver {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s layout contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if WATCHED_PTR.load(Ordering::Relaxed) == ptr as usize && layout.size() >= PROBE_LEN {
+                for (index, observed) in OBSERVED_BYTES.iter().enumerate() {
+                    // SAFETY: the watched allocation is at least PROBE_LEN bytes,
+                    // and `System::dealloc` has not invalidated it yet.
+                    observed.store(unsafe { ptr.add(index).read() }, Ordering::Relaxed);
+                }
+                WATCHED_PTR.store(0, Ordering::Relaxed);
+                OBSERVED_READY.store(true, Ordering::Release);
+            }
+            // SAFETY: `ptr` and `layout` are the pair passed to this allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: DropObserver = DropObserver;
+
+    fn bytes_at_deallocation(ptr: *const u8, drop_value: impl FnOnce()) -> [u8; PROBE_LEN] {
+        for observed in &OBSERVED_BYTES {
+            observed.store(0, Ordering::Relaxed);
+        }
+        OBSERVED_READY.store(false, Ordering::Relaxed);
+        WATCHED_PTR.store(ptr as usize, Ordering::Relaxed);
+        drop_value();
+        assert!(
+            OBSERVED_READY.load(Ordering::Acquire),
+            "the watched Secret allocation was not deallocated"
+        );
+        std::array::from_fn(|index| OBSERVED_BYTES[index].load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn secret_buffers_are_wiped_on_normal_clone_and_panic_drops() {
+        let secret = Secret("hunter2".to_owned());
+        let ptr = secret.0.as_ptr();
+        assert_eq!(
+            bytes_at_deallocation(ptr, || drop(secret)),
+            [0; PROBE_LEN],
+            "a normal drop must wipe the String before freeing it"
+        );
+
+        let original = Secret("hunter2".to_owned());
+        let cloned = original.clone();
+        assert_ne!(original.0.as_ptr(), cloned.0.as_ptr());
+        let ptr = cloned.0.as_ptr();
+        assert_eq!(
+            bytes_at_deallocation(ptr, || drop(cloned)),
+            [0; PROBE_LEN],
+            "every clone owns a buffer that needs the same wipe"
+        );
+
+        let secret = Secret("hunter2".to_owned());
+        let ptr = secret.0.as_ptr();
+        let observed = bytes_at_deallocation(ptr, || {
+            let outcome = std::panic::catch_unwind(move || {
+                assert_eq!(format!("{secret:?}"), "<secret>");
+                panic!("intentional Secret drop-unwind probe");
+            });
+            assert!(outcome.is_err());
+        });
+        assert_eq!(
+            observed, [0; PROBE_LEN],
+            "drop glue must wipe the String during panic unwinding too"
+        );
+    }
+
+    #[test]
+    fn secret_wire_format_and_debug_output_are_unchanged() {
+        let secret: Secret = serde_json::from_str(r#""hunter2""#).expect("JSON string");
+        assert_eq!(secret.expose(), "hunter2");
+        assert_eq!(
+            serde_json::to_string(&secret).expect("serialize Secret"),
+            r#""hunter2""#
+        );
+        assert_eq!(format!("{secret:?}"), "<secret>");
     }
 }
 
