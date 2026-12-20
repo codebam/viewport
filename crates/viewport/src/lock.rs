@@ -397,6 +397,15 @@ unsafe fn zero_cstr(ptr: *mut c_char) {
     }
 }
 
+/// Wipe an owned byte buffer without letting the compiler elide the writes.
+fn zero_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: every pointer comes from this live, exclusively borrowed slice.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Zero and free previously populated response strings (`0..filled`) and the
 /// outer `calloc`'d response array.
 ///
@@ -417,6 +426,35 @@ unsafe fn free_responses(array: *mut PamResponse, filled: isize) {
             }
         }
         libc::free(array.cast());
+    }
+}
+
+/// The C copy handed to PAM, wiped by its owner on every return and unwind.
+/// On paths that reach `pam_end`, the wipe runs as `authenticate` returns,
+/// after that call; validation and `pam_start` failures take the same guard.
+struct PasswordC(CString);
+
+impl PasswordC {
+    fn new(password: &str) -> Result<Self, Vec<u8>> {
+        CString::new(password).map(Self).map_err(|error| {
+            // `CString::new` has already copied the password into this error.
+            // Return only the wiped bytes rather than leaving them in NulError.
+            let mut bytes = error.into_vec();
+            zero_bytes(&mut bytes);
+            bytes
+        })
+    }
+
+    fn wipe(&mut self) {
+        // SAFETY: this CString is live and exclusively borrowed, and its NUL
+        // terminator is intact until this wipe begins.
+        unsafe { zero_cstr(self.0.as_ptr() as *mut c_char) }
+    }
+}
+
+impl Drop for PasswordC {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -579,7 +617,7 @@ fn authenticate(
     let (Ok(service_c), Ok(user_c), Ok(password_c)) = (
         CString::new(service),
         CString::new(user),
-        CString::new(password.expose()),
+        PasswordC::new(password.expose()),
     ) else {
         // An interior NUL. In the password it is somebody pasting a binary
         // file into the box; there is no way to hand it to a C API, and no
@@ -589,7 +627,7 @@ fn authenticate(
 
     let conversation = PamConv {
         conv: Some(converse),
-        appdata: (&password_c as *const CString) as *mut c_void,
+        appdata: (&password_c.0 as *const CString) as *mut c_void,
     };
     let mut handle: *mut c_void = std::ptr::null_mut();
 
@@ -652,6 +690,55 @@ fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+    const PASSWORD_LEN: usize = 7;
+    static PASSWORD_WATCHED_PTR: AtomicUsize = AtomicUsize::new(0);
+    static PASSWORD_OBSERVED_READY: AtomicBool = AtomicBool::new(false);
+    static PASSWORD_OBSERVED_BYTES: [AtomicU8; PASSWORD_LEN] = [
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+    ];
+
+    /// Capture the C password at its deallocation boundary instead of reading
+    /// it after free. `pam_start` below selects the one allocation to watch.
+    struct PasswordDropObserver;
+
+    unsafe impl GlobalAlloc for PasswordDropObserver {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s layout contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if PASSWORD_WATCHED_PTR.load(Ordering::Relaxed) == ptr as usize
+                && layout.size() >= PASSWORD_LEN
+            {
+                for (index, observed) in PASSWORD_OBSERVED_BYTES.iter().enumerate() {
+                    // SAFETY: this live allocation is at least PASSWORD_LEN bytes,
+                    // and the system allocator has not reclaimed it yet.
+                    observed.store(unsafe { ptr.add(index).read() }, Ordering::Relaxed);
+                }
+                PASSWORD_WATCHED_PTR.store(0, Ordering::Relaxed);
+                PASSWORD_OBSERVED_READY.store(true, Ordering::Release);
+            }
+            // SAFETY: `ptr` and `layout` are the pair passed to this allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: PasswordDropObserver = PasswordDropObserver;
+
+    fn observed_password_bytes() -> [u8; PASSWORD_LEN] {
+        std::array::from_fn(|index| PASSWORD_OBSERVED_BYTES[index].load(Ordering::Relaxed))
+    }
 
     /// The one setting, and what each shape of it means.
     #[test]
@@ -1027,6 +1114,148 @@ mod tests {
             end: unused_pam_call,
             strerror: unused_pam_strerror,
         }
+    }
+
+    const MOCK_START_FAILURE: usize = 0;
+    const MOCK_AUTH_FAILURE: usize = 1;
+    const MOCK_ACCOUNT_FAILURE: usize = 2;
+    const MOCK_SUCCESS: usize = 3;
+    static MOCK_OUTCOME: AtomicUsize = AtomicUsize::new(MOCK_SUCCESS);
+    static PASSWORD_END_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PASSWORD_INTACT_AT_END: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn observing_pam_start(
+        _service: *const c_char,
+        _user: *const c_char,
+        conversation: *const PamConv,
+        handle: *mut *mut c_void,
+    ) -> c_int {
+        // SAFETY: `authenticate` supplies a live conversation, its PasswordC,
+        // and writable handle storage for the duration of this call.
+        let password = unsafe {
+            let conversation = &*conversation;
+            &*(conversation.appdata as *const CString)
+        };
+        PASSWORD_WATCHED_PTR.store(password.as_ptr() as usize, Ordering::Relaxed);
+        // The mocks never dereference the handle; non-null is all they need.
+        unsafe { *handle = std::ptr::dangling_mut::<c_void>() };
+        if MOCK_OUTCOME.load(Ordering::Relaxed) == MOCK_START_FAILURE {
+            PAM_CONV_ERR
+        } else {
+            PAM_SUCCESS
+        }
+    }
+
+    unsafe extern "C" fn observing_pam_end(_handle: *mut c_void, _status: c_int) -> c_int {
+        let ptr = PASSWORD_WATCHED_PTR.load(Ordering::Relaxed) as *const u8;
+        if !ptr.is_null() {
+            // SAFETY: pam_end runs before PasswordC's owner returns and frees
+            // this watched allocation. Never panic across this C ABI boundary.
+            let intact = unsafe { std::slice::from_raw_parts(ptr, PASSWORD_LEN) == b"hunter2" };
+            PASSWORD_INTACT_AT_END.store(intact, Ordering::Relaxed);
+        }
+        PASSWORD_END_CALLS.fetch_add(1, Ordering::Relaxed);
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_pam_authenticate(_handle: *mut c_void, _flags: c_int) -> c_int {
+        if MOCK_OUTCOME.load(Ordering::Relaxed) == MOCK_AUTH_FAILURE {
+            PAM_CONV_ERR
+        } else {
+            PAM_SUCCESS
+        }
+    }
+
+    unsafe extern "C" fn mock_pam_account(_handle: *mut c_void, _flags: c_int) -> c_int {
+        if MOCK_OUTCOME.load(Ordering::Relaxed) == MOCK_ACCOUNT_FAILURE {
+            PAM_CONV_ERR
+        } else {
+            PAM_SUCCESS
+        }
+    }
+
+    unsafe extern "C" fn successful_pam_call(_handle: *mut c_void, _flags: c_int) -> c_int {
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_pam_strerror(_handle: *mut c_void, _code: c_int) -> *const c_char {
+        c"mock PAM refusal".as_ptr()
+    }
+
+    fn mock_library() -> Library {
+        Library {
+            start: observing_pam_start,
+            authenticate: mock_pam_authenticate,
+            acct_mgmt: mock_pam_account,
+            setcred: successful_pam_call,
+            end: observing_pam_end,
+            strerror: mock_pam_strerror,
+        }
+    }
+
+    #[test]
+    fn password_c_is_wiped_after_every_pam_exit_path() {
+        for outcome in [
+            MOCK_START_FAILURE,
+            MOCK_AUTH_FAILURE,
+            MOCK_ACCOUNT_FAILURE,
+            MOCK_SUCCESS,
+        ] {
+            for observed in &PASSWORD_OBSERVED_BYTES {
+                observed.store(0, Ordering::Relaxed);
+            }
+            PASSWORD_WATCHED_PTR.store(0, Ordering::Relaxed);
+            PASSWORD_OBSERVED_READY.store(false, Ordering::Relaxed);
+            PASSWORD_END_CALLS.store(0, Ordering::Relaxed);
+            PASSWORD_INTACT_AT_END.store(false, Ordering::Relaxed);
+            MOCK_OUTCOME.store(outcome, Ordering::Relaxed);
+
+            let result = authenticate(
+                &mock_library(),
+                "login",
+                "user",
+                &Secret("hunter2".to_owned()),
+            );
+            match outcome {
+                MOCK_START_FAILURE => assert_eq!(
+                    result,
+                    Err("the login PAM stack could not be started".to_owned())
+                ),
+                MOCK_AUTH_FAILURE | MOCK_ACCOUNT_FAILURE => {
+                    assert_eq!(result, Err("mock PAM refusal".to_owned()));
+                }
+                MOCK_SUCCESS => assert_eq!(result, Ok(())),
+                _ => unreachable!(),
+            }
+
+            let expected_end_calls = usize::from(outcome != MOCK_START_FAILURE);
+            assert_eq!(
+                PASSWORD_END_CALLS.load(Ordering::Relaxed),
+                expected_end_calls
+            );
+            assert_eq!(
+                PASSWORD_INTACT_AT_END.load(Ordering::Relaxed),
+                outcome != MOCK_START_FAILURE,
+                "the wipe must happen after, not before, pam_end"
+            );
+            assert!(
+                PASSWORD_OBSERVED_READY.load(Ordering::Acquire),
+                "PasswordC was not deallocated on outcome {outcome}"
+            );
+            assert_eq!(
+                observed_password_bytes(),
+                [0; PASSWORD_LEN],
+                "plaintext survived PasswordC on outcome {outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn password_c_nul_error_does_not_retain_plaintext() {
+        let Err(bytes) = PasswordC::new("hunter\0two") else {
+            panic!("an interior NUL must be refused");
+        };
+        assert_eq!(bytes, [0; 10]);
     }
 
     /// Interior NULs cannot be represented by PAM's C API and never reach it.
