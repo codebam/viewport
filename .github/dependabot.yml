@@ -12,6 +12,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # Routine minor and patch bumps arrive as one PR per lockfile; majors
+      # stay separate so each one can be reviewed and built on its own.
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   # The two crates the root manifest excludes; each has its own Cargo.lock, so
   # Dependabot has to be pointed at each directory to see them at all.
@@ -19,6 +25,10 @@ updates:
     directory: /crates/viewport-shell-cef
     schedule:
       interval: weekly
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     ignore:
       # The cef crate's major version IS the CEF line, and the line is pinned
       # to nixpkgs' `cef-binary`: the pre-generated bindings declare
@@ -34,8 +44,19 @@ updates:
     directory: /crates/viewport-shell-servo
     schedule:
       interval: weekly
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: /
+    schedule:
+      interval: weekly
+
+  # The docs site is its own npm project (site/package.json and its own
+  # package-lock.json), so it needs its own npm update entry.
+  - package-ecosystem: npm
+    directory: /site
     schedule:
       interval: weekly
