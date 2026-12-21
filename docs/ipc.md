@@ -448,24 +448,115 @@ The server exposes one MCP tool, `viewport`, whose `action` is:
 
 | Action | Payload |
 | --- | --- |
-| `capture` | optional `since` (a previous `snapshot_id` or seq). Sends one `view.query` and returns `snapshot_id` (opaque `s` + eight hex digits), `seq`, `full`/`delta`, `focused`, every mapped window as `{id, token, title, app_id, output, rect, pid, focused, minimized, floating, tag?}`, the `changed` ids and `removed` ids. A trusted reader gets the `rect` and `pid` card 3 added. `since` sends `view.query` with the mapped seq, so the reply is a delta (`full:false`) unless the compositor's 32-snapshot history has aged it out (then it falls back to a full snapshot honestly). An id this bridge never issued, or has aged out of its own history, is refused with `stale_snapshot`. |
-| `click` | `token` (or `x`/`y`), optional `button` (`left`/`right`/`middle`, default left), optional `capture_after`. A token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release at the window's placed centre through the seat, the same messages `viewport msg` sends. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
-| `scroll` | `token` or `x`/`y`, `dx`/`dy` wheel notches (positive right/up), optional `capture_after`. Moves the pointer when a point is named, then sends `input.scroll`. |
-| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `token`, optional `capture_after`. With a token it focuses that window first. Keys go through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
-| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after`. Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse. |
-| `set_value` | `token` and `value`, optional `capture_after`. A documented stub until the AT-SPI element tree (card 7): focuses the window, selects all with ctrl+a, and types the value through `osk.key`. It says `stub` in its result rather than pretending to be a widget setter. |
+| `capture` | optional `since` (a previous `snapshot_id` or seq). Sends one `view.query` and returns `snapshot_id` (opaque `s` + eight hex digits), `seq`, `full`/`delta`, `focused`, every mapped window as `{id, token, title, app_id, output, rect, pid, focused, minimized, floating, tag?, elements, elements_code?}`, the `changed` ids and `removed` ids, and an `a11y` summary (`available`, `windows_served`, and `code`/`message` when the AX rung is degraded). A trusted reader gets the `rect` and `pid` card 3 added. `elements` is the window's real AT-SPI tree indexed for the AX rung (see § AT-SPI element tokens); on the degraded path it is `[]` and capture carries a top-level `code`. `since` sends `view.query` with the mapped seq, so the reply is a delta (`full:false`) unless the compositor's 32-snapshot history has aged it out (then it falls back to a full snapshot honestly). An id this bridge never issued, or has aged out of its own history, is refused with `stale_snapshot`. |
+| `click` | `element` (element token or index+`token`) for the background AX rung, or `token` (or `x`/`y`), optional `button` (`left`/`right`/`middle`, default left), optional `capture_after`. With `element`, calls AT-SPI `DoAction` on the accessible (the click/press/activate action) and verifies by re-reading the window tree; `path:"ax"`, `verified`/`effect` from that read-back. A window-token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release at the window's placed centre through the seat, the same messages `viewport msg` sends (`path:"foreground"`, `verified:false`). Raw `x`/`y` is `path:"pixel"`. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
+| `scroll` | `token` or `x`/`y`, `dx`/`dy` wheel notches (positive right/up), optional `capture_after`. Moves the pointer when a point is named, then sends `input.scroll`; `path:"pixel"`, `verified:false`. |
+| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `element` (AT-SPI `EditableText.InsertText` at the caret, verified by Text read-back, `path:"ax"`), optional `token` (focuses that window and types through `osk.key`, `path:"foreground"`, `verified:false`), optional `capture_after`. Seat typing goes through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
+| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after`. Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse; `path:"foreground"` with a token, `path:"pixel"` without, `verified:false`. |
+| `set_value` | `value` plus either `element` or `token`, optional `capture_after`. With `element`, writes AT-SPI `Value.CurrentValue` (numbers: sliders/scroll bars/spin buttons) or `EditableText.SetTextContents` (strings: inputs) and reports `path:"ax"`, `verified`/`effect` from the value/text read-back. With only `token`, the documented foreground fallback focuses the window, selects all with ctrl+a, types the value through `osk.key`, and says `stub` + `path:"foreground"` + `verified:false` in its result rather than pretending to be a widget setter. |
 | `move` | `x`, `y`, optional `capture_after`. Pointer motion only. |
 | `wait_for` | `events[]` (default `["view.focused"]`; e.g. `view.added`, `view.props`), optional `id`, optional `timeout_ms` (default 2000, max 60000). Watches the same connection's broadcast stream (and the recent-event backlog collected while waiting for replies) and returns `{matched, event, waited_ms}` or `{matched:false, timeout:true}`. |
 | `run_steps` | `steps[]` of 1–64 `{action, ...}` objects (`click`, `scroll`, `type`, `key`, `set_value`, `move`, `wait_for`). Runs in order, stops at the first failure, and appends one trailing diff `observe` captured with `since` the baseline snapshot. A failed step gives `ok:false`, `failed_step`, the step's `code`, and still includes the observe. More than 64 steps is `invalid_argument`. |
 | `screenshot` | Image content (base64 PNG) plus metadata. **Documented fallback: grim**, spawned once per image (`grim -t png -`, path from `$VIEWPORT_MCP_GRIM` then `$MCP_VIEWPORT_GRIM` then `grim`). The bridge recovers `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` from the compositor's runtime socket names when a service-launched harness has none, as the Node transport did. An in-process wlr-screencopy client would need `wayland-protocols-wlr` as a runtime dependency (today a dev-dependency only), so it is not used here; screenshots alone spawn, capture/actions stay on the persistent socket. |
 
-Tokens (`^s[0-9a-f]{8}:[0-9]+$`) are per-window and per-snapshot: every new
-capture — including the `after_capture` a tool call embeds — issues a fresh
-`snapshot_id` and expires the previous snapshot's tokens. Acting with an expired
-token is refused with `stale_token`; a token whose window is gone is
-`no_such_view`; a token whose window has no placed rect is `no_rect`; a
-malformed token is `invalid_argument`. The action is never sent for a refused
-token.
+Tokens (`^s[0-9a-f]{8}:[0-9]+$`, and element tokens
+`^s[0-9a-f]{8}:[0-9]+:e[0-9]+$`) are per-window / per-element and per-snapshot:
+every new capture — including the `after_capture` a tool call embeds — issues a
+fresh `snapshot_id` and expires the previous snapshot's tokens. Acting with an
+expired token is refused with `stale_token`; a token whose window is gone is
+`no_such_view`; a token whose window has no placed rect is `no_rect`; an
+element index outside the captured list is `no_such_element`; a malformed token
+is `invalid_argument`. The action is never sent for a refused token.
+
+### AT-SPI element tokens
+
+Each window in `capture` gets an `elements` list minted from its real AT-SPI
+tree. The pid comes from the trusted `view.added` `pid` (card 3), never from a
+caller; the bridge asks `org.a11y.Bus.GetAddress` on the session bus, connects
+to the accessibility bus, reads the registry's root children, and correlates
+each application's unique bus name to its Unix pid with
+`org.freedesktop.DBus.GetConnectionUnixProcessID` — the same pid→app
+correlation cua-driver uses. It then walks the application's window subtree
+(matched by the compositor title when an app has several windows) breadth- and
+size-bounded (256 elements, depth 16), assigning each accessible an `index` and
+the token `sXXXXXXXX:ID:eN`. An element carries `{index, token, role, name,
+description?, interfaces, actions?, value?, value_text?, text?, editable}`.
+`value` is `org.a11y.atspi.Value.CurrentValue`; `text` is the Text content of
+an editable / text element; `actions` are the AT-SPI action names.
+
+Dependency decision: the bridge speaks the `org.a11y.atspi` D-Bus interfaces
+directly through the **zbus 6 already in this crate** (portals, Bluetooth)
+rather than adding the `atspi` crate (which would pull a second zbus/zvariant
+generation and a glib binding stack for what is five interfaces and one
+registry lookup). No new crate or `Cargo.lock` dependency is added.
+`crates/viewport` is GPL-3.0-or-later; the bridge lives there and nothing from
+it is copied into an MIT crate.
+
+The AX rung is background and honest:
+
+- `click(element=...)` selects the element's click/press/activate action
+  (`default.activate` for a window; a label's clipboard/selection actions are
+  never picked) and calls `org.a11y.atspi.Action.DoAction`. The verdict is
+  `verified: true` / `effect: "confirmed"` only when a fresh tree read-back in
+  the same window changed; otherwise `verified: false` / `unverifiable`.
+- `set_value(element=...)` writes `org.a11y.atspi.Value.CurrentValue` (numeric,
+  role slider/scroll bar/spin button/etc.) or
+  `org.a11y.atspi.EditableText.SetTextContents` (string, inputs) and compares
+  the read-back property/text with what was asked for.
+- `type(element=...)` inserts at the caret through
+  `org.a11y.atspi.EditableText.InsertText` and compares the read-back text with
+  the expected insertion.
+- Every action result says which rung served it: `path: "ax"` (AT-SPI,
+  background, `verified` only from AX read-back), `path: "foreground"` (window
+  token focused the window and injected seat input, `verified: false`), or
+  `path: "pixel"` (raw seat injection at coordinates, `verified: false`).
+  `effect` on the seat rungs remains the focus-metadata verdict described
+  below.
+
+Fallback ladder (structured, never a hang):
+
+- No session bus / no `org.a11y.Bus` / accessibility bus unreachable: capture
+  still returns `ok: true` and the window-rect tokens, with each window's
+  `elements: []`, `elements_code: "a11y_unavailable"`, the `a11y.available:
+  false` summary, and a top-level `code: "a11y_unavailable"`. The pixel /
+  foreground rung is still offered. AX actions refuse with `a11y_unavailable`
+  (message names the fallback).
+- A11y bus reachable but no registered application owns the window's pid
+  (toolkit accessibility off, or an XWayland app without an AT-SPI bridge):
+  `elements: []`, `elements_code: "a11y_no_app"`, top-level `code` when no
+  window was served; window-rect tokens still work (card 6 shape).
+- An element with no activation action / not editable / not settable refuses
+  with `a11y_no_action`, `a11y_not_editable`, or `a11y_not_settable` and names
+  the fallback rung; a D-Bus refusal is `a11y_action_refused`. Calling with an
+  element token from an earlier snapshot is `stale_token`; an index outside the
+  captured list is `no_such_element`.
+
+Headless verification environment (nixos-server has no live desktop; the test
+`crates/viewport/tests/mcp_atspi.rs` starts all of this itself):
+
+```sh
+# short private runtime dir: the a11y bus socket lives inside it
+RUNTIME=$(mktemp -d /tmp/vpaXXXXXX); chmod 700 "$RUNTIME"
+ATSPI=$(nix build --no-link --print-out-paths nixpkgs#at-spi2-core | tail -1)
+unset WAYLAND_DISPLAY DISPLAY NO_AT_BRIDGE
+export XDG_RUNTIME_DIR="$RUNTIME"
+export XDG_DATA_DIRS="$ATSPI/share:${XDG_DATA_DIRS:-}"
+# Force dbus-daemon for the accessibility bus launcher: under dbus-broker the
+# launcher's activation of org.a11y.atspi.Registry fails ("unit failed").
+export ATSPI_DBUS_IMPLEMENTATION=dbus-daemon
+# private session bus (tests/private-session.conf has no host activation)
+dbus-daemon --config-file tests/private-session.conf --nofork --print-address &
+export DBUS_SESSION_BUS_ADDRESS=<printed address>
+"$ATSPI/libexec/at-spi-bus-launcher" --launch-immediately &
+viewport --headless --width 1280 --height 720 &
+export WAYLAND_DISPLAY=wayland-1
+GDK_BACKEND=wayland GTK_A11Y=atspi <gtk4 fixture> &
+```
+
+`at-spi2-core` is only a runtime dependency (launcher/registry), not a
+Viewport build input; `pkg-config gtk4` (already in `nix develop .#rust`) is
+needed to compile the test fixture. The test prints `skipped:` where the
+launcher or GTK4 dev files are absent, like the other headless suites.
 
 Every input action can ask for `capture_after: true`. The bridge commits the
 injection, then runs a diff `view.query` with `since` the snapshot the action
@@ -487,10 +578,13 @@ a lock that predates the bridge process is only discovered once the lock state
 toggles and sends `session.unlock`/`session.lock`.
 
 Structured failure codes are `invalid_argument`, `stale_token`,
-`stale_snapshot`, `no_such_view`, `no_rect`, `session_locked`,
-`unsupported_action`, `compositor_unavailable`, `socket_refused`,
-`compositor_disconnected`, `refused` (with the compositor's own context and
-message), `timeout`, `protocol_error`, `screenshot_failed` and `unknown_tool`.
+`stale_snapshot`, `no_such_view`, `no_such_element`, `no_rect`,
+`session_locked`, `unsupported_action`, `compositor_unavailable`,
+`socket_refused`, `compositor_disconnected`, `refused` (with the compositor's
+own context and message), `timeout`, `protocol_error`, `screenshot_failed`,
+`unknown_tool`, and the AT-SPI codes `a11y_unavailable`, `a11y_no_app`,
+`a11y_no_pid`, `a11y_no_action`, `a11y_not_editable`, `a11y_not_settable` and
+`a11y_action_refused`.
 
 A member of the wrong type refuses the whole message: serde cannot apply
 part of a body, so nothing in it reaches a handler and the `error` names the
