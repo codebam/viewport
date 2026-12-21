@@ -718,6 +718,7 @@ load-bearing rather than optional, each for a non-obvious reason:
 | `xdg-decoration` + KDE `server-decoration` | both are needed: GTK4 ignores the former and honours the latter, so a GTK client keeps its own titlebar unless you offer both |
 | `ext-image-copy-capture` + `wlr-screencopy` | screenshots from inside the session — the only way to see the desktop once it owns the display |
 | `virtual-keyboard` | `wtype`, accessibility tools, and injecting keystrokes in tests |
+| `virtual-pointer` | `cua-driver` and other wlroots-native automation moving, clicking, scrolling and dragging the seat's pointer (native clients only) |
 | `primary-selection` | middle-click paste |
 
 ### Versions
@@ -782,6 +783,7 @@ Smithay's state objects create them.
 | `wlr-output-management` | 4 | this crate, `output_management.rs` |
 | `wlr-output-power-management` | 1 | this crate, `output_power.rs` |
 | `wlr-screencopy` | 3 | this crate, `screencopy.rs` |
+| `wlr-virtual-pointer` | 2 | Smithay, native clients only (`trusted_native`) |
 | `wl-idle-inhibit` | 1 | Smithay |
 | `input-method-v2` | 1 | Smithay |
 | `keyboard-shortcuts-inhibit-v1` | 1 | Smithay |
@@ -792,6 +794,14 @@ Smithay's state objects create them.
 | `tablet-v2` | 1 of 2 | Smithay |
 | `text-input-v3` | 1 | Smithay |
 | `virtual-keyboard-v1` | 1 | Smithay |
+
+`wlr-virtual-pointer` is served for wlroots-native automation such as
+`cua-driver`'s native-Wayland backend. Its requests enter the same seat path
+as a physical pointer (`process_input_event`), so hit-testing, pointer
+constraints, drags, scroll factors and bindings apply identically. Like
+virtual-keyboard and data-control, the global is withheld from sandboxed
+clients (`trusted_native`), and a locked session refuses every synthetic
+pointer event; only device lifecycle events still run.
 
 `tablet-v2` is the one entry below its XML, and deliberately so: version 2 adds
 `zwp_tablet_tool_v2.bustype` and the pad's `dial`, neither of which this seat

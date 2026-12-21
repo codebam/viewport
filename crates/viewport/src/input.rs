@@ -3067,6 +3067,55 @@ impl smithay::wayland::virtual_keyboard::VirtualKeyboardHandler for ViewportStat
     }
 }
 
+/// Pointers from a `zwlr_virtual_pointer_v1` device: a client moving,
+/// clicking and scrolling the seat's pointer as though a mouse were attached.
+///
+/// Smithay delivers these requests as ordinary `InputEvent`s for a device on
+/// the seat, so they are handed straight to `process_input_event` — the entry
+/// point a physical mouse and the RemoteDesktop portal's libei pointer share.
+/// Hit-testing, window drags and click-to-focus, pointer locks and
+/// confinement, scroll factors and wheel bindings, the shell's own grabs and
+/// user-action serials are therefore the paths everything else takes, with no
+/// second copy to drift.
+///
+/// Two policy differences from hardware, both the same as every other
+/// synthetic-input path:
+///
+/// * The global is advertised only to native clients (`trusted_native`, in
+///   `state.rs`): a sandboxed client asking for a synthetic mouse is asking to
+///   act outside the box the user put it in, exactly as with virtual-keyboard
+///   and data-control.
+/// * A locked session refuses every synthetic pointer event. The control
+///   socket's `input.*` requests and libei input are refused behind a lock
+///   screen for the same reason — a tool driving the desk from outside is not
+///   the person at the keyboard, and must not be able to click what the lock
+///   screen is covering. Device lifecycle (a pointer appearing or going away)
+///   is bookkeeping rather than input and still runs, so a client that
+///   disconnects while locked leaves no cached settings or stale press record
+///   behind.
+impl smithay::wayland::virtual_pointer::VirtualPointerHandler for ViewportState {
+    fn process_virtual_pointer_event(
+        &mut self,
+        event: smithay::backend::input::InputEvent<
+            smithay::wayland::virtual_pointer::VirtualPointerBackend,
+        >,
+    ) {
+        use smithay::backend::input::InputEvent;
+        use smithay::wayland::virtual_pointer::VirtualPointerBackend;
+
+        if self.locked
+            && !matches!(
+                &event,
+                InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+            )
+        {
+            tracing::debug!("virtual pointer: event refused while locked");
+            return;
+        }
+        self.process_input_event::<VirtualPointerBackend>(event);
+    }
+}
+
 impl ViewportState {
     /// Put the configured keymap back once no virtual keyboard needs its own.
     ///
@@ -4057,6 +4106,285 @@ mod tests {
             assert!(
                 !h.state.input_bookkeeping.release_suppressed(BTN_LEFT),
                 "the button suppression outlived the press it paired with"
+            );
+        }
+    }
+
+    /// `zwlr_virtual_pointer_manager_v1` wiring: advertised to native clients
+    /// at the version Smithay binds, withheld from sandboxes, refused while
+    /// locked, and routed into the seat's regular pointer path otherwise.
+    mod virtual_pointer_tests {
+        use crate::handlers::test_client::Harness;
+        use crate::state::ClientState;
+        use smithay::reexports::wayland_server::backend::ClientId;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::backend::WaylandError;
+        use wayland_client::protocol::{wl_pointer, wl_registry, wl_seat};
+        use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+        use wayland_protocols_wlr::virtual_pointer::v1::client::{
+            zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+            zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+        };
+
+        #[derive(Default)]
+        struct VpClient {
+            globals: Vec<(String, u32)>,
+            seat: Option<wl_seat::WlSeat>,
+            manager: Option<ZwlrVirtualPointerManagerV1>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for VpClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    state.globals.push((interface.clone(), version));
+                    match interface.as_str() {
+                        "wl_seat" => {
+                            state.seat = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "zwlr_virtual_pointer_manager_v1" => {
+                            state.manager = Some(registry.bind(name, version.min(2), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<wl_seat::WlSeat, ()> for VpClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for VpClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwlrVirtualPointerManagerV1,
+                _: <ZwlrVirtualPointerManagerV1 as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<ZwlrVirtualPointerV1, ()> for VpClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwlrVirtualPointerV1,
+                _: <ZwlrVirtualPointerV1 as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        struct Peer {
+            connection: Connection,
+            queue: EventQueue<VpClient>,
+            client: VpClient,
+        }
+
+        fn peer(h: &mut Harness, sandbox_creator: Option<ClientId>) -> Peer {
+            let (server, client) = UnixStream::pair().expect("socket pair");
+            let data: Arc<dyn smithay::reexports::wayland_server::backend::ClientData> =
+                match sandbox_creator {
+                    Some(creator_client_id) => Arc::new(ClientState {
+                        security_context: Some(
+                            smithay::wayland::security_context::SecurityContext {
+                                sandbox_engine: Some("test".to_owned()),
+                                app_id: Some("sandboxed".to_owned()),
+                                instance_id: None,
+                                creator_client_id,
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                    None => Arc::new(ClientState::default()),
+                };
+            h.state
+                .display_handle
+                .insert_client(server, data)
+                .expect("insert wayland client");
+            let connection = Connection::from_socket(client).expect("wayland connection");
+            let queue = connection.new_event_queue();
+            let qh = queue.handle();
+            connection.display().get_registry(&qh, ());
+            Peer {
+                connection,
+                queue,
+                client: VpClient::default(),
+            }
+        }
+
+        fn settle(h: &mut Harness, peer: &mut Peer) {
+            for _ in 0..16 {
+                let _ = peer.connection.flush();
+                h.try_pump().expect("compositor pump");
+                if let Some(guard) = peer.connection.prepare_read() {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(err))
+                            if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(err) => panic!("client read: {err:?}"),
+                    }
+                }
+                peer.queue
+                    .dispatch_pending(&mut peer.client)
+                    .expect("client dispatch");
+            }
+        }
+
+        fn connect_vptr(h: &mut Harness, peer: &mut Peer) -> ZwlrVirtualPointerV1 {
+            settle(h, peer);
+            let manager = peer
+                .client
+                .manager
+                .as_ref()
+                .expect("zwlr_virtual_pointer_manager_v1 global advertised")
+                .clone();
+            let seat = peer.client.seat.as_ref().expect("wl_seat").clone();
+            let qh = peer.queue.handle();
+            let vptr = manager.create_virtual_pointer(Some(&seat), &qh, ());
+            settle(h, peer);
+            vptr
+        }
+
+        #[test]
+        fn virtual_pointer_manager_is_advertised_at_v2_only_to_native_clients() {
+            let mut h = Harness::new("vptr-global");
+            // Any client of this display can be named as the context's
+            // creator; the tag itself is what `trusted_native` reads.
+            let (server, _creator_end) = UnixStream::pair().expect("socket pair");
+            let creator = h
+                .state
+                .display_handle
+                .insert_client(server, Arc::new(ClientState::default()))
+                .expect("creator client")
+                .id();
+
+            let mut native = peer(&mut h, None);
+            settle(&mut h, &mut native);
+            let advertised = native
+                .client
+                .globals
+                .iter()
+                .find(|(interface, _)| interface == "zwlr_virtual_pointer_manager_v1")
+                .cloned();
+            assert_eq!(
+                advertised,
+                Some(("zwlr_virtual_pointer_manager_v1".to_owned(), 2)),
+                "a native client must see zwlr_virtual_pointer_manager_v1 at Smithay's version 2"
+            );
+            assert!(native.client.manager.is_some());
+
+            let mut sandboxed = peer(&mut h, Some(creator));
+            settle(&mut h, &mut sandboxed);
+            assert!(
+                !sandboxed.client.globals.is_empty(),
+                "the sandboxed client saw no globals at all, so its view proves nothing"
+            );
+            assert!(
+                sandboxed
+                    .client
+                    .globals
+                    .iter()
+                    .all(|(interface, _)| interface != "zwlr_virtual_pointer_manager_v1"),
+                "a sandboxed client was offered zwlr_virtual_pointer_manager_v1: {:?}",
+                sandboxed.client.globals
+            );
+            assert!(sandboxed.client.manager.is_none());
+        }
+
+        #[test]
+        fn virtual_pointer_moves_click_and_is_refused_while_locked() {
+            let mut h = Harness::new("vptr-drive");
+            let (id, ..) = h.create_and_map(400, 300, "vptr-target");
+            h.layout(id, 400, 300, false);
+            h.pump();
+            assert_ne!(
+                h.state.focused, id,
+                "setup: the target must not start focused"
+            );
+
+            let mut peer = peer(&mut h, None);
+            let vptr = connect_vptr(&mut h, &mut peer);
+            let locate = |h: &Harness| {
+                h.state
+                    .seat
+                    .get_pointer()
+                    .expect("pointer")
+                    .current_location()
+            };
+
+            // A locked session refuses synthetic pointer input outright: the
+            // cursor stays where it was, no motion reaches the client, and no
+            // click moves the keyboard.
+            let before = locate(&h);
+            h.state.locked = true;
+            vptr.motion_absolute(1, 210, 170, 1920, 1080);
+            vptr.button(2, 0x110, wl_pointer::ButtonState::Pressed);
+            vptr.button(3, 0x110, wl_pointer::ButtonState::Released);
+            vptr.frame();
+            settle(&mut h, &mut peer);
+            h.pump();
+            assert_eq!(
+                locate(&h),
+                before,
+                "a virtual pointer moved the cursor while locked"
+            );
+            assert!(
+                h.client.pointer_pos.is_none(),
+                "a locked virtual pointer delivered motion to a client: {:?}",
+                h.client.pointer_pos
+            );
+            assert_ne!(
+                h.state.focused, id,
+                "a locked virtual pointer clicked a window"
+            );
+
+            // Unlocked, the same requests take the ordinary seat path: motion
+            // lands on the window's surface-local centre, and a press activates
+            // it.
+            h.state.locked = false;
+            vptr.motion_absolute(4, 210, 170, 1920, 1080);
+            vptr.frame();
+            settle(&mut h, &mut peer);
+            h.pump();
+            let at = locate(&h);
+            assert!(
+                (at.x - 210.0).abs() < 0.5 && (at.y - 170.0).abs() < 0.5,
+                "virtual pointer absolute motion landed at {at:?}"
+            );
+            assert_eq!(h.client.pointer_pos, Some((200.0, 150.0)));
+
+            vptr.button(5, 0x110, wl_pointer::ButtonState::Pressed);
+            vptr.frame();
+            settle(&mut h, &mut peer);
+            h.pump();
+            assert_eq!(
+                h.state.focused, id,
+                "a virtual pointer click did not activate the window"
             );
         }
     }
