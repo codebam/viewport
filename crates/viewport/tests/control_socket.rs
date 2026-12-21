@@ -1832,9 +1832,9 @@ fn an_over_max_file_gap_never_reaches_the_shell() {
 ///
 /// `docs/ipc-coverage.md` is the audit this suite's neighbours cite, and the
 /// count at its head is only true while its two tables name every variant:
-/// 114 `Request` + 46 `Event` − the 4 names on both sides
+/// 114 `Request` + 47 `Event` − the 4 names on both sides
 /// (`session.lock`, `session.unlock`, `shell.command`, `tray.menu.closed`)
-/// = 156 distinct wire names. A variant added without a row used to pass
+/// = 157 distinct wire names. A variant added without a row used to pass
 /// unnoticed — 44 names had no row at all, which is how the audit came to
 /// claim counts and headless coverage it did not have.
 ///
@@ -1870,7 +1870,7 @@ fn every_wire_name_is_enumerated_in_the_coverage_audit() {
     }
     assert_eq!(
         declared.len(),
-        156,
+        157,
         "wire-name count moved; recount what the audit enumerates before \
          touching this table: {declared:?}"
     );
@@ -2181,5 +2181,488 @@ fn the_extension_messages_round_trip_over_the_socket() {
             .expect("extensions array")
             .is_empty(),
         "the refused half must not have re-enabled anything: {list}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `view.query` addressing substrate: trusted `rect`/`pid`/`focused`, the
+// snapshot terminator + `seq`, and `since` diffs.
+//
+// The window is a real native Wayland client mapped into the headless
+// compositor by this test process, so its pid is whatever the kernel reports
+// on the Wayland socket (`std::process::id()`) and its rectangle is the one
+// the shell's `view.layout` placed it at.
+// ---------------------------------------------------------------------------
+
+mod probe {
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    pub struct Paint {
+        pub buffer: wl_buffer::WlBuffer,
+        _fd: OwnedFd,
+    }
+
+    #[derive(Default)]
+    pub struct Client {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        configured: bool,
+        pub closed: bool,
+        surface: Option<wl_surface::WlSurface>,
+        xdg: Option<xdg_surface::XdgSurface>,
+        toplevel: Option<xdg_toplevel::XdgToplevel>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            else {
+                return;
+            };
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
+                }
+                "wl_shm" => state.shm = Some(registry.bind(name, version.min(1), qh, ())),
+                "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
+                _ => {}
+            }
+        }
+    }
+
+    delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+    delegate_noop!(Client: ignore wl_shm::WlShm);
+    delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(Client: ignore wl_surface::WlSurface);
+    delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+        fn event(
+            state: &mut Self,
+            surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            state: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::Close = event {
+                state.closed = true;
+            }
+        }
+    }
+
+    fn paint(shm: &wl_shm::WlShm, w: i32, h: i32, qh: &QueueHandle<Client>) -> Paint {
+        let name = b"viewport-query-probe\0";
+        let fd = unsafe { libc::memfd_create(name.as_ptr() as *const libc::c_char, 0) };
+        assert!(fd >= 0, "memfd_create failed");
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let stride = w as usize * 4;
+        let size = stride * h as usize;
+        assert_eq!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) },
+            0
+        );
+        let pixels: Vec<u32> = vec![0xff3060c0; w as usize * h as usize];
+        let bytes =
+            unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) };
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    bytes[written..].as_ptr() as *const libc::c_void,
+                    bytes.len() - written,
+                    written as libc::off_t,
+                )
+            };
+            assert!(n > 0, "pwrite failed");
+            written += n as usize;
+        }
+        let pool = shm.create_pool(
+            unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) },
+            size as i32,
+            qh,
+            (),
+        );
+        let buffer = pool.create_buffer(0, w, h, stride as i32, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        Paint { buffer, _fd: fd }
+    }
+
+    /// A live, mapped Wayland client window with its own connection.
+    pub struct Window {
+        connection: Connection,
+        queue: EventQueue<Client>,
+        client: Client,
+        _paint: Paint,
+    }
+
+    impl Window {
+        pub fn open(display: &str, app_id: &str, w: i32, h: i32) -> Self {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+            let connection = Connection::from_socket(
+                UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+            )
+            .expect("Wayland connection");
+            let mut queue = connection.new_event_queue();
+            let qh = queue.handle();
+            connection.display().get_registry(&qh, ());
+            let mut client = Client::default();
+            queue.roundtrip(&mut client).expect("globals");
+            let surface = client
+                .compositor
+                .as_ref()
+                .expect("wl_compositor")
+                .create_surface(&qh, ());
+            let xdg = client
+                .wm_base
+                .as_ref()
+                .expect("xdg_wm_base")
+                .get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg.get_toplevel(&qh, ());
+            toplevel.set_app_id(app_id.to_owned());
+            toplevel.set_title(app_id.to_owned());
+            surface.commit();
+            client.configured = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !client.configured && Instant::now() < deadline {
+                queue.roundtrip(&mut client).expect("initial configure");
+            }
+            assert!(client.configured, "{app_id} was never configured");
+            let paint = paint(client.shm.as_ref().expect("wl_shm"), w, h, &qh);
+            surface.attach(Some(&paint.buffer), 0, 0);
+            surface.commit();
+            queue.roundtrip(&mut client).expect("mapped commit");
+            client.surface = Some(surface);
+            client.xdg = Some(xdg);
+            client.toplevel = Some(toplevel);
+            Self {
+                connection,
+                queue,
+                client,
+                _paint: paint,
+            }
+        }
+
+        /// Answer a `view.close` by destroying the toplevel, unmapping it.
+        pub fn close(&mut self) {
+            if let Some(toplevel) = self.client.toplevel.take() {
+                toplevel.destroy();
+            }
+            if let Some(xdg) = self.client.xdg.take() {
+                xdg.destroy();
+            }
+            if let Some(surface) = self.client.surface.take() {
+                surface.destroy();
+            }
+            self.queue
+                .roundtrip(&mut self.client)
+                .expect("destroy roundtrip");
+            assert!(
+                self.connection.flush().is_ok(),
+                "the closed window's connection broke"
+            );
+        }
+    }
+}
+
+/// Wait for the live `view.added` of a freshly mapped test window.
+fn wait_for_live_view(client: &mut Client, app_id: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        for message in client.drain(Duration::from_millis(150)) {
+            if message["type"] == "view.added"
+                && message["app_id"] == app_id
+                && message["replay"] == false
+            {
+                return message["id"].as_u64().expect("a view id");
+            }
+        }
+    }
+    panic!("no live view.added for {app_id}");
+}
+
+/// Send `view.query` (optionally with `since`) and read every message up to
+/// and including the `viewport.snapshot.complete` terminator.
+fn query_snapshot(client: &mut Client, since: Option<u64>) -> Vec<serde_json::Value> {
+    client.drain_lines(Duration::from_millis(50));
+    match since {
+        Some(seq) => client.send(&format!(r#"{{"type":"view.query","since":{seq}}}"#)),
+        None => client.send(r#"{"type":"view.query"}"#),
+    }
+    let messages = client.until("viewport.snapshot.complete");
+    let last = messages.last().expect("the terminator");
+    assert_eq!(last["type"], "viewport.snapshot.complete");
+    messages
+}
+
+#[test]
+fn trusted_view_query_reports_rect_pid_and_focus() {
+    let compositor = Compositor::builder("query-trusted").no_shell().start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    // A real native Wayland client: this test process, so the kernel-reported
+    // pid on the Wayland socket is our own pid.
+    let _window = probe::Window::open(&display, "query-subject", 300, 200);
+    let id = wait_for_live_view(&mut ipc, "query-subject");
+
+    // Place it through the shell's own message: the rect must match exactly.
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id},"x":120,"y":80,"width":320,"height":240}}"#
+    ));
+
+    let first = query_snapshot(&mut ipc, None);
+    let terminator = first.last().expect("terminator");
+    assert_eq!(terminator["full"], true, "{terminator}");
+    assert_eq!(
+        terminator["focused"], 0,
+        "no window focused yet: {terminator}"
+    );
+    let seq1 = terminator["seq"].as_u64().expect("a snapshot seq");
+    assert!(seq1 >= 1, "seq starts at 1: {terminator}");
+    let added = first
+        .iter()
+        .find(|message| message["type"] == "view.added" && message["id"] == id)
+        .unwrap_or_else(|| panic!("window {id} missing from trusted query: {first:?}"));
+    assert_eq!(added["replay"], true, "{added}");
+    assert_eq!(
+        added["rect"],
+        serde_json::json!({"x": 120, "y": 80, "width": 320, "height": 240}),
+        "rect must match the placed geometry: {added}"
+    );
+    assert_eq!(
+        added["pid"],
+        std::process::id(),
+        "pid must be the real Wayland client pid: {added}"
+    );
+
+    // Focus it and ask again: every snapshot carries the focused view id.
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{id}}}"#));
+    let second = query_snapshot(&mut ipc, None);
+    let terminator = second.last().expect("terminator");
+    assert_eq!(terminator["full"], true, "{terminator}");
+    assert_eq!(terminator["focused"], id, "{terminator}");
+    let seq2 = terminator["seq"].as_u64().expect("a snapshot seq");
+    assert!(seq2 > seq1, "seq must advance: {seq1} then {seq2}");
+}
+
+#[test]
+fn untrusted_view_query_omits_pid_and_rect() {
+    let compositor = Compositor::builder("query-untrusted")
+        .untrusted()
+        .no_shell()
+        .start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    let _window = probe::Window::open(&display, "query-private", 300, 200);
+    let id = wait_for_live_view(&mut ipc, "query-private");
+
+    let messages = query_snapshot(&mut ipc, None);
+    let added = messages
+        .iter()
+        .find(|message| message["type"] == "view.added" && message["id"] == id)
+        .unwrap_or_else(|| panic!("window {id} missing from untrusted query: {messages:?}"));
+    assert!(
+        added.get("pid").is_none(),
+        "an untrusted query must not learn pids: {added}"
+    );
+    assert!(
+        added.get("rect").is_none(),
+        "an untrusted query keeps the older shape, no rect: {added}"
+    );
+    let mut keys: Vec<&str> = added
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut expected = vec![
+        "type",
+        "id",
+        "title",
+        "app_id",
+        "output",
+        "min_width",
+        "min_height",
+        "replay",
+        "xwayland",
+        "content",
+        "floating",
+        "minimized",
+        "width",
+        "height",
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        keys, expected,
+        "untrusted view.added shape drifted: {added}"
+    );
+    let terminator = messages.last().expect("terminator");
+    assert_eq!(terminator["full"], true, "{terminator}");
+    assert_eq!(terminator["focused"], 0, "{terminator}");
+    assert!(terminator["seq"].as_u64().is_some_and(|seq| seq >= 1));
+}
+
+#[test]
+fn since_diff_returns_only_deltas_and_falls_back_when_unknown() {
+    let compositor = Compositor::builder("query-since").no_shell().start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    let mut window = probe::Window::open(&display, "query-delta", 300, 200);
+    let id = wait_for_live_view(&mut ipc, "query-delta");
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id},"x":50,"y":60,"width":300,"height":200}}"#
+    ));
+
+    let full = query_snapshot(&mut ipc, None);
+    let seq1 = full.last().expect("terminator")["seq"]
+        .as_u64()
+        .expect("seq");
+    assert_eq!(full.last().unwrap()["full"], true);
+
+    // No change since seq1: the diff is empty — no config, no windows.
+    let quiet = query_snapshot(&mut ipc, Some(seq1));
+    let terminator = quiet.last().expect("terminator");
+    assert_eq!(terminator["full"], false, "{terminator}");
+    let seq2 = terminator["seq"].as_u64().expect("seq");
+    assert!(seq2 > seq1, "each snapshot advances seq");
+    assert_eq!(terminator["focused"], 0, "{terminator}");
+    assert!(
+        quiet.iter().all(|message| message["type"] != "view.added"
+            && message["type"] != "view.removed"
+            && message["type"] != "config"
+            && message["type"] != "extensions.list"),
+        "an unchanged diff must be empty: {quiet:?}"
+    );
+
+    // Move the window: only that changed window comes back, with its new rect.
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id},"x":220,"y":140,"width":300,"height":200}}"#
+    ));
+    let moved = query_snapshot(&mut ipc, Some(seq2));
+    let terminator = moved.last().expect("terminator");
+    assert_eq!(terminator["full"], false, "{terminator}");
+    let seq3 = terminator["seq"].as_u64().expect("seq");
+    assert!(seq3 > seq2);
+    let changed: Vec<&serde_json::Value> = moved
+        .iter()
+        .filter(|message| message["type"] == "view.added")
+        .collect();
+    assert_eq!(changed.len(), 1, "only the moved window changed: {moved:?}");
+    assert_eq!(changed[0]["id"], id);
+    assert_eq!(changed[0]["replay"], true);
+    assert_eq!(
+        changed[0]["rect"],
+        serde_json::json!({"x": 220, "y": 140, "width": 300, "height": 200}),
+        "{:?}",
+        changed[0]
+    );
+    assert_eq!(changed[0]["pid"], std::process::id());
+    assert!(
+        moved.iter().all(|message| message["type"] != "config"),
+        "a delta does not resend the config: {moved:?}"
+    );
+
+    // Close the window: the next diff reports only its removal.
+    window.close();
+    let gone = query_snapshot(&mut ipc, Some(seq3));
+    let terminator = gone.last().expect("terminator");
+    assert_eq!(terminator["full"], false, "{terminator}");
+    let removed: Vec<&serde_json::Value> = gone
+        .iter()
+        .filter(|message| message["type"] == "view.removed")
+        .collect();
+    assert_eq!(
+        removed.len(),
+        1,
+        "the closed window is the one delta: {gone:?}"
+    );
+    assert_eq!(removed[0]["id"], id);
+    assert!(
+        gone.iter().all(|message| message["type"] != "view.added"),
+        "nothing was added: {gone:?}"
+    );
+
+    // An unknown `since` falls back to a full snapshot, terminator flagged.
+    let fallback = query_snapshot(&mut ipc, Some(999_999));
+    let terminator = fallback.last().expect("terminator");
+    assert_eq!(terminator["full"], true, "{terminator}");
+    assert!(
+        fallback.iter().any(|message| message["type"] == "config"),
+        "the fallback is a full snapshot, config included: {fallback:?}"
+    );
+    let seq_new = terminator["seq"].as_u64().expect("seq");
+    assert!(seq_new > seq3, "the fallback still advances seq");
+
+    // Expiry: the history is bounded, so a sequence older than the window of
+    // retained snapshots also falls back to a full snapshot.
+    let mut latest = seq_new;
+    for _ in 0..40 {
+        let messages = query_snapshot(&mut ipc, Some(latest));
+        latest = messages.last().unwrap()["seq"].as_u64().expect("seq");
+    }
+    let expired = query_snapshot(&mut ipc, Some(seq_new));
+    assert_eq!(
+        expired.last().unwrap()["full"],
+        true,
+        "an evicted seq must fall back to a full snapshot: {expired:?}"
     );
 }

@@ -17,8 +17,8 @@ side (`tests/shell.test.js` stubs the DOM — it never starts a compositor).
 
 ## How the count was done
 
-- **156 distinct wire names at current tip** (114 `Request` variants in
-  `crates/viewport-ipc/src/request.rs` and 46 `Event` variants in
+- **157 distinct wire names at current tip** (114 `Request` variants in
+  `crates/viewport-ipc/src/request.rs` and 47 `Event` variants in
   `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock`,
   `shell.command` and `tray.menu.closed` appear in both). The original
   2026-11-11 sweep below covered the 115 wire types that existed then
@@ -209,6 +209,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `view.parent` | — | — (needs an xdg-foreign dialog; neither test client creates one) | **not tested (client limit)** |
 | `view.configured` | — | `view-ipc` (Foot 1x1 → 6x13; in-minimum silence) | pass |
 | `view.focused` | — | `view-ipc` + `shell-session-ipc` | pass |
+| `viewport.snapshot.complete` | — | `control_socket` (terminator `seq`, `focused`, `full`; `since` deltas and fallback) | pass |
 | `workspace.request` | `workspace.test.sh` | — | pass (existing) |
 | `config` | `control_socket`, `msg_cli` | (`view.query` helper) | pass |
 | `config.saved` | `control_socket` | `config-output-ipc` | pass |

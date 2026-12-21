@@ -408,6 +408,7 @@ fn is_known_type(name: &str) -> bool {
             | "view.anr_resolve"
             | "view.decorations"
             | "view.query"
+            | "viewport.snapshot.complete"
             | "shell.focus"
             | "shell.overview"
             | "session.save"
@@ -634,7 +635,7 @@ mod tests {
         }
     }
 
-    /// Exact wire vocabulary: 114 `Request` + 46 `Event` = 156 distinct
+    /// Exact wire vocabulary: 114 `Request` + 47 `Event` = 157 distinct
     /// names, with 4 bidirectional overlaps. Pinning the counts (rather
     /// than `>=` floors) makes enum/classifier/docs drift fail here.
     #[test]
@@ -649,7 +650,7 @@ mod tests {
             .map(|v| v.wire_name)
             .collect();
         assert_eq!(request.len(), 114, "Request count drifted");
-        assert_eq!(event.len(), 46, "Event count drifted");
+        assert_eq!(event.len(), 47, "Event count drifted");
         let overlap: HashSet<&str> = request.intersection(&event).copied().collect();
         assert_eq!(
             overlap,
@@ -663,7 +664,7 @@ mod tests {
         );
         assert_eq!(
             request.union(&event).count(),
-            156,
+            157,
             "distinct wire-name count drifted"
         );
     }

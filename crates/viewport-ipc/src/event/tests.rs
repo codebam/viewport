@@ -96,6 +96,8 @@ fn view_added_carries_every_field_the_shell_reads() {
         ancestors: Vec::new(),
         width: 800,
         height: 600,
+        rect: None,
+        pid: None,
     }));
     for key in [
         "type",
@@ -114,10 +116,12 @@ fn view_added_carries_every_field_the_shell_reads() {
     ] {
         assert!(value.get(key).is_some(), "missing {key}");
     }
-    // Not this one: an ordinary window is nobody's dialog, and the field is
-    // left out entirely rather than sent as null, so a shell written
-    // against the older message sees exactly what it always saw.
+    // Not these: an ordinary window is nobody's dialog, and the trusted-only
+    // addressing fields are left out entirely rather than sent as null, so a
+    // shell or untrusted reader sees exactly what it always saw.
     assert!(value.get("parent").is_none());
+    assert!(value.get("rect").is_none());
+    assert!(value.get("pid").is_none());
 }
 
 /// And it is there when there is one, by the id the shell knows the parent
@@ -142,9 +146,59 @@ fn a_dialog_carries_the_window_it_belongs_to() {
         ancestors: vec![1],
         width: 300,
         height: 200,
+        rect: Some(crate::geometry::Box::new(20, 70, 300, 200)),
+        pid: Some(4242),
     }));
     assert_eq!(value["parent"], 1);
     assert_eq!(value["ancestors"], serde_json::json!([1]));
+    assert_eq!(
+        value["rect"],
+        serde_json::json!({"x": 20, "y": 70, "width": 300, "height": 200})
+    );
+    assert_eq!(value["pid"], 4242);
+    let decoded: Event = serde_json::from_value(value).expect("round-trip");
+    assert_eq!(
+        decoded,
+        Event::ViewAdded(ViewAdded {
+            id: 2,
+            title: "save as".into(),
+            app_id: "chrome".into(),
+            tag: None,
+            output: "DP-1".into(),
+            min_width: 0,
+            min_height: 0,
+            replay: false,
+            xwayland: false,
+            content: "none".into(),
+            floating: true,
+            minimized: false,
+            parent: Some(1),
+            ancestors: vec![1],
+            width: 300,
+            height: 200,
+            rect: Some(crate::geometry::Box::new(20, 70, 300, 200)),
+            pid: Some(4242),
+        })
+    );
+}
+
+/// JSON written before `rect` and `pid` existed still parses, and the new
+/// fields stay absent rather than turning into null.
+#[test]
+fn view_added_from_before_rect_and_pid_still_parses() {
+    let old = r#"{"type":"view.added","id":3,"title":"term","app_id":"foot","output":"DP-1","min_width":0,"min_height":0,"replay":true,"floating":false,"width":640,"height":480}"#;
+    let Event::ViewAdded(added) = serde_json::from_str(old).expect("old shape parses") else {
+        panic!("wrong event");
+    };
+    assert_eq!(added.rect, None);
+    assert_eq!(added.pid, None);
+    let encoded = serde_json::to_string(&Event::ViewAdded(added)).expect("serialize");
+    assert!(
+        !encoded.contains(",null"),
+        "the new optional fields must be omitted, not null: {encoded}"
+    );
+    assert!(!encoded.contains("\"rect\""));
+    assert!(!encoded.contains("\"pid\""));
 }
 
 #[test]
@@ -707,6 +761,8 @@ fn every_notify_function_has_a_variant() {
             ancestors: Vec::new(),
             width: 0,
             height: 0,
+            rect: None,
+            pid: None,
         })),
         json(&Event::ViewRemoved { id: 1 }),
         json(&Event::ViewProps {
@@ -1123,6 +1179,8 @@ fn event_table() -> Vec<EventCase> {
                 ancestors: vec![9],
                 width: 800,
                 height: 600,
+                rect: None,
+                pid: None,
             }),
             expected: serde_json::json!({
                 "type": "view.added", "id": 1, "title": "term", "app_id": "foot",
@@ -1130,7 +1188,7 @@ fn event_table() -> Vec<EventCase> {
                 "xwayland": true, "content": "video", "floating": true,
                 "minimized": true, "ancestors": [9], "width": 800, "height": 600,
             }),
-            omitted: &["tag", "parent"],
+            omitted: &["tag", "parent", "rect", "pid"],
         },
         EventCase {
             event: Event::ViewRemoved { id: 42 },
@@ -1200,6 +1258,28 @@ fn event_table() -> Vec<EventCase> {
         EventCase {
             event: Event::ViewFocused { id: 0 },
             expected: serde_json::json!({ "type": "view.focused", "id": 0 }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SnapshotComplete(SnapshotComplete {
+                seq: 3,
+                focused: 7,
+                full: true,
+            }),
+            expected: serde_json::json!({
+                "type": "viewport.snapshot.complete", "seq": 3, "focused": 7, "full": true,
+            }),
+            omitted: &[],
+        },
+        EventCase {
+            event: Event::SnapshotComplete(SnapshotComplete {
+                seq: 4,
+                focused: 0,
+                full: false,
+            }),
+            expected: serde_json::json!({
+                "type": "viewport.snapshot.complete", "seq": 4, "focused": 0, "full": false,
+            }),
             omitted: &[],
         },
         EventCase {
@@ -1871,7 +1951,7 @@ fn every_event_variant_round_trips_with_its_documented_wire_shape() {
         .collect();
     assert_eq!(
         declared.len(),
-        46,
+        47,
         "Event variant count drifted: {declared:?}"
     );
     let pinned: Vec<&str> = table
@@ -2074,6 +2154,8 @@ fn omitted_and_null_optional_fields_deserialise_to_the_same_event() {
                 ancestors: Vec::new(),
                 width: 10,
                 height: 10,
+                rect: None,
+                pid: None,
             }),
         ),
     ];

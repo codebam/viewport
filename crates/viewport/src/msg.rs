@@ -40,12 +40,13 @@ const DEFAULT_TIMEOUT: f64 = 2.0;
 /// After a query's first answer, how long a silence means the rest of it has
 /// arrived.
 ///
-/// `view.query` replies with a `config` and one `view.added` per window and
-/// says nothing to mark the end, so the end is a gap. Long enough to cover the
-/// compositor drawing a frame between two of them, short enough not to be felt
-/// at a prompt.
+/// `view.query` now ends its reply with `viewport.snapshot.complete`, which
+/// the CLI consumes instead of waiting; a compositor from before that message
+/// existed still answers with a `config` and one `view.added` per window and
+/// says nothing to mark the end, so the fallback end is a gap. Long enough to
+/// cover the compositor drawing a frame between two of them, short enough not
+/// to be felt at a prompt.
 const IDLE: Duration = Duration::from_millis(250);
-
 /// Sent behind a message that has no reply, to find out whether it was taken.
 ///
 /// A rejected message comes back as an `error` event to the client that sent
@@ -61,6 +62,12 @@ const IDLE: Duration = Duration::from_millis(250);
 /// `output.layout` to every subscriber. A script sending a hundred no-reply
 /// messages made the compositor do all of that a hundred times.
 const BARRIER: &str = "{\"type\":\"viewport.msg.barrier\"}\n";
+
+/// The event that ends a `view.query` snapshot (`viewport.snapshot.complete`).
+/// `Reply::Until` stops on it without printing it, so the CLI's view.query
+/// output stays the config and window events it always was, and it no longer
+/// waits out the idle gap for the end.
+const SNAPSHOT_COMPLETE: &str = "viewport.snapshot.complete";
 
 /// The `context` of the error the barrier comes back as, which is the type
 /// name it was sent with (`ParseError::context`). What tells the barrier's own
@@ -763,6 +770,10 @@ fn run(invocation: Invocation, printed: &mut Printer) -> Result<(), String> {
                 match read_event(&mut reader, &mut partial)? {
                     Incoming::Event(event) => match kind_of(&event) {
                         "error" => return Err(complaint(&event)),
+                        // The snapshot terminator ends the answer; it is not
+                        // printed, so `viewport msg -t view.query` keeps
+                        // emitting only its config and window events.
+                        SNAPSHOT_COMPLETE => return Ok(()),
                         kind if wanted.contains(&kind) => {
                             seen = true;
                             printed.event(&event);
