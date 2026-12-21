@@ -135,7 +135,7 @@ fn representatives() -> Vec<(&'static str, Request)> {
                 decorate: Some(false),
             },
         ),
-        ("ViewQuery", Request::ViewQuery),
+        ("ViewQuery", Request::ViewQuery { since: Some(7) }),
         ("BackgroundFocus", Request::BackgroundFocus),
         ("ShellFocus", Request::ShellFocus),
         (

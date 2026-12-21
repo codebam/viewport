@@ -4951,8 +4951,9 @@ impl ViewportState {
         }
     }
 
-    /// The replay `view.query` carries: one `view.added` per mapped window,
-    /// with the id of the one whose fullscreen state also has to be replayed.
+    /// The replay `notify_views` broadcasts: one `view.added` per mapped
+    /// window, with the id of the one whose fullscreen state also has to be
+    /// replayed.
     ///
     /// Where each window actually is, not where the next one would go. This
     /// sent `output_for_new_view()` — one answer, the active output, for every
@@ -4961,8 +4962,9 @@ impl ViewportState {
     /// in no output's region falls back to that same guess, which is the case
     /// the old answer was already the only one for.
     ///
-    /// Shared by [`Self::notify_views`] and [`Self::answer_views`], so the
-    /// broadcast and the answer to one asker carry the same list.
+    /// `view.query`'s per-asker snapshot is built in `apply::snapshot_views`
+    /// so it can carry the trusted-only `rect`/`pid` and be diffed by `seq`;
+    /// this broadcast stays free of both.
     fn view_replay_events(&self) -> Vec<(Event, Option<u32>)> {
         let fallback = self.output_for_new_view();
         self.views
@@ -4989,18 +4991,6 @@ impl ViewportState {
                 )
             })
             .collect()
-    }
-
-    /// Answer one `view.query` asker with the same replay the broadcast
-    /// sends, on the asker's connection alone.
-    pub(crate) fn answer_views(&mut self, client: u64) {
-        for (event, fullscreen) in self.view_replay_events() {
-            self.answer(client, &event);
-            if let Some(id) = fullscreen {
-                let event = crate::handlers::window_state_command("fullscreen", id, true);
-                self.answer(client, &event);
-            }
-        }
     }
 
     /// The `config` event as it currently stands.

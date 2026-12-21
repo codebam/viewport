@@ -116,6 +116,15 @@ pub enum Event {
     #[serde(rename = "view.focused")]
     ViewFocused { id: u32 },
 
+    /// The end of a `view.query` snapshot, carrying the snapshot's sequence
+    /// number and which window holds focus.
+    ///
+    /// Namespaced like the CLI's `viewport.msg.barrier`, so a shell that
+    /// dispatches on the `view.*` family does not take it for a window event;
+    /// a shell that does not know it ignores it.
+    #[serde(rename = "viewport.snapshot.complete")]
+    SnapshotComplete(SnapshotComplete),
+
     /// A client outside the shell asked for something to happen to a
     /// workspace, through `ext-workspace-v1`.
     ///
@@ -850,6 +859,50 @@ pub struct ViewAdded {
     /// The window's natural size, which is what a floating window opens at.
     pub width: i32,
     pub height: i32,
+
+    /// Where the shell last placed this window, in layout pixels: the latest
+    /// `view.layout` resolved rectangle.
+    ///
+    /// Carried only in a trusted client's `view.query` reply. Absent on a live
+    /// `view.added`, on an untrusted query, and for a window the shell has not
+    /// laid out yet — so an untrusted read is byte-identical to the message
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<crate::geometry::Box>,
+
+    /// The application process the kernel reported for the client's Wayland
+    /// connection, from the peer credentials of its `wl_client`.
+    ///
+    /// Carried only in a trusted client's `view.query` reply. Absent
+    /// otherwise, and absent for an X11 window under Xwayland: the pid
+    /// available there belongs to the Xwayland server, not the application,
+    /// and `_NET_WM_PID` is client-supplied, so it is not proof of ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// The terminator of a `view.query` reply.
+///
+/// Every window event belonging to the snapshot has been sent by the time
+/// this arrives, including when zero windows are mapped. `seq` names the
+/// snapshot for a later `view.query` sent with `since`, which replies with
+/// only the windows added, removed or changed since; `focused` carries the
+/// focused view id (absent from the old wire otherwise, where focus only
+/// arrived as separate `view.focused` events).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotComplete {
+    /// Process-monotonic snapshot identifier; pass this to a later
+    /// `view.query` as `since` to receive only deltas.
+    pub seq: u64,
+    /// The focused view id at the moment of the snapshot; `0` means no window
+    /// holds focus (the shell itself does).
+    pub focused: u32,
+    /// True when the reply was a complete snapshot: `view.added` carried every
+    /// mapped window. False when it was a delta against the requested `since`.
+    /// A `since` that is unknown, expired, or from another trust scope falls
+    /// back to a full snapshot with this true.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// A message from before `content` existed means the client declared nothing.

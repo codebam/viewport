@@ -210,9 +210,9 @@ pub(super) const TYPES: &[Type] = &[
     },
     Type {
         name: "view.query",
-        fields: &[],
+        fields: &["since"],
         strings: &[],
-        hint: "(replies with config and every window)",
+        hint: "[--since SEQ]  (replies with config and every window; --since gives only what changed)",
     },
     Type {
         name: "background.focus",

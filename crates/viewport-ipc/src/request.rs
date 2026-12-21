@@ -403,9 +403,18 @@ pub enum Request {
         decorate: Option<bool>,
     },
 
-    /// Ask for `config` and one `view.added` per mapped window.
+    /// Ask for `config` and one `view.added` per mapped window, followed by a
+    /// `viewport.snapshot.complete` terminator carrying `seq` and `focused`.
+    ///
+    /// With `since`, reply with only the windows added, removed or changed
+    /// since the snapshot that `seq` named (plus the terminator); a `since`
+    /// that is unknown, expired or from another trust scope falls back to a
+    /// full snapshot whose terminator has `full: true`.
     #[serde(rename = "view.query")]
-    ViewQuery,
+    ViewQuery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+    },
 
     /// Give the keyboard to the wallpaper terminal on the active monitor, or
     /// take it back.

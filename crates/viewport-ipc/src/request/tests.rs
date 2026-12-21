@@ -220,11 +220,34 @@ fn absent_hdr_enabled_is_a_toggle_not_a_disable() {
 #[test]
 fn unit_variants_need_no_fields() {
     assert_eq!(parse(r#"{"type":"quit"}"#), Request::Quit);
-    assert_eq!(parse(r#"{"type":"view.query"}"#), Request::ViewQuery);
+    assert_eq!(
+        parse(r#"{"type":"view.query"}"#),
+        Request::ViewQuery { since: None }
+    );
     assert_eq!(
         parse(r#"{"type":"output.confirm"}"#),
         Request::OutputConfirm
     );
+}
+
+/// `view.query` may carry a `since` snapshot sequence; absent means a full
+/// snapshot, and a wrong-typed `since` refuses the whole message.
+#[test]
+fn view_query_since_is_optional_and_typed() {
+    assert_eq!(
+        parse(r#"{"type":"view.query"}"#),
+        Request::ViewQuery { since: None }
+    );
+    assert_eq!(
+        parse(r#"{"type":"view.query","since":7}"#),
+        Request::ViewQuery { since: Some(7) }
+    );
+    assert_eq!(
+        parse(r#"{"type":"view.query","since":null}"#),
+        Request::ViewQuery { since: None }
+    );
+    assert!(serde_json::from_str::<Request>(r#"{"type":"view.query","since":"7"}"#).is_err());
+    assert!(serde_json::from_str::<Request>(r#"{"type":"view.query","since":-1}"#).is_err());
 }
 
 #[test]

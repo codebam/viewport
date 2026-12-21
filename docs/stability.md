@@ -30,7 +30,7 @@ without breaking one.
 ### The IPC protocol
 
 The message vocabulary in `crates/viewport-ipc` — as of 0.12.0, 114
-`Request` variants and 46 `Event` variants, 156 distinct wire names
+`Request` variants and 47 `Event` variants, 157 distinct wire names
 (`session.lock`, `session.unlock`, `shell.command` and `tray.menu.closed`
 travel both ways) — on both transports: the page bridge
 and the control socket, which speak the same set. The wire names, the
@@ -66,10 +66,13 @@ The trust classes — the read-only queries any same-user client may ask
 (`view.query`, `clipboard.query`, `notification.list`, `output.query`,
 `extensions.query`),
 the privileged requests held to the supervised shell and the compositor
-binary, the private events — are covered in the direction of looseness:
-a query may gain the right to be asked by anyone (as `output.query` did
+binary, the private events — are covered in the direction of looseness: a
+query may gain the right to be asked by anyone (as `output.query` did
 in 0.10.0), and taking one away is a breaking change unless it is a
-security fix (see below).
+security fix (see below). A read-only query may also gain additive fields,
+but fields that expose process or address details (`pid`, `rect` on a trusted
+`view.query`) are returned only to the trusted classes and remain omitted for
+every untrusted reader.
 
 Trust is not configurable in a shipped build: release binaries refuse
 `VIEWPORT_IPC_TRUST_EXE`, and there is no flag or second channel that relaxes

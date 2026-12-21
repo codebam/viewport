@@ -226,12 +226,39 @@ fn reads_only(request: &Request) -> bool {
     // is exactly who this is for.
     matches!(
         request,
-        Request::ViewQuery
+        Request::ViewQuery { .. }
             | Request::ClipboardQuery
             | Request::NotificationList
             | Request::OutputQuery
             | Request::ExtensionsQuery
     )
+}
+
+/// The full mapped window list for a `view.query` snapshot, built for the
+/// asker's trust scope: trusted clients get the placed `rect` and verified
+/// `pid` on each `view.added`, untrusted ones get exactly the older shape.
+fn snapshot_views(state: &ViewportState, trusted: bool) -> Vec<viewport_ipc::event::ViewAdded> {
+    let fallback = state.output_for_new_view();
+    state
+        .views
+        .iter()
+        .filter(|view| view.mapped)
+        .map(|view| {
+            let output = state
+                .space
+                .outputs_for_element(&view.window)
+                .first()
+                .map(|output| output.name())
+                .unwrap_or_else(|| fallback.clone());
+            view.added_with(
+                output,
+                true,
+                state.views.parent_id_of(view),
+                state.views.ancestor_ids_of(view),
+                trusted,
+            )
+        })
+        .collect()
 }
 
 /// Whether a `view.visible true` maps the window back into the `Space`.
@@ -498,40 +525,77 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             }
         }
 
-        Request::ViewQuery => {
+        Request::ViewQuery { since } => {
             // Answered to the client that asked, on its own connection: a
             // read-only query from any same-user script used to broadcast the
             // config, the extensions list, every window and the replays below
             // to the shell and every subscriber, at whatever rate the script
             // chose. See `ViewportState::answer`.
             let client = state.dispatch_client;
-            let config = state.config_event();
-            state.answer(client, &config);
-            let extensions = Event::ExtensionsList {
-                extensions: state.shell_extensions.clone(),
-            };
-            state.answer(client, &extensions);
-            state.answer(
-                client,
-                &Event::ScreencastActive {
-                    active: !state.casts.is_empty(),
-                },
-            );
-            state.answer_views(client);
-            // The page that asked may not be the one the dialogs went to: a
-            // reload or a restarted shell process starts with no knowledge of
-            // a window that was flagged before it. The flag is the
-            // compositor's, so it replays it with the rest of the state —
-            // on the asker's connection alone for a socket client.
-            if client == 0 {
-                state.replay_anr();
-            } else {
-                state.replay_anr_to(client);
+            // The trusted-only addressing fields (`rect`, `pid`) and the
+            // snapshot scope both follow the existing control-socket trust
+            // classification, never anything the client says.
+            let trusted = state.client_is_trusted(client);
+            let windows = snapshot_views(state, trusted);
+            let delta = state.views.snapshot(trusted, since, windows);
+            // A delta (`since` named this scope's snapshot) carries only the
+            // window events; the config and its companions go with a full
+            // snapshot, including the fallback when `since` is unknown, expired
+            // or from another scope.
+            if delta.full {
+                let config = state.config_event();
+                state.answer(client, &config);
+                let extensions = Event::ExtensionsList {
+                    extensions: state.shell_extensions.clone(),
+                };
+                state.answer(client, &extensions);
+                state.answer(
+                    client,
+                    &Event::ScreencastActive {
+                        active: !state.casts.is_empty(),
+                    },
+                );
             }
-            // AI usage is private: an untrusted asker is not answered with it,
-            // and a trusted one gets the replay on its own connection.
-            if client == 0 || state.client_is_trusted(client) {
-                state.ai_usage.replay_to(client);
+            for view in &delta.views {
+                state.answer(client, &Event::ViewAdded(view.clone()));
+                if state
+                    .views
+                    .get(view.id)
+                    .is_some_and(|v| v.wants_fullscreen())
+                {
+                    let event = crate::handlers::window_state_command("fullscreen", view.id, true);
+                    state.answer(client, &event);
+                }
+            }
+            for id in &delta.removed {
+                state.answer(client, &Event::ViewRemoved { id: *id });
+            }
+            // The terminator: no more window events belong to this snapshot,
+            // even when zero windows are mapped. `focused` is the focused view
+            // id at snapshot time (`0` = shell) so every snapshot carries it
+            // without waiting for a separate `view.focused`.
+            let complete = Event::SnapshotComplete(viewport_ipc::event::SnapshotComplete {
+                seq: delta.seq,
+                focused: state.focused,
+                full: delta.full,
+            });
+            state.answer(client, &complete);
+            if delta.full {
+                // The page that asked may not be the one the dialogs went to:
+                // a reload or a restarted shell process starts with no
+                // knowledge of a window that was flagged before it. The flag
+                // is the compositor's, so it replays it with the rest of the
+                // state — on the asker's connection alone for a socket client.
+                if client == 0 {
+                    state.replay_anr();
+                } else {
+                    state.replay_anr_to(client);
+                }
+                // AI usage is private: an untrusted asker is not answered with
+                // it, and a trusted one gets the replay on its own connection.
+                if trusted {
+                    state.ai_usage.replay_to(client);
+                }
             }
         }
 
@@ -1620,8 +1684,8 @@ mod tests {
     /// than `reads_only` — but privileged is not the same as gated.
     #[test]
     fn queries_neither_move_focus_nor_act() {
-        assert!(!moves_focus(&Request::ViewQuery));
-        assert!(!acts_while_locked(&Request::ViewQuery));
+        assert!(!moves_focus(&Request::ViewQuery { since: None }));
+        assert!(!acts_while_locked(&Request::ViewQuery { since: None }));
         assert!(!moves_focus(&Request::SessionQuery));
         assert!(!acts_while_locked(&Request::SessionQuery));
         // The output layout is a read like the view list: answered to the
@@ -1979,7 +2043,7 @@ mod tests {
         let source = include_str!("apply.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
         let start = source
-            .find("Request::ViewQuery => {")
+            .find("Request::ViewQuery { since } => {")
             .expect("the ViewQuery arm in apply.rs");
         let rest = &source[start..];
         let end = rest

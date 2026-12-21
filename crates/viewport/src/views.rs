@@ -64,6 +64,13 @@ impl ProcessIdentity {
             start_time: stat.start_time,
         })
     }
+
+    /// The kernel-reported process id. `None` for an X11 window: there is no
+    /// Wayland peer credential to read, and `_NET_WM_PID` is the client's own
+    /// claim (the Xwayland server's pid is not the application's).
+    pub fn pid(self) -> u32 {
+        self.pid
+    }
 }
 
 /// The id of no window. `view.focused` carries this when focus leaves every
@@ -322,12 +329,34 @@ impl View {
     /// `replay` distinguishes a window that just appeared from one being
     /// re-announced in answer to `view.query`, which is how a reloading shell
     /// rebuilds its tree without the windows looking new.
+    ///
+    /// No trusted-only fields: a live announcement has no placed rectangle
+    /// yet and is broadcast to every listener. See [`Self::added_with`].
     pub fn added(
         &self,
         output: String,
         replay: bool,
         parent: Option<u32>,
         ancestors: Vec<u32>,
+    ) -> ViewAdded {
+        self.added_with(output, replay, parent, ancestors, false)
+    }
+
+    /// The same payload, optionally carrying the fields only a trusted
+    /// `view.query` reply may expose: `rect` (the last `view.layout` resolved
+    /// rectangle, in layout pixels) and `pid` (the kernel-reported Wayland
+    /// client process).
+    ///
+    /// `detailed` is decided by the reply path from the control-socket trust
+    /// classification; with it false the bytes are exactly what they were
+    /// before those fields existed.
+    pub fn added_with(
+        &self,
+        output: String,
+        replay: bool,
+        parent: Option<u32>,
+        ancestors: Vec<u32>,
+        detailed: bool,
     ) -> ViewAdded {
         let (min_width, min_height) = self.min_size();
         let (width, height) = self.natural_size();
@@ -348,6 +377,12 @@ impl View {
             ancestors,
             width,
             height,
+            rect: (detailed && self.placed).then_some(self.box_),
+            pid: if detailed {
+                self.process.map(ProcessIdentity::pid)
+            } else {
+                None
+            },
         }
     }
 
@@ -817,6 +852,45 @@ pub struct Views {
     /// at the cached position before believing it, so a stale slot can cost a
     /// walk, never a wrong answer.
     by_id: Index<u32>,
+    /// The next process-monotonic snapshot sequence for `view.query`.
+    next_snapshot_seq: u64,
+    /// The most recent `view.query` snapshots, oldest first, for `since`
+    /// diffs. Bounded: a sequence older than [`MAX_SNAPSHOTS`] is expired and
+    /// its use falls back to a full snapshot.
+    snapshots: Vec<SnapshotRecord>,
+}
+
+/// How many `view.query` snapshots stay available to `since` diffs. Small on
+/// purpose: an MCP bridge polls the latest one, and anything older falls back
+/// to a full snapshot rather than growing state without limit.
+const MAX_SNAPSHOTS: usize = 32;
+
+/// One snapshot kept so a later `view.query since=<seq>` can send only the
+/// windows that changed. Keyed by the trust scope that produced it: a
+/// sequence handed to one scope is not a diff base for the other.
+#[derive(Clone)]
+struct SnapshotRecord {
+    seq: u64,
+    trusted: bool,
+    windows: HashMap<u32, ViewAdded>,
+}
+
+/// The windows a `view.query` snapshot must send, and the new sequence that
+/// names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotDelta {
+    /// Sequence of the snapshot just taken; the caller stamps it on the
+    /// terminator and a later query passes it back as `since`.
+    pub seq: u64,
+    /// True when `views` is the complete mapped set; false when it is only
+    /// the windows added or changed since the requested sequence.
+    pub full: bool,
+    /// Windows to announce as `view.added`: every mapped window for a full
+    /// snapshot, or only the added/changed ones for a diff.
+    pub views: Vec<ViewAdded>,
+    /// Windows to announce as `view.removed` for a diff (always empty for a
+    /// full snapshot).
+    pub removed: Vec<u32>,
 }
 
 impl Views {
@@ -828,6 +902,75 @@ impl Views {
             views: Vec::new(),
             by_surface: Index::default(),
             by_id: Index::default(),
+            next_snapshot_seq: 0,
+            snapshots: Vec::new(),
+        }
+    }
+
+    /// Take a snapshot of the current mapped window list and work out what
+    /// changed against `since`.
+    ///
+    /// `current` is the full mapped window list built for this asker's trust
+    /// scope (`trusted`); its order is kept in the reply. A `since` that names
+    /// a snapshot this scope never produced — unknown, evicted, or issued to
+    /// the other trust scope — falls back to a full snapshot (`full: true`).
+    /// Every call advances the process-monotonic sequence and records the new
+    /// snapshot under its scope, so the returned `seq` is always the next
+    /// `since` base.
+    pub fn snapshot(
+        &mut self,
+        trusted: bool,
+        since: Option<u64>,
+        current: Vec<ViewAdded>,
+    ) -> SnapshotDelta {
+        let previous = since.and_then(|seq| {
+            self.snapshots
+                .iter()
+                .find(|record| record.seq == seq && record.trusted == trusted)
+                .map(|record| record.windows.clone())
+        });
+        let (full, views, removed) = match previous {
+            None => (true, current.clone(), Vec::new()),
+            Some(old) => {
+                let now: HashMap<u32, &ViewAdded> =
+                    current.iter().map(|view| (view.id, view)).collect();
+                let views: Vec<ViewAdded> = current
+                    .iter()
+                    .filter(|view| old.get(&view.id) != Some(*view))
+                    .cloned()
+                    .collect();
+                let mut removed: Vec<u32> = old
+                    .keys()
+                    .filter(|id| !now.contains_key(id))
+                    .copied()
+                    .collect();
+                removed.sort_unstable();
+                (false, views, removed)
+            }
+        };
+        self.next_snapshot_seq = self.next_snapshot_seq.saturating_add(1);
+        if self.next_snapshot_seq == 0 {
+            self.next_snapshot_seq = 1;
+        }
+        let seq = self.next_snapshot_seq;
+        let windows = current
+            .into_iter()
+            .map(|view| (view.id, view))
+            .collect::<HashMap<_, _>>();
+        self.snapshots.push(SnapshotRecord {
+            seq,
+            trusted,
+            windows,
+        });
+        if self.snapshots.len() > MAX_SNAPSHOTS {
+            let excess = self.snapshots.len() - MAX_SNAPSHOTS;
+            self.snapshots.drain(..excess);
+        }
+        SnapshotDelta {
+            seq,
+            full,
+            views,
+            removed,
         }
     }
 
