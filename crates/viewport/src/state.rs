@@ -1130,6 +1130,12 @@ pub struct ViewportState {
     pub _text_input_state: smithay::wayland::text_input::TextInputManagerState,
     pub _input_method_state: smithay::wayland::input_method::InputMethodManagerState,
     pub _virtual_keyboard_state: smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState,
+    /// virtual-pointer-v1: a client moving, clicking and scrolling the seat's
+    /// pointer as though a mouse were attached. Kept because the global has to
+    /// outlive the display; the events reach the compositor through the
+    /// handler in `input.rs`. Offered only to native clients — see the
+    /// `trusted_native` filter below.
+    pub _virtual_pointer_state: smithay::wayland::virtual_pointer::VirtualPointerManagerState,
     /// The virtual keyboards whose uploaded keymap is on the seat, by device
     /// id.
     ///
@@ -1887,6 +1893,16 @@ impl ViewportState {
                 &dh,
                 trusted_native,
             );
+        // A synthetic mouse for a test driver, a remote-control tool or
+        // cua-driver's native-Wayland backend. Same trust rule as the virtual
+        // keyboard above: a sandboxed client asking to drive the seat's pointer
+        // is asking to act outside the box the user put it in, so the global is
+        // never advertised to one.
+        let virtual_pointer_state =
+            smithay::wayland::virtual_pointer::VirtualPointerManagerState::new::<Self, _>(
+                &dh,
+                trusted_native,
+            );
         // A client that names its cursor rather than drawing one. Without it a
         // GTK application shows the pointer it inherited from whatever it last
         // hovered, because it has no other way to ask for a text caret.
@@ -2337,6 +2353,7 @@ impl ViewportState {
             _text_input_state: text_input_state,
             _input_method_state: input_method_state,
             _virtual_keyboard_state: virtual_keyboard_state,
+            _virtual_pointer_state: virtual_pointer_state,
             virtual_keyboard_keymaps: std::collections::HashSet::new(),
             osk_wanted: false,
             osk_mode: crate::config::OskMode::Auto,

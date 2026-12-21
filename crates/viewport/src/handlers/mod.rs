@@ -932,6 +932,11 @@ const PROTOCOL_VERSIONS: &[(&str, u32)] = &[
     ("zwlr_output_manager_v1", 4),
     ("zwlr_output_power_manager_v1", 1),
     ("zwlr_screencopy_manager_v1", 3),
+    // Smithay's module creates this one at its `MANAGER_VERSION` (2), which is
+    // what `wayland-protocols-wlr` 0.3.12's XML declares; the compositor does
+    // not choose the number. Its objects go through `Dispatch2`, so
+    // `delegate_dispatch2!(ViewportState)` below is the delegate.
+    ("zwlr_virtual_pointer_manager_v1", 2),
     ("ext_workspace_manager_v1", 1),
 ];
 
