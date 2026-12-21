@@ -1,0 +1,1135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// `viewport mcp` against a real headless compositor with real native Wayland
+// windows.
+//
+// What only an integration test can show: that the bridge opens ONE control
+// socket for the whole session, that a fused capture returns tokens for live
+// windows, that a token click injects pointer input that the window actually
+// observes, that the in-call capture_after returns a diff and confirms the
+// focus change, that an expired token is refused rather than acted on, that
+// diff reads and wait_for work on the same connection, that run_steps stops at
+// the first failure with one trailing observe, and that a locked session comes
+// back as a structured `session_locked` code instead of hanging or pretending
+// success.
+
+mod common;
+
+use common::{Client as IpcClient, Compositor};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+use wayland_client::backend::{ObjectId, WaylandError};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+// ---------------------------------------------------------------------------
+// Test bridge client (spawns `viewport mcp` and speaks JSON-RPC on its pipes)
+
+struct BridgeClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for BridgeClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_line_timeout(reader: &mut BufReader<ChildStdout>, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!("timed out waiting for a response from `viewport mcp`");
+        }
+        let mut fds = libc::pollfd {
+            fd: reader.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; poll does not retain the pointer.
+        let ready =
+            unsafe { libc::poll(&mut fds, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if ready > 0 {
+            break;
+        }
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if ready == 0 {
+            panic!("timed out waiting for a response from `viewport mcp`");
+        }
+        panic!(
+            "poll on `viewport mcp` stdout failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).expect("read bridge stdout");
+    assert_ne!(read, 0, "`viewport mcp` closed its stdout");
+    line
+}
+
+impl BridgeClient {
+    fn start(socket: &Path, grim: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_viewport"));
+        command
+            .arg("mcp")
+            .env_remove("VIEWPORT_SOCKET")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("VIEWPORT_SOCKET", socket)
+            .env("VIEWPORT_MCP_GRIM", grim)
+            .env("VIEWPORT_MCP_TIMEOUT_MS", "5000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("could not spawn `viewport mcp`");
+        let stdin = child.stdin.take().expect("bridge stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("bridge stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 0,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn write_message(&mut self, message: &Value) {
+        writeln!(self.stdin, "{message}").expect("write bridge stdin");
+        self.stdin.flush().expect("flush bridge stdin");
+    }
+
+    fn notify(&mut self, method: &str) {
+        self.write_message(&json!({"jsonrpc": "2.0", "method": method}));
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write_message(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        let line = read_line_timeout(&mut self.stdout, Duration::from_secs(15));
+        let response: Value = serde_json::from_str(line.trim())
+            .unwrap_or_else(|error| panic!("bridge sent invalid JSON ({error}): {line:?}"));
+        assert_eq!(
+            response["id"].as_u64(),
+            Some(id),
+            "response id mismatch: {response}"
+        );
+        assert!(
+            response.get("error").is_none(),
+            "protocol error for {method}: {response}"
+        );
+        response["result"].clone()
+    }
+
+    fn tool_result(&mut self, arguments: Value) -> Value {
+        self.request(
+            "tools/call",
+            json!({"name": "viewport", "arguments": arguments}),
+        )
+    }
+
+    fn tool(&mut self, arguments: Value) -> Value {
+        let result = self.tool_result(arguments);
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tool result has no text content: {result}"));
+        serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("tool text is not JSON ({error}): {text}"))
+    }
+
+    fn tool_err(&mut self, arguments: Value) -> Value {
+        let result = self.tool_result(arguments);
+        assert_eq!(
+            result["isError"], true,
+            "expected an isError tool result: {result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tool error has no text content: {result}"));
+        serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("tool error text is not JSON ({error}): {text}"))
+    }
+}
+
+/// The bridge's distinct open socket endpoints (not descriptors: the reader
+/// half is a dup of the writer's fd, so one control-socket connection is two
+/// fds pointing at the same `socket:[inode]`).
+fn socket_fds(pid: u32) -> usize {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return 0;
+    };
+    let mut targets: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .filter(|target| target.starts_with("socket:["))
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets.len()
+}
+
+fn child_processes(pid: u32) -> usize {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return 0;
+    };
+    let mut count = 0;
+    for task in tasks.flatten() {
+        if let Ok(text) = std::fs::read_to_string(task.path().join("children")) {
+            count += text.split_whitespace().count();
+        }
+    }
+    count
+}
+
+fn stub_grim(tag: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path =
+        std::env::temp_dir().join(format!("viewport-mcp-grim-{}-{tag}.sh", std::process::id()));
+    std::fs::write(&path, "#!/bin/sh\nprintf 'stub-png-bytes'\n").expect("write stub grim");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub grim");
+    path
+}
+
+// ---------------------------------------------------------------------------
+// A real native Wayland client: two toplevels and the seat objects that let
+// the test observe the pointer, wheel and keyboard events the bridge injects.
+
+struct Paint {
+    app_id: String,
+    surface: wl_surface::WlSurface,
+    _xdg: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    _buffer: wl_buffer::WlBuffer,
+    _fd: OwnedFd,
+}
+
+#[derive(Default)]
+struct Target {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    windows: Vec<Paint>,
+    configured: bool,
+    closed: bool,
+    pointer_surface: Option<ObjectId>,
+    pointer_pos: Option<(f64, f64)>,
+    buttons: Vec<(u32, bool)>,
+    axes: Vec<(String, f64)>,
+    keyboard_surface: Option<ObjectId>,
+    keys: Vec<(u32, bool)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Target {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(6), qh, ())),
+            "wl_shm" => state.shm = Some(registry.bind(name, version.min(1), qh, ())),
+            "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
+            "wl_seat" => {
+                let seat: wl_seat::WlSeat = registry.bind(name, version.min(5), qh, ());
+                state.pointer = Some(seat.get_pointer(qh, ()));
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Target: ignore wl_compositor::WlCompositor);
+delegate_noop!(Target: ignore wl_shm::WlShm);
+delegate_noop!(Target: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Target: ignore wl_surface::WlSurface);
+delegate_noop!(Target: ignore wl_buffer::WlBuffer);
+delegate_noop!(Target: ignore wl_seat::WlSeat);
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Target {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_surface = Some(surface.id());
+                state.pointer_pos = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { surface, .. }
+                if state.pointer_surface.as_ref() == Some(&surface.id()) =>
+            {
+                state.pointer_surface = None;
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => state.pointer_pos = Some((surface_x, surface_y)),
+            wl_pointer::Event::Button {
+                button,
+                state: button_state,
+                ..
+            } => state.buttons.push((
+                button,
+                matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed)),
+            )),
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                let name = match axis {
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => "vertical",
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => "horizontal",
+                    _ => "other",
+                };
+                state.axes.push((name.to_owned(), value));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Target {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.keyboard_surface = Some(surface.id());
+            }
+            wl_keyboard::Event::Leave { surface, .. }
+                if state.keyboard_surface.as_ref() == Some(&surface.id()) =>
+            {
+                state.keyboard_surface = None;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => state.keys.push((
+                key,
+                matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed)),
+            )),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Target {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for Target {
+    fn event(
+        state: &mut Self,
+        surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            state.configured = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Target {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Close = event {
+            state.closed = true;
+        }
+    }
+}
+
+fn paint(
+    shm: &wl_shm::WlShm,
+    w: i32,
+    h: i32,
+    color: u32,
+    qh: &QueueHandle<Target>,
+) -> (wl_buffer::WlBuffer, OwnedFd) {
+    let name = b"viewport-mcp-probe\0";
+    let fd = unsafe { libc::memfd_create(name.as_ptr() as *const libc::c_char, 0) };
+    assert!(fd >= 0, "memfd_create failed");
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let stride = w as usize * 4;
+    let size = stride * h as usize;
+    assert_eq!(
+        unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) },
+        0,
+        "ftruncate failed"
+    );
+    let pixels: Vec<u32> = vec![color; w as usize * h as usize];
+    let bytes =
+        unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) };
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let n = unsafe {
+            libc::pwrite(
+                fd.as_raw_fd(),
+                bytes[written..].as_ptr() as *const libc::c_void,
+                bytes.len() - written,
+                written as libc::off_t,
+            )
+        };
+        assert!(n > 0, "pwrite failed");
+        written += n as usize;
+    }
+    let pool = shm.create_pool(
+        unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) },
+        size as i32,
+        qh,
+        (),
+    );
+    let buffer = pool.create_buffer(0, w, h, stride as i32, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    (buffer, fd)
+}
+
+fn make_window(target: &mut Target, queue: &mut EventQueue<Target>, app_id: &str, w: i32, h: i32) {
+    let qh = queue.handle();
+    let surface = target
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let xdg = target
+        .wm_base
+        .as_ref()
+        .expect("xdg_wm_base")
+        .get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    toplevel.set_app_id(app_id.to_owned());
+    toplevel.set_title(app_id.to_owned());
+    let (buffer, fd) = paint(target.shm.as_ref().expect("wl_shm"), w, h, 0xff3050a0, &qh);
+    surface.commit();
+    target.configured = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !target.configured && Instant::now() < deadline {
+        queue.roundtrip(target).expect("initial configure");
+    }
+    assert!(target.configured, "{app_id} was never configured");
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    queue.roundtrip(target).expect("mapped commit");
+    target.windows.push(Paint {
+        app_id: app_id.to_owned(),
+        surface,
+        _xdg: xdg,
+        _toplevel: toplevel,
+        _buffer: buffer,
+        _fd: fd,
+    });
+}
+
+fn pump(connection: &Connection, queue: &mut EventQueue<Target>, target: &mut Target) -> bool {
+    if let Some(guard) = connection.prepare_read() {
+        if let Err(error) = guard.read() {
+            let empty =
+                matches!(&error, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+            if !empty {
+                return false;
+            }
+        }
+    }
+    queue.dispatch_pending(target).expect("dispatch");
+    connection.flush().is_ok()
+}
+
+fn wait_until(
+    connection: &Connection,
+    queue: &mut EventQueue<Target>,
+    target: &mut Target,
+    within: Duration,
+    done: impl Fn(&Target) -> bool,
+) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        assert!(
+            pump(connection, queue, target),
+            "the window connection died"
+        );
+        if done(target) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    done(target)
+}
+
+fn open_connection(display: &str) -> Connection {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+    Connection::from_socket(
+        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+    )
+    .expect("Wayland connection")
+}
+
+fn view_id_for(ipc: &mut IpcClient, app_id: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        ipc.send(r#"{"type":"view.query"}"#);
+        for message in ipc.until("viewport.snapshot.complete") {
+            if message["type"] == "view.added" && message["app_id"] == app_id {
+                return message["id"].as_u64().expect("view id");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no view.added for {app_id}");
+}
+
+fn wait_for_rect(ipc: &mut IpcClient, id: u64, x: i64, y: i64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        ipc.send(r#"{"type":"view.query"}"#);
+        for message in ipc.until("viewport.snapshot.complete") {
+            if message["type"] == "view.added"
+                && message["id"].as_u64() == Some(id)
+                && message["rect"]["x"].as_i64() == Some(x)
+                && message["rect"]["y"].as_i64() == Some(y)
+            {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("window {id} never reached rect ({x}, {y})");
+}
+
+#[test]
+fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
+    let compositor = Compositor::builder("mcp-bridge")
+        .prefix("viewport-mcp")
+        .no_shell()
+        .start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    let connection = open_connection(&display);
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut target = Target::default();
+    queue.roundtrip(&mut target).expect("globals");
+    make_window(&mut target, &mut queue, "subject-a", 300, 200);
+    make_window(&mut target, &mut queue, "subject-b", 300, 200);
+    let id_a = view_id_for(&mut ipc, "subject-a");
+    let id_b = view_id_for(&mut ipc, "subject-b");
+    let surface_b = target
+        .windows
+        .iter()
+        .find(|window| window.app_id == "subject-b")
+        .expect("subject-b window")
+        .surface
+        .id();
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id_a},"x":100,"y":100,"width":300,"height":200}}"#
+    ));
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id_b},"x":600,"y":100,"width":300,"height":200}}"#
+    ));
+    wait_for_rect(&mut ipc, id_a, 100, 100);
+    wait_for_rect(&mut ipc, id_b, 600, 100);
+
+    let grim = stub_grim("main");
+    let mut bridge = BridgeClient::start(&compositor.socket, &grim);
+
+    let init = bridge.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-bridge-test", "version": "1"}
+        }),
+    );
+    assert_eq!(init["serverInfo"]["name"], "viewport", "{init}");
+    assert!(
+        init["instructions"]
+            .as_str()
+            .expect("instructions")
+            .contains("capture"),
+        "{init}"
+    );
+    bridge.notify("notifications/initialized");
+    let tools = bridge.request("tools/list", json!({}));
+    let tool_list = tools["tools"].as_array().expect("tools array");
+    assert_eq!(
+        tool_list.len(),
+        1,
+        "one tool, as the harness registrations expect"
+    );
+    assert_eq!(tool_list[0]["name"], "viewport");
+    let actions = tool_list[0]["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum");
+    for expected in [
+        "capture",
+        "screenshot",
+        "click",
+        "scroll",
+        "type",
+        "key",
+        "set_value",
+        "wait_for",
+        "run_steps",
+    ] {
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.as_str() == Some(expected)),
+            "missing action {expected} in {actions:?}"
+        );
+    }
+
+    // ---- fused capture: snapshot_id, focused view, per-window tokens, rect/pid
+    let capture = bridge.tool(json!({"action": "capture"}));
+    assert_eq!(capture["ok"], true, "{capture}");
+    assert_eq!(capture["full"], true, "{capture}");
+    assert_eq!(capture["delta"], false, "{capture}");
+    assert_eq!(capture["focused"], 0, "{capture}");
+    let snapshot1 = capture["snapshot_id"]
+        .as_str()
+        .expect("snapshot_id")
+        .to_owned();
+    assert!(
+        snapshot1.len() == 9
+            && snapshot1.starts_with('s')
+            && snapshot1[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "snapshot_id shape: {snapshot1}"
+    );
+    let windows = capture["windows"].as_array().expect("windows");
+    assert_eq!(windows.len(), 2, "{capture}");
+    let win_a = windows
+        .iter()
+        .find(|window| window["app_id"] == "subject-a")
+        .expect("subject-a in capture");
+    let win_b = windows
+        .iter()
+        .find(|window| window["app_id"] == "subject-b")
+        .expect("subject-b in capture");
+    assert_eq!(win_a["id"], id_a);
+    assert_eq!(
+        win_a["rect"],
+        json!({"x": 100, "y": 100, "width": 300, "height": 200})
+    );
+    assert_eq!(
+        win_b["rect"],
+        json!({"x": 600, "y": 100, "width": 300, "height": 200})
+    );
+    assert_eq!(
+        win_a["pid"],
+        std::process::id(),
+        "trusted pid on view.added: {win_a}"
+    );
+    assert_eq!(win_a["focused"], false);
+    let token_b = win_b["token"].as_str().expect("token_b").to_owned();
+    assert_eq!(token_b, format!("{snapshot1}:{id_b}"));
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        1,
+        "capture must open exactly one control-socket connection"
+    );
+    assert_eq!(
+        child_processes(bridge.pid()),
+        0,
+        "capture is in-process on the bridge's one socket; no `viewport msg` spawn"
+    );
+    eprintln!("TRANSCRIPT capture: {capture}");
+
+    // ---- one call: token click + capture_after diff, verified by focus change
+    let click = bridge.tool(json!({
+        "action": "click",
+        "token": token_b,
+        "capture_after": true
+    }));
+    assert_eq!(click["ok"], true, "{click}");
+    assert_eq!(click["target_id"], id_b);
+    assert_eq!(
+        click["effect"],
+        "confirmed",
+        "after-capture must verify focus: {click}\nlog:\n{}",
+        compositor.log()
+    );
+    let after = &click["after_capture"];
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(
+        after["full"], false,
+        "capture_after is a diff read: {after}"
+    );
+    assert_eq!(after["delta"], true, "{after}");
+    assert_eq!(after["since"], snapshot1);
+    assert_eq!(after["focused"], id_b, "{after}");
+    let snapshot2 = after["snapshot_id"]
+        .as_str()
+        .expect("after snapshot")
+        .to_owned();
+    assert_ne!(snapshot2, snapshot1);
+    let token_b2 = after["windows"]
+        .as_array()
+        .expect("after windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-b")
+        .expect("subject-b in after_capture")["token"]
+        .as_str()
+        .expect("fresh token")
+        .to_owned();
+    assert_eq!(token_b2, format!("{snapshot2}:{id_b}"));
+    eprintln!("TRANSCRIPT click+capture_after: {click}");
+
+    // The seat injection really reached the window: left press+release, pointer
+    // at the window centre, keyboard focus Enter on subject-b.
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| {
+                target.buttons.len() >= 2 && target.keyboard_surface.as_ref() == Some(&surface_b)
+            },
+        ),
+        "the token click did not reach subject-b: buttons={:?} keyboard_surface={:?}",
+        target.buttons,
+        target.keyboard_surface
+    );
+    assert!(
+        target.buttons.contains(&(272, true)),
+        "left press: {:?}",
+        target.buttons
+    );
+    assert!(
+        target.buttons.contains(&(272, false)),
+        "left release: {:?}",
+        target.buttons
+    );
+    assert_eq!(target.pointer_surface, Some(surface_b));
+    let (px, py) = target.pointer_pos.expect("pointer enter position");
+    assert!(
+        (px - 150.0).abs() < 0.01 && (py - 100.0).abs() < 0.01,
+        "window-local centre should be (150, 100), got ({px}, {py})"
+    );
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        1,
+        "click + after-capture must reuse the one socket"
+    );
+    assert_eq!(
+        child_processes(bridge.pid()),
+        0,
+        "click + capture_after must spawn nothing"
+    );
+
+    // ---- stale token refused; malformed token is invalid_argument
+    let stale = bridge.tool_err(json!({"action": "click", "token": token_b}));
+    assert_eq!(stale["code"], "stale_token", "{stale}");
+    assert!(
+        stale["message"]
+            .as_str()
+            .expect("message")
+            .contains("expired"),
+        "{stale}"
+    );
+    eprintln!("TRANSCRIPT stale refusal: {stale}");
+    let bad = bridge.tool_err(json!({"action": "click", "token": "not-a-token"}));
+    assert_eq!(bad["code"], "invalid_argument", "{bad}");
+
+    // ---- type/key/scroll/set_value by token, each with a fresh token
+    let typed = bridge.tool(json!({
+        "action": "type",
+        "token": token_b2,
+        "text": "a",
+        "capture_after": true
+    }));
+    assert_eq!(typed["ok"], true, "{typed}");
+    assert_eq!(typed["chars"], 1);
+    assert_eq!(typed["effect"], "confirmed", "{typed}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.keys.iter().any(|(_, pressed)| *pressed),
+        ),
+        "the typed key did not reach subject-b: {:?}",
+        target.keys
+    );
+    assert!(
+        target.keys.iter().any(|(_, pressed)| !*pressed),
+        "the typed key was never released: {:?}",
+        target.keys
+    );
+    let token_b3 = typed["after_capture"]["windows"]
+        .as_array()
+        .expect("type after windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-b")
+        .expect("subject-b after type")["token"]
+        .as_str()
+        .expect("token_b3")
+        .to_owned();
+
+    let scrolled = bridge.tool(json!({
+        "action": "scroll",
+        "token": token_b3,
+        "dx": 1,
+        "dy": -2,
+        "capture_after": true
+    }));
+    assert_eq!(scrolled["ok"], true, "{scrolled}");
+    assert_eq!(
+        scrolled["effect"], "unverifiable",
+        "a wheel turn is not confirmable from window metadata: {scrolled}"
+    );
+    assert_eq!(scrolled["after_capture"]["full"], false, "{scrolled}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.axes.iter().any(|(axis, _)| axis == "vertical")
+                && target.axes.iter().any(|(axis, _)| axis == "horizontal"),
+        ),
+        "the wheel turn did not reach subject-b: {:?}",
+        target.axes
+    );
+    assert!(
+        target.axes.iter().all(|(_, value)| value.is_finite()),
+        "non-finite axis value: {:?}",
+        target.axes
+    );
+    let token_b4 = scrolled["after_capture"]["windows"]
+        .as_array()
+        .expect("scroll after windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-b")
+        .expect("subject-b after scroll")["token"]
+        .as_str()
+        .expect("token_b4")
+        .to_owned();
+
+    let key_result = bridge.tool(json!({
+        "action": "key",
+        "token": token_b4,
+        "key": "ctrl+shift+a",
+        "capture_after": true
+    }));
+    assert_eq!(key_result["ok"], true, "{key_result}");
+    assert_eq!(key_result["key"], "ctrl+shift+a");
+    assert_eq!(key_result["effect"], "confirmed", "{key_result}");
+    let token_b5 = key_result["after_capture"]["windows"]
+        .as_array()
+        .expect("key after windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-b")
+        .expect("subject-b after key")["token"]
+        .as_str()
+        .expect("token_b5")
+        .to_owned();
+
+    let set = bridge.tool(json!({
+        "action": "set_value",
+        "token": token_b5,
+        "value": "hi",
+        "capture_after": true
+    }));
+    assert_eq!(set["ok"], true, "{set}");
+    assert!(
+        set["stub"].as_str().expect("stub note").contains("AT-SPI"),
+        "{set}"
+    );
+    assert_eq!(set["effect"], "confirmed", "{set}");
+    assert_eq!(set["after_capture"]["focused"], id_b, "{set}");
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        1,
+        "one socket after every action kind"
+    );
+
+    // ---- since diff read after a layout move, with unknown since refused
+    let base = bridge.tool(json!({"action": "capture"}));
+    let base_id = base["snapshot_id"]
+        .as_str()
+        .expect("base snapshot")
+        .to_owned();
+    assert_eq!(base["full"], true, "{base}");
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id_a},"x":140,"y":160,"width":300,"height":200}}"#
+    ));
+    wait_for_rect(&mut ipc, id_a, 140, 160);
+    let diff = bridge.tool(json!({"action": "capture", "since": base_id}));
+    assert_eq!(diff["ok"], true, "{diff}");
+    assert_eq!(diff["full"], false, "diff read after the move: {diff}");
+    assert_eq!(diff["delta"], true, "{diff}");
+    assert_eq!(diff["since"], base_id);
+    assert!(
+        diff["changed"]
+            .as_array()
+            .expect("changed ids")
+            .iter()
+            .any(|id| id.as_u64() == Some(id_a)),
+        "moved window must be in changed: {diff}"
+    );
+    let moved_a = diff["windows"]
+        .as_array()
+        .expect("diff windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-a")
+        .expect("subject-a in diff");
+    assert_eq!(
+        moved_a["rect"],
+        json!({"x": 140, "y": 160, "width": 300, "height": 200})
+    );
+    let stale_since = bridge.tool_err(json!({"action": "capture", "since": "sdeadbeef"}));
+    assert_eq!(stale_since["code"], "stale_snapshot", "{stale_since}");
+
+    // ---- wait_for on the subscribe stream: one match and one timeout
+    ipc.send(&format!(r#"{{"type":"view.focus","id":{id_a}}}"#));
+    let waited = bridge.tool(json!({
+        "action": "wait_for",
+        "events": ["view.focused"],
+        "id": id_a,
+        "timeout_ms": 3000
+    }));
+    assert_eq!(waited["ok"], true, "{waited}");
+    assert_eq!(waited["matched"], true, "{waited}");
+    assert_eq!(waited["event"]["type"], "view.focused");
+    assert_eq!(waited["event"]["id"], id_a);
+    let timed_out = bridge.tool(json!({
+        "action": "wait_for",
+        "events": ["view.props"],
+        "timeout_ms": 120
+    }));
+    assert_eq!(timed_out["ok"], true, "{timed_out}");
+    assert_eq!(timed_out["matched"], false, "{timed_out}");
+    assert_eq!(timed_out["timeout"], true, "{timed_out}");
+
+    // ---- run_steps: batch by token, stop at first failure, one trailing diff
+    let batch_base = bridge.tool(json!({"action": "capture"}));
+    let batch_id = batch_base["snapshot_id"]
+        .as_str()
+        .expect("batch snapshot")
+        .to_owned();
+    let token_a = batch_base["windows"]
+        .as_array()
+        .expect("batch windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-a")
+        .expect("subject-a in batch")["token"]
+        .as_str()
+        .expect("token_a")
+        .to_owned();
+    let run = bridge.tool(json!({
+        "action": "run_steps",
+        "steps": [
+            {"action": "click", "token": token_a},
+            {"action": "type", "text": "hi"},
+            {"action": "key", "key": "Return"}
+        ]
+    }));
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(run["completed"], 3, "{run}");
+    assert_eq!(run["steps"].as_array().expect("steps").len(), 3);
+    let observe = &run["observe"];
+    assert_eq!(observe["ok"], true, "{observe}");
+    assert_eq!(
+        observe["full"], false,
+        "trailing observe is a diff read: {observe}"
+    );
+    assert_eq!(observe["delta"], true, "{observe}");
+    assert_eq!(observe["since"], batch_id);
+    assert_eq!(
+        observe["focused"], id_a,
+        "clicking subject-a in the batch must focus it: {observe}"
+    );
+    assert!(
+        observe["windows"]
+            .as_array()
+            .expect("observe windows")
+            .iter()
+            .any(|window| window["app_id"] == "subject-a"),
+        "{observe}"
+    );
+
+    let batch_base2 = bridge.tool(json!({"action": "capture"}));
+    let expired_token = batch_base2["windows"]
+        .as_array()
+        .expect("batch windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-a")
+        .expect("subject-a")["token"]
+        .as_str()
+        .expect("expired token")
+        .to_owned();
+    let _expire = bridge.tool(json!({"action": "capture"}));
+    let run_failed = bridge.tool_result(json!({
+        "action": "run_steps",
+        "steps": [
+            {"action": "click", "token": expired_token},
+            {"action": "type", "text": "never-steps-run"}
+        ]
+    }));
+    assert_eq!(run_failed["isError"], true, "{run_failed}");
+    let failed_json: Value = serde_json::from_str(
+        run_failed["content"][0]["text"]
+            .as_str()
+            .expect("failed text"),
+    )
+    .expect("failed JSON");
+    assert_eq!(failed_json["ok"], false, "{failed_json}");
+    assert_eq!(failed_json["failed_step"], 0, "{failed_json}");
+    assert_eq!(failed_json["code"], "stale_token", "{failed_json}");
+    assert_eq!(
+        failed_json["steps"].as_array().expect("failed steps").len(),
+        1,
+        "must stop at the first failure: {failed_json}"
+    );
+    assert_eq!(failed_json["steps"][0]["action"], "click");
+    assert_eq!(
+        failed_json["observe"]["ok"], true,
+        "the trailing diff observe still runs: {failed_json}"
+    );
+
+    let too_many: Vec<Value> = (0..65)
+        .map(|_| json!({"action": "type", "text": "a"}))
+        .collect();
+    let too_many_err = bridge.tool_err(json!({"action": "run_steps", "steps": too_many}));
+    assert_eq!(too_many_err["code"], "invalid_argument", "{too_many_err}");
+
+    // ---- locked session: structured refusal, reads still answered
+    ipc.send(r#"{"type":"session.lock"}"#);
+    let _lock = ipc.expect("session.lock");
+    let latest = bridge.tool(json!({"action": "capture"}));
+    assert_eq!(
+        latest["ok"], true,
+        "reads still work while locked: {latest}"
+    );
+    let locked_click = bridge.tool_err(json!({"action": "click", "x": 10, "y": 10}));
+    assert_eq!(locked_click["code"], "session_locked", "{locked_click}");
+    let locked_type = bridge.tool_err(json!({"action": "type", "text": "x"}));
+    assert_eq!(locked_type["code"], "session_locked", "{locked_type}");
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        1,
+        "one control socket for the whole session"
+    );
+    let _ = std::fs::remove_file(&grim);
+}
+
+#[test]
+fn screenshot_is_the_documented_grim_fallback_and_opens_no_control_socket() {
+    let grim = stub_grim("shot");
+    let missing_socket = PathBuf::from(format!(
+        "/tmp/viewport-mcp-no-such-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing_socket);
+    let mut bridge = BridgeClient::start(&missing_socket, &grim);
+    let init = bridge.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(init["serverInfo"]["name"], "viewport");
+
+    let result = bridge.tool_result(json!({"action": "screenshot"}));
+    let content = result["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 2, "{result}");
+    let meta: Value =
+        serde_json::from_str(content[0]["text"].as_str().expect("meta text")).expect("meta JSON");
+    assert_eq!(meta["ok"], true, "{meta}");
+    assert_eq!(meta["action"], "screenshot");
+    assert_eq!(meta["via"], "grim");
+    assert_eq!(meta["bytes"], 14);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert_eq!(content[1]["data"], "c3R1Yi1wbmctYnl0ZXM=");
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        0,
+        "screenshot must not open a control socket (it did not even connect)"
+    );
+    assert_eq!(
+        child_processes(bridge.pid()),
+        0,
+        "grim has exited before screenshot returns; no control children are spawned"
+    );
+
+    // Capture with no compositor is a structured code, not a hang.
+    let unavailable = bridge.tool_err(json!({"action": "capture"}));
+    assert_eq!(
+        unavailable["code"], "compositor_unavailable",
+        "{unavailable}"
+    );
+    let _ = std::fs::remove_file(&grim);
+}

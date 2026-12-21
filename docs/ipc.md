@@ -427,6 +427,71 @@ s.sendall(json.dumps(
 ).encode() + b"\n")
 ```
 
+### Persistent MCP bridge (`viewport mcp`)
+
+`viewport mcp` is a long-lived stdio MCP server that keeps **one** control-socket
+connection open for the whole session instead of spawning `viewport msg` per
+message. It is a subcommand of the compositor rather than a separate binary, so
+`/proc/<pid>/exe` is the compositor's own executable and the trust model above
+classifies it as trusted without a token. `viewport msg` itself is unchanged.
+
+Socket discovery is `viewport msg`'s (`crates/viewport/src/msg/socket.rs`):
+`$VIEWPORT_SOCKET`, then `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock`, then
+the newest private `viewport-*.sock` with `SO_PEERCRED` + `/proc/<pid>/exe`
+peer authentication. `--socket PATH` overrides it. The connection is opened
+lazily on the first tool that needs it, and the barrier semantics for no-reply
+requests are the CLI's: messages are written in order behind
+`{"type":"viewport.msg.barrier"}`, and the barrier's own refusal confirms
+everything in front of it was handled.
+
+The server exposes one MCP tool, `viewport`, whose `action` is:
+
+| Action | Payload |
+| --- | --- |
+| `capture` | optional `since` (a previous `snapshot_id` or seq). Sends one `view.query` and returns `snapshot_id` (opaque `s` + eight hex digits), `seq`, `full`/`delta`, `focused`, every mapped window as `{id, token, title, app_id, output, rect, pid, focused, minimized, floating, tag?}`, the `changed` ids and `removed` ids. A trusted reader gets the `rect` and `pid` card 3 added. `since` sends `view.query` with the mapped seq, so the reply is a delta (`full:false`) unless the compositor's 32-snapshot history has aged it out (then it falls back to a full snapshot honestly). An id this bridge never issued, or has aged out of its own history, is refused with `stale_snapshot`. |
+| `click` | `token` (or `x`/`y`), optional `button` (`left`/`right`/`middle`, default left), optional `capture_after`. A token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release at the window's placed centre through the seat, the same messages `viewport msg` sends. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
+| `scroll` | `token` or `x`/`y`, `dx`/`dy` wheel notches (positive right/up), optional `capture_after`. Moves the pointer when a point is named, then sends `input.scroll`. |
+| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `token`, optional `capture_after`. With a token it focuses that window first. Keys go through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
+| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after`. Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse. |
+| `set_value` | `token` and `value`, optional `capture_after`. A documented stub until the AT-SPI element tree (card 7): focuses the window, selects all with ctrl+a, and types the value through `osk.key`. It says `stub` in its result rather than pretending to be a widget setter. |
+| `move` | `x`, `y`, optional `capture_after`. Pointer motion only. |
+| `wait_for` | `events[]` (default `["view.focused"]`; e.g. `view.added`, `view.props`), optional `id`, optional `timeout_ms` (default 2000, max 60000). Watches the same connection's broadcast stream (and the recent-event backlog collected while waiting for replies) and returns `{matched, event, waited_ms}` or `{matched:false, timeout:true}`. |
+| `run_steps` | `steps[]` of 1–64 `{action, ...}` objects (`click`, `scroll`, `type`, `key`, `set_value`, `move`, `wait_for`). Runs in order, stops at the first failure, and appends one trailing diff `observe` captured with `since` the baseline snapshot. A failed step gives `ok:false`, `failed_step`, the step's `code`, and still includes the observe. More than 64 steps is `invalid_argument`. |
+| `screenshot` | Image content (base64 PNG) plus metadata. **Documented fallback: grim**, spawned once per image (`grim -t png -`, path from `$VIEWPORT_MCP_GRIM` then `$MCP_VIEWPORT_GRIM` then `grim`). The bridge recovers `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` from the compositor's runtime socket names when a service-launched harness has none, as the Node transport did. An in-process wlr-screencopy client would need `wayland-protocols-wlr` as a runtime dependency (today a dev-dependency only), so it is not used here; screenshots alone spawn, capture/actions stay on the persistent socket. |
+
+Tokens (`^s[0-9a-f]{8}:[0-9]+$`) are per-window and per-snapshot: every new
+capture — including the `after_capture` a tool call embeds — issues a fresh
+`snapshot_id` and expires the previous snapshot's tokens. Acting with an expired
+token is refused with `stale_token`; a token whose window is gone is
+`no_such_view`; a token whose window has no placed rect is `no_rect`; a
+malformed token is `invalid_argument`. The action is never sent for a refused
+token.
+
+Every input action can ask for `capture_after: true`. The bridge commits the
+injection, then runs a diff `view.query` with `since` the snapshot the action
+started from and puts it under `after_capture`. The `effect` verdict is derived
+from that capture and is deliberately narrow: `confirmed` when the after-capture
+shows the target window holding focus (or that the focus change landed),
+`unverifiable` for injected input without an after-capture (or actions window
+metadata cannot confirm, such as a wheel turn), and `suspected_noop` when an
+after-capture shows the expected focus change did not happen.
+
+**Locked sessions** are refused as a structured `session_locked` code, not a
+hang or a silent no-op. The compositor's locked gate drops `input.*` and focus
+changes without sending an error (see above), so the bridge watches
+`session.lock` / `session.unlock` broadcasts on its connection and drains queued
+broadcasts before acting. Reads (`capture`, `wait_for`) still work while locked;
+mutating actions return `session_locked`. One limitation is the protocol's: a
+connection made *after* a session is already locked receives no lock event, so
+a lock that predates the bridge process is only discovered once the lock state
+toggles and sends `session.unlock`/`session.lock`.
+
+Structured failure codes are `invalid_argument`, `stale_token`,
+`stale_snapshot`, `no_such_view`, `no_rect`, `session_locked`,
+`unsupported_action`, `compositor_unavailable`, `socket_refused`,
+`compositor_disconnected`, `refused` (with the compositor's own context and
+message), `timeout`, `protocol_error`, `screenshot_failed` and `unknown_tool`.
+
 A member of the wrong type refuses the whole message: serde cannot apply
 part of a body, so nothing in it reaches a handler and the `error` names the
 type and says which member did not fit — `view.focus: invalid type: string
