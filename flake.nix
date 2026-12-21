@@ -1372,7 +1372,7 @@
         # every push.
         # --------------------------------------------------------------------
         devShells.rust = pkgs.mkShell (rustEnv // {
-          packages = (with pkgs; [ rustc cargo rustfmt clippy cargo-deny ]) ++ rustDeps;
+          packages = (with pkgs; [ rustc cargo rustfmt clippy cargo-deny cargo-mutants ]) ++ rustDeps;
         });
 
         # --------------------------------------------------------------------

@@ -111,6 +111,10 @@ mod tests {
     fn degenerate_box_is_rejected() {
         assert!(!Box::new(0, 0, 0, 100).is_valid());
         assert!(!Box::new(0, 0, 100, -1).is_valid());
+        // A zero height is degenerate exactly as a zero width is: mutant
+        // pilot survivor `height > 0` -> `height >= 0` (geometry.rs:35:39)
+        // passed the suite until this boundary was pinned.
+        assert!(!Box::new(0, 0, 100, 0).is_valid());
         assert!(Box::new(0, 0, 1, 1).is_valid());
     }
 
