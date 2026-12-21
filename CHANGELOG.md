@@ -11,6 +11,36 @@ to summarise rather than to duplicate.
 
 ## [Unreleased]
 
+### Added
+
+- `viewport mcp` is a persistent stdio MCP server on one control-socket
+  connection, exposing `capture`, `screenshot`, `click`, `scroll`, `type`,
+  `key`, `set_value`, `move`, `wait_for`, `run_steps` and `capture_after`.
+  `capture` mints a `snapshot_id`, focused view, per-window tokens
+  (`sXXXXXXXX:ID`) with the compositor's trusted rect and pid, `since` diff
+  reads, and honest `stale_token` / `stale_snapshot` / `session_locked`
+  refusals; window-token input focuses the window and injects through the
+  seat (`path: foreground`, `verified: false`). `view.query` now ends with
+  `viewport.snapshot.complete` carrying `seq` and `focused`, and trusted
+  readers get `rect` and `pid` on `view.added`.
+- AT-SPI element tokens in `viewport mcp`: captures attach each window's real
+  accessibility tree (`elements`, `role`/`name`/`actions`/`value`/`text`) with
+  per-element tokens (`sXXXXXXXX:ID:eN`), correlated from the compositor's
+  trusted pid through `org.a11y.Bus` and `GetConnectionUnixProcessID`.
+  `click(element=...)`, `type(element=...)` and `set_value(element=...)` act in
+  the background (`path: ax`) and report `verified: true` /
+  `effect: confirmed` only after a fresh accessibility read-back; absent bus
+  or app degrades to `elements: []` with `a11y_unavailable` / `a11y_no_app`
+  instead of failing or hanging.
+- `scripts/bench-cua-mcp.py`, a headless benchmark comparing the Node
+  `mcp-viewport` path against the bridge and bridge+AT-SPI on the same GTK4
+  fixture. `docs/cua-efficiency-benchmark.md` records the measured tables
+  (bridge 0 child spawns / 7.4 ms vs Node 18 spawns / 423.0 ms on the scripted
+  task; AT-SPI 0 spawns / 930.6 ms with read-back verification), and
+  `docs/cua-model-comparison.md` notes what the bridge borrowed from
+  cua-driver and where it differs (pid trust, no per-window background
+  pointer).
+
 ### Fixed
 
 - Menus and other popups belonging to a floating window now draw above its

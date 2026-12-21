@@ -586,6 +586,35 @@ own context and message), `timeout`, `protocol_error`, `screenshot_failed`,
 `a11y_no_pid`, `a11y_no_action`, `a11y_not_editable`, `a11y_not_settable` and
 `a11y_action_refused`.
 
+### Bridge efficiency (measured)
+
+`scripts/bench-cua-mcp.py` runs the same headless scripted task — capture →
+click the GTK4 fixture's button → type `bench` into its entry → capture_after
+— against the Node `mcp-viewport` server (one `grim` per screenshot and one
+`viewport msg` per control message), the persistent bridge, and the
+bridge+AT-SPI element rung, on `nixos-server` with 5 fresh-fixture runs per
+path. The full harness output, per-step medians and method are in
+`docs/cua-efficiency-benchmark.md`; the design comparison to cua-driver is in
+`docs/cua-model-comparison.md`. Measured (median wall time; spawns counted by
+wrappers around the real clients):
+
+| Path | MCP tool calls | Bridge round-trips | `viewport msg` spawns | `grim` spawns | Wall time | Image bytes | Text/JSON bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Node `mcp-viewport` | 5 | 0 | 16 | 2 | 423.0 ms | 62357 | 427 |
+| `viewport mcp` bridge | 5 | 5 | 0 | 0 | 7.4 ms | 0 | 2308 |
+| bridge + AT-SPI | 4 | 4 | 0 | 0 | 930.6 ms | 0 | 72738 |
+
+The bridge turns 18 child processes into 0 for the scripted task (16 →
+0 `viewport msg` spawns), at 7.4 ms against the Node path's 423.0 ms. A
+bridge `capture` returns the structured snapshot and no image bytes; a
+`screenshot` still spawns `grim` once (measured ~31.8 KB / 1 spawn), so
+substituting screenshots for both capture steps gives 2 `grim` spawns on the
+bridge versus 18 total (2 `grim` + 16 `viewport msg`) on the Node path. The
+AT-SPI rung also spawns 0 but is slower on this fixture (930.6 ms) because
+each capture walks the real 56-element GTK accessibility tree over D-Bus and
+each AX action compares a fresh read-back tree; it is the background/occluded
+input rung, not a faster seat.
+
 A member of the wrong type refuses the whole message: serde cannot apply
 part of a body, so nothing in it reaches a handler and the `error` names the
 type and says which member did not fit — `view.focus: invalid type: string
