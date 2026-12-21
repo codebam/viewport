@@ -1,0 +1,2204 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// `viewport mcp` — a persistent stdio MCP server speaking ONE control socket
+// connection for the whole session.
+//
+// The control socket trusts only the compositor's own executable (/proc/<pid>/
+// exe attestation; docs/ipc.md § Control-socket trust) or its supervised shell
+// children. A Node MCP server therefore has to shell out to `viewport msg` for
+// every message: one click is a pointer move and two button messages across
+// three processes, and typing a character is two to four more. This subcommand
+// is the same executable as the compositor, so it is trusted directly, opens
+// exactly one control-socket connection at startup, and keeps it for the whole
+// session. `viewport msg` is untouched: scripts still work the way they did.
+//
+// The tool shape is a fused capture/token one:
+//
+//   * capture        — one view.query on the persistent connection, returning a
+//                      snapshot_id, the focused view, and an opaque per-window
+//                      token `sXXXXXXXX:ID` for every mapped window (trusted
+//                      rect/pid included). `since` sends a diff query against
+//                      an earlier snapshot_id; a snapshot that has aged out of
+//                      this process's history is refused as `stale_snapshot`.
+//   * click/scroll/  — element actions by token (or raw coordinates for the
+//     type/key/        shell/desk) mapped to the same seat injection messages
+//     set_value/move   `viewport msg` sends (input.pointer/button/scroll and
+//                      osk.key). Every capture expires the previous snapshot's
+//                      tokens: a token from an earlier capture is refused as
+//                      `stale_token` rather than acted on silently. Verdicts
+//                      are honest: `confirmed` when an after-capture proves the
+//                      target window holds focus (or the focus change landed),
+//                      `unverifiable` for injected input with no after-capture,
+//                      and `suspected_noop` when an after-capture shows a
+//                      focus change that should have happened did not. Any
+//                      action can ask for `capture_after: true`, which embeds a
+//                      diff capture in the same tool result.
+//   * wait_for       — waits on the connection's broadcast stream for
+//                      view.focused / view.added / view.props (or any other
+//                      named event) with a timeout.
+//   * run_steps      — up to 64 actions, stop at the first failure, with one
+//                      trailing diff observe in the same result.
+//   * screenshot     — grim fallback (documented below): the transport spawns
+//                      grim once for the image and returns PNG bytes as MCP
+//                      image content. An in-process wlr-screencopy client would
+//                      need wayland-protocols-wlr as a runtime dependency, and
+//                      adding a dependency is outside this change's file set;
+//                      grim is already the documented screenshot path for the
+//                      Node server and the dsh plugin, and it stays a spawn
+//                      only for screenshots, not for capture/actions.
+//
+// Locked-session refusals: the compositor refuses input.*/view.focus silently
+// while the lock screen is up (apply.rs's locked gate sends no error), so a
+// naive message would look accepted. This bridge watches the session.lock /
+// session.unlock broadcasts on its connection, drains queued broadcasts before
+// acting, and returns the structured error code `session_locked` instead of
+// sending input into a locked session. A session already locked before the
+// bridge started sends no lock event to a new connection, so a lock that
+// predates this process is only discovered if the lock later toggles; that is
+// the protocol's gap, not something this bridge can invent around without
+// changing the trial model it is required to keep.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+
+// `viewport msg`'s control-socket discovery, permission checks and fallback
+// peer authentication, compiled from the same source file so the bridge and
+// the CLI can never disagree about which socket a session means. Included as a
+// child of this module so its `pub(super)` items are visible here; loading the
+// same source a second time is deliberate rather than copying it.
+#[allow(clippy::duplicate_mod)]
+#[path = "msg/socket.rs"]
+mod socket;
+
+/// How long to wait for a control-socket answer before giving up.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The same inert round trip `viewport msg` sends behind a no-reply message.
+const BARRIER: &str = "{\"type\":\"viewport.msg.barrier\"}";
+const BARRIER_CONTEXT: &str = "viewport.msg.barrier";
+
+/// The most one compositor line may occupy before the peer is treated as
+/// something other than the compositor (same bound as msg.rs).
+const MAX_LINE: usize = 64 << 20;
+
+/// Typing budget, matching the Node transport's limit.
+const MAX_TYPE_CHARS: usize = 2000;
+
+/// Batched steps cap, from the task contract.
+const MAX_STEPS: usize = 64;
+
+/// Bound on the recent-broadcast queue `wait_for` scans.
+const MAX_BACKLOG: usize = 256;
+
+/// Bound on snapshot_id -> seq history for `since` diff reads.
+const MAX_SNAPSHOT_HISTORY: usize = 64;
+
+const TOOL_NAME: &str = "viewport";
+const SERVER_NAME: &str = "viewport";
+const SERVER_VERSION: &str = "0.2.0";
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+const USAGE: &str = "\
+usage: viewport mcp [--socket PATH]
+
+A persistent stdio MCP server for computer use on a running Viewport session.
+It speaks MCP JSON-RPC on stdin/stdout and keeps ONE control-socket connection
+open for the lifetime of the process; capture, token actions, wait_for and
+run_steps all travel over that one connection. `screenshot` is the documented
+grim fallback and spawns grim per image.
+
+Options:
+  --socket PATH   name the compositor socket explicitly. Otherwise the same
+                  discovery as `viewport msg`: $VIEWPORT_SOCKET, then
+                  $XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock, then the
+                  newest private viewport-*.sock (peer-authenticated).
+  -h, --help      this
+";
+
+const INSTRUCTIONS: &str = "\
+The `viewport` tool drives the real Viewport desktop this harness runs at, over \
+one persistent control-socket connection. Start with `capture`: it returns a \
+snapshot_id, the focused window and an opaque token (sXXXXXXXX:ID) for every \
+mapped window. Act on a window by passing its `token` to click/scroll/type/\
+key/set_value; a token from an earlier capture is refused as stale_token, so \
+re-capture (or use `capture_after: true` on the action and take tokens from the \
+returned after_capture) before the next token action. Pass `since` to capture \
+for a diff read; `wait_for` waits on view.focused/added/props with a timeout; \
+`run_steps` batches up to 64 actions with one trailing diff observe. Every \
+action reports an honest `effect`: confirmed only when an after-capture proves \
+focus/identity, unverifiable for injected input without one, suspected_noop \
+when the expected focus change did not land. Input lands in the real session a \
+person is sitting at; keep them told what you are about to do.";
+
+/// A structured tool failure. `code` is the stable string callers switch on.
+#[derive(Debug)]
+struct ToolError {
+    code: &'static str,
+    message: String,
+}
+
+impl ToolError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({ "ok": false, "code": self.code, "message": self.message })
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::new("invalid_argument", message)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+}
+
+impl Rect {
+    fn center(&self) -> (f64, f64) {
+        (
+            self.x as f64 + self.width as f64 / 2.0,
+            self.y as f64 + self.height as f64 / 2.0,
+        )
+    }
+
+    fn to_json(self) -> Value {
+        json!({ "x": self.x, "y": self.y, "width": self.width, "height": self.height })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WindowInfo {
+    id: u32,
+    title: String,
+    app_id: String,
+    output: String,
+    tag: Option<String>,
+    rect: Option<Rect>,
+    pid: Option<i64>,
+    minimized: bool,
+    floating: bool,
+}
+
+impl WindowInfo {
+    fn from_view_added(event: &Value) -> Option<Self> {
+        let id = event
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())?;
+        let text = |key: &str| {
+            event
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Some(Self {
+            id,
+            title: text("title"),
+            app_id: text("app_id"),
+            output: text("output"),
+            tag: event.get("tag").and_then(Value::as_str).map(str::to_owned),
+            rect: event.get("rect").and_then(parse_rect),
+            pid: event.get("pid").and_then(Value::as_u64).map(|v| v as i64),
+            minimized: event
+                .get("minimized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            floating: event
+                .get("floating")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    fn to_json(&self, tag: u32, focused: u32) -> Value {
+        let mut object = Map::new();
+        object.insert("token".into(), json!(format!("s{tag:08x}:{}", self.id)));
+        object.insert("id".into(), json!(self.id));
+        object.insert("title".into(), json!(self.title));
+        object.insert("app_id".into(), json!(self.app_id));
+        object.insert("output".into(), json!(self.output));
+        if let Some(rect) = self.rect {
+            object.insert("rect".into(), rect.to_json());
+        }
+        if let Some(pid) = self.pid {
+            object.insert("pid".into(), json!(pid));
+        }
+        if let Some(tag) = &self.tag {
+            object.insert("tag".into(), json!(tag));
+        }
+        object.insert("minimized".into(), json!(self.minimized));
+        object.insert("floating".into(), json!(self.floating));
+        object.insert("focused".into(), json!(focused == self.id));
+        Value::Object(object)
+    }
+}
+
+fn json_int(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
+fn parse_rect(value: &Value) -> Option<Rect> {
+    let object = value.as_object()?;
+    let field = |key: &str| json_int(object.get(key)?);
+    Some(Rect {
+        x: field("x")?,
+        y: field("y")?,
+        width: field("width")?,
+        height: field("height")?,
+    })
+}
+
+/// An opaque snapshot identifier: `s` plus eight lowercase hex digits. The tag
+/// is not the compositor's raw seq; `history` maps it back to the seq the
+/// compositor gave us, so callers cannot stumble onto a different trust scope's
+/// seq by guessing.
+fn parse_snapshot_id(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('s')?;
+    if hex.len() != 8
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_token(token: &str) -> Option<(u32, u32)> {
+    let (snapshot, id) = token.split_once(':')?;
+    let tag = parse_snapshot_id(snapshot)?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((tag, id.parse::<u32>().ok()?))
+}
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    tag: u32,
+    windows: BTreeMap<u32, WindowInfo>,
+}
+
+impl Snapshot {
+    fn id(&self) -> String {
+        format!("s{:08x}", self.tag)
+    }
+}
+
+#[derive(Debug)]
+enum Incoming {
+    Event(Value),
+    Timeout,
+    Eof,
+}
+
+struct Conn {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    partial: String,
+}
+
+impl Conn {
+    fn open(socket_override: Option<&Path>) -> Result<Self, ToolError> {
+        let (path, peer_unproven) = match socket_override {
+            Some(path) => {
+                socket::validate_socket(path).map_err(|detail| {
+                    ToolError::new(
+                        "compositor_unavailable",
+                        format!("could not connect to {}: {detail}", path.display()),
+                    )
+                })?;
+                (path.to_path_buf(), false)
+            }
+            None => match socket::discover()
+                .map_err(|detail| ToolError::new("compositor_unavailable", detail))?
+            {
+                socket::Discovered::Named(path) => (path, false),
+                socket::Discovered::Newest(path) => (path, true),
+            },
+        };
+        let stream = UnixStream::connect(&path).map_err(|error| {
+            ToolError::new(
+                "compositor_unavailable",
+                format!("could not connect to {}: {error}", path.display()),
+            )
+        })?;
+        if peer_unproven {
+            socket::authenticate_peer(&stream)
+                .map_err(|detail| ToolError::new("socket_refused", detail))?;
+        }
+        let reader = BufReader::new(stream.try_clone().map_err(|error| {
+            ToolError::new(
+                "compositor_unavailable",
+                format!("could not read from {}: {error}", path.display()),
+            )
+        })?);
+        Ok(Self {
+            stream,
+            reader,
+            partial: String::new(),
+        })
+    }
+
+    fn write_line(&mut self, text: &str) -> Result<(), ToolError> {
+        let mut bytes = Vec::with_capacity(text.len() + 1);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(b'\n');
+        self.stream.write_all(&bytes).map_err(|error| {
+            ToolError::new(
+                "compositor_disconnected",
+                format!("could not write to the control socket: {error}"),
+            )
+        })
+    }
+
+    /// Read one newline-delimited JSON message before `deadline` (or forever
+    /// when `None`), keeping any half line a timeout interrupted in `partial`.
+    fn next(&mut self, deadline: Option<Instant>) -> Result<Incoming, ToolError> {
+        loop {
+            match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(Incoming::Timeout);
+                    }
+                    self.stream.set_read_timeout(Some(left)).map_err(|error| {
+                        ToolError::new(
+                            "compositor_disconnected",
+                            format!("could not set a read timeout: {error}"),
+                        )
+                    })?;
+                }
+                None => self.stream.set_read_timeout(None).map_err(|error| {
+                    ToolError::new(
+                        "compositor_disconnected",
+                        format!("could not set a read timeout: {error}"),
+                    )
+                })?,
+            }
+            let room = MAX_LINE + 1 - self.partial.len();
+            match self
+                .reader
+                .by_ref()
+                .take(room as u64)
+                .read_line(&mut self.partial)
+            {
+                Ok(0) => return Ok(Incoming::Eof),
+                Ok(_) => {
+                    if !self.partial.ends_with('\n') && self.partial.len() > MAX_LINE {
+                        return Err(ToolError::new(
+                            "protocol_error",
+                            format!("the compositor sent a line longer than {MAX_LINE} bytes"),
+                        ));
+                    }
+                    let line = std::mem::take(&mut self.partial);
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let value: Value = serde_json::from_str(line).map_err(|error| {
+                        ToolError::new(
+                            "protocol_error",
+                            format!("the compositor sent something unreadable: {error}"),
+                        )
+                    })?;
+                    return Ok(Incoming::Event(value));
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock
+                        || error.kind() == ErrorKind::TimedOut =>
+                {
+                    return Ok(Incoming::Timeout)
+                }
+                Err(error) => {
+                    return Err(ToolError::new(
+                        "compositor_disconnected",
+                        format!("could not read from the control socket: {error}"),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn event_type(event: &Value) -> Option<&str> {
+    event.get("type").and_then(Value::as_str)
+}
+
+struct Bridge {
+    socket_override: Option<PathBuf>,
+    timeout: Duration,
+    conn: Option<Conn>,
+    backlog: VecDeque<Value>,
+    /// `Some(true)` while a session.lock broadcast observed on this connection
+    /// says the session is locked; `None` before any lock event was seen.
+    locked: Option<bool>,
+    /// Latest focus known from a snapshot terminator or a live view.focused.
+    focused_hint: Option<u32>,
+    current: Option<Snapshot>,
+    history: HashMap<u32, u64>,
+    history_order: VecDeque<u32>,
+    tag_nonce: u32,
+    tag_counter: u32,
+}
+
+impl Bridge {
+    fn new(socket_override: Option<PathBuf>) -> Self {
+        let timeout_ms = std::env::var("VIEWPORT_MCP_TIMEOUT_MS")
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_TIMEOUT.as_millis() as u64);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let tag_nonce = ((nanos ^ (u64::from(std::process::id()) << 32)) as u32) | 1;
+        Self {
+            socket_override,
+            timeout: Duration::from_millis(timeout_ms),
+            conn: None,
+            backlog: VecDeque::new(),
+            locked: None,
+            focused_hint: None,
+            current: None,
+            history: HashMap::new(),
+            history_order: VecDeque::new(),
+            tag_nonce,
+            tag_counter: 0,
+        }
+    }
+
+    fn ensure_conn(&mut self) -> Result<(), ToolError> {
+        if self.conn.is_none() {
+            self.conn = Some(Conn::open(self.socket_override.as_deref())?);
+        }
+        Ok(())
+    }
+
+    fn fresh_tag(&mut self, seq: u64) -> u32 {
+        use std::hash::{Hash, Hasher};
+        loop {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.tag_nonce.hash(&mut hasher);
+            self.tag_counter.hash(&mut hasher);
+            seq.hash(&mut hasher);
+            self.tag_counter = self.tag_counter.wrapping_add(1);
+            let tag = (hasher.finish() & 0xffff_ffff) as u32;
+            if !self.history.contains_key(&tag)
+                && self
+                    .current
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.tag != tag)
+            {
+                return tag;
+            }
+        }
+    }
+
+    fn note_event(&mut self, event: &Value) {
+        match event_type(event) {
+            Some("session.lock") => self.locked = Some(true),
+            Some("session.unlock") => self.locked = Some(false),
+            Some("view.focused") => {
+                if let Some(id) = event.get("id").and_then(Value::as_u64) {
+                    self.focused_hint = u32::try_from(id).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_backlog(&mut self, event: Value) {
+        let keep = matches!(
+            event_type(&event),
+            Some(
+                "view.focused"
+                    | "view.added"
+                    | "view.props"
+                    | "view.removed"
+                    | "view.anr"
+                    | "session.lock"
+                    | "session.unlock"
+            )
+        );
+        if !keep {
+            return;
+        }
+        if self.backlog.len() >= MAX_BACKLOG {
+            self.backlog.pop_front();
+        }
+        self.backlog.push_back(event);
+    }
+
+    /// Consume whatever the compositor already queued on this connection,
+    /// without blocking, so queued broadcasts (especially session.lock) are
+    /// seen before the next tool acts.
+    fn drain_broadcasts(&mut self) -> Result<(), ToolError> {
+        if self.conn.is_none() {
+            return Ok(());
+        }
+        loop {
+            let readable = {
+                let conn = self.conn.as_ref().expect("connected");
+                if !conn.reader.buffer().is_empty() {
+                    true
+                } else {
+                    let mut fds = libc::pollfd {
+                        fd: conn.stream.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd, and poll does not retain it.
+                    let ready = unsafe { libc::poll(&mut fds, 1, 0) };
+                    ready > 0 && (fds.revents & libc::POLLIN) != 0
+                }
+            };
+            if !readable {
+                return Ok(());
+            }
+            let incoming = {
+                let conn = self.conn.as_mut().expect("connected");
+                conn.next(Some(Instant::now() + Duration::from_millis(100)))
+            };
+            match incoming {
+                Ok(Incoming::Event(event)) => {
+                    self.note_event(&event);
+                    self.push_backlog(event);
+                }
+                Ok(Incoming::Timeout) => return Ok(()),
+                Ok(Incoming::Eof) => {
+                    self.conn = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.conn = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn check_locked(&mut self) -> Result<(), ToolError> {
+        self.drain_broadcasts()?;
+        if self.locked == Some(true) {
+            return Err(ToolError::new(
+                "session_locked",
+                "the session is locked; the compositor refuses input and focus changes while the lock screen is up",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_lines(&mut self, lines: &[String]) -> Result<(), ToolError> {
+        self.ensure_conn()?;
+        let outcome = {
+            let conn = self.conn.as_mut().expect("connected");
+            let mut outcome: Result<(), ToolError> = Ok(());
+            for line in lines {
+                if let Err(error) = conn.write_line(line) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+            outcome
+        };
+        if outcome.is_err() {
+            self.conn = None;
+        }
+        outcome
+    }
+
+    /// Send no-reply messages and one barrier behind them; return the first
+    /// refusal, or Ok once the barrier's own refusal confirms everything in
+    /// front of it was handled. The barrier semantics are `viewport msg`'s.
+    fn commit(&mut self, messages: &[Value]) -> Result<(), ToolError> {
+        let mut lines: Vec<String> = messages.iter().map(Value::to_string).collect();
+        lines.push(BARRIER.to_owned());
+        self.write_lines(&lines)?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let incoming = {
+                let conn = self.conn.as_mut().ok_or_else(|| {
+                    ToolError::new("compositor_disconnected", "not connected to the compositor")
+                })?;
+                conn.next(Some(deadline))
+            };
+            match incoming {
+                Ok(Incoming::Event(event)) => {
+                    self.note_event(&event);
+                    if event_type(&event) == Some("error") {
+                        let context = event
+                            .get("context")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ipc");
+                        if context == BARRIER_CONTEXT {
+                            if self.locked == Some(true) {
+                                return Err(ToolError::new(
+                                    "session_locked",
+                                    "the session is locked; the compositor refuses input and focus changes while the lock screen is up",
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        let message = event
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("refused");
+                        return Err(ToolError::new("refused", format!("{context}: {message}")));
+                    }
+                    self.push_backlog(event);
+                }
+                Ok(Incoming::Timeout) => {
+                    return Err(ToolError::new(
+                        "timeout",
+                        "the compositor did not confirm the message in time",
+                    ))
+                }
+                Ok(Incoming::Eof) => {
+                    self.conn = None;
+                    return Err(ToolError::new(
+                        "compositor_disconnected",
+                        "the compositor closed the control socket",
+                    ));
+                }
+                Err(error) => {
+                    self.conn = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn resolve_since(&self, since: Option<&Value>) -> Result<(Option<u64>, Value), ToolError> {
+        match since {
+            None | Some(Value::Null) => Ok((None, Value::Null)),
+            Some(Value::Number(number)) => {
+                let seq = number.as_u64().ok_or_else(|| {
+                    invalid("`since` as a number must be a non-negative snapshot seq")
+                })?;
+                Ok((Some(seq), Value::Number(number.clone())))
+            }
+            Some(Value::String(text)) => {
+                if let Some(tag) = parse_snapshot_id(text) {
+                    let seq = self.history.get(&tag).copied().ok_or_else(|| {
+                        ToolError::new(
+                            "stale_snapshot",
+                            format!(
+                                "snapshot `{text}` is unknown or expired; call capture \
+                                 without `since` for a full snapshot"
+                            ),
+                        )
+                    })?;
+                    Ok((Some(seq), Value::String(text.clone())))
+                } else if let Ok(seq) = text.parse::<u64>() {
+                    Ok((Some(seq), Value::String(text.clone())))
+                } else {
+                    Err(invalid(format!(
+                        "`since` must be a snapshot_id like s1a2b3c4, not `{text}`"
+                    )))
+                }
+            }
+            Some(_) => Err(invalid(
+                "`since` must be a snapshot_id string or a snapshot seq number",
+            )),
+        }
+    }
+
+    fn capture_with_since(&mut self, since: Option<&Value>) -> Result<Value, ToolError> {
+        let (since_seq, since_label) = self.resolve_since(since)?;
+        let mut message = Map::new();
+        message.insert("type".into(), Value::String("view.query".into()));
+        if let Some(seq) = since_seq {
+            message.insert("since".into(), json!(seq));
+        }
+        self.write_lines(&[Value::Object(message).to_string()])?;
+
+        let deadline = Instant::now() + self.timeout;
+        let mut added: Vec<Value> = Vec::new();
+        let mut removed: Vec<u32> = Vec::new();
+        let mut changed_ids: BTreeSet<u32> = BTreeSet::new();
+        let (seq, focused, full);
+        loop {
+            let incoming = {
+                let conn = self.conn.as_mut().ok_or_else(|| {
+                    ToolError::new("compositor_disconnected", "not connected to the compositor")
+                })?;
+                conn.next(Some(deadline))
+            };
+            match incoming {
+                Ok(Incoming::Event(event)) => {
+                    self.note_event(&event);
+                    match event_type(&event) {
+                        Some("error") => {
+                            let context = event
+                                .get("context")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ipc");
+                            if context == "view.query" || context == "ipc" {
+                                let text = event
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("refused");
+                                return Err(ToolError::new(
+                                    "refused",
+                                    format!("{context}: {text}"),
+                                ));
+                            }
+                            self.push_backlog(event);
+                        }
+                        Some("view.added") => {
+                            if let Some(id) = event
+                                .get("id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                            {
+                                changed_ids.insert(id);
+                            }
+                            added.push(event);
+                        }
+                        Some("view.removed") => {
+                            if let Some(id) = event
+                                .get("id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                            {
+                                removed.push(id);
+                            }
+                        }
+                        Some("viewport.snapshot.complete") => {
+                            seq = event.get("seq").and_then(Value::as_u64).ok_or_else(|| {
+                                ToolError::new(
+                                    "protocol_error",
+                                    "viewport.snapshot.complete carried no seq",
+                                )
+                            })?;
+                            focused = event
+                                .get("focused")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32)
+                                .unwrap_or(0);
+                            full = event.get("full").and_then(Value::as_bool).unwrap_or(false);
+                            break;
+                        }
+                        _ => self.push_backlog(event),
+                    }
+                }
+                Ok(Incoming::Timeout) => {
+                    return Err(ToolError::new(
+                        "timeout",
+                        "view.query was not answered in time",
+                    ))
+                }
+                Ok(Incoming::Eof) => {
+                    self.conn = None;
+                    return Err(ToolError::new(
+                        "compositor_disconnected",
+                        "the compositor closed the control socket",
+                    ));
+                }
+                Err(error) => {
+                    self.conn = None;
+                    return Err(error);
+                }
+            }
+        }
+
+        let tag = self.fresh_tag(seq);
+        let windows = if full {
+            let mut map = BTreeMap::new();
+            for event in &added {
+                if let Some(window) = WindowInfo::from_view_added(event) {
+                    map.insert(window.id, window);
+                }
+            }
+            map
+        } else {
+            let mut map = self
+                .current
+                .as_ref()
+                .map(|snapshot| snapshot.windows.clone())
+                .unwrap_or_default();
+            for id in &removed {
+                map.remove(id);
+            }
+            for event in &added {
+                if let Some(window) = WindowInfo::from_view_added(event) {
+                    map.insert(window.id, window);
+                }
+            }
+            map
+        };
+
+        let snapshot_id = format!("s{tag:08x}");
+        let windows_json: Vec<Value> = windows
+            .values()
+            .map(|window| window.to_json(tag, focused))
+            .collect();
+        self.history.insert(tag, seq);
+        self.history_order.push_back(tag);
+        while self.history_order.len() > MAX_SNAPSHOT_HISTORY {
+            if let Some(old) = self.history_order.pop_front() {
+                self.history.remove(&old);
+            }
+        }
+        self.focused_hint = Some(focused);
+        self.current = Some(Snapshot { tag, windows });
+
+        Ok(json!({
+            "ok": true,
+            "action": "capture",
+            "snapshot_id": snapshot_id,
+            "seq": seq,
+            "full": full,
+            "delta": !full,
+            "since": since_label,
+            "focused": focused,
+            "windows": windows_json,
+            "changed": changed_ids.into_iter().collect::<Vec<u32>>(),
+            "removed": removed,
+        }))
+    }
+
+    fn resolve_token(&self, token: &str) -> Result<(u32, WindowInfo), ToolError> {
+        let (tag, view_id) = parse_token(token).ok_or_else(|| {
+            invalid(format!(
+                "token `{token}` must look like sXXXXXXXX:ID (eight lowercase hex \
+                 digits, a colon, and the window id) from the latest capture"
+            ))
+        })?;
+        let snapshot = self.current.as_ref().ok_or_else(|| {
+            ToolError::new(
+                "stale_token",
+                "no capture has been taken yet; call capture first",
+            )
+        })?;
+        if tag != snapshot.tag {
+            return Err(ToolError::new(
+                "stale_token",
+                format!(
+                    "token `{token}` has expired: it belongs to an earlier snapshot; \
+                     the current snapshot is {} — act with a token from it or capture again",
+                    snapshot.id()
+                ),
+            ));
+        }
+        let window = snapshot.windows.get(&view_id).ok_or_else(|| {
+            ToolError::new(
+                "no_such_view",
+                format!(
+                    "window {view_id} is not in snapshot {}; capture again",
+                    snapshot.id()
+                ),
+            )
+        })?;
+        Ok((view_id, window.clone()))
+    }
+
+    fn token_center(&self, token: &str) -> Result<(u32, f64, f64), ToolError> {
+        let (view_id, window) = self.resolve_token(token)?;
+        let rect = window.rect.ok_or_else(|| {
+            ToolError::new(
+                "no_rect",
+                format!(
+                    "window {view_id} has no placed rect in the snapshot; the shell has \
+                     not laid it out yet — wait and capture again"
+                ),
+            )
+        })?;
+        let (x, y) = rect.center();
+        Ok((view_id, x, y))
+    }
+
+    /// Embed an after-capture diff (when `capture_after` was asked for) and the
+    /// honest `effect` verdict derived from it.
+    fn finish_with_verdict(
+        &mut self,
+        result: &mut Map<String, Value>,
+        target: Option<u32>,
+        focused_before: Option<u32>,
+        base_id: Option<String>,
+        capture_after: bool,
+    ) {
+        let mut after: Option<Value> = None;
+        if capture_after {
+            let outcome = match &base_id {
+                Some(id) => {
+                    let since = Value::String(id.clone());
+                    self.capture_with_since(Some(&since))
+                }
+                None => self.capture_with_since(None),
+            };
+            match outcome {
+                Ok(value) => {
+                    after = Some(value.clone());
+                    result.insert("after_capture".into(), value);
+                }
+                Err(error) => {
+                    result.insert("after_capture".into(), error.json());
+                }
+            }
+        }
+        let effect = match (&after, target) {
+            (Some(after), Some(target)) => {
+                let after_focused = after
+                    .get("focused")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                if after_focused == Some(target) {
+                    "confirmed"
+                } else if focused_before != Some(target) {
+                    "suspected_noop"
+                } else {
+                    "unverifiable"
+                }
+            }
+            _ => "unverifiable",
+        };
+        result.insert("effect".into(), json!(effect));
+    }
+
+    /// Run one input action (`click`, `scroll`, `type`, `key`, `set_value`,
+    /// `move`) or `wait_for`. `capture_after_allowed` is false for steps inside
+    /// `run_steps`, which get one trailing diff observe instead.
+    fn perform_action(
+        &mut self,
+        action: &str,
+        args: &Map<String, Value>,
+        capture_after_allowed: bool,
+    ) -> Result<Value, ToolError> {
+        if action == "wait_for" {
+            return self.wait_for(args);
+        }
+        let capture_after = if capture_after_allowed {
+            opt_bool(args, "capture_after")?.unwrap_or(false)
+        } else {
+            false
+        };
+        let base_id = self.current.as_ref().map(Snapshot::id);
+        let focused_before = self.focused_hint;
+        match action {
+            "click" => self.action_click(args, capture_after, base_id, focused_before),
+            "scroll" => self.action_scroll(args, capture_after, base_id),
+            "type" => self.action_type(args, capture_after, base_id, focused_before),
+            "key" => self.action_key(args, capture_after, base_id, focused_before),
+            "set_value" => self.action_set_value(args, capture_after, base_id, focused_before),
+            "move" => self.action_move(args, capture_after, base_id),
+            other => Err(ToolError::new(
+                "unsupported_action",
+                format!("unknown action `{other}`"),
+            )),
+        }
+    }
+
+    fn action_click(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+        focused_before: Option<u32>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let token = opt_string(args, "token")?;
+        let mut target = None;
+        let (x, y) = match &token {
+            Some(token) => {
+                let (view_id, x, y) = self.token_center(token)?;
+                target = Some(view_id);
+                (x, y)
+            }
+            None => (req_f64(args, "x")?, req_f64(args, "y")?),
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return Err(invalid("x and y must be finite layout coordinates"));
+        }
+        let button = button_code(args)?;
+        // The synthetic `input.button` path enters at the pointer grab, not
+        // through the backend's `on_pointer_button_at` click-to-focus gate, so
+        // a token click focuses the window it names explicitly (`view.focus`)
+        // before the seat injection. Without that a token click would press a
+        // button in the window without ever giving it the keyboard, and the
+        // after-capture could only report suspected_noop.
+        let mut messages = Vec::new();
+        if let Some(id) = target {
+            messages.push(json!({"type": "view.focus", "id": id}));
+        }
+        messages.push(json!({"type": "input.pointer", "x": x, "y": y}));
+        messages.push(json!({"type": "input.button", "button": button, "pressed": true}));
+        messages.push(json!({"type": "input.button", "button": button, "pressed": false}));
+        self.commit(&messages)?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("click"));
+        result.insert("x".into(), json!(x));
+        result.insert("y".into(), json!(y));
+        result.insert("button".into(), json!(button));
+        if let Some(token) = &token {
+            result.insert("token".into(), json!(token));
+        }
+        if let Some(id) = target {
+            result.insert("target_id".into(), json!(id));
+        }
+        self.finish_with_verdict(&mut result, target, focused_before, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn action_scroll(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let token = opt_string(args, "token")?;
+        let mut target = None;
+        let mut point = None;
+        if let Some(token) = &token {
+            let (view_id, x, y) = self.token_center(token)?;
+            target = Some(view_id);
+            point = Some((x, y));
+        } else {
+            match (opt_f64(args, "x")?, opt_f64(args, "y")?) {
+                (Some(x), Some(y)) => point = Some((x, y)),
+                (None, None) => {}
+                _ => return Err(invalid("scroll needs both x and y, or neither")),
+            }
+        }
+        let dx = opt_i32(args, "dx")?.unwrap_or(0);
+        let dy = opt_i32(args, "dy")?.unwrap_or(0);
+        if dx == 0 && dy == 0 {
+            return Err(invalid("scroll needs dx or dy (wheel notches)"));
+        }
+        let mut messages = Vec::new();
+        if let Some((x, y)) = point {
+            messages.push(json!({"type": "input.pointer", "x": x, "y": y}));
+        }
+        messages.push(json!({"type": "input.scroll", "dx": dx, "dy": dy}));
+        self.commit(&messages)?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("scroll"));
+        result.insert("dx".into(), json!(dx));
+        result.insert("dy".into(), json!(dy));
+        if let Some((x, y)) = point {
+            result.insert("x".into(), json!(x));
+            result.insert("y".into(), json!(y));
+        }
+        if let Some(token) = &token {
+            result.insert("token".into(), json!(token));
+        }
+        if let Some(id) = target {
+            result.insert("target_id".into(), json!(id));
+        }
+        // A wheel turn does not change focus, so window-metadata captures
+        // cannot confirm or refute it; the next capture is for the caller to
+        // read, not for a focus verdict.
+        self.finish_with_verdict(&mut result, None, None, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn action_type(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+        focused_before: Option<u32>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let text =
+            opt_string(args, "text")?.ok_or_else(|| invalid("`text` is required for type"))?;
+        let token = opt_string(args, "token")?;
+        let mut messages = Vec::new();
+        let mut target = None;
+        if let Some(token) = &token {
+            let (view_id, _) = self.resolve_token(token)?;
+            target = Some(view_id);
+            messages.push(json!({"type": "view.focus", "id": view_id}));
+        }
+        messages.extend(type_messages(&text)?);
+        self.commit(&messages)?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("type"));
+        result.insert("chars".into(), json!(text.chars().count()));
+        if let Some(token) = &token {
+            result.insert("token".into(), json!(token));
+        }
+        if let Some(id) = target {
+            result.insert("target_id".into(), json!(id));
+        }
+        self.finish_with_verdict(&mut result, target, focused_before, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn action_key(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+        focused_before: Option<u32>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let chord = opt_string(args, "key")?
+            .ok_or_else(|| invalid("`key` is required for key (e.g. Return, ctrl+shift+t)"))?;
+        let token = opt_string(args, "token")?;
+        let (canonical, keys) = chord_messages(&chord)?;
+        let mut messages = Vec::new();
+        let mut target = None;
+        if let Some(token) = &token {
+            let (view_id, _) = self.resolve_token(token)?;
+            target = Some(view_id);
+            messages.push(json!({"type": "view.focus", "id": view_id}));
+        }
+        messages.extend(keys);
+        self.commit(&messages)?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("key"));
+        result.insert("key".into(), json!(canonical));
+        if let Some(token) = &token {
+            result.insert("token".into(), json!(token));
+        }
+        if let Some(id) = target {
+            result.insert("target_id".into(), json!(id));
+        }
+        self.finish_with_verdict(&mut result, target, focused_before, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    /// `set_value` is a stub until the AT-SPI element tree lands (card 7):
+    /// it focuses the token's window, selects all (ctrl+a), and types the
+    /// value through seat injection. There is no widget-level setter yet, and
+    /// the result says so rather than pretending otherwise.
+    fn action_set_value(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+        focused_before: Option<u32>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let token = opt_string(args, "token")?
+            .ok_or_else(|| invalid("`token` is required for set_value"))?;
+        let value = opt_string(args, "value")?
+            .ok_or_else(|| invalid("`value` is required for set_value"))?;
+        let (view_id, _) = self.resolve_token(&token)?;
+        let mut messages = vec![json!({"type": "view.focus", "id": view_id})];
+        messages.push(osk(CTRL_KEYSYM, true));
+        tap(b'a' as u32, &mut messages);
+        messages.push(osk(CTRL_KEYSYM, false));
+        messages.extend(type_messages(&value)?);
+        self.commit(&messages)?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("set_value"));
+        result.insert("token".into(), json!(token));
+        result.insert("target_id".into(), json!(view_id));
+        result.insert("chars".into(), json!(value.chars().count()));
+        result.insert(
+            "stub".into(),
+            json!(
+                "no AT-SPI element tree yet: focuses the window, selects all with \
+                 ctrl+a, and types `value` as seat-injected keys"
+            ),
+        );
+        self.finish_with_verdict(
+            &mut result,
+            Some(view_id),
+            focused_before,
+            base_id,
+            capture_after,
+        );
+        Ok(Value::Object(result))
+    }
+
+    fn action_move(
+        &mut self,
+        args: &Map<String, Value>,
+        capture_after: bool,
+        base_id: Option<String>,
+    ) -> Result<Value, ToolError> {
+        self.check_locked()?;
+        let x = req_f64(args, "x")?;
+        let y = req_f64(args, "y")?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(invalid("x and y must be finite layout coordinates"));
+        }
+        self.commit(&[json!({"type": "input.pointer", "x": x, "y": y})])?;
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!("move"));
+        result.insert("x".into(), json!(x));
+        result.insert("y".into(), json!(y));
+        self.finish_with_verdict(&mut result, None, None, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn wait_for(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
+        let events: Vec<String> = match args.get("events") {
+            None | Some(Value::Null) => vec!["view.focused".to_owned()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("`events` must be an array of event type strings"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => {
+                return Err(invalid(
+                    "`events` must be an array of event type strings, e.g. [\"view.focused\"]",
+                ))
+            }
+        };
+        if events.is_empty() {
+            return Err(invalid("`events` must name at least one event type"));
+        }
+        let id_filter = opt_u32(args, "id")?;
+        let timeout_ms = opt_u64(args, "timeout_ms")?.unwrap_or(2000).min(60_000);
+        let started = Instant::now();
+        let matches = |event: &Value| -> bool {
+            let type_matches =
+                event_type(event).is_some_and(|kind| events.iter().any(|e| e == kind));
+            let id_matches = match id_filter {
+                Some(wanted) => event.get("id").and_then(Value::as_u64) == Some(u64::from(wanted)),
+                None => true,
+            };
+            type_matches && id_matches
+        };
+        let mut found: Option<usize> = None;
+        for (index, event) in self.backlog.iter().enumerate() {
+            if matches(event) {
+                found = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = found {
+            if let Some(event) = self.backlog.remove(index) {
+                return Ok(json!({
+                    "ok": true,
+                    "action": "wait_for",
+                    "matched": true,
+                    "event": event,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+        self.ensure_conn()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let incoming = {
+                let conn = self.conn.as_mut().expect("connected");
+                conn.next(Some(deadline))
+            };
+            match incoming {
+                Ok(Incoming::Event(event)) => {
+                    self.note_event(&event);
+                    if matches(&event) {
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "wait_for",
+                            "matched": true,
+                            "event": event,
+                            "waited_ms": started.elapsed().as_millis() as u64,
+                        }));
+                    }
+                    self.push_backlog(event);
+                }
+                Ok(Incoming::Timeout) => {
+                    return Ok(json!({
+                        "ok": true,
+                        "action": "wait_for",
+                        "matched": false,
+                        "timeout": true,
+                        "events": events,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                    }))
+                }
+                Ok(Incoming::Eof) => {
+                    self.conn = None;
+                    return Err(ToolError::new(
+                        "compositor_disconnected",
+                        "the compositor closed the control socket",
+                    ));
+                }
+                Err(error) => {
+                    self.conn = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn run_steps(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("`steps` must be an array of step objects"))?;
+        if steps.is_empty() {
+            return Err(invalid("`steps` must contain at least one step"));
+        }
+        if steps.len() > MAX_STEPS {
+            return Err(invalid(format!(
+                "run_steps accepts at most {MAX_STEPS} steps; got {}",
+                steps.len()
+            )));
+        }
+        self.check_locked()?;
+        let before_capture = if self.current.is_none() {
+            Some(self.capture_with_since(None)?)
+        } else {
+            None
+        };
+        let base_id = self.current.as_ref().map(Snapshot::id);
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut success_count = 0usize;
+        let mut failed: Option<(usize, &'static str, String)> = None;
+        for (index, step) in steps.iter().enumerate() {
+            let object = step
+                .as_object()
+                .ok_or_else(|| invalid(format!("step {index} must be an object")))?;
+            let action = object
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid(format!("step {index} needs a string `action`")))?;
+            if !matches!(
+                action,
+                "click" | "scroll" | "type" | "key" | "set_value" | "move" | "wait_for"
+            ) {
+                let message = format!(
+                    "step {index}: `{action}` cannot run inside run_steps \
+                     (use click, scroll, type, key, set_value, move or wait_for)"
+                );
+                results.push(json!({
+                    "index": index,
+                    "action": action,
+                    "ok": false,
+                    "code": "unsupported_action",
+                    "message": message,
+                }));
+                failed = Some((index, "unsupported_action", message));
+                break;
+            }
+            match self.perform_action(action, object, false) {
+                Ok(value) => {
+                    let ok = value.get("ok").and_then(Value::as_bool) != Some(false);
+                    results.push(json!({
+                        "index": index,
+                        "action": action,
+                        "ok": ok,
+                        "result": value,
+                    }));
+                    if ok {
+                        success_count += 1;
+                    } else {
+                        failed = Some((
+                            index,
+                            "step_failed",
+                            format!("step {index} ({action}) failed"),
+                        ));
+                        break;
+                    }
+                }
+                Err(error) => {
+                    results.push(json!({
+                        "index": index,
+                        "action": action,
+                        "ok": false,
+                        "code": error.code,
+                        "message": error.message,
+                    }));
+                    failed = Some((index, error.code, error.message));
+                    break;
+                }
+            }
+        }
+
+        let observe = match &base_id {
+            Some(id) => {
+                let since = Value::String(id.clone());
+                self.capture_with_since(Some(&since))
+            }
+            None => self.capture_with_since(None),
+        };
+        let (observe_json, observe_failure) = match observe {
+            Ok(value) => (value, None),
+            Err(error) => {
+                let json = error.json();
+                (json, Some((error.code, error.message)))
+            }
+        };
+
+        let mut result = Map::new();
+        result.insert("action".into(), json!("run_steps"));
+        result.insert("steps".into(), Value::Array(results));
+        result.insert("completed".into(), json!(success_count));
+        result.insert("observe".into(), observe_json);
+        if let Some(before) = before_capture {
+            result.insert("before_capture".into(), before);
+        }
+        match failed {
+            Some((index, code, message)) => {
+                result.insert("ok".into(), json!(false));
+                result.insert("failed_step".into(), json!(index));
+                result.insert("code".into(), json!(code));
+                result.insert("message".into(), json!(message));
+            }
+            None => match observe_failure {
+                Some((code, message)) => {
+                    result.insert("ok".into(), json!(false));
+                    result.insert("code".into(), json!(code));
+                    result.insert("message".into(), json!(message));
+                }
+                None => {
+                    result.insert("ok".into(), json!(true));
+                }
+            },
+        }
+        Ok(Value::Object(result))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+
+fn opt_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(invalid(format!("`{key}` must be a string"))),
+    }
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be a number"))),
+        Some(_) => Err(invalid(format!("`{key}` must be a number"))),
+    }
+}
+
+fn req_f64(args: &Map<String, Value>, key: &str) -> Result<f64, ToolError> {
+    opt_f64(args, key)?.ok_or_else(|| invalid(format!("`{key}` is required")))
+}
+
+fn opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer"))),
+        Some(_) => Err(invalid(format!("`{key}` must be a non-negative integer"))),
+    }
+}
+
+fn opt_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, ToolError> {
+    match opt_u64(args, key)? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| invalid(format!("`{key}` is too large for a window id"))),
+    }
+}
+
+fn opt_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let value = number
+                .as_i64()
+                .or_else(|| number.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+                .ok_or_else(|| invalid(format!("`{key}` must be an integer")))?;
+            i32::try_from(value)
+                .map(Some)
+                .map_err(|_| invalid(format!("`{key}` is out of range")))
+        }
+        Some(_) => Err(invalid(format!("`{key}` must be an integer"))),
+    }
+}
+
+fn button_code(args: &Map<String, Value>) -> Result<u32, ToolError> {
+    match args.get("button") {
+        None | Some(Value::Null) => Ok(272),
+        Some(Value::String(name)) => match name.as_str() {
+            "left" => Ok(272),
+            "right" => Ok(273),
+            "middle" => Ok(274),
+            other => Err(invalid(format!(
+                "unknown button `{other}`; use left, right or middle"
+            ))),
+        },
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| invalid("`button` number must be an evdev code")),
+        Some(_) => Err(invalid(
+            "`button` must be left, right, middle or an evdev code",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys and text, mirroring data/shell/osk.js's keysym mapping
+
+const RETURN_KEYSYM: u32 = 0xff0d;
+const TAB_KEYSYM: u32 = 0xff09;
+const SHIFT_KEYSYM: u32 = 0xffe1;
+const CTRL_KEYSYM: u32 = 0xffe3;
+const ALT_KEYSYM: u32 = 0xffe9;
+const SUPER_KEYSYM: u32 = 0xffeb;
+
+fn osk(keysym: u32, pressed: bool) -> Value {
+    json!({"type": "osk.key", "keysym": keysym, "pressed": pressed})
+}
+
+fn tap(keysym: u32, out: &mut Vec<Value>) {
+    out.push(osk(keysym, true));
+    out.push(osk(keysym, false));
+}
+
+/// The base keysym and Shift wrap one character needs, or `None` for a control
+/// character. The shifted pairs are the US layout's, the same table
+/// `data/shell/osk.js` and the dsh plugin's keys.mjs use.
+fn char_stroke(ch: char) -> Option<(u32, bool)> {
+    let shifted = match ch {
+        '~' => Some('`'),
+        '!' => Some('1'),
+        '@' => Some('2'),
+        '#' => Some('3'),
+        '$' => Some('4'),
+        '%' => Some('5'),
+        '^' => Some('6'),
+        '&' => Some('7'),
+        '*' => Some('8'),
+        '(' => Some('9'),
+        ')' => Some('0'),
+        '_' => Some('-'),
+        '+' => Some('='),
+        '{' => Some('['),
+        '}' => Some(']'),
+        '|' => Some('\\'),
+        ':' => Some(';'),
+        '"' => Some('\''),
+        '<' => Some(','),
+        '>' => Some('.'),
+        '?' => Some('/'),
+        _ => None,
+    };
+    if let Some(base) = shifted {
+        return Some((base as u32, true));
+    }
+    if ch.is_ascii_uppercase() {
+        return Some((ch.to_ascii_lowercase() as u32, true));
+    }
+    let code = ch as u32;
+    if code == 0x20 || (0x20 < code && code <= 0x7e) {
+        return Some((code, false));
+    }
+    if code >= 0xa0 {
+        return Some((0x0100_0000 + code, false));
+    }
+    None
+}
+
+fn code_point_name(ch: char) -> String {
+    format!("U+{:04X}", ch as u32)
+}
+
+fn type_messages(text: &str) -> Result<Vec<Value>, ToolError> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.chars().count() > MAX_TYPE_CHARS {
+        return Err(invalid(format!(
+            "`text` is longer than {MAX_TYPE_CHARS} characters"
+        )));
+    }
+    let mut messages = Vec::new();
+    for ch in normalized.chars() {
+        if ch == '\n' {
+            tap(RETURN_KEYSYM, &mut messages);
+            continue;
+        }
+        if ch == '\t' {
+            tap(TAB_KEYSYM, &mut messages);
+            continue;
+        }
+        let (keysym, shift) = char_stroke(ch).ok_or_else(|| {
+            invalid(format!(
+                "cannot type {} — it is a control character, and only \\n and \\t are keystrokes",
+                code_point_name(ch)
+            ))
+        })?;
+        if shift {
+            messages.push(osk(SHIFT_KEYSYM, true));
+            tap(keysym, &mut messages);
+            messages.push(osk(SHIFT_KEYSYM, false));
+        } else {
+            tap(keysym, &mut messages);
+        }
+    }
+    Ok(messages)
+}
+
+fn named_keysym(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "backspace" => Some(0xff08),
+        "tab" => Some(TAB_KEYSYM),
+        "return" | "enter" => Some(RETURN_KEYSYM),
+        "escape" | "esc" => Some(0xff1b),
+        "insert" => Some(0xff63),
+        "delete" => Some(0xffff),
+        "home" => Some(0xff50),
+        "end" => Some(0xff57),
+        "pageup" | "prior" => Some(0xff55),
+        "pagedown" | "next" => Some(0xff56),
+        "left" => Some(0xff51),
+        "up" => Some(0xff52),
+        "right" => Some(0xff53),
+        "down" => Some(0xff54),
+        "space" => Some(0x20),
+        "f1" => Some(0xffbe),
+        "f2" => Some(0xffbf),
+        "f3" => Some(0xffc0),
+        "f4" => Some(0xffc1),
+        "f5" => Some(0xffc2),
+        "f6" => Some(0xffc3),
+        "f7" => Some(0xffc4),
+        "f8" => Some(0xffc5),
+        "f9" => Some(0xffc6),
+        "f10" => Some(0xffc7),
+        "f11" => Some(0xffc8),
+        "f12" => Some(0xffc9),
+        _ => None,
+    }
+}
+
+fn modifier_keysym(name: &str) -> Option<u32> {
+    match name {
+        "ctrl" | "control" => Some(CTRL_KEYSYM),
+        "alt" => Some(ALT_KEYSYM),
+        "shift" => Some(SHIFT_KEYSYM),
+        "super" | "meta" | "logo" | "cmd" | "win" => Some(SUPER_KEYSYM),
+        _ => None,
+    }
+}
+
+/// One chord into its canonical spelling and `osk.key` messages. Modifiers
+/// press in canonical order (ctrl, alt, shift, super), the key taps, and the
+/// modifiers release in reverse.
+fn chord_messages(chord: &str) -> Result<(String, Vec<Value>), ToolError> {
+    let parts: Vec<&str> = chord
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((key_token, modifiers)) = parts.split_last() else {
+        return Err(invalid(
+            "a chord needs a key — try `Return`, `Escape`, `a`, or `ctrl+a`",
+        ));
+    };
+    let mut held: BTreeSet<u32> = BTreeSet::new();
+    for modifier in modifiers {
+        let lower = modifier.to_ascii_lowercase();
+        let keysym = modifier_keysym(&lower).ok_or_else(|| {
+            invalid(format!(
+                "unknown modifier `{modifier}` in `{chord}` — the modifiers are ctrl, alt, shift and super"
+            ))
+        })?;
+        held.insert(keysym);
+    }
+    let keysym = if key_token.chars().count() == 1 {
+        let ch = key_token.chars().next().expect("one character");
+        let (keysym, shift) = char_stroke(ch).ok_or_else(|| {
+            invalid(format!(
+                "cannot press {} — it is a control character",
+                code_point_name(ch)
+            ))
+        })?;
+        if shift {
+            held.insert(SHIFT_KEYSYM);
+        }
+        keysym
+    } else {
+        named_keysym(key_token).ok_or_else(|| {
+            invalid(format!(
+                "unknown key `{key_token}` — use a single character, or a name like \
+                 Return, Escape, Tab, Backspace, Delete, Home, End, PageUp, PageDown, \
+                 Left, Up, Right, Down, Space or F1–F12"
+            ))
+        })?
+    };
+    let order = [CTRL_KEYSYM, ALT_KEYSYM, SHIFT_KEYSYM, SUPER_KEYSYM];
+    let active: Vec<u32> = order
+        .into_iter()
+        .filter(|keysym| held.contains(keysym))
+        .collect();
+    let mut messages = Vec::new();
+    for &modifier in &active {
+        messages.push(osk(modifier, true));
+    }
+    tap(keysym, &mut messages);
+    for &modifier in active.iter().rev() {
+        messages.push(osk(modifier, false));
+    }
+    let names: Vec<&str> = active
+        .iter()
+        .map(|keysym| match *keysym {
+            CTRL_KEYSYM => "ctrl",
+            ALT_KEYSYM => "alt",
+            SHIFT_KEYSYM => "shift",
+            _ => "super",
+        })
+        .collect();
+    let canonical = if names.is_empty() {
+        (*key_token).to_owned()
+    } else {
+        format!("{}+{}", names.join("+"), key_token)
+    };
+    Ok((canonical, messages))
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot: grim fallback (documented in the module header)
+
+fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != SIGNATURE {
+        return (None, None);
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (Some(width), Some(height))
+}
+
+fn take_screenshot() -> Result<(Value, String), ToolError> {
+    let grim = std::env::var("VIEWPORT_MCP_GRIM")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("MCP_VIEWPORT_GRIM")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "grim".to_owned());
+    let mut command = Command::new(&grim);
+    command
+        .args(["-t", "png", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // Harnesses launched from a service have no Wayland variables, but the
+    // compositor's socket name carries the display it listens on; recovering it
+    // here keeps the fix inside this server, as the Node transport did.
+    let runtime = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => {
+            // SAFETY: getuid has no preconditions and no side effects.
+            let uid = unsafe { libc::getuid() };
+            let dir = PathBuf::from(format!("/run/user/{uid}"));
+            command.env("XDG_RUNTIME_DIR", &dir);
+            Some(dir)
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Some(dir) = &runtime {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut sockets: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.starts_with("viewport-wayland-") && name.ends_with(".sock"))
+                    .collect();
+                sockets.sort();
+                if let Some(first) = sockets.first() {
+                    let display = first
+                        .trim_start_matches("viewport-")
+                        .trim_end_matches(".sock");
+                    command.env("WAYLAND_DISPLAY", display);
+                }
+            }
+        }
+    }
+
+    let output = command.output().map_err(|error| {
+        ToolError::new(
+            "screenshot_failed",
+            format!(
+                "could not run grim (`{grim}`): {error}; put grim on PATH or set \
+                 VIEWPORT_MCP_GRIM"
+            ),
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ToolError::new(
+            "screenshot_failed",
+            format!("grim failed ({}): {}", output.status, stderr.trim()),
+        ));
+    }
+    let bytes = output.stdout;
+    if bytes.is_empty() {
+        return Err(ToolError::new(
+            "screenshot_failed",
+            "grim produced no image bytes",
+        ));
+    }
+    let (width, height) = png_dimensions(&bytes);
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let meta = json!({
+        "ok": true,
+        "action": "screenshot",
+        "via": "grim",
+        "grim": grim,
+        "bytes": bytes.len(),
+        "width": width,
+        "height": height,
+        "note": "grim is the documented per-image fallback spawn; capture and actions stay on the one control-socket connection",
+    });
+    Ok((meta, data))
+}
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC over stdio
+
+fn tool_schema() -> Value {
+    json!({
+        "name": TOOL_NAME,
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id and an opaque per-window token (sXXXXXXXX:ID) for every mapped window; click/scroll/type/key/set_value act by token (or raw x/y for desks/shell); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action. Verdicts are honest: effect=confirmed means an after-capture proved focus/identity, unverifiable means injected input without proof, suspected_noop means an expected focus change did not land.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "capture", "screenshot", "click", "scroll", "type", "key",
+                        "set_value", "wait_for", "run_steps", "move"
+                    ],
+                    "description": "Which action to take."
+                },
+                "token": {
+                    "type": "string",
+                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value). Expired tokens are refused with code stale_token."
+                },
+                "since": {
+                    "type": "string",
+                    "description": "For capture: a snapshot_id from an earlier capture, returning only windows added or changed and those removed (delta read). Unknown/expired ids are refused with stale_snapshot."
+                },
+                "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token." },
+                "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token." },
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "description": "Mouse button for click; defaults to left."
+                },
+                "dx": { "type": "number", "description": "Wheel notches to the right (negative: left), for scroll." },
+                "dy": { "type": "number", "description": "Wheel notches up (negative: down), for scroll." },
+                "text": { "type": "string", "description": "Text to type for type; newlines are Return and tabs are Tab. With a token, focuses that window first." },
+                "key": { "type": "string", "description": "Key or chord for key: Return, Escape, F5, a single character, or modifiers joined with + (ctrl+alt+t). With a token, focuses that window first." },
+                "value": { "type": "string", "description": "For set_value: focuses the token's window, ctrl+a, and types this value (stub until the AT-SPI element tree lands)." },
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "For click/scroll/type/key/set_value/move: run a diff capture in the same call, under `after_capture`, and derive the effect verdict from it."
+                },
+                "events": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For wait_for: event types to wait for (default [\"view.focused\"]), e.g. view.added, view.props."
+                },
+                "id": { "type": "integer", "description": "For wait_for: only match events carrying this window id." },
+                "timeout_ms": { "type": "integer", "description": "For wait_for: timeout in milliseconds (default 2000, max 60000)." },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "For run_steps: 1..=64 step objects, each {action, ...args of that action}. Runs in order, stops at the first failure, and appends one trailing diff observe."
+                }
+            }
+        }
+    })
+}
+
+fn tool_text_result(text: &str, is_error: bool) -> Value {
+    let mut content = Map::new();
+    content.insert("content".into(), json!([{"type": "text", "text": text}]));
+    if is_error {
+        content.insert("isError".into(), json!(true));
+    }
+    Value::Object(content)
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn tool_error_result(error: &ToolError) -> Value {
+    tool_text_result(&pretty(&error.json()), true)
+}
+
+fn tool_result(error: &Result<Value, ToolError>) -> Value {
+    match error {
+        Ok(value) => {
+            let is_error = value.get("ok").and_then(Value::as_bool) == Some(false);
+            tool_text_result(&pretty(value), is_error)
+        }
+        Err(error) => tool_error_result(error),
+    }
+}
+
+fn call_tool(bridge: &mut Bridge, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    if name != TOOL_NAME {
+        return tool_error_result(&ToolError::new(
+            "unknown_tool",
+            format!("this server exposes one tool, `{TOOL_NAME}`, not `{name}`"),
+        ));
+    }
+    let arguments = match params.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return tool_error_result(&invalid("`arguments` must be an object")),
+    };
+    let action = match arguments.get("action").and_then(Value::as_str) {
+        Some(action) => action.to_owned(),
+        None => return tool_error_result(&invalid("`action` is required and must be a string")),
+    };
+    let outcome: Result<Value, ToolError> = match action.as_str() {
+        "screenshot" => match take_screenshot() {
+            Ok((meta, data)) => {
+                return json!({
+                    "content": [
+                        { "type": "text", "text": pretty(&meta) },
+                        { "type": "image", "data": data, "mimeType": "image/png" },
+                    ]
+                })
+            }
+            Err(error) => Err(error),
+        },
+        "capture" => bridge.capture_with_since(arguments.get("since")),
+        "wait_for" => bridge.wait_for(&arguments),
+        "run_steps" => bridge.run_steps(&arguments),
+        "click" | "scroll" | "type" | "key" | "set_value" | "move" => {
+            bridge.perform_action(&action, &arguments, true)
+        }
+        other => Err(ToolError::new(
+            "unsupported_action",
+            format!(
+                "unknown action `{other}`; expected capture, screenshot, click, scroll, \
+                 type, key, set_value, wait_for, run_steps or move"
+            ),
+        )),
+    };
+    tool_result(&outcome)
+}
+
+fn handle_message(bridge: &mut Bridge, message: Value) -> Option<Value> {
+    if let Value::Array(items) = message {
+        let responses: Vec<Value> = items
+            .into_iter()
+            .filter_map(|item| handle_message(bridge, item))
+            .collect();
+        return (!responses.is_empty()).then_some(Value::Array(responses));
+    }
+    let object = message.as_object()?;
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let method = object.get("method").and_then(Value::as_str)?;
+    if method == "notifications/cancelled" || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = object.get("id").cloned()?;
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let outcome: Result<Value, (i64, String)> = match method {
+        "initialize" => {
+            let protocol = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            Ok(json!({
+                "protocolVersion": protocol,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+                "instructions": INSTRUCTIONS,
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": [tool_schema()] })),
+        "tools/call" => Ok(call_tool(bridge, &params)),
+        "resources/list" => Ok(json!({ "resources": [] })),
+        "prompts/list" => Ok(json!({ "prompts": [] })),
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+    Some(match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }),
+    })
+}
+
+/// `viewport mcp`, from `main`. Returns the process's exit status.
+pub fn main(args: &[String]) -> i32 {
+    let mut socket_override: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        match arg {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                let _ = std::io::stdout().flush();
+                return 0;
+            }
+            "--socket" => {
+                let Some(value) = args.get(index) else {
+                    eprintln!("viewport mcp: --socket needs a path");
+                    return 2;
+                };
+                index += 1;
+                socket_override = Some(PathBuf::from(value));
+            }
+            other => {
+                eprintln!("viewport mcp: unknown argument `{other}`");
+                eprintln!("try `viewport mcp --help`");
+                return 2;
+            }
+        }
+    }
+
+    let mut bridge = Bridge::new(socket_override);
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let response = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(message) => handle_message(&mut bridge, message),
+                    Err(error) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": format!("Parse error: {error}") },
+                    })),
+                };
+                if let Some(response) = response {
+                    if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+                        // The client hung up its side of the pipe; that is the
+                        // normal way an MCP stdio server is stopped.
+                        return 0;
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_follow_the_documented_shape() {
+        assert_eq!(parse_snapshot_id("s01a2b3c4"), Some(0x01a2_b3c4));
+        assert_eq!(parse_token("s01a2b3c4:12"), Some((0x01a2_b3c4, 12)));
+        // Uppercase hex, missing digits, extra fields and empty ids are refused.
+        assert_eq!(parse_snapshot_id("s01A2B3C4"), None);
+        assert_eq!(parse_snapshot_id("s1a2b3c"), None);
+        assert_eq!(parse_snapshot_id("s01a2b3c45"), None);
+        assert_eq!(parse_token("s01a2b3c4:"), None);
+        assert_eq!(parse_token("s01a2b3c4:x"), None);
+        assert_eq!(parse_token("1a2b3c4:12"), None);
+        assert_eq!(parse_token("s01a2b3c4:12:3"), None);
+    }
+
+    #[test]
+    fn typing_maps_shifted_and_named_characters() {
+        // Plain 'a' is one tap: down, up.
+        let plain = type_messages("a").expect("a");
+        assert_eq!(plain.len(), 2);
+        assert_eq!(
+            plain[0],
+            json!({"type": "osk.key", "keysym": 97, "pressed": true})
+        );
+        // '!' is Shift down, '1' tap, Shift up = 4 messages.
+        let shifted = type_messages("!").expect("!");
+        assert_eq!(shifted.len(), 4);
+        assert_eq!(shifted[0]["keysym"], SHIFT_KEYSYM);
+        assert_eq!(shifted[1]["keysym"], '1' as u32);
+        // Newline is Return; a control character is refused.
+        assert_eq!(
+            type_messages("\n").expect("newline")[0]["keysym"],
+            RETURN_KEYSYM
+        );
+        let refused = type_messages("\u{0007}").expect_err("control refused");
+        assert_eq!(refused.code, "invalid_argument");
+    }
+
+    #[test]
+    fn chords_press_modifiers_in_canonical_order() {
+        let (canonical, messages) = chord_messages("shift+ctrl+t").expect("chord");
+        assert_eq!(canonical, "ctrl+shift+t");
+        // ctrl down, shift down, t tap, shift up, ctrl up = 6 messages.
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0]["keysym"], CTRL_KEYSYM);
+        assert_eq!(messages[1]["keysym"], SHIFT_KEYSYM);
+        assert_eq!(messages[2]["keysym"], 't' as u32);
+        assert_eq!(messages[3]["keysym"], 't' as u32);
+        assert_eq!(messages[4]["keysym"], SHIFT_KEYSYM);
+        assert_eq!(messages[5]["keysym"], CTRL_KEYSYM);
+        // A shifted character in a chord joins Shift rather than doubling it.
+        let (canonical, messages) = chord_messages("ctrl+?").expect("chord");
+        assert_eq!(canonical, "ctrl+shift+?");
+        assert_eq!(messages.len(), 6);
+        // Unknown names are refused.
+        assert!(chord_messages("ctrl+nope").is_err());
+        assert!(chord_messages("hyper+a").is_err());
+    }
+}

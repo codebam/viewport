@@ -50,6 +50,7 @@ mod layer;
 mod libei;
 mod lock;
 mod magnify;
+mod mcp;
 mod mpris;
 mod msg;
 mod multigpu;
@@ -126,6 +127,17 @@ fn main() -> ! {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|first| first == "msg") {
         let code = msg::main(&args[2..]);
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(code);
+    }
+    // `viewport mcp`: the persistent stdio MCP bridge. Same reasoning — it
+    // talks to a compositor that is already running, so it wants no backend,
+    // no seat and no log, and it is this executable so the control socket
+    // trusts it by /proc/<pid>/exe without a token.
+    if args.get(1).is_some_and(|first| first == "mcp") {
+        let code = mcp::main(&args[2..]);
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
@@ -1665,6 +1677,7 @@ const OPTIONS: &[Opt] = &[
 const USAGE: &str = "\
 usage: viewport [options]
        viewport msg [options] -t TYPE [--field value]...
+       viewport mcp [--socket PATH]
 
 A Wayland compositor whose desktop is a web page. With no options it nests
 inside the session it was started from, which is what trying it costs a window
@@ -1691,6 +1704,9 @@ fn print_help() {
     println!("  {msg:<28} drive a running compositor over its control socket;");
     let pad = "";
     println!("  {pad:<28} `viewport msg --help` lists every message");
+    let mcp = "mcp";
+    println!("  {mcp:<28} persistent stdio MCP server on one control socket;");
+    println!("  {pad:<28} `viewport mcp --help` describes the tool");
     println!();
     println!("$VIEWPORT_LOG takes an env_logger filter — `VIEWPORT_LOG=debug` for");
     println!("everything the shell says. docs/configuration.md is the rest.");
