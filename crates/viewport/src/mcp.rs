@@ -17,17 +17,36 @@
 //   * capture        — one view.query on the persistent connection, returning a
 //                      snapshot_id, the focused view, and an opaque per-window
 //                      token `sXXXXXXXX:ID` for every mapped window (trusted
-//                      rect/pid included). `since` sends a diff query against
-//                      an earlier snapshot_id; a snapshot that has aged out of
+//                      rect/pid included). Each window also carries its
+//                      AT-SPI-indexed `elements` (real accessibility tree
+//                      looked up by the trusted pid through `org.a11y.Bus` on
+//                      the session bus) with per-element tokens
+//                      `sXXXXXXXX:ID:eN`. `since` sends a diff query against an
+//                      earlier snapshot_id; a snapshot that has aged out of
 //                      this process's history is refused as `stale_snapshot`.
-//   * click/scroll/  — element actions by token (or raw coordinates for the
-//     type/key/        shell/desk) mapped to the same seat injection messages
-//     set_value/move   `viewport msg` sends (input.pointer/button/scroll and
-//                      osk.key). Every capture expires the previous snapshot's
-//                      tokens: a token from an earlier capture is refused as
-//                      `stale_token` rather than acted on silently. Verdicts
-//                      are honest: `confirmed` when an after-capture proves the
-//                      target window holds focus (or the focus change landed),
+//                      With no a11y bus or no registered app the window still
+//                      gets its window-rect token and an empty `elements` list
+//                      plus a structured `code` — capture degrades honestly
+//                      instead of failing.
+//   * click/scroll/  — element actions by window token (or raw coordinates for
+//     type/key/        the shell/desk) mapped to the same seat injection
+//     set_value/move   messages `viewport msg` sends (input.pointer/button/
+//                      scroll and osk.key). The same actions with an `element`
+//                      selector act on the AT-SPI accessible in the
+//                      background instead: `click` → `org.a11y.atspi.Action.
+//                      DoAction`, `set_value` → Value.CurrentValue or
+//                      EditableText.SetTextContents, `type` → EditableText.
+//                      InsertText at the caret. The verdict says which rung
+//                      served it (`path: "ax" | "pixel" | "foreground"`);
+//                      AX actions set `verified: true` and `effect:
+//                      "confirmed"` only after an AT-SPI read-back proves the
+//                      change, and pixel/foreground seat injection stays
+//                      `verified: false` (honest unverifiable input). Every
+//                      capture expires the previous snapshot's tokens: a token
+//                      from an earlier capture is refused as `stale_token`
+//                      rather than acted on silently. Verdicts are honest:
+//                      `confirmed` when an after-capture proves the target
+//                      window holds focus (or the focus change landed),
 //                      `unverifiable` for injected input with no after-capture,
 //                      and `suspected_noop` when an after-capture shows a
 //                      focus change that should have happened did not. Any
@@ -101,6 +120,25 @@ const MAX_BACKLOG: usize = 256;
 /// Bound on snapshot_id -> seq history for `since` diff reads.
 const MAX_SNAPSHOT_HISTORY: usize = 64;
 
+/// Longest any one D-Bus call on the session or accessibility bus may take.
+/// The a11y bus is an optional side channel: a wedged or absent bus must
+/// degrade capture and refuse an AX action with a structured code, never hang
+/// the bridge.
+const A11Y_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long an AX action waits for the toolkit to apply the action before the
+/// read-back is declared unverified.
+const A11Y_READBACK_TIMEOUT: Duration = Duration::from_millis(1500);
+const A11Y_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Bounded walk of one window's AT-SPI tree: enough for real dialog/form trees
+/// without letting a pathological tree turn one capture into an unbounded
+/// crawl. Truncation is reported as `truncated: true` on the element list's
+/// container when it happens.
+const MAX_A11Y_ELEMENTS: usize = 256;
+const MAX_A11Y_DEPTH: usize = 16;
+const MAX_A11Y_TEXT: usize = 4096;
+
 const TOOL_NAME: &str = "viewport";
 const SERVER_NAME: &str = "viewport";
 const SERVER_VERSION: &str = "0.2.0";
@@ -126,16 +164,23 @@ Options:
 const INSTRUCTIONS: &str = "\
 The `viewport` tool drives the real Viewport desktop this harness runs at, over \
 one persistent control-socket connection. Start with `capture`: it returns a \
-snapshot_id, the focused window and an opaque token (sXXXXXXXX:ID) for every \
-mapped window. Act on a window by passing its `token` to click/scroll/type/\
-key/set_value; a token from an earlier capture is refused as stale_token, so \
+snapshot_id, the focused window, an opaque token (sXXXXXXXX:ID) for every \
+mapped window, and each window's AT-SPI-indexed `elements` with tokens \
+(sXXXXXXXX:ID:eN). Act on a window's pixels with its `token` (click/scroll/\
+type/key/set_value), or act in the background on an accessible element with \
+`element` (an element token, or an index plus the window token) for click/\
+set_value/type. Element actions use AT-SPI (DoAction, Value.CurrentValue, \
+EditableText) and work on occluded windows; they report `path: ax` and set \
+`verified: true` and `effect: confirmed` only after an accessibility read-back \
+proves the change. Seat injection reports `path: foreground` (window token) or \
+`path: pixel` (raw coordinates), with `verified: false` and `effect` derived \
+from focus only. A token from an earlier capture is refused as stale_token, so \
 re-capture (or use `capture_after: true` on the action and take tokens from the \
-returned after_capture) before the next token action. Pass `since` to capture \
-for a diff read; `wait_for` waits on view.focused/added/props with a timeout; \
-`run_steps` batches up to 64 actions with one trailing diff observe. Every \
-action reports an honest `effect`: confirmed only when an after-capture proves \
-focus/identity, unverifiable for injected input without one, suspected_noop \
-when the expected focus change did not land. Input lands in the real session a \
+returned after_capture) before the next token action. When no accessibility \
+bus or app is present, capture still returns window tokens with `elements: []` \
+and a structured `code`. Pass `since` to capture for a diff read; `wait_for` \
+waits on view.focused/added/props with a timeout; `run_steps` batches up to 64 \
+actions with one trailing diff observe. Input lands in the real session a \
 person is sitting at; keep them told what you are about to do.";
 
 /// A structured tool failure. `code` is the stable string callers switch on.
@@ -183,6 +228,63 @@ impl Rect {
     }
 }
 
+/// One AT-SPI-accessible node in a window's accessibility tree, addressed in
+/// the API by its per-snapshot index and element token. `dest`/`path` are the
+/// real D-Bus coordinates kept server-side only: callers act through the token
+/// so a new capture invalidates every element together with the window tokens.
+#[derive(Debug, Clone)]
+struct ElementInfo {
+    index: usize,
+    role: String,
+    name: String,
+    description: String,
+    interfaces: Vec<String>,
+    actions: Vec<String>,
+    value: Option<f64>,
+    value_text: Option<String>,
+    text: Option<String>,
+    editable: bool,
+    dest: String,
+    path: String,
+}
+
+impl ElementInfo {
+    fn has_interface(&self, interface: &str) -> bool {
+        self.interfaces.iter().any(|item| item == interface)
+    }
+
+    fn to_json(&self, tag: u32, view_id: u32) -> Value {
+        let mut object = Map::new();
+        object.insert("index".into(), json!(self.index));
+        object.insert(
+            "token".into(),
+            json!(format!("s{tag:08x}:{view_id}:e{}", self.index)),
+        );
+        object.insert("role".into(), json!(self.role));
+        object.insert("name".into(), json!(self.name));
+        if !self.description.is_empty() {
+            object.insert("description".into(), json!(self.description));
+        }
+        object.insert("interfaces".into(), json!(self.interfaces));
+        if !self.actions.is_empty() {
+            object.insert("actions".into(), json!(self.actions));
+        }
+        if let Some(value) = self.value {
+            object.insert("value".into(), json!(value));
+        }
+        if let Some(text) = &self.value_text {
+            if !text.is_empty() {
+                object.insert("value_text".into(), json!(text));
+            }
+        }
+        if let Some(text) = &self.text {
+            object.insert("text".into(), json!(text));
+        }
+        object.insert("editable".into(), json!(self.editable));
+        Value::Object(object)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WindowInfo {
     id: u32,
@@ -194,6 +296,11 @@ struct WindowInfo {
     pid: Option<i64>,
     minimized: bool,
     floating: bool,
+    elements: Vec<ElementInfo>,
+    /// Set when the window's element list is empty because the AX rung could
+    /// not serve it (`a11y_unavailable`, `a11y_no_app`, ...). The window-rect
+    /// token still works on the pixel/foreground rung.
+    a11y_code: Option<&'static str>,
 }
 
 impl WindowInfo {
@@ -225,6 +332,8 @@ impl WindowInfo {
                 .get("floating")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            elements: Vec::new(),
+            a11y_code: None,
         })
     }
 
@@ -247,6 +356,15 @@ impl WindowInfo {
         object.insert("minimized".into(), json!(self.minimized));
         object.insert("floating".into(), json!(self.floating));
         object.insert("focused".into(), json!(focused == self.id));
+        let elements: Vec<Value> = self
+            .elements
+            .iter()
+            .map(|element| element.to_json(tag, self.id))
+            .collect();
+        object.insert("elements".into(), Value::Array(elements));
+        if let Some(code) = self.a11y_code {
+            object.insert("elements_code".into(), json!(code));
+        }
         Value::Object(object)
     }
 }
@@ -291,6 +409,23 @@ fn parse_token(token: &str) -> Option<(u32, u32)> {
         return None;
     }
     Some((tag, id.parse::<u32>().ok()?))
+}
+
+/// An element token is the window token plus `:e<index>`:
+/// `sXXXXXXXX:ID:eN`. The index addresses the element list from the same
+/// snapshot as the window token, so both expire together on the next capture.
+fn parse_element_token(token: &str) -> Option<(u32, u32, usize)> {
+    let (snapshot, rest) = token.split_once(':')?;
+    let tag = parse_snapshot_id(snapshot)?;
+    let (id, element) = rest.split_once(":e")?;
+    if id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+        || element.is_empty()
+        || !element.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((tag, id.parse::<u32>().ok()?, element.parse().ok()?))
 }
 
 #[derive(Debug, Clone)]
@@ -826,7 +961,7 @@ impl Bridge {
         }
 
         let tag = self.fresh_tag(seq);
-        let windows = if full {
+        let mut windows = if full {
             let mut map = BTreeMap::new();
             for event in &added {
                 if let Some(window) = WindowInfo::from_view_added(event) {
@@ -851,6 +986,8 @@ impl Bridge {
             map
         };
 
+        let (a11y_summary, top_code) = attach_a11y_elements(&mut windows);
+
         let snapshot_id = format!("s{tag:08x}");
         let windows_json: Vec<Value> = windows
             .values()
@@ -866,7 +1003,7 @@ impl Bridge {
         self.focused_hint = Some(focused);
         self.current = Some(Snapshot { tag, windows });
 
-        Ok(json!({
+        let mut result = json!({
             "ok": true,
             "action": "capture",
             "snapshot_id": snapshot_id,
@@ -878,7 +1015,14 @@ impl Bridge {
             "windows": windows_json,
             "changed": changed_ids.into_iter().collect::<Vec<u32>>(),
             "removed": removed,
-        }))
+            "a11y": a11y_summary,
+        });
+        if let Some(code) = top_code {
+            if let Some(object) = result.as_object_mut() {
+                object.insert("code".into(), json!(code));
+            }
+        }
+        Ok(result)
     }
 
     fn resolve_token(&self, token: &str) -> Result<(u32, WindowInfo), ToolError> {
@@ -929,6 +1073,547 @@ impl Bridge {
         })?;
         let (x, y) = rect.center();
         Ok((view_id, x, y))
+    }
+
+    /// Resolve an `element` argument (an element token string, or an integer
+    /// index with a window token) against the current snapshot. An element from
+    /// an older snapshot is refused as `stale_token`, same as a window token.
+    fn resolve_element(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Option<ResolvedElement>, ToolError> {
+        let selected = match args.get("element") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(value) => value,
+        };
+        match selected {
+            Value::String(token) => {
+                let (tag, view_id, index) = parse_element_token(token).ok_or_else(|| {
+                    invalid(format!(
+                        "`element` token `{token}` must look like sXXXXXXXX:ID:eN from the latest capture"
+                    ))
+                })?;
+                let snapshot = self.current.as_ref().ok_or_else(|| {
+                    ToolError::new(
+                        "stale_token",
+                        "no capture has been taken yet; call capture first",
+                    )
+                })?;
+                if tag != snapshot.tag {
+                    return Err(ToolError::new(
+                        "stale_token",
+                        format!(
+                            "element token `{token}` has expired: it belongs to an earlier snapshot; \
+                             the current snapshot is {} — capture again",
+                            snapshot.id()
+                        ),
+                    ));
+                }
+                let window = snapshot.windows.get(&view_id).ok_or_else(|| {
+                    ToolError::new(
+                        "no_such_view",
+                        format!(
+                            "window {view_id} is not in snapshot {}; capture again",
+                            snapshot.id()
+                        ),
+                    )
+                })?;
+                let element = window.elements.get(index).cloned().ok_or_else(|| {
+                    ToolError::new(
+                        "no_such_element",
+                        format!(
+                            "element {index} is not in window {view_id}'s element list ({} elements); capture again",
+                            window.elements.len()
+                        ),
+                    )
+                })?;
+                Ok(Some(ResolvedElement {
+                    view_id,
+                    window: window.clone(),
+                    element,
+                    token: token.clone(),
+                }))
+            }
+            Value::Number(number) => {
+                let index = number
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| invalid("`element` index must be a non-negative integer"))?;
+                let token_arg = opt_string(args, "token")?;
+                let snapshot = self.current.as_ref().ok_or_else(|| {
+                    ToolError::new(
+                        "stale_token",
+                        "no capture has been taken yet; call capture first",
+                    )
+                })?;
+                let (view_id, window) = match token_arg {
+                    Some(token) => self.resolve_token(&token)?,
+                    None => {
+                        if snapshot.windows.len() == 1 {
+                            let (id, window) = snapshot.windows.iter().next().expect("one window");
+                            (*id, window.clone())
+                        } else {
+                            return Err(invalid(
+                                "`element` as an index needs `token` (the window token) unless \
+                                 the snapshot has exactly one window",
+                            ));
+                        }
+                    }
+                };
+                let element = window.elements.get(index).cloned().ok_or_else(|| {
+                    ToolError::new(
+                        "no_such_element",
+                        format!(
+                            "element {index} is not in window {view_id}'s element list ({} elements); capture again",
+                            window.elements.len()
+                        ),
+                    )
+                })?;
+                let token = format!("s{:08x}:{view_id}:e{index}", snapshot.tag);
+                Ok(Some(ResolvedElement {
+                    view_id,
+                    window,
+                    element,
+                    token,
+                }))
+            }
+            _ => Err(invalid(
+                "`element` must be an element token string or an integer index",
+            )),
+        }
+    }
+
+    /// Embed an after-capture diff for an AX action whose `effect` is already
+    /// derived from its accessibility read-back (not from focus metadata).
+    fn embed_after_capture(
+        &mut self,
+        result: &mut Map<String, Value>,
+        base_id: Option<String>,
+        capture_after: bool,
+    ) {
+        if !capture_after {
+            return;
+        }
+        let outcome = match &base_id {
+            Some(id) => {
+                let since = Value::String(id.clone());
+                self.capture_with_since(Some(&since))
+            }
+            None => self.capture_with_since(None),
+        };
+        match outcome {
+            Ok(value) => {
+                result.insert("after_capture".into(), value);
+            }
+            Err(error) => {
+                result.insert("after_capture".into(), error.json());
+            }
+        }
+    }
+
+    fn ax_result(
+        &self,
+        action: &str,
+        view_id: u32,
+        resolved: &ResolvedElement,
+    ) -> Map<String, Value> {
+        let mut result = Map::new();
+        result.insert("ok".into(), json!(true));
+        result.insert("action".into(), json!(action));
+        result.insert("path".into(), json!("ax"));
+        result.insert("delivery".into(), json!({"mode": "background"}));
+        result.insert("element".into(), json!(resolved.element.index));
+        result.insert("element_token".into(), json!(resolved.token));
+        result.insert("role".into(), json!(resolved.element.role));
+        result.insert("name".into(), json!(resolved.element.name));
+        let window_token = self
+            .current
+            .as_ref()
+            .map(|snapshot| format!("s{:08x}:{view_id}", snapshot.tag))
+            .unwrap_or_default();
+        result.insert("token".into(), json!(window_token));
+        result.insert("target_id".into(), json!(view_id));
+        result
+    }
+
+    fn action_click_element(
+        &mut self,
+        resolved: ResolvedElement,
+        capture_after: bool,
+        base_id: Option<String>,
+    ) -> Result<Value, ToolError> {
+        let view_id = resolved.view_id;
+        let pid = resolved.window.pid.ok_or_else(|| {
+            ToolError::new(
+                "a11y_no_pid",
+                "the window has no trusted pid in the snapshot; capture again",
+            )
+        })?;
+        let a11y = A11y::connect()?;
+        let actions: Vec<(String, String, String)> = dbus_call(
+            &a11y.conn,
+            &resolved.element.dest,
+            &resolved.element.path,
+            IFACE_ACTION,
+            "GetActions",
+            &(),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "could not read AT-SPI actions from element {}: {}",
+                    resolved.element.index,
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        let names: Vec<String> = actions.iter().map(|(name, _, _)| name.clone()).collect();
+        let Some(action_index) = choose_activation_action(&names) else {
+            return Err(ToolError::new(
+                "a11y_no_action",
+                format!(
+                    "element {} ({} {:?}) exposes no activation action (available: {names:?}); \
+                     use the window `token` for the pixel/foreground rung",
+                    resolved.element.index, resolved.element.role, resolved.element.name
+                ),
+            ));
+        };
+        let before = a11y.elements_for_window(pid, &resolved.window.title)?;
+        let before_sig = ax_signature(&before);
+        let fired: bool = dbus_call(
+            &a11y.conn,
+            &resolved.element.dest,
+            &resolved.element.path,
+            IFACE_ACTION,
+            "DoAction",
+            &(action_index as i32,),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_action_refused",
+                format!(
+                    "AT-SPI DoAction({action_index}) on element {} failed: {}",
+                    resolved.element.index,
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        if !fired {
+            return Err(ToolError::new(
+                "a11y_action_refused",
+                format!(
+                    "AT-SPI DoAction({action_index}) on element {} returned false",
+                    resolved.element.index
+                ),
+            ));
+        }
+        let deadline = Instant::now() + A11Y_READBACK_TIMEOUT;
+        let mut changed = false;
+        loop {
+            if let Ok(after) = a11y.elements_for_window(pid, &resolved.window.title) {
+                if ax_signature(&after) != before_sig {
+                    changed = true;
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(A11Y_POLL_INTERVAL);
+        }
+        let verified = changed;
+        let mut result = self.ax_result("click", view_id, &resolved);
+        result.insert("element_action".into(), json!(actions[action_index].0));
+        result.insert("verified".into(), json!(verified));
+        result.insert(
+            "effect".into(),
+            json!(if verified {
+                "confirmed"
+            } else {
+                "unverifiable"
+            }),
+        );
+        result.insert(
+            "readback".into(),
+            json!({"kind": "ax_tree_signature", "changed": changed}),
+        );
+        self.embed_after_capture(&mut result, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn action_set_value_element(
+        &mut self,
+        args: &Map<String, Value>,
+        resolved: ResolvedElement,
+        capture_after: bool,
+        base_id: Option<String>,
+    ) -> Result<Value, ToolError> {
+        let value_arg = args
+            .get("value")
+            .ok_or_else(|| invalid("`value` is required for set_value"))?;
+        let (value_text, value_number) = set_value_parts(value_arg)?;
+        let view_id = resolved.view_id;
+        let a11y = A11y::connect()?;
+        let has_value = resolved.element.has_interface(IFACE_VALUE);
+        let has_editable = resolved.element.has_interface(IFACE_EDITABLE_TEXT);
+        let value_like = matches!(
+            resolved.element.role.as_str(),
+            "slider" | "spin button" | "scroll bar" | "progress bar" | "dial" | "range"
+        ) || !has_editable;
+        let mut result = self.ax_result("set_value", view_id, &resolved);
+        if has_value && value_like {
+            let Some(number) = value_number else {
+                return Err(invalid(format!(
+                    "element {} ({}) takes a numeric value; got `{value_text}`",
+                    resolved.element.index, resolved.element.role
+                )));
+            };
+            set_property(
+                &a11y.conn,
+                &resolved.element.dest,
+                &resolved.element.path,
+                IFACE_VALUE,
+                "CurrentValue",
+                number,
+            )
+            .map_err(|error| {
+                ToolError::new(
+                    "a11y_action_refused",
+                    format!(
+                        "AT-SPI Value.CurrentValue set on element {} failed: {}",
+                        resolved.element.index,
+                        zbus_complaint(error)
+                    ),
+                )
+            })?;
+            let deadline = Instant::now() + A11Y_READBACK_TIMEOUT;
+            let mut readback: Option<f64> = None;
+            loop {
+                if let Ok(property) = get_property(
+                    &a11y.conn,
+                    &resolved.element.dest,
+                    &resolved.element.path,
+                    IFACE_VALUE,
+                    "CurrentValue",
+                ) {
+                    if let Ok(value) = f64::try_from(property) {
+                        readback = Some(value);
+                        if (value - number).abs() < 1e-6 {
+                            break;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(A11Y_POLL_INTERVAL);
+            }
+            let verified = readback.is_some_and(|value| (value - number).abs() < 1e-6);
+            result.insert("verified".into(), json!(verified));
+            result.insert(
+                "effect".into(),
+                json!(if verified {
+                    "confirmed"
+                } else {
+                    "unverifiable"
+                }),
+            );
+            result.insert(
+                "readback".into(),
+                json!({"kind": "value_readback", "value": readback}),
+            );
+        } else if has_editable {
+            let fired: bool = dbus_call(
+                &a11y.conn,
+                &resolved.element.dest,
+                &resolved.element.path,
+                IFACE_EDITABLE_TEXT,
+                "SetTextContents",
+                &value_text.as_str(),
+            )
+            .map_err(|error| {
+                ToolError::new(
+                    "a11y_action_refused",
+                    format!(
+                        "AT-SPI EditableText.SetTextContents on element {} failed: {}",
+                        resolved.element.index,
+                        zbus_complaint(error)
+                    ),
+                )
+            })?;
+            if !fired {
+                return Err(ToolError::new(
+                    "a11y_action_refused",
+                    format!(
+                        "AT-SPI EditableText.SetTextContents on element {} returned false",
+                        resolved.element.index
+                    ),
+                ));
+            }
+            let deadline = Instant::now() + A11Y_READBACK_TIMEOUT;
+            let mut readback: Option<String> = None;
+            loop {
+                if let Ok(text) =
+                    a11y_element_text(&a11y.conn, &resolved.element.dest, &resolved.element.path)
+                {
+                    if text == value_text {
+                        readback = Some(text);
+                        break;
+                    }
+                    readback = Some(text);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(A11Y_POLL_INTERVAL);
+            }
+            let verified = readback.as_deref() == Some(value_text.as_str());
+            result.insert("verified".into(), json!(verified));
+            result.insert(
+                "effect".into(),
+                json!(if verified {
+                    "confirmed"
+                } else {
+                    "unverifiable"
+                }),
+            );
+            result.insert(
+                "readback".into(),
+                json!({"kind": "text_readback", "value": readback}),
+            );
+        } else {
+            return Err(ToolError::new(
+                "a11y_not_settable",
+                format!(
+                    "element {} ({}) implements neither org.a11y.atspi.Value nor \
+                     org.a11y.atspi.EditableText; use `token` for the foreground seat fallback",
+                    resolved.element.index, resolved.element.role
+                ),
+            ));
+        }
+        result.insert("chars".into(), json!(value_text.chars().count()));
+        self.embed_after_capture(&mut result, base_id, capture_after);
+        Ok(Value::Object(result))
+    }
+
+    fn action_type_element(
+        &mut self,
+        args: &Map<String, Value>,
+        resolved: ResolvedElement,
+        capture_after: bool,
+        base_id: Option<String>,
+    ) -> Result<Value, ToolError> {
+        let text =
+            opt_string(args, "text")?.ok_or_else(|| invalid("`text` is required for type"))?;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.chars().count() > MAX_TYPE_CHARS {
+            return Err(invalid(format!(
+                "`text` is longer than {MAX_TYPE_CHARS} characters"
+            )));
+        }
+        let view_id = resolved.view_id;
+        if !resolved.element.has_interface(IFACE_EDITABLE_TEXT) {
+            return Err(ToolError::new(
+                "a11y_not_editable",
+                format!(
+                    "element {} ({}) does not implement org.a11y.atspi.EditableText; \
+                     pass a window `token` for the foreground typing rung",
+                    resolved.element.index, resolved.element.role
+                ),
+            ));
+        }
+        let a11y = A11y::connect()?;
+        let before = a11y_element_text(&a11y.conn, &resolved.element.dest, &resolved.element.path)
+            .map_err(|error| {
+                ToolError::new(
+                    "a11y_action_refused",
+                    format!(
+                        "could not read editable text of element {}: {}",
+                        resolved.element.index,
+                        zbus_complaint(error)
+                    ),
+                )
+            })?;
+        let caret = get_property(
+            &a11y.conn,
+            &resolved.element.dest,
+            &resolved.element.path,
+            IFACE_TEXT,
+            "CaretOffset",
+        )
+        .ok()
+        .and_then(|property| i32::try_from(property).ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+        let before_chars: Vec<char> = before.chars().collect();
+        let position = caret.min(before_chars.len());
+        let mut expected: String = before_chars[..position].iter().collect();
+        expected.push_str(&normalized);
+        expected.extend(before_chars[position..].iter());
+        let length = normalized.chars().count() as i32;
+        let fired: bool = dbus_call(
+            &a11y.conn,
+            &resolved.element.dest,
+            &resolved.element.path,
+            IFACE_EDITABLE_TEXT,
+            "InsertText",
+            &(position as i32, normalized.as_str(), length),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_action_refused",
+                format!(
+                    "AT-SPI EditableText.InsertText on element {} failed: {}",
+                    resolved.element.index,
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        if !fired {
+            return Err(ToolError::new(
+                "a11y_action_refused",
+                format!(
+                    "AT-SPI EditableText.InsertText on element {} returned false",
+                    resolved.element.index
+                ),
+            ));
+        }
+        let deadline = Instant::now() + A11Y_READBACK_TIMEOUT;
+        let mut readback: Option<String> = None;
+        loop {
+            if let Ok(text) =
+                a11y_element_text(&a11y.conn, &resolved.element.dest, &resolved.element.path)
+            {
+                if text == expected {
+                    readback = Some(text);
+                    break;
+                }
+                readback = Some(text);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(A11Y_POLL_INTERVAL);
+        }
+        let verified = readback.as_deref() == Some(expected.as_str());
+        let mut result = self.ax_result("type", view_id, &resolved);
+        result.insert("chars".into(), json!(normalized.chars().count()));
+        result.insert("verified".into(), json!(verified));
+        result.insert(
+            "effect".into(),
+            json!(if verified {
+                "confirmed"
+            } else {
+                "unverifiable"
+            }),
+        );
+        result.insert(
+            "readback".into(),
+            json!({"kind": "text_readback", "value": readback}),
+        );
+        self.embed_after_capture(&mut result, base_id, capture_after);
+        Ok(Value::Object(result))
     }
 
     /// Embed an after-capture diff (when `capture_after` was asked for) and the
@@ -1020,6 +1705,9 @@ impl Bridge {
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
         self.check_locked()?;
+        if let Some(resolved) = self.resolve_element(args)? {
+            return self.action_click_element(resolved, capture_after, base_id);
+        }
         let token = opt_string(args, "token")?;
         let mut target = None;
         let (x, y) = match &token {
@@ -1051,6 +1739,15 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("click"));
+        result.insert(
+            "path".into(),
+            json!(if token.is_some() {
+                "foreground"
+            } else {
+                "pixel"
+            }),
+        );
+        result.insert("verified".into(), json!(false));
         result.insert("x".into(), json!(x));
         result.insert("y".into(), json!(y));
         result.insert("button".into(), json!(button));
@@ -1099,6 +1796,8 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("scroll"));
+        result.insert("path".into(), json!("pixel"));
+        result.insert("verified".into(), json!(false));
         result.insert("dx".into(), json!(dx));
         result.insert("dy".into(), json!(dy));
         if let Some((x, y)) = point {
@@ -1126,6 +1825,9 @@ impl Bridge {
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
         self.check_locked()?;
+        if let Some(resolved) = self.resolve_element(args)? {
+            return self.action_type_element(args, resolved, capture_after, base_id);
+        }
         let text =
             opt_string(args, "text")?.ok_or_else(|| invalid("`text` is required for type"))?;
         let token = opt_string(args, "token")?;
@@ -1141,6 +1843,15 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("type"));
+        result.insert(
+            "path".into(),
+            json!(if token.is_some() {
+                "foreground"
+            } else {
+                "pixel"
+            }),
+        );
+        result.insert("verified".into(), json!(false));
         result.insert("chars".into(), json!(text.chars().count()));
         if let Some(token) = &token {
             result.insert("token".into(), json!(token));
@@ -1176,6 +1887,15 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("key"));
+        result.insert(
+            "path".into(),
+            json!(if token.is_some() {
+                "foreground"
+            } else {
+                "pixel"
+            }),
+        );
+        result.insert("verified".into(), json!(false));
         result.insert("key".into(), json!(canonical));
         if let Some(token) = &token {
             result.insert("token".into(), json!(token));
@@ -1187,10 +1907,12 @@ impl Bridge {
         Ok(Value::Object(result))
     }
 
-    /// `set_value` is a stub until the AT-SPI element tree lands (card 7):
-    /// it focuses the token's window, selects all (ctrl+a), and types the
-    /// value through seat injection. There is no widget-level setter yet, and
-    /// the result says so rather than pretending otherwise.
+    /// `set_value` with `element`: AT-SPI write through Value.CurrentValue
+    /// (sliders/selects/spin buttons) or EditableText.SetTextContents (inputs),
+    /// verified by reading the property/text back. Without `element`: the
+    /// foreground seat fallback — focuses the token's window, selects all
+    /// (ctrl+a), and types the value through `osk.key`, with `path: "foreground"`
+    /// and `verified: false` because seat injection cannot prove the value.
     fn action_set_value(
         &mut self,
         args: &Map<String, Value>,
@@ -1199,10 +1921,15 @@ impl Bridge {
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
         self.check_locked()?;
+        if let Some(resolved) = self.resolve_element(args)? {
+            return self.action_set_value_element(args, resolved, capture_after, base_id);
+        }
         let token = opt_string(args, "token")?
-            .ok_or_else(|| invalid("`token` is required for set_value"))?;
-        let value = opt_string(args, "value")?
+            .ok_or_else(|| invalid("`token` or `element` is required for set_value"))?;
+        let value_arg = args
+            .get("value")
             .ok_or_else(|| invalid("`value` is required for set_value"))?;
+        let (value, _) = set_value_parts(value_arg)?;
         let (view_id, _) = self.resolve_token(&token)?;
         let mut messages = vec![json!({"type": "view.focus", "id": view_id})];
         messages.push(osk(CTRL_KEYSYM, true));
@@ -1213,14 +1940,17 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("set_value"));
+        result.insert("path".into(), json!("foreground"));
+        result.insert("verified".into(), json!(false));
         result.insert("token".into(), json!(token));
         result.insert("target_id".into(), json!(view_id));
         result.insert("chars".into(), json!(value.chars().count()));
         result.insert(
             "stub".into(),
             json!(
-                "no AT-SPI element tree yet: focuses the window, selects all with \
-                 ctrl+a, and types `value` as seat-injected keys"
+                "no AT-SPI element given: foreground fallback focuses the window, \
+                 selects all with ctrl+a, and types `value` as seat-injected keys; \
+                 pass `element` for the background AT-SPI set_value path"
             ),
         );
         self.finish_with_verdict(
@@ -1249,6 +1979,8 @@ impl Bridge {
         let mut result = Map::new();
         result.insert("ok".into(), json!(true));
         result.insert("action".into(), json!("move"));
+        result.insert("path".into(), json!("pixel"));
+        result.insert("verified".into(), json!(false));
         result.insert("x".into(), json!(x));
         result.insert("y".into(), json!(y));
         self.finish_with_verdict(&mut result, None, None, base_id, capture_after);
@@ -1482,7 +2214,627 @@ impl Bridge {
 }
 
 // ---------------------------------------------------------------------------
+// AT-SPI accessibility bus (element tokens and background AX actions)
+//
+// The bridge speaks the org.a11y.atspi D-Bus interfaces directly through
+// zbus, which is already in this crate for the portals and Bluetooth workers.
+// That is the dependency decision: no `atspi` crate (which would add a second
+// zbus major and a glib error stack to the compositor binary) for a protocol
+// surface that is five interfaces and one registry lookup. The pid correlation
+// is the one cua-driver uses: the registry's root children are application bus
+// names, and `org.freedesktop.DBus.GetConnectionUnixProcessID` on the
+// accessibility bus maps each name to the process that owns it.
+
+const A11Y_BUS: &str = "org.a11y.Bus";
+const A11Y_BUS_PATH: &str = "/org/a11y/bus";
+const A11Y_REGISTRY: &str = "org.a11y.atspi.Registry";
+const A11Y_ROOT: &str = "/org/a11y/atspi/accessible/root";
+const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const IFACE_ACTION: &str = "org.a11y.atspi.Action";
+const IFACE_TEXT: &str = "org.a11y.atspi.Text";
+const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
+const IFACE_VALUE: &str = "org.a11y.atspi.Value";
+const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const IFACE_DBUS: &str = "org.freedesktop.DBus";
+
+fn dbus_call<B, R>(
+    conn: &zbus::Connection,
+    dest: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    body: &B,
+) -> zbus::Result<R>
+where
+    B: serde::Serialize + zbus::DynamicType,
+    R: zbus::Type + serde::de::DeserializeOwned,
+{
+    let reply = zbus::block_on(conn.call_method(Some(dest), path, Some(interface), method, body))?;
+    reply.body().deserialize::<R>()
+}
+
+fn zbus_complaint(error: zbus::Error) -> String {
+    match error {
+        zbus::Error::MethodError(name, detail, _) => match detail {
+            Some(detail) if !detail.is_empty() => format!("{name}: {detail}"),
+            _ => name.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+fn prop_string(props: &HashMap<String, zbus::OwnedVariant>, key: &str) -> String {
+    props
+        .get(key)
+        .and_then(|value| <&str>::try_from(value).ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn prop_f64(props: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<f64> {
+    props
+        .get(key)
+        .and_then(|value| f64::try_from(value.clone()).ok())
+}
+
+fn prop_i32(props: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<i32> {
+    props
+        .get(key)
+        .and_then(|value| i32::try_from(value.clone()).ok())
+}
+
+fn get_all_properties(
+    conn: &zbus::Connection,
+    dest: &str,
+    path: &str,
+    interface: &str,
+) -> zbus::Result<HashMap<String, zbus::OwnedVariant>> {
+    dbus_call(conn, dest, path, IFACE_PROPERTIES, "GetAll", &interface)
+}
+
+fn get_property(
+    conn: &zbus::Connection,
+    dest: &str,
+    path: &str,
+    interface: &str,
+    name: &str,
+) -> zbus::Result<zbus::OwnedVariant> {
+    dbus_call(
+        conn,
+        dest,
+        path,
+        IFACE_PROPERTIES,
+        "Get",
+        &(interface, name),
+    )
+}
+
+fn set_property(
+    conn: &zbus::Connection,
+    dest: &str,
+    path: &str,
+    interface: &str,
+    name: &str,
+    value: impl Into<zbus::Variant<'static>> + zbus::DynamicType,
+) -> zbus::Result<()> {
+    let variant = zbus::Variant::new(value);
+    dbus_call::<_, ()>(
+        conn,
+        dest,
+        path,
+        IFACE_PROPERTIES,
+        "Set",
+        &(interface, name, variant),
+    )
+}
+
+struct A11y {
+    conn: zbus::Connection,
+}
+
+struct A11yApp {
+    dest: String,
+    root: String,
+}
+
+impl A11y {
+    fn connect() -> Result<Self, ToolError> {
+        let session = zbus::block_on(
+            zbus::connection::Builder::session()
+                .method_timeout(A11Y_TIMEOUT)
+                .build(),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "no session bus for the accessibility bridge: {}",
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        let reply = zbus::block_on(session.call_method(
+            Some(A11Y_BUS),
+            A11Y_BUS_PATH,
+            Some(A11Y_BUS),
+            "GetAddress",
+            &(),
+        ))
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "org.a11y.Bus is not reachable on the session bus ({}) — \
+                     start at-spi-bus-launcher; capture still returns window tokens \
+                     for the pixel/foreground rung",
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        let address: String = reply.body().deserialize().map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!("org.a11y.Bus.GetAddress returned no address: {error}"),
+            )
+        })?;
+        let conn = zbus::block_on(
+            zbus::connection::Builder::address(address.as_str())
+                .method_timeout(A11Y_TIMEOUT)
+                .build(),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "could not connect to the accessibility bus: {}",
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        Ok(Self { conn })
+    }
+
+    fn registry_children(&self) -> Result<Vec<(String, String)>, ToolError> {
+        let children: Vec<(String, zbus::OwnedObjectPath)> = dbus_call(
+            &self.conn,
+            A11Y_REGISTRY,
+            A11Y_ROOT,
+            IFACE_ACCESSIBLE,
+            "GetChildren",
+            &(),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "the AT-SPI registry did not answer GetChildren: {}",
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        Ok(children
+            .into_iter()
+            .map(|(dest, path)| (dest, path.to_string()))
+            .collect())
+    }
+
+    /// The accessibility application whose D-Bus connection is owned by `pid`.
+    ///
+    /// The accessibility bus is a private bus per session, so the unique name
+    /// the registry lists as an application root is that application's own
+    /// connection; asking the bus daemon for its Unix pid is the same trusted
+    /// correlation cua-driver uses.
+    fn app_for_pid(&self, pid: i64) -> Result<A11yApp, ToolError> {
+        let children = self.registry_children()?;
+        for (dest, root) in children {
+            let owner: Result<u32, _> = dbus_call(
+                &self.conn,
+                IFACE_DBUS,
+                "/org/freedesktop/DBus",
+                IFACE_DBUS,
+                "GetConnectionUnixProcessID",
+                &dest.as_str(),
+            );
+            match owner {
+                Ok(owner) if i64::from(owner) == pid => return Ok(A11yApp { dest, root }),
+                _ => {}
+            }
+        }
+        Err(ToolError::new(
+            "a11y_no_app",
+            format!(
+                "no accessibility application is registered for pid {pid} — toolkit \
+                 accessibility may be off, or the app is XWayland without an AT-SPI \
+                 bridge; window-rect tokens still work on the pixel/foreground rung"
+            ),
+        ))
+    }
+
+    fn accessible_name(&self, dest: &str, path: &str) -> zbus::Result<String> {
+        let props = get_all_properties(&self.conn, dest, path, IFACE_ACCESSIBLE)?;
+        Ok(prop_string(&props, "Name"))
+    }
+
+    /// Pick the toplevel accessible for a window: the application root's direct
+    /// child whose Name matches the compositor title, the only child when
+    /// unambiguous, or the whole application tree as the honest fallback.
+    fn window_subtree(&self, app: &A11yApp, title: &str) -> Result<(String, String), ToolError> {
+        let children: Vec<(String, zbus::OwnedObjectPath)> = dbus_call(
+            &self.conn,
+            &app.dest,
+            &app.root,
+            IFACE_ACCESSIBLE,
+            "GetChildren",
+            &(),
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!(
+                    "could not read the accessibility application tree: {}",
+                    zbus_complaint(error)
+                ),
+            )
+        })?;
+        let children: Vec<(String, String)> = children
+            .into_iter()
+            .map(|(dest, path)| (dest, path.to_string()))
+            .collect();
+        for (dest, path) in &children {
+            let dest = if dest.is_empty() { &app.dest } else { dest };
+            if let Ok(name) = self.accessible_name(dest, path) {
+                if !title.is_empty()
+                    && (name == title || (!name.is_empty() && title.contains(&name)))
+                {
+                    return Ok((dest.clone(), path.clone()));
+                }
+            }
+        }
+        if children.len() == 1 {
+            let (dest, path) = &children[0];
+            let dest = if dest.is_empty() {
+                app.dest.clone()
+            } else {
+                dest.clone()
+            };
+            return Ok((dest, path.clone()));
+        }
+        Ok((app.dest.clone(), app.root.clone()))
+    }
+
+    fn elements_for_window(&self, pid: i64, title: &str) -> Result<Vec<ElementInfo>, ToolError> {
+        let app = self.app_for_pid(pid)?;
+        let (dest, root) = self.window_subtree(&app, title)?;
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut truncated = false;
+        self.walk_recursive(&dest, &root, 0, &mut visited, &mut out, &mut truncated)
+            .map_err(|error| {
+                ToolError::new(
+                    "a11y_unavailable",
+                    format!("AT-SPI tree walk failed: {}", zbus_complaint(error)),
+                )
+            })?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_recursive(
+        &self,
+        dest: &str,
+        path: &str,
+        depth: usize,
+        visited: &mut BTreeSet<(String, String)>,
+        out: &mut Vec<ElementInfo>,
+        truncated: &mut bool,
+    ) -> zbus::Result<()> {
+        if out.len() >= MAX_A11Y_ELEMENTS {
+            *truncated = true;
+            return Ok(());
+        }
+        if depth > MAX_A11Y_DEPTH {
+            *truncated = true;
+            return Ok(());
+        }
+        if !visited.insert((dest.to_owned(), path.to_owned())) {
+            return Ok(());
+        }
+        let role = match dbus_call::<_, String>(
+            &self.conn,
+            dest,
+            path,
+            IFACE_ACCESSIBLE,
+            "GetRoleName",
+            &(),
+        ) {
+            Ok(role) => role,
+            Err(_) => return Ok(()),
+        };
+        let interfaces = dbus_call::<_, Vec<String>>(
+            &self.conn,
+            dest,
+            path,
+            IFACE_ACCESSIBLE,
+            "GetInterfaces",
+            &(),
+        )
+        .unwrap_or_default();
+        let props =
+            get_all_properties(&self.conn, dest, path, IFACE_ACCESSIBLE).unwrap_or_default();
+        let name = prop_string(&props, "Name");
+        let description = prop_string(&props, "Description");
+        let mut actions = Vec::new();
+        if interfaces.iter().any(|item| item == IFACE_ACTION) {
+            if let Ok(list) = dbus_call::<_, Vec<(String, String, String)>>(
+                &self.conn,
+                dest,
+                path,
+                IFACE_ACTION,
+                "GetActions",
+                &(),
+            ) {
+                actions = list.into_iter().map(|(name, _, _)| name).collect();
+            }
+        }
+        let mut value = None;
+        let mut value_text = None;
+        if interfaces.iter().any(|item| item == IFACE_VALUE) {
+            if let Ok(value_props) = get_all_properties(&self.conn, dest, path, IFACE_VALUE) {
+                value = prop_f64(&value_props, "CurrentValue");
+                let text = prop_string(&value_props, "Text");
+                if !text.is_empty() {
+                    value_text = Some(text);
+                }
+            }
+        }
+        let editable = interfaces.iter().any(|item| item == IFACE_EDITABLE_TEXT);
+        let mut text = None;
+        // Text content is read for editable widgets and text roles (where the
+        // name is not the value); plain labels already carry their text in
+        // Name, so this avoids one call per row of a large list.
+        if editable || (interfaces.iter().any(|item| item == IFACE_TEXT) && is_text_role(&role)) {
+            let text_props =
+                get_all_properties(&self.conn, dest, path, IFACE_TEXT).unwrap_or_default();
+            let count = prop_i32(&text_props, "CharacterCount").unwrap_or(0);
+            if count > 0 {
+                let end = count.min(MAX_A11Y_TEXT as i32);
+                text = dbus_call::<_, String>(
+                    &self.conn,
+                    dest,
+                    path,
+                    IFACE_TEXT,
+                    "GetText",
+                    &(0i32, end),
+                )
+                .ok();
+            } else if editable {
+                text = Some(String::new());
+            }
+        }
+        out.push(ElementInfo {
+            index: out.len(),
+            role,
+            name,
+            description,
+            interfaces,
+            actions,
+            value,
+            value_text,
+            text,
+            editable,
+            dest: dest.to_owned(),
+            path: path.to_owned(),
+        });
+        if let Ok(children) = dbus_call::<_, Vec<(String, zbus::OwnedObjectPath)>>(
+            &self.conn,
+            dest,
+            path,
+            IFACE_ACCESSIBLE,
+            "GetChildren",
+            &(),
+        ) {
+            for (child_dest, child_path) in children {
+                if out.len() >= MAX_A11Y_ELEMENTS {
+                    *truncated = true;
+                    break;
+                }
+                let child_dest = if child_dest.is_empty() {
+                    dest.to_owned()
+                } else {
+                    child_dest
+                };
+                self.walk_recursive(
+                    &child_dest,
+                    child_path.as_str(),
+                    depth + 1,
+                    visited,
+                    out,
+                    truncated,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fill every window's `elements` from the real AT-SPI tree for its trusted
+/// pid, and report the degradation honestly when the a11y bus or app is absent.
+/// Returns `(summary, top_level_code)`: the summary is always the `a11y` object
+/// on capture; the code is set on capture when the AX rung could not serve any
+/// window (so a caller that only checks `code` sees the degraded path).
+fn attach_a11y_elements(windows: &mut BTreeMap<u32, WindowInfo>) -> (Value, Option<&'static str>) {
+    let mut summary = Map::new();
+    match A11y::connect() {
+        Ok(a11y) => {
+            summary.insert("available".into(), json!(true));
+            let mut served = 0usize;
+            let mut first_code: Option<&'static str> = None;
+            for window in windows.values_mut() {
+                window.elements.clear();
+                window.a11y_code = None;
+                let Some(pid) = window.pid else {
+                    window.a11y_code = Some("a11y_no_pid");
+                    if first_code.is_none() {
+                        first_code = Some("a11y_no_pid");
+                    }
+                    continue;
+                };
+                match a11y.elements_for_window(pid, &window.title) {
+                    Ok(elements) => {
+                        if elements.is_empty() {
+                            window.a11y_code = Some("a11y_empty");
+                            if first_code.is_none() {
+                                first_code = Some("a11y_empty");
+                            }
+                        } else {
+                            window.elements = elements;
+                            served += 1;
+                        }
+                    }
+                    Err(error) => {
+                        let code = error.code;
+                        window.a11y_code = Some(code);
+                        if first_code.is_none() {
+                            first_code = Some(code);
+                        }
+                    }
+                }
+            }
+            summary.insert("windows_served".into(), json!(served));
+            let top = if served == 0 && !windows.is_empty() {
+                first_code
+            } else {
+                None
+            };
+            (Value::Object(summary), top)
+        }
+        Err(error) => {
+            summary.insert("available".into(), json!(false));
+            summary.insert("code".into(), json!(error.code));
+            summary.insert("message".into(), json!(error.message));
+            for window in windows.values_mut() {
+                window.elements.clear();
+                window.a11y_code = Some(error.code);
+            }
+            (Value::Object(summary), Some(error.code))
+        }
+    }
+}
+
+fn is_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "text" | "text box" | "entry" | "password text" | "terminal" | "document web" | "paragraph"
+    ) || role.contains("text")
+}
+
+/// The element's current text through the Text interface, for read-back after
+/// AX text writes. An empty document is Some("").
+fn a11y_element_text(conn: &zbus::Connection, dest: &str, path: &str) -> zbus::Result<String> {
+    let props = get_all_properties(conn, dest, path, IFACE_TEXT)?;
+    let count = prop_i32(&props, "CharacterCount").unwrap_or(0).max(0);
+    if count == 0 {
+        return Ok(String::new());
+    }
+    let end = count.min(MAX_A11Y_TEXT as i32);
+    dbus_call(conn, dest, path, IFACE_TEXT, "GetText", &(0i32, end))
+}
+
+/// A readable fingerprint of a window's accessible tree, used to verify a
+/// background `click` changed something. It deliberately ignores D-Bus paths
+/// (an implementation may rotate them) and includes the text/value/action state
+/// a caller would read back in a fresh capture.
+fn ax_signature(elements: &[ElementInfo]) -> Vec<String> {
+    elements
+        .iter()
+        .map(|element| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                element.role,
+                element.name,
+                element.description,
+                element
+                    .value
+                    .map(|value| format!("{value:.6}"))
+                    .unwrap_or_default(),
+                element.value_text.clone().unwrap_or_default(),
+                element.text.clone().unwrap_or_default(),
+                element.actions.join(",")
+            )
+        })
+        .collect()
+}
+
+/// Pick the action a `click(element=N)` means: an explicit click/press/activate
+/// action, then `default.activate`, then a namespaced activate/click/press, then
+/// toggle. A label's clipboard/selection editing actions are not clicks and must
+/// not be invoked by accident; when nothing matches the caller gets
+/// `a11y_no_action` and can use the window-rect pixel rung.
+fn choose_activation_action(actions: &[String]) -> Option<usize> {
+    let score = |name: &str| -> Option<u8> {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "click" | "press" | "activate" | "toggle" | "invoke" | "open" => Some(0),
+            "default.activate" => Some(1),
+            _ if lower.ends_with(".activate")
+                || lower.ends_with(".click")
+                || lower.ends_with(".press") =>
+            {
+                Some(2)
+            }
+            _ if lower.contains("activate")
+                || lower.contains("click")
+                || lower.contains("press")
+                || lower.contains("invoke") =>
+            {
+                Some(3)
+            }
+            _ if lower.contains("toggle") => Some(4),
+            _ => None,
+        }
+    };
+    actions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| score(name).map(|rank| (rank, index)))
+        .min()
+        .map(|(_, index)| index)
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedElement {
+    view_id: u32,
+    window: WindowInfo,
+    element: ElementInfo,
+    token: String,
+}
+
+// ---------------------------------------------------------------------------
 // Argument helpers
+
+/// `set_value`'s value: a string for text/editable elements (and the foreground
+/// fallback), or a number for Value-interface widgets. The string form is kept
+/// for text writes; a numeric string is also offered to Value leaves.
+fn set_value_parts(value: &Value) -> Result<(String, Option<f64>), ToolError> {
+    match value {
+        Value::String(text) => {
+            let number = text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite());
+            Ok((text.clone(), number))
+        }
+        Value::Number(number) => {
+            let number = number
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| invalid("`value` must be a finite number or string"))?;
+            Ok((number.to_string(), Some(number)))
+        }
+        _ => Err(invalid("`value` must be a string or number")),
+    }
+}
 
 fn opt_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolError> {
     match args.get(key) {
@@ -1897,7 +3249,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
 fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id and an opaque per-window token (sXXXXXXXX:ID) for every mapped window; click/scroll/type/key/set_value act by token (or raw x/y for desks/shell); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action. Verdicts are honest: effect=confirmed means an after-capture proved focus/identity, unverifiable means injected input without proof, suspected_noop means an expected focus change did not land.",
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1913,7 +3265,11 @@ fn tool_schema() -> Value {
                 },
                 "token": {
                     "type": "string",
-                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value). Expired tokens are refused with code stale_token."
+                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to."
+                },
+                "element": {
+                    "type": ["string", "integer"],
+                    "description": "For click/set_value/type: an AT-SPI element selector from the latest capture. Either an element token `sXXXXXXXX:ID:eN`, or an integer index N (with `token` naming the window, unless the snapshot has one window). Acts in the background via AT-SPI (path=ax) with read-back verification; stale tokens are refused with stale_token, unknown indices with no_such_element."
                 },
                 "since": {
                     "type": "string",
@@ -1930,7 +3286,7 @@ fn tool_schema() -> Value {
                 "dy": { "type": "number", "description": "Wheel notches up (negative: down), for scroll." },
                 "text": { "type": "string", "description": "Text to type for type; newlines are Return and tabs are Tab. With a token, focuses that window first." },
                 "key": { "type": "string", "description": "Key or chord for key: Return, Escape, F5, a single character, or modifiers joined with + (ctrl+alt+t). With a token, focuses that window first." },
-                "value": { "type": "string", "description": "For set_value: focuses the token's window, ctrl+a, and types this value (stub until the AT-SPI element tree lands)." },
+                "value": { "type": ["string", "number"], "description": "For set_value: with `element` writes EditableText.SetTextContents (string) or Value.CurrentValue (number/numeric string) and verifies by AX read-back; with only `token` falls back to focusing the window, ctrl+a, and typing the value on the foreground seat rung (verified=false)." },
                 "capture_after": {
                     "type": "boolean",
                     "description": "For click/scroll/type/key/set_value/move: run a diff capture in the same call, under `after_capture`, and derive the effect verdict from it."
@@ -2148,6 +3504,10 @@ mod tests {
     fn tokens_follow_the_documented_shape() {
         assert_eq!(parse_snapshot_id("s01a2b3c4"), Some(0x01a2_b3c4));
         assert_eq!(parse_token("s01a2b3c4:12"), Some((0x01a2_b3c4, 12)));
+        assert_eq!(
+            parse_element_token("s01a2b3c4:12:e7"),
+            Some((0x01a2_b3c4, 12, 7))
+        );
         // Uppercase hex, missing digits, extra fields and empty ids are refused.
         assert_eq!(parse_snapshot_id("s01A2B3C4"), None);
         assert_eq!(parse_snapshot_id("s1a2b3c"), None);
@@ -2156,6 +3516,59 @@ mod tests {
         assert_eq!(parse_token("s01a2b3c4:x"), None);
         assert_eq!(parse_token("1a2b3c4:12"), None);
         assert_eq!(parse_token("s01a2b3c4:12:3"), None);
+        assert_eq!(parse_element_token("s01a2b3c4:12:e"), None);
+        assert_eq!(parse_element_token("s01a2b3c4:12:eX"), None);
+        assert_eq!(parse_element_token("s01a2b3c4:12:7"), None);
+        assert_eq!(parse_token("s01a2b3c4:12:e7"), None);
+    }
+
+    #[test]
+    fn ax_click_picks_an_activation_action_not_clipboard_editing() {
+        // A GTK button exposes exactly Click.
+        assert_eq!(choose_activation_action(&["Click".into()]), Some(0));
+        // A GTK window's default.activate beats toggle-maximized and close.
+        assert_eq!(
+            choose_activation_action(&[
+                "window.close".into(),
+                "window.toggle-maximized".into(),
+                "default.activate".into()
+            ]),
+            Some(2)
+        );
+        // An entry exposes Activate.
+        assert_eq!(choose_activation_action(&["Activate".into()]), Some(0));
+        // A label's editing actions are not a click.
+        assert_eq!(
+            choose_activation_action(&[
+                "clipboard.copy".into(),
+                "selection.delete".into(),
+                "menu.popup".into()
+            ]),
+            None
+        );
+        assert_eq!(choose_activation_action(&[]), None);
+    }
+
+    #[test]
+    fn set_value_accepts_strings_and_numbers() {
+        assert_eq!(
+            set_value_parts(&json!("occluded-value")).expect("string"),
+            ("occluded-value".to_owned(), None)
+        );
+        assert_eq!(
+            set_value_parts(&json!("42")).expect("numeric string"),
+            ("42".to_owned(), Some(42.0))
+        );
+        assert_eq!(
+            set_value_parts(&json!(42)).expect("number"),
+            ("42".to_owned(), Some(42.0))
+        );
+        assert_eq!(
+            set_value_parts(&json!(true))
+                .expect_err("bool refused")
+                .code,
+            "invalid_argument"
+        );
     }
 
     #[test]
