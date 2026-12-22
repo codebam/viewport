@@ -108,10 +108,15 @@ const LINE_WIDTH: f32 = 38.0;
 /// when the queue is full (an event loop wedged in a relayout, the case the
 /// bound exists for) that losing it would leave a live window on a dead
 /// socket. The socket is closed by then, so waiting for a slot outlasts
-/// nothing.
+/// nothing. `shell.reload` is the one event with the same status: the
+/// compositor is waiting for the page to come back, and the queue is fullest
+/// while the loop is busy with the layout or reload that asked for it.
 fn forward_line(tx: &mpsc::SyncSender<Line>, line: Line) -> bool {
     match line {
         Line::Closed => tx.send(Line::Closed).is_ok(),
+        Line::Event(json) if viewport_shell_bridge::is_reload(&json) => {
+            tx.send(Line::Event(json)).is_ok()
+        }
         line => tx.try_send(line).is_ok(),
     }
 }
@@ -1416,6 +1421,30 @@ mod tests {
         });
         assert!(forward_line(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// A `shell.reload` must not be dropped behind a full inbound queue: the
+    /// loop is busiest with the layout or reload that asked for it, and losing
+    /// it leaves the previous page running.
+    #[test]
+    fn a_full_queue_keeps_a_reload_instead_of_dropping_it() {
+        let (tx, rx) = mpsc::sync_channel::<Line>(1);
+        assert!(forward_line(&tx, Line::Event("one".into())));
+        assert!(!forward_line(&tx, Line::Event("two".into())));
+
+        let drainer = std::thread::spawn(move || {
+            let _ = rx.recv();
+            match rx.recv() {
+                Ok(Line::Event(json)) => json,
+                _ => panic!("the reload was not the next line"),
+            }
+        });
+        assert!(forward_line(
+            &tx,
+            Line::Event(r#"{"type":"shell.reload"}"#.into())
+        ));
+        let reload = drainer.join().expect("the queue reader");
+        assert_eq!(reload, r#"{"type":"shell.reload"}"#);
     }
 }
 

@@ -307,6 +307,15 @@ function renderPanelWidget() {
 /* Start the sampling timer when a bar asks for the widget, stop it when none
  * does. Called after every bar rebuild. */
 function syncPanelWidget() {
+  /* A removed output or one whose bar no longer carries the module has no
+     ring to keep: prune it here so a removed monitor cannot leave a history
+     behind for the life of the session. */
+  for (const name of [...panelSparklineByOutput.keys()]) {
+    const output = outputs.get(name);
+    if (!output || !output.modules || !output.modules.panel) {
+      panelSparklineByOutput.delete(name);
+    }
+  }
   const wanted = panelWidgetOutputs().length > 0;
   if (wanted && panelWidgetTimer === null) {
     renderPanelWidget();

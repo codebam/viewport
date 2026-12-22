@@ -53,6 +53,7 @@ function renderBar(name) {
      none does. */
   armClockTick();
   armWeatherRefresh();
+  if (typeof syncPanelWidget === 'function') syncPanelWidget();
 }
 
 /* Feedback for hardware keys. It belongs to the active output rather than the
@@ -2390,6 +2391,12 @@ let keybinds = [];
 /* The serialised binds last applied, so an unchanged Config reply does not
  * even allocate the filtered copy. */
 let keybindsSignature = null;
+/* The visible (non-mode) copy and its serialised signature, rebuilt only when
+ * `keybinds` itself is replaced. A Config reply to every output.layout used to
+ * filter and stringify the whole keymap twice each time even when unchanged. */
+let keybindsShownFor = null;
+let keybindsShown = [];
+let keybindsShownSignature = '';
 
 /* Fill in every output's tutorial.
  *
@@ -2404,14 +2411,19 @@ let keybindsSignature = null;
 function renderKeybinds() {
   if (keybinds.length === 0) return;
 
-  const shown = keybinds.filter((bind) => !bind.mode);
+  if (keybindsShownFor !== keybinds) {
+    keybindsShown = keybinds.filter((bind) => !bind.mode);
+    keybindsShownFor = keybinds;
+    keybindsShownSignature = JSON.stringify(keybindsShown);
+  }
+  const shown = keybindsShown;
   if (shown.length === 0) return;
 
   /* A Config arrives after every layer-shell change (`output.layout` sends
    * view.query), and the keymap almost never moves. Key the tutorial rows by
    * the visible bindings so an unchanged keymap leaves every `.key` node in
    * place; a newly created output has no marker yet and still gets its rows. */
-  const signature = JSON.stringify(shown);
+  const signature = keybindsShownSignature;
 
   for (const [, output] of outputs) {
     const el = output.emptyEl?.querySelector('.keys');

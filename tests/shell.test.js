@@ -854,6 +854,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' guardWallpaperExtension: typeof guardWallpaperExtension !== "undefined" ? guardWallpaperExtension : undefined,'
   + ' handleWallpaperSample: typeof handleWallpaperSample !== "undefined" ? handleWallpaperSample : undefined,'
   + ' syncPanelWidget: typeof syncPanelWidget !== "undefined" ? syncPanelWidget : undefined,'
+  + ' get panelWidgetTimerForTest() { return typeof panelWidgetTimer !== "undefined" ? panelWidgetTimer : undefined; },'
+  + ' get shellConfigForTest() { return typeof shellConfig !== "undefined" ? shellConfig : undefined; },'
   + ' panelWidgetOutputs: typeof panelWidgetOutputs !== "undefined" ? panelWidgetOutputs : undefined,'
   + ' drawPanelReading: typeof drawPanelReading !== "undefined" ? drawPanelReading : undefined,'
   + ' panelSparklineSamples: typeof panelSparklineSamples !== "undefined" ? panelSparklineSamples : undefined,'
@@ -2639,6 +2641,95 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     shell.clockTextForTest(when).startsWith('󰥔 '));
 
   delete clockEl.__rect;
+}
+
+/* --- W3E-04: duplicate Config reply does no rebuild/work ----------------
+ *
+ * An output.layout sends view.query, whose Config reply usually repeats the
+ * previous Config verbatim. That echo used to run the whole apply pipeline:
+ * write every theme/motion/gap/border root property again, clear the clock
+ * formatter cache and rebuild an open calendar, re-run extension pipelines and
+ * re-filter the keymap. Here the reply is fed the same object shape twice after
+ * an identical output.layout and the observable work is counted.
+ * --------------------------------------------------------------------- */
+{
+  const shell = globalThis.__shell;
+  const calendar = () => shell.calendarEl;
+  const host = shell.outputs.get(shell.activeOutput);
+  const clockEl = host?.modules?.clock;
+  const baseInfo = {
+    name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
+    usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
+    scale: 1, transform: 'normal', modes: [], enabled: true,
+  };
+  const cfg = {
+    type: 'config', layout: mode, rules: HARNESS_RULES,
+    theme: { bg: '#101010', fg: '#eeeeee' },
+    gaps: { inner: 8, outer: 0, smart: false },
+    motion: { enabled: true, duration: 140, slow: 220, ease: 'ease-out' },
+    border: { radius: 12, width: 2, smart: false },
+    clock: { locale: 'en-GB' },
+    binds: [{ chord: 'Mod4+Return', action: 'shell.launcher' }],
+  };
+  emit(cfg);
+  const clickEl = (el) => (el.listeners.click ?? [])
+    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+  clickEl(clockEl);
+  const panelNode = calendar().children[0];
+  const openBefore = calendar().hidden === false && panelNode !== undefined;
+
+  /* The same output.layout the compositor sends when a layer surface changes:
+     it sets up the identical view.query reply that follows. */
+  emit({ type: 'output.layout', outputs: [{ ...baseInfo }] });
+
+  const realStyle = documentElement.style;
+  let styleWrites = 0;
+  documentElement.style = new Proxy(realStyle, {
+    get(target, key) {
+      if (key === 'setProperty') {
+        return (name, value) => { styleWrites++; return target.setProperty(name, value); };
+      }
+      if (key === 'removeProperty') {
+        return (name) => { styleWrites++; return target.removeProperty(name); };
+      }
+      const value = target[key];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+    set(target, key, value) { styleWrites++; target[key] = value; return true; },
+  });
+  const RealDateTimeFormat = Intl.DateTimeFormat;
+  let formatterBuilds = 0;
+  Intl.DateTimeFormat = function CountingDateTimeFormat(...args) {
+    formatterBuilds++;
+    return new RealDateTimeFormat(...args);
+  };
+  Intl.DateTimeFormat.prototype = RealDateTimeFormat.prototype;
+  Intl.DateTimeFormat.supportedLocalesOf = RealDateTimeFormat.supportedLocalesOf?.bind(RealDateTimeFormat);
+  const dupCfg = JSON.parse(JSON.stringify(cfg));
+  emit(dupCfg);
+  Intl.DateTimeFormat = RealDateTimeFormat;
+  documentElement.style = realStyle;
+
+  check('a duplicate Config still replaces shellConfig',
+    shell.shellConfigForTest === dupCfg);
+  check('a duplicate Config does not rebuild an open calendar',
+    openBefore && calendar().hidden === false && calendar().children[0] === panelNode);
+  check('a duplicate Config writes no root style properties',
+    styleWrites === 0, `writes=${styleWrites}`);
+  check('a duplicate Config does not clear the clock formatter cache or redraw clocks',
+    formatterBuilds === 0, `formatters=${formatterBuilds}`);
+
+  /* Put the desktop back: close the calendar and restore the shipped config
+     and root properties so the sections after this one start clean. */
+  clickEl(clockEl);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  for (const property of [
+    '--bg', '--fg', '--gap', '--gap-outer', '--window-radius', '--window-border',
+    '--anim', '--anim-slow', '--ease', '--anim-move', '--ease-move',
+    '--anim-layers', '--ease-layers', '--anim-border', '--ease-border',
+  ]) {
+    documentElement.style.removeProperty(property);
+  }
 }
 
 /* The grid, month by month and locale by locale.
@@ -11539,6 +11630,70 @@ if (mode === 'scrolling') {
   if (hasSpark) { delete out.modules.panel; sh.syncPanelWidget(); }
   check('unmounting the module forgets its ring',
     hasSpark && samplesOf(out).length === 0);
+}
+
+/* --- W3E-06: panel widget cleanup when its last output goes -------------
+ *
+ * The timer and per-output sparkline ring are stopped/cleared by
+ * syncPanelWidget, which used to run only from renderBars(). Removing the
+ * sole output carrying the module skips renderBar entirely (outputs is empty),
+ * so the five-second interval and the removed output's ring survived for the
+ * life of the session. syncOutputs now re-evaluates the widget after its
+ * removal loop, and renderBar does so on every surviving bar render.
+ * --------------------------------------------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const out = sh.outputs.get('DP-1');
+  const hasApi = Boolean(out) && typeof sh.syncPanelWidget === 'function';
+  const savedInfo = out ? JSON.parse(JSON.stringify(out.info)) : null;
+  const realSample = globalThis.sampleWallpaper;
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  let intervalsStarted = 0;
+  let intervalsCleared = 0;
+  let timerSeq = 500;
+  globalThis.sampleWallpaper = () => Promise.resolve({ apl: 0.01, max: 0.4, drive50: 0, over25: 0 });
+  global.setInterval = () => { intervalsStarted++; return ++timerSeq; };
+  global.clearInterval = () => { intervalsCleared++; };
+
+  if (hasApi) {
+    out.modules.panel = document.createElement('span');
+    sh.syncPanelWidget();
+  }
+  check('the panel widget timer arms while the bar carries the module',
+    hasApi && sh.panelWidgetTimerForTest !== null && intervalsStarted === 1);
+  if (hasApi) {
+    sh.drawPanelReading(out, { apl: 0.02, max: 0.4, drive50: 0, over25: 0.05 });
+    sh.drawPanelReading(out, { apl: 0.03, max: 0.4, drive50: 0, over25: 0.05 });
+  }
+  check('the sparkline ring accumulates while the module is mounted',
+    hasApi && sh.panelSparklineSamples(out).length === 2);
+
+  if (hasApi) emit({ type: 'output.layout', outputs: [] });
+  check('removing the last output stops the panel widget timer',
+    hasApi && sh.panelWidgetTimerForTest === null && intervalsCleared >= 1);
+  check('and forgets the removed output sparkline ring',
+    hasApi && sh.panelSparklineSamples(out).length === 0);
+
+  if (hasApi) {
+    emit({ type: 'output.layout', outputs: [savedInfo] });
+    const restored = sh.outputs.get('DP-1');
+    restored.modules.panel = document.createElement('span');
+    const startsBefore = intervalsStarted;
+    sh.syncPanelWidget();
+    check('adding the module back arms the timer once',
+      sh.panelWidgetTimerForTest !== null && intervalsStarted === startsBefore + 1);
+    sh.syncPanelWidget();
+    check('and a second sync does not start another timer',
+      intervalsStarted === startsBefore + 1);
+    delete restored.modules.panel;
+    sh.syncPanelWidget();
+    check('removing the module again stops it', sh.panelWidgetTimerForTest === null);
+  }
+
+  global.setInterval = realSetInterval;
+  global.clearInterval = realClearInterval;
+  globalThis.sampleWallpaper = realSample;
 }
 
 /* --- wallpaper extension options in the settings panel -----------------

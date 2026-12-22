@@ -1000,6 +1000,30 @@ const pendingViewReplay = [];
  * pass. */
 let pendingOutputLayoutConfigSkip = false;
 let lastConfigSignature = null;
+/* Per-block signatures so an identical (or mostly identical) Config does not
+ * re-run the expensive apply pipeline: writing every theme/motion property on
+ * the root, clearing the clock cache and rebuilding an open calendar, or
+ * restarting extension pipelines. `shellConfig` is still replaced on every
+ * Config, and async extension callbacks already in flight are left alone by
+ * not bumping their generations when their manifest has not changed. */
+let lastThemeSignature = null;
+let lastGapsSignature = null;
+let lastMotionSignature = null;
+let lastWorkspaceRulesSignature = null;
+let lastBorderSignature = null;
+let lastClockSignature = null;
+let lastDocumentFlagsSignature = null;
+let lastWidgetExtensionsSignature = null;
+let lastWallpaperExtensionsSignature = null;
+let lastNotificationExtensionsSignature = null;
+let keybindsRawSignature = null;
+
+/* A stable signature for one Config block. Undefined is its own value rather
+ * than the string "undefined" a JSON.stringify would already produce for the
+ * string itself; absent blocks are a common shape on the wire. */
+function configSignatureOf(value) {
+  return value === undefined ? 'undefined' : JSON.stringify(value);
+}
 /* What the settings panel's Displays section last drew from. */
 let lastSettingsOutputsSignature = null;
 
@@ -1333,8 +1357,16 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
      it in the config file and reloading takes effect without a restart —
      the tree survives, it is only presented differently. */
   windowRules = Array.isArray(message.rules) ? message.rules : [];
-  applyTheme(message.theme);
-  applyGaps(message.gaps);
+  const themeSignature = configSignatureOf(message.theme);
+  if (themeSignature !== lastThemeSignature) {
+    lastThemeSignature = themeSignature;
+    applyTheme(message.theme);
+  }
+  const gapsSignature = configSignatureOf(message.gaps);
+  if (gapsSignature !== lastGapsSignature) {
+    lastGapsSignature = gapsSignature;
+    applyGaps(message.gaps);
+  }
   /* Game mode first, so the motion pace below already knows whether the
      desk is gaming. The configured pace is kept so toggling game mode off
      restores it rather than the stylesheet default. */
@@ -1344,13 +1376,28 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* How the desktop moves: the pace and the curve, landed on `--anim`,
      `--anim-slow` and `--ease`, plus the switch the system's
      reduced-motion setting also throws. Absent leaves the stylesheet.
-     Game mode zeroes the pace whatever the config says. */
-  applyMotion(gameMode ? { enabled: false } : message.motion);
+     Game mode zeroes the pace whatever the config says. Guarded by the
+     effective block: the same Config reply that arrives after every
+     output.layout would otherwise rewrite every root custom property. */
+  const effectiveMotion = gameMode ? { enabled: false } : message.motion;
+  const motionSignature = configSignatureOf(effectiveMotion);
+  if (motionSignature !== lastMotionSignature) {
+    lastMotionSignature = motionSignature;
+    applyMotion(effectiveMotion);
+  }
   /* Whether a new window joins the tabbed container it was opened from.
      Absent leaves the shell's own axis rule. */
   applyGroup(message.group);
-  applyWorkspaceRules(message.workspaces);
-  applyBorder(message.border);
+  const workspaceRulesSignature = configSignatureOf(message.workspaces);
+  if (workspaceRulesSignature !== lastWorkspaceRulesSignature) {
+    lastWorkspaceRulesSignature = workspaceRulesSignature;
+    applyWorkspaceRules(message.workspaces);
+  }
+  const borderSignature = configSignatureOf(message.border);
+  if (borderSignature !== lastBorderSignature) {
+    lastBorderSignature = borderSignature;
+    applyBorder(message.border);
+  }
   /* Whether the floating bar is glass or flat, before the mode that decides
      whether there is a floating bar to apply it to. Absent is glass, which
      is what a config file that says nothing has always got. */
@@ -1358,38 +1405,70 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   applyBarMode(message.bar);
   /* Widget, wallpaper and notification extensions share the same generation-
      guarded manifest loader. Widgets also render built-ins immediately while
-     any custom scripts are still in flight. */
-  runExtensionConfig(
-    EXTENSION_SPECS.widget,
+     any custom scripts are still in flight. Each pipeline is skipped when its
+     manifest and selection are unchanged: an in-flight async load from the
+     previous Config keeps its generation and still runs its callback. */
+  const widgetExtensionsSignature = configSignatureOf([
     message.widget_extensions,
-    (ok, afterLoad) => {
-      applyBarConfig(message.bar_widgets, message.bar_items,
-        { force: afterLoad === true });
-    },
-    'bar widgets',
-    { applyNow: true },
-  );
+    message.bar_widgets,
+    message.bar_items,
+  ]);
+  if (widgetExtensionsSignature !== lastWidgetExtensionsSignature) {
+    lastWidgetExtensionsSignature = widgetExtensionsSignature;
+    runExtensionConfig(
+      EXTENSION_SPECS.widget,
+      message.widget_extensions,
+      (ok, afterLoad) => {
+        applyBarConfig(message.bar_widgets, message.bar_items,
+          { force: afterLoad === true });
+      },
+      'bar widgets',
+      { applyNow: true },
+    );
+  }
   /* The OLED drive-budget guard mode, read before the extension is applied
      so the first sample already honours it. */
   applyWallpaperOledGuard(message.wallpaper_oled_guard);
-  runExtensionConfig(
-    EXTENSION_SPECS.wallpaper,
+  const wallpaperExtensionsSignature = configSignatureOf([
     message.wallpaper_extensions,
-    () => refreshWallpaperExtensions(message),
-    'wallpaper',
-  );
-  runExtensionConfig(
-    EXTENSION_SPECS.notification,
+    message.wallpaper_extension,
+    message.wallpaper_options,
+    message.output_wallpapers,
+    message.wallpaper_oled_guard,
+  ]);
+  if (wallpaperExtensionsSignature !== lastWallpaperExtensionsSignature) {
+    lastWallpaperExtensionsSignature = wallpaperExtensionsSignature;
+    runExtensionConfig(
+      EXTENSION_SPECS.wallpaper,
+      message.wallpaper_extensions,
+      () => refreshWallpaperExtensions(message),
+      'wallpaper',
+    );
+  }
+  const notificationExtensionsSignature = configSignatureOf([
     message.notification_extensions,
-    () => applyNotificationExtension(message.notification_extension),
-    'notification',
-  );
+    message.notification_extension,
+  ]);
+  if (notificationExtensionsSignature !== lastNotificationExtensionsSignature) {
+    lastNotificationExtensionsSignature = notificationExtensionsSignature;
+    runExtensionConfig(
+      EXTENSION_SPECS.notification,
+      message.notification_extensions,
+      () => applyNotificationExtension(message.notification_extension),
+      'notification',
+    );
+  }
   /* How the clock is written, and with it the calendar under it: the
      locale, the twelve-or-twenty-four-hour choice and an optional format
      string. Absent is not en-US and not any other tag written down here —
      it is the locale the engine is running under, which is what the
-     session already said with LANG. */
-  applyClock(message.clock);
+     session already said with LANG. Guarded so a duplicate Config does not
+     clear the formatter cache or rebuild an open calendar. */
+  const clockSignature = configSignatureOf(message.clock);
+  if (clockSignature !== lastClockSignature) {
+    lastClockSignature = clockSignature;
+    applyClock(message.clock);
+  }
   /* Whether notification popups have been silenced by hand, as
      `notifications.dnd` — the config file's, the runtime setter's, and what
      `config.save` writes down. Read here rather than kept only in the session,
@@ -1399,32 +1478,49 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
      changing it does to a keyboard already on screen. */
   applyOskMode(message.osk);
-  /* Absent means on: a config file that says nothing should get the
-     explanation, and only someone who has read it once turns it off. */
-  document.documentElement.classList.toggle('no-logo',
-    message.logo === false);
-  document.documentElement.classList.toggle('no-tutorial',
-    message.tutorial === false);
+  const documentFlagsSignature = configSignatureOf([
+    message.logo,
+    message.tutorial,
+    message.background_terminal,
+  ]);
+  if (documentFlagsSignature !== lastDocumentFlagsSignature) {
+    lastDocumentFlagsSignature = documentFlagsSignature;
+    /* Absent means on: a config file that says nothing should get the
+       explanation, and only someone who has read it once turns it off. */
+    document.documentElement.classList.toggle('no-logo',
+      message.logo === false);
+    document.documentElement.classList.toggle('no-tutorial',
+      message.tutorial === false);
+    /* Something is being drawn behind the page — a terminal, as the
+       wallpaper — so the gradient in `body` has to go, or it is painted over
+       the thing it is meant to reveal. Absent means nothing is back there,
+       which is every desktop that has not asked for one. */
+    document.documentElement.classList.toggle('behind',
+      message.background_terminal === true);
+  }
   /* The keymap as the compositor will really act on it, for the tutorial
      on an empty desktop. Absent from an older compositor, which leaves the
-     two lines the markup ships with rather than emptying the box. */
+     two lines the markup ships with rather than emptying the box. A duplicate
+     Config skips the filter and serialise entirely; a non-duplicate whose
+     binds did not move skips them too. `renderKeybinds` still runs so a new
+     output's tutorial is filled even when the keymap is unchanged. */
   if (Array.isArray(message.binds)) {
-    const next = message.binds.filter(
-      (bind) => bind && typeof bind.chord === 'string'
-        && typeof bind.action === 'string');
-    const signature = JSON.stringify(next);
-    if (signature !== keybindsSignature) {
-      keybinds = next;
-      keybindsSignature = signature;
+    if (!configDuplicate) {
+      const rawSignature = configSignatureOf(message.binds);
+      if (rawSignature !== keybindsRawSignature) {
+        keybindsRawSignature = rawSignature;
+        const next = message.binds.filter(
+          (bind) => bind && typeof bind.chord === 'string'
+            && typeof bind.action === 'string');
+        const signature = JSON.stringify(next);
+        if (signature !== keybindsSignature) {
+          keybinds = next;
+          keybindsSignature = signature;
+        }
+      }
     }
     renderKeybinds();
   }
-  /* Something is being drawn behind the page — a terminal, as the
-     wallpaper — so the gradient in `body` has to go, or it is painted over
-     the thing it is meant to reveal. Absent means nothing is back there,
-     which is every desktop that has not asked for one. */
-  document.documentElement.classList.toggle('behind',
-    message.background_terminal === true);
   applyWallpaperConfig(message);
   /* Absent means on, matching the compositor's own default: only an
      explicit false keeps focus on the monitor it is on. */
@@ -1447,13 +1543,15 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
    * border's width, whether a lone window is drawn square — and the compositor
    * is told about all of it through `view.layout`, which is only sent when a
    * measurement differs from the last one that was sent. */
-  runExtensionConfig(
-    EXTENSION_SPECS.layout,
-    message.layout_extensions,
-    () => finishLayoutConfig(message, skipConfigReply),
-    'config',
-    { applyNow: initialConfigReady },
-  );
+  if (!skipConfigReply) {
+    runExtensionConfig(
+      EXTENSION_SPECS.layout,
+      message.layout_extensions,
+      () => finishLayoutConfig(message, skipConfigReply),
+      'config',
+      { applyNow: initialConfigReady },
+    );
+  }
 }
 
 /* Every inbound message, dispatched on its own type.
