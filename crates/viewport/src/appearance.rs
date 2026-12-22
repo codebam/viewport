@@ -222,8 +222,10 @@ impl Appearance {
         let scheme = settings.color_scheme;
         *crate::dbus_util::lock_unpoisoned(&self.settings) = settings;
 
+        let sessions = screencast.sessions();
         let portal = Portal {
             settings: self.settings.clone(),
+            sessions: sessions.clone(),
         };
         // One connection for both interfaces, because they share a bus name.
         //
@@ -239,7 +241,6 @@ impl Appearance {
         // running alongside knows more about the session than this does.
         // Before it is handed over: the watcher needs the same sessions the
         // object on the bus is keeping.
-        let sessions = screencast.sessions();
         let closer = screencast.closer();
 
         // The fourth interface, built here rather than passed in, because
@@ -467,15 +468,43 @@ fn switch_scheme(
 /// The object on the bus.
 struct Portal {
     settings: Arc<Mutex<Settings>>,
+    /// The shared frontend registry, so the Settings methods can insist the
+    /// caller is the portal frontend like every other `impl.portal` method.
+    sessions: crate::screencast::portal::Sessions,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
 impl Portal {
-    fn read_all(&self, _namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedVariant>> {
-        read_all(&crate::dbus_util::lock_unpoisoned(&self.settings))
+    /// Every setting, both namespaces.
+    ///
+    /// Only the portal frontend may call this. The session bus is reachable
+    /// by every process in the session, and the values carry what the
+    /// desktop is drawing; every other implementation interface already
+    /// refuses a call from anyone else.
+    fn read_all(
+        &self,
+        _namespaces: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<HashMap<String, HashMap<String, OwnedVariant>>> {
+        if !crate::screencast::portal::called_by_frontend(&self.sessions, "settings", &header) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "not the portal frontend".into(),
+            ));
+        }
+        Ok(read_all(&crate::dbus_util::lock_unpoisoned(&self.settings)))
     }
 
-    fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
+    fn read(
+        &self,
+        namespace: &str,
+        key: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<OwnedVariant> {
+        if !crate::screencast::portal::called_by_frontend(&self.sessions, "settings", &header) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "not the portal frontend".into(),
+            ));
+        }
         lookup(
             &crate::dbus_util::lock_unpoisoned(&self.settings),
             namespace,
@@ -859,5 +888,74 @@ mod tests {
         // Pressing the same switch again is still a no-op on that path.
         appearance.set_dark(false);
         assert!(!appearance.is_dark());
+    }
+
+    /// A header for a call to this interface, from `sender` if one is named.
+    /// Mirrors `screenshot.rs`'s helper so the tests say who is calling
+    /// without a bus.
+    fn header(sender: Option<&str>) -> zbus::message::Header<'static> {
+        let mut builder = zbus::Message::method_call("/org/freedesktop/portal/desktop", "ReadAll");
+        if let Some(sender) = sender {
+            builder = builder.sender(sender);
+        }
+        let message = builder.build(&()).expect("a message to hang a header off");
+        Box::leak(Box::new(message)).header()
+    }
+
+    fn portal(frontend: Option<&str>) -> Portal {
+        let sessions: crate::screencast::portal::Sessions = Default::default();
+        if let Some(frontend) = frontend {
+            sessions
+                .lock()
+                .expect("the frontend table is not poisoned")
+                .frontend_is(frontend);
+        }
+        Portal {
+            settings: Arc::new(Mutex::new(dark())),
+            sessions,
+        }
+    }
+
+    /// Only the portal frontend may call the Settings implementation. The
+    /// session bus is reachable by every process in the session, and every
+    /// other `impl.portal` interface already refuses a non-frontend caller;
+    /// without the check any peer could read the desktop's settings straight
+    /// from the backend. Mirrors `screenshot.rs`'s refusal test.
+    #[test]
+    fn settings_calls_are_refused_unless_they_come_from_the_frontend() {
+        for frontend in [Some(":1.42"), None] {
+            for sender in [Some(":1.9"), None] {
+                if frontend == sender {
+                    continue;
+                }
+                let portal = portal(frontend);
+                assert!(
+                    matches!(
+                        portal.read_all(Vec::new(), header(sender)),
+                        Err(zbus::fdo::Error::AccessDenied(_))
+                    ),
+                    "ReadAll from {sender:?} with the frontend at {frontend:?} must be refused"
+                );
+                assert!(
+                    matches!(
+                        portal.read(APPEARANCE, "color-scheme", header(sender)),
+                        Err(zbus::fdo::Error::AccessDenied(_))
+                    ),
+                    "Read from {sender:?} with the frontend at {frontend:?} must be refused"
+                );
+            }
+        }
+
+        // The frontend itself is served both ways.
+        let portal = portal(Some(":1.42"));
+        let all = portal
+            .read_all(Vec::new(), header(Some(":1.42")))
+            .expect("the frontend's ReadAll");
+        assert!(all.contains_key(APPEARANCE));
+        assert!(all.contains_key(GNOME));
+        let scheme = portal
+            .read(APPEARANCE, "color-scheme", header(Some(":1.42")))
+            .expect("the frontend's Read");
+        assert_eq!(u32::try_from(&scheme).unwrap(), PREFER_DARK);
     }
 }

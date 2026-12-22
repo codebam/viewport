@@ -42,6 +42,8 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
+use crate::state::trusted_native;
+
 pub use viewport_ipc::request::Workspace;
 
 pub(crate) const VERSION: u32 = 1;
@@ -424,6 +426,15 @@ where
         let outputs = state.workspace_outputs();
         state.workspace_state().greet::<D>(dh, &outputs, manager);
     }
+
+    /// Workspaces are the desktop's own: a sandboxed client has no business
+    /// listing or requesting changes to them. Every other capability global
+    /// applies the same policy, and without it `ext_workspace_manager_v1` was
+    /// advertised to a security-context client, which could then activate,
+    /// remove or create workspaces through the shell.
+    fn can_view(&self, client: &Client) -> bool {
+        trusted_native(client)
+    }
 }
 
 impl<D> Dispatch2<ExtWorkspaceManagerV1, D> for ManagerData
@@ -433,12 +444,19 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         manager: &ExtWorkspaceManagerV1,
         request: ext_workspace_manager_v1::Request,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        // `can_view` only keeps a sandboxed client from binding the global:
+        // a client already bound before it was tagged (or a request on a
+        // handle it somehow holds) is refused here too.
+        if !trusted_native(client) {
+            tracing::debug!("workspace: ignoring a manager request from a sandboxed client");
+            return;
+        }
         match request {
             ext_workspace_manager_v1::Request::Commit => {
                 for ask in state.workspace_state().take(manager) {
@@ -470,12 +488,16 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         group: &ExtWorkspaceGroupHandleV1,
         request: ext_workspace_group_handle_v1::Request,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        if !trusted_native(client) {
+            tracing::debug!("workspace: ignoring a group request from a sandboxed client");
+            return;
+        }
         match request {
             ext_workspace_group_handle_v1::Request::CreateWorkspace { workspace } => {
                 let Some(manager) = state.workspace_state().manager_of_group(group) else {
@@ -502,12 +524,16 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         handle: &ExtWorkspaceHandleV1,
         request: ext_workspace_handle_v1::Request,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        if !trusted_native(client) {
+            tracing::debug!("workspace: ignoring a handle request from a sandboxed client");
+            return;
+        }
         let Some(manager) = state.workspace_state().manager_of_handle(handle) else {
             return;
         };
@@ -531,5 +557,82 @@ where
             _ => return,
         };
         state.workspace_state().push(&manager, ask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::Display;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    /// A wayland client as `trusted_native` sees it: a native one has no
+    /// `security_context`, a sandboxed one carries the tag a security-context
+    /// listener put on it.
+    fn client(sandboxed: bool) -> Client {
+        let display = Display::<crate::ViewportState>::new().expect("display");
+        let mut dh = display.handle();
+        let (server, _peer) = UnixStream::pair().expect("socket pair");
+        let data: Arc<dyn ClientData> = Arc::new(crate::state::ClientState::default());
+        let creator = dh.insert_client(server, data).expect("creator client");
+        if !sandboxed {
+            return creator;
+        }
+        let (server, _peer) = UnixStream::pair().expect("socket pair");
+        let data: Arc<dyn ClientData> = Arc::new(crate::state::ClientState {
+            security_context: Some(smithay::wayland::security_context::SecurityContext {
+                sandbox_engine: Some("flatpak".to_owned()),
+                app_id: Some("org.example.sandboxed".to_owned()),
+                instance_id: None,
+                creator_client_id: creator.id(),
+            }),
+            ..Default::default()
+        });
+        dh.insert_client(server, data).expect("sandboxed client")
+    }
+
+    /// `ext_workspace_manager_v1` is a desktop capability: a native client
+    /// (including the shell) sees it, and a security-context client must not
+    /// be advertised it at all. Without `can_view` the global defaulted to
+    /// visible to everyone, letting a sandboxed application activate, remove
+    /// or create workspaces through the shell.
+    #[test]
+    fn workspace_global_is_hidden_from_sandboxed_clients() {
+        let native = client(false);
+        let sandboxed = client(true);
+        let data = ManagerData;
+        assert!(
+            <ManagerData as GlobalDispatch2<ExtWorkspaceManagerV1, crate::ViewportState>>::can_view(
+                &data, &native
+            ),
+            "a native client must be able to bind ext_workspace_manager_v1"
+        );
+        assert!(
+            !<ManagerData as GlobalDispatch2<ExtWorkspaceManagerV1, crate::ViewportState>>::can_view(
+                &data, &sandboxed
+            ),
+            "a sandboxed client must not be advertised ext_workspace_manager_v1"
+        );
+    }
+
+    /// A client that already holds a manager or handle is refused every
+    /// request too, rather than only being kept off the registry. The three
+    /// request entry points (manager, group handle, workspace handle) each
+    /// have to answer the same trust question `can_view` does.
+    #[test]
+    fn sandboxed_workspace_requests_are_ignored() {
+        let source = include_str!("workspace.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            source.contains("fn can_view(&self, client: &Client) -> bool {"),
+            "GlobalDispatch2 must override can_view"
+        );
+        assert_eq!(
+            source.matches("if !trusted_native(client) {").count(),
+            3,
+            "the manager, group handle and workspace handle dispatchers must each guard requests"
+        );
     }
 }

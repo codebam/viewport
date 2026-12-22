@@ -30,8 +30,9 @@ sandboxed application uses the desktop portal so capture has an explicit source
 choice and consent.
 
 `VIEWPORT_UNSAFE_NO_CONSENT=1` restores the headless no-UI ScreenCast fallback
-for isolated tests. It disables the portal's consent guarantee and must not be
-set in a desktop session.
+for isolated tests, in debug builds only. It disables the portal's consent
+guarantee, must not be set in a desktop session, and a release build refuses it
+and logs the refusal (as `VIEWPORT_IPC_TRUST_EXE` does).
 
 A headless run also plays no notification sounds. `--headless` is for tests
 and CI, and on a desktop with a live PipeWire it would otherwise connect to

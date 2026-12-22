@@ -51,6 +51,35 @@ const RESPONSE_FAILED: u32 = 2;
 /// puts on one picker's request.
 const MAX_BARRIERS_PER_REQUEST: usize = 64;
 
+/// How many portal sessions may exist at once.
+///
+/// One table is shared by every portal interface — screen shares, remote
+/// desktops and input captures — and this ceiling matches
+/// `crate::screencast::portal::MAX_SESSIONS` (and `REMEMBERED_LIMIT`). A
+/// frontend that never closes a session leaves its row and its bus object
+/// behind for the session's lifetime; a fresh handle past the ceiling is
+/// refused, while replacing a handle already in the table does not grow it
+/// and still fits.
+const MAX_SESSIONS: usize = 32;
+
+/// Insert one row in the shared portal session table if it has room.
+///
+/// Mirrors `Frontend::insert_session` in `crate::screencast::portal` (private
+/// to that module): a fresh handle past [`MAX_SESSIONS`] is refused and
+/// leaves the table unchanged, while replacing an existing handle does not
+/// grow the table. `Some(displaced)` is the row the insert replaced, exactly
+/// as `HashMap::insert` returns it.
+fn insert_portal_session(
+    frontend: &mut crate::screencast::portal::Frontend,
+    path: OwnedObjectPath,
+    session: crate::screencast::portal::Session,
+) -> Option<Option<crate::screencast::portal::Session>> {
+    if !frontend.sessions.contains_key(&path) && frontend.sessions.len() >= MAX_SESSIONS {
+        return None;
+    }
+    Some(frontend.sessions.insert(path, session))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Zone {
     pub width: u32,
@@ -238,23 +267,46 @@ impl InputCapture {
         app_id: &str,
         server: &zbus::ObjectServer,
         owner: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let generation = {
             let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
             state.next_generation = state.next_generation.wrapping_add(1).max(1);
             state.next_generation
         };
-        let displaced = crate::dbus_util::lock_unpoisoned(&self.sessions)
-            .sessions
-            .insert(
+        // The shared portal table has a ceiling, the same one ScreenCast and
+        // RemoteDesktop are held to: a fresh handle past it is refused before
+        // either table is touched, while replacing an existing handle fits.
+        let displaced = {
+            let mut sessions = crate::dbus_util::lock_unpoisoned(&self.sessions);
+            match insert_portal_session(
+                &mut sessions,
                 path.clone(),
                 crate::screencast::portal::Session::new_input_capture(app_id, owner, generation),
-            );
+            ) {
+                Some(displaced) => displaced,
+                None => {
+                    tracing::warn!(
+                        "input capture: refusing session {path} — {} sessions already exist, \
+                         which is the ceiling",
+                        sessions.sessions.len()
+                    );
+                    return Err("too many portal sessions".to_owned());
+                }
+            }
+        };
+        let mut revoked = None;
         if let Some(displaced) = displaced {
+            if displaced.input_capture {
+                revoked = Some(displaced.input_capture_generation);
+            }
             crate::screencast::portal::release_session(&displaced, &path, &self.sender);
-            let _ = server.remove::<SessionObject, _>(&path).await;
+            if let Err(error) = server.remove::<SessionObject, _>(&path).await {
+                tracing::warn!(
+                    "input capture: could not take a replaced session off the bus: {error}"
+                );
+            }
         }
-        crate::dbus_util::lock_unpoisoned(&self.shared.0)
+        let displaced_state = crate::dbus_util::lock_unpoisoned(&self.shared.0)
             .sessions
             .insert(
                 path.clone(),
@@ -268,6 +320,20 @@ impl InputCapture {
                     barriers: Vec::new(),
                 },
             );
+        if let Some(displaced) = displaced_state {
+            // The state row is overwritten rather than forgotten: an earlier
+            // session at the same path may still have a live EI connection,
+            // and the compositor only disables/deactivates one whose
+            // generation matches. `release_session` already sent this for
+            // the portal row, so only send the extra revocation when the
+            // overwritten state row's generation is a different one.
+            if revoked != Some(displaced.generation) {
+                let _ = self.sender.send(Message::RevokeInputCapture {
+                    session: path.clone(),
+                    generation: displaced.generation,
+                });
+            }
+        }
         if let Err(error) = server
             .at(
                 &path,
@@ -279,13 +345,63 @@ impl InputCapture {
             )
             .await
         {
-            self.shared.remove(&path, generation);
-            crate::dbus_util::lock_unpoisoned(&self.sessions)
-                .sessions
-                .remove(&path);
+            self.forget_rows(&path, generation);
             return Err(error.to_string());
         }
-        Ok(())
+        Ok(generation)
+    }
+
+    /// Drop the rows belonging to one session generation from both tables.
+    ///
+    /// Returns whether either table held a row for this generation, so the
+    /// caller knows whether the bus object it published is still its own to
+    /// remove. The generation check is what keeps a late cleanup from
+    /// deleting a newer session created at the same path in the meantime.
+    fn forget_rows(&self, path: &OwnedObjectPath, generation: u64) -> bool {
+        let state_removed = {
+            let mut state = crate::dbus_util::lock_unpoisoned(&self.shared.0);
+            if state
+                .sessions
+                .get(path)
+                .is_some_and(|session| session.generation == generation)
+            {
+                state.sessions.remove(path);
+                true
+            } else {
+                false
+            }
+        };
+        let portal_removed = {
+            let mut sessions = crate::dbus_util::lock_unpoisoned(&self.sessions);
+            let matches = sessions.sessions.get(path).is_some_and(|session| {
+                session.input_capture && session.input_capture_generation == generation
+            });
+            if matches {
+                sessions.sessions.remove(path);
+            }
+            matches
+        };
+        state_removed || portal_removed
+    }
+
+    /// Take a session that never started back off both tables and the bus.
+    ///
+    /// `CreateSession` creates the row and answers with `Start` in one call;
+    /// a refused or cancelled answer must not leave the row and its
+    /// `SessionObject` behind for the rest of the session.
+    async fn forget_created(
+        &self,
+        path: &OwnedObjectPath,
+        generation: u64,
+        server: &zbus::ObjectServer,
+    ) {
+        if self.forget_rows(path, generation) {
+            if let Err(error) = server.remove::<SessionObject, _>(path).await {
+                tracing::warn!(
+                    "input capture: could not take a failed session off the bus: {error}"
+                );
+            }
+        }
     }
 
     async fn consent(&self, app_id: &str, capabilities: u32) -> Result<u32, String> {
@@ -425,7 +541,7 @@ impl InputCapture {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         let path = OwnedObjectPath::from(session_handle);
-        if self
+        let generation = match self
             .create(
                 path.clone(),
                 app_id,
@@ -433,11 +549,18 @@ impl InputCapture {
                 header.sender().map(ToString::to_string),
             )
             .await
-            .is_err()
         {
-            return (RESPONSE_FAILED, HashMap::new());
+            Ok(generation) => generation,
+            Err(_) => return (RESPONSE_FAILED, HashMap::new()),
+        };
+        let (response, results) = self.start_session(&path, app_id, capabilities).await;
+        if response != RESPONSE_SUCCESS {
+            // One call created the session and started it: a refusal or a
+            // cancelled consent has no session left for the frontend to
+            // close, so take the row and its bus object back off.
+            self.forget_created(&path, generation, server).await;
         }
-        self.start_session(&path, app_id, capabilities).await
+        (response, results)
     }
 
     async fn create_session2(
@@ -2421,6 +2544,153 @@ mod tests {
         assert!(shared.0.lock().unwrap().sessions.contains_key(&path));
         shared.remove(&path, 7);
         assert!(!shared.0.lock().unwrap().sessions.contains_key(&path));
+    }
+
+    fn session_path(n: usize) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!(
+            "/org/freedesktop/portal/desktop/session/1_1/input{n}"
+        ))
+        .expect("a session path")
+    }
+
+    /// InputCapture shares the portal session table with ScreenCast and
+    /// RemoteDesktop, so its CreateSession/CreateSession2 must be held to the
+    /// same total ceiling: a fresh handle past MAX_SESSIONS is refused and
+    /// leaves the table unchanged, while replacing an existing handle still
+    /// fits at the ceiling and freeing a slot admits the next one. Mirrors
+    /// `screencast/portal.rs`'s `the_session_table_has_a_ceiling`.
+    #[test]
+    fn the_input_capture_session_table_has_a_ceiling() {
+        let mut frontend = crate::screencast::portal::Frontend::default();
+        for n in 0..MAX_SESSIONS {
+            // Mix in rows not created by InputCapture: the cap is over the
+            // whole table, not just one interface's entries.
+            let session = if n % 3 == 1 {
+                crate::screencast::portal::Session::new_input_capture("app", None, n as u64 + 1)
+            } else {
+                crate::screencast::portal::Session::default()
+            };
+            insert_portal_session(&mut frontend, session_path(n), session)
+                .expect("a row below the ceiling");
+        }
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
+        assert!(
+            insert_portal_session(
+                &mut frontend,
+                session_path(MAX_SESSIONS),
+                crate::screencast::portal::Session::new_input_capture("app", None, 99),
+            )
+            .is_none(),
+            "a fresh input-capture handle past the ceiling is refused"
+        );
+        assert_eq!(
+            frontend.sessions.len(),
+            MAX_SESSIONS,
+            "and the refusal leaves the table unchanged"
+        );
+
+        // Replacing an existing handle does not grow the table, so it fits at
+        // the ceiling: the displaced row is returned for release.
+        let existing = session_path(0);
+        let replaced = insert_portal_session(
+            &mut frontend,
+            existing.clone(),
+            crate::screencast::portal::Session::new_input_capture("other", None, 100),
+        )
+        .expect("a replacement fits at the ceiling");
+        assert!(replaced.is_some());
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
+
+        // Close (or any removal) frees a slot for the next new handle.
+        frontend.sessions.remove(&existing);
+        let displaced = insert_portal_session(
+            &mut frontend,
+            session_path(MAX_SESSIONS),
+            crate::screencast::portal::Session::new_input_capture("app", None, 101),
+        )
+        .expect("a slot freed by a closed session is reusable");
+        assert!(displaced.is_none());
+        assert_eq!(frontend.sessions.len(), MAX_SESSIONS);
+    }
+
+    /// A failed or cancelled combined CreateSession must remove the rows it
+    /// created, and only those: a cleanup carrying an old generation must not
+    /// delete a newer session that reused the path meanwhile.
+    #[test]
+    fn a_failed_start_cleans_up_only_its_own_rows() {
+        let (sender, _channel) = smithay::reexports::calloop::channel::channel();
+        let sessions: crate::screencast::portal::Sessions = Default::default();
+        let shared = Shared::default();
+        let capture = InputCapture::new(sender, sessions.clone(), shared.clone());
+        let path = session_path(0);
+        let input = |generation: u64| Session {
+            generation,
+            app_id: "org.example.App".into(),
+            started: false,
+            capabilities: 0,
+            enabled: false,
+            eis: false,
+            barriers: Vec::new(),
+        };
+        shared
+            .0
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(path.clone(), input(5));
+        sessions.lock().unwrap().sessions.insert(
+            path.clone(),
+            crate::screencast::portal::Session::new_input_capture("org.example.App", None, 5),
+        );
+
+        assert!(
+            !capture.forget_rows(&path, 4),
+            "a cleanup with a stale generation removes nothing"
+        );
+        assert!(shared.0.lock().unwrap().sessions.contains_key(&path));
+        assert!(sessions.lock().unwrap().sessions.contains_key(&path));
+
+        assert!(
+            capture.forget_rows(&path, 5),
+            "the failed session's generation is removed from both tables"
+        );
+        assert!(shared.0.lock().unwrap().sessions.is_empty());
+        assert!(sessions.lock().unwrap().sessions.is_empty());
+
+        // A row created meanwhile at the same path is not the failed
+        // session's to remove.
+        shared
+            .0
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(path.clone(), input(6));
+        sessions.lock().unwrap().sessions.insert(
+            path.clone(),
+            crate::screencast::portal::Session::new_input_capture("org.example.App", None, 6),
+        );
+        assert!(!capture.forget_rows(&path, 5));
+        assert!(shared.0.lock().unwrap().sessions.contains_key(&path));
+        assert!(sessions.lock().unwrap().sessions.contains_key(&path));
+    }
+
+    /// The two source-level obligations the helper tests cannot observe
+    /// without a live zbus ObjectServer: `create` goes through the capped
+    /// insert, and the combined CreateSession cleans a failed/cancelled start
+    /// back off instead of leaving rows behind.
+    #[test]
+    fn input_capture_create_uses_the_capped_table_and_cleans_up_failed_starts() {
+        let source = include_str!("input_capture.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            source.contains("match insert_portal_session("),
+            "InputCapture::create must insert through the capped helper"
+        );
+        assert!(
+            source.contains("if response != RESPONSE_SUCCESS {")
+                && source.contains("self.forget_created(&path, generation, server).await;"),
+            "a failed or cancelled CreateSession must take its session row back off"
+        );
     }
 
     #[test]

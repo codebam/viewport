@@ -131,7 +131,9 @@ export XDG_RUNTIME_DIR="$workdir/runtime"
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 # This suite tests restore-token scoping, not consent UI. Headless has no page
 # that can draw the chooser, so opt into the otherwise-forbidden fallback for
-# these isolated compositor processes only.
+# these isolated compositor processes only. It is a debug-build-only escape
+# hatch (docs/debugging.md); a release build refuses it and this suite skips
+# (77) below rather than fail.
 export VIEWPORT_UNSAFE_NO_CONSENT=1
 
 # PipeWire, which is what a screen share is carried on: the portal's answer is
@@ -234,7 +236,17 @@ shared_name() {
 # ---------------------------------------------------------------------------
 start_viewport "$workdir/first.log"
 "$frontend" --save "$workdir/token.bin" >"$workdir/share.out" 2>&1
-check "the first share started" 0 $?
+first_status=$?
+# A release build refuses VIEWPORT_UNSAFE_NO_CONSENT (debug-build-only), so
+# the headless no-UI share cannot start. Skip (77) with the build named rather
+# than report the documented refusal as a compositor bug.
+if [ "$first_status" -ne 0 ] &&
+	grep -q "VIEWPORT_UNSAFE_NO_CONSENT=1: refused" "$workdir/first.log"; then
+	echo "SKIP: this compositor is a release build, which refuses VIEWPORT_UNSAFE_NO_CONSENT." >&2
+	echo "      This headless suite needs the debug-build no-consent fallback; run it against a debug build." >&2
+	exit 77
+fi
+check "the first share started" 0 "$first_status"
 check "it answered with a persist mode" 2 "$(field "$workdir/share.out" persist_mode)"
 check "it answered with restore data" yes "$(field "$workdir/share.out" got_restore_data)"
 check "it shared a monitor" 1 "$(field "$workdir/share.out" source_type)"

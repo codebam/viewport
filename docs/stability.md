@@ -120,10 +120,10 @@ tolerance that an unknown flag is logged and ignored. The documented
 `VIEWPORT_ALLOW_REMOTE_SHELL`, `VIEWPORT_SOCKET`, and the rest named in
 `docs/configuration.md` — are covered. The diagnostic and test variables
 (`VIEWPORT_DUMP_*`, `VIEWPORT_FRAME_LOG`, `VIEWPORT_POINTER_DEBUG`,
-`VIEWPORT_COMMIT_TIMING`, `VIEWPORT_IPC_TRUST_EXE` — debug builds only, and
-release builds refuse it and log the refusal — `VIEWPORT_UNSAFE_NO_CONSENT`,
-and friends) are explicitly not: they exist to be changed when debugging
-needs them to change.
+`VIEWPORT_COMMIT_TIMING`, `VIEWPORT_IPC_TRUST_EXE` and
+`VIEWPORT_UNSAFE_NO_CONSENT` — debug builds only, and release builds refuse
+them and log the refusal — and friends) are explicitly not: they exist to be
+changed when debugging needs them to change.
 
 ### The NixOS module
 
