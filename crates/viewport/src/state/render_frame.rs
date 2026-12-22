@@ -4,46 +4,6 @@
 
 use super::*;
 
-thread_local! {
-    static EMPTY_POPUP_ALPHAS: std::sync::Arc<std::collections::HashMap<ObjectId, f32>> =
-        std::sync::Arc::new(std::collections::HashMap::new());
-    static CACHED_POPUP_ALPHAS: std::cell::RefCell<
-        std::sync::Arc<std::collections::HashMap<ObjectId, f32>>,
-    > = std::cell::RefCell::new(std::sync::Arc::new(std::collections::HashMap::new()));
-}
-
-/// Share `FadeSnapshot::popups` as one `Arc` across all output/capture frames
-/// built from the same presented snapshot without editing `fade.rs`.
-fn shared_popup_alphas(
-    popups: &std::collections::HashMap<ObjectId, f32>,
-) -> std::sync::Arc<std::collections::HashMap<ObjectId, f32>> {
-    if popups.is_empty() {
-        let empty = EMPTY_POPUP_ALPHAS.with(std::sync::Arc::clone);
-        CACHED_POPUP_ALPHAS.with(|cache| {
-            let mut cached = cache.borrow_mut();
-            if !cached.is_empty() {
-                *cached = std::sync::Arc::clone(&empty);
-            }
-        });
-        return empty;
-    }
-    CACHED_POPUP_ALPHAS.with(|cache| {
-        let mut cached = cache.borrow_mut();
-        if cached.len() == popups.len()
-            && popups.iter().all(|(id, alpha)| {
-                cached
-                    .get(id)
-                    .is_some_and(|c| c.to_bits() == alpha.to_bits())
-            })
-        {
-            return std::sync::Arc::clone(&cached);
-        }
-        let next = std::sync::Arc::new(popups.clone());
-        *cached = std::sync::Arc::clone(&next);
-        next
-    })
-}
-
 struct X11CaptureRedactionId(smithay::backend::renderer::element::Id);
 
 /// The cached answer to whether an override-redirect X11 popup is related to
@@ -519,7 +479,10 @@ impl ViewportState {
             }
         }
 
-        self.fade_snapshot = crate::fade::FadeSnapshot { dim, popups };
+        self.fade_snapshot = crate::fade::FadeSnapshot {
+            dim,
+            popups: std::sync::Arc::new(popups),
+        };
 
         if dim_in_flight
             || popups_in_flight
@@ -1138,7 +1101,7 @@ impl ViewportState {
         // fadePopups: the alphas sampled once for this presented round by
         // `advance_fades` — see `fade_snapshot`. A popup not listed is fully
         // drawn, which is also the answer before the first presented round.
-        let popup_alphas = shared_popup_alphas(&self.fade_snapshot.popups);
+        let popup_alphas = std::sync::Arc::clone(&self.fade_snapshot.popups);
 
         crate::render::Frame {
             layers_above,
@@ -1691,36 +1654,6 @@ mod frame_tests {
     }
 
     #[test]
-    fn shared_popup_alphas_shares_arc_and_resets_when_empty() {
-        use smithay::reexports::wayland_server::backend::ObjectId;
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
-        let empty_a = shared_popup_alphas(&HashMap::new());
-        let empty_b = shared_popup_alphas(&HashMap::new());
-        assert!(empty_a.is_empty());
-        assert!(Arc::ptr_eq(&empty_a, &empty_b));
-
-        let mut popups = HashMap::new();
-        popups.insert(ObjectId::null(), 0.5_f32);
-        let first = shared_popup_alphas(&popups);
-        let second = shared_popup_alphas(&popups);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.get(&ObjectId::null()), Some(&0.5_f32));
-
-        // Changing a value mints a new Arc instead of mutating the previous one.
-        popups.insert(ObjectId::null(), 0.75_f32);
-        let third = shared_popup_alphas(&popups);
-        assert!(!Arc::ptr_eq(&first, &third));
-        assert_eq!(third.get(&ObjectId::null()), Some(&0.75_f32));
-
-        // Returning to empty yields the shared empty Arc and drops the cached map.
-        let empty_c = shared_popup_alphas(&HashMap::new());
-        assert!(Arc::ptr_eq(&empty_a, &empty_c));
-        assert_eq!(Arc::strong_count(&third), 1);
-    }
-
-    #[test]
     fn advance_fades_merges_popup_loop_and_frame_for_skips_drawn_vec() {
         let source = include_str!("render_frame.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
@@ -1746,7 +1679,7 @@ mod frame_tests {
             "frame_for must populate shell/pages without an intermediate drawn Vec"
         );
         assert!(
-            frame_for.contains("shared_popup_alphas(&self.fade_snapshot.popups)"),
+            frame_for.contains("std::sync::Arc::clone(&self.fade_snapshot.popups)"),
             "frame_for must share popup_alphas as an Arc"
         );
     }
