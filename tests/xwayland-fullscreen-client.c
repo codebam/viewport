@@ -8,10 +8,20 @@
 //   xwayland-fullscreen-client prop  mapped windowed, then the property is
 //                                    written directly after three seconds —
 //                                    the shape Wine uses, and the game's
+//   xwayland-fullscreen-client maximize-prop
+//                                    mapped windowed, then
+//                                    _NET_WM_STATE_MAXIMIZED_VERT/HORZ
+//                                    written directly after three seconds,
+//                                    and cleared after five
+//   xwayland-fullscreen-client maximize-client
+//                                    mapped windowed, then maximize
+//                                    ClientMessage ADD after three seconds,
+//                                    and TOGGLE after five
 //   xwayland-fullscreen-client plain no request at all (control)
 //
-// Prints `mapped 0xID` once up and painted, and `wrote property` when the prop
-// mode's write has gone out; after that it serves events until killed.
+// Prints `mapped 0xID` once up and painted, and one line per request it makes
+// (`wrote property`, `cleared property`, `sent maximize add`,
+// `sent maximize toggle`); after that it serves events until killed.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -28,6 +38,26 @@ static double now_seconds(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+// The EWMH _NET_WM_STATE ClientMessage: action is 0 remove, 1 add, 2 toggle.
+static void send_net_wm_state(Display *d, Window root, Window win,
+		Atom net_state, long action, Atom first, Atom second)
+{
+	XEvent e;
+	memset(&e, 0, sizeof(e));
+	e.xclient.type = ClientMessage;
+	e.xclient.window = win;
+	e.xclient.message_type = net_state;
+	e.xclient.format = 32;
+	e.xclient.data.l[0] = action;
+	e.xclient.data.l[1] = (long)first;
+	e.xclient.data.l[2] = (long)second;
+	e.xclient.data.l[3] = 1; // normal application
+	e.xclient.data.l[4] = 0;
+	XSendEvent(d, root, False,
+		SubstructureRedirectMask | SubstructureNotifyMask, &e);
+	XFlush(d);
 }
 
 int main(int argc, char **argv) {
@@ -56,6 +86,8 @@ int main(int argc, char **argv) {
 
 	Atom net_state = XInternAtom(d, "_NET_WM_STATE", False);
 	Atom fullscreen = XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", False);
+	Atom maximize_vert = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+	Atom maximize_horz = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
 
 	if (strcmp(mode, "pre") == 0) {
 		// The state is on the window before it is mapped, which is what
@@ -67,7 +99,7 @@ int main(int argc, char **argv) {
 	XMapWindow(d, win);
 	XFlush(d);
 
-	int asked = 0;
+	int stage = 0;
 	int painted = 0;
 	double mapped_at = 0;
 	for (;;) {
@@ -85,40 +117,70 @@ int main(int argc, char **argv) {
 				painted = 1;
 				mapped_at = now_seconds();
 
-				if (strcmp(mode, "post") == 0 && !asked) {
-					asked = 1;
+				if (strcmp(mode, "post") == 0 && stage == 0) {
+					stage = 1;
 					// A runtime request, the way a client asks
 					// a manager directly.
-					XEvent e;
-					memset(&e, 0, sizeof(e));
-					e.xclient.type = ClientMessage;
-					e.xclient.window = win;
-					e.xclient.message_type = net_state;
-					e.xclient.format = 32;
-					e.xclient.data.l[0] = 1; // _NET_WM_STATE_ADD
-					e.xclient.data.l[1] = (long)fullscreen;
-					e.xclient.data.l[2] = 0;
-					e.xclient.data.l[3] = 1; // normal application
-					e.xclient.data.l[4] = 0;
-					XSendEvent(d, root, False,
-						SubstructureRedirectMask
-						| SubstructureNotifyMask, &e);
-					XFlush(d);
+					send_net_wm_state(d, root, win, net_state, 1,
+						fullscreen, 0);
 				}
 			}
 		}
-		if (strcmp(mode, "prop") == 0 && painted && !asked
+		if (painted && stage == 0
 			&& now_seconds() - mapped_at >= 3.0) {
-			asked = 1;
-			// The shape Wine actually uses: the new state is
-			// written straight into the property, well after the
-			// window mapped — no ClientMessage follows, and
-			// nothing else announces the change.
-			XChangeProperty(d, win, net_state, XA_ATOM, 32,
-				PropModeReplace, (unsigned char *)&fullscreen, 1);
-			XFlush(d);
-			printf("wrote property\n");
-			fflush(stdout);
+			if (strcmp(mode, "prop") == 0) {
+				// The shape Wine actually uses: the new state is
+				// written straight into the property, well after the
+				// window mapped — no ClientMessage follows, and
+				// nothing else announces the change.
+				XChangeProperty(d, win, net_state, XA_ATOM, 32,
+					PropModeReplace,
+					(unsigned char *)&fullscreen, 1);
+				XFlush(d);
+				printf("wrote property\n");
+				fflush(stdout);
+				stage = 1;
+			} else if (strcmp(mode, "maximize-prop") == 0) {
+				// The same direct write for the two halves of
+				// _NET_WM_STATE_MAXIMIZED; the client sets both
+				// itself and nothing else announces the change.
+				Atom atoms[2] = { maximize_vert, maximize_horz };
+				XChangeProperty(d, win, net_state, XA_ATOM, 32,
+					PropModeReplace,
+					(unsigned char *)atoms, 2);
+				XFlush(d);
+				printf("wrote property\n");
+				fflush(stdout);
+				stage = 1;
+			} else if (strcmp(mode, "maximize-client") == 0) {
+				// The EWMH request shape: ADD both maximize axes.
+				send_net_wm_state(d, root, win, net_state, 1,
+					maximize_vert, maximize_horz);
+				printf("sent maximize add\n");
+				fflush(stdout);
+				stage = 1;
+			}
+		} else if (painted && stage == 1
+			&& now_seconds() - mapped_at >= 5.0) {
+			if (strcmp(mode, "maximize-prop") == 0) {
+				// Removing the state is a property write with no
+				// maximized atoms left in it.
+				Atom atoms[2] = { maximize_vert, maximize_horz };
+				XChangeProperty(d, win, net_state, XA_ATOM, 32,
+					PropModeReplace,
+					(unsigned char *)atoms, 0);
+				XFlush(d);
+				printf("cleared property\n");
+				fflush(stdout);
+				stage = 2;
+			} else if (strcmp(mode, "maximize-client") == 0) {
+				// EWMH action 2 (TOGGLE) takes maximized back off.
+				send_net_wm_state(d, root, win, net_state, 2,
+					maximize_vert, maximize_horz);
+				printf("sent maximize toggle\n");
+				fflush(stdout);
+				stage = 2;
+			}
 		}
 		usleep(50000);
 	}

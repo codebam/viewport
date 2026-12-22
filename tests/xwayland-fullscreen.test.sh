@@ -16,6 +16,12 @@
 # phase additionally requires the state to have been published as `fullscreen=0`
 # first, so a window that simply mapped fullscreen cannot pass it.
 #
+# The `maximize-prop` and `maximize-client` phases do the same for
+# `_NET_WM_STATE_MAXIMIZED_VERT`/`_HORZ`, both halves of the state the WM
+# reads: the property write and the EWMH `ClientMessage` ADD, then a clear
+# (property rewrite without the atoms) or TOGGLE back off, requiring
+# `maximized=1` to be published before `maximized=0` returns.
+#
 #   tests/xwayland-fullscreen.test.sh build/viewport path/to/foreign-toplevel-client
 set -uo pipefail
 
@@ -107,12 +113,55 @@ export XDG_RUNTIME_DIR="$workdir/runtime"
 
 status=0
 
+# Helpers reading the watcher's output. Each line is
+#   state activated=0 maximized=0 minimized=0 fullscreen=1
+# and a field is one `name=value` token.
+field_seen() {
+	grep -qF -- "$2" "$1"
+}
+
+# field_before FILE EARLIER LATER — EARLIER appears on a line before LATER.
+field_before() {
+	awk -v earlier="$2" -v later="$3" '
+		index($0, earlier) > 0 && !a { a = NR }
+		index($0, later) > 0 && !b { b = NR }
+		END { exit !(a && b && a < b) }
+	' "$1"
+}
+
+# field_after FILE EARLIER LATER — LATER appears on a line after EARLIER.
+field_after() {
+	awk -v earlier="$2" -v later="$3" '
+		index($0, earlier) > 0 && !a { a = NR }
+		a && index($0, later) > 0 { ok = 1 }
+		END { exit !(a && ok) }
+	' "$1"
+}
+
+# case_met FILE EXPECT PRIOR AFTER — the watcher has published EXPECT, with
+# PRIOR (when given) before it and AFTER (when given) after it.
+case_met() {
+	local file=$1 expect=$2 prior=$3 after=$4
+	field_seen "$file" "$expect" || return 1
+	if [ -n "$prior" ]; then
+		field_before "$file" "$prior" "$expect" || return 1
+	fi
+	if [ -n "$after" ]; then
+		field_after "$file" "$expect" "$after" || return 1
+	fi
+	return 0
+}
+
 # One phase: a compositor of its own, the watcher started before anything
-# maps, and the X client in $1's shape. The watcher must report
-# `fullscreen=1` after the client's request; everything is torn down before
-# the next phase starts its own.
+# maps, and the X client in $1's shape. The watcher must publish $2 after the
+# request, having published $3 first (the state the window started in) and
+# $4 afterwards (the remove/toggle step) when those are given. Everything is
+# torn down before the next phase starts its own.
 run_case() {
 	local mode=$1
+	local expect=$2
+	local prior=${3:-}
+	local after=${4:-}
 	local log=$workdir/viewport-$mode.log
 	local watch=$workdir/watch-$mode.log
 	local clog=$workdir/client-$mode.log
@@ -147,13 +196,13 @@ run_case() {
 		sleep 0.1
 	done
 
-	# The prop client writes three seconds after it paints; twelve is
-	# generous on a loaded machine, and a compositor that never answers
-	# fills the window and fails.
-	local saw=0
-	for _ in $(seq 1 120); do
-		if grep -q 'fullscreen=1' "$watch" 2>/dev/null; then
-			saw=1
+	# The prop shapes write three seconds after mapping and clear after five;
+	# fifteen is generous on a loaded machine, and a compositor that never
+	# answers fills the deadline and fails.
+	local met=0
+	for _ in $(seq 1 150); do
+		if case_met "$watch" "$expect" "$prior" "$after"; then
+			met=1
 			break
 		fi
 		kill -0 "$viewport_pid" 2>/dev/null || break
@@ -161,18 +210,22 @@ run_case() {
 	done
 
 	local ok=0
-	if [ "$saw" != 1 ]; then
-		echo "FAIL [$mode]: fullscreen was never published" >&2
+	if [ "$met" != 1 ]; then
+		if ! field_seen "$watch" "$expect"; then
+			echo "FAIL [$mode]: $expect was never published" >&2
+		elif [ -n "$prior" ] && ! field_before "$watch" "$prior" "$expect"; then
+			echo "FAIL [$mode]: $expect arrived without a $prior state before it" >&2
+		elif [ -n "$after" ] && ! field_after "$watch" "$expect" "$after"; then
+			echo "FAIL [$mode]: $after was never published after $expect" >&2
+		else
+			echo "FAIL [$mode]: the expected transition was not published" >&2
+		fi
 		echo "--- watcher ---" >&2
 		cat "$watch" >&2
 		echo "--- client ---" >&2
 		cat "$clog" >&2
 		echo "--- compositor (last 30) ---" >&2
 		tail -30 "$log" >&2
-	elif [ "$mode" = prop ] \
-		&& ! awk '/fullscreen=0/{z=NR} /fullscreen=1/{o=NR} END{exit !(z && o && z < o)}' "$watch"; then
-		echo "FAIL [$mode]: fullscreen=1 arrived without a fullscreen=0 state before it" >&2
-		cat "$watch" >&2
 	else
 		echo "ok   [$mode]: the request was answered and published"
 		sed 's/^/     /' "$watch"
@@ -187,7 +240,9 @@ run_case() {
 	[ "$ok" = 1 ]
 }
 
-run_case prop || status=1
-run_case post || status=1
+run_case prop fullscreen=1 fullscreen=0 || status=1
+run_case post fullscreen=1 || status=1
+run_case maximize-prop maximized=1 maximized=0 maximized=0 || status=1
+run_case maximize-client maximized=1 maximized=0 maximized=0 || status=1
 
 exit "$status"
