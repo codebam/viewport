@@ -228,7 +228,7 @@ can reach it. It compiles when somebody cd's into it and asks:
 ```
 nix develop            # the workstation shell; it carries Servo's recipe
 cd crates/viewport-shell-servo
-cargo build --release  # once. hours.
+cargo build --release --locked  # once. hours.
 ```
 
 and the resulting binary goes beside `viewport` in `bin/`, or is named with
@@ -237,6 +237,23 @@ and the resulting binary goes beside `viewport` in `bin/`, or is named with
 There is no `nix build .#servo` for the same reason: a package would put that
 build inside every evaluation that touched it. `servoshell` below is the same
 engine with none of this.
+
+**Compile policy (F7).** The exclusion is deliberate, not an oversight: CI and
+the pre-commit hook never compile this crate, because any compile builds the
+pinned `servo` source (hours and a large target tree) and the crate cannot be
+type-checked without it. CI still checks the manifest and lockfile through
+`cargo deny` in `excluded-crates`, and a policy test keeps the crate out of the
+workspace. Any change to this crate, or to the `viewport-ipc` /
+`viewport-shell-bridge` APIs it calls, must pass this manual compile-check
+before merge:
+
+```
+nix develop --command bash -euo pipefail -c 'cd crates/viewport-shell-servo && cargo check --locked --all-targets'
+```
+
+`cargo test --locked` from the same directory runs the crate's unit tests after
+that first build. See `crates/viewport-shell-servo/AGENTS.md` for the same
+policy beside the crate.
 
 **The bridge is built out of the web platform**, because Servo has no
 `window.webkit.messageHandlers`. Outbound is a `fetch` at

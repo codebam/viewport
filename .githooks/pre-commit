@@ -27,7 +27,8 @@
 #   * The `excluded-crates` job. The CEF and Servo crates sit outside the
 #     workspace with locks of their own, so no `cargo` step here sees them;
 #     the CEF build compiles libcef_dll against 1.3 GB of engine and the
-#     Servo half is not built anywhere at all.
+#     Servo half is never built automatically — it is compile-checked by hand
+#     with the command in docs/shell-backends.md when its source changes.
 #   * The AddressSanitizer job, which builds its own instrumented toolchain.
 #
 # Enable it once per clone:
