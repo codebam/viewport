@@ -869,12 +869,10 @@ impl ViewportState {
         // and a card that comes back while an fd still pins its old minor
         // comes back on a *different* node. Carrying the old global over would
         // leave a headset client opening a minor that no longer exists. The
-        // old one goes with the old device a few lines below — its `Drop`
-        // ends the leases and finishes the lease-device *objects* its clients
-        // hold, but the global itself stays advertised until the card's slot
-        // is replaced by the one built below: a fresh bind against the stale
-        // global reaches `drm_lease_state` in `handlers/drm_lease.rs`, which
-        // answers `None` so Smithay releases/finishes the stale object.
+        // old one goes with the old device a few lines below: its `Drop`
+        // withdraws the stale `wp_drm_lease_device_v1` global and releases the
+        // lease-device objects its clients held, so replacing the slot leaves
+        // one global for the card rather than accumulating them.
         let lease_state = crate::udev::lease_state_for(&self.display_handle, &card);
         let Some(udev) = self.udev.as_mut() else {
             return false;
@@ -1098,16 +1096,17 @@ impl ViewportState {
                     }
                 }
             }
-            // The lease global goes with the card in the sense that nothing
+            // The lease global stays with the card in the sense that nothing
             // new can be leased from it: the node the kernel unregistered is
             // not one a client should be handed. The state is kept rather
-            // than dropped, because dropping it does not withdraw the global
-            // — `DrmLeaseState::drop` never calls `remove_global` — and a
-            // request already in flight for that global has to be answered.
-            // `drm_lease_state` in `handlers/mod.rs` finds this state by node
-            // and refuses the lease for want of connectors; a replacement is
+            // than dropped, because a request already in flight for that
+            // global has to be answered — `drm_lease_state` in
+            // `handlers/drm_lease.rs` finds this state by node and
+            // `lease_request` refuses an offline card — and the lease-device
+            // objects clients still hold stay owned by it. A replacement is
             // made when the card comes back, on whichever node it comes back
-            // as. See `install_device`.
+            // as, and dropping the old state then removes its global. See
+            // `install_device`.
         }
         // The card is expected straight back after a bus reset, so the first
         // retry is soon. If it never comes the backoff takes over.
