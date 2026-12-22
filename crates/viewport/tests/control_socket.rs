@@ -1828,6 +1828,340 @@ fn an_over_max_file_gap_never_reaches_the_shell() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A cursor block in the config file must obey the same guards as the runtime
+/// `config.cursor` message: size 1..=1024 and finite non-negative
+/// threshold/shrink. A refused field keeps what the compositor had (absent on
+/// a first load), warns, and never reaches the `config` event or
+/// `config.save`.
+#[test]
+fn a_file_cursor_block_keeps_the_socket_guards() {
+    let dir = std::env::temp_dir().join("viewport-config-cursor-guards");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"cursor":{"size":4294967295,"follow_mouse_threshold":-1,"follow_mouse_shrink":-2}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-cursor-guards")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    assert!(
+        config["cursor"]["size"].is_null(),
+        "cursor.size above 1024 reached the shell: {config}"
+    );
+    assert!(
+        config["cursor"]["follow_mouse_threshold"].is_null(),
+        "negative cursor.follow_mouse_threshold reached the shell: {config}"
+    );
+    assert!(
+        config["cursor"]["follow_mouse_shrink"].is_null(),
+        "negative cursor.follow_mouse_shrink reached the shell: {config}"
+    );
+    for needle in [
+        "config.cursor.size",
+        "config.cursor.follow_mouse_threshold",
+        "config.cursor.follow_mouse_shrink",
+    ] {
+        assert!(
+            compositor.saw(needle, Duration::from_secs(5)),
+            "no warning named {needle}:\n{}",
+            compositor.log()
+        );
+    }
+
+    // A runtime touch makes `config.save` write the block; the overlay must
+    // carry only values the socket would accept.
+    client.send(r#"{"type":"config.cursor","hide_after_ms":1500}"#);
+    let config = client.wait_for("config");
+    assert_eq!(config["cursor"]["hide_after_ms"], 1500);
+    assert!(config["cursor"]["size"].is_null(), "{config}");
+    let overlay = dir.join("viewport/settings.json");
+    save_and_wait_for_overlay(&mut client, &overlay);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read the overlay"))
+            .expect("the overlay is JSON");
+    assert!(
+        written["cursor"]["size"].is_null()
+            && written["cursor"]["follow_mouse_threshold"].is_null()
+            && written["cursor"]["follow_mouse_shrink"].is_null(),
+        "socket-refused cursor values were persisted: {written}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Non-positive keyboard repeat settings in the file are substituted with the
+/// defaults (25/s after 200ms) by `keyboard_settings`; the `config` event and
+/// `config.save` must carry those effective values, never the raw zero or
+/// negative the socket refuses.
+#[test]
+fn a_file_keyboard_repeat_is_announced_as_its_effective_value() {
+    let dir = std::env::temp_dir().join("viewport-config-keyboard-effective");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"keyboard":{"layout":"us","repeat_rate":0,"repeat_delay":-5}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-keyboard-effective")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    assert_eq!(config["keyboard"]["layout"], "us");
+    assert_eq!(
+        config["keyboard"]["repeat_rate"], 25,
+        "the effective repeat rate was not announced: {config}"
+    );
+    assert_eq!(
+        config["keyboard"]["repeat_delay"], 200,
+        "the effective repeat delay was not announced: {config}"
+    );
+    for needle in [
+        "keyboard.repeat_rate 0 is not positive",
+        "keyboard.repeat_delay -5 is not positive",
+    ] {
+        assert!(
+            compositor.saw(needle, Duration::from_secs(5)),
+            "no warning named {needle:?}:\n{}",
+            compositor.log()
+        );
+    }
+
+    // The effective values follow a runtime keymap change into the overlay.
+    client.send(r#"{"type":"config.keyboard","layout":"de"}"#);
+    let config = client.wait_for("config");
+    assert_eq!(config["keyboard"]["layout"], "de");
+    assert_eq!(config["keyboard"]["repeat_rate"], 25, "{config}");
+    assert_eq!(config["keyboard"]["repeat_delay"], 200, "{config}");
+    let overlay = dir.join("viewport/settings.json");
+    save_and_wait_for_overlay(&mut client, &overlay);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read the overlay"))
+            .expect("the overlay is JSON");
+    assert_eq!(written["keyboard"]["repeat_rate"], 25, "{written}");
+    assert_eq!(written["keyboard"]["repeat_delay"], 200, "{written}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file's `input` block must refuse the same out-of-range and unknown
+/// enum values the runtime `config.input` message refuses, per field, keeping
+/// the prior value for a bad one rather than advertising or saving it.
+#[test]
+fn a_file_input_block_keeps_the_socket_guards() {
+    let dir = std::env::temp_dir().join("viewport-config-input-guards");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"input":{"*":{"tap":true,"accel_speed":5.0,"accel_profile":"bogus","click_method":"bogus","scroll_method":"bogus","scroll_factor":0.0}}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-input-guards")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    let entry = &config["input"]["*"];
+    assert_eq!(
+        entry["tap"], true,
+        "valid input field must survive: {config}"
+    );
+    for field in [
+        "accel_speed",
+        "accel_profile",
+        "click_method",
+        "scroll_method",
+        "scroll_factor",
+    ] {
+        assert!(
+            entry[field].is_null(),
+            "refused config.input.{field} reached the shell: {config}"
+        );
+        assert!(
+            compositor.saw(&format!("config.input.*.{field}"), Duration::from_secs(5)),
+            "no warning named config.input.*.{field}:\n{}",
+            compositor.log()
+        );
+    }
+
+    // A runtime touch persists the entry; the invalid fields must be absent.
+    client.send(r#"{"type":"config.input","device":"*","natural_scroll":true}"#);
+    let config = client.wait_for("config");
+    assert_eq!(config["input"]["*"]["natural_scroll"], true);
+    assert!(config["input"]["*"]["accel_speed"].is_null(), "{config}");
+    let overlay = dir.join("viewport/settings.json");
+    save_and_wait_for_overlay(&mut client, &overlay);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read the overlay"))
+            .expect("the overlay is JSON");
+    let saved = &written["input"]["*"];
+    assert_eq!(saved["tap"], true, "{written}");
+    for field in [
+        "accel_speed",
+        "accel_profile",
+        "click_method",
+        "scroll_method",
+        "scroll_factor",
+    ] {
+        assert!(
+            saved[field].is_null(),
+            "socket-refused input.{field} was persisted: {written}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Negative idle deadlines and a `dim_floor` outside 0..=1 are refused by the
+/// runtime `config.idle` message; the file path must keep the prior value per
+/// field, warn, and never advertise or save the refused value.
+#[test]
+fn a_file_idle_block_keeps_the_socket_guards() {
+    let dir = std::env::temp_dir().join("viewport-config-idle-guards");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"idle":{"lock_after":-5,"blank_after":-6,"lock_delay":-7,"dim_after":-8,"dim_floor":2.5,"lock_command":"swaylock"}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-idle-guards")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    assert_eq!(config["idle"]["lock_command"], "swaylock", "{config}");
+    for field in [
+        "lock_after",
+        "blank_after",
+        "lock_delay",
+        "dim_after",
+        "dim_floor",
+    ] {
+        assert!(
+            config["idle"][field].is_null(),
+            "refused config.idle.{field} reached the shell: {config}"
+        );
+        assert!(
+            compositor.saw(&format!("config.idle.{field}"), Duration::from_secs(5)),
+            "no warning named config.idle.{field}:\n{}",
+            compositor.log()
+        );
+    }
+
+    client.send(r#"{"type":"config.idle","blank_after":300}"#);
+    let config = client.wait_for("config");
+    assert_eq!(config["idle"]["blank_after"], 300, "{config}");
+    assert_eq!(config["idle"]["lock_command"], "swaylock", "{config}");
+    assert!(config["idle"]["lock_after"].is_null(), "{config}");
+    let overlay = dir.join("viewport/settings.json");
+    save_and_wait_for_overlay(&mut client, &overlay);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read the overlay"))
+            .expect("the overlay is JSON");
+    assert_eq!(written["idle"]["blank_after"], 300, "{written}");
+    for field in ["lock_after", "lock_delay", "dim_after", "dim_floor"] {
+        assert!(
+            written["idle"][field].is_null(),
+            "socket-refused idle.{field} was persisted: {written}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The runtime `config.notifications` message caps `history` at 10_000; a
+/// file asking for more must be clamped to the effective value rather than
+/// advertising or saving the raw ask.
+#[test]
+fn a_file_notification_history_keeps_the_socket_cap() {
+    let dir = std::env::temp_dir().join("viewport-config-notification-cap");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(
+        dir.join("viewport/config.json"),
+        r#"{"notifications":{"history":18446744073709551615}}"#,
+    )
+    .expect("write");
+
+    let compositor = Compositor::builder("config-notification-cap")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    assert_eq!(
+        config["notifications"]["history"], 10_000,
+        "file history was not clamped to the socket cap: {config}"
+    );
+    assert!(
+        compositor.saw("config.notifications.history", Duration::from_secs(5)),
+        "no warning named config.notifications.history:\n{}",
+        compositor.log()
+    );
+
+    client.send(r#"{"type":"config.notifications","dnd":true}"#);
+    let config = client.wait_for("config");
+    assert_eq!(config["notifications"]["dnd"], true, "{config}");
+    assert_eq!(config["notifications"]["history"], 10_000, "{config}");
+    let overlay = dir.join("viewport/settings.json");
+    save_and_wait_for_overlay(&mut client, &overlay);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&overlay).expect("read the overlay"))
+            .expect("the overlay is JSON");
+    assert_eq!(
+        written["notifications"]["history"], 10_000,
+        "the raw history was persisted: {written}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `input.key` with the logo keycode under `bar: "auto"` emits `modifiers`
+/// both on press and release: the synthetic path calls `sync_logo_held`, so
+/// the coverage row's old "not tested (synthetic-path limit)" was stale.
+#[test]
+fn a_synthetic_logo_key_emits_modifiers_under_auto_bar() {
+    let dir = std::env::temp_dir().join("viewport-config-modifiers-auto");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewport")).expect("mkdir");
+    std::fs::write(dir.join("viewport/config.json"), r#"{"bar":"auto"}"#).expect("write");
+
+    let compositor = Compositor::builder("modifiers-auto")
+        .env("XDG_CONFIG_HOME", &dir)
+        .start();
+    let mut client = compositor.connect();
+    let config = client.config();
+    assert_eq!(config["bar"], "auto", "{config}");
+    let mut watcher = compositor.connect();
+
+    // 125 is KEY_LEFTMETA on the default xkb map.
+    client.send(r#"{"type":"input.key","keycode":125,"pressed":true}"#);
+    let event = watcher.expect("modifiers");
+    assert_eq!(
+        event["logo"], true,
+        "press did not announce logo held: {event}"
+    );
+
+    client.send(r#"{"type":"input.key","keycode":125,"pressed":false}"#);
+    let event = watcher.expect("modifiers");
+    assert_eq!(
+        event["logo"], false,
+        "release did not announce logo up: {event}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every wire name has a row in the coverage audit, both ways.
 ///
 /// `docs/ipc-coverage.md` is the audit this suite's neighbours cite, and the

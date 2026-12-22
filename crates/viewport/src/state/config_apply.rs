@@ -57,9 +57,12 @@ fn hide_after_reload_ms(file_ms: Option<i64>) -> Option<i64> {
 /// The `(theme, size, hyprcursor)` triple a reload applies to the cursor.
 ///
 /// `theme`/`size` keep the live values when the file omits them, exactly as
-/// before. `enable_hyprcursor` follows the same patch rule instead of falling
-/// back to the file's startup default (`true`): a session that switched the
-/// format off and then reloaded a file without the key was rebuilding the
+/// before. A size the socket would refuse (`0` or above `1024`) is refused
+/// here too and keeps the live size rather than rebuilding the theme at a
+/// value the runtime would reject — the same range the carried `config.cursor`
+/// block enforces. `enable_hyprcursor` follows the same patch rule instead of
+/// falling back to the file's startup default (`true`): a session that switched
+/// the format off and then reloaded a file without the key was rebuilding the
 /// whole cursor theme on every reload, because `true` no longer matched the
 /// live `false` and `apply_cursor_theme` rightly saw a moved triple.
 fn cursor_reload_target(
@@ -74,7 +77,9 @@ fn cursor_reload_target(
         file_theme
             .map(str::to_owned)
             .unwrap_or_else(|| live_theme.to_owned()),
-        file_size.unwrap_or(live_size),
+        file_size
+            .filter(|&v| (1..=1024).contains(&v))
+            .unwrap_or(live_size),
         file_hyprcursor.unwrap_or(live_hyprcursor),
     )
 }
@@ -520,6 +525,33 @@ impl ViewportState {
                 );
                 cursor.hide_after_ms = prior.hide_after_ms;
             }
+            // The socket refuses these three, so a file naming one keeps the
+            // value the compositor had rather than advertising a value the
+            // runtime refuses and `config.save` would write down.
+            if let Some(v) = cursor.size.filter(|&v| !(1..=1024).contains(&v)) {
+                tracing::warn!(
+                    "config.cursor.size {v} is outside 1..=1024; keeping the current value"
+                );
+                cursor.size = prior.size;
+            }
+            if let Some(v) = cursor
+                .follow_mouse_threshold
+                .filter(|&v| !(v.is_finite() && v >= 0.0))
+            {
+                tracing::warn!(
+                    "config.cursor.follow_mouse_threshold {v} is not a finite non-negative number; keeping the current value"
+                );
+                cursor.follow_mouse_threshold = prior.follow_mouse_threshold;
+            }
+            if let Some(v) = cursor
+                .follow_mouse_shrink
+                .filter(|&v| !(v.is_finite() && v >= 0.0))
+            {
+                tracing::warn!(
+                    "config.cursor.follow_mouse_shrink {v} is not a finite non-negative number; keeping the current value"
+                );
+                cursor.follow_mouse_shrink = prior.follow_mouse_shrink;
+            }
             // There is no warp behaviour above 2, so a file that names one
             // keeps what the compositor had rather than inventing a third.
             if let Some(v) = cursor.warp_on_change_workspace.filter(|&v| v > 2) {
@@ -742,6 +774,12 @@ impl ViewportState {
             self.apply_output_config();
         }
         if let Some(input) = file.input {
+            // Validated per field, like the runtime `config.input` message,
+            // but without taking the whole block with it: a bad field keeps
+            // what the compositor had (or stays absent on a first load) and
+            // the rest of the entry still applies. Passing the raw block
+            // through used to advertise and persist values the socket refuses.
+            let input = validated_input_block(input, &self.input_config);
             self.input_config = input;
             self.apply_libinput_config();
             // Carried for the same reason the cursor block is: the panel
@@ -884,17 +922,28 @@ impl ViewportState {
         // that removed the key has to reach the server thread as `None` or
         // the old sound outlives the configuration that asked for it, and a
         // history lowered or set to zero drops entries there and then.
+        if let Some(v) = file.notifications.history {
+            if v > crate::notification::MAX_HISTORY_LIMIT {
+                tracing::warn!(
+                    "config.notifications.history {v} is above {}; clamping",
+                    crate::notification::MAX_HISTORY_LIMIT
+                );
+            }
+        }
         self.apply_notifications_config(
             file.notifications.sound_file.as_deref(),
             file.notifications.sound_name.as_deref(),
             file.notifications.history,
         );
         // Carried for the same reason the cursor block is: the panel shows
-        // what it is, and `config.save` writes it back.
+        // what it is, and `config.save` writes it back. The history is the
+        // effective limit rather than the file's ask: `set_limit` clamps it
+        // to the same ceiling the socket enforces, so a file saying
+        // `usize::MAX` advertises and saves the cap, never the refused value.
         self.config.notifications = Some(viewport_ipc::event::Notifications {
             sound_file: file.notifications.sound_file.clone(),
             sound_name: file.notifications.sound_name.clone(),
-            history: file.notifications.history,
+            history: Some(self.notification_history.limit()),
             dnd: file.notifications.dnd,
         });
 
@@ -940,23 +989,55 @@ impl ViewportState {
         self.launcher_scan.clear_icons();
 
         if file.idle != crate::config::IdleConfig::default() {
+            // Checked the same way the socket message is: a negative deadline
+            // is no deadline and a dim floor outside 0..=1 is no brightness,
+            // so a file naming one keeps what the compositor had (per field,
+            // as the carried gaps and border blocks do) and logs why. The live
+            // settings and the carried block are built from the same accepted
+            // values, so the `config` event and `config.save` can never carry a
+            // value the runtime refused.
+            let prior = self.idle_settings.clone();
+            let mut idle = file.idle.clone();
+            for (name, value, fallback) in [
+                ("lock_after", &mut idle.lock_after, prior.lock_after),
+                ("blank_after", &mut idle.blank_after, prior.blank_after),
+                ("lock_delay", &mut idle.lock_delay, prior.lock_delay),
+                ("dim_after", &mut idle.dim_after, prior.dim_after),
+            ] {
+                if let Some(v) = *value {
+                    if v < 0 {
+                        tracing::warn!(
+                            "config.idle.{name} {v} is negative; keeping the current value"
+                        );
+                        *value = fallback;
+                    }
+                }
+            }
+            if let Some(v) = idle.dim_floor {
+                if !(0.0..=1.0).contains(&v) {
+                    tracing::warn!(
+                        "config.idle.dim_floor {v} is outside 0..=1; keeping the current value"
+                    );
+                    idle.dim_floor = prior.dim_floor;
+                }
+            }
             self.idle_settings = crate::idle::Settings {
-                lock_after: file.idle.lock_after,
-                blank_after: file.idle.blank_after,
-                lock_delay: file.idle.lock_delay,
-                lock_command: file.idle.lock_command.clone(),
-                dim_after: file.idle.dim_after,
-                dim_floor: file.idle.dim_floor,
+                lock_after: idle.lock_after,
+                blank_after: idle.blank_after,
+                lock_delay: idle.lock_delay,
+                lock_command: idle.lock_command.clone(),
+                dim_after: idle.dim_after,
+                dim_floor: idle.dim_floor,
             };
             // Carried for the same reason the cursor block is: the panel
             // shows what it is, and `config.save` writes it back.
             self.config.idle = Some(viewport_ipc::event::Idle {
-                lock_after: file.idle.lock_after,
-                blank_after: file.idle.blank_after,
-                lock_delay: file.idle.lock_delay,
-                lock_command: file.idle.lock_command.clone(),
-                dim_after: file.idle.dim_after,
-                dim_floor: file.idle.dim_floor,
+                lock_after: idle.lock_after,
+                blank_after: idle.blank_after,
+                lock_delay: idle.lock_delay,
+                lock_command: idle.lock_command.clone(),
+                dim_after: idle.dim_after,
+                dim_floor: idle.dim_floor,
             });
         }
 
@@ -1125,8 +1206,11 @@ impl ViewportState {
                 Ok(_) => {
                     // Carried for the same reason the cursor block is: the
                     // panel shows what it is, and `config.save` writes it
-                    // back.
-                    self.config.keyboard = Some(keyboard_event(keyboard));
+                    // back. Read off the applied block rather than the file's
+                    // candidate: a non-positive repeat was substituted with
+                    // the default, so what is announced and saved is the
+                    // effective value the seat is using.
+                    self.config.keyboard = Some(keyboard_event(&self.keyboard_config));
                 }
                 // Naming it matters: an unknown layout otherwise leaves the
                 // built-in one in place and looks like the config was ignored.
@@ -1314,10 +1398,32 @@ impl ViewportState {
         &mut self,
         keyboard: &crate::config::KeyboardConfig,
     ) -> Result<bool, String> {
-        if keyboard == &self.keyboard_config {
+        // What the seat will actually be given: `keyboard_settings` replaces
+        // a non-positive repeat with the defaults, so record, compare and
+        // announce that effective block rather than the raw candidate. A file
+        // saying `repeat_rate: 0` used to run at 25/s while the `config`
+        // event and `config.save` carried zero — a value the socket refuses.
+        let mut keyboard = keyboard.clone();
+        if let Some(delay) = keyboard.repeat_delay {
+            if delay <= 0 {
+                tracing::warn!(
+                    "keyboard.repeat_delay {delay} is not positive; keeping the default 200"
+                );
+                keyboard.repeat_delay = Some(200);
+            }
+        }
+        if let Some(rate) = keyboard.repeat_rate {
+            if rate <= 0 {
+                tracing::warn!(
+                    "keyboard.repeat_rate {rate} is not positive; keeping the default 25"
+                );
+                keyboard.repeat_rate = Some(25);
+            }
+        }
+        if keyboard == self.keyboard_config {
             return Ok(false);
         }
-        let (xkb, delay, rate) = keyboard_settings(keyboard);
+        let (xkb, delay, rate) = keyboard_settings(&keyboard);
         match self.seat.add_keyboard(xkb, delay, rate) {
             Ok(_) => {
                 self.keyboard_config = keyboard.clone();
@@ -1403,12 +1509,16 @@ impl ViewportState {
         self.notifications
             .set_default_sound(crate::sound::Sound::from_config(sound_file, sound_name));
         let limit = history.unwrap_or(crate::notification::DEFAULT_HISTORY);
+        // `History::set_limit` clamps to the socket's ceiling, so the value
+        // read back is the one actually in force: the bus-side claim and the
+        // carried `notifications.history` follow the clamped limit.
+        self.notification_history.set_limit(limit);
+        let limit = self.notification_history.limit();
         // The bus-side claim follows the history: a limit of zero keeps
         // nothing, so `persistence` goes with it rather than outliving the
         // setting that turned retention off.
         self.notifications.set_history_limit(limit);
         let before = self.notification_history.entries().len();
-        self.notification_history.set_limit(limit);
         if self.notification_history.entries().len() != before {
             self.publish_notification_history();
         }
@@ -1758,6 +1868,69 @@ pub(crate) fn input_event_map(
         })
         .collect()
 }
+/// Validate a file's `input` map field by field before it replaces the live
+/// map.
+///
+/// The runtime `config.input` message refuses values outside libinput's
+/// ranges and the known profile/method names; the file path used to copy its
+/// block straight into the live map and the `config` event, advertising (and
+/// persisting) values the socket would refuse. Each bad field here keeps the
+/// value the compositor already had for that device — absent on a first load,
+/// matching the carried gaps/border blocks — and the rest of the entry still
+/// applies.
+fn validated_input_block(
+    incoming: std::collections::HashMap<String, crate::config::InputConfig>,
+    prior: &std::collections::HashMap<String, crate::config::InputConfig>,
+) -> std::collections::HashMap<String, crate::config::InputConfig> {
+    incoming
+        .into_iter()
+        .map(|(device, mut config)| {
+            let previous = prior.get(&device);
+            if let Some(v) = config.accel_speed {
+                if !(v.is_finite() && (-1.0..=1.0).contains(&v)) {
+                    tracing::warn!(
+                        "config.input.{device}.accel_speed {v} is outside -1..=1; keeping the current value"
+                    );
+                    config.accel_speed = previous.and_then(|p| p.accel_speed);
+                }
+            }
+            if let Some(v) = config.accel_profile.as_deref() {
+                if !["adaptive", "flat"].contains(&v) {
+                    tracing::warn!(
+                        "config.input.{device}.accel_profile {v:?} is not adaptive or flat; keeping the current value"
+                    );
+                    config.accel_profile = previous.and_then(|p| p.accel_profile.clone());
+                }
+            }
+            if let Some(v) = config.click_method.as_deref() {
+                if !["button_areas", "clickfinger"].contains(&v) {
+                    tracing::warn!(
+                        "config.input.{device}.click_method {v:?} is not button_areas or clickfinger; keeping the current value"
+                    );
+                    config.click_method = previous.and_then(|p| p.click_method.clone());
+                }
+            }
+            if let Some(v) = config.scroll_method.as_deref() {
+                if !["none", "two_finger", "edge", "on_button_down"].contains(&v) {
+                    tracing::warn!(
+                        "config.input.{device}.scroll_method {v:?} is not none, two_finger, edge or on_button_down; keeping the current value"
+                    );
+                    config.scroll_method = previous.and_then(|p| p.scroll_method.clone());
+                }
+            }
+            if let Some(v) = config.scroll_factor {
+                if !(v.is_finite() && v != 0.0 && (v as f32).is_finite()) {
+                    tracing::warn!(
+                        "config.input.{device}.scroll_factor {v} is not a finite non-zero f32; keeping the current value"
+                    );
+                    config.scroll_factor = previous.and_then(|p| p.scroll_factor);
+                }
+            }
+            (device, config)
+        })
+        .collect()
+}
+
 /// The styles a category may name. An unknown one is dropped with a warning
 /// rather than carried: the shell would otherwise silently fall back and the
 /// config would look like it had been ignored, which it would have been.
@@ -2116,6 +2289,19 @@ mod reload_patch_tests {
         assert_eq!(
             cursor_reload_target(Some("Bibata"), Some(48), Some(true), "Adwaita", 32, false),
             ("Bibata".to_owned(), 48, true)
+        );
+        // A size the socket refuses keeps the live size here as it does in
+        // the carried `config.cursor` block.
+        for bad in [0, 1025, u32::MAX] {
+            assert_eq!(
+                cursor_reload_target(None, Some(bad), None, "Adwaita", 32, false),
+                ("Adwaita".to_owned(), 32, false),
+                "size {bad} must not rebuild the theme at a refused size"
+            );
+        }
+        assert_eq!(
+            cursor_reload_target(None, Some(1024), None, "Adwaita", 32, false),
+            ("Adwaita".to_owned(), 1024, false)
         );
         let (theme, size, hyprcursor) =
             cursor_reload_target(Some("Adwaita"), Some(32), None, "Adwaita", 32, false);

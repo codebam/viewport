@@ -292,10 +292,6 @@ else
 fi
 
 # --- screencast.rect (the older single-rectangle overlay) -------------------
-# `modifiers` has no headless check here: it is only emitted on the physical
-# key path (under `bar: auto`), and the synthetic `input.key` path
-# (`inject_key`) updates the seat's modifiers without sending the event, so
-# there is no socket-driven way to produce one. See docs/ipc-coverage.md.
 if msg -t screencast.rect --x 0 --y 0 --width 120 --height 60 >/dev/null 2>&1; then
 	echo "ok: screencast.rect was accepted"
 else
