@@ -129,6 +129,65 @@ suite 77 "a suite honours an explicit VIEWPORT_STRICT_TESTS=false under CI" \
 	CI=1 VIEWPORT_STRICT_TESTS=false
 suite 1 "a suite fails a missing dependency under CI" CI=1
 
+# The standalone harness scripts share the same policy: a missing prerequisite
+# exits 77 outside strict mode and is a failure (1) under CI. Previously these
+# echoed "skip: ..." and exited 0, which looked like a pass even under strict
+# mode and hid the rollback cases virtual-monitors never ran.
+status_of() {
+	local want=$1 what=$2
+	shift 2
+	local status=0
+	"$@" >"$work/meta.out" 2>&1 || status=$?
+	if [ "$status" -ne "$want" ]; then
+		echo "FAIL: $what — exited $status, wanted $want" >&2
+		sed 's/^/  /' "$work/meta.out" >&2
+		failures=$((failures + 1))
+		return
+	fi
+	echo "ok: $what"
+}
+
+mkdir -p "$work/stub-unshare" "$work/stub-id" "$work/stub-dbus" "$work/nocargo"
+printf '#!/bin/sh\nexit 1\n' >"$work/stub-unshare/unshare"
+printf '#!/bin/sh\necho 424242\n' >"$work/stub-id/id"
+printf '#!/bin/sh\nexit 0\n' >"$work/stub-dbus/dbus-run-session"
+printf '#!/bin/sh\nexit 0\n' >"$work/stub-dbus/gdbus"
+chmod +x "$work/stub-unshare/unshare" "$work/stub-id/id" \
+	"$work/stub-dbus/dbus-run-session" "$work/stub-dbus/gdbus"
+for tool in python3 grep; do
+	if path=$(command -v "$tool"); then
+		ln -s "$path" "$work/nocargo/$tool"
+	fi
+done
+
+status_of 77 "virtual-monitors skips a missing userns capability outside strict mode" \
+	env -u CI -u VIEWPORT_STRICT_TESTS PATH="$work/stub-unshare:$PATH" "$bash_bin" \
+	"$root/tests/virtual-monitors.test.sh"
+status_of 1 "virtual-monitors fails a missing userns capability under CI" \
+	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/stub-unshare:$PATH" "$bash_bin" \
+	"$root/tests/virtual-monitors.test.sh"
+status_of 77 "stall-watch skips a missing runtime dir outside strict mode" \
+	env -u CI -u VIEWPORT_STRICT_TESTS PATH="$work/stub-id:$PATH" "$bash_bin" \
+	"$root/tests/stall-watch.test.sh"
+status_of 1 "stall-watch fails a missing runtime dir under CI" \
+	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/stub-id:$PATH" "$bash_bin" \
+	"$root/tests/stall-watch.test.sh"
+status_of 77 "servo-compile-policy skips a missing cargo outside strict mode" \
+	env -u CI -u VIEWPORT_STRICT_TESTS PATH="$work/nocargo" "$bash_bin" \
+	"$root/tests/servo-compile-policy.test.sh"
+status_of 1 "servo-compile-policy fails a missing cargo under CI" \
+	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/nocargo" "$bash_bin" \
+	"$root/tests/servo-compile-policy.test.sh"
+status_of 1 "virtual-monitors fails an empty PATH under CI" \
+	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/virtual-monitors.test.sh"
+status_of 1 "stall-watch fails an empty PATH under CI" \
+	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/stall-watch.test.sh"
+status_of 1 "servo-compile-policy fails an empty PATH under CI" \
+	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/servo-compile-policy.test.sh"
+status_of 1 "inhibit fails a missing holder under CI" \
+	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/stub-dbus:$PATH" "$bash_bin" \
+	"$root/tests/inhibit.test.sh" "$exe_bin" /nonexistent-holder
+
 if [ "$failures" -ne 0 ]; then
 	echo "FAIL: $failures runner verdict(s) wrong" >&2
 	exit 1

@@ -256,11 +256,17 @@ run appearance "$root/tests/appearance.test.sh" "$VIEWPORT"
 
 # Needs gdbus and a private bus, and skips (77) without either. The holder is a
 # cargo example for the reason the frontend and the tray item are: it speaks
-# D-Bus rather than Wayland. Without it the interface checks still run and the
-# two deadline checks — which need a connection that stays open — are skipped.
+# D-Bus rather than Wayland. Without it only the interface checks could run and
+# the two deadline checks — which need a connection that stays open — would be
+# skipped, so this is gated like the other example-backed suites rather than
+# handed an absent path and left to skip half its contract.
 inhibit_holder="$target_dir/debug/examples/inhibit-holder"
 build_example inhibit inhibit-holder "$inhibit_holder" || true
-run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
+if [ -x "$inhibit_holder" ]; then
+	run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
+else
+	strict_skip inhibit "no inhibit-holder to run it with"
+fi
 
 # Needs wl-copy and wl-paste, and skips (77) without them.
 run clipboard "$root/tests/clipboard.test.sh" "$VIEWPORT"

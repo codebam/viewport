@@ -337,7 +337,14 @@ pub fn apply(state: &mut ViewportState, request: Request) {
     }
 
     match request {
-        Request::ViewLayout(layout) => view::view_layout(state, layout),
+        Request::ViewLayout(layout) => {
+            view::view_layout(state, layout);
+            // A layout can un-hide a window (view_layout sets visible true),
+            // which changes whether its idle inhibitor counts.
+            if !state.idle_inhibitors.is_empty() {
+                state.refresh_idle_inhibit();
+            }
+        }
 
         Request::ViewVisible { id, visible } => {
             let Some(view) = state.views.get_mut(id) else {
@@ -391,6 +398,11 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                 // the window held a capture.
                 let _ = state.refresh_pointer_focus();
             }
+            // Hiding or showing a window changes whether an idle inhibitor on
+            // it holds (docs/protocols.md § Idle).
+            if !state.idle_inhibitors.is_empty() {
+                state.refresh_idle_inhibit();
+            }
         }
 
         Request::ViewFullscreen { id, fullscreen } => {
@@ -403,6 +415,9 @@ pub fn apply(state: &mut ViewportState, request: Request) {
 
         Request::ViewMinimized { id, minimized } => {
             set_view_minimized(state, id, minimized);
+            if !state.idle_inhibitors.is_empty() {
+                state.refresh_idle_inhibit();
+            }
         }
 
         Request::ViewFocus { id } => focus_view(state, id),

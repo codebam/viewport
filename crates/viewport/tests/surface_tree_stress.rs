@@ -22,7 +22,6 @@ mod common;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::Compositor;
@@ -98,12 +97,11 @@ fn still_running(compositor: &mut Compositor) -> bool {
 }
 
 fn connect(compositor: &Compositor) -> (Connection, EventQueue<Probe>, Probe) {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
     let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection");
     let mut queue = connection.new_event_queue();

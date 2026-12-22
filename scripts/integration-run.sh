@@ -92,3 +92,17 @@ strict_skip() {
 		echo "=== $name: skipped, $reason"
 	fi
 }
+
+# A suite's own exit when a prerequisite is missing: under strict mode that is
+# a failure (1), otherwise the automake skip (77) run() above already knows
+# how to read. Shared here so the standalone shell suites that run outside
+# integration.sh's wrapper use the same policy instead of echoing "skip" and
+# exiting 0, which looked like a pass to every caller.
+skip_or_fail() {
+	if strict_tests; then
+		echo "FAIL: $1" >&2
+		exit 1
+	fi
+	echo "SKIP: $1" >&2
+	exit 77
+}

@@ -26,9 +26,17 @@ if [ ! -x "$VIEWPORT" ]; then
 fi
 VIEWPORT=$(realpath "$VIEWPORT")
 
+case "$0" in
+*/*) here=${0%/*} ;;
+*) here=. ;;
+esac
+root=$(cd "$here/.." && pwd)
+. "$root/scripts/integration-run.sh"
+
 WORK=$(mktemp -d)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
+skipped=
 
 cleanup() {
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
@@ -450,7 +458,8 @@ if [ -n "$FOOT_ID" ] && [ -n "$GEN_OK" ]; then
 			msg -t view.close --id "$NEW_VID" >/dev/null 2>&1 || true
 		fi
 	else
-		echo "SKIP: the launched application did not map headless (acceptance only)"
+		skipped="the launched application did not map headless (acceptance only)"
+		echo "SKIP: $skipped"
 	fi
 fi
 
@@ -466,5 +475,15 @@ if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed; the compositor's log:" >&2
 	tail -30 "$LOG" >&2
 	exit 1
+fi
+# foot is a rustDeps package in the dev shell, so a launch that never mapped is
+# a skip only where strict mode is not watching; under VIEWPORT_STRICT_TESTS/CI
+# it is a failure like every other skipped check in the suite.
+if [ -n "$skipped" ]; then
+	if strict_tests; then
+		echo "FAIL: $skipped under VIEWPORT_STRICT_TESTS/CI" >&2
+		exit 1
+	fi
+	exit 77
 fi
 echo "all config-output-ipc checks passed"

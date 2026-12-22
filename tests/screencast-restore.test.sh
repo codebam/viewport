@@ -92,6 +92,7 @@ workdir=$(mktemp -d)
 viewport_pid=
 client_pid=
 pipewire_pid=
+skipped=
 
 # By PID only, and named pids at that. Pattern matching on "viewport" has
 # killed a live session more than once, and this script runs on the same
@@ -382,10 +383,22 @@ if [ -n "$paint_client" ]; then
 	fi
 else
 	echo "skipped: the window cases need the paint client"
+	skipped=yes
 fi
 
 if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed" >&2
 	exit 1
+fi
+# Parity with the other dependency skips: outside strict mode a missing paint
+# client is exit 77 (automake skip), and under VIEWPORT_STRICT_TESTS/CI it is a
+# failure rather than a green run that never reached the window contracts.
+if [ -n "$skipped" ]; then
+	if strict_tests; then
+		echo "FAIL: the window cases need the paint client under VIEWPORT_STRICT_TESTS/CI" >&2
+		exit 1
+	fi
+	echo "SKIP: the window cases need the paint client" >&2
+	exit 77
 fi
 echo "all checks passed"

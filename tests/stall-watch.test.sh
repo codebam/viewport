@@ -15,9 +15,19 @@
 #   tests/stall-watch.test.sh
 set -u
 
-script=$(realpath "$(dirname "$0")/../scripts/stall-watch.py")
-flake=$(dirname "$script")/../flake.nix
+case "$0" in
+*/*) here=${0%/*} ;;
+*) here=. ;;
+esac
+root=$(cd "$here/.." && pwd)
+. "$root/scripts/integration-run.sh"
+
+script=$(realpath "$root/scripts/stall-watch.py")
+flake="$root/flake.nix"
 python=${PYTHON:-python3}
+command -v "$python" >/dev/null 2>&1 ||
+	skip_or_fail "no $python on PATH, so the stall-watch checks cannot run"
+command -v id >/dev/null 2>&1 || skip_or_fail "no id on PATH"
 uid=$(id -u)
 runtime=/run/user/$uid
 work=$(mktemp -d "$HOME/.stall-watch-test.XXXXXX")
@@ -79,8 +89,7 @@ fi
 pass "a control socket outside the runtime directory is refused"
 
 if [ ! -d "$runtime" ]; then
-	echo "skip: $runtime does not exist, so the socket cases cannot run" >&2
-	exit 0
+	skip_or_fail "$runtime does not exist, so the socket cases cannot run"
 fi
 
 # A symlink turns a path that looks like a socket into a path to anywhere.
@@ -203,7 +212,7 @@ if [ "$cap" = 0 ]; then
 		fail "unit mode left no reason in the capture file: $(cat "$state/stalls.txt")"
 	pass "unit mode without the capability writes why, instead of an empty file"
 else
-	echo "skip: this process already holds CAP_SYS_PTRACE"
+	skip_or_fail "this process already holds CAP_SYS_PTRACE, so the no-capability case cannot run"
 fi
 
 echo "all stall-watch refusals hold"
