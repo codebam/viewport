@@ -56,14 +56,10 @@ left these items open:
 - **`W1C-06..07` — theoretical multi-GPU findings.** These were not greenlit
   without a reproduction. The cache and render-pass optimizations do not
   substitute for the real two-card run above.
-- **`W1C-12` — Smithay fork `DrmLeaseState::drop`.** The remaining fork-side
-  drop/global-withdrawal question stays open. The rebase and the new optional
-  lease-handler interface do not answer it.
-- **`F11..F16` — additional integration and harness tests.** These proposed
+- **`F11..F15` — additional integration and harness tests.** These proposed
   new tests remain follow-up work rather than implied existing coverage.
-- **Minor cleanups.** The optional `FadeSnapshot::popups` → `Arc` allocation
-  cleanup in `fade.rs`, and the stale pre-unmap configure handling at
-  `tests/paint-client.c:349-353`, remain open.
+  `F16` (hostile virtual-keyboard keymaps) landed — see the
+  [retired entry](roadmap-history.md#f16--hostile-virtual-keyboard-keymaps--landed).
 
 No other open roadmap items are currently known.
 
