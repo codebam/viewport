@@ -244,6 +244,18 @@ impl CompositorHandler for ViewportState {
                 .insert_if_missing_threadsafe(CommittedBuffer::default);
         });
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            // The committing surface is where a fifo or commit-timing request
+            // can be noticed without walking every surface tree on the desk:
+            // this hook is installed at surface creation, before the
+            // protocols' own hooks and before a commit can block, so a first
+            // commit-timing deadline is seen even when that commit blocks.
+            // A popup commit is noticed here too — the only thing that can
+            // change a popup fade's tree or offsets.
+            state.note_barrier_request(surface);
+            state.note_popup_commit(surface);
+            if state.barrier_activity() {
+                state.arm_barrier_tick();
+            }
             let mut acquire = None;
             // This commit replaces the attached buffer with something no
             // dmabuf fence describes: a fresh SHM buffer, or a null buffer

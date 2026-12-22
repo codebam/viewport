@@ -246,18 +246,18 @@ impl ViewportState {
         // Every page, not only the desktop: a `--url` page on the first monitor
         // is as much a client waiting to be told to draw as the desktop on the
         // second.
-        for surface in live_surfaces(self.shell_client_surfaces()) {
+        for surface in self.live_shell_pages() {
             smithay::desktop::utils::send_frames_surface_tree(
-                &surface,
+                surface,
                 output,
                 at,
                 throttle,
                 |_, _| Some(output.clone()),
             );
         }
-        for surface in live_surfaces(self.background_surfaces()) {
+        for surface in self.live_wallpapers() {
             smithay::desktop::utils::send_frames_surface_tree(
-                &surface,
+                surface,
                 output,
                 at,
                 throttle,
@@ -373,30 +373,32 @@ impl ViewportState {
         if self.udev.as_ref().map(|udev| udev.blanked).unwrap_or(false) {
             return;
         }
+        // Nested and headless have no crtcs to present: winit takes its own
+        // fade snapshot on `Redraw` and the headless tick in
+        // `service_captures`. Advancing here too was a second sample of the
+        // same round — and dirtied outputs no crtc could draw.
+        let Some(crtcs) = self
+            .udev
+            .as_ref()
+            .map(|udev| if all { udev.ids() } else { Vec::new() })
+        else {
+            return;
+        };
         // One fade/ghost snapshot for the whole round: advanced here, once,
         // before any output is built — not inside `frame_for`, which runs per
-        // output and per capture and set the global flag from a screencopy.
+        // output and per capture and set the global flag from a screencopy,
+        // and not again in `udev::render` for each crtc of the round.
         self.advance_fades();
-        // Nested has no crtcs; that backend redraws continuously and takes
-        // what it needs from the same shared frame description.
         if all {
-            // Every output has something new. One list is enough: `render`
-            // borrows `self` mutably, so the borrow of `udev` has to end
-            // before the loop.
-            let crtcs = self
-                .udev
-                .as_ref()
-                .map(|udev| udev.ids())
-                .unwrap_or_default();
             for crtc in crtcs {
-                self.render(crtc);
+                self.render_presented(crtc);
             }
         } else {
             // The dirty set is already owned and names exactly this frame's
-            // outputs, so consume it directly. `render` drops a stale
+            // outputs, so consume it directly. `render_presented` drops a stale
             // `OutputId` on its own lookup, so no filtering is needed here.
             for crtc in some {
-                self.render(crtc);
+                self.render_presented(crtc);
             }
         }
     }
@@ -433,19 +435,15 @@ impl ViewportState {
                 |_, _| Some(output.clone()),
             );
         }
-        for surface in live_surfaces(self.shell_client_surfaces()) {
-            smithay::desktop::utils::send_frames_surface_tree(
-                &surface,
-                output,
-                at,
-                zero,
-                |_, _| Some(output.clone()),
-            );
+        for surface in self.live_shell_pages() {
+            smithay::desktop::utils::send_frames_surface_tree(surface, output, at, zero, |_, _| {
+                Some(output.clone())
+            });
         }
         if all_backgrounds {
-            for surface in live_surfaces(self.background_surfaces()) {
+            for surface in self.live_wallpapers() {
                 smithay::desktop::utils::send_frames_surface_tree(
-                    &surface,
+                    surface,
                     output,
                     at,
                     zero,
@@ -751,8 +749,8 @@ mod framing_tests {
             "self.space.elements_for_output(output)",
             "layer_map_for_output",
             "self.live_lock_surfaces()",
-            "self.shell_client_surfaces()",
-            "self.background_surfaces()",
+            "self.live_shell_pages()",
+            "self.live_wallpapers()",
         ] {
             assert!(
                 fallback.contains(needle),
@@ -770,7 +768,7 @@ mod framing_tests {
         for needle in [
             "layer_map_for_output",
             "self.live_lock_surfaces()",
-            "self.shell_client_surfaces()",
+            "self.live_shell_pages()",
         ] {
             assert!(
                 unthrottled.contains(needle),
@@ -778,7 +776,7 @@ mod framing_tests {
             );
         }
         assert!(
-            unthrottled.contains("self.background_surfaces()")
+            unthrottled.contains("self.live_wallpapers()")
                 || unthrottled.contains("self.background_surface_for("),
             "the nested/headless invitation walk does not cover the wallpaper terminal"
         );
@@ -793,7 +791,7 @@ mod framing_tests {
             "self.space.elements_for_output(output)",
             "layer_map_for_output",
             "self.live_lock_surfaces()",
-            "self.shell_client_surfaces()",
+            "self.live_shell_pages()",
             ".background_surface_for(",
         ] {
             assert!(

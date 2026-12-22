@@ -72,7 +72,7 @@ use smithay::utils::DeviceFd;
 use viewport_vulkan::Device as VulkanDevice;
 
 use self::gpu::{cross_gpu_policy, first_occurrences, output_feedback, scanout_formats};
-use crate::state::{live_surfaces, ViewportState};
+use crate::state::ViewportState;
 
 // The element list is `crate::render::OutputElement`, generic over the
 // renderer so the DRM path can use either.
@@ -2140,9 +2140,9 @@ impl ViewportState {
         // frame had been presented exactly never, and fell back to its own
         // 60Hz clock — which measured as Blink painting a fifth as often as
         // WebKit and read as the engine being slow. It was this.
-        for surface in live_surfaces(self.shell_client_surfaces()) {
+        for surface in self.live_shell_pages() {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
-                &surface,
+                surface,
                 &mut feedback,
                 // The output outright, not `surface_primary_scanout_output`.
                 //
@@ -2165,9 +2165,9 @@ impl ViewportState {
         }
         // And the wallpaper. It is drawn as a surface tree, so unlike the shell
         // it has a real scan-out output recorded above and can be asked for it.
-        for surface in live_surfaces(self.background_surfaces()) {
+        for surface in self.live_wallpapers() {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
-                &surface,
+                surface,
                 &mut feedback,
                 surface_primary_scanout_output,
                 |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
@@ -2229,9 +2229,9 @@ impl ViewportState {
         }
         // And the wallpaper, which allocates against a GPU like any other
         // client and was being told nothing about which one.
-        for surface in live_surfaces(self.background_surfaces()) {
+        for surface in self.live_wallpapers() {
             smithay::desktop::utils::send_dmabuf_feedback_surface_tree(
-                &surface,
+                surface,
                 output,
                 surface_primary_scanout_output,
                 |_, _| feedback,
@@ -2292,9 +2292,9 @@ impl ViewportState {
         // The shell, for the same reason its feedback is taken above: a
         // surface with no primary scanout output recorded is dropped from the
         // feedback entirely, so this has to happen or that does nothing.
-        for shell in live_surfaces(self.shell_client_surfaces()) {
+        for shell in self.live_shell_pages() {
             smithay::wayland::compositor::with_surface_tree_downward(
-                &shell,
+                shell,
                 (),
                 |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
                 |surface, surface_states, _| {
@@ -2314,9 +2314,9 @@ impl ViewportState {
         // of its own — in the space, in no layer map, so neither walk above
         // reaches it. A background terminal pacing on presentation was told
         // about no frame at all and stopped after the first.
-        for surface in live_surfaces(self.background_surfaces()) {
+        for surface in self.live_wallpapers() {
             smithay::desktop::utils::with_surfaces_surface_tree(
-                &surface,
+                surface,
                 |surface, surface_states| {
                     update_surface_primary_scanout_output(
                         surface,
@@ -2517,22 +2517,29 @@ impl ViewportState {
             // is keyed by name, so each `contains_key(&output.name())` asks
             // allocates a String, and this is the per-vblank path.
             let mirrored = self.output_mirrors.contains_key(&output.name());
-            // Counted by the change in the barrier tally rather than by what
-            // the call returns: it returns true for a commit-timing deadline
-            // as well, and with one of those signalled on most frames this
-            // read zero while ten vblanks a second were finding no *fifo*
-            // barrier at all. A counter that agrees with the bug is worse than
-            // no counter.
-            let before = self
-                .udev
-                .as_ref()
-                .and_then(|udev| udev.frame_log.as_ref())
-                .map(|log| log.barriers);
-            self.release_frame_barriers(&output, at);
-            if let Some(before) = before {
-                if let Some(log) = self.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
-                    if log.barriers == before {
-                        log.vblanks_without_barrier += 1;
+            // Nothing is waiting on a barrier on a desk that has never used
+            // wp-fifo or wp-commit-timing: the committing surface notices its
+            // own requests (`note_barrier_request`), so the per-vblank walk
+            // over every window, layer, shell, lock and wallpaper is skipped
+            // until one has asked.
+            if self.barrier_activity() {
+                // Counted by the change in the barrier tally rather than by what
+                // the call returns: it returns true for a commit-timing deadline
+                // as well, and with one of those signalled on most frames this
+                // read zero while ten vblanks a second were finding no *fifo*
+                // barrier at all. A counter that agrees with the bug is worse than
+                // no counter.
+                let before = self
+                    .udev
+                    .as_ref()
+                    .and_then(|udev| udev.frame_log.as_ref())
+                    .map(|log| log.barriers);
+                self.release_frame_barriers(&output, at);
+                if let Some(before) = before {
+                    if let Some(log) = self.udev.as_mut().and_then(|udev| udev.frame_log.as_mut()) {
+                        if log.barriers == before {
+                            log.vblanks_without_barrier += 1;
+                        }
                     }
                 }
             }
@@ -2568,8 +2575,30 @@ impl ViewportState {
         self.render(id);
     }
 
-    /// Draw one output.
+    /// Draw one output as a standalone present.
+    ///
+    /// Direct callers — a vblank, recovery, session resume — take the
+    /// round's fade snapshot here, once, before this output is built.
+    /// `render_if_needed` already took one for every crtc in its round and
+    /// draws through [`Self::render_presented`], so a two-monitor round
+    /// advances the fades once rather than three times and every head in it
+    /// samples the same instant.
     pub fn render(&mut self, id: OutputId) {
+        self.render_output(id, true);
+    }
+
+    /// Draw one output whose fades the presented round has already advanced.
+    ///
+    /// The per-crtc half of `render_if_needed`: the round owns the single
+    /// `advance_fades` and every output built from it reads the same
+    /// `FadeSnapshot`. Never advances again.
+    pub(crate) fn render_presented(&mut self, id: OutputId) {
+        self.render_output(id, false);
+    }
+
+    /// Draw one output, advancing the fades first unless the presented
+    /// round already did.
+    fn render_output(&mut self, id: OutputId, advance_fades: bool) {
         let start = self.start_time.elapsed();
 
         // Nothing can come of this frame, so do not build it.
@@ -2636,10 +2665,14 @@ impl ViewportState {
         // the two showing the same desktop.
         #[cfg(feature = "wpe")]
         self.import_shell_frame();
-        // One fade/ghost snapshot for this presented frame, taken here — the
-        // DRM round `render_if_needed` and `on_vblank` both reach — rather
-        // than inside `frame_for`, which also builds screencopy frames.
-        self.advance_fades();
+        // One fade/ghost snapshot for this presented frame. `render_if_needed`
+        // took the round's snapshot once for every crtc and draws through
+        // `render_presented`; a direct caller (`on_vblank`, recovery, resume)
+        // takes one here. Never inside `frame_for`, which also builds
+        // screencopy frames.
+        if advance_fades {
+            self.advance_fades();
+        }
         let source = self.mirror_source(&output);
         let wanted_vrr = self.desired_vrr(&output);
         self.update_output_vrr(&output, wanted_vrr);
@@ -3337,9 +3370,9 @@ impl ViewportState {
         // soon as a vblank has arrived recently — so on a running screen this
         // is the only invitation it ever gets. Without it the shell paints its
         // first frame and stops, and the desktop is a photograph.
-        for surface in live_surfaces(self.shell_client_surfaces()) {
+        for surface in self.live_shell_pages() {
             smithay::desktop::utils::send_frames_surface_tree(
-                &surface,
+                surface,
                 output,
                 start,
                 throttle,
@@ -3981,8 +4014,8 @@ mod tests {
         let source = include_str!("udev.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
         let start = source
-            .find("fn render(&mut self, id: OutputId)")
-            .expect("render");
+            .find("fn render_output(&mut self, id: OutputId, advance_fades: bool)")
+            .expect("render_output");
         let end = start
             + source[start..]
                 .find("let frame = self.frame_for(")

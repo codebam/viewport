@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use smithay::desktop::{PopupKind, Window};
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::utils::{Logical, Point, Rectangle};
 use viewport_ipc::event::Motion;
 
 use crate::ghost::{fade_progress, resolve_fade, Curve};
@@ -47,6 +49,33 @@ impl Fade {
 pub struct FadeTracker {
     dim_anims: HashMap<u32, Fade>,
     popup_fades: HashMap<ObjectId, Instant>,
+    /// A popup surface has committed since the last popup walk. Only a
+    /// commit can map a popup, move it, or change its tree, so without this
+    /// flag a settled popup keeps the per-round walk alive for nothing.
+    popup_dirty: bool,
+}
+
+/// One window as the presented round's snapshot saw it.
+///
+/// The space, popup footprint and popup offsets are resolved once here,
+/// before any output's frame is built, instead of per output per frame:
+/// `Space::element_geometry`/`element_bbox` are linear scans and
+/// `Window::bbox_with_popups` walks every popup's surface tree on each call.
+#[derive(Debug, Clone)]
+pub struct RoundWindow {
+    pub window: Window,
+    /// The window's rectangle as the space placed it, in layout coordinates.
+    pub layout: Rectangle<i32, Logical>,
+    /// The window's surface origin (`window.geometry().loc`), which turns its
+    /// footprint into layout coordinates.
+    pub origin: Point<i32, Logical>,
+    /// The window's whole surface tree and its popups, relative to its origin.
+    pub footprint: Rectangle<i32, Logical>,
+    /// The same footprint in layout coordinates — what `Space::element_bbox`
+    /// answers — for redaction bounds.
+    pub space_bbox: Rectangle<i32, Logical>,
+    /// The window's live popups and their offsets from it, walked once.
+    pub popups: Vec<(PopupKind, Point<i32, Logical>)>,
 }
 
 /// One presented round's eased values, sampled once by
@@ -64,6 +93,9 @@ pub struct FadeTracker {
 pub struct FadeSnapshot {
     pub dim: HashMap<u32, f32>,
     pub popups: Arc<HashMap<ObjectId, f32>>,
+    /// Every mapped window as this round saw it, front to back. Filled once
+    /// by `advance_fades`; every `frame_for` build in the round reads it.
+    pub windows: Vec<RoundWindow>,
 }
 
 impl FadeTracker {
@@ -145,12 +177,57 @@ impl FadeTracker {
         !self.dim_anims.is_empty() || !duration.is_zero()
     }
 
+    /// Whether the fadeDim walk has anything it could change.
+    ///
+    /// A fade can only be in flight for a view already in `dim_anims`; a
+    /// view with no entry is drawn at its target, and a target change with
+    /// no entry snaps. So an empty map is the whole walk skipped, even under
+    /// the default 200ms motion — which is the case `dim_active` alone never
+    /// let the skip take, walking every view and building an identity map
+    /// for nothing on an idle desk.
+    pub(crate) fn dim_needs_walk(&self, motion: Option<&Motion>) -> bool {
+        self.dim_active(motion) && !self.dim_anims.is_empty()
+    }
+
     /// The same question for `fadePopups`. False means every popup is fully
     /// drawn, so the popup walk, its live set and the prune that goes with it
     /// have nothing to do.
     pub(crate) fn popups_active(&self, motion: Option<&Motion>) -> bool {
         let (duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
         !self.popup_fades.is_empty() || !duration.is_zero()
+    }
+
+    /// Whether the fadePopups walk can change anything this round: a popup
+    /// committed since the last walk (a new arrival, a move, a dismissal), an
+    /// arrival still mid-fade, or motion turned off with entries left to
+    /// snap away. A desk whose popups have all settled and whose last commit
+    /// carried no popup skips the walk — under the default 200ms motion
+    /// `popups_active` alone stays true for ever and defeats the skip.
+    pub(crate) fn popups_need_walk(&self, motion: Option<&Motion>, now: Instant) -> bool {
+        if !self.popups_active(motion) {
+            return false;
+        }
+        if self.popup_dirty {
+            return true;
+        }
+        let (duration, _) = resolve_fade(motion, motion.and_then(|m| m.fade_popups.as_ref()));
+        if duration.is_zero() {
+            return !self.popup_fades.is_empty();
+        }
+        self.popup_fades
+            .values()
+            .any(|start| now.duration_since(*start) < duration)
+    }
+
+    /// Notice that a popup surface committed: its tree or offsets may have
+    /// changed, so the next presented round refreshes the popup fades.
+    pub(crate) fn note_popup_commit(&mut self) {
+        self.popup_dirty = true;
+    }
+
+    /// Consume the popup-commit notice once the round's walk has looked.
+    pub(crate) fn take_popup_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.popup_dirty, false)
     }
 
     /// Forget the fades of windows that are gone, so the map does not grow with
@@ -763,11 +840,87 @@ mod tests {
         let snapshot = FadeSnapshot {
             dim: HashMap::new(),
             popups: Arc::new(popups),
+            windows: Vec::new(),
         };
         let cloned = snapshot.clone();
         assert!(Arc::ptr_eq(&snapshot.popups, &cloned.popups));
         assert_eq!(snapshot.popups.get(&ObjectId::null()), Some(&0.5_f32));
         assert_eq!(Arc::strong_count(&snapshot.popups), 2);
         assert!(FadeSnapshot::default().popups.is_empty());
+        assert!(FadeSnapshot::default().windows.is_empty());
+    }
+
+    /// Under the default 200ms motion a dim walk can still be skipped when
+    /// no view has a fade entry: a missing entry is drawn at its target and
+    /// a target change with no entry snaps. With an entry present the walk
+    /// runs — including when motion was turned off, so the entry is cleared.
+    #[test]
+    fn the_dim_walk_is_skipped_while_no_fade_is_tracked() {
+        let mut tracker = FadeTracker::default();
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            !tracker.dim_needs_walk(None),
+            "default motion on an empty tracker has no fade to advance"
+        );
+        assert!(!tracker.dim_needs_walk(Some(&off)));
+
+        tracker.dim_anims.insert(
+            1,
+            Fade {
+                from: 1.0,
+                to: 0.5,
+                start: Instant::now(),
+            },
+        );
+        assert!(tracker.dim_needs_walk(None));
+        assert!(
+            tracker.dim_needs_walk(Some(&off)),
+            "a motion-off walk is how leftover entries are cleared"
+        );
+    }
+
+    /// The popup fade walk is only owed when a popup committed (a new
+    /// arrival, a move, or a dismissal), an arrival is still mid-fade, or
+    /// motion was turned off with entries left to snap away. Settled popup
+    /// entries keep their map entries but do not keep the walk alive.
+    #[test]
+    fn the_popup_walk_skips_settled_entries_until_another_popup_commits() {
+        let motion = fade_popups_motion(150.0);
+        let off = Motion {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut tracker = FadeTracker::default();
+        let popup = PopupIds::on_clients(1);
+        let id = popup.ids[0].clone();
+
+        assert!(
+            !tracker.popups_need_walk(None, now),
+            "an idle desk with no popup fade in flight skips the popup walk"
+        );
+        assert!(!tracker.popups_need_walk(Some(&off), now));
+
+        // A popup commit is what wakes the walk; the notice is consumed once.
+        tracker.note_popup_commit();
+        assert!(tracker.popups_need_walk(None, now));
+        assert!(tracker.take_popup_dirty());
+        assert!(!tracker.take_popup_dirty());
+        assert!(!tracker.popups_need_walk(None, now));
+
+        // Mid-fade, the walk runs while the elapsed time is under the leaf's
+        // duration; once settled the kept entry no longer demands a walk.
+        tracker.popup_fades.insert(id.clone(), now);
+        assert!(tracker.popups_need_walk(Some(&motion), now));
+        assert!(!tracker.popups_need_walk(Some(&motion), now + Duration::from_secs(1)));
+
+        // Motion off with entries left is the snap path and must walk to
+        // clear them.
+        assert!(tracker.popups_need_walk(Some(&off), now));
+        tracker.popup_fades.clear();
+        assert!(!tracker.popups_need_walk(Some(&off), now));
     }
 }

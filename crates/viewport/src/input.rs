@@ -1175,7 +1175,11 @@ impl ViewportState {
             return;
         };
         let from = pointer.current_location();
-        let under = self.surface_under(from);
+        // One stack resolution for the whole event: the constraint check at
+        // `from`, the motion's hit test at the new point and the follow-mouse
+        // window test all read it instead of walking the Space each time.
+        let stack = self.hit_stack();
+        let under = self.surface_under_in(from, &stack);
 
         // What the client under the pointer has asked for, if
         // anything. Read before the pointer moves, because a
@@ -1211,7 +1215,13 @@ impl ViewportState {
             return;
         }
 
-        self.move_pointer(from, event.delta(), confine_to.as_ref(), event.time());
+        self.move_pointer_in(
+            from,
+            event.delta(),
+            confine_to.as_ref(),
+            event.time(),
+            &stack,
+        );
     }
 
     /// Absolute pointer motion, from a tablet or touchscreen.
@@ -4387,5 +4397,138 @@ mod tests {
                 "a virtual pointer click did not activate the window"
             );
         }
+    }
+
+    /// Pointer motion resolves the window stack once for the whole event and
+    /// hands that one index to every hit test it runs — the surface under the
+    /// old point, the motion's surface under the new point, and the
+    /// follow-mouse window test. Each of those used to walk every window and
+    /// call the linear `Space` lookups again.
+    #[test]
+    fn pointer_motion_resolves_the_window_stack_once_per_event() {
+        let input = include_str!("input.rs");
+        let input = input.split("#[cfg(test)]").next().unwrap_or(input);
+        let start = input
+            .find("fn on_pointer_motion<")
+            .expect("on_pointer_motion");
+        let rest = &input[start..];
+        let motion = &rest[..rest
+            .find("fn on_pointer_motion_absolute<")
+            .expect("the end of on_pointer_motion")];
+        let stack_at = motion
+            .find("let stack = self.hit_stack();")
+            .expect("hit_stack");
+        let under_at = motion
+            .find("self.surface_under_in(from, &stack)")
+            .expect("surface_under_in at from");
+        let move_at = motion
+            .find("self.move_pointer_in(")
+            .expect("move_pointer_in with the event stack");
+        assert!(
+            motion[move_at..].contains("event.delta()")
+                && motion[move_at..].contains("confine_to.as_ref()")
+                && motion[move_at..].contains("event.time()")
+                && motion[move_at..].contains("&stack"),
+            "the motion passes the event's stack into move_pointer_in"
+        );
+        assert!(
+            stack_at < under_at && under_at < move_at,
+            "one hit_stack, then every query of the event reads it"
+        );
+        assert!(
+            !motion.contains("self.surface_under("),
+            "the motion event must not run a duplicate full-stack surface_under"
+        );
+
+        let constraints = include_str!("input/constraints.rs");
+        let constraints = constraints
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(constraints);
+        let start = constraints
+            .find("pub(super) fn move_pointer(")
+            .expect("move_pointer");
+        let rest = &constraints[start..];
+        let move_pointer = &rest[..rest
+            .find("pub(super) fn move_pointer_in(")
+            .expect("move_pointer_in")];
+        assert!(
+            move_pointer.contains("let stack = self.hit_stack();")
+                && move_pointer
+                    .contains("self.move_pointer_in(from, delta, confine_to, time, &stack);"),
+            "the standalone move_pointer builds the stack once and shares it"
+        );
+        let start = constraints
+            .find("pub(super) fn move_pointer_in(")
+            .expect("move_pointer_in");
+        let rest = &constraints[start..];
+        let body = &rest[..rest
+            .find("fn mark_pointer_outputs_dirty(")
+            .expect("the end of move_pointer_in")];
+        assert!(
+            body.contains("self.surface_under_in(pos, stack)"),
+            "move_pointer_in must reuse the event stack"
+        );
+        assert!(
+            body.contains("self.window_under_in(pos, stack)"),
+            "follow-mouse must reuse the event stack"
+        );
+        assert!(
+            body.contains("stack.bbox_of(&window)"),
+            "follow-mouse's shrink test must read the stack's bbox, not Space::element_bbox"
+        );
+        assert!(
+            !body.contains("self.surface_under(")
+                && !body.contains("self.window_under(")
+                && !body.contains("self.space.element_bbox("),
+            "move_pointer_in must not repeat the stack traversal"
+        );
+
+        let capture = include_str!("state/capture.rs");
+        let capture = capture.split("#[cfg(test)]").next().unwrap_or(capture);
+        let start = capture
+            .find("pub(crate) fn hit_stack(&self)")
+            .expect("hit_stack");
+        let rest = &capture[start..];
+        let hit_stack = &rest[..rest
+            .find("/// Whether a capture is waiting")
+            .expect("the end of hit_stack")];
+        assert!(
+            hit_stack.contains("self.space.elements().rev()")
+                && hit_stack.contains("self.space.element_location(window)")
+                && hit_stack.contains("self.view_scale_clip(window)")
+                && hit_stack.contains("window.bbox_with_popups()"),
+            "hit_stack resolves every per-window answer in one pass"
+        );
+        let start = capture
+            .find("fn surface_under_with(")
+            .expect("surface_under_with");
+        let rest = &capture[start..];
+        let under = &rest[..rest
+            .find("pub(crate) fn layer_hit_at(")
+            .expect("the end of surface_under_with")];
+        assert!(
+            under.contains("for entry in &stack.windows {"),
+            "surface_under_with reads the event's resolved stack"
+        );
+        assert!(
+            !under.contains("self.space.element_location(")
+                && !under.contains("self.view_scale_clip("),
+            "surface_under_with must not re-scan the Space or views per window"
+        );
+        let start = capture
+            .find("pub(crate) fn window_under_in(")
+            .expect("window_under_in");
+        let rest = &capture[start..];
+        let under = &rest[..rest.find("fn clipped_out_with(").unwrap_or(rest.len())];
+        assert!(
+            under.contains("for entry in &stack.windows {"),
+            "window_under_in reads the event's resolved stack"
+        );
+        assert!(
+            !under.contains("self.space.element_bbox(")
+                && !under.contains("self.space.element_location("),
+            "window_under_in must not redo the linear Space lookups"
+        );
     }
 }

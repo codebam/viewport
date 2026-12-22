@@ -1509,7 +1509,7 @@ impl ViewportState {
             if self.locked && self.lock_owned_by_shell {
                 None
             } else {
-                self.shell_client_surfaces().into_iter().next()
+                self.live_shell_pages().next().cloned()
             }
         });
         let Some(surface) = surface else {

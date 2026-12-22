@@ -347,6 +347,70 @@ fn footprint_reaches_output(
 }
 
 impl ViewportState {
+    /// Resolve every mapped window once for the presented round: its layout
+    /// in the space, its popup-inclusive footprint, and its live popup list.
+    ///
+    /// `Space::element_geometry` is a linear scan of the whole element list
+    /// and `Window::bbox_with_popups` walks every popup's surface tree, so
+    /// asking per output per frame made a multi-monitor desk O(outputs x
+    /// windows^2) with a popup tree walk for each entry. The snapshot is
+    /// handed to `frame_for` and `render::build` through
+    /// [`FadeSnapshot::windows`].
+    fn round_window_snapshot(&self) -> Vec<crate::fade::RoundWindow> {
+        use smithay::desktop::utils::bbox_from_surface_tree;
+        use smithay::desktop::PopupManager;
+        use smithay::wayland::seat::WaylandFocus as _;
+
+        let mut round = Vec::new();
+        for window in self.space.elements().rev() {
+            let Some(layout) = self.space.element_geometry(window) else {
+                continue;
+            };
+            let origin = window.geometry().loc;
+            let surface = window.wl_surface();
+            let popups: Vec<_> = surface
+                .as_ref()
+                .map(|surface| PopupManager::popups_for_surface(surface).collect())
+                .unwrap_or_default();
+            // The same footprint `Window::bbox_with_popups` computes, from
+            // the popup list already in hand rather than walking it twice.
+            let mut footprint = window.bbox();
+            if surface.is_some() {
+                for (popup, location) in &popups {
+                    let offset = origin + *location - popup.geometry().loc;
+                    footprint = footprint.merge(bbox_from_surface_tree(popup.wl_surface(), offset));
+                }
+            }
+            let mut space_bbox = footprint;
+            space_bbox.loc += layout.loc - origin;
+            round.push(crate::fade::RoundWindow {
+                window: window.clone(),
+                layout,
+                origin,
+                footprint,
+                space_bbox,
+                popups,
+            });
+        }
+        round
+    }
+
+    /// Notice a commit that may have changed a popup tree.
+    ///
+    /// Only an `xdg_popup` commit can map a popup, move it, or change what it
+    /// covers; an ordinary toplevel or subsurface commit leaves the popup
+    /// fade map as it was. The pre-commit hook installed in `new_surface`
+    /// calls this beside the barrier notice, so the fadePopups walk in
+    /// `advance_fades` is refreshed on popup commits without scanning every
+    /// window's popup tree on every frame.
+    pub(crate) fn note_popup_commit(&mut self, surface: &WlSurface) {
+        if smithay::wayland::compositor::get_role(surface)
+            == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE)
+        {
+            self.fades.note_popup_commit();
+        }
+    }
+
     /// Advance every time-based fade and ghost exactly once, for the round
     /// about to be presented, and snapshot the eased values every
     /// `frame_for` build in the round reads.
@@ -370,9 +434,7 @@ impl ViewportState {
     /// a fading window keeps presenting at the refresh rate until the fade
     /// settles — without asking every head to recomposite for one head's fade.
     pub(crate) fn advance_fades(&mut self) {
-        use smithay::desktop::PopupManager;
         use smithay::reexports::wayland_server::Resource as _;
-        use smithay::wayland::seat::WaylandFocus as _;
 
         // Outputs a still-animating fade is visible on, collected first:
         // `mark_output_dirty` needs `&mut self`, and the walks below borrow
@@ -387,12 +449,16 @@ impl ViewportState {
         // Expire spent ghosts once, before any output samples them.
         self.expire_ghosts();
 
+        // One window/popup snapshot for the whole round, before any output's
+        // frame is built or a fade walk needs the popups.
+        let round_windows = self.round_window_snapshot();
+
         let focused = self.focused;
         let opacity_policy = self.config.opacity.as_ref();
         let motion = self.config.motion.as_ref();
         let mut dim: std::collections::HashMap<u32, f32> = Default::default();
         let mut dim_in_flight = false;
-        if self.fades.dim_active(motion) {
+        if self.fades.dim_needs_walk(motion) {
             for view in self.views.iter() {
                 let target = effective_opacity(
                     view.opacity,
@@ -408,18 +474,27 @@ impl ViewportState {
                         note(&output, &mut dirty);
                     }
                 }
-                dim.insert(view.id, opacity);
+                // A missing key is drawn at its target by `frame_for`, so
+                // only a value that actually differs needs an entry.
+                if (opacity - target).abs() > f32::EPSILON {
+                    dim.insert(view.id, opacity);
+                }
             }
-            // Every live view is in the map just built, so anything else left
-            // in the tracker belongs to a window that is gone.
-            self.fades.prune_dim(|id| dim.contains_key(&id));
+            // Every live view was walked; anything left in the tracker
+            // belongs to a window that is gone.
+            let live = &self.views;
+            self.fades.prune_dim(|id| live.get(id).is_some());
         }
 
         let mut popups: std::collections::HashMap<ObjectId, f32> = Default::default();
         let mut popups_in_flight = false;
-        if self.fades.popups_active(motion) {
-            // The live set is every view's popups: the fade map is global
-            // state, advanced once here rather than against one output.
+        let popup_now = std::time::Instant::now();
+        let popups_needed = self.fades.popups_need_walk(motion, popup_now);
+        self.fades.take_popup_dirty();
+        if popups_needed {
+            // The live set is every window's popups from the round snapshot:
+            // the fade map is global state, advanced once here rather than
+            // against one output.
             //
             // Keyed by the surface's `ObjectId`, not its `protocol_id()`:
             // every client numbers its objects from 1, so two clients' popups
@@ -428,17 +503,14 @@ impl ViewportState {
             // serial, so it is unique across the desk.
             let mut live_popups: std::collections::HashSet<ObjectId> =
                 std::collections::HashSet::new();
-            for view in self.views.iter() {
-                let Some(surface) = view.window.wl_surface() else {
-                    continue;
-                };
-                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            for window in &round_windows {
+                for (popup, _) in &window.popups {
                     let id = popup.wl_surface().id();
                     live_popups.insert(id.clone());
                     let (alpha, animating) = self.fades.popup_fade_alpha(id.clone(), motion);
                     if animating {
                         popups_in_flight = true;
-                        for output in self.space.outputs_for_element(&view.window) {
+                        for output in self.space.outputs_for_element(&window.window) {
                             note(&output, &mut dirty);
                         }
                     }
@@ -482,6 +554,7 @@ impl ViewportState {
         self.fade_snapshot = crate::fade::FadeSnapshot {
             dim,
             popups: std::sync::Arc::new(popups),
+            windows: round_windows,
         };
 
         if dim_in_flight
@@ -596,23 +669,21 @@ impl ViewportState {
             .fades
             .any_in_flight(self.config.motion.as_ref(), std::time::Instant::now());
         let windows: Vec<_> = self
-            .space
-            .elements()
-            .rev()
-            .filter_map(|window| {
-                let layout = self.space.element_geometry(window)?;
+            .fade_snapshot
+            .windows
+            .iter()
+            .filter_map(|entry| {
+                let window = &entry.window;
+                let layout = entry.layout;
                 // Off this output entirely: drawing it would cost a texture
                 // bind for something wholly clipped away. What has to be on
                 // this output is the popup-inclusive footprint, not the
                 // toplevel: a menu hanging over the seam belongs to both
                 // outputs, and asking about the window alone left the half
-                // that crossed undrawn.
-                if !footprint_reaches_output(
-                    window.bbox_with_popups(),
-                    window.geometry().loc,
-                    layout,
-                    output_geometry,
-                ) {
+                // that crossed undrawn. Both were resolved once for the
+                // round by `round_window_snapshot`.
+                if !footprint_reaches_output(entry.footprint, entry.origin, layout, output_geometry)
+                {
                     return None;
                 }
                 let view = window
@@ -758,12 +829,8 @@ impl ViewportState {
                     })
                     .or_else(|| private_x11_popup.map(|id| (id, 1.0, None)));
                 let redaction = privacy.map(|(id, window_scale, frame)| {
-                    let bbox = self.space.element_bbox(window).unwrap_or(layout);
-                    let has_popups = window.wl_surface().is_some_and(|surface| {
-                        smithay::desktop::PopupManager::popups_for_surface(&surface)
-                            .next()
-                            .is_some()
-                    });
+                    let bbox = entry.space_bbox;
+                    let has_popups = !entry.popups.is_empty();
                     let clip = (!has_popups).then_some(logical_clip).flatten();
                     (
                         id,
@@ -874,6 +941,7 @@ impl ViewportState {
 
                 Some(crate::render::WindowFrame {
                     window: window.clone(),
+                    popups: entry.popups.clone(),
                     location,
                     origin,
                     clip,
@@ -914,18 +982,12 @@ impl ViewportState {
         // that is created, configured and then drawn zero times is a
         // different fault from one that is drawn somewhere unhelpful.
         //
-        // Only when something is listening. The census walks every popup of
-        // every window and keys its tally by `output.name()`, which allocates
-        // — all of it per output per frame, to decide whether to emit a line
-        // that a session at the default level discards.
+        // Only when something is listening. The tally comes from the round's
+        // own popup lists — the same ones `render::build` draws from — so
+        // the census adds no tree walk of its own. Keyed by `output.name()`,
+        // which allocates; skipped entirely at the default level.
         if tracing::enabled!(tracing::Level::DEBUG) {
-            use smithay::desktop::PopupManager;
-            use smithay::wayland::seat::WaylandFocus as _;
-            let popups: usize = windows
-                .iter()
-                .filter_map(|frame| frame.window.wl_surface())
-                .map(|surface| PopupManager::popups_for_surface(&surface).count())
-                .sum();
+            let popups: usize = windows.iter().map(|frame| frame.popups.len()).sum();
             // Per output: one monitor drawing a menu and the other not is the
             // ordinary case, and a single counter flapped between them once a
             // frame.
@@ -1657,8 +1719,12 @@ mod frame_tests {
     fn advance_fades_merges_popup_loop_and_frame_for_skips_drawn_vec() {
         let source = include_str!("render_frame.rs");
         let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let snapshot_at = source
+            .find("fn round_window_snapshot(")
+            .expect("round_window_snapshot");
         let advance_at = source.find("fn advance_fades(").expect("advance_fades");
         let frame_for_at = source.find("pub fn frame_for(").expect("frame_for");
+        let snapshot = &source[snapshot_at..advance_at];
         let advance = &source[advance_at..frame_for_at];
         let cursor_for_at = source[frame_for_at..]
             .find("fn cursor_for(")
@@ -1670,9 +1736,13 @@ mod frame_tests {
             "advance_fades must not eagerly collect outputs into a Vec"
         );
         assert_eq!(
-            advance.matches("PopupManager::popups_for_surface").count(),
+            snapshot.matches("PopupManager::popups_for_surface").count(),
             1,
-            "advance_fades must walk PopupManager::popups_for_surface in a single loop"
+            "the round snapshot must walk a window's popups once"
+        );
+        assert!(
+            !advance.contains("PopupManager::popups_for_surface"),
+            "advance_fades reads the round snapshot's popups instead of re-walking them"
         );
         assert!(
             !frame_for.contains("let mut drawn:"),
@@ -1681,6 +1751,200 @@ mod frame_tests {
         assert!(
             frame_for.contains("std::sync::Arc::clone(&self.fade_snapshot.popups)"),
             "frame_for must share popup_alphas as an Arc"
+        );
+    }
+
+    /// The presented round takes its fade snapshot once, and the per-crtc
+    /// renders of that round do not advance the fades a second time.
+    ///
+    /// `render_if_needed` drives every crtc through `render_presented`, which
+    /// never advances; the public `render` (a vblank, recovery, resume) is
+    /// the standalone path and advances once. A two-monitor DRM round used to
+    /// call `advance_fades` three times — once in `render_if_needed` and once
+    /// in each `udev::render` — sampling different instants per head and
+    /// rebuilding the snapshot map for nothing.
+    #[test]
+    fn the_presented_round_advances_fades_once_and_each_crtc_reads_the_snapshot() {
+        let clock = include_str!("frame_clock.rs");
+        let clock = clock.split("#[cfg(test)]").next().unwrap_or(clock);
+        let start = clock
+            .find("pub fn render_if_needed(")
+            .expect("render_if_needed");
+        let rest = &clock[start..];
+        let render_if_needed = &rest[..rest
+            .find("\n    /// Send unthrottled")
+            .expect("the end of render_if_needed")];
+        assert_eq!(
+            render_if_needed.matches("self.advance_fades();").count(),
+            1,
+            "render_if_needed takes the round's fade snapshot exactly once"
+        );
+        assert!(
+            render_if_needed.contains("self.render_presented(crtc)"),
+            "every crtc of the round is drawn from the snapshot the round took"
+        );
+        assert!(
+            !render_if_needed.contains("self.render(crtc)"),
+            "render_if_needed must not call the standalone render that would advance again"
+        );
+        assert!(
+            render_if_needed.contains("self.udev.as_ref().map("),
+            "the round only presents where there are DRM crtcs"
+        );
+
+        let udev = include_str!("../udev.rs");
+        let udev = udev.split("#[cfg(test)]").next().unwrap_or(udev);
+        let start = udev
+            .find("pub fn render(&mut self, id: OutputId)")
+            .expect("the standalone render");
+        let render = &udev[start..];
+        let render = &render[..render.find("\n    /// Draw one output whose").expect("end")];
+        assert!(
+            render.contains("self.render_output(id, true)"),
+            "the standalone render advances exactly once through render_output"
+        );
+        let start = udev
+            .find("pub(crate) fn render_presented(&mut self, id: OutputId)")
+            .expect("render_presented");
+        let presented = &udev[start..];
+        let presented = &presented[..presented.find("\n    /// Draw one output,").expect("end")];
+        assert!(
+            presented.contains("self.render_output(id, false)"),
+            "render_presented draws without advancing the fades"
+        );
+        assert!(
+            !presented.contains("advance_fades"),
+            "a per-crtc render of a round must not advance fades"
+        );
+        let start = udev
+            .find("fn render_output(&mut self, id: OutputId, advance_fades: bool)")
+            .expect("render_output");
+        let body = &udev[start..];
+        let body = &body[..body
+            .find("let frame = self.frame_for(")
+            .unwrap_or(body.len())];
+        assert!(
+            body.contains("if advance_fades {") && body.contains("self.advance_fades();"),
+            "render_output advances only for a standalone present"
+        );
+    }
+
+    /// The window/popup snapshot is resolved once for the round, not per
+    /// output, and `frame_for` reads it instead of re-walking the Space and
+    /// every window's popup tree for every monitor.
+    #[test]
+    fn the_round_snapshot_resolves_windows_once_for_every_output() {
+        let source = include_str!("render_frame.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let snapshot_at = source
+            .find("fn round_window_snapshot(")
+            .expect("round_window_snapshot");
+        let advance_at = source.find("fn advance_fades(").expect("advance_fades");
+        let frame_for_at = source.find("pub fn frame_for(").expect("frame_for");
+        let cursor_at = source[frame_for_at..]
+            .find("fn cursor_for(")
+            .expect("cursor_for");
+        let snapshot = &source[snapshot_at..advance_at];
+        let advance = &source[advance_at..frame_for_at];
+        let frame_for = &source[frame_for_at..frame_for_at + cursor_at];
+
+        for needle in [
+            "self.space.elements().rev()",
+            "self.space.element_geometry(",
+            "PopupManager::popups_for_surface(",
+            "bbox_from_surface_tree(",
+            "crate::fade::RoundWindow {",
+        ] {
+            assert!(
+                snapshot.contains(needle),
+                "round_window_snapshot must resolve {needle} once for the round"
+            );
+        }
+        assert!(
+            advance.contains("let round_windows = self.round_window_snapshot();"),
+            "advance_fades must take the round snapshot before any frame or fade walk"
+        );
+        assert!(
+            advance.contains("windows: round_windows"),
+            "the round snapshot must be stored on the FadeSnapshot every build reads"
+        );
+        assert!(
+            !frame_for.contains("self.space.elements()")
+                && !frame_for.contains("element_geometry(")
+                && !frame_for.contains("window.bbox_with_popups")
+                && !frame_for.contains("element_bbox(")
+                && !frame_for.contains("popups_for_surface"),
+            "frame_for must read the round snapshot instead of per-output Space/popup walks"
+        );
+        assert!(
+            frame_for.contains(".fade_snapshot\n            .windows"),
+            "frame_for walks the snapshot's windows"
+        );
+        assert!(
+            frame_for.contains("popups: entry.popups.clone()"),
+            "the window's popups ride the WindowFrame into render::build"
+        );
+
+        let render = include_str!("../render.rs");
+        let render = render.split("#[cfg(test)]").next().unwrap_or(render);
+        let layers_at = render.find("fn layers<R>(").expect("layers");
+        let window_loop = render[layers_at..]
+            .find("for WindowFrame {")
+            .expect("the window loop");
+        let body = &render[layers_at + window_loop..];
+        let body = &body[..body.find("\nfn push_layer<R>").expect("the end of layers")];
+        assert!(
+            !body.contains("PopupManager::popups_for_surface"),
+            "render::build must draw the snapshot's popups, not walk the popup tree per output"
+        );
+        assert!(
+            body.contains("for (popup, offset) in popups"),
+            "render::build reads the popup list from the WindowFrame"
+        );
+    }
+
+    /// The default 200ms motion must not defeat the fade-walk skips, and the
+    /// dim snapshot must only carry entries that actually differ from their
+    /// target — a missing key is drawn at its target by `frame_for`.
+    #[test]
+    fn the_default_motion_skips_idle_fade_walks_and_identity_dim_entries() {
+        let source = include_str!("render_frame.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let advance_at = source.find("fn advance_fades(").expect("advance_fades");
+        let frame_for_at = source.find("pub fn frame_for(").expect("frame_for");
+        let advance = &source[advance_at..frame_for_at];
+
+        assert!(
+            advance.contains("if self.fades.dim_needs_walk(motion) {"),
+            "the fadeDim walk must be gated on a fade actually being tracked"
+        );
+        assert_eq!(
+            advance.matches("dim.insert(").count(),
+            1,
+            "the only dim insert is the guarded one"
+        );
+        assert!(
+            advance.contains("if (opacity - target).abs() > f32::EPSILON {")
+                && advance.contains("dim.insert(view.id, opacity);"),
+            "only a dim value that differs from its target may be inserted"
+        );
+        assert!(
+            advance.contains("self.fades.popups_need_walk(motion, popup_now)"),
+            "the fadePopups walk must be gated on popup activity or an in-flight fade"
+        );
+        assert!(
+            advance.contains("self.fades.take_popup_dirty();"),
+            "the popup-commit notice is consumed once the walk has looked"
+        );
+        assert!(
+            advance.contains("for window in &round_windows {")
+                && advance.contains("for (popup, _) in &window.popups {"),
+            "the popup fade walk reads the round snapshot's popup lists"
+        );
+        let compositor = include_str!("../handlers/compositor.rs");
+        assert!(
+            compositor.contains("state.note_popup_commit(surface);"),
+            "the compositor's pre-commit hook must notice popup commits"
         );
     }
 }

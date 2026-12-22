@@ -366,7 +366,67 @@ pub(crate) fn capture_expected_size(
     }
 }
 
+/// The windows on the desk as one pointer event's hit tests see them: front
+/// to back, with the space location, popup-inclusive bounding box and view
+/// scale/clip already resolved.
+///
+/// Pointer motion used to walk the whole stack three or four times per event
+/// (`surface_under` at the old and new point, `window_under`, and the
+/// follow-mouse checks), and every walk called `Space::element_location` /
+/// `element_bbox` per window — each a linear scan of the whole Space — and
+/// `Window::bbox_with_popups` again each time. Resolving the stack once here
+/// lets every query in the event read the same entries.
+pub(crate) struct HitStack {
+    windows: Vec<HitWindow>,
+}
+
+struct HitWindow {
+    window: smithay::desktop::Window,
+    location: Point<i32, Logical>,
+    bbox: Rectangle<i32, Logical>,
+    scale: f64,
+    clip: Option<viewport_ipc::Box>,
+}
+
+impl HitStack {
+    /// The popup-inclusive space bounding box recorded for `window`, if it is
+    /// still in the stack this event built.
+    pub(crate) fn bbox_of(
+        &self,
+        window: &smithay::desktop::Window,
+    ) -> Option<Rectangle<i32, Logical>> {
+        self.windows
+            .iter()
+            .find(|entry| &entry.window == window)
+            .map(|entry| entry.bbox)
+    }
+}
+
 impl ViewportState {
+    /// Resolve the window stack once for a pointer event's hit tests.
+    pub(crate) fn hit_stack(&self) -> HitStack {
+        let mut windows = Vec::new();
+        for window in self.space.elements().rev() {
+            let Some(location) = self.space.element_location(window) else {
+                continue;
+            };
+            let (scale, clip) = self.view_scale_clip(window);
+            let origin = window.geometry().loc;
+            // What `Space::element_bbox` answers for a Window: the
+            // popup-inclusive bbox shifted to where the space places it.
+            let mut bbox = window.bbox_with_popups();
+            bbox.loc += location - origin;
+            windows.push(HitWindow {
+                window: window.clone(),
+                location,
+                bbox,
+                scale,
+                clip,
+            });
+        }
+        HitStack { windows }
+    }
+
     /// Whether a capture is waiting for pixels this compositor still has to
     /// composite and read back.
     ///
@@ -573,6 +633,23 @@ impl ViewportState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.surface_under_with(pos, None)
+    }
+
+    /// The same question against a stack one pointer event already resolved.
+    pub(crate) fn surface_under_in(
+        &self,
+        pos: Point<f64, Logical>,
+        stack: &HitStack,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.surface_under_with(pos, Some(stack))
+    }
+
+    fn surface_under_with(
+        &self,
+        pos: Point<f64, Logical>,
+        stack: Option<&HitStack>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
         if self.locked {
             // Only the lock screen may be reached.
             //
@@ -640,14 +717,17 @@ impl ViewportState {
         // them once. `Space::elements()` reverses on its own; nothing in the
         // loop touches the `Space` mutably, so there was never anything to
         // borrow around.
-        for window in self.space.elements().rev() {
-            let Some(location) = self.space.element_location(window) else {
-                continue;
-            };
-            // The view's scale and clip, read once: both helpers below need
-            // them, and resolving each separately was three index lookups per
-            // window per pointer motion.
-            let (scale, clip) = self.view_scale_clip(window);
+        //
+        // The event's stack was resolved once (`hit_stack`): locations, bboxes
+        // and view scale/clip come from the entries rather than a fresh
+        // `Space` scan and `bbox_with_popups` walk per window per query.
+        let owned = stack.is_none().then(|| self.hit_stack());
+        let stack = stack.or(owned.as_ref()).expect("stack resolved");
+        for entry in &stack.windows {
+            let window = &entry.window;
+            let location = entry.location;
+            // The view's scale and clip, read once for the event's stack.
+            let (scale, clip) = (entry.scale, entry.clip);
             // Completely empty clip (e.g. a column scrolled fully off-screen)
             // hides the window and its surface tree from hits.
             if clip.is_some_and(|c| c.width <= 0 || c.height <= 0) {
@@ -808,40 +888,44 @@ impl ViewportState {
     /// being drawn there — see `clipped_out`. Clicking through to whatever is
     /// really underneath is what this adds.
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<smithay::desktop::Window> {
+        let stack = self.hit_stack();
+        self.window_under_in(pos, &stack)
+    }
+
+    /// The same question against a stack one pointer event already resolved.
+    pub(crate) fn window_under_in(
+        &self,
+        pos: Point<f64, Logical>,
+        stack: &HitStack,
+    ) -> Option<smithay::desktop::Window> {
         use smithay::desktop::space::SpaceElement;
 
         // Otherwise as `Space::element_under`: the bounding box rather than the
         // window's own rectangle, so a client's shadow is still part of it, and
         // then the input region, so the parts it says are not clickable are not.
-        self.space
-            .elements()
-            .rev()
-            .find(|window| {
-                let (scale, clip) = self.view_scale_clip(window);
-                if self.clipped_out_with(window, pos, scale, clip) {
-                    return false;
-                }
-                // In the window's own coordinates, so that a window merely
-                // drawn smaller is tested against the space it actually
-                // covers. The bounding box is the full size the `Space` holds
-                // it at; against the raw pointer position it claims the screen
-                // around a thumbnail as well as the thumbnail.
-                let pos = self.unscaled_with(window, pos, scale);
-                let Some(bbox) = self.space.element_bbox(window) else {
-                    return false;
-                };
-                if !bbox.to_f64().contains(pos) {
-                    return false;
-                }
-                // Where the surface is drawn, not where the window is mapped —
-                // the same correction `surface_under` makes below.
-                let Some(location) = self.space.element_location(window) else {
-                    return false;
-                };
-                let render_location = location - window.geometry().loc;
-                window.is_in_input_region(&(pos - render_location.to_f64()))
-            })
-            .cloned()
+        for entry in &stack.windows {
+            let window = &entry.window;
+            let (scale, clip) = (entry.scale, entry.clip);
+            if self.clipped_out_with(window, pos, scale, clip) {
+                continue;
+            }
+            // In the window's own coordinates, so that a window merely
+            // drawn smaller is tested against the space it actually
+            // covers. The bounding box is the full size the `Space` holds
+            // it at; against the raw pointer position it claims the screen
+            // around a thumbnail as well as the thumbnail.
+            let pos = self.unscaled_with(window, pos, scale);
+            if !entry.bbox.to_f64().contains(pos) {
+                continue;
+            }
+            // Where the surface is drawn, not where the window is mapped —
+            // the same correction `surface_under` makes below.
+            let render_location = entry.location - window.geometry().loc;
+            if window.is_in_input_region(&(pos - render_location.to_f64())) {
+                return Some(window.clone());
+            }
+        }
+        None
     }
 
     /// Whether a point falls on the part of a window that is cropped away.
