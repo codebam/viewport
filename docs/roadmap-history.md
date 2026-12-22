@@ -328,6 +328,39 @@ nix develop --command bash -euo pipefail -c 'cd crates/viewport-shell-servo && c
 command; CI's `excluded-crates` job continues to check the manifest and
 lockfile through `cargo deny`.
 
+## W1C-12 — Smithay fork `DrmLeaseState::drop` — fixed
+
+`DrmLeaseState::drop` now captures the type-erased `GlobalRemover` in
+`new_with_filter` and calls `remove_global` while the global is still held, so
+dropping a lease state withdraws its `wp_drm_lease_device_v1` global instead of
+leaving a stale duplicate for every GPU reopen. Fixed in the Smithay fork at
+`a5c36653` and landed at `dd7f7435` (merged `4fe5a61f`), with the fork patch
+notes and the two `recovery.rs` comments updated; the fork's own regression
+test asserts the global is gone after drop.
+
+## F16 — hostile virtual-keyboard keymaps — landed
+
+`tests/virtual-keyboard-client.c` gained `--hostile-keymaps`, which sends
+zero-length, `u32::MAX`-declared and truncated `xkb_v1` keymap memfds over
+`zwp_virtual_keyboard_v1`. `tests/virtual-keyboard-keymap.test.sh` runs it
+against a headless compositor and checks that the compositor survives, a
+refused replacement leaves the accepted keymap in place, and a fresh virtual
+keyboard still works after refusals; the six server-side keymap refusals are
+counted. Landed at `2ba5003d` (merged `de74d71c`) and registered in
+`scripts/integration.sh`.
+
+## Minor cleanups — landed
+
+- The optional `FadeSnapshot::popups` → `Arc` allocation cleanup in
+  `crates/viewport/src/fade.rs` is done: `FadeSnapshot::popups` is now an
+  `Arc<HashMap<ObjectId, f32>>` shared across frames, replacing Wave 4A's
+  thread-local `shared_popup_alphas` cache in `render_frame.rs` (`3dc6c2f1`,
+  merged `8735c7e4`).
+- The stale pre-unmap configure handling at `tests/paint-client.c:349-353` is
+  fixed: the client acknowledges a configure that arrives after its null-buffer
+  unmap commit has set the local `unmapped` flag, and returns without starting
+  the draw loop or closing itself (`2a659f00`, merged `4d6611c8`).
+
 ## Where the retired entries landed
 
 The six entries named at the top of this page came off the list; each is now
