@@ -4,6 +4,27 @@
 
 use super::*;
 
+/// Whether `VIEWPORT_UNSAFE_NO_CONSENT=1` permits the no-UI headless fallback.
+///
+/// Same debug-build-only rule as `VIEWPORT_IPC_TRUST_EXE` in `ipc.rs`: an
+/// environment variable must not turn a missing consent UI into an
+/// unconsented screen share in a shipped release build. A release build
+/// refuses it and logs the refusal; a debug build honours it for the isolated
+/// headless tests.
+fn no_consent_allowed(value: Option<std::ffi::OsString>, debug_build: bool) -> bool {
+    let requested = value.as_deref() == Some(std::ffi::OsStr::new("1"));
+    if !debug_build {
+        if requested {
+            tracing::warn!(
+                "VIEWPORT_UNSAFE_NO_CONSENT=1: refused — the headless no-consent \
+                 screen-share fallback is debug-build only; build a debug binary to use it"
+            );
+        }
+        return false;
+    }
+    requested
+}
+
 impl ViewportState {
     /// Start sharing an output, and say which PipeWire node to watch.
     ///
@@ -1430,21 +1451,26 @@ impl ViewportState {
 
         // No trusted UI means no consent. Sharing a fallback source here used
         // to expose the desktop after a shell crash or during startup.
-        if !self.shell_can_draw()
-            && std::env::var("VIEWPORT_UNSAFE_NO_CONSENT").as_deref() != Ok("1")
-        {
+        //
+        // `VIEWPORT_UNSAFE_NO_CONSENT=1` is a debug-build-only test escape
+        // hatch (see `no_consent_allowed`): a release build refuses it and
+        // logs the refusal, so an inherited environment variable cannot turn
+        // a missing shell into an unconsented screen share.
+        if !self.shell_can_draw() {
+            if no_consent_allowed(
+                std::env::var_os("VIEWPORT_UNSAFE_NO_CONSENT"),
+                cfg!(debug_assertions),
+            ) {
+                let source = sources.into_iter().next().expect("checked above");
+                tracing::warn!(
+                    "VIEWPORT_UNSAFE_NO_CONSENT=1: sharing {} without asking (debug build)",
+                    source.describe()
+                );
+                self.begin_cast(source, 0, crate::screencast::Reply::Cast(reply));
+                return;
+            }
             tracing::warn!("refusing screen sharing because no consent UI is available");
             let _ = reply.try_send(Err("no consent UI is available".to_owned()));
-            return;
-        }
-
-        if !self.shell_can_draw() {
-            let source = sources.into_iter().next().expect("checked above");
-            tracing::warn!(
-                "VIEWPORT_UNSAFE_NO_CONSENT=1: sharing {} without asking",
-                source.describe()
-            );
-            self.begin_cast(source, 0, crate::screencast::Reply::Cast(reply));
             return;
         }
 
@@ -3163,6 +3189,60 @@ mod remote_clipboard_tests {
             holder(&state),
             None,
             "a blank copy is not one to serve either"
+        );
+    }
+}
+
+#[cfg(test)]
+mod consent_gate_tests {
+    use super::no_consent_allowed;
+
+    /// `VIEWPORT_UNSAFE_NO_CONSENT=1` is the headless test fallback, and like
+    /// `VIEWPORT_IPC_TRUST_EXE` it is honoured only in a debug build. A
+    /// release build refuses it, whether or not the variable is set, so an
+    /// environment variable cannot bypass portal consent in a shipped build.
+    #[test]
+    fn the_no_consent_fallback_is_debug_build_only() {
+        let on = Some(std::ffi::OsString::from("1"));
+        assert!(
+            no_consent_allowed(on.clone(), true),
+            "a debug build honours VIEWPORT_UNSAFE_NO_CONSENT=1 for the headless tests"
+        );
+        assert!(
+            !no_consent_allowed(on.clone(), false),
+            "a release build must refuse VIEWPORT_UNSAFE_NO_CONSENT=1"
+        );
+        assert!(!no_consent_allowed(Some("0".into()), true));
+        assert!(!no_consent_allowed(None, true));
+        assert!(!no_consent_allowed(None, false));
+    }
+
+    /// The picker must decide through the build-gated helper rather than
+    /// reading the environment itself: a direct `env::var` comparison in the
+    /// fallback branch would mark the shipped behaviour unchanged.
+    #[test]
+    fn the_screencast_picker_gates_the_fallback_on_the_build_profile() {
+        let source = include_str!("screencast.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn open_screencast_picker(")
+            .expect("open_screencast_picker in the source");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    }\n")
+            .expect("the end of open_screencast_picker");
+        let body = &rest[..end];
+        assert!(
+            body.contains("std::env::var_os(\"VIEWPORT_UNSAFE_NO_CONSENT\")"),
+            "the picker has to read the escape hatch"
+        );
+        assert!(
+            body.contains("no_consent_allowed(") && body.contains("cfg!(debug_assertions)"),
+            "the fallback must be gated on cfg!(debug_assertions)"
+        );
+        assert!(
+            body.contains("refusing screen sharing because no consent UI is available"),
+            "the no-UI path still fails closed with a warning"
         );
     }
 }
