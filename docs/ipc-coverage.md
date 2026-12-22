@@ -240,7 +240,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `screencast.pick`/`screencast.pick.done` | — | — (need a portal chooser drawn by a shell; the restore suite drives the portal over D-Bus, not these socket events) | **not tested (chooser)** |
 | `screencast.active` | — | `shell-session-ipc` (replay: `active: false`) | pass |
 | `shortcuts.pick`/`shortcuts.pick.done` | — | — (need the portal + a chooser dialogue; see `global_shortcuts.rs` for the bus half) | **not tested (chooser)** |
-| `shell.reload` | — | — (only from `--watch-shell` file changes / reconnect; `input.key` cannot reach the configured `reload` binding, so there is no socket trigger) | **not tested (trigger limit)** |
+| `shell.reload` | — | `tests/shell-reload.test.sh` (an atomic save of the watched page under `--watch-shell` emits `shell.reload` within 5s) | pass |
 | `extensions.list` | — | `control_socket` `the_extension_messages_round_trip_over_the_socket` (answer to `extensions.query`; also replayed by `view.query`) | pass |
 | `extensions.changed` | — | `control_socket` (broadcast by `extensions.reload` with the bumped revision, and by `config.extensions` disabling the probe) | pass |
 | `error` | `control_socket` (malformed, unknown, bad type) + `msg_cli` (`--raw`) | new error paths via `viewport msg` (exit 2 / exit 1 strings) | pass |
