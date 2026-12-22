@@ -11,6 +11,7 @@
 // fade uses — over a from/to pair rather than a kept frame.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -57,11 +58,12 @@ pub struct FadeTracker {
 /// (alpha < 1.0), keyed by the popup surface's `ObjectId`; a missing key is
 /// fully drawn, which is the renderer's rule for `Frame::popup_alphas` and the
 /// reason the empty snapshot is the right answer before the first presented
-/// round.
+/// round. It is shared as an `Arc` so every frame built from this snapshot
+/// reuses one allocation instead of cloning the map per output.
 #[derive(Debug, Default, Clone)]
 pub struct FadeSnapshot {
     pub dim: HashMap<u32, f32>,
-    pub popups: HashMap<ObjectId, f32>,
+    pub popups: Arc<HashMap<ObjectId, f32>>,
 }
 
 impl FadeTracker {
@@ -198,7 +200,6 @@ mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
 
     use smithay::reexports::wayland_server::backend::protocol::Message;
     use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData};
@@ -751,5 +752,22 @@ mod tests {
         tracker.prune_popups(|id| id == &second);
         assert!(!tracker.popup_fades.contains_key(&first));
         assert!(tracker.popup_fades.contains_key(&second));
+    }
+
+    /// `FadeSnapshot::popups` is an `Arc` so every output frame built from one
+    /// snapshot shares the same map without cloning it per output.
+    #[test]
+    fn fade_snapshot_clone_shares_the_popups_allocation() {
+        let mut popups = HashMap::new();
+        popups.insert(ObjectId::null(), 0.5_f32);
+        let snapshot = FadeSnapshot {
+            dim: HashMap::new(),
+            popups: Arc::new(popups),
+        };
+        let cloned = snapshot.clone();
+        assert!(Arc::ptr_eq(&snapshot.popups, &cloned.popups));
+        assert_eq!(snapshot.popups.get(&ObjectId::null()), Some(&0.5_f32));
+        assert_eq!(Arc::strong_count(&snapshot.popups), 2);
+        assert!(FadeSnapshot::default().popups.is_empty());
     }
 }
