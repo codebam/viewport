@@ -14580,6 +14580,16 @@ if (mode !== 'scrolling') {
       fixture.value(el, 'border-top-style') === 'solid');
   }
 
+  /* The bar's height is the `--bar` variable the bar's own layout stands on;
+     30px is the value the shell is drawn with, and var() resolves off the
+     document element like every other root variable. */
+  {
+    const bar = new El('header');
+    bar.className = 'bar';
+    bar.parentElement = documentElement;
+    check('the bar is 30px tall', sheet.value(bar, 'height') === '30px');
+  }
+
   /* Every `display: grid` has a fallback, which is a portability assertion
      rather than a matter of taste.
    *
