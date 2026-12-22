@@ -18,7 +18,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::EventLoop;
 use smithay::utils::{Rectangle, Transform};
 
-use crate::state::{live_surfaces, ViewportState};
+use crate::state::ViewportState;
 
 pub fn init(
     event_loop: &mut EventLoop<'static, ViewportState>,
@@ -486,9 +486,9 @@ pub fn init(
                             },
                         );
                     }
-                    for surface in live_surfaces(state.shell_client_surfaces()) {
+                    for surface in state.live_shell_pages() {
                         take_presentation_feedback_surface_tree(
-                            &surface,
+                            surface,
                             &mut feedback,
                             |_, _| Some(output.clone()),
                             |surface, _| {
@@ -539,8 +539,11 @@ pub fn init(
                 // this is where their frame callbacks fire.
                 let at = state.start_time.elapsed();
                 // Once, not once per window: this walks every surface on the
-                // output already.
-                state.release_frame_barriers(&output, at);
+                // output already — and only when a surface has actually asked
+                // for a barrier, since nothing can be waiting otherwise.
+                if state.barrier_activity() {
+                    state.release_frame_barriers(&output, at);
+                }
                 state.arm_barrier_tick();
                 state.send_unthrottled_output_frames(&output, at, true, false);
 

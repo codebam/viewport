@@ -49,8 +49,8 @@ mod screencast;
 mod shell_lifecycle;
 
 pub(crate) use capture::capture_expected_size;
+pub(crate) use capture::HitStack;
 pub(crate) use config_apply::input_event_map;
-pub(crate) use frame_barriers::live_surfaces;
 pub(crate) use lock_power::lock_frame_has_landed;
 pub(crate) use outputs::{install_output_global, remove_output_global, IccBakeResult, IccLoaded};
 pub use shell_lifecycle::ClientState;

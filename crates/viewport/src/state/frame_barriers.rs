@@ -16,12 +16,12 @@ use super::*;
 /// `live_lock_walk_tests`, which holds every walk to it.
 ///
 /// The backends' presentation-feedback, dmabuf-feedback and frame-callback
-/// passes go through it too, for the same reason and with the same
-/// requirement; `every_client_surface_walk_keeps_the_live_ones` names them.
-pub(crate) fn live_surfaces(surfaces: Vec<WlSurface>) -> impl Iterator<Item = WlSurface> {
-    surfaces.into_iter().filter(smithay::utils::IsAlive::alive)
-}
-
+/// passes go through the same borrowed iterators,
+/// [`ViewportState::live_shell_pages`] and [`ViewportState::live_wallpapers`],
+/// for the same reason and with the same requirement;
+/// `every_client_surface_walk_keeps_the_live_ones` names them. They are
+/// borrowed rather than allocated: these are per-output, per-frame walks, and
+/// collecting a `Vec<WlSurface>` cloned every handle on every presented frame.
 impl ViewportState {
     /// The lock surfaces that still exist, for the per-frame and per-vblank
     /// walks.
@@ -41,14 +41,19 @@ impl ViewportState {
             .filter(|lock| smithay::utils::IsAlive::alive(lock.wl_surface()))
     }
 
-    fn live_shell_pages(&self) -> impl Iterator<Item = &WlSurface> + '_ {
+    /// The shell's live pages, borrowed: the per-frame feedback, callback
+    /// and barrier walks iterate these without allocating a `Vec<WlSurface>`
+    /// or cloning every handle on each presented frame.
+    pub(crate) fn live_shell_pages(&self) -> impl Iterator<Item = &WlSurface> + '_ {
         self.shell_clients
             .iter()
             .filter_map(|shell| shell.surface())
             .filter(|surface| smithay::utils::IsAlive::alive(*surface))
     }
 
-    fn live_wallpapers(&self) -> impl Iterator<Item = &WlSurface> + '_ {
+    /// The wallpaper terminals that still exist, borrowed for the same
+    /// per-frame walks.
+    pub(crate) fn live_wallpapers(&self) -> impl Iterator<Item = &WlSurface> + '_ {
         self.background_terminals
             .iter()
             .filter_map(|background| background.surface())
@@ -433,6 +438,69 @@ impl ViewportState {
         waiting
     }
 
+    /// Whether any surface has ever been seen asking for a fifo barrier or a
+    /// commit-timing deadline.
+    ///
+    /// Set on the committing surface by [`Self::note_barrier_request`] (and
+    /// by the full walk in [`Self::barriers_outstanding`]), cleared only at
+    /// the end of a barrier tick's quiet stretch. A desk where no client has
+    /// ever used either protocol answers false, and the per-vblank release
+    /// walk and the per-commit arming are both skipped — the walk over every
+    /// surface tree is the cost this flag exists to avoid.
+    pub fn barrier_activity(&self) -> bool {
+        self.barrier_ever_armed.get()
+    }
+
+    /// Notice a fifo or commit-timing request on the committing surface
+    /// itself.
+    ///
+    /// Both protocols answer inside Smithay through their own pre-commit
+    /// hooks, so there is no compositor callback when a client sets a
+    /// barrier or a deadline. What there is, for every surface from creation,
+    /// is the compositor's own pre-commit hook (`new_surface` installs it
+    /// before the protocol hooks and before a commit can block), and looking
+    /// at the committing surface's state there is O(1) against walking every
+    /// window, layer, shell page, lock screen and wallpaper on the desk.
+    ///
+    /// A surface that uses commit-timing keeps its barrier state in
+    /// `data_map`; a fifo request sits in `FifoCachedState`'s pending or
+    /// current half, or as a cached barrier, and `CommitTimerStateUserData`'s
+    /// pending timestamp covers the first commit of a timer — the one whose
+    /// hook has not run yet when ours does, and the one that can block.
+    pub fn note_barrier_request(&self, surface: &WlSurface) {
+        use smithay::wayland::commit_timing::{
+            CommitTimerBarrierStateUserData, CommitTimerStateUserData,
+        };
+        use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState};
+
+        if self.barrier_ever_armed.get() {
+            return;
+        }
+        let asks = smithay::wayland::compositor::with_states(surface, |states| {
+            let mut fifo_request = states.cached_state.get::<FifoCachedState>();
+            let pending = *fifo_request.pending();
+            let current = *fifo_request.current();
+            let mut fifo = states.cached_state.get::<FifoBarrierCachedState>();
+            pending.set_barrier
+                || pending.wait_barrier
+                || current.set_barrier
+                || current.wait_barrier
+                || fifo.current().barrier.is_some()
+                || fifo.pending().barrier.is_some()
+                || states
+                    .data_map
+                    .get::<CommitTimerBarrierStateUserData>()
+                    .is_some()
+                || states
+                    .data_map
+                    .get::<CommitTimerStateUserData>()
+                    .is_some_and(|state| state.borrow().timestamp.is_some())
+        });
+        if asks {
+            self.barrier_ever_armed.set(true);
+        }
+    }
+
     /// Keep a clock running while a client is blocked on a barrier.
     ///
     /// This is the half that was missing when these two protocols were first
@@ -448,6 +516,15 @@ impl ViewportState {
     /// nothing at all.
     pub fn arm_barrier_tick(&mut self) {
         if self.barrier_tick {
+            return;
+        }
+        // Nothing can be outstanding until a commit has been seen asking:
+        // `note_barrier_request` sets this flag on the committing surface,
+        // and the quiet stretch's verification walk clears it when every
+        // client has gone. Without it the full surface-tree walk below would
+        // run on every commit and every vblank for a desk that never used
+        // wp-fifo or wp-commit-timing.
+        if !self.barrier_ever_armed.get() {
             return;
         }
         if !self.barriers_outstanding() {
@@ -1023,8 +1100,8 @@ mod live_lock_walk_tests {
     /// passes as the lock surfaces, and a destroyed `WlSurface` panics the
     /// walk the same way. Their destroy handlers drop them as they die, but
     /// that is bookkeeping rather than the direct check above: every walk
-    /// over one of these lists keeps only the live ones too, through
-    /// `live_surfaces`.
+    /// over one of these lists keeps only the live ones too, through the
+    /// borrowed `live_shell_pages` / `live_wallpapers` iterators.
     ///
     /// That includes the backends, which walk the same lists for a different
     /// reason: presentation feedback, dmabuf feedback, scanout recording and
@@ -1036,9 +1113,14 @@ mod live_lock_walk_tests {
     /// a surface list is walked" because the accessors are defined in
     /// `shell_client.rs` and `background.rs`, and a definition is not a walk.
     ///
+    /// The allocating `shell_client_surfaces()` / `background_surfaces()`
+    /// accessors are forbidden on these per-frame walks: each allocated a
+    /// `Vec<WlSurface>` and cloned every handle per output per presented
+    /// frame. A walk that needs the live set uses the borrowed iterator.
+    ///
     /// `background_surface_for` is the same rule for one screen's wallpaper:
     /// it is asked per output, so it yields one surface rather than a list and
-    /// its callers filter it inline instead of through `live_surfaces`.
+    /// its callers filter it inline instead of through a borrowed iterator.
     /// `render_frame.rs` builds the frame's wallpaper from it, and was the one
     /// walk that handed the result straight to the renderer.
     #[test]
@@ -1054,27 +1136,56 @@ mod live_lock_walk_tests {
             let source = whole.split("#[cfg(test)]").next().unwrap_or(whole);
             let lines: Vec<&str> = source.lines().collect();
             for (at, line) in lines.iter().enumerate() {
-                let Some(needle) = [
-                    "shell_client_surfaces()",
-                    "background_surfaces()",
-                    "background_surface_for(",
-                ]
-                .into_iter()
-                .find(|needle| line.contains(needle)) else {
+                for allocating in ["shell_client_surfaces()", "background_surfaces()"] {
+                    assert!(
+                        !line.contains(allocating),
+                        "{name}:{} walks {allocating} on a per-frame pass; use the borrowed \
+                         live_shell_pages()/live_wallpapers() iterator",
+                        at + 1
+                    );
+                }
+                let Some(needle) = ["background_surface_for("]
+                    .into_iter()
+                    .find(|needle| line.contains(needle))
+                else {
                     continue;
                 };
-                // A list walk filters on its own line; a single-surface walk
-                // filters on the line after the accessor, inside the same
-                // chain, so look past the call itself.
+                // A single-surface walk filters on the line after the
+                // accessor, inside the same chain, so look past the call.
                 let hi = (at + 4).min(lines.len());
                 let window = lines[at..hi].join("\n");
                 assert!(
-                    window.contains("live_surfaces(") || window.contains("IsAlive::alive"),
+                    window.contains("IsAlive::alive"),
                     "{name}:{} walks {needle} without keeping only the live ones",
                     at + 1
                 );
             }
         }
+        // And the per-frame passes actually use the borrowed iterators — the
+        // fix is not merely the absence of the allocating accessors.
+        for (name, whole) in [
+            ("state/frame_clock.rs", include_str!("frame_clock.rs")),
+            ("udev.rs", include_str!("../udev.rs")),
+            ("winit.rs", include_str!("../winit.rs")),
+        ] {
+            let source = whole.split("#[cfg(test)]").next().unwrap_or(whole);
+            assert!(
+                source.contains("live_shell_pages()"),
+                "{name} must walk the shell's pages through the borrowed iterator"
+            );
+        }
+        let udev = include_str!("../udev.rs");
+        let udev = udev.split("#[cfg(test)]").next().unwrap_or(udev);
+        assert!(
+            udev.contains("live_wallpapers()"),
+            "udev.rs must walk the wallpapers through the borrowed iterator"
+        );
+        let clock = include_str!("frame_clock.rs");
+        let clock = clock.split("#[cfg(test)]").next().unwrap_or(clock);
+        assert!(
+            clock.contains("live_wallpapers()"),
+            "frame_clock.rs must walk the wallpapers through the borrowed iterator"
+        );
     }
 }
 
@@ -1165,6 +1276,87 @@ mod barrier_walk_tests {
         let rest = &source[start..];
         let end = rest.find("\n    }").unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    /// A barrier request is noticed on the committing surface (a pre-commit
+    /// hook, before the protocol hooks and before a commit can block), so the
+    /// per-commit arming and the per-vblank release walk are skipped on a
+    /// desk where no client has ever used wp-fifo or wp-commit-timing. The
+    /// full walk over every collection survives for the quiet-stretch check.
+    #[test]
+    fn barrier_arming_skips_the_full_walk_until_a_surface_asks() {
+        let barriers = include_str!("frame_barriers.rs");
+        let source = barriers.split("#[cfg(test)]").next().unwrap_or(barriers);
+        let arm = method(source, "pub fn arm_barrier_tick");
+        let gate = arm
+            .find("if !self.barrier_ever_armed.get() {")
+            .expect("arm_barrier_tick must gate on barrier activity");
+        let walk = arm
+            .find("if !self.barriers_outstanding() {")
+            .expect("the arm still consults barriers_outstanding");
+        assert!(
+            gate < walk,
+            "the unknown-desk gate must come before the surface-tree walk"
+        );
+
+        let note = method(source, "pub fn note_barrier_request");
+        for needle in [
+            "FifoCachedState",
+            "FifoBarrierCachedState",
+            "CommitTimerBarrierStateUserData",
+            "CommitTimerStateUserData",
+            "self.barrier_ever_armed.set(true)",
+        ] {
+            assert!(
+                note.contains(needle),
+                "note_barrier_request must inspect {needle} on the committing surface"
+            );
+        }
+
+        let activity = method(source, "pub fn barrier_activity");
+        assert!(
+            activity.contains("self.barrier_ever_armed.get()"),
+            "barrier_activity answers from the flag a notice sets"
+        );
+
+        let compositor = include_str!("../handlers/compositor.rs");
+        let compositor = compositor
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(compositor);
+        let hook_at = compositor
+            .find("fn new_surface(&mut self, surface: &WlSurface)")
+            .expect("new_surface");
+        let hook = &compositor[hook_at..];
+        let hook = &hook[..hook.find("\n    fn commit(").expect("commit")];
+        assert!(
+            hook.contains("state.note_barrier_request(surface);")
+                && hook.contains("state.arm_barrier_tick();"),
+            "the per-surface pre-commit hook must notice and arm the tick"
+        );
+
+        let udev = include_str!("../udev.rs");
+        let udev = udev.split("#[cfg(test)]").next().unwrap_or(udev);
+        let vblank_at = udev.find("pub fn on_vblank").expect("on_vblank");
+        let vblank = &udev[vblank_at..];
+        let vblank = &vblank[..vblank.find("pub fn render(").expect("render")];
+        let gate = vblank
+            .find("if self.barrier_activity() {")
+            .expect("on_vblank must gate release_frame_barriers");
+        let release = vblank
+            .find("self.release_frame_barriers(&output, at);")
+            .expect("the release walk");
+        assert!(
+            gate < release,
+            "the per-vblank release walk must be behind the activity gate"
+        );
+
+        let winit = include_str!("../winit.rs");
+        let winit = winit.split("#[cfg(test)]").next().unwrap_or(winit);
+        assert!(
+            winit.contains("if state.barrier_activity() {"),
+            "winit's per-redraw release walk must be gated too"
+        );
     }
 
     /// The quiet stretch is a second of wall time, however fast the fastest

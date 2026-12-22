@@ -336,6 +336,14 @@ pub struct LayerFrame {
 /// One window, and everything about drawing it that is not the window itself.
 pub struct WindowFrame {
     pub window: Window,
+    /// The window's live popups and their offsets from it, walked once for
+    /// the presented round by `round_window_snapshot`. Drawn unclipped over
+    /// the window's hole, in this order, before the border sides and the
+    /// window's own surface.
+    pub popups: Vec<(
+        smithay::desktop::PopupKind,
+        Point<i32, smithay::utils::Logical>,
+    )>,
     pub location: Point<i32, Physical>,
     /// The hole the shell drew, which the surface is cropped to.
     pub clip: Option<Rectangle<i32, Physical>>,
@@ -784,6 +792,7 @@ where
 
     for WindowFrame {
         window,
+        popups,
         location,
         origin,
         clip,
@@ -817,79 +826,80 @@ where
         // — and the crop describes the hole the shell drew for the *window*.
         // Cropping the popup to it cuts a Firefox menu off at the window edge,
         // or removes it entirely when it opens past one.
-        use smithay::desktop::PopupManager;
+        //
+        // The list comes from the presented round's snapshot: one
+        // `popups_for_surface` walk for the round, not one per output here and
+        // another in the frame builder.
         use smithay::reexports::wayland_server::Resource as _;
         use smithay::wayland::seat::WaylandFocus as _;
-        if let Some(surface) = window.wl_surface() {
-            let geometry = window.geometry();
-            for (popup, offset) in PopupManager::popups_for_surface(&surface) {
-                // The same arithmetic Smithay uses inside
-                // `Window::render_elements`, including the window's own
-                // geometry offset — a client with shadows draws its window
-                // inside a larger surface, and a menu is anchored to the
-                // window.
-                let asked = *location
-                    + (geometry.loc + offset - popup.geometry().loc)
-                        .to_f64()
-                        .to_physical(scale)
-                        .to_i32_round();
-                // An input method's candidate list is the one popup with no
-                // positioner: `popups_for_surface` reports the caret as its
-                // offset and `PopupKind::geometry` reports the caret again, so
-                // the arithmetic above cancels and the list lands at the
-                // window's corner — off the screen when the window's corner is
-                // near an edge. `crate::text` places it at the caret and holds
-                // it inside this output instead — and only draws it here when
-                // the caret is on this output, so a window straddling two
-                // monitors gets one list rather than one clamped into each.
-                let at = match input_method_popup_placement(
-                    &popup,
-                    *location,
-                    geometry.size,
-                    frame.output_geometry,
-                    scale,
-                ) {
-                    PopupPlacement::At(at) => at,
-                    PopupPlacement::Smithay => asked,
-                    PopupPlacement::Elsewhere => continue,
-                };
-                // fadePopups: a popup eases in over its leaf's duration. The
-                // alpha was worked out by the frame builder, which is where
-                // the state the fade reads lives.
-                let popup_alpha = frame
-                    .popup_alphas
-                    .get(&popup.wl_surface().id())
-                    .copied()
-                    .unwrap_or(1.0);
-                surface_buf.clear();
-                render_surface_tree_with_effect(
-                    renderer,
-                    popup.wl_surface(),
-                    at,
-                    scale,
-                    popup_alpha,
-                    Kind::Unspecified,
-                    // A menu over a blurred window blurs too: the popup
-                    // inherits the rule the window was drawn under, so the
-                    // glass does not end at the window's own surface.
-                    *blur,
-                    effects,
-                    &mut surface_buf,
-                );
-                // Shrunk with the window it belongs to. Uncropped still — a
-                // menu is entitled to overflow its window — but a full-size
-                // menu over a thumbnail belongs to neither.
-                if (*window_scale - 1.0).abs() > f64::EPSILON {
-                    elements.extend(surface_buf.drain(..).map(|element| {
-                        OutputElement::from(RescaleRenderElement::from_element(
-                            element,
-                            *origin,
-                            *window_scale,
-                        ))
-                    }));
-                } else {
-                    elements.extend(surface_buf.drain(..).map(OutputElement::from));
-                }
+        let geometry = window.geometry();
+        for (popup, offset) in popups {
+            // The same arithmetic Smithay uses inside
+            // `Window::render_elements`, including the window's own
+            // geometry offset — a client with shadows draws its window
+            // inside a larger surface, and a menu is anchored to the
+            // window.
+            let asked = *location
+                + (geometry.loc + *offset - popup.geometry().loc)
+                    .to_f64()
+                    .to_physical(scale)
+                    .to_i32_round();
+            // An input method's candidate list is the one popup with no
+            // positioner: `popups_for_surface` reports the caret as its
+            // offset and `PopupKind::geometry` reports the caret again, so
+            // the arithmetic above cancels and the list lands at the
+            // window's corner — off the screen when the window's corner is
+            // near an edge. `crate::text` places it at the caret and holds
+            // it inside this output instead — and only draws it here when
+            // the caret is on this output, so a window straddling two
+            // monitors gets one list rather than one clamped into each.
+            let at = match input_method_popup_placement(
+                popup,
+                *location,
+                geometry.size,
+                frame.output_geometry,
+                scale,
+            ) {
+                PopupPlacement::At(at) => at,
+                PopupPlacement::Smithay => asked,
+                PopupPlacement::Elsewhere => continue,
+            };
+            // fadePopups: a popup eases in over its leaf's duration. The
+            // alpha was worked out by the frame builder, which is where
+            // the state the fade reads lives.
+            let popup_alpha = frame
+                .popup_alphas
+                .get(&popup.wl_surface().id())
+                .copied()
+                .unwrap_or(1.0);
+            surface_buf.clear();
+            render_surface_tree_with_effect(
+                renderer,
+                popup.wl_surface(),
+                at,
+                scale,
+                popup_alpha,
+                Kind::Unspecified,
+                // A menu over a blurred window blurs too: the popup
+                // inherits the rule the window was drawn under, so the
+                // glass does not end at the window's own surface.
+                *blur,
+                effects,
+                &mut surface_buf,
+            );
+            // Shrunk with the window it belongs to. Uncropped still — a
+            // menu is entitled to overflow its window — but a full-size
+            // menu over a thumbnail belongs to neither.
+            if (*window_scale - 1.0).abs() > f64::EPSILON {
+                elements.extend(surface_buf.drain(..).map(|element| {
+                    OutputElement::from(RescaleRenderElement::from_element(
+                        element,
+                        *origin,
+                        *window_scale,
+                    ))
+                }));
+            } else {
+                elements.extend(surface_buf.drain(..).map(OutputElement::from));
             }
         }
 
@@ -2533,7 +2543,7 @@ mod tests {
             .expect("the window loop in layers");
         let body = &source[layers_at + window_loop..];
         let popups_at = body
-            .find("PopupManager::popups_for_surface")
+            .find("for (popup, offset) in popups {")
             .expect("the popup push block");
         let overlay_at = body
             .find("for (id, side) in overlay {")
@@ -2548,6 +2558,11 @@ mod tests {
         assert!(
             overlay_at < surface_at,
             "floating border overlay sides must be pushed before the window's own surface"
+        );
+        let window_body = &body[..body.find("\nfn push_layer<R>").expect("the end of layers")];
+        assert!(
+            !window_body.contains("PopupManager::popups_for_surface"),
+            "the window's popups come from the round's snapshot, not a per-output walk"
         );
     }
 

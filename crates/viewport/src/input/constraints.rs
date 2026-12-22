@@ -9,7 +9,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::compositor::RectangleKind;
 
-use crate::state::ViewportState;
+use crate::state::{HitStack, ViewportState};
 use crate::views::NO_VIEW;
 
 /// How many rectangles [`ConfineRects`] keeps inline before spilling to the
@@ -242,6 +242,21 @@ impl ViewportState {
         confine_to: Option<&Confinement>,
         time: InputTime,
     ) {
+        let stack = self.hit_stack();
+        self.move_pointer_in(from, delta, confine_to, time, &stack);
+    }
+
+    /// The same motion with the event's window stack already resolved, so the
+    /// surface under the new point and the follow-mouse window test share one
+    /// traversal with the `surface_under(from)` the caller took.
+    pub(super) fn move_pointer_in(
+        &mut self,
+        from: Point<f64, Logical>,
+        delta: Point<f64, Logical>,
+        confine_to: Option<&Confinement>,
+        time: InputTime,
+        stack: &HitStack,
+    ) {
         // The caller has a pointer by definition — every one of them gave up
         // already when there was none — so this cannot fail.
         let Some(pointer) = self.seat.get_pointer() else {
@@ -268,7 +283,7 @@ impl ViewportState {
         }
 
         let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under(pos);
+        let under = self.surface_under_in(pos, stack);
         let on_shell = under.is_none();
         pointer.motion(
             self,
@@ -320,12 +335,12 @@ impl ViewportState {
                     }
                 }
             }
-            if let Some(window) = self.window_under(pos) {
+            if let Some(window) = self.window_under_in(pos, stack) {
                 // The hover test is inset, not the click test: this block is
                 // the only caller that asks, and the click, wheel and drag
                 // paths call `window_under` directly — the user aimed at what
                 // they clicked, so a decoration margin still takes the hit.
-                // `window_under` itself is shared with the click path and is
+                // `window_under_in` itself is shared with the click path and is
                 // left alone for exactly that reason. A point in the margin
                 // answers "no window under", which the threshold logic below
                 // already treats as not-yet-arrived: `follow_mouse_pos`
@@ -333,7 +348,7 @@ impl ViewportState {
                 // is genuinely inside the window.
                 if self.follow_mouse_shrink > 0.0
                     && !ViewportState::inside_shrunk(
-                        self.space.element_bbox(&window).unwrap_or_default(),
+                        stack.bbox_of(&window).unwrap_or_default(),
                         pos,
                         self.follow_mouse_shrink,
                     )
