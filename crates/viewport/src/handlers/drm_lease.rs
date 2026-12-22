@@ -272,6 +272,22 @@ mod tests {
             "the leased CRTC must be in the unavailable set, not only the scanning ones"
         );
 
+        // Duplicates and overlap across the two sets collapse, and either set
+        // alone still reserves what it names.
+        assert_eq!(
+            unavailable_crtcs([0u32, 0, 1], [1u32, 2, 2]),
+            std::collections::HashSet::from([0, 1, 2])
+        );
+        assert_eq!(
+            unavailable_crtcs([0u32], []),
+            std::collections::HashSet::from([0])
+        );
+        assert_eq!(
+            unavailable_crtcs([], [7u32]),
+            std::collections::HashSet::from([7])
+        );
+        assert!(unavailable_crtcs([] as [u32; 0], [] as [u32; 0]).is_empty());
+
         let claim = |crtc: u32| Some((crtc, ()));
         assert_eq!(
             claim_lease_crtc([0u32, 1, 2, 3], &mut taken, claim),

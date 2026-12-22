@@ -405,6 +405,12 @@ pub struct Udev {
     /// False between a VT switch away and the switch back. Every device fd is
     /// revoked in that window, so committing a frame would fail.
     pub active: bool,
+    /// A hotplug/scan event arrived while `active` was false and the resume
+    /// still has to replay the connector scan and output config.
+    pub pending_rescan: bool,
+    /// The primary render node `ViewportState::syncobj_state` was built on,
+    /// so a primary-GPU change can rebuild it.
+    pub syncobj_node: Option<DrmNode>,
     /// Frame pacing counters. `None` unless `VIEWPORT_FRAME_LOG` is set.
     pub frame_log: Option<FrameLog>,
     /// The last vblank on each output, rather than the newest on any of them.
@@ -464,6 +470,12 @@ pub struct PendingAdd {
     pub attempts: u32,
     /// When it was last tried, for the backoff to measure from.
     pub tried_at: std::time::Instant,
+}
+
+/// Whether a udev connector event must wait for the session to come back
+/// rather than programming modes on revoked fds.
+fn changed_needs_rescan(active: bool) -> bool {
+    !active
 }
 
 /// Which device index the default points at: the first card that is online,
@@ -843,14 +855,24 @@ pub fn init(
         .insert_source(udev, move |event, _, state| match event {
             UdevEvent::Changed { device_id } => {
                 if DrmNode::from_dev_id(device_id).is_ok() {
-                    state.on_connectors_changed();
-                    // A monitor that comes back is a new output as far as the
-                    // scan is concerned: mapped to the right of everything
-                    // else, in connector-enumeration order, turned the way it
-                    // left the factory. The arrangement it had, and then the
-                    // config file, put it back.
-                    state.restore_output_layout();
-                    state.apply_output_config();
+                    let active = state.udev.as_ref().is_none_or(|udev| udev.active);
+                    if changed_needs_rescan(active) {
+                        // The fds are revoked while switched away; programming
+                        // a mode on them fails. Remember to replay the scan
+                        // and config when the session comes back.
+                        if let Some(udev) = state.udev.as_mut() {
+                            udev.pending_rescan = true;
+                        }
+                    } else {
+                        state.on_connectors_changed();
+                        // A monitor that comes back is a new output as far as
+                        // the scan is concerned: mapped to the right of
+                        // everything else, in connector-enumeration order,
+                        // turned the way it left the factory. The arrangement
+                        // it had, and then the config file, put it back.
+                        state.restore_output_layout();
+                        state.apply_output_config();
+                    }
                 }
             }
             UdevEvent::Added { device_id, path } => state.on_gpu_added(device_id, &path),
@@ -911,6 +933,8 @@ pub fn init(
         input_devices: Vec::new(),
         blanked: false,
         active: true,
+        pending_rescan: false,
+        syncobj_node: None,
         frame_log: FrameLog::from_env(),
         last_vblank_by_output: HashMap::new(),
         committed_since_flip: false,
@@ -945,6 +969,9 @@ pub fn init(
     //
     // A GPU that cannot be opened is skipped with a warning. One card failing
     // is a monitor that stays dark; refusing to start is every monitor dark.
+    // The failure is queued for the watchdog's backoff so a card whose driver
+    // was still binding can come up later instead of staying dark for good.
+    let mut retry_pending = false;
     for other in candidates.iter().filter(|c| **c != card) {
         let other_render = client_render_node(other);
         // Before the borrow below, which takes all of `state`: this card's
@@ -1006,8 +1033,32 @@ pub fn init(
             }
             Err(e) => {
                 tracing::warn!("{other:?} could not be opened ({e:#}); its outputs stay dark");
+                let now = std::time::Instant::now();
+                let position = crate::recovery::pending_add_position(
+                    &udev.pending_adds,
+                    other.dev_id(),
+                    |pending: &PendingAdd| pending.card.dev_id(),
+                );
+                match position {
+                    Some(position) => {
+                        let pending = &mut udev.pending_adds[position];
+                        pending.attempts = pending.attempts.saturating_add(1);
+                        pending.tried_at = now;
+                    }
+                    None => udev.pending_adds.push(PendingAdd {
+                        card: *other,
+                        attempts: 1,
+                        tried_at: now,
+                    }),
+                }
+                retry_pending = true;
             }
         }
+    }
+    if retry_pending {
+        // Drain this on the watchdog's backoff, the same as a card that
+        // arrived mid-session and would not open yet.
+        state.watch_gpus();
     }
 
     if let Some(udev) = state.udev.as_ref() {
@@ -1110,18 +1161,28 @@ pub fn init(
     // has no way to say "actually, no", so a global on a device that cannot do
     // it is a client waiting for a signal that never arrives.
     {
-        let import_device = state
-            .udev
-            .as_ref()
-            .map(|udev| udev.primary().manager.device().device_fd().clone());
-        if let Some(import_device) = import_device {
-            if smithay::wayland::drm_syncobj::supports_syncobj_eventfd(&import_device) {
+        let import = state.udev.as_ref().and_then(|udev| {
+            if udev.devices.is_empty() {
+                return None;
+            }
+            let primary = udev.primary();
+            Some((
+                primary.render_node,
+                primary.manager.device().device_fd().clone(),
+            ))
+        });
+        if let Some((node, import_device)) = import {
+            let supported = smithay::wayland::drm_syncobj::supports_syncobj_eventfd(&import_device);
+            if supported {
                 state.syncobj_state = Some(smithay::wayland::drm_syncobj::DrmSyncobjState::new::<
                     ViewportState,
                 >(&state.display_handle, import_device));
                 tracing::info!("explicit sync is available on this gpu");
             } else {
                 tracing::info!("this gpu has no syncobj eventfd; implicit sync only");
+            }
+            if let Some(udev) = state.udev.as_mut() {
+                udev.syncobj_node = Some(node);
             }
         }
     }
@@ -1293,7 +1354,8 @@ impl ViewportState {
         let Some(mut udev) = self.udev.take() else {
             return;
         };
-        if let Some(primary) = udev.devices.first_mut() {
+        if !udev.devices.is_empty() {
+            let primary = udev.primary_mut();
             match &mut primary.renderer {
                 Gpu::Vulkan(_) => self.advertise_background_effects_vulkan(),
                 Gpu::Gles(gles) => {
@@ -1315,7 +1377,10 @@ impl ViewportState {
     fn update_udev_dmabuf_feedback(&mut self) {
         let policy = cross_gpu_policy();
         let Some((render, per_device)) = self.udev.as_ref().and_then(|udev| {
-            let render = udev.devices.first()?.render_node;
+            if udev.devices.is_empty() {
+                return None;
+            }
+            let render = udev.primary().render_node;
             let per_device: Vec<Vec<smithay::backend::allocator::Format>> = udev
                 .devices
                 .iter()
@@ -1406,6 +1471,51 @@ impl ViewportState {
             .map(|node| (node, formats));
     }
 
+    /// Recompute every global bound to the primary GPU after a slot is
+    /// removed or replaced: dmabuf default feedback, capture targets,
+    /// background effects and drm-syncobj all name one device's render node.
+    pub(crate) fn refresh_device_globals(&mut self) {
+        self.update_udev_dmabuf_feedback();
+        self.update_capture_gpu();
+        self.sync_primary_background_effects();
+        self.refresh_syncobj_state();
+    }
+
+    /// Rebuild `syncobj_state` when the primary GPU's render node changed,
+    /// or drop it if the new primary cannot do syncobj eventfds.
+    fn refresh_syncobj_state(&mut self) {
+        let Some((node, import_device, changed)) = self.udev.as_ref().and_then(|udev| {
+            if udev.devices.is_empty() {
+                return None;
+            }
+            let primary = udev.primary();
+            let node = primary.render_node;
+            let changed = udev.syncobj_node != Some(node);
+            Some((node, primary.manager.device().device_fd().clone(), changed))
+        }) else {
+            return;
+        };
+        if !changed {
+            return;
+        }
+        let supported = smithay::wayland::drm_syncobj::supports_syncobj_eventfd(&import_device);
+        self.syncobj_state = if supported {
+            Some(smithay::wayland::drm_syncobj::DrmSyncobjState::new::<
+                ViewportState,
+            >(&self.display_handle, import_device))
+        } else {
+            None
+        };
+        if let Some(udev) = self.udev.as_mut() {
+            udev.syncobj_node = Some(node);
+        }
+        if supported {
+            tracing::info!("explicit sync rebuilt for the new primary gpu");
+        } else {
+            tracing::info!("new primary gpu has no syncobj eventfd; implicit sync only");
+        }
+    }
+
     /// One GPU's connectors.
     fn scan_device(&mut self, index: usize) {
         let Some(udev) = self.udev.as_mut() else {
@@ -1414,7 +1524,8 @@ impl ViewportState {
         if !udev.active {
             // The fds are revoked while switched away; asking the device
             // anything here fails and the answer would be stale by the time we
-            // came back anyway.
+            // came back anyway. Remember to rescan on resume.
+            udev.pending_rescan = true;
             return;
         }
         if index >= udev.devices.len() {
@@ -1484,8 +1595,14 @@ impl ViewportState {
         // `DrmOutput` dropping is what frees the CRTC, and `ids()` reads the
         // surfaces map. Removing them later in the pass left a repurposed
         // connector unable to take the one its neighbour had just given up.
-        let live: std::collections::HashSet<connector::Handle> =
-            connectors.iter().map(|info| info.handle()).collect();
+        // A surface for a connector that has since turned non-desktop is not a
+        // drivable output either: drop it here so the lease offer below does
+        // not coexist with a stale Surface still mapped in the desktop.
+        let live: std::collections::HashSet<connector::Handle> = connectors
+            .iter()
+            .map(|info| info.handle())
+            .filter(|handle| !leasable.contains(handle))
+            .collect();
         let mut gone: Vec<GoneOutput> = Vec::new();
         {
             let surfaces = &mut udev.devices[index].surfaces;
@@ -1522,6 +1639,15 @@ impl ViewportState {
             .filter(|id| id.device == index)
             .map(|id| id.crtc)
             .collect();
+        // A CRTC held by an active DRM lease has no Surface here, so it is
+        // absent from `udev.ids()` above. Reserve it too: the kernel has
+        // removed it from this fd's resources, so picking it for a new
+        // monitor fails even when another CRTC is free.
+        let card = udev.devices[index].node;
+        taken.extend(
+            udev.leases_on(card)
+                .flat_map(|lease| lease.crtcs().copied()),
+        );
 
         // Counted before the loop consumes them: the fallback below has to
         // tell "every connector failed" from "there were none".
@@ -1931,6 +2057,10 @@ impl ViewportState {
                     udev.devices[index].renderer = renderer;
                     udev.devices[index].feedback = feedback;
                     let dmabuf_published = udev.dmabuf_global.is_some();
+                    // A fallback on a card that is now the primary must
+                    // refresh the globals even when its slot is not 0.
+                    let is_primary =
+                        index == primary_index(udev.devices.iter().map(|d| d.online));
                     // The outputs that went away are finished here, before
                     // the restart: the recursive pass recomputes `gone` from
                     // a surface map this one has already emptied, so an
@@ -1938,7 +2068,7 @@ impl ViewportState {
                     // out of the space at all — a phantom monitor with a
                     // live `wl_output` global for the rest of the session.
                     self.finish_unplugged(std::mem::take(&mut gone));
-                    if index == 0 {
+                    if is_primary {
                         // On a later hotplug fallback these globals already
                         // exist, so refresh them in place. On initial startup
                         // `init` publishes them right after
@@ -3407,9 +3537,18 @@ impl ViewportState {
         // Every device, not just the first. The line above this function says
         // every fd is about to be revoked, and it is: logind takes them all
         // back on a VT switch. Pausing only the primary left every secondary
-        // GPU's `DrmDevice` believing it still held a live fd.
+        // GPU's `DrmDevice` believing it still held a live fd. Leases are
+        // suspended too: offered connectors must not remain bindable while
+        // another compositor owns the card.
+        let action = crate::recovery::lease_session_action(true);
         for device in udev.devices.iter_mut().filter(|device| device.online) {
             device.manager.pause();
+            if let Some(lease) = device.lease_state.as_mut() {
+                match action {
+                    crate::recovery::LeaseSessionAction::Suspend => lease.suspend(),
+                    crate::recovery::LeaseSessionAction::Resume => lease.resume::<ViewportState>(),
+                }
+            }
         }
         tracing::info!("session paused");
     }
@@ -3417,51 +3556,76 @@ impl ViewportState {
     /// The VT came back. Devices have to be reclaimed and every surface reset,
     /// because another compositor may have changed the mode while we were away.
     pub fn on_session_resumed(&mut self) {
-        let Some(udev) = self.udev.as_mut() else {
-            return;
-        };
-        udev.active = true;
-        // Every device, for the reason the pause is: they were all revoked.
-        //
-        // Reactivating only the primary is a monitor on a second GPU that goes
-        // dark at the first VT switch and never comes back — while everything
-        // downstream carries on as though it had. The buffer reset below walks
-        // every surface on every device, and the render loop at the end walks
-        // every crtc, so the frames were being drawn and committed to devices
-        // that had not been told they were live again.
-        //
-        // Each is reported on its own. One card failing to come back is one
-        // dark monitor, which is worth a line naming it; taking the session
-        // down for it would make every monitor dark.
-        for (index, device) in udev.devices.iter_mut().enumerate() {
-            // A slot whose card is gone has nothing to reclaim; the watchdog is
-            // what brings that one back, and it stays out of the way until the
-            // session is active again.
-            if !device.online {
-                continue;
+        {
+            let Some(udev) = self.udev.as_mut() else {
+                return;
+            };
+            udev.active = true;
+            // The rescan below replays anything that arrived while paused.
+            udev.pending_rescan = false;
+            // Every device, for the reason the pause is: they were all revoked.
+            //
+            // Reactivating only the primary is a monitor on a second GPU that goes
+            // dark at the first VT switch and never comes back — while everything
+            // downstream carries on as though it had. The buffer reset below walks
+            // every surface on every device, and the render loop at the end walks
+            // every crtc, so the frames were being drawn and committed to devices
+            // that had not been told they were live again.
+            //
+            // Each is reported on its own. One card failing to come back is one
+            // dark monitor, which is worth a line naming it; taking the session
+            // down for it would make every monitor dark.
+            let action = crate::recovery::lease_session_action(false);
+            for (index, device) in udev.devices.iter_mut().enumerate() {
+                // A slot whose card is gone has nothing to reclaim; the watchdog is
+                // what brings that one back, and it stays out of the way until the
+                // session is active again.
+                if !device.online {
+                    continue;
+                }
+                if let Err(e) = device.manager.lock().activate(true) {
+                    tracing::error!("reactivating drm on gpu {index}: {e}");
+                }
+                // Whatever failed while the fds were revoked failed for that reason
+                // and not because the card had crashed. Left standing, the count
+                // would send the watchdog down the recovery ladder on the first tick
+                // after every VT switch.
+                device.errors = 0;
+                device.recovery = crate::recovery::Step::Healthy;
+                device.stepped_at = None;
+                // DRM master is back, so re-offer connectors to lease clients.
+                if let Some(lease) = device.lease_state.as_mut() {
+                    match action {
+                        crate::recovery::LeaseSessionAction::Suspend => lease.suspend(),
+                        crate::recovery::LeaseSessionAction::Resume => {
+                            lease.resume::<ViewportState>()
+                        }
+                    }
+                }
             }
-            if let Err(e) = device.manager.lock().activate(true) {
-                tracing::error!("reactivating drm on gpu {index}: {e}");
+            tracing::info!("session resumed");
+
+            // Another compositor had the screens while we were away, so nothing
+            // in the damage history describes what is on them now.
+            for surface in udev.surfaces_mut() {
+                surface.drm_output.reset_buffers();
+                surface.pending = false;
+                surface.queued_at = None;
             }
-            // Whatever failed while the fds were revoked failed for that reason
-            // and not because the card had crashed. Left standing, the count
-            // would send the watchdog down the recovery ladder on the first tick
-            // after every VT switch.
-            device.errors = 0;
-            device.recovery = crate::recovery::Step::Healthy;
-            device.stepped_at = None;
-        }
-        tracing::info!("session resumed");
-
-        // Another compositor had the screens while we were away, so nothing
-        // in the damage history describes what is on them now.
-        for surface in udev.surfaces_mut() {
-            surface.drm_output.reset_buffers();
-            surface.pending = false;
-            surface.queued_at = None;
         }
 
-        let crtcs: Vec<OutputId> = udev.ids();
+        // Pick up monitors that were plugged or unplugged while the session was
+        // paused (or changed by the other compositor), then put the arrangement
+        // and the configuration back before the first frame is drawn.
+        self.on_connectors_changed();
+        self.restore_output_layout();
+        self.apply_output_config();
+
+        let crtcs: Vec<OutputId> = self
+            .udev
+            .as_ref()
+            .map(|udev| udev.ids())
+            .unwrap_or_default();
         // The kernel reset every gamma ramp when the session was handed over,
         // and the client that set one has no way to know.
         self.restore_gamma();
@@ -4053,5 +4217,241 @@ mod tests {
             .find("let name = unique_connector_name(")
             .expect("unique_connector_name after has_connector");
         assert!(name_after > 0);
+    }
+
+    #[test]
+    fn a_changed_event_while_paused_is_deferred_not_applied() {
+        assert!(!changed_needs_rescan(true));
+        assert!(changed_needs_rescan(false));
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("UdevEvent::Changed")
+            .expect("Changed handler in udev.rs");
+        let end = start
+            + source[start..]
+                .find("UdevEvent::Added")
+                .expect("Added handler after Changed");
+        let body = &source[start..end];
+        assert!(
+            body.contains("changed_needs_rescan(active)"),
+            "the Changed handler must defer to the session-active check"
+        );
+        assert!(
+            body.contains("pending_rescan = true"),
+            "an event while paused must set the replay flag"
+        );
+        let active = &body[body.find("} else {").expect("active branch")..];
+        let scan = active
+            .find("on_connectors_changed()")
+            .expect("active rescan");
+        let restore = active
+            .find("restore_output_layout()")
+            .expect("active layout restore");
+        let apply = active
+            .find("apply_output_config()")
+            .expect("active config apply");
+        assert!(
+            scan < restore && restore < apply,
+            "an active Changed event scans, restores, then applies config"
+        );
+    }
+
+    #[test]
+    fn a_session_resume_replays_hotplug_before_drawing() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let pause_start = source
+            .find("pub fn on_session_paused")
+            .expect("on_session_paused");
+        let resume_start = source
+            .find("pub fn on_session_resumed")
+            .expect("on_session_resumed");
+        let resume_end = resume_start
+            + source[resume_start..]
+                .find("/// Whether elements may be put on DRM planes")
+                .expect("end of on_session_resumed");
+        let pause = &source[pause_start..resume_start];
+        let resume = &source[resume_start..resume_end];
+
+        assert!(
+            pause.contains("lease_session_action(true)")
+                && pause.contains("lease.suspend()")
+                && pause.contains("lease.resume::<ViewportState>()"),
+            "pausing the session must suspend the card's drm-lease state"
+        );
+        assert!(
+            resume.contains("lease_session_action(false)")
+                && resume.contains("lease.resume::<ViewportState>()"),
+            "resuming the session must resume the card's drm-lease state"
+        );
+        let scan = resume
+            .find("self.on_connectors_changed()")
+            .expect("resume rescan");
+        let restore = resume
+            .find("self.restore_output_layout()")
+            .expect("resume layout restore");
+        let apply = resume
+            .find("self.apply_output_config()")
+            .expect("resume config apply");
+        let gamma = resume
+            .find("self.restore_gamma()")
+            .expect("resume gamma restore");
+        let hdr = resume
+            .find("self.restore_hdr()")
+            .expect("resume hdr restore");
+        let render = resume.find("self.render(id)").expect("resume render loop");
+        assert!(
+            scan < restore && restore < apply && apply < gamma && gamma < hdr && hdr < render,
+            "resume must rescan, restore layout/config, then gamma/hdr, then draw"
+        );
+
+        let scan_start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let inactive_at = source[scan_start..]
+            .find("if !udev.active {")
+            .expect("inactive guard in scan_device");
+        let inactive = &source[scan_start + inactive_at..];
+        let inactive_end = inactive.find("return;").expect("inactive return");
+        assert!(
+            inactive[..inactive_end].contains("pending_rescan = true"),
+            "a scan during pause must set pending_rescan"
+        );
+    }
+
+    #[test]
+    fn a_primary_gpu_change_refreshes_device_bound_globals() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let dmabuf_start = source
+            .find("fn update_udev_dmabuf_feedback(")
+            .expect("update_udev_dmabuf_feedback");
+        let dmabuf_end = source[dmabuf_start..]
+            .find("fn update_capture_gpu(")
+            .expect("end of dmabuf feedback")
+            + dmabuf_start;
+        let dmabuf = &source[dmabuf_start..dmabuf_end];
+        assert!(
+            dmabuf.contains("udev.primary().render_node"),
+            "dmabuf default feedback must name the online primary, not devices[0]"
+        );
+        assert!(
+            !dmabuf.contains("udev.devices.first()"),
+            "devices.first() names an offline slot after a primary removal"
+        );
+
+        let refresh_start = source
+            .find("pub(crate) fn refresh_device_globals(")
+            .expect("refresh_device_globals");
+        let refresh_end = refresh_start
+            + source[refresh_start..]
+                .find("fn refresh_syncobj_state(")
+                .expect("end of refresh_device_globals");
+        let refresh = &source[refresh_start..refresh_end];
+        assert!(
+            refresh.contains("self.update_udev_dmabuf_feedback()")
+                && refresh.contains("self.update_capture_gpu()")
+                && refresh.contains("self.sync_primary_background_effects()")
+                && refresh.contains("self.refresh_syncobj_state()"),
+            "a primary change must refresh dmabuf, capture, background effects and syncobj"
+        );
+
+        let sync_start = source
+            .find("fn refresh_syncobj_state(")
+            .expect("refresh_syncobj_state");
+        let sync_end = sync_start
+            + source[sync_start..]
+                .find("fn scan_device(")
+                .expect("end of refresh_syncobj_state");
+        let sync = &source[sync_start..sync_end];
+        assert!(
+            sync.contains("udev.syncobj_node != Some(node)")
+                && sync.contains("DrmSyncobjState::new::<"),
+            "syncobj state must be rebuilt when the primary render node changes"
+        );
+
+        let recovery = include_str!("recovery.rs");
+        let recovery = recovery.split("#[cfg(test)]").next().unwrap_or(recovery);
+        let removed_at = recovery.find("pub fn on_gpu_removed(").expect("removed");
+        let removed_end = removed_at
+            + recovery[removed_at..]
+                .find("pub fn on_gpu_added(")
+                .expect("end of on_gpu_removed");
+        let removed = &recovery[removed_at..removed_end];
+        let offline = removed.find("device.online = false").expect("offline");
+        let refresh = removed
+            .find("self.refresh_device_globals()")
+            .expect("refresh on removal");
+        assert!(
+            offline < refresh,
+            "globals are recomputed after the removed slot is marked offline"
+        );
+
+        let install_at = recovery.find("fn install_device(").expect("install_device");
+        let install_end = install_at
+            + recovery[install_at..]
+                .find("fn unwatch_device(")
+                .expect("end of install_device");
+        let install = &recovery[install_at..install_end];
+        assert!(
+            install.contains("self.refresh_device_globals()"),
+            "installing/replacing a GPU must refresh the primary-bound globals"
+        );
+        assert!(
+            install.contains("cross_gpu_copies.remove_device(slot)"),
+            "replacing a slot must purge cached shadows for the old card"
+        );
+    }
+
+    #[test]
+    fn scan_reserves_crtcs_held_by_drm_leases() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let end = start
+            + source[start..]
+                .find("fn finish_unplugged(")
+                .expect("end of scan_device");
+        let body = &source[start..end];
+        let taken = body.find("let mut taken").expect("taken set");
+        let leased = body
+            .find("leases_on(card)")
+            .expect("scan must reserve CRTCs held by leases");
+        assert!(
+            body[leased..].contains(".crtcs()") && taken < leased,
+            "leased CRTCs must extend the taken set used by free_crtc"
+        );
+
+        // A connector that turned non-desktop is dropped from the drivable
+        // live set before the lease offer, so its Surface goes away.
+        let live = body.find("let live:").expect("live connector set");
+        let lease_offer = body
+            .find("if leasable.contains(&connector.handle())")
+            .expect("lease offer site");
+        assert!(
+            live < lease_offer && body[live..lease_offer].contains("!leasable.contains(handle)"),
+            "a non-desktop connector with a live Surface must be unplugged"
+        );
+    }
+
+    #[test]
+    fn a_secondary_gpu_that_cannot_open_is_retried() {
+        let source = include_str!("udev.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let init_start = source.find("pub fn init(").expect("udev::init");
+        let scan_start = source
+            .find("fn scan_device(&mut self, index: usize) {")
+            .expect("scan_device");
+        let init = &source[init_start..scan_start];
+        assert!(
+            init.contains("pending_adds.push(PendingAdd")
+                && init.contains("pending_add_position(")
+                && init.contains("state.watch_gpus()"),
+            "a secondary GPU whose first open fails must be queued for the watchdog"
+        );
     }
 }
