@@ -346,12 +346,15 @@ static void handle_xdg_surface_configure(void *data,
 	struct xdg_surface *xdg_surface, uint32_t serial)
 {
 	struct paint_client *client = data;
+	/* A configure the compositor sent before the null-buffer commit that
+	 * unmapped this surface can still be in flight after that commit is
+	 * made locally. Acknowledge it to keep the protocol in sync, but do not
+	 * start drawing: attaching a buffer now would remap the window the
+	 * harness asked to leave hidden. */
+	xdg_surface_ack_configure(xdg_surface, serial);
 	if (client->unmapped) {
-		fprintf(stderr, "unexpected configure while unmapped (serial %u)\n", serial);
-		client->closed = true;
 		return;
 	}
-	xdg_surface_ack_configure(xdg_surface, serial);
 
 	/* Only the first configure starts the draw loop. Starting a second one
 	 * would leave two chains of frame callbacks running, each committing over
