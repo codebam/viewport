@@ -552,6 +552,44 @@ impl XwmHandler for ViewportState {
         self.answer_x11_minimized(&window, false);
     }
 
+    /// An X11 client asked to be activated (`_NET_ACTIVE_WINDOW`).
+    ///
+    /// Smithay routes the EWMH ClientMessage here and the default does
+    /// nothing, so `wmctrl -a`, `xdotool windowactivate`, a dialog raising
+    /// itself and a game's own activation request were all dropped. Only an
+    /// unlocked session with a mapped, shown view is honoured: a background
+    /// client does not get to focus-steal behind a lock screen or a window on
+    /// another workspace. `focus_view` also restores a minimized window.
+    fn active_window_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _timestamp: u32,
+        _currently_active_window: Option<X11Surface>,
+    ) {
+        if self.locked {
+            tracing::debug!("ignoring an X11 activation request while the session is locked");
+            return;
+        }
+        let Some(view) = self.views.find_by_x11(&window) else {
+            return;
+        };
+        let id = view.id;
+        if !view.mapped || !view.visible {
+            return;
+        }
+        crate::apply::focus_view(self, id);
+    }
+
+    /// A client marked a window modal (`_NET_WM_STATE_MODAL`).
+    fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.answer_x11_modal(&window, true);
+    }
+
+    fn unmodal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.answer_x11_modal(&window, false);
+    }
+
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
         self.start_x11_drag(
             window,
@@ -1061,6 +1099,35 @@ impl ViewportState {
         net_wm_state_cache(window).update(|flags| flags.hidden = minimized);
         if mapped {
             self.notify_minimized(id, minimized);
+        }
+        // A client deiconifying itself (WM_CHANGE_STATE NormalState or
+        // clearing `_NET_WM_STATE_HIDDEN`) restores the window; with the
+        // keyboard empty it has to come back focused, or typing lands on the
+        // shell page until the user clicks it. Only when nothing else holds
+        // focus and the session is unlocked, so a deiconify cannot steal focus
+        // from a window or launcher the user just chose. `visible` is not
+        // checked: the shell hides a minimized window with `view.visible
+        // false` and shows it again through the layout that follows this
+        // message, asynchronously, so at this moment it is still false for the
+        // window being restored.
+        let restore_focus = !minimized && !self.locked;
+        if restore_focus && self.focused == crate::views::NO_VIEW && mapped {
+            crate::apply::focus_view(self, id);
+        }
+    }
+
+    /// Acknowledge `_NET_WM_STATE_MODAL` on an X11 window.
+    ///
+    /// Smithay's default hooks do nothing, so a dialog asking to be modal was
+    /// never told its state was accepted and `is_modal()` stayed false. The
+    /// state is the window manager's to set back; layout and stacking stay the
+    /// shell's business.
+    fn answer_x11_modal(&mut self, window: &X11Surface, modal: bool) {
+        if self.locked {
+            return;
+        }
+        if let Err(e) = window.set_modal(modal) {
+            tracing::warn!("could not set modal state on an X11 window: {e}");
         }
     }
 }
@@ -1597,6 +1664,34 @@ mod drag_tests {
         assert!(
             lock_idx < drag_idx,
             "start_x11_drag must return early when locked before touching drag state"
+        );
+    }
+
+    /// Client-driven unminimize restores focus only when the seat has none and
+    /// the session is unlocked, so a deiconify cannot steal focus from a window
+    /// or launcher the user just focused.
+    #[test]
+    fn client_unminimize_restores_focus_only_when_empty_and_unlocked() {
+        let src = include_str!("xwayland.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn answer_x11_minimized(")
+            .expect("answer_x11_minimized");
+        let end = src[start..]
+            .find("\n}\n\n/// Compare")
+            .expect("answer_x11_minimized end");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("!minimized && !self.locked"),
+            "only an unlocked unminimize may restore focus"
+        );
+        assert!(
+            body.contains("self.focused == crate::views::NO_VIEW"),
+            "and only when nothing holds the keyboard"
+        );
+        assert!(
+            body.contains("crate::apply::focus_view(self, id)"),
+            "the restored X11 window takes the keyboard back"
         );
     }
 

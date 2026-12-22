@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# An X11 window is given the input focus, not left at PointerRoot.
+# An X11 window is given the input focus, not left at PointerRoot — and the
+# EWMH activation and modal requests X11 clients make are answered.
 #
 # Starts the compositor headless, waits for it to bring up Xwayland, and has an
 # X client map a window and ask the server who holds the keyboard. See
 # tests/xwayland-focus-client.c for why the answer matters more than it looks.
+#
+# Phases:
+#   focus     one mapped window holds the X server's input focus
+#   activate  a second window's _NET_ACTIVE_WINDOW ClientMessage moves the focus
+#   modal     a window's _NET_WM_STATE_MODAL ClientMessage is acknowledged by
+#             writing the state back, and removing it clears it
 #
 # Skips rather than fails when there is no libX11 to compile the client with:
 # the rest of the integration suite deliberately depends on nothing but
@@ -76,6 +83,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A private runtime directory: this starts its own compositor and must not
+# join, or be joined to, the one the developer is sitting in.
+export XDG_RUNTIME_DIR="$workdir/runtime"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY
+
 client=$workdir/focus-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
 if ! cc "$root/tests/xwayland-focus-client.c" -o "$client" $(pkg-config --cflags --libs x11); then
@@ -87,37 +101,71 @@ if ! cc "$root/tests/xwayland-focus-client.c" -o "$client" $(pkg-config --cflags
 	exit 1
 fi
 
-log=$workdir/viewport.log
-"$viewport" --headless --width 1920 --height 1080 >"$log" 2>&1 &
-viewport_pid=$!
+# One phase, one compositor: the X server starts clean for each shape, so no
+# window or focus left over from an earlier phase can answer for it.
+run_phase() {
+	local mode=$1
+	local label=$2
+	local log=$workdir/viewport-$mode.log
+	local out=$workdir/client-$mode.log
+	local display=
 
-# Xwayland is started by the compositor and says so when it is ready; the
-# display number it picked is in that line and is not predictable.
-display=
-for _ in $(seq 1 100); do
-	if ! kill -0 "$viewport_pid" 2>/dev/null; then
-		echo "the compositor exited before Xwayland was up" >&2
+	"$viewport" --headless --width 1920 --height 1080 >"$log" 2>&1 &
+	viewport_pid=$!
+
+	# Xwayland is started by the compositor and says so when it is ready; the
+	# display number it picked is in that line and is not predictable.
+	for _ in $(seq 1 100); do
+		if ! kill -0 "$viewport_pid" 2>/dev/null; then
+			echo "FAIL [$mode]: the compositor exited before Xwayland was up" >&2
+			cat "$log" >&2
+			viewport_pid=
+			return 1
+		fi
+		display=$(sed -n 's/.*Xwayland ready on \(:[0-9]*\).*/\1/p' "$log" | head -1)
+		if [ -n "$display" ]; then
+			break
+		fi
+		sleep 0.2
+	done
+
+	if [ -z "$display" ]; then
+		echo "FAIL [$mode]: Xwayland never came up" >&2
 		cat "$log" >&2
-		exit 1
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+		viewport_pid=
+		return 1
 	fi
-	display=$(sed -n 's/.*Xwayland ready on \(:[0-9]*\).*/\1/p' "$log" | head -1)
-	if [ -n "$display" ]; then
-		break
+
+	local ok=0
+	if DISPLAY=$display "$client" "$mode" >"$out" 2>&1; then
+		ok=1
 	fi
-	sleep 0.2
-done
 
-if [ -z "$display" ]; then
-	echo "Xwayland never came up" >&2
-	cat "$log" >&2
-	exit 1
+	kill "$viewport_pid" 2>/dev/null
+	wait "$viewport_pid" 2>/dev/null
+	viewport_pid=
+
+	if [ "$ok" = 1 ]; then
+		echo "PASS [$mode]: $label"
+		sed 's/^/     /' "$out"
+		return 0
+	fi
+	echo "FAIL [$mode]: $label" >&2
+	echo "--- client ---" >&2
+	cat "$out" >&2
+	echo "--- compositor (last 30) ---" >&2
+	tail -30 "$log" >&2
+	return 1
+}
+
+status=0
+run_phase focus "the X11 window holds the input focus" || status=1
+run_phase activate "_NET_ACTIVE_WINDOW moves the focus to the requesting window" || status=1
+run_phase modal "_NET_WM_STATE_MODAL is acknowledged and cleared" || status=1
+
+if [ "$status" -ne 0 ]; then
+	echo "FAIL: an X11 focus/EWMH request was dropped" >&2
 fi
-
-if DISPLAY=$display "$client"; then
-	echo "PASS: the X11 window holds the input focus"
-	exit 0
-fi
-
-echo "FAIL: the compositor left the X server's focus alone" >&2
-echo "      A window manager has to call SetInputFocus; nothing else will." >&2
-exit 1
+exit "$status"

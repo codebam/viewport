@@ -375,7 +375,10 @@ impl ViewportState {
                 return;
             }
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            keyboard.set_focus(self, Some(surface.clone().into()), serial);
+            // A client grab (XGrabKeyboard or a popup menu) would swallow the
+            // launcher's focus and leave the keys on the old window; release
+            // it first.
+            self.set_keyboard_focus(Some(surface.clone().into()), serial);
         }
         // The shell draws focus rings from this, and a layer surface is not
         // one of its views — so it has to hear that no view holds focus now.

@@ -371,6 +371,10 @@ pub fn apply(state: &mut ViewportState, request: Request) {
                     // below, and needing the same mark or the reopened
                     // window stays invisible until something else redraws.
                     state.needs_render = true;
+                    // And the pointer's focus, as the hide arm recomputes it:
+                    // a window shown back under a stationary cursor gets the
+                    // enter rather than waiting for motion to notice it.
+                    let _ = state.refresh_pointer_focus();
                 }
             } else {
                 state.space.unmap_elem(&window);

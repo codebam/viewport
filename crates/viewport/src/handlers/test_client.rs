@@ -122,6 +122,9 @@ pub(crate) struct TestClient {
     pub(crate) outputs: Vec<wl_output::WlOutput>,
     pub(crate) pointer_pos: Option<(f64, f64)>,
     pub(crate) pointer_enter_serial: Option<u32>,
+    /// Every `wl_pointer.button` this client received, in arrival order:
+    /// `(button, pressed)`.
+    pub(crate) pointer_buttons: Vec<(u32, bool)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
@@ -395,6 +398,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_pos = None;
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: button_state,
+                ..
+            } => {
+                let pressed =
+                    matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                state.pointer_buttons.push((button, pressed));
             }
             _ => {}
         }

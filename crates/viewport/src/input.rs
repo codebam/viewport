@@ -224,6 +224,10 @@ fn discard_button_records(
 #[derive(Default)]
 pub(crate) struct InputBookkeeping {
     suppressed_buttons: Vec<u32>,
+    /// Buttons whose press reached Smithay's pointer (a mirror of the
+    /// `PointerHandle`'s own pressed-button list, which Smithay does not
+    /// expose). A device or VT switch going away sweeps these.
+    pressed_pointer_buttons: Vec<u32>,
     web_keys: Vec<(u32, u32)>,
     scroll_settings: std::collections::HashMap<String, CachedScrollSettings>,
     scroll_config_hash: Option<u64>,
@@ -235,6 +239,24 @@ impl InputBookkeeping {
         if !self.suppressed_buttons.contains(&button) {
             self.suppressed_buttons.push(button);
         }
+    }
+
+    /// Mirror the pointer's own pressed-button list, at the points where a
+    /// button event is handed to Smithay's pointer.
+    fn note_pointer_button(&mut self, button: u32, pressed: bool) {
+        if pressed {
+            if !self.pressed_pointer_buttons.contains(&button) {
+                self.pressed_pointer_buttons.push(button);
+            }
+        } else {
+            self.pressed_pointer_buttons.retain(|held| *held != button);
+        }
+    }
+
+    /// Every button still down on the pointer, taken out for a disconnect
+    /// sweep so each release is answered once.
+    pub(crate) fn take_pressed_pointer_buttons(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pressed_pointer_buttons)
     }
 
     /// Whether this release belongs to a press a binding consumed, forgetting it
@@ -541,6 +563,73 @@ fn input_config_hash(
 }
 
 impl ViewportState {
+    /// Give the keyboard a new focus, ending a client grab that would swallow
+    /// the change.
+    ///
+    /// Smithay's XWayland and popup keyboard grabs ignore `set_focus` while
+    /// they are live. A compositor-initiated change to anything other than the
+    /// focus the grab itself names has to release that grab first, or
+    /// `state.focused` and the shell name one surface while keys keep going to
+    /// another. A change to the grab's own focus (or the current one) leaves
+    /// the grab alone.
+    pub(crate) fn set_keyboard_focus(
+        &mut self,
+        focus: Option<crate::keyboard_focus::KeyboardFocus>,
+        serial: smithay::utils::Serial,
+    ) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            let current = keyboard.current_focus();
+            let grab_focus = keyboard.grab_start_data().and_then(|data| data.focus);
+            if focus != current && focus != grab_focus {
+                self.release_keyboard_grab_for_focus();
+            }
+        }
+        keyboard.set_focus(self, focus, serial);
+    }
+
+    /// End a keyboard grab that stands in the way of a focus change.
+    ///
+    /// A popup grab owns a menu tree: unsetting the seat grab alone would leave
+    /// the menu open and inert, so the tree is dismissed first (the
+    /// `PopupUngrabStrategy::All` effect) and its pointer grab dropped.
+    fn release_keyboard_grab_for_focus(&mut self) {
+        use smithay::reexports::wayland_server::Resource as _;
+
+        let popup_root = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|focus| {
+                let surface = focus.surface().clone();
+                let popup = self.popups.find_popup(&surface)?;
+                smithay::desktop::find_popup_root_surface(&popup).ok()
+            });
+        if let Some(root) = popup_root {
+            let popups: Vec<_> = smithay::desktop::PopupManager::popups_for_surface(&root)
+                .map(|(popup, _)| popup)
+                .collect();
+            for popup in popups {
+                let _ = smithay::desktop::PopupManager::dismiss_popup(&root, &popup);
+            }
+            self.popups.cleanup();
+            if let Some(pointer) = self.seat.get_pointer() {
+                let same_client = pointer
+                    .grab_start_data()
+                    .and_then(|data| data.focus)
+                    .is_some_and(|(surface, _)| surface.id().same_client_as(&root.id()));
+                if pointer.is_grabbed() && same_client {
+                    pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+                }
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.unset_grab(self);
+        }
+    }
+
     /// Count an event against the session's idle deadlines.
     ///
     /// Split out of `process_input_event` because input capture consumes
@@ -735,6 +824,24 @@ impl ViewportState {
 
     /// One key press or release.
     fn on_keyboard_event<E: KeyboardKeyEvent<I>, I: InputBackend>(&mut self, event: E) {
+        let code = event.key_code();
+        let state = event.state();
+        let time = Event::time(&event);
+        self.on_keyboard_key(code, state, time);
+    }
+
+    /// One key press or release, by keycode, state and time.
+    ///
+    /// Split from `on_keyboard_event` for the RemoteDesktop portal, which has
+    /// no backend event to wrap: every key path — the lock floor, the chooser,
+    /// shortcuts, the binding table and the shell page — runs here, so a
+    /// remote key is treated exactly like a physical one.
+    pub(crate) fn on_keyboard_key(
+        &mut self,
+        key_code: smithay::input::keyboard::Keycode,
+        key_state: smithay::backend::input::KeyState,
+        time: InputTime,
+    ) {
         // A grab can be installed *after* the lock: an input method's
         // `grab_keyboard`, or a menu opened by a client that was
         // already running. Those request handlers have no lock check
@@ -748,11 +855,10 @@ impl ViewportState {
         }
         let serial = SERIAL_COUNTER.next_serial();
         self.note_user_action_serial(serial);
-        let time = Event::time(&event);
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let pressed = event.state() == smithay::backend::input::KeyState::Pressed;
+        let pressed = key_state == smithay::backend::input::KeyState::Pressed;
         // Worked out before the keyboard's state is borrowed by the
         // filter, which is where it is needed.
         let inhibited = self.shortcuts_inhibited();
@@ -781,8 +887,8 @@ impl ViewportState {
         // decides *what* to do and the action is carried out after.
         let action = keyboard.input::<Option<Action>, _>(
             self,
-            event.key_code(),
-            event.state(),
+            key_code,
+            key_state,
             serial,
             time,
             |state, modifiers, handle| {
@@ -1290,6 +1396,8 @@ impl ViewportState {
             .as_ref()
             .is_some_and(|drag| drag.client_requested)
         {
+            self.input_bookkeeping
+                .note_pointer_button(button, state == ButtonState::Pressed);
             pointer.button(
                 self,
                 &ButtonEvent {
@@ -1611,7 +1719,7 @@ impl ViewportState {
                 ClickFocus::TopLayer => {
                     if let Some((surface, _)) = top_layer {
                         self.activate_view(NO_VIEW);
-                        keyboard.set_focus(self, Some(surface.into()), serial);
+                        self.set_keyboard_focus(Some(surface.into()), serial);
                         if self.focused != NO_VIEW {
                             self.notify_focus(NO_VIEW);
                         }
@@ -1621,7 +1729,7 @@ impl ViewportState {
                 ClickFocus::BottomLayer => {
                     if let Some((surface, _)) = bottom_layer {
                         self.activate_view(NO_VIEW);
-                        keyboard.set_focus(self, Some(surface.into()), serial);
+                        self.set_keyboard_focus(Some(surface.into()), serial);
                         if self.focused != NO_VIEW {
                             self.notify_focus(NO_VIEW);
                         }
@@ -1656,7 +1764,7 @@ impl ViewportState {
                             if let Some(focus) =
                                 crate::keyboard_focus::KeyboardFocus::for_popup(&window)
                             {
-                                keyboard.set_focus(self, Some(focus), serial);
+                                self.set_keyboard_focus(Some(focus), serial);
                             }
                         } else {
                             // By window rather than by toplevel: an X11
@@ -1665,7 +1773,7 @@ impl ViewportState {
                             if let Some(focus) =
                                 crate::keyboard_focus::KeyboardFocus::for_window(&window)
                             {
-                                keyboard.set_focus(self, Some(focus), serial);
+                                self.set_keyboard_focus(Some(focus), serial);
                             }
                             self.activate_view(id);
                             if id != self.focused {
@@ -1684,12 +1792,14 @@ impl ViewportState {
                     // in this process there is no surface to focus and
                     // the focus has to stay empty, which is what tells
                     // the key path to hand keys to the engine instead.
+                    // A client grab would swallow the shell focus as well,
+                    // so end it first: a click on the shell is a focus change
+                    // to the shell whichever surface focus_shell_at picks.
+                    if self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()) {
+                        self.release_keyboard_grab_for_focus();
+                    }
                     if !self.focus_shell_at(Some(pos)) {
-                        keyboard.set_focus(
-                            self,
-                            Option::<crate::keyboard_focus::KeyboardFocus>::None,
-                            serial,
-                        );
+                        self.set_keyboard_focus(None, serial);
                     }
                     if self.focused != NO_VIEW {
                         self.notify_focus(NO_VIEW);
@@ -1737,6 +1847,7 @@ impl ViewportState {
                 .retain(|grab| grab.button != button);
         }
 
+        self.input_bookkeeping.note_pointer_button(button, pressed);
         pointer.button(
             self,
             &ButtonEvent {
@@ -1944,6 +2055,10 @@ impl ViewportState {
         // synthesizing a release could hand it an up it has no down
         // for.
         if device.has_capability(smithay::backend::input::DeviceCapability::Pointer) {
+            // A press still down on the pointer that just went away will never
+            // report its release. Swept through the ordinary release path so
+            // the client, the shell and the drag records all hear it.
+            self.release_held_buttons();
             if let Some(drag) = self.pointer_drag.as_ref() {
                 if drag.client_requested {
                     if let Some(pointer) = self.seat.get_pointer() {
@@ -4106,6 +4221,101 @@ mod tests {
             assert!(
                 !h.state.input_bookkeeping.release_suppressed(BTN_LEFT),
                 "the button suppression outlived the press it paired with"
+            );
+        }
+    }
+
+    /// A pointer button still held when the pointer vanishes must be let go
+    /// of through the ordinary release path: the focused client and the shell
+    /// page both saw the press, and nothing else is coming to end it.
+    mod held_buttons {
+        use crate::handlers::test_client::Harness;
+        use crate::input::BTN_LEFT;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        struct FakePointer;
+
+        impl smithay::backend::input::Device for FakePointer {
+            fn id(&self) -> String {
+                "fake-pointer".into()
+            }
+            fn name(&self) -> String {
+                "fake-pointer".into()
+            }
+            fn has_capability(
+                &self,
+                capability: smithay::backend::input::DeviceCapability,
+            ) -> bool {
+                capability == smithay::backend::input::DeviceCapability::Pointer
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        fn press_on_window(h: &mut Harness, tag: &str) -> u32 {
+            let (id, ..) = h.create_and_map(400, 300, tag);
+            h.layout(id, 400, 300, false);
+            h.pump();
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id });
+            h.pump();
+            h.state.inject_pointer(50.0, 50.0);
+            h.pump();
+            h.state.inject_button(BTN_LEFT, true);
+            h.pump();
+            assert_eq!(
+                h.state.input_bookkeeping.pressed_pointer_buttons,
+                vec![BTN_LEFT],
+                "setup: the press must be held on the seat"
+            );
+            assert!(
+                h.client.pointer_buttons.contains(&(BTN_LEFT, true)),
+                "setup: the client must have seen the press"
+            );
+            id
+        }
+
+        #[test]
+        fn a_vt_switch_releases_a_held_pointer_button() {
+            let mut h = Harness::new("vt-button");
+            press_on_window(&mut h, "vt-button");
+            h.client.pointer_buttons.clear();
+
+            h.state.on_session_paused();
+            h.pump();
+
+            assert!(
+                h.state.input_bookkeeping.pressed_pointer_buttons.is_empty(),
+                "the button stayed depressed on the seat across the VT switch"
+            );
+            assert!(
+                h.client.pointer_buttons.contains(&(BTN_LEFT, false)),
+                "the client never got the release for its press: {:?}",
+                h.client.pointer_buttons
+            );
+        }
+
+        #[test]
+        fn removing_a_pointer_releases_a_held_pointer_button() {
+            let mut h = Harness::new("removed-button");
+            press_on_window(&mut h, "removed-button");
+            h.client.pointer_buttons.clear();
+
+            h.state.on_device_removed(FakePointer);
+            h.pump();
+
+            assert!(
+                h.state.input_bookkeeping.pressed_pointer_buttons.is_empty(),
+                "the button stayed depressed on the seat after its device was removed"
+            );
+            assert!(
+                h.client.pointer_buttons.contains(&(BTN_LEFT, false)),
+                "the client never got the release for its press: {:?}",
+                h.client.pointer_buttons
             );
         }
     }

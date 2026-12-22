@@ -275,6 +275,10 @@ pub(crate) fn set_view_minimized(state: &mut ViewportState, id: u32, minimized: 
             state.space.map_element(window, location, false);
             state.restack();
             state.needs_render = true;
+            // The mirror of the minimize arm's refresh above: the window is
+            // under the pointer again, and without recomputing, hover and
+            // scroll keep going to the stale target until motion.
+            let _ = state.refresh_pointer_focus();
         }
     }
     true
@@ -897,10 +901,11 @@ pub fn focus_view(state: &mut ViewportState, id: u32) {
     else {
         return;
     };
-    if let Some(keyboard) = state.seat.get_keyboard() {
-        let serial = SERIAL_COUNTER.next_serial();
-        keyboard.set_focus(state, Some(focus), serial);
-    }
+    // Through `set_keyboard_focus`, which releases a client keyboard grab
+    // (XWayland XGrabKeyboard, a popup menu) that would otherwise swallow the
+    // change and leave keys going to the old surface.
+    let serial = SERIAL_COUNTER.next_serial();
+    state.set_keyboard_focus(Some(focus), serial);
     if let Some(view) = state.views.get(id) {
         let window = view.window.clone();
         // Raised without activating: `notify_focus` owns that, because the
@@ -1224,6 +1229,159 @@ mod tests {
             h.state.space.element_geometry(&window),
             placed,
             "and `visible true` is what returns it"
+        );
+    }
+
+    /// Restoring a minimized window puts it back under the pointer, so the
+    /// pointer has to re-enter it: the minimize arm recomputed pointer focus
+    /// and sent the leave, but the restore arm mapped the window back with no
+    /// re-hit-test, leaving hover and scroll on the stale target until motion.
+    #[test]
+    fn restoring_a_minimized_window_re_aims_the_pointer_at_it() {
+        use viewport_ipc::Request;
+
+        let mut h = crate::handlers::test_client::Harness::new("restore-pointer");
+        let (id, ..) = h.create_and_map(200, 150, "restore-pointer");
+        h.layout(id, 200, 150, false);
+        h.pump();
+        h.state.handle_request(Request::ViewFocus { id });
+        h.pump();
+        // Inside the laid-out box: layout() puts it at (10, 20), 200x150.
+        h.state.inject_pointer(50.0, 50.0);
+        h.pump();
+        assert!(
+            h.client.pointer_pos.is_some(),
+            "the pointer never entered the window"
+        );
+
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: true,
+        });
+        h.pump();
+        assert_eq!(
+            h.client.pointer_pos, None,
+            "minimizing a window under the pointer sends it the leave"
+        );
+
+        h.state.handle_request(Request::ViewMinimized {
+            id,
+            minimized: false,
+        });
+        h.pump();
+        assert!(
+            h.client.pointer_pos.is_some(),
+            "the restored window never got the pointer back under a stationary cursor"
+        );
+    }
+
+    /// A compositor-initiated focus change must not be silently dropped
+    /// because a client holds a keyboard grab (XWayland `XGrabKeyboard`, a
+    /// popup grab): the grab is released when the target is not what the grab
+    /// itself is focused on, and left alone when it is.
+    #[test]
+    fn focus_changes_release_a_client_keyboard_grab_for_another_surface() {
+        use smithay::backend::input::{InputTime, KeyState};
+        use smithay::input::keyboard::{
+            GrabStartData, KeyboardGrab, KeyboardInnerHandle, Keycode, ModifiersState,
+        };
+        use smithay::utils::{Serial, SERIAL_COUNTER};
+
+        struct StubGrab {
+            start: GrabStartData<ViewportState>,
+        }
+
+        impl KeyboardGrab<ViewportState> for StubGrab {
+            fn input(
+                &mut self,
+                data: &mut ViewportState,
+                handle: &mut KeyboardInnerHandle<'_, ViewportState>,
+                keycode: Keycode,
+                state: KeyState,
+                modifiers: Option<ModifiersState>,
+                serial: Serial,
+                time: InputTime,
+            ) {
+                handle.input(data, keycode, state, modifiers, serial, time);
+            }
+
+            fn input_repeat(
+                &mut self,
+                data: &mut ViewportState,
+                handle: &mut KeyboardInnerHandle<'_, ViewportState>,
+                keycode: Keycode,
+                serial: Serial,
+                time: InputTime,
+            ) {
+                handle.input_repeat(data, keycode, serial, time);
+            }
+
+            fn set_focus(
+                &mut self,
+                _data: &mut ViewportState,
+                _handle: &mut KeyboardInnerHandle<'_, ViewportState>,
+                _focus: Option<crate::keyboard_focus::KeyboardFocus>,
+                _serial: Serial,
+            ) {
+                // Mirrors `XWaylandKeyboardGrab` while its resource is alive.
+            }
+
+            fn start_data(&self) -> &GrabStartData<ViewportState> {
+                &self.start
+            }
+
+            fn unset(&mut self, _data: &mut ViewportState) {}
+        }
+
+        use viewport_ipc::Request;
+
+        let mut h = crate::handlers::test_client::Harness::new("grab-focus");
+        let (a, ..) = h.create_and_map(200, 150, "grab-a");
+        let (b, ..) = h.create_and_map(200, 150, "grab-b");
+        h.layout(a, 200, 150, false);
+        h.layout(b, 200, 150, false);
+        h.pump();
+        h.state.handle_request(Request::ViewFocus { id: a });
+        h.pump();
+        let focus_a = crate::keyboard_focus::KeyboardFocus::for_window(
+            &h.state.views.get(a).expect("view a").window,
+        )
+        .expect("focus a");
+        let focus_b = crate::keyboard_focus::KeyboardFocus::for_window(
+            &h.state.views.get(b).expect("view b").window,
+        )
+        .expect("focus b");
+
+        let keyboard = h.state.seat.get_keyboard().expect("keyboard");
+        keyboard.set_grab(
+            &mut h.state,
+            StubGrab {
+                start: GrabStartData {
+                    focus: Some(focus_a.clone()),
+                },
+            },
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(keyboard.is_grabbed());
+
+        // Focusing the surface the grab is already on is not a steal.
+        h.state.handle_request(Request::ViewFocus { id: a });
+        assert!(
+            keyboard.is_grabbed(),
+            "a focus change to the grab's own focus must leave the grab alone"
+        );
+
+        h.state.handle_request(Request::ViewFocus { id: b });
+        h.pump();
+        assert_eq!(h.state.focused, b);
+        assert!(
+            !keyboard.is_grabbed(),
+            "a focus change to another surface must release the grab"
+        );
+        assert_eq!(
+            keyboard.current_focus(),
+            Some(focus_b),
+            "the keyboard must actually hold the newly focused surface"
         );
     }
 
