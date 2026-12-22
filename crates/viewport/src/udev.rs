@@ -3543,6 +3543,11 @@ impl ViewportState {
         // `long_press+`/`repeating+` timers keep firing off-VT, and the
         // drag left open swallows the first presses after the VT comes back.
         self.release_held_keys();
+        // The pointer half of the same sweep: a button held down across the
+        // switch is left latched in the focused client, and a press over the
+        // shell page never gets its release. Each release travels the normal
+        // button path so drags and shell grabs close with it.
+        self.release_held_buttons();
         if self.pointer_drag.is_some() {
             if self
                 .pointer_drag

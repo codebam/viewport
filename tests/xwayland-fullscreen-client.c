@@ -17,6 +17,16 @@
 //                                    mapped windowed, then maximize
 //                                    ClientMessage ADD after three seconds,
 //                                    and TOGGLE after five
+//   xwayland-fullscreen-client minimize-client
+//                                    mapped and focused, then WM_CHANGE_STATE
+//                                    IconicState after two seconds and
+//                                    NormalState after four, then waits for
+//                                    the X input focus to come back (`refocused`)
+//   xwayland-fullscreen-client minimize-prop
+//                                    mapped and focused, then
+//                                    _NET_WM_STATE_HIDDEN written directly
+//                                    after two seconds and cleared after four,
+//                                    then waits for the focus back (`refocused`)
 //   xwayland-fullscreen-client plain no request at all (control)
 //
 // Prints `mapped 0xID` once up and painted, and one line per request it makes
@@ -88,6 +98,8 @@ int main(int argc, char **argv) {
 	Atom fullscreen = XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", False);
 	Atom maximize_vert = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_VERT", False);
 	Atom maximize_horz = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+	Atom hidden = XInternAtom(d, "_NET_WM_STATE_HIDDEN", False);
+	Atom wm_change_state = XInternAtom(d, "WM_CHANGE_STATE", False);
 
 	if (strcmp(mode, "pre") == 0) {
 		// The state is on the window before it is mapped, which is what
@@ -101,7 +113,10 @@ int main(int argc, char **argv) {
 
 	int stage = 0;
 	int painted = 0;
+	int restored_reported = 0;
 	double mapped_at = 0;
+	const int minimize_mode = strcmp(mode, "minimize-client") == 0
+		|| strcmp(mode, "minimize-prop") == 0;
 	for (;;) {
 		XEvent event;
 		while (XPending(d)) {
@@ -126,7 +141,71 @@ int main(int argc, char **argv) {
 				}
 			}
 		}
-		if (painted && stage == 0
+		if (painted && minimize_mode) {
+			if (stage == 0 && now_seconds() - mapped_at >= 2.0) {
+				// Only once the compositor has focused the window: the
+				// restore is meant to put the focus back, so the test needs
+				// to know it had it first.
+				Window focus;
+				int revert;
+				XGetInputFocus(d, &focus, &revert);
+				if (focus == win) {
+					if (strcmp(mode, "minimize-client") == 0) {
+						XEvent e;
+						memset(&e, 0, sizeof(e));
+						e.xclient.type = ClientMessage;
+						e.xclient.window = win;
+						e.xclient.message_type = wm_change_state;
+						e.xclient.format = 32;
+						e.xclient.data.l[0] = 3; // IconicState
+						XSendEvent(d, root, False,
+							SubstructureRedirectMask | SubstructureNotifyMask, &e);
+						XFlush(d);
+						printf("sent minimize\n");
+						fflush(stdout);
+					} else {
+						Atom atoms[1] = { hidden };
+						XChangeProperty(d, win, net_state, XA_ATOM, 32,
+							PropModeReplace, (unsigned char *)atoms, 1);
+						XFlush(d);
+						printf("wrote hidden\n");
+						fflush(stdout);
+					}
+					stage = 1;
+				}
+			} else if (stage == 1 && now_seconds() - mapped_at >= 4.0) {
+				if (strcmp(mode, "minimize-client") == 0) {
+					XEvent e;
+					memset(&e, 0, sizeof(e));
+					e.xclient.type = ClientMessage;
+					e.xclient.window = win;
+					e.xclient.message_type = wm_change_state;
+					e.xclient.format = 32;
+					e.xclient.data.l[0] = 1; // NormalState
+					XSendEvent(d, root, False,
+						SubstructureRedirectMask | SubstructureNotifyMask, &e);
+					XFlush(d);
+					printf("sent restore\n");
+					fflush(stdout);
+				} else {
+					XChangeProperty(d, win, net_state, XA_ATOM, 32,
+						PropModeReplace, NULL, 0);
+					XFlush(d);
+					printf("cleared hidden\n");
+					fflush(stdout);
+				}
+				stage = 2;
+			} else if (stage == 2 && !restored_reported) {
+				Window focus;
+				int revert;
+				XGetInputFocus(d, &focus, &revert);
+				if (focus == win) {
+					printf("refocused\n");
+					fflush(stdout);
+					restored_reported = 1;
+				}
+			}
+		} else if (painted && stage == 0
 			&& now_seconds() - mapped_at >= 3.0) {
 			if (strcmp(mode, "prop") == 0) {
 				// The shape Wine actually uses: the new state is

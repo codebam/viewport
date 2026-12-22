@@ -3,7 +3,7 @@
 // Synthetic input injection for the control socket, on-screen keyboard,
 // remote-desktop portal, and libei/device-disconnect key release sweeps.
 
-use smithay::backend::input::{Axis, AxisSource, InputTime};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::SERIAL_COUNTER;
@@ -327,6 +327,23 @@ impl ViewportState {
         self.sync_logo_held();
     }
 
+    /// Let go of every pointer button the seat is still holding for a pointer
+    /// that is gone.
+    ///
+    /// The pointer half of `release_held_keys`: a device removed mid-press or
+    /// a VT switch takes away the release that would end a drag, the shell's
+    /// implicit grab, a `click+`/`drag+` decision or a binding suppression, and
+    /// leaves the focused client with the button latched. Each button goes
+    /// through `on_pointer_button_at`, the handler its press travelled, so a
+    /// drag ends, the shell hears `layout.drag.end`, and only a press that was
+    /// ever forwarded gets its release — exactly what a real release does.
+    pub(crate) fn release_held_buttons(&mut self) {
+        let pressed = self.input_bookkeeping.take_pressed_pointer_buttons();
+        for button in pressed {
+            self.on_pointer_button_at(button, ButtonState::Released, InputTime::now());
+        }
+    }
+
     /// A pointer motion from the control socket rather than from libinput.
     ///
     /// Through `pointer_absolute_to`, so a scripted move is subject to the same
@@ -378,6 +395,7 @@ impl ViewportState {
         let serial = SERIAL_COUNTER.next_serial();
         self.note_user_action_serial(serial);
         let time = InputTime::now();
+        self.input_bookkeeping.note_pointer_button(button, pressed);
         pointer.button(
             self,
             &smithay::input::pointer::ButtonEvent {
@@ -768,7 +786,23 @@ impl ViewportState {
                     ),
                 }
             }
-            Injection::PointerButton { button, pressed } => self.inject_button(button, pressed),
+            Injection::PointerButton { button, pressed } => {
+                // The full button path, like libei: a remote click focuses
+                // the window under the pointer, runs bindings and gestures
+                // and reaches the shell page. `inject_button` stays the
+                // narrower control-socket path scripts rely on.
+                if self.locked {
+                    self.release_input_grabs();
+                }
+                let state = if pressed {
+                    smithay::backend::input::ButtonState::Pressed
+                } else {
+                    smithay::backend::input::ButtonState::Released
+                };
+                self.on_pointer_button_at(button, state, InputTime::now());
+                self.cursor_activity();
+                self.flush_pointer_refresh();
+            }
             Injection::PointerAxis { dx, dy, finish } => self.inject_axis(dx, dy, None, finish),
             Injection::PointerAxisDiscrete { axis, steps } => {
                 let (horizontal, vertical) = crate::screencast::remote::discrete_axis(axis, steps);
@@ -784,12 +818,38 @@ impl ViewportState {
                 self.inject_axis(horizontal, vertical, Some(v120), false);
             }
             Injection::KeyboardKeycode { keycode, pressed } => match u32::try_from(keycode) {
-                Ok(keycode) => self.inject_key(keycode, pressed),
+                Ok(keycode) => {
+                    // evdev codes are offset by 8 from xkb's, exactly as
+                    // `inject_key` converts them; then the full key path.
+                    let code = smithay::input::keyboard::Keycode::new(keycode.saturating_add(8));
+                    let state = if pressed {
+                        smithay::backend::input::KeyState::Pressed
+                    } else {
+                        smithay::backend::input::KeyState::Released
+                    };
+                    self.on_keyboard_key(code, state, InputTime::now());
+                }
                 Err(_) => tracing::debug!("remote desktop: ignoring keycode {keycode}"),
             },
             Injection::KeyboardKeysym { keysym, pressed } => match u32::try_from(keysym) {
                 Ok(keysym) => {
-                    self.inject_keysym(keysym, pressed);
+                    let Some(keyboard) = self.seat.get_keyboard() else {
+                        return;
+                    };
+                    let keysym = smithay::input::keyboard::Keysym::new(keysym);
+                    let Some(code) = keyboard.keycode_for_keysym(keysym) else {
+                        tracing::debug!(
+                            "remote desktop: no key in this layout produces {}",
+                            smithay::input::keyboard::xkb::keysym_get_name(keysym)
+                        );
+                        return;
+                    };
+                    let state = if pressed {
+                        smithay::backend::input::KeyState::Pressed
+                    } else {
+                        smithay::backend::input::KeyState::Released
+                    };
+                    self.on_keyboard_key(code, state, InputTime::now());
                 }
                 Err(_) => tracing::debug!("remote desktop: ignoring keysym {keysym}"),
             },
@@ -833,6 +893,85 @@ mod tests {
             inject_touch_slot(1),
             smithay::backend::input::TouchSlot::from(Some(1))
         );
+    }
+
+    /// RemoteDesktop `Notify*` input travels the full seat paths, like libei:
+    /// a click focuses the window under the pointer and a key can fire a
+    /// binding. `inject_button`/`inject_key` keep their narrower control-socket
+    /// semantics for scripts.
+    mod remote_routing {
+        use crate::handlers::test_client::Harness;
+        use crate::screencast::remote::Injection;
+
+        fn place(h: &mut Harness, id: u32, x: i32) {
+            h.state.handle_request(viewport_ipc::Request::ViewLayout(
+                viewport_ipc::request::ViewLayout {
+                    id,
+                    box_: viewport_ipc::geometry::PartialBox {
+                        x: Some(x),
+                        y: Some(0),
+                        width: Some(400),
+                        height: Some(300),
+                    },
+                    scale: None,
+                    clip: None,
+                    frame: None,
+                    floating: false,
+                    square: false,
+                },
+            ));
+        }
+
+        #[test]
+        fn a_remote_click_focuses_the_window_under_the_pointer() {
+            let mut h = Harness::new("remote-click");
+            let (a, ..) = h.create_and_map(400, 300, "remote-a");
+            let (b, ..) = h.create_and_map(400, 300, "remote-b");
+            place(&mut h, a, 0);
+            place(&mut h, b, 400);
+            h.pump();
+            h.state
+                .handle_request(viewport_ipc::Request::ViewFocus { id: a });
+            h.pump();
+            assert_eq!(h.state.focused, a);
+
+            h.state.inject_pointer(600.0, 150.0);
+            h.pump();
+            h.state.inject_remote(Injection::PointerButton {
+                button: 0x110,
+                pressed: true,
+            });
+            h.state.inject_remote(Injection::PointerButton {
+                button: 0x110,
+                pressed: false,
+            });
+            h.pump();
+
+            assert_eq!(
+                h.state.focused, b,
+                "a remote click must take keyboard focus like a physical one"
+            );
+        }
+
+        #[test]
+        fn a_remote_key_fires_a_binding() {
+            let mut h = Harness::new("remote-binding");
+            let binding = crate::binding::parse("q=mode resize").expect("binding");
+            h.state.bindings.push(binding);
+
+            // evdev 16 is KEY_Q; `on_keyboard_key` takes the xkb code, which
+            // is evdev plus eight.
+            h.state.inject_remote(Injection::KeyboardKeycode {
+                keycode: 16,
+                pressed: true,
+            });
+            h.pump();
+
+            assert_eq!(
+                h.state.binding_mode, "resize",
+                "a remote key must run the binding table like a physical one"
+            );
+        }
     }
 
     mod locked_grabs {
