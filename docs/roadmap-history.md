@@ -349,6 +349,77 @@ keyboard still works after refusals; the six server-side keymap refusals are
 counted. Landed at `2ba5003d` (merged `de74d71c`) and registered in
 `scripts/integration.sh`.
 
+## F11 — Xwayland maximize transitions — landed
+
+`tests/xwayland-fullscreen-client.c` gained `maximize-prop` and
+`maximize-client` modes: the first writes `_NET_WM_STATE_MAXIMIZED_VERT` /
+`_NET_WM_STATE_MAXIMIZED_HORZ` directly into the property and clears it, the
+Wine shape; the second sends the EWMH `_NET_WM_STATE` ClientMessage with `ADD`
+and then `TOGGLE`. `tests/xwayland-fullscreen.test.sh` asserts the
+foreign-toplevel `maximized` field moves 0 -> 1 -> 0 for both, alongside the
+existing fullscreen case. Landed at `71e4b2e2` (merged `cacb515f`).
+
+## F11B — Xwayland drag and release — landed
+
+`crates/viewport/tests/xwayland_drag_release.rs` and
+`tests/xwayland-drag-client.c` cover `_NET_WM_MOVERESIZE`: the X11 client sends
+it as an EWMH ClientMessage on left press, and the headless test injects
+pointer/button input to assert `layout.move.delta`, `layout.drag.end` on
+release, and that `output.query` still answers — the pointer-grab release
+deadlock regression. Skipped cleanly when libX11 or Xwayland is absent.
+Landed at `fa006445` (merged `3074cb93`).
+
+## F12 — view.parent via xdg-foreign v2 — landed
+
+`crates/viewport/tests/xdg_foreign_parent.rs` maps a parent and child
+xdg_toplevel, exports the parent over `zxdg_exporter_v2`, imports the handle
+and calls `zxdg_imported_v2.set_parent_of` on the mapped child, then asserts
+the control socket receives `view.parent` naming the child and the parent.
+Landed at `e003572d` (merged `5685306e`); the `view.parent` row in
+`docs/ipc-coverage.md` is marked tested.
+
+## F12B — private-bus service mocks — landed
+
+`tests/dbus_service_ipc.rs` starts a private `dbus-daemon` per test with
+minimal NetworkManager, BlueZ and UPower stand-ins reached through
+`DBUS_SYSTEM_BUS_ADDRESS`. It drives `network.radio`, `network.disconnect`,
+`bluetooth.power` (with the picker opened so snapshots are published) and a
+subscribed `power.update` after a forced `config.lid` refresh, asserting both
+the mock-side state and the IPC event fields. Skipped where `dbus-daemon` is
+absent. Landed at `87184e06` (merged `239e11bf`); the `docs/ipc-coverage.md`
+rows are updated.
+
+## F13 — surface-tree and wl_region stress guard — landed
+
+`crates/viewport/tests/surface_tree_stress.rs` maps an xdg toplevel with a
+64-deep nested subsurface chain plus 64 star subsurfaces, each with small
+ARGB8888 shm buffers, sets input and opaque regions of 2048 rectangles on the
+root, and asserts the headless compositor stays alive, `view.query` replays
+the mapped window, a pointer move over the input region is survived and a
+screencopy frame completes within a generous 10s deadline. Liveness only; no
+timing or CPU assertions. Landed at `3070d7be` (merged `0db79a81`).
+
+## F14 — GPU slot and lease decisions — landed
+
+`crates/viewport/src/recovery.rs` moved the GPU slot lookup, pending-add
+matching/pruning and lease-state replacement rules out of the stateful hotplug
+methods into free functions beside `bus_id_of`, so they can be exercised
+headlessly without a DRM device. `on_gpu_added`/`on_gpu_removed` and
+`install_device` call the helpers; behaviour is unchanged. `recovery::tests`
+covers bus match, sole-offline fallback, new slot, already-driving,
+removed-slot lookup, pending-add pruning, lease replacement policy and source
+pins for `lease_state_for` wiring. Landed at `ceb04fd1` (merged `2afebbef`).
+
+## F15 — shell.reload wire-event test — landed
+
+`tests/shell-reload.test.sh` mirrors `shell-stop`'s python stub through
+`VIEWPORT_SHELL_BIN` on private XDG dirs, waits for the watch and the stub
+connection, subscribes on the control socket, atomically replaces the watched
+`index.html` (tmp + mv), and asserts `"type":"shell.reload"` arrives within
+five seconds. Registered beside `shell-stop` in `scripts/integration.sh`;
+`tests/shell.test.js` also asserts the `--bar` 30px height. Landed at
+`1f6d1cb7` (merged `5d36cf58`).
+
 ## Minor cleanups — landed
 
 - The optional `FadeSnapshot::popups` → `Arc` allocation cleanup in

@@ -2,7 +2,7 @@
 
 ## Workspace & Toolchain
 - Language: Rust (edition 2021) + vanilla JS/CSS/HTML (`data/shell/`, classic scripts loaded in `data/shell/index.html` order).
-- Dev shell: run all Cargo/Node commands inside `nix develop .#rust` (plain `nix develop` pulls WPE/Servo closures; `.#wpe` builds `wpewebkit-2.54.2` from source).
+- Dev shell: run all Cargo/Node commands inside `nix develop .#rust` (plain `nix develop` pulls WPE/Servo closures; `.#wpe` builds `wpewebkit-2.54.3` from source).
 - **Parallel checkouts**: every worktree builds into the shared `CARGO_TARGET_DIR` already set in the agent environment (`/home/codebam/git/viewport/target` on the server). Never run `scripts/cargo-worktree`, never unset `CARGO_TARGET_DIR`, and never create per-worktree `target/` directories — on “Blocking waiting for file lock on build directory”, wait and retry the same command. Tradeoff: cargo unit hashes collide across checkouts, so a shared target can occasionally cross-run a stale binary; the merge train re-gates on the merged tree in the main checkout, which is the correctness backstop. `docs/worktrees.md` has the historical measurement.
 - Workspace members (`Cargo.toml`): `viewport`, `viewport-ipc`, `viewport-shell-bridge`, `viewport-shell-chromium`, `viewport-shell-gtk`, `viewport-shell-servoshell`, `viewport-web`.
 - Excluded crates (own `Cargo.lock` + `[workspace]`): `viewport-shell-cef` (needs `CEF_PATH`), `viewport-shell-servo` (compiles `servo` from source).

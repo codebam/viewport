@@ -2259,6 +2259,12 @@ unmounts and remounts only that extension in place. See
 (`bar-left`, `bar-center`, `bar-right`, `desktop`, `overlay`), and the
 `window.viewportExtensions` JavaScript API.
 
+The wallpaper and notification extension keys have their own pages:
+[docs/wallpaper-extension.md](wallpaper-extension.md) covers
+`wallpaper_extensions`, `wallpaper_extension` and `wallpaper_oled_guard`;
+[docs/notification-extension.md](notification-extension.md) covers
+`notification_extensions` and `notification_extension`.
+
 **Runtime** — the shell renders display settings in HTML and drives the
 compositor over the same JSON channel it uses for window layout, and may
 register further bindings with `bind.add`. That layer is additive and

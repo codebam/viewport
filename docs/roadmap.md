@@ -56,10 +56,6 @@ left these items open:
 - **`W1C-06..07` — theoretical multi-GPU findings.** These were not greenlit
   without a reproduction. The cache and render-pass optimizations do not
   substitute for the real two-card run above.
-- **`F11..F15` — additional integration and harness tests.** These proposed
-  new tests remain follow-up work rather than implied existing coverage.
-  `F16` (hostile virtual-keyboard keymaps) landed — see the
-  [retired entry](roadmap-history.md#f16--hostile-virtual-keyboard-keymaps--landed).
 
 No other open roadmap items are currently known.
 
@@ -82,10 +78,12 @@ What has no setter yet, and why:
   the same list), `gestures` and `drag_threshold` (seat behaviour the file
   sets at startup and no settings panel has asked to move at runtime).
 
-* **Per-output where the message is per-session.** `adaptive_sync` and
-  `vt_switching` are per-output toggles, and what already moves them is the
-  per-output `output.configure` request, so a session-wide setter would
-  either lie or fight it.
+* **Per-output where the message is per-session.** `adaptive_sync` is a
+  per-output toggle, and what already moves it is the per-output
+  `output.configure` request, so a session-wide setter would either lie or
+  fight it. `vt_switching` is not per-output: it is a session-wide top-level
+  file key, held as a session-wide state bool and checked by the VT action,
+  with no `output.configure` field.
 
 * **Blocks the file owns with the compositor acting only on the result.**
   `render` (which backend draws; a file key), `xwayland` (the X server

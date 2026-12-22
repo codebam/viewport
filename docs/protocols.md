@@ -680,7 +680,7 @@ than a promise it cannot render.
 
 ## Status
 
-The architecture is grounded in the real WPE 2.54.2 headers — the `WPEDisplay`
+The architecture is grounded in the real WPE 2.54.3 headers — the `WPEDisplay`
 and `WPEView` vfunc tables, `wpe_buffer_dma_buf_get_*`, and `WebKitWebView`'s
 `display` construct property — and in the Smithay revision `Cargo.toml` pins,
 whose renderers, `Space` and protocol objects the compositor is built on.
