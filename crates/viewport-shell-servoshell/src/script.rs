@@ -102,15 +102,22 @@ pub(crate) fn bridge_script(port: u16, token: &str) -> String {
         if (batch) {
           after = batch.next;
           fresh = 0;
-          batch.items.forEach(function (item) {
+          for (var i = 0; i < batch.items.length; i++) {
+            var item = batch.items[i];
             if (item.kind === 'reload') {
+              /* Stop the batch here: the items after the reload belong to the
+                 page this navigation is creating (the server starts a new
+                 page after the reload mark, so they would also be delivered
+                 there). Dispatching them now would run stateful commands such
+                 as shell.command twice, and polling again would let this page
+                 consume events ahead of the new one. */
               window.location.reload();
               return;
             }
             window.dispatchEvent(new CustomEvent('viewport', {
               detail: JSON.parse(item.data),
             }));
-          });
+          }
         }
         pump();
       })

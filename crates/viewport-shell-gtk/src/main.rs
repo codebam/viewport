@@ -923,9 +923,18 @@ fn activate(
 /// bound exists for) that losing it would leave a live window on a dead
 /// socket. The socket is closed by then, so waiting for a slot outlasts
 /// nothing.
+///
+/// `shell.reload` is the one event with the same status: the compositor is
+/// waiting for the page to come back, and a full queue is most likely exactly
+/// when the UI thread is busy with the relayout or reload that provoked it.
+/// Dropping it leaves a stale page until the next reload, so this single line
+/// waits for a slot too; every ordinary event stays non-blocking.
 fn forward_line(tx: &async_channel::Sender<Line>, line: Line) -> bool {
     match line {
         Line::Closed => tx.send_blocking(Line::Closed).is_ok(),
+        Line::Event(json) if viewport_shell_bridge::is_reload(&json) => {
+            tx.send_blocking(Line::Event(json)).is_ok()
+        }
         line => tx.try_send(line).is_ok(),
     }
 }
@@ -1077,6 +1086,7 @@ fn bridge(
                     },
                     &queue,
                     &drain,
+                    &loaded,
                 );
                 // Said here rather than per drop: a busy desktop behind a page
                 // that never commits sheds hundreds of events a second, and
@@ -1415,8 +1425,12 @@ impl Drain {
 /// to honour — so the backlog is picked up against the document that
 /// committed, and only once the pass that was running has finished with the
 /// one it was handing to the document it displaced.
-fn drain_queue<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>, drain: &Rc<Drain>)
-where
+fn drain_queue<P>(
+    page: P,
+    queue: &Rc<std::cell::RefCell<EventQueue>>,
+    drain: &Rc<Drain>,
+    loaded: &Rc<std::cell::Cell<bool>>,
+) where
     P: Page + Clone + 'static,
 {
     if !drain.claim() {
@@ -1424,7 +1438,7 @@ where
         // the ending of that pass restarts against this document.
         return;
     }
-    drain_step(page, queue, drain);
+    drain_step(page, queue, drain, loaded);
 }
 
 /// One step of the claimed pass: hand over the oldest queued event, or end
@@ -1436,13 +1450,26 @@ where
 /// that committed: `page` here is still the view, so the new document is
 /// the one receiving, and the events it is owed are taken oldest first
 /// rather than left queued behind live events handed over directly.
-fn drain_step<P>(page: P, queue: &Rc<std::cell::RefCell<EventQueue>>, drain: &Rc<Drain>)
-where
+fn drain_step<P>(
+    page: P,
+    queue: &Rc<std::cell::RefCell<EventQueue>>,
+    drain: &Rc<Drain>,
+    loaded: &Rc<std::cell::Cell<bool>>,
+) where
     P: Page + Clone + 'static,
 {
-    let Some(json) = queue.borrow_mut().pop() else {
+    // A reload closes the gate (`LoadEvent::Started`) while the events that
+    // were already in flight are still being answered. The origin gate stays
+    // open for an in-place reload, so without this check the next queued
+    // event would be evaluated into the outgoing document and lost with it.
+    let next = if loaded.get() {
+        queue.borrow_mut().pop()
+    } else {
+        None
+    };
+    let Some(json) = next else {
         if drain.finish() {
-            drain_queue(page, queue, drain);
+            drain_queue(page, queue, drain, loaded);
         }
         return;
     };
@@ -1450,10 +1477,11 @@ where
     let next_page = page.clone();
     let next_queue = queue.clone();
     let next_drain = drain.clone();
+    let next_loaded = loaded.clone();
     let attempted = page.deliver(
         &json,
         Box::new(move |result| match result {
-            Ok(()) => drain_step(next_page, &next_queue, &next_drain),
+            Ok(()) => drain_step(next_page, &next_queue, &next_drain, &next_loaded),
             Err(error) => {
                 tracing::warn!("the page refused a queued event: {error}");
                 next_queue.borrow_mut().requeue(undelivered);
@@ -1462,7 +1490,7 @@ where
                     // refused the event is gone. Restarting now hands the
                     // requeued event — it arrived first — to the document
                     // that committed, ahead of everything queued behind it.
-                    drain_queue(next_page, &next_queue, &next_drain);
+                    drain_queue(next_page, &next_queue, &next_drain, &next_loaded);
                 }
             }
         }),
@@ -1474,7 +1502,7 @@ where
         // back inside the shell's origin.
         queue.borrow_mut().requeue(json);
         if drain.finish() {
-            drain_queue(page, queue, drain);
+            drain_queue(page, queue, drain, loaded);
         }
     }
 }
@@ -1728,6 +1756,33 @@ mod tests {
         });
         assert!(forward_line(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// A `shell.reload` is the one event that cannot be dropped behind a full
+    /// inbound queue: the queue is full exactly when the UI is busy with the
+    /// layout or reload that asked for it, and losing it leaves the page stale.
+    /// Ordinary events still drop; the reload waits for a slot behind them.
+    #[test]
+    fn a_full_queue_keeps_a_reload_instead_of_dropping_it() {
+        let (tx, rx) = async_channel::bounded::<Line>(1);
+        assert!(forward_line(&tx, Line::Event("one".into())));
+        assert!(!forward_line(&tx, Line::Event("two".into())));
+
+        let drainer = std::thread::spawn(move || {
+            // Consume the event filling the queue, freeing the slot so the
+            // blocked reload can land, then hand the reload back.
+            let _ = rx.recv_blocking();
+            match rx.recv_blocking() {
+                Ok(Line::Event(json)) => json,
+                _ => panic!("the reload was not the next line"),
+            }
+        });
+        assert!(forward_line(
+            &tx,
+            Line::Event(r#"{"type":"shell.reload"}"#.into())
+        ));
+        let reload = drainer.join().expect("the queue reader");
+        assert_eq!(reload, r#"{"type":"shell.reload"}"#);
     }
 
     /// The decision for one death of a shell that is *not* degraded, with the
@@ -2032,6 +2087,12 @@ mod tests {
         queue
     }
 
+    /// A loaded-page flag for the drain tests that are not about a reload
+    /// closing the gate.
+    fn loaded_flag() -> std::rc::Rc<std::cell::Cell<bool>> {
+        std::rc::Rc::new(std::cell::Cell::new(true))
+    }
+
     /// What is still queued, in arrival order, without spending it: the queue
     /// only hands events out through `pop`, so they go back the way they came.
     fn contents(queue: &std::rc::Rc<std::cell::RefCell<EventQueue>>) -> Vec<String> {
@@ -2051,7 +2112,12 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let page = Recording::new(seen.clone(), Answers::default());
 
-        drain_queue(page.clone(), &queue, &Rc::new(Drain::default()));
+        drain_queue(
+            page.clone(),
+            &queue,
+            &Rc::new(Drain::default()),
+            &loaded_flag(),
+        );
 
         // One at a time: the second event is not handed over until the
         // document has answered for the first, which is what keeps a document
@@ -2073,6 +2139,51 @@ mod tests {
         assert_eq!(page.in_flight(), 0);
     }
 
+    /// A reload that starts while the drain's delivery is in flight closes the
+    /// load gate (`LoadEvent::Started`). The origin gate stays open for an
+    /// in-place reload, so the drain has to consult the loaded flag itself:
+    /// otherwise it pops the next event and evaluates it into the document
+    /// being thrown away, and the navigation drops it. The queued events wait
+    /// for the reloaded document's commit and then go in arrival order.
+    #[test]
+    fn a_reload_closes_the_gate_mid_drain_and_the_backlog_waits() {
+        let queue = queued(&["first", "second"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let page = Pending::new(seen.clone());
+        let drain = std::rc::Rc::new(Drain::default());
+        let loaded = loaded_flag();
+
+        // The commit opened the page and started the drain: "first" is in
+        // flight and "second" is still queued behind its answer.
+        drain_queue(page.clone(), &queue, &drain, &loaded);
+        assert_eq!(*seen.borrow(), ["first"]);
+
+        // The reload starts before the first delivery answers.
+        loaded.set(false);
+        page.answer_next(Ok(()));
+
+        assert_eq!(
+            *seen.borrow(),
+            ["first"],
+            "the drain delivered a queued event into the document a reload is replacing"
+        );
+        assert_eq!(
+            contents(&queue),
+            ["second"],
+            "the event behind the in-flight one must wait for the committed document"
+        );
+        assert!(!drain.is_active(), "the pass ended when the gate closed");
+
+        // The reloaded document commits and opens the gate: the backlog is
+        // handed over in arrival order, not lost and not reordered.
+        loaded.set(true);
+        drain_queue(page.clone(), &queue, &drain, &loaded);
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+        page.answer_next(Ok(()));
+        assert!(queue.borrow().is_empty());
+        assert!(!drain.is_active());
+    }
+
     /// The failure this fixes: a document that goes away under the drain must
     /// not take the events it had not been handed with it. They stay queued, in
     /// arrival order, and the next commit resumes where the drain stopped.
@@ -2088,7 +2199,12 @@ mod tests {
             ])));
         let refusing = Recording::new(seen.clone(), answers);
 
-        drain_queue(refusing.clone(), &queue, &Rc::new(Drain::default()));
+        drain_queue(
+            refusing.clone(),
+            &queue,
+            &Rc::new(Drain::default()),
+            &loaded_flag(),
+        );
 
         // "first" is in flight and unanswered; "third" has not been handed
         // over at all — the drain waits on the answer before the next event.
@@ -2115,7 +2231,12 @@ mod tests {
 
         // The document that comes back takes them, in the order they arrived.
         let recovered = Recording::new(seen.clone(), Answers::default());
-        drain_queue(recovered.clone(), &queue, &Rc::new(Drain::default()));
+        drain_queue(
+            recovered.clone(),
+            &queue,
+            &Rc::new(Drain::default()),
+            &loaded_flag(),
+        );
 
         assert_eq!(*seen.borrow(), ["first", "second", "second"]);
         recovered.answer_oldest(Ok(()));
@@ -2136,7 +2257,12 @@ mod tests {
     fn a_document_outside_the_shell_origin_keeps_the_queue() {
         let queue = queued(&["first", "second"]);
 
-        drain_queue(OffOrigin, &queue, &Rc::new(Drain::default()));
+        drain_queue(
+            OffOrigin,
+            &queue,
+            &Rc::new(Drain::default()),
+            &loaded_flag(),
+        );
 
         assert_eq!(queue.borrow().len(), 2);
         assert_eq!(queue.borrow_mut().take_dropped(), 0);
@@ -2169,14 +2295,14 @@ mod tests {
 
         // The first commit starts a pass; the document was handed "first"
         // and has not answered yet.
-        drain_queue(page.clone(), &queue, &drain);
+        drain_queue(page.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first"]);
         assert_eq!(page.in_flight(), 1);
 
         // A second commit lands while "first" is in flight. The claim turns
         // it away — no parallel pass, so "second" is not handed over yet —
         // and remembers it for the running pass's ending.
-        drain_queue(page.clone(), &queue, &drain);
+        drain_queue(page.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first"]);
         assert_eq!(page.in_flight(), 1);
         assert_eq!(contents(&queue), ["second", "third"]);
@@ -2229,13 +2355,13 @@ mod tests {
 
         // The first commit starts a drain; the document was handed "first"
         // and has not answered yet.
-        drain_queue(pending.clone(), &queue, &drain);
+        drain_queue(pending.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first"]);
 
         // A second commit (a reload whose first commit is this document again)
         // used to start a parallel pass here, handing over "second" while
         // "first" was still in flight.
-        drain_queue(pending.clone(), &queue, &drain);
+        drain_queue(pending.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(
             *seen.borrow(),
             ["first"],
@@ -2298,7 +2424,12 @@ mod tests {
         );
 
         let page = Recording::new(seen.clone(), Answers::default());
-        drain_queue(page.clone(), &queue, &Rc::new(Drain::default()));
+        drain_queue(
+            page.clone(),
+            &queue,
+            &Rc::new(Drain::default()),
+            &loaded_flag(),
+        );
         // One at a time: "queued" is in flight until the document answers.
         assert_eq!(*seen.borrow(), ["queued"]);
         page.answer_oldest(Ok(()));
@@ -2395,7 +2526,7 @@ mod tests {
 
         // The commit launched the drain: "first" is in flight, "second" is
         // still queued behind its answer, and `loaded` is already true.
-        drain_queue(page.clone(), &queue, &drain);
+        drain_queue(page.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first"]);
         assert!(drain.is_active());
 
@@ -2442,7 +2573,7 @@ mod tests {
         let page = Pending::new(seen.clone());
         let drain = std::rc::Rc::new(Drain::default());
 
-        drain_queue(page.clone(), &queue, &drain);
+        drain_queue(page.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first"]);
 
         // The document went away under "first": it is requeued, the pass
@@ -2463,7 +2594,7 @@ mod tests {
 
         // The replacement document commits: the whole backlog, including the
         // live event, is handed over in arrival order.
-        drain_queue(page.clone(), &queue, &drain);
+        drain_queue(page.clone(), &queue, &drain, &loaded_flag());
         assert_eq!(*seen.borrow(), ["first", "first"]);
         page.answer_next(Ok(()));
         assert_eq!(*seen.borrow(), ["first", "first", "second"]);

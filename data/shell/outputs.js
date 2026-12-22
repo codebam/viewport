@@ -446,6 +446,7 @@ function syncOutputs(list) {
        name comes back on the next wake and with it the desk that was here. */
     rememberedOutputWorkspaces.set(name, output.workspace);
     outputs.delete(name);
+    if (typeof resetPanelSparkline === 'function') resetPanelSparkline(output);
     if (statusOsdOutput === name) {
       clearTimeout(statusOsdTimer);
       statusOsdTimer = null;
@@ -459,6 +460,11 @@ function syncOutputs(list) {
     dropOverlaysForOutput(name);
     if (activeOutput === name) activeOutput = null;
   }
+
+  /* A removed output may have been the one carrying the panel-drive widget;
+     re-evaluate the timer and rings now rather than waiting for a surviving
+     bar's render (there may be none when the last output goes). */
+  if (typeof syncPanelWidget === 'function') syncPanelWidget();
 
   const fallback = firstOutputName();
   if (activeOutput !== null && !outputs.has(activeOutput)) activeOutput = null;

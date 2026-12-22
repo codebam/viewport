@@ -181,10 +181,15 @@ enum Incoming {
 /// reading its socket. A full queue therefore drops an event, which is the
 /// same choice the pre-attach queue below makes. `Line::Closed` is not one of
 /// a run of events — it is the session ending — so it waits for a slot
-/// instead of being the message a full queue swallows.
+/// instead of being the message a full queue swallows. `shell.reload` is the
+/// same: the UI is behind most often while it is busy with the layout or reload
+/// that asked for one, and dropping it leaves the old page running.
 fn forward_compositor(tx: &mpsc::SyncSender<Incoming>, line: Line) -> bool {
     match line {
         Line::Closed => tx.send(Incoming::Compositor(Line::Closed)).is_ok(),
+        Line::Event(json) if viewport_shell_bridge::is_reload(&json) => {
+            tx.send(Incoming::Compositor(Line::Event(json))).is_ok()
+        }
         event => tx.try_send(Incoming::Compositor(event)).is_ok(),
     }
 }
@@ -212,6 +217,42 @@ fn note_queue_drained(warned: &AtomicBool) {
     }
 }
 
+/// The loss flags for one browser generation.
+///
+/// Each generation gets its own `AtomicU8`. `start_over` swaps in a fresh slot
+/// instead of clearing a shared one, so the reader of a browser already
+/// replaced — which can still be blocked handing its loss over — writes only to
+/// the slot of the generation it belonged to and cannot poison the running
+/// session.
+struct LossSlot {
+    bits: Arc<AtomicU8>,
+}
+
+impl LossSlot {
+    fn new() -> Self {
+        Self {
+            bits: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    /// The hand-off the reader of this generation writes its losses into.
+    fn reader(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.bits)
+    }
+
+    /// Take the set of losses reported for this generation, if any.
+    fn take(&self) -> Option<Loss> {
+        let bits = self.bits.swap(0, Ordering::AcqRel);
+        let loss = Loss::from_bits(bits);
+        (!loss.is_nothing()).then_some(loss)
+    }
+
+    /// Forget what this generation's reader reported.
+    fn clear(&self) {
+        self.bits.store(0, Ordering::Release);
+    }
+}
+
 impl CdpSink for Browser {
     fn send(&mut self, message: &Value) -> Result<()> {
         Browser::send(self, message)
@@ -229,14 +270,16 @@ fn run(mut browser: Browser, options: &Options, profile: &Path) -> Result<()> {
     // (`viewport_shell_bridge::cdp::Loss`). One flag for all of them: the
     // main loop takes the whole set and answers each obligation, and a
     // message dropped while the loop is busy must not be lost between two
-    // flags that were read separately.
-    let loss = Arc::new(AtomicU8::new(0));
+    // flags that were read separately. Scoped to the browser generation it
+    // was reported for, so a reader of a replaced browser cannot write into
+    // the session that took its place.
+    let loss = LossSlot::new();
     let devtools_drop_warned = Arc::new(AtomicBool::new(false));
 
     browser.read_into(
         0,
         tx.clone(),
-        Arc::clone(&loss),
+        loss.reader(),
         Arc::clone(&devtools_drop_warned),
     )?;
     let out = {
@@ -321,9 +364,9 @@ struct Shell<'a> {
     /// reader of a browser that has already been replaced is ignored instead
     /// of being taken for news about the one running now.
     generation: u64,
-    /// What the reader had to drop, as the set of recovery obligations those
-    /// losses left; see [`Loss`].
-    loss: Arc<AtomicU8>,
+    /// What the reader had to drop for this browser generation, as the set of
+    /// recovery obligations those losses left; see [`Loss`].
+    loss: LossSlot,
     /// Set by the reader the first time a DevTools message was dropped.
     drop_warned: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Incoming>,
@@ -451,9 +494,7 @@ impl Shell<'_> {
 
     /// Take the set of losses the reader has reported, if any.
     fn take_loss(&self) -> Option<Loss> {
-        let bits = self.loss.swap(0, Ordering::AcqRel);
-        let loss = Loss::from_bits(bits);
-        (!loss.is_nothing()).then_some(loss)
+        self.loss.take()
     }
 
     /// Ask the session to recover from what the reader had to drop.
@@ -534,7 +575,7 @@ impl Shell<'_> {
         // would ask for a frame tree, or a probe, before anything is
         // attached — and a reply that was dropped before the loss was about
         // a reply nothing is waiting on any more.
-        self.loss.store(0, Ordering::Release);
+        self.loss.clear();
         // The old browser is reaped before a new one is started: its command
         // pipe is the shutdown request, and leaving it open would leave a
         // process holding the profile directory the next one needs.
@@ -606,13 +647,16 @@ impl Shell<'_> {
     /// this one — including the loss it may be blocked handing over.
     fn start_over(&mut self) -> Result<()> {
         self.generation = self.generation.wrapping_add(1);
-        // Nothing the previous reader reported survives the browser it
-        // belonged to.
-        self.loss.store(0, Ordering::Release);
+        // Fresh loss and warning flags for the new generation: the old
+        // reader still holds its own copies and can only write to those, so
+        // a stale loss cannot poison this browser and a stale drop warning
+        // cannot silence this browser's first.
+        self.loss = LossSlot::new();
+        self.drop_warned = Arc::new(AtomicBool::new(false));
         self.browser.read_into(
             self.generation,
             self.tx.clone(),
-            Arc::clone(&self.loss),
+            self.loss.reader(),
             Arc::clone(&self.drop_warned),
         )?;
         self.session.start(&mut self.browser)
@@ -1127,6 +1171,59 @@ mod tests {
         });
         assert!(forward_compositor(&tx, Line::Closed));
         assert!(closed.join().expect("the queue reader"));
+    }
+
+    /// A full inbound queue is most likely exactly when the UI is busy with
+    /// the layout or reload that asked for a reload. Dropping that line leaves
+    /// the page stale, so it waits for a slot behind the ordinary event; the
+    /// ordinary event still drops when there is no room.
+    #[test]
+    fn a_full_inbound_queue_keeps_a_reload_instead_of_dropping_it() {
+        let (tx, rx) = mpsc::sync_channel::<Incoming>(1);
+        assert!(forward_compositor(&tx, Line::Event("one".into())));
+        assert!(!forward_compositor(&tx, Line::Event("two".into())));
+
+        let drainer = std::thread::spawn(move || {
+            let _ = rx.recv();
+            match rx.recv() {
+                Ok(Incoming::Compositor(Line::Event(json))) => json,
+                _ => panic!("the reload was not the next line"),
+            }
+        });
+        assert!(forward_compositor(
+            &tx,
+            Line::Event(r#"{"type":"shell.reload"}"#.into())
+        ));
+        let reload = drainer.join().expect("the queue reader");
+        assert_eq!(reload, r#"{"type":"shell.reload"}"#);
+    }
+
+    /// A reader belonging to a browser already replaced still holds the loss
+    /// slot it was started with. Starting over swaps in a fresh slot, so a
+    /// loss that arrives late from the old reader — after the generation tag
+    /// on its channel message has already been ignored — cannot trigger a
+    /// frame probe or reload on the new session.
+    #[test]
+    fn a_stale_readers_loss_cannot_poison_the_new_generation() {
+        let mut loss = LossSlot::new();
+        let old_reader = loss.reader();
+        // start_over: a new generation gets a slot of its own.
+        loss = LossSlot::new();
+        let current_reader = loss.reader();
+
+        old_reader.fetch_or(Loss::LOAD_EVENT.bits(), Ordering::AcqRel);
+        assert!(
+            loss.take().is_none(),
+            "a loss from the replaced browser was reported on the new session"
+        );
+
+        current_reader.fetch_or(Loss::REPLY.bits(), Ordering::AcqRel);
+        assert_eq!(
+            loss.take(),
+            Some(Loss::REPLY),
+            "the running generation's own loss must still be delivered"
+        );
+        assert!(loss.take().is_none(), "taking a loss clears it");
     }
 
     /// A wedged page behind a busy desktop keeps the reader queue full: the
