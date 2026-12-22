@@ -295,6 +295,18 @@ impl CopyCache {
     fn prune(&mut self) {
         self.entries.retain(|_, entry| !entry.source.is_gone());
     }
+
+    /// Forget everything cached for a device slot that is being replaced.
+    ///
+    /// Shadows are allocated on a specific card, and the reported set is keyed
+    /// by slot index: after a new card takes the slot both would describe the
+    /// old card. Keeping them would hand the new card a shadow it cannot
+    /// import, or suppress the "cannot copy" report for a format it has never
+    /// seen.
+    pub fn remove_device(&mut self, device: usize) {
+        self.entries.retain(|_, entry| entry.device != device);
+        self.reported = Default::default();
+    }
 }
 
 /// Evict the least recently used entries until the map holds at most `cap`.
@@ -1062,6 +1074,42 @@ mod tests {
         assert!(cache
             .entries
             .contains_key(&BufferKey::from_planes(&[(0, MAX_COPIED_BUFFERS as u64 + 7)]).unwrap()));
+    }
+
+    #[test]
+    fn replacing_a_gpu_slot_drops_its_shadows_and_reports() {
+        let mut cache = CopyCache::default();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shadow = {
+            let mut builder = Dmabuf::builder(
+                (4, 4),
+                Fourcc::Argb8888,
+                smithay::backend::allocator::Modifier::Linear,
+                smithay::backend::allocator::dmabuf::DmabufFlags::empty(),
+            );
+            assert!(builder.add_plane(a.as_fd().try_clone_to_owned().unwrap(), 0, 16));
+            builder.build().unwrap()
+        };
+        let key0 = BufferKey::from_planes(&[(0, 1)]).unwrap();
+        let key1 = BufferKey::from_planes(&[(0, 2)]).unwrap();
+        cache.insert(key0.clone(), shadow.clone(), shadow.weak(), 0);
+        cache.insert(key1.clone(), shadow.clone(), shadow.weak(), 1);
+        assert!(cache.reported.first_time(0x34325241, 0, 0));
+        assert!(cache.reported.first_time(0x34325241, 0, 1));
+
+        cache.remove_device(0);
+        assert!(
+            !cache.entries.contains_key(&key0),
+            "the replaced slot's cached shadow must not survive into the new card"
+        );
+        assert!(
+            cache.entries.contains_key(&key1),
+            "another slot's shadows stay"
+        );
+        assert!(
+            cache.reported.is_empty(),
+            "reported cases are per slot and must not suppress the new card's logs"
+        );
     }
 
     #[test]

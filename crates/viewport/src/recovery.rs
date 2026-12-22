@@ -291,6 +291,67 @@ pub fn lease_state_action(removed: bool) -> LeaseStateAction {
     }
 }
 
+/// What a session pause/resume does to a card's `wp-drm-lease-v1` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseSessionAction {
+    /// The session is leaving the VT: withdraw the offered connectors until
+    /// DRM master comes back.
+    Suspend,
+    /// The session came back: re-offer the card's connectors.
+    Resume,
+}
+
+/// Decide whether a VT transition suspends or resumes leases.
+pub fn lease_session_action(paused: bool) -> LeaseSessionAction {
+    if paused {
+        LeaseSessionAction::Suspend
+    } else {
+        LeaseSessionAction::Resume
+    }
+}
+
+/// How many watchdog ticks a freshly installed (or rebuilt/reactivated) card
+/// is re-scanned for before its connector list is assumed settled.
+pub const SETTLE: u32 = 5;
+
+/// Whether the watchdog must be armed to run the settle rescans for a slot.
+///
+/// A DRM device can announce itself before its connectors are readable, and an
+/// empty scan repeats nothing: no surface means no flip, no flip means no
+/// vblank, and the frame clock does not scan. The same applies after a renderer
+/// rebuild and after a reset reactivation — one scan is not enough while the
+/// driver is still settling.
+pub fn settle_arm(settle: u32) -> bool {
+    settle > 0
+}
+
+/// How a reopen of an existing GPU slot must be ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenPlan {
+    /// The slot is offline (or new): no session fd is held, so open the new
+    /// card before tearing anything down.
+    OpenFirst,
+    /// The slot is online and the card returned on the same node: logind
+    /// still holds the device, so release it and mark the slot offline before
+    /// `session.open` or the seat answers "already taken".
+    ReleaseThenOpen,
+    /// The slot is online but the card returned on a different node: mark the
+    /// slot offline so a failed open is retried, while leaving the old card's
+    /// outputs and fd in place until the new open succeeds.
+    MarkOfflineThenOpen,
+}
+
+/// Decide how to order a slot's reopen around `session.open`.
+pub fn reopen_plan(slot_online: bool, same_node: bool) -> ReopenPlan {
+    if !slot_online {
+        ReopenPlan::OpenFirst
+    } else if same_node {
+        ReopenPlan::ReleaseThenOpen
+    } else {
+        ReopenPlan::MarkOfflineThenOpen
+    }
+}
+
 /// Whether a device with these flips outstanding has stopped.
 ///
 /// Pure so it can be tested: the watchdog's whole job is deciding this, and
@@ -634,8 +695,10 @@ impl ViewportState {
                 again = true;
             } else {
                 for (card, due) in pending {
-                    if due {
-                        self.install_device(None, card);
+                    if due && self.install_device(None, card) {
+                        // A successful install enters `settle > 0`: keep the
+                        // watchdog armed so the settle rescans actually run.
+                        again = true;
                     }
                 }
                 // Read after the attempts above: an entry that was just tried
@@ -773,6 +836,16 @@ impl ViewportState {
         // drawn from one is sampling an image the driver no longer agrees
         // about — which is the wrong pixels at best.
         device.renderer.invalidate_caches();
+        // Taking the device back is a master gain after a reset; resync the
+        // offered lease connectors through suspend/resume so a client's view
+        // of them is rebuilt rather than left from before the reset.
+        if let Some(lease) = device.lease_state.as_mut() {
+            lease.suspend();
+            lease.resume::<ViewportState>();
+        }
+        // Reactivation re-enumerates the connectors, so give the settle pass
+        // the same chance a fresh install gets.
+        device.settle = SETTLE;
         let ids = self.clear_pending(index);
         // The reset cleared every gamma ramp, and the client that set one has no
         // way to know.
@@ -804,6 +877,9 @@ impl ViewportState {
         self.restore_hdr();
         for id in ids {
             self.render(id);
+        }
+        if settle_arm(SETTLE) {
+            self.watch_gpus();
         }
     }
 
@@ -850,6 +926,7 @@ impl ViewportState {
         let device = &mut udev.devices[index];
         device.feedback = crate::udev::device_feedback(&render_node, &mut renderer);
         device.renderer = renderer;
+        device.settle = SETTLE;
         tracing::info!("gpu {index}: a new renderer; bringing its outputs back");
         self.on_connectors_changed();
         // Rebuilt outputs are placed by the scan, same as freshly plugged ones,
@@ -860,6 +937,9 @@ impl ViewportState {
         // a VT switch or reactivation.
         self.restore_gamma();
         self.restore_hdr();
+        if settle_arm(SETTLE) {
+            self.watch_gpus();
+        }
     }
 
     /// Step four: close the card and open it again.
@@ -897,6 +977,41 @@ impl ViewportState {
             .map(|index| udev.pending_adds[index].attempts),
         }
         .unwrap_or(0);
+
+        // Decide how this slot's reopen is ordered before opening anything.
+        //
+        // A slot that is still online and coming back on the same node has a
+        // session fd held by logind: opening it first is answered with
+        // "already taken" for ever, so the fd has to go back and the slot be
+        // marked offline before the open is attempted. A healthy card on a
+        // new node (or an offline slot) keeps the open-before-teardown order,
+        // so a failed open never takes down a display that was still working.
+        let plan = match slot.and_then(|slot| udev.devices.get(slot)) {
+            Some(device) => reopen_plan(device.online, device.node.dev_id() == card.dev_id()),
+            None => ReopenPlan::OpenFirst,
+        };
+        match plan {
+            ReopenPlan::OpenFirst => {}
+            ReopenPlan::ReleaseThenOpen => {
+                let old = slot.and_then(|slot| {
+                    udev.devices.get_mut(slot).map(|device| {
+                        device.online = false;
+                        device.seat_fd.take()
+                    })
+                });
+                if let Some(Some(old)) = old {
+                    use smithay::backend::session::Session as _;
+                    if let Err(e) = udev.session.close(old) {
+                        tracing::warn!("could not release the replaced drm device: {e}");
+                    }
+                }
+            }
+            ReopenPlan::MarkOfflineThenOpen => {
+                if let Some(device) = slot.and_then(|slot| udev.devices.get_mut(slot)) {
+                    device.online = false;
+                }
+            }
+        }
 
         // Opened before anything is torn down, and this order is the point.
         //
@@ -1025,7 +1140,7 @@ impl ViewportState {
             stepped_at: None,
             // Give the connectors a couple of seconds to become readable. See
             // the field.
-            settle: 5,
+            settle: SETTLE,
             lease_state,
             lease_offered: std::collections::HashSet::new(),
         };
@@ -1047,6 +1162,10 @@ impl ViewportState {
                         tracing::warn!("could not release the replaced drm device: {e}");
                     }
                 }
+                // The shadows cached for the old card at this index were
+                // allocated on a device that is no longer here; forget them
+                // before the replacement card can be handed one.
+                udev.cross_gpu_copies.remove_device(slot);
                 udev.devices[slot] = device;
             }
             None => udev.devices.push(device),
@@ -1096,8 +1215,17 @@ impl ViewportState {
         self.on_connectors_changed();
         self.restore_output_layout();
         self.apply_output_config();
+        // The card that just opened may have become the default GPU (or the
+        // old primary may have gone), so the device-bound globals have to
+        // follow the new primary rather than the slot that happened to be 0.
+        self.refresh_device_globals();
         self.restore_gamma();
         self.restore_hdr();
+        // The connectors may still be coming up; keep the watchdog armed so
+        // the settle rescans in `gpu_tick` actually happen.
+        if settle_arm(SETTLE) {
+            self.watch_gpus();
+        }
         true
     }
 
@@ -1236,6 +1364,11 @@ impl ViewportState {
             // as, and dropping the old state then removes its global. See
             // `install_device`.
         }
+        // The primary GPU may have just changed (or gone): recompute the
+        // device-bound globals from the new primary so dmabuf feedback,
+        // capture targets and drm-syncobj follow it instead of naming the
+        // removed card.
+        self.refresh_device_globals();
         // The card is expected straight back after a bus reset, so the first
         // retry is soon. If it never comes the backoff takes over.
         self.watch_gpus();
@@ -1514,6 +1647,107 @@ mod tests {
         // the card that lands in the slot builds a fresh global for its node.
         assert_eq!(lease_state_action(true), LeaseStateAction::Keep);
         assert_eq!(lease_state_action(false), LeaseStateAction::Replace);
+        assert_eq!(lease_session_action(true), LeaseSessionAction::Suspend);
+        assert_eq!(lease_session_action(false), LeaseSessionAction::Resume);
+    }
+
+    #[test]
+    fn a_settled_card_keeps_the_watchdog_armed() {
+        // A card whose connectors are not readable yet produces no flips and
+        // no vblanks, so only the settle ticks bring outputs up. Every path
+        // that installs or reactivates/rebuilds a card must be able to arm it.
+        assert!(!settle_arm(0));
+        assert!(settle_arm(1));
+        assert!(settle_arm(SETTLE));
+
+        let source = include_str!("recovery.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        for (start_marker, end_marker) in [
+            ("fn install_device(", "fn unwatch_device("),
+            ("fn rebuild_renderer(", "fn reopen_device("),
+            ("fn reactivate_device(", "fn rebuild_renderer("),
+        ] {
+            let start = source.find(start_marker).expect(start_marker);
+            let end = start + source[start..].find(end_marker).expect(end_marker);
+            let body = &source[start..end];
+            assert!(
+                body.contains("settle_arm(") && body.contains("self.watch_gpus()"),
+                "{start_marker} must arm the settle rescan through watch_gpus"
+            );
+        }
+        // A pending add that opens successfully enters settle > 0 and must
+        // keep the tick armed too.
+        let tick_start = source.find("pub(crate) fn gpu_tick(").expect("gpu_tick");
+        let tick_end = tick_start
+            + source[tick_start..]
+                .find("fn recover_device(")
+                .expect("end of gpu_tick");
+        let tick = &source[tick_start..tick_end];
+        assert!(
+            tick.contains("self.install_device(None, card)") && tick.contains("again = true"),
+            "a successful pending_add install must keep the watchdog ticking for settle"
+        );
+    }
+
+    #[test]
+    fn a_reopen_plan_releases_an_online_slot_before_opening() {
+        // Offline slots hold no seat fd; open first and tear down only after
+        // the replacement exists.
+        assert_eq!(reopen_plan(false, true), ReopenPlan::OpenFirst);
+        assert_eq!(reopen_plan(false, false), ReopenPlan::OpenFirst);
+        // A live slot coming back on the same node must release the session
+        // device first, or logind answers "already taken" for ever.
+        assert_eq!(reopen_plan(true, true), ReopenPlan::ReleaseThenOpen);
+        // A live slot on a new node keeps the old card until the new opens.
+        assert_eq!(reopen_plan(true, false), ReopenPlan::MarkOfflineThenOpen);
+
+        let source = include_str!("recovery.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let install_start = source.find("fn install_device(").expect("install_device");
+        let install_end = install_start
+            + source[install_start..]
+                .find("fn unwatch_device(")
+                .expect("end of install_device");
+        let body = &source[install_start..install_end];
+        assert!(
+            body.contains("reopen_plan("),
+            "install_device must order the reopen through the pure plan"
+        );
+        let release = body
+            .find("ReopenPlan::ReleaseThenOpen")
+            .expect("release arm");
+        let open = body.find("open_device(").expect("session open");
+        let release_arm = &body[release..open];
+        assert!(
+            release_arm.contains("device.online = false")
+                && release_arm.contains("seat_fd.take()")
+                && release_arm.contains(".close("),
+            "an online same-node reopen must mark the slot offline and close \
+             its session fd before session.open"
+        );
+        let outputs_drop = body.find("drop_device_outputs(index)").expect("teardown");
+        assert!(
+            open < outputs_drop,
+            "a healthy card keeps open-before-teardown so a failed open leaves its outputs"
+        );
+    }
+
+    #[test]
+    fn reactivation_resyncs_drm_lease_connectors() {
+        let source = include_str!("recovery.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let start = source
+            .find("fn reactivate_device(")
+            .expect("reactivate_device");
+        let end = start
+            + source[start..]
+                .find("fn rebuild_renderer(")
+                .expect("end of reactivate_device");
+        let body = &source[start..end];
+        assert!(
+            body.contains("lease.suspend()") && body.contains("lease.resume::<ViewportState>()"),
+            "reactivation must resync offered drm-lease connectors"
+        );
     }
 
     #[test]
