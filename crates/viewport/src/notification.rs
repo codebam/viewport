@@ -767,6 +767,14 @@ fn now() -> u64 {
 /// an ordinary desk and a few hundred kilobytes at the outside.
 pub const DEFAULT_HISTORY: usize = 50;
 
+/// The largest history limit the configuration may ask for.
+///
+/// The socket refuses anything above this; the file path and the settings
+/// overlay reach `History::set_limit` without that check, so the ceiling is
+/// applied here too — like `Clipboard::set_limit`'s — and `limit()` reports
+/// the value actually in force rather than the one written down.
+pub(crate) const MAX_HISTORY_LIMIT: usize = 10_000;
+
 /// The most entries the centre keeps even if the configuration asks for more.
 ///
 /// `history_limit` is a preference, not a promise: a value with a malformed or
@@ -866,8 +874,21 @@ impl History {
     /// `retained` is the same fact from the bus side: a history that keeps
     /// nothing must not claim `persistence`.
     pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
+        // The config file and the `settings.json` overlay reach this without
+        // the control socket's ceiling, so it is applied here as well: a file
+        // saying `usize::MAX` used to advertise (and save) a limit the socket
+        // refused. Mirrors `Clipboard::set_limit`.
+        self.limit = limit.min(MAX_HISTORY_LIMIT);
         self.trim();
+    }
+
+    /// The limit actually in force, clamps included.
+    ///
+    /// What the `config` event carries for `notifications.history` has to be
+    /// this rather than what the file asked for, or the panel and `config.save`
+    /// would show and write a value the runtime does not hold.
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn entries(&self) -> &[Notification] {

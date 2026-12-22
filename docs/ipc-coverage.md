@@ -213,7 +213,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `workspace.request` | `workspace.test.sh` | — | pass (existing) |
 | `config` | `control_socket`, `msg_cli` | (`view.query` helper) | pass |
 | `config.saved` | `control_socket` | `config-output-ipc` | pass |
-| `modifiers` | — | — (physical-key path only under `bar: "auto"`; `inject_key` does not emit it, so there is no socket way to produce one) | **not tested (synthetic-path limit)** |
+| `modifiers` | — | `control_socket` (`a_synthetic_logo_key_emits_modifiers_under_auto_bar`: `input.key` keycode 125 under `bar: "auto"` emits `logo` true then false) | pass |
 | `session.restore` | — | `shell-session-ipc` | pass |
 | `session.lock` | `lock-builtin` (pixels + log) | `shell-session-ipc` (socket fields) | pass |
 | `session.lock.error` | `lock-builtin` (stays locked, log) | `shell-session-ipc` (socket event + generation) | pass |
