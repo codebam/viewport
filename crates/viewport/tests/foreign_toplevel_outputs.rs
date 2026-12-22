@@ -29,7 +29,6 @@ mod common;
 use common::Compositor;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wayland_client::backend::ObjectId;
 use wayland_client::backend::WaylandError;
@@ -417,9 +416,8 @@ fn a_window_out_of_the_space_keeps_the_outputs_it_had() {
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection");
     let mut queue = connection.new_event_queue();

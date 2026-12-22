@@ -32,7 +32,26 @@ VIEWPORT=$(realpath "$VIEWPORT")
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tests/support/ipc-trust.sh"
 
-WORK=$(mktemp -d /tmp/vp-XXXXXX)
+# WORK is the runtime directory (and holds the config and log), so its path
+# has to leave room for a Wayland socket and its lock inside
+# sockaddr_un.sun_path (108 bytes). Use a fresh 0700 TMPDIR directory only
+# when its path is short enough; a long TMPDIR falls back to /tmp with a
+# random mktemp suffix rather than producing an opaque bind failure.
+make_work_dir() {
+	local base=${TMPDIR:-/tmp}
+	base=${base%/}
+	[ -n "$base" ] || base=/tmp
+	local dir=
+	if [ "${#base}" -le 55 ]; then
+		dir=$(mktemp -d "$base/vp-XXXXXX" 2>/dev/null) || dir=
+	fi
+	if [ -z "$dir" ]; then
+		dir=$(mktemp -d /tmp/vp-XXXXXX) || exit 2
+	fi
+	chmod 700 "$dir"
+	printf '%s\n' "$dir"
+}
+WORK=$(make_work_dir)
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
@@ -66,7 +85,9 @@ export XDG_RUNTIME_DIR="$WORK"
 # Shorten the 12 s confirmation window so expiry is observable in a suite
 # run. The shell's own 13 s UI mirror only retires the Keep bar; the
 # compositor's timer is authoritative, and it is the one under test here.
-export VIEWPORT_OUTPUT_REVERT_SECS=2.5
+# 4.5 s leaves the observation half a wide margin on a loaded runner while
+# still finishing the suite in seconds.
+export VIEWPORT_OUTPUT_REVERT_SECS=4.5
 # The control socket treats a same-UID process as untrusted unless it is
 # the shell the compositor started or the binary itself. This test drives
 # the socket from python3, so name that executable as trusted, exactly as
@@ -103,23 +124,25 @@ require_ipc_trust_exe "$LOG"
 # closes a client on hangup before reading, so send-then-close drops the
 # command). It prints one KEY=VALUE line per check; the bash checks below
 # turn each into a pass/fail so a failure reads in shell terms.
-RESULTS=$(timeout 90 python3 - "$SOCKET" <<'PY'
+RESULTS=$(timeout 90 python3 - "$SOCKET" "$VIEWPORT_OUTPUT_REVERT_SECS" <<'PY'
 import json, socket, sys, time
 
 sock_path = sys.argv[1]
+revert_secs = float(sys.argv[2])
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
-s.settimeout(0.25)
 buf = b""
 layout = None  # last output.layout seen on this connection
+layout_seq = 0  # bumped for every output.layout, so a query can wait for a fresh one
 
 
 def drain(secs):
     """Collect layouts for `secs`; return the last one seen (or None)."""
-    global buf, layout
+    global buf, layout, layout_seq
     end = time.monotonic() + secs
     seen = None
     while time.monotonic() < end:
+        s.settimeout(max(0.01, min(0.25, end - time.monotonic())))
         try:
             chunk = s.recv(65536)
         except Exception:
@@ -135,6 +158,7 @@ def drain(secs):
                 continue
             if msg.get("type") == "output.layout":
                 layout = msg
+                layout_seq += 1
                 seen = msg
     return seen
 
@@ -152,43 +176,50 @@ def transform_of(msg):
     return "missing"
 
 
+def wait_for(pred, secs):
+    """Poll until `pred()` holds or `secs` pass."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if pred():
+            return True
+        drain(min(0.2, max(0.01, end - time.monotonic())))
+    return pred()
+
+
 def query_transform():
-    before = layout
+    """Send output.query and poll for its output.layout reply."""
+    before = layout_seq
     send({"type": "output.query"})
-    got = drain(2.0)
-    return transform_of(got or layout or before)
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        drain(min(0.2, max(0.01, end - time.monotonic())))
+        if layout_seq > before:
+            break
+    return transform_of(layout)
 
 
 def wait_for_transform(want, secs):
-    """Drain until `layout` shows `want` for HEADLESS-1, or `secs` pass."""
-    end = time.monotonic() + secs
-    while time.monotonic() < end:
-        drain(0.25)
-        if transform_of(layout) == want:
-            return True
-    return transform_of(layout) == want
+    """Poll until `layout` shows `want` for HEADLESS-1, or `secs` pass."""
+    return wait_for(lambda: transform_of(layout) == want, secs)
 
 
 # Baseline: the headless output starts unrotated.
-send({"type": "output.query"})
-drain(1.0)
-print(f"baseline={transform_of(layout)}")
+print(f"baseline={query_transform()}")
 
 # --- Case 1: expiry reverts -------------------------------------------
 # A rotation is risky, so it arms the countdown. The new layout reaches
 # the shell (this socket), then the deadline puts the old one back with
-# no further message — that silence is the property under test. The
-# shortened window (2.5 s) leaves room to observe the applied layout
-# before it lapses; both halves are waited for, never raced.
+# no further message — that silence is the property under test. Poll for
+# the applied layout until just before the deadline (leaving room for the
+# reply to arrive), then keep polling through the revert.
 send({"type": "output.configure", "name": "HEADLESS-1", "transform": "90"})
-applied = wait_for_transform("90", 2.0)
+applied = wait_for_transform("90", max(0.1, revert_secs - 0.25))
 print(f"after_configure={transform_of(layout) if applied else 'missed:' + transform_of(layout)}")
 
-# Poll past the shortened deadline (2.5 s) plus slack for the loop.
-deadline = time.monotonic() + 8.0
 reverted = "timeout"
+deadline = time.monotonic() + revert_secs + 5.0
 while time.monotonic() < deadline:
-    drain(0.4)
+    drain(0.2)
     if transform_of(layout) == "normal":
         reverted = "normal"
         break
@@ -198,19 +229,21 @@ print(f"after_expiry_query={query_transform()}")
 # --- Case 2: Keep cancels the revert -----------------------------------
 before = transform_of(layout)
 send({"type": "output.configure", "name": "HEADLESS-1", "transform": "180"})
-applied2 = wait_for_transform("180", 2.0)
+applied2 = wait_for_transform("180", max(0.1, revert_secs - 0.25))
 print(f"case2_before={before}")
 print(f"case2_after_configure={transform_of(layout) if applied2 else 'missed:' + transform_of(layout)}")
 send({"type": "output.confirm"})
-# Wait well past the deadline; a state poll afterwards must still say 180.
-drain(4.0)
+# Poll past the deadline plus a little slack; the rotation must stand.
+confirm_at = time.monotonic()
+keep_until = confirm_at + revert_secs + 0.75
+while time.monotonic() < keep_until:
+    drain(min(0.2, max(0.01, keep_until - time.monotonic())))
 print(f"case2_after_deadline={transform_of(layout)}")
 print(f"case2_query={query_transform()}")
 
 # Still answering at the end is part of the contract.
-send({"type": "output.query"})
-drain(1.0)
-print(f"alive={'yes' if layout is not None else 'no'}")
+alive = query_transform()
+print(f"alive={'yes' if alive != 'missing' else 'no'}")
 PY
 )
 status=$?

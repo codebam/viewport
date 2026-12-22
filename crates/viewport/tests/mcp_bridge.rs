@@ -528,10 +528,9 @@ fn wait_until(
     done(target)
 }
 
-fn open_connection(display: &str) -> Connection {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+fn open_connection(compositor: &Compositor, display: &str) -> Connection {
     Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection")
 }
@@ -578,7 +577,7 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a wayland display");
-    let connection = open_connection(&display);
+    let connection = open_connection(&compositor, &display);
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());

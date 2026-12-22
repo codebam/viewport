@@ -3751,22 +3751,59 @@ impl ViewportState {
 
     /// Tell the idle machinery whether anything is holding it off.
     ///
-    /// Dead and unmapped surfaces are dropped first: a client that exits
-    /// without releasing its inhibitor would otherwise keep the screen awake
-    /// for the rest of the session, and it is in no position to say so.
+    /// Dead surfaces are dropped first: a client that exits without releasing
+    /// its inhibitor would otherwise pin its last buffer and its pool for the
+    /// rest of the session, and it is in no position to say so.
+    ///
+    /// `docs/protocols.md` § Idle promises inhibitors count only while their
+    /// surface is mapped — a paused video on a hidden workspace is not keeping
+    /// anyone awake. The protocol says the same ("if the surface is destroyed,
+    /// unmapped, becomes occluded, loses visibility ... the idle inhibitor
+    /// will not be honored"). A dead surface is still pruned from the list so
+    /// its last buffer is not pinned, but whether it currently counts is a
+    /// separate question asked below.
     pub fn refresh_idle_inhibit(&mut self) {
         use smithay::utils::IsAlive as _;
         self.idle_inhibitors.retain(|(surface, _)| surface.alive());
+        let wayland_inhibited = self
+            .idle_inhibitors
+            .iter()
+            .any(|(surface, _)| self.idle_inhibitor_surface_counts(surface));
         // Any of the three is enough. A film inhibits over the bus and a
         // full-screen game over Wayland, and a session that honoured only the
         // protocol would blank under the first of those — which is most of
         // them. A window rule is the third: the user saying a window should
         // keep the session awake whether or not the client asked.
-        let inhibited = !self.idle_inhibitors.is_empty()
+        let inhibited = wayland_inhibited
             || self.bus_inhibitors.inhibited()
             || self.views.iter().any(|view| view.rule_idle_inhibit);
         self.idle.set_inhibited(inhibited);
         self.idle_notifier_state.set_is_inhibited(inhibited);
+    }
+
+    /// Whether an inhibitor attached to `surface` is currently allowed to
+    /// count: the surface has to be alive and on screen.
+    ///
+    /// A managed view counts only while mapped and visible (not hidden on
+    /// another workspace and not minimized). A surface with no view — a layer
+    /// surface, say — counts while it still presents a buffer, because there
+    /// is no shell visibility to consult for it. A bare `wl_surface` created
+    /// but never mapped has no buffer and therefore does not hold idle off.
+    fn idle_inhibitor_surface_counts(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> bool {
+        use smithay::utils::IsAlive as _;
+        if !surface.alive() {
+            return false;
+        }
+        if let Some(view) = self.views.find_by_surface(surface) {
+            return view.mapped && view.visible && !view.minimized;
+        }
+        smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+            state.buffer().is_some()
+        })
+        .unwrap_or(false)
     }
 
     /// Whether `refresh_idle_inhibit` could answer differently than it did

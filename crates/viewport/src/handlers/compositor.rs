@@ -578,6 +578,11 @@ impl ViewportState {
         self.focus_lock_surface(surface);
 
         self.announce_if_newly_mapped(surface);
+        // Mapping, unmapping or presenting a buffer can change whether an
+        // idle inhibitor on this surface counts (docs/protocols.md § Idle).
+        if self.idle_inhibitors.iter().any(|(held, _)| held == surface) {
+            self.refresh_idle_inhibit();
+        }
         self.trace_size_mismatch(surface);
 
         // A client painted. Rendering is driven by vblank and vblank stops

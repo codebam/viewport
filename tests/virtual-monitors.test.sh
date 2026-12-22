@@ -23,7 +23,19 @@
 #   tests/virtual-monitors.test.sh
 set -u
 
-script=$(realpath "$(dirname "$0")/../scripts/virtual-monitors.sh")
+case "$0" in
+*/*) here=${0%/*} ;;
+*) here=. ;;
+esac
+root=$(cd "$here/.." && pwd)
+. "$root/scripts/integration-run.sh"
+
+# The prerequisites this script needs just to set up its harness. Under strict
+# mode a missing one is a failure instead of a green run over nothing.
+for tool in realpath mktemp mkdir cat chmod id unshare; do
+	command -v "$tool" >/dev/null 2>&1 || skip_or_fail "no $tool on PATH"
+done
+script=$(realpath "$root/scripts/virtual-monitors.sh")
 work=$(mktemp -d "$HOME/.virtual-monitors-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -72,7 +84,7 @@ refused 'bench*'
 # root command, which is where this stops — the point is only that the name got
 # past the check and into up().
 if [ "$(id -u)" = 0 ]; then
-	echo "skip: running as root, so the accepted-name cases would really load vkms"
+	skip_or_fail "running as root, so the accepted-name cases would really load vkms"
 else
 	for name in bench vkms-1 a.b_c; do
 		: >"$work/as-root.log"
@@ -98,17 +110,16 @@ fi
 # appears, which is all the script's steps need to be exercised.
 # ---------------------------------------------------------------------------
 if [ ! -d /run/udev ]; then
-	echo "skip: /run/udev does not exist, so the seat rule cannot be redirected" >&2
-	exit 0
+	skip_or_fail "/run/udev does not exist, so the seat rule cannot be redirected"
 fi
 # The probe is the two mounts the cases themselves need, so a machine that can
 # start a namespace but not mount over configfs (an Ubuntu 24.04 runner with
-# unprivileged namespaces restricted, say) skips instead of failing.
+# unprivileged namespaces restricted, say) skips instead of failing — and
+# under strict mode that skip is a failure, not a green pass over the rollback
+# cases that never ran.
 if ! unshare -mr -- bash -c 'mount -t tmpfs none /sys/kernel/config &&
 	mount --bind /run/udev /run/udev' >/dev/null 2>&1; then
-	echo "skip: no user namespace here can mount over configfs and /run/udev," >&2
-	echo "skip: so the rollback cases cannot run" >&2
-	exit 0
+	skip_or_fail "no user namespace here can mount over configfs and /run/udev, so the rollback cases cannot run"
 fi
 
 ns=$work/ns.sh

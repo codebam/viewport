@@ -99,9 +99,8 @@ fn a_mapped_layer_adopts_reloaded_policy_without_remapping() {
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
 
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection");
     let mut queue = connection.new_event_queue();

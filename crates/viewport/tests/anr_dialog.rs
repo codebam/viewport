@@ -40,10 +40,8 @@
 mod common;
 
 use common::Compositor;
-use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
@@ -283,12 +281,12 @@ fn pump(connection: &Connection, queue: &mut EventQueue<Client>, client: &mut Cl
 /// A fresh connection with the globals bound, and a client that either answers
 /// its pings or — as the window under test — does not.
 fn connect_client(
+    compositor: &common::Compositor,
     display: &str,
-    runtime: &OsStr,
     pong: bool,
 ) -> (Connection, EventQueue<Client>, Client) {
     let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection");
     let mut queue = connection.new_event_queue();
@@ -428,9 +426,8 @@ fn wayland_client(compositor: &common::Compositor) -> (Connection, EventQueue<Cl
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let connection = Connection::from_socket(
-        UnixStream::connect(PathBuf::from(runtime).join(display)).expect("Wayland socket"),
+        UnixStream::connect(compositor.runtime_dir().join(display)).expect("Wayland socket"),
     )
     .expect("Wayland connection");
     let mut queue = connection.new_event_queue();
@@ -541,15 +538,13 @@ fn test_mode() {
     let display = compositor
         .wayland_display()
         .expect("the compositor never announced a Wayland display");
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
-
     let mut ipc = compositor.connect();
 
     // A second client that answers its pings, mapped twice, for as long as the
     // run lasts. Two windows on one connection is the case Smithay's per-client
     // pending ping makes interesting: only one of them can be waiting at a
     // time, and the round must not turn the refusal into a dialog.
-    let (aconnection, mut aqueue, mut aclient) = connect_client(&display, &runtime, true);
+    let (aconnection, mut aqueue, mut aclient) = connect_client(&compositor, &display, true);
     make_window(&mut aclient, &mut aqueue, "answering-one", 400, 300);
     let answering_one = view_id_for(&mut ipc, "answering-one");
     make_window(&mut aclient, &mut aqueue, "answering-two", 400, 300);
@@ -584,7 +579,7 @@ fn test_mode() {
 
     // The stuck window: it never pongs, and never answers a ping at all until
     // the test says so.
-    let (connection, mut queue, mut client) = connect_client(&display, &runtime, false);
+    let (connection, mut queue, mut client) = connect_client(&compositor, &display, false);
 
     make_window(&mut client, &mut queue, "stuck-window", 400, 300);
     let id = view_id_for(&mut ipc, "stuck-window");

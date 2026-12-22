@@ -20,9 +20,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a message that is expected to arrive is waited for.
@@ -33,11 +37,152 @@ use std::time::{Duration, Instant};
 /// up — the wait ends on the message, not on the clock.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long a harness-owned runtime directory may be.
+///
+/// `sockaddr_un.sun_path` is 108 bytes including its terminating NUL, and
+/// Smithay puts the Wayland socket and its `.lock` beside our control socket
+/// in this directory. Leaving room for a display name (`wayland-12.lock`)
+/// keeps the socket paths valid even when `TMPDIR` itself is short but not
+/// tiny, and a `TMPDIR` longer than that falls back to `/tmp`.
+const MAX_RUNTIME_DIR_LEN: usize = 72;
+
+/// A shared, private runtime directory for this test process.
+///
+/// One per test binary rather than one per compositor: the environment is
+/// process-wide, and several suites read `XDG_RUNTIME_DIR` (or spawn a client
+/// that does) while other tests in the same binary are running. A single
+/// private directory keeps `std::env::set_var` race-free and keeps every
+/// Wayland socket inside a 0700 directory this harness owns and removes,
+/// instead of leaking `wayland-N` into the user's real `/run/user/$UID`.
+struct HarnessRuntime {
+    path: PathBuf,
+    live: Mutex<usize>,
+}
+
+static HARNESS_RUNTIME: OnceLock<HarnessRuntime> = OnceLock::new();
+static NEXT_COMPOSITOR: AtomicU64 = AtomicU64::new(1);
+
+/// A short random suffix, so a directory another local user cannot guess or
+/// pre-create. Read from `/dev/urandom`; the fallback mixes time and pid and
+/// still differs between runs.
+fn random_suffix() -> String {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 4];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if ok {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:08x}", (nanos ^ u64::from(std::process::id())) as u32)
+}
+
+/// Create a private 0700 directory at `path`, or confirm an existing one is a
+/// directory and still 0700.
+fn create_private_dir(path: &Path) -> bool {
+    let made = match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_dir())
+                .unwrap_or(false)
+        }
+        Err(_) => false,
+    };
+    if made {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    made
+}
+
+/// The short-path helper finding 5 asked for: `TMPDIR` when the resulting
+/// path fits comfortably in `sockaddr_un.sun_path`, otherwise `/tmp` with a
+/// random suffix. Always 0700.
+fn short_private_dir() -> PathBuf {
+    let name = format!("vp-rt-{}-{}", std::process::id(), random_suffix());
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        let tmpdir = PathBuf::from(tmpdir);
+        if !tmpdir.as_os_str().is_empty() {
+            let candidate = tmpdir.join(&name);
+            if candidate.as_os_str().as_bytes().len() <= MAX_RUNTIME_DIR_LEN
+                && create_private_dir(&candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+    let fallback = PathBuf::from("/tmp").join(&name);
+    if create_private_dir(&fallback) {
+        fallback
+    } else {
+        panic!(
+            "could not create a private runtime directory at {}",
+            fallback.display()
+        );
+    }
+}
+
+/// Acquire the process-wide private runtime directory, creating it on first
+/// use and exporting it as `XDG_RUNTIME_DIR` for this test process.
+///
+/// Exported in the process environment rather than only on children so a
+/// suite that reads `XDG_RUNTIME_DIR` directly — control_socket.rs, which is
+/// outside this card's edit scope — sees the same directory the compositor
+/// and its clients do.
+fn acquire_harness_runtime() -> PathBuf {
+    let runtime = HARNESS_RUNTIME.get_or_init(|| {
+        let path = short_private_dir();
+        std::env::set_var("XDG_RUNTIME_DIR", &path);
+        HarnessRuntime {
+            path,
+            live: Mutex::new(0),
+        }
+    });
+    let mut live = runtime.live.lock().unwrap_or_else(|e| e.into_inner());
+    // A previous compositor may have been the last live one and removed the
+    // directory; recreate it under the same path so every test in this
+    // process agrees on XDG_RUNTIME_DIR.
+    if !runtime.path.is_dir() && !create_private_dir(&runtime.path) {
+        panic!(
+            "could not recreate the harness runtime directory at {}",
+            runtime.path.display()
+        );
+    }
+    *live += 1;
+    runtime.path.clone()
+}
+
+/// Release one compositor's hold on the process-wide runtime directory,
+/// removing it once nothing in this process still needs it.
+fn release_harness_runtime(path: &Path) {
+    let Some(runtime) = HARNESS_RUNTIME.get() else {
+        return;
+    };
+    if runtime.path != path {
+        return;
+    }
+    let mut live = runtime.live.lock().unwrap_or_else(|e| e.into_inner());
+    *live = live.saturating_sub(1);
+    if *live == 0 {
+        let _ = std::fs::remove_dir_all(&runtime.path);
+    }
+}
+
 pub struct Compositor {
     pub child: Child,
     pub socket: PathBuf,
     /// Kept because the Wayland display name is only ever announced there.
     pub log: PathBuf,
+    /// The private runtime directory this compositor was given.
+    runtime: PathBuf,
+    /// Whether dropping this compositor should release the harness runtime
+    /// directory (it does not when the caller supplied its own).
+    owns_runtime: bool,
     /// A directory the harness made for this test and takes away again.
     directory: Option<PathBuf>,
 }
@@ -50,6 +195,9 @@ impl Drop for Compositor {
         let _ = std::fs::remove_file(&self.log);
         if let Some(directory) = &self.directory {
             let _ = std::fs::remove_dir_all(directory);
+        }
+        if self.owns_runtime {
+            release_harness_runtime(&self.runtime);
         }
     }
 }
@@ -86,6 +234,15 @@ impl Compositor {
         self.directory
             .as_deref()
             .expect("this compositor was not given a directory")
+    }
+
+    /// The private runtime directory this compositor was started with.
+    ///
+    /// Clients connect to `<runtime_dir>/<wayland_display>`; using this
+    /// rather than reading the process environment keeps every test pointed
+    /// at the directory the compositor actually owns.
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime
     }
 
     fn wait_for_socket(&self) {
@@ -265,8 +422,13 @@ impl Builder {
         self
     }
 
-    /// The socket path has to stay under `sockaddr_un.sun_path`, so this uses
-    /// /tmp with the pid rather than CARGO_TARGET_TMPDIR, which is long.
+    /// The socket path has to stay under `sockaddr_un.sun_path`, so the
+    /// harness owns a short 0700 runtime directory (under `TMPDIR` when that
+    /// path fits, otherwise `/tmp` with a random suffix) and puts the
+    /// control socket and log inside it. The same directory is exported as
+    /// `XDG_RUNTIME_DIR` in this process environment, so a test that reads
+    /// the variable or spawns a client inheriting it sees where the
+    /// compositor actually created its Wayland socket.
     pub fn start(self) -> Compositor {
         let Builder {
             prefix,
@@ -278,12 +440,29 @@ impl Builder {
             trusted,
             no_shell,
         } = self;
-        let pid = std::process::id();
 
-        let socket = PathBuf::from(format!("/tmp/{prefix}-{pid}-{tag}.sock"));
+        // A caller that named its own runtime directory keeps it; everything
+        // else uses the harness's private one.
+        let (runtime, owns_runtime) = match env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+            .map(|(_, value)| PathBuf::from(value))
+        {
+            Some(runtime) => (runtime, false),
+            None => (acquire_harness_runtime(), true),
+        };
+        let seq = NEXT_COMPOSITOR.fetch_add(1, Ordering::Relaxed);
+        let label = format!("{prefix}-{tag}");
+        let stem = if runtime.as_os_str().as_bytes().len() + 1 + label.len() + 16 <= 107 {
+            label
+        } else {
+            format!("c{seq}")
+        };
+        let socket = runtime.join(format!("{stem}-{seq}.sock"));
         let _ = std::fs::remove_file(&socket);
 
-        let log = PathBuf::from(format!("/tmp/{prefix}-{pid}-{tag}.log"));
+        let log = runtime.join(format!("{stem}-{seq}.log"));
         let _ = std::fs::remove_file(&log);
         let stderr = std::fs::File::create(&log).expect("could not create the log");
 
@@ -293,7 +472,10 @@ impl Builder {
             .arg(&socket)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr));
+            .stderr(Stdio::from(stderr))
+            // Before the caller's own environment, so an explicit
+            // `Builder::env("XDG_RUNTIME_DIR", ...)` still wins.
+            .env("XDG_RUNTIME_DIR", &runtime);
         for (key, value) in &env {
             command.env(key, value);
         }
@@ -326,6 +508,8 @@ impl Builder {
             child,
             socket,
             log,
+            runtime,
+            owns_runtime,
             directory,
         };
         compositor.wait_for_socket();

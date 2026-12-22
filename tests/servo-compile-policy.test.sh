@@ -13,7 +13,12 @@
 #   tests/servo-compile-policy.test.sh
 set -u
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+case "$0" in
+*/*) here=${0%/*} ;;
+*) here=. ;;
+esac
+root=$(cd "$here/.." && pwd)
+. "$root/scripts/integration-run.sh"
 manifest="$root/crates/viewport-shell-servo/Cargo.toml"
 agents="$root/crates/viewport-shell-servo/AGENTS.md"
 docs="$root/docs/shell-backends.md"
@@ -26,7 +31,7 @@ pass() { echo "ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 command -v python3 >/dev/null 2>&1 ||
-	fail "python3 is required to parse Cargo.toml"
+	skip_or_fail "python3 is required to parse Cargo.toml"
 
 # Root workspace: the crate is explicitly excluded and not a member.
 python3 - "$root/Cargo.toml" <<'PY' || fail "crates/viewport-shell-servo is not excluded by the root workspace"
@@ -77,7 +82,7 @@ if command -v cargo >/dev/null 2>&1; then
 		fail "cargo metadata --locked --no-deps failed: $out"
 	fi
 else
-	echo "skip: cargo not on PATH; manifest metadata check not run"
+	skip_or_fail "cargo not on PATH; manifest metadata check not run"
 fi
 
 echo "PASS: servo compile policy"
