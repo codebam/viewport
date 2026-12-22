@@ -80,7 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # dozen — and Cargo unions them.
 [workspace.dependencies.smithay]
 # A fork: codebam/smithay, branch atomic-exit-restore, which is upstream
-# master with eight patches on top (the ninth, 49769eca, dropped out when
+# master with nine patches on top (the tenth, 49769eca, dropped out when
 # upstream fixed the deadlock in d46053bd). Rebased onto master rather than left to
 # drift, so the delta stays reviewable and the day one of these lands upstream
 # it drops out of the rebase instead of having to be untangled.
@@ -119,6 +119,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 #
 # - drm: a compositor can run the exit restore itself.
 # - fix(virtual-keyboard): bound and snapshot client keymaps.
+# - wayland/drm_lease: remove the `wp_drm_lease_device_v1` global when
+#   `DrmLeaseState` is dropped. It used to leave the global advertised after
+#   the state went away, so every GPU reopen leaked a stale global and added a
+#   second one for the same node; `Drop` now calls `remove_global` through a
+#   type-erased `GlobalRemover` captured in `new_with_filter` (W1C-12).
 #
 # It was five before that. The drm_lease patch — treat EACCES from DROP_MASTER
 # like EINVAL, without which the lease global was never created on 7.1 with
@@ -145,6 +150,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `DrmLeaseHandler::drm_lease_state` to return `Option<&mut DrmLeaseState>`,
 # so `handlers/drm_lease.rs` now returns `None` for gone nodes and drops the
 # dummy fallback state.
+#
+# On top of 365144ae the fork carries one more patch, a5c36653: dropping a
+# `DrmLeaseState` now removes the `wp_drm_lease_device_v1` global it created,
+# closing W1C-12. The pin below moves to a5c36653; the renderer's pin stays on
+# upstream ac5991ed, which the fork is still rebased onto.
 #
 # Before that, the pass rebased onto upstream c1328901, 14 commits on from the last base
 # (18f064c3), with `git range-diff` showing all eight fork patches preserved:
@@ -189,7 +199,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # three patches — the new `_NET_WM_STATE` read-back included — applied with
 # `git range-diff` showing `=` for each.
 git = "https://github.com/codebam/smithay.git"
-rev = "365144aeecef2c5be67982191efd26eae7b2502e"
+rev = "a5c366533da5bdae38f99236741cb00e8c36cbb2"
 default-features = false
 
 # The other half of moving the renderer out of this workspace.
@@ -214,7 +224,7 @@ default-features = false
 # is what makes this a redirect and not a downgrade — rebase the fork before
 # bumping either pin, not after.
 [patch."https://github.com/Smithay/smithay"]
-smithay = { git = "https://github.com/codebam/smithay.git", rev = "365144aeecef2c5be67982191efd26eae7b2502e" }
+smithay = { git = "https://github.com/codebam/smithay.git", rev = "a5c366533da5bdae38f99236741cb00e8c36cbb2" }
 
 [profile.release]
 debug = 1
