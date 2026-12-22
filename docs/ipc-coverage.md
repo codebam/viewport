@@ -206,7 +206,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `view.anr` | `anr_dialog.rs` (a window that does not pong is flagged; `view.query` replays the still-flagged window) | — | pass (existing) |
 | `view.anr_resolved` | `anr_dialog.rs` (a late pong takes the dialog down) | — | pass (existing) |
 | `view.props` | `shell.test.js` only | `view-ipc` (retitle → props + query agree) | pass |
-| `view.parent` | — | — (needs an xdg-foreign dialog; neither test client creates one) | **not tested (client limit)** |
+| `view.parent` | — | `xdg_foreign_parent` (real `xdg-foreign-v2` export/import: `set_parent_of` on a mapped child → `{"type":"view.parent","id":<child>,"parent":<parent>}`) | pass |
 | `view.configured` | — | `view-ipc` (Foot 1x1 → 6x13; in-minimum silence) | pass |
 | `view.focused` | — | `view-ipc` + `shell-session-ipc` | pass |
 | `viewport.snapshot.complete` | — | `control_socket` (terminator `seq`, `focused`, `full`; `since` deltas and fallback) | pass |
@@ -256,7 +256,7 @@ but not offerable by `viewport msg -t` (FIXES 56, now fixed).
 
 A layer surface's menu is unconstrained against the layer's own
 rectangle (commit 3370dafd), and that behaviour has no test — a limit on
-the client side, like `view.parent` above. An `xdg_popup` reports no
+the client side. An `xdg_popup` reports no
 position of its own, so a headless test has nothing on the wire to
 assert: the popup sits where the compositor put it and says nothing
 about it to anyone. A future test needs a client that reads its popup's
