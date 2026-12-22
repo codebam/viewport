@@ -269,6 +269,12 @@ run clipboard "$root/tests/clipboard.test.sh" "$VIEWPORT"
 # for the shell process. Skips (77) without python3.
 run shell-stop "$root/tests/shell-stop.test.sh" "$VIEWPORT"
 
+# The shell.reload wire event, driven the only way a headless test can reach
+# it: an atomic save of a --watch-shell page, with a python stub attached
+# through VIEWPORT_SHELL_BIN so shell_clients is not empty. Skips (77) without
+# python3.
+run shell-reload "$root/tests/shell-reload.test.sh" "$VIEWPORT"
+
 # The shell-pacing contract between the compositor's log line and
 # scripts/bench-shell.py: no compositor, no session, just the parse — a
 # marker or field rename on either side fails here rather than silently
