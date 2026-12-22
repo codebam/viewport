@@ -308,6 +308,26 @@ a fallback for extensions that declare none. The gradient demo declares the
 hooks. Shell tests cover the toggle, the bar, the hooks and the config path;
 config, IPC and binding tests cover the key, the setter and the action.
 
+## F7 — Servo compile policy — decided
+
+The embedded Servo crate stays outside the root workspace and is not compiled
+by CI or the pre-commit hook: its pinned `servo` source dependency is an
+hours-long engine build, and `src/main.rs` uses Servo types directly, so there
+is no engine-free type-check to wire into CI. The exclusion is a deliberate
+policy, recorded in `crates/viewport-shell-servo/AGENTS.md`,
+`docs/shell-backends.md` and the `excluded-crates` comment in
+`.github/workflows/ci.yml`. Changes to the crate, or to the `viewport-ipc` /
+`viewport-shell-bridge` APIs it calls, must pass the documented manual
+compile-check before merge:
+
+```sh
+nix develop --command bash -euo pipefail -c 'cd crates/viewport-shell-servo && cargo check --locked --all-targets'
+```
+
+`tests/servo-compile-policy.test.sh` guards the exclusion and the documented
+command; CI's `excluded-crates` job continues to check the manifest and
+lockfile through `cargo deny`.
+
 ## Where the retired entries landed
 
 The six entries named at the top of this page came off the list; each is now

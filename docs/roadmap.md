@@ -59,9 +59,6 @@ left these items open:
 - **`W1C-12` — Smithay fork `DrmLeaseState::drop`.** The remaining fork-side
   drop/global-withdrawal question stays open. The rebase and the new optional
   lease-handler interface do not answer it.
-- **`F7` — Servo compile policy.** No policy or build conversion was made;
-  embedded Servo remains excluded from the root workspace and was not
-  compiled for the audit's ordering changes.
 - **`F11..F16` — additional integration and harness tests.** These proposed
   new tests remain follow-up work rather than implied existing coverage.
 - **Minor cleanups.** The optional `FadeSnapshot::popups` → `Arc` allocation

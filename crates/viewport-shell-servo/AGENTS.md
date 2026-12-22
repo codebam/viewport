@@ -1,7 +1,12 @@
 # `crates/viewport-shell-servo` — Embedded Servo Shell (Excluded Crate)
 
 - **License**: MIT
-- **Workspace Status**: Excluded from root `Cargo.toml`; carries its own `[workspace]` + `Cargo.lock` because `servo` is a source git dependency that takes hours to compile (`cd crates/viewport-shell-servo && cargo build --release` inside `nix develop`).
+- **Workspace Status**: Excluded from root `Cargo.toml`; carries its own `[workspace]` + `Cargo.lock` because `servo` is a source git dependency that takes hours to compile (`cd crates/viewport-shell-servo && cargo build --release --locked` inside `nix develop`).
+- **Compile policy (F7)**: The exclusion is deliberate: neither CI nor `.githooks/pre-commit` compiles this crate. A compile of the crate builds the pinned `servo` source first (hours and a large target tree), and `src/main.rs` uses Servo types directly, so there is no engine-free type-check path. CI's `excluded-crates` job still checks this manifest and lock with `cargo deny`, and `tests/servo-compile-policy.test.sh` keeps the exclusion and this policy from drifting. Any change here, or to the `viewport-ipc` / `viewport-shell-bridge` APIs this crate calls, must pass the manual compile-check before merge:
+  ```
+  nix develop --command bash -euo pipefail -c 'cd crates/viewport-shell-servo && cargo check --locked --all-targets'
+  ```
+  From the same directory, `cargo test --locked` runs the unit tests once the engine is built; `cargo build --release --locked` produces the binary.
 
 ## Architecture (`src/main.rs`)
 - Creates a `winit` window on the compositor-provided `WAYLAND_SOCKET`, hands raw handles to Servo's `WindowRenderingContext`, and runs `WebView::paint()`.

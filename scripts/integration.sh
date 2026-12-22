@@ -153,6 +153,9 @@ run virtual-monitors "$root/tests/virtual-monitors.test.sh"
 # will not take, and the unit's own message when it cannot attach. Needs no
 # compositor, root or systemd.
 run stall-watch "$root/tests/stall-watch.test.sh"
+# The embedded Servo compile policy: exclusion, documented manual command, no
+# automatic compile. Needs no compositor or Servo build, only cargo metadata.
+run servo-compile-policy "$root/tests/servo-compile-policy.test.sh"
 
 run capture-tiling "$root/tests/capture.test.sh" \
 	"$VIEWPORT" "$work/paint-client" "$work/capture-client" tiling

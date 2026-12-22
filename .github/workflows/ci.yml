@@ -266,6 +266,19 @@ jobs:
   # lock, and it needs `CEF_PATH` — so without this step no gate compiles it
   # at all. Its check phase runs the crate's unit tests; both phases stayed
   # off CI's radar because they look like dependency policy.
+  #
+  # The Servo crate is deliberately not compiled here, or anywhere else in CI:
+  # its pinned `servo` dependency is a source build of the engine (hours and a
+  # large target tree), and the crate's own code uses Servo types directly, so
+  # there is no compile-check without that build. The cargo-deny steps above
+  # check its manifest and lock; the compile-check is manual and required
+  # before merge after a change to this crate or to the shared `viewport-ipc` /
+  # `viewport-shell-bridge` APIs it calls:
+  #
+  #   nix develop --command bash -euo pipefail -c 'cd crates/viewport-shell-servo && cargo check --locked --all-targets'
+  #
+  # Policy and rationale: docs/shell-backends.md (servo), crates/viewport-shell-servo/AGENTS.md,
+  # and tests/servo-compile-policy.test.sh, which guards this exclusion.
   excluded-crates:
     name: Excluded crates
     runs-on: ubuntu-latest
