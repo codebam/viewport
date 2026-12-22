@@ -165,6 +165,132 @@ pub fn bus_id(node: &DrmNode) -> Option<String> {
     bus_id_of(&link)
 }
 
+/// The part of a GPU slot the hotplug decisions read.
+///
+/// A view of [`Device`] reduced to the decision inputs, so the slot and
+/// lease rules can be tested without a DRM device. `dev_id` is the DRM
+/// device id the slot last held, which is how removal finds the card that
+/// went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotInfo<'a> {
+    pub online: bool,
+    pub bus: Option<&'a str>,
+    pub dev_id: u64,
+}
+
+impl<'a> SlotInfo<'a> {
+    fn of(device: &'a Device) -> Self {
+        SlotInfo {
+            online: device.online,
+            bus: device.bus.as_deref(),
+            dev_id: device.node.dev_id(),
+        }
+    }
+}
+
+/// Whether this card is already online in a slot.
+pub fn already_driving(slots: &[SlotInfo<'_>], card_dev_id: u64) -> bool {
+    slots
+        .iter()
+        .any(|slot| slot.online && slot.dev_id == card_dev_id)
+}
+
+/// The offline slot an arriving card belongs in, if any.
+///
+/// By bus address rather than node path: a card that comes back while an fd
+/// still pins its old minor returns on a different one. See [`bus_id_of`].
+/// With no bus address to match on, on either side, one card offline and
+/// one arriving is the same card often enough to be worth taking; the
+/// alternative is a screen that stays dark because sysfs did not answer.
+/// `None` means a GPU this session has not seen.
+pub fn select_gpu_slot(slots: &[SlotInfo<'_>], card_bus: Option<&str>) -> Option<usize> {
+    slots
+        .iter()
+        .position(|slot| !slot.online && card_bus.is_some() && slot.bus == card_bus)
+        .or_else(|| {
+            let offline: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| !slot.online)
+                .map(|(index, _)| index)
+                .collect();
+            (offline.len() == 1).then(|| offline[0])
+        })
+}
+
+/// What an arriving card means for the slot table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuAddTarget {
+    /// This device is already being driven by an online slot.
+    AlreadyDriving,
+    /// Reopen the card in this offline slot.
+    Reopen(usize),
+    /// Append a slot for a GPU this session has not seen.
+    NewSlot,
+}
+
+/// Decide what `on_gpu_added` should do with an arriving card.
+pub fn gpu_add_target(
+    slots: &[SlotInfo<'_>],
+    card_dev_id: u64,
+    card_bus: Option<&str>,
+) -> GpuAddTarget {
+    if already_driving(slots, card_dev_id) {
+        return GpuAddTarget::AlreadyDriving;
+    }
+    match select_gpu_slot(slots, card_bus) {
+        Some(index) => GpuAddTarget::Reopen(index),
+        None => GpuAddTarget::NewSlot,
+    }
+}
+
+/// The online slot a removed device id belongs to.
+pub fn removed_gpu_slot(slots: &[SlotInfo<'_>], device_id: u64) -> Option<usize> {
+    slots
+        .iter()
+        .position(|slot| slot.online && slot.dev_id == device_id)
+}
+
+/// The index of the pending-add entry for a card that has not opened.
+///
+/// A card that failed its first open has no slot to hang its retry state on,
+/// so `udev.pending_adds` keeps it. Lookup is by DRM device id because that
+/// is the name the error path and the removal path both have.
+pub fn pending_add_position<T>(
+    pending: &[T],
+    card_dev_id: u64,
+    key: impl Fn(&T) -> u64,
+) -> Option<usize> {
+    pending.iter().position(|entry| key(entry) == card_dev_id)
+}
+
+/// Drop every pending-add entry for a card that has opened or gone away.
+pub fn prune_pending_adds<T>(pending: &mut Vec<T>, card_dev_id: u64, key: impl Fn(&T) -> u64) {
+    pending.retain(|entry| key(entry) != card_dev_id);
+}
+
+/// What a hotplug does to the slot's `wp-drm-lease-v1` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseStateAction {
+    /// Keep the removed card's state. The device built below owns the
+    /// state; retaining it while the card is gone lets a request already
+    /// in flight for that global still be answered, and dropping it (when
+    /// a replacement lands) withdraws the global.
+    Keep,
+    /// Build a fresh global for the card that opened, whether it returns to
+    /// its old slot or arrives in a new one.
+    Replace,
+}
+
+/// Whether a card event keeps or replaces the slot's lease state.
+pub fn lease_state_action(removed: bool) -> LeaseStateAction {
+    if removed {
+        LeaseStateAction::Keep
+    } else {
+        LeaseStateAction::Replace
+    }
+}
+
 /// Whether a device with these flips outstanding has stopped.
 ///
 /// Pure so it can be tested: the watchdog's whole job is deciding this, and
@@ -765,11 +891,10 @@ impl ViewportState {
             Some(slot) => udev.devices.get(slot).map(|device| device.attempts),
             // A card with no slot keeps its count in `pending_adds` — see
             // there, and the error arm below.
-            None => udev
-                .pending_adds
-                .iter()
-                .find(|pending| pending.card.dev_id() == card.dev_id())
-                .map(|pending| pending.attempts),
+            None => pending_add_position(&udev.pending_adds, card.dev_id(), |pending| {
+                pending.card.dev_id()
+            })
+            .map(|index| udev.pending_adds[index].attempts),
         }
         .unwrap_or(0);
 
@@ -829,12 +954,11 @@ impl ViewportState {
                     // was still binding is lost for the session.
                     None => {
                         let now = std::time::Instant::now();
-                        match udev
-                            .pending_adds
-                            .iter_mut()
-                            .find(|pending| pending.card.dev_id() == card.dev_id())
-                        {
-                            Some(pending) => {
+                        match pending_add_position(&udev.pending_adds, card.dev_id(), |pending| {
+                            pending.card.dev_id()
+                        }) {
+                            Some(index) => {
+                                let pending = &mut udev.pending_adds[index];
                                 pending.attempts = pending.attempts.saturating_add(1);
                                 pending.tried_at = now;
                             }
@@ -851,8 +975,9 @@ impl ViewportState {
             }
         };
         // It opened, so it has stopped being a card waiting to be retried.
-        udev.pending_adds
-            .retain(|pending| pending.card.dev_id() != card.dev_id());
+        prune_pending_adds(&mut udev.pending_adds, card.dev_id(), |pending| {
+            pending.card.dev_id()
+        });
 
         // Now that there is a replacement: the outputs, then the event source,
         // then the device itself. Each holds a piece of the old fd, and the old
@@ -872,7 +997,10 @@ impl ViewportState {
         // old one goes with the old device a few lines below: its `Drop`
         // withdraws the stale `wp_drm_lease_device_v1` global and releases the
         // lease-device objects its clients held, so replacing the slot leaves
-        // one global for the card rather than accumulating them.
+        // one global for the card rather than accumulating them. Installing a
+        // card always replaces the lease state (`lease_state_action(false)`).
+        let lease_action = lease_state_action(false);
+        debug_assert!(matches!(lease_action, LeaseStateAction::Replace));
         let lease_state = crate::udev::lease_state_for(&self.display_handle, &card);
         let Some(udev) = self.udev.as_mut() else {
             return false;
@@ -1057,13 +1185,13 @@ impl ViewportState {
         // went on opening a device that was not there, at the backoff, for the
         // rest of the session. Dropped here, whatever waited on it stops.
         if let Some(udev) = self.udev.as_mut() {
-            udev.pending_adds
-                .retain(|pending| pending.card.dev_id() != device_id);
+            prune_pending_adds(&mut udev.pending_adds, device_id, |pending| {
+                pending.card.dev_id()
+            });
         }
         let found = self.udev.as_ref().and_then(|udev| {
-            udev.devices
-                .iter()
-                .position(|device| device.online && device.node.dev_id() == device_id)
+            let slots: Vec<SlotInfo<'_>> = udev.devices.iter().map(SlotInfo::of).collect();
+            removed_gpu_slot(&slots, device_id)
         });
         let Some(index) = found else {
             return;
@@ -1136,51 +1264,30 @@ impl ViewportState {
         let Some(udev) = self.udev.as_ref() else {
             return;
         };
-        // Already driving it.
-        if udev
-            .devices
-            .iter()
-            .any(|device| device.online && device.node.dev_id() == card.dev_id())
-        {
-            return;
-        }
-
+        let slots: Vec<SlotInfo<'_>> = udev.devices.iter().map(SlotInfo::of).collect();
         // The slot this card belongs in, by bus address rather than by node
         // path: a card that comes back while an fd still pins its old minor
         // returns on a different one. See `bus_id_of`.
         let bus = bus_id(&card);
-        let slot = udev
-            .devices
-            .iter()
-            .position(|device| !device.online && bus.is_some() && device.bus == bus)
-            .or_else(|| {
-                // No bus address to match on, on either side. One card offline
-                // and one card arriving is the same card often enough to be
-                // worth taking, and the alternative is a screen that stays dark
-                // because sysfs did not answer.
-                let offline: Vec<usize> = udev
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, device)| !device.online)
-                    .map(|(index, _)| index)
-                    .collect();
-                (offline.len() == 1).then(|| offline[0])
-            });
-
-        if let Some(index) = slot {
-            tracing::info!("{card:?} is back at {}; it is gpu {index}", path.display());
-            self.reopen_device(index, card);
-            return;
+        let target = gpu_add_target(&slots, card.dev_id(), bus.as_deref());
+        let devices = slots.len();
+        drop(slots);
+        match target {
+            GpuAddTarget::AlreadyDriving => {}
+            GpuAddTarget::Reopen(index) => {
+                tracing::info!("{card:?} is back at {}; it is gpu {index}", path.display());
+                self.reopen_device(index, card);
+            }
+            // A GPU this session has not seen.
+            GpuAddTarget::NewSlot => {
+                tracing::info!(
+                    "{card:?} appeared at {}; taking it as gpu {}",
+                    path.display(),
+                    devices
+                );
+                self.install_device(None, card);
+            }
         }
-
-        // A GPU this session has not seen.
-        tracing::info!(
-            "{card:?} appeared at {}; taking it as gpu {}",
-            path.display(),
-            udev.devices.len()
-        );
-        self.install_device(None, card);
     }
 }
 
@@ -1289,6 +1396,186 @@ mod tests {
         assert_eq!(bus_id_of(Path::new("")), None);
     }
 
+    fn slot(online: bool, bus: Option<&'static str>, dev_id: u64) -> SlotInfo<'static> {
+        SlotInfo {
+            online,
+            bus,
+            dev_id,
+        }
+    }
+
+    #[test]
+    fn an_arriving_card_matches_its_offline_slot_by_bus() {
+        let slots = [
+            slot(true, Some("0000:00:02.0"), 1),
+            slot(false, Some("0000:03:00.0"), 2),
+            slot(false, Some("0000:04:00.0"), 3),
+        ];
+        assert_eq!(select_gpu_slot(&slots, Some("0000:03:00.0")), Some(1));
+        assert_eq!(
+            gpu_add_target(&slots, 9, Some("0000:03:00.0")),
+            GpuAddTarget::Reopen(1)
+        );
+        // An online slot's bus is not a match: only an offline one can be
+        // reopened.
+        assert_eq!(select_gpu_slot(&slots, Some("0000:00:02.0")), None);
+    }
+
+    #[test]
+    fn a_sole_offline_slot_is_taken_when_no_bus_matches() {
+        let one_offline = [
+            slot(true, Some("0000:00:02.0"), 1),
+            slot(false, Some("0000:03:00.0"), 2),
+            slot(true, Some("0000:04:00.0"), 3),
+        ];
+        // A card whose bus sysfs did not answer for still takes the one
+        // offline slot; so does one whose bus does not match the offline one.
+        assert_eq!(select_gpu_slot(&one_offline, None), Some(1));
+        assert_eq!(select_gpu_slot(&one_offline, Some("other")), Some(1));
+        assert_eq!(
+            gpu_add_target(&one_offline, 9, Some("other")),
+            GpuAddTarget::Reopen(1)
+        );
+        // Two offline slots are not guessed between.
+        let two_offline = [
+            slot(false, Some("0000:03:00.0"), 2),
+            slot(false, Some("0000:04:00.0"), 3),
+        ];
+        assert_eq!(select_gpu_slot(&two_offline, Some("other")), None);
+    }
+
+    #[test]
+    fn a_card_with_no_offline_slot_is_a_new_gpu() {
+        let slots = [slot(true, Some("0000:00:02.0"), 1)];
+        assert_eq!(
+            gpu_add_target(&slots, 2, Some("0000:03:00.0")),
+            GpuAddTarget::NewSlot
+        );
+        // Already driving it: udev repeating an add must not install a
+        // second slot for the same card.
+        assert_eq!(
+            gpu_add_target(&slots, 1, Some("0000:00:02.0")),
+            GpuAddTarget::AlreadyDriving
+        );
+    }
+
+    #[test]
+    fn a_removed_device_finds_only_its_online_slot() {
+        let slots = [
+            slot(true, Some("0000:00:02.0"), 4),
+            slot(false, Some("0000:03:00.0"), 5),
+            slot(true, Some("0000:04:00.0"), 6),
+        ];
+        assert_eq!(removed_gpu_slot(&slots, 4), Some(0));
+        assert_eq!(removed_gpu_slot(&slots, 6), Some(2));
+        assert_eq!(removed_gpu_slot(&slots, 5), None);
+        assert_eq!(removed_gpu_slot(&slots, 9), None);
+    }
+
+    #[test]
+    fn pending_adds_are_matched_and_pruned_by_device_id() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct Pending {
+            dev_id: u64,
+            attempts: u32,
+        }
+        let mut pending = vec![
+            Pending {
+                dev_id: 7,
+                attempts: 1,
+            },
+            Pending {
+                dev_id: 9,
+                attempts: 2,
+            },
+            Pending {
+                dev_id: 7,
+                attempts: 3,
+            },
+        ];
+        assert_eq!(pending_add_position(&pending, 7, |p| p.dev_id), Some(0));
+        assert_eq!(pending_add_position(&pending, 8, |p| p.dev_id), None);
+        prune_pending_adds(&mut pending, 7, |p| p.dev_id);
+        assert_eq!(
+            pending,
+            vec![Pending {
+                dev_id: 9,
+                attempts: 2
+            }]
+        );
+        // Removing the last entry leaves the list empty, not stale.
+        prune_pending_adds(&mut pending, 9, |p| p.dev_id);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_card_arriving_replaces_a_removed_cards_lease_state() {
+        // A removed card keeps its state so an in-flight bind is answered;
+        // the card that lands in the slot builds a fresh global for its node.
+        assert_eq!(lease_state_action(true), LeaseStateAction::Keep);
+        assert_eq!(lease_state_action(false), LeaseStateAction::Replace);
+    }
+
+    #[test]
+    fn hotplug_uses_the_decisions_and_keeps_the_lease_wiring() {
+        let source = include_str!("recovery.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        let added_at = source.find("pub fn on_gpu_added").expect("on_gpu_added");
+        let added = &source[added_at..];
+        assert!(
+            added.contains("gpu_add_target("),
+            "on_gpu_added must use the pure slot decision"
+        );
+        assert!(added.contains("GpuAddTarget::Reopen("));
+        assert!(
+            !added.contains("device.online && device.node.dev_id()"),
+            "the already-driving check belongs in already_driving"
+        );
+
+        let removed_at = source
+            .find("pub fn on_gpu_removed")
+            .expect("on_gpu_removed");
+        let rest = &source[removed_at..];
+        let removed = &rest[..rest
+            .find("\n    /// udev says a DRM device has appeared")
+            .unwrap_or(rest.len())];
+        assert!(
+            removed.contains("prune_pending_adds("),
+            "on_gpu_removed must prune pending_adds through the helper"
+        );
+        assert!(removed.contains("removed_gpu_slot("));
+        assert!(
+            !removed.contains("lease_state =") && !removed.contains(".lease_state.take()"),
+            "a removed card's lease state is kept until its replacement lands"
+        );
+
+        let install_at = source.find("fn install_device(").expect("install_device");
+        let rest = &source[install_at..];
+        let install = &rest[..rest
+            .find("\n    /// udev says a DRM device has appeared")
+            .expect("the end of install_device")];
+        assert!(
+            install.contains("lease_state_action(false)"),
+            "the lease replacement decision must go through the helper"
+        );
+        assert!(
+            install.contains("crate::udev::lease_state_for(")
+                && install.contains("&self.display_handle")
+                && install.contains("lease_state,"),
+            "a replacement card must still be given a fresh lease global"
+        );
+        assert!(install.contains("pending_add_position("));
+        assert!(install.contains("prune_pending_adds("));
+
+        let udev = include_str!("udev.rs");
+        assert!(
+            udev.contains("pub fn lease_state_for(")
+                && udev.contains("lease_state_for(&state.display_handle, &card)"),
+            "udev must keep building the per-card lease global"
+        );
+    }
+
     #[test]
     fn the_watchdog_wakes_for_the_next_retry_not_for_ever() {
         // Nothing to look at at all: stand down rather than ticking the rest
@@ -1346,7 +1633,7 @@ mod tests {
             "on_gpu_removed must drop the removed card's pending_adds entry"
         );
         assert!(
-            body.contains("retain("),
+            body.contains("prune_pending_adds("),
             "the drop has to prune every entry for the device that went"
         );
     }

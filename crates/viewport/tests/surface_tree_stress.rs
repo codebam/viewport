@@ -405,13 +405,13 @@ fn deep_wide_subsurface_tree_and_large_regions_stay_live() {
     surfaces.push(root.clone());
 
     // Wide: 64 direct children laid out in an 8x8 grid over the root.
-    for i in 0..STAR_SUBSURFACES {
+    for (i, leaf) in leaf_buffers.iter().take(STAR_SUBSURFACES).enumerate() {
         let child = compositor_global.create_surface(&qh, ());
         let subsurface = subcompositor.get_subsurface(&child, &root, &qh, ());
         let x = (i % 8) as i32 * (ROOT_SIDE / 8);
         let y = (i / 8) as i32 * (ROOT_SIDE / 8);
         subsurface.set_position(x, y);
-        child.attach(Some(&leaf_buffers[i]), 0, 0);
+        child.attach(Some(leaf), 0, 0);
         child.damage(0, 0, LEAF_SIDE, LEAF_SIDE);
         surfaces.push(child);
         subsurfaces.push(subsurface);
