@@ -117,9 +117,9 @@ acceptance plus liveness rather than an error.
 | `osk.key` | — | `services-ipc` (down/up acceptance) | pass (acceptance) |
 | `network.scan` | — | `services-ipc` (`network.update` fields) | pass |
 | `network.connect` | — | `services-ipc` (unknown ssid acceptance); missing ssid usage error | pass |
-| `network.disconnect` | — | — (would leave the operator's network; no fields, so no error path either) | **not tested (safety)** |
-| `network.radio` | — | — (would switch off the operator's radio) | **not tested (safety)** |
-| `bluetooth.power` | — | — (would power down the operator's adapter) | **not tested (safety)** |
+| `network.disconnect` | — | `dbus_service_ipc.rs` (mock NM wireless device: `Disconnect` called + `network.update` fields) | pass |
+| `network.radio` | — | `dbus_service_ipc.rs` (mock NM `WirelessEnabled` written + `network.update` fields) | pass |
+| `bluetooth.power` | — | `dbus_service_ipc.rs` (mock BlueZ `Powered` written with the picker open + `bluetooth.update` fields) | pass |
 | `bluetooth.scan` | — | `services-ipc` (`bluetooth.update` fields) | pass |
 | `bluetooth.device` | — | `services-ipc` (unknown action ignored, acceptance) | pass |
 | `tray.menu.click` | `tray.test.sh` | — | pass (existing) |
@@ -226,7 +226,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `clipboard.history` | `clipboard.test.sh` | — | pass (existing) |
 | `launcher.list` | — | `config-output-ipc` | pass |
 | `mpris.update` | `mpris.test.sh` | — | pass (existing) |
-| `power.update` | — | — (worker is change-coalesced and the default snapshot *is* the empty one, so battery-less machines suppress it forever; no test could assert fields without battery hardware) | **not tested (hardware)** |
+| `power.update` | — | `dbus_service_ipc.rs` (mock UPower read after a forced refresh via `config.lid`, `power.update` fields) | pass |
 | `osk.wanted` | — | — (needs `zwp_text_input_v3` + touch + `auto`; headless settles `wanted: false` and would only assert the false edge) | **not tested (hardware)** |
 | `network.update` | — | `services-ipc` | pass |
 | `bluetooth.update` | — | `services-ipc` | pass |
