@@ -300,6 +300,10 @@ run session-lock-builtin "$root/tests/lock-builtin.test.sh" \
 run session-lock-delay "$root/tests/lock-delay.test.sh" \
 	"$VIEWPORT" "$work/capture-client" "$work/paint-client" \
 	"$work/virtual-keyboard-client"
+# Hostile virtual-keyboard keymaps must be refused without faulting the
+# compositor or dropping an accepted keymap (FIXES #96).
+run virtual-keyboard-keymap "$root/tests/virtual-keyboard-keymap.test.sh" \
+	"$VIEWPORT" "$work/virtual-keyboard-client"
 run foreign-toplevel "$root/tests/foreign-toplevel.test.sh" \
 	"$VIEWPORT" "$work/foreign-toplevel-client" "$work/paint-client"
 run output-management "$root/tests/output-management.test.sh" \

@@ -18,6 +18,19 @@
  * compositor to swap the seat's keymap out for.
  *
  *   virtual-keyboard-client [evdev-keycode]   press + release, then exit 0
+ *   virtual-keyboard-client --hostile-keymaps
+ *       send zero-length, oversized and truncated xkb_v1 keymap memfds and
+ *       assert the compositor survives and keeps an accepted keymap, then
+ *       exit 0
+ *
+ * The hostile mode is the Viewport-side regression pin for FIXES #96: a
+ * client-supplied keymap fd has to be size-checked and read from a bounded
+ * snapshot rather than mapped for the declared length, or a truncated file
+ * faults the compositor with SIGBUS. A refused keymap request leaves the
+ * device's earlier accepted keymap in place, so a `key` request after it is
+ * still valid (no `no_keymap` protocol error) and a client that sends a
+ * hostile keymap before any accepted one can be dropped without taking the
+ * compositor with it.
  *
  * Exits 2 if the compositor does not offer the seat or the manager global,
  * 1 on any other failure.
@@ -44,6 +57,8 @@
  * answered with a `no_keymap` protocol error and dropped — sending 2 here
  * produced exactly that, and no key ever reached the seat. */
 #define KEYMAP_FORMAT_NO_KEYMAP 0
+/* wl_keyboard.keymap_format.xkb_v1: the client supplies the keymap text. */
+#define KEYMAP_FORMAT_XKB_V1 1
 
 struct state {
 	struct wl_seat *seat;
@@ -85,17 +100,198 @@ static uint32_t now_ms(void)
 	return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
+/* A memfd carrying `len` bytes of `data` (nothing when data is NULL). The
+ * keymap request passes the declared size separately, so the descriptor can
+ * deliberately be shorter than the declaration for the truncated case. */
+static int make_keymap_fd(const char *data, size_t len)
+{
+	int fd = memfd_create("virtual-keyboard-keymap", MFD_CLOEXEC);
+	if (fd < 0) {
+		perror("memfd_create");
+		return -1;
+	}
+	if (data != NULL && len > 0) {
+		ssize_t written = write(fd, data, len);
+		if (written != (ssize_t)len) {
+			perror("write");
+			close(fd);
+			return -1;
+		}
+	}
+	return fd;
+}
+
+static void send_key(struct zwp_virtual_keyboard_v1 *keyboard, uint32_t keycode)
+{
+	zwp_virtual_keyboard_v1_key(keyboard, now_ms(), keycode,
+		WL_KEYBOARD_KEY_STATE_PRESSED);
+	zwp_virtual_keyboard_v1_key(keyboard, now_ms(), keycode,
+		WL_KEYBOARD_KEY_STATE_RELEASED);
+}
+
+static int flush_and_roundtrip(struct wl_display *display, const char *what)
+{
+	if (wl_display_flush(display) < 0) {
+		perror("wl_display_flush");
+		fprintf(stderr, "FAIL %s: could not flush\n", what);
+		return 1;
+	}
+	if (wl_display_roundtrip(display) < 0) {
+		int err = wl_display_get_error(display);
+		fprintf(stderr, "FAIL %s: compositor closed or errored (%s)\n",
+			what, strerror(err));
+		return 1;
+	}
+	return 0;
+}
+
+struct hostile_keymap {
+	const char *name;
+	const char *data;
+	size_t data_len;
+	uint32_t declared_size;
+};
+
+/* The three shapes FIXES #96 had to refuse: nothing declared, a length past
+ * any sane keymap, and a descriptor shorter than the length it declares. */
+static const struct hostile_keymap hostile_keymaps[] = {
+	{ "zero-length", NULL, 0, 0 },
+	{ "oversized", NULL, 0, UINT32_MAX },
+	{ "truncated", "xkb_keymap {\n", 13, 4096 },
+};
+
+/* An accepted keymap followed by hostile replacements: each request must be
+ * refused without discarding the device's accepted keymap, proven by the
+ * `key` requests still being accepted afterwards. */
+static int replace_accepted_keymap(struct wl_display *display,
+	struct zwp_virtual_keyboard_manager_v1 *manager,
+	struct wl_seat *seat, uint32_t keycode)
+{
+	struct zwp_virtual_keyboard_v1 *keyboard =
+		zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
+			manager, seat);
+	int fd = make_keymap_fd(NULL, 0);
+	if (fd < 0)
+		return 1;
+	zwp_virtual_keyboard_v1_keymap(keyboard, KEYMAP_FORMAT_NO_KEYMAP, fd, 0);
+	close(fd);
+	send_key(keyboard, keycode);
+	if (flush_and_roundtrip(display, "baseline keymap") != 0) {
+		zwp_virtual_keyboard_v1_destroy(keyboard);
+		return 1;
+	}
+
+	for (size_t i = 0;
+		i < sizeof(hostile_keymaps) / sizeof(hostile_keymaps[0]);
+		i++) {
+		const struct hostile_keymap *hostile = &hostile_keymaps[i];
+		fd = make_keymap_fd(hostile->data, hostile->data_len);
+		if (fd < 0) {
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
+		zwp_virtual_keyboard_v1_keymap(keyboard,
+			KEYMAP_FORMAT_XKB_V1, fd, hostile->declared_size);
+		close(fd);
+		send_key(keyboard, keycode);
+		char what[64];
+		snprintf(what, sizeof what, "hostile %s after accepted keymap",
+			hostile->name);
+		if (flush_and_roundtrip(display, what) != 0) {
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
+		printf("ok   refused %s keymap and kept the accepted one\n",
+			hostile->name);
+	}
+	zwp_virtual_keyboard_v1_destroy(keyboard);
+	return 0;
+}
+
+/* A hostile keymap as the device's first request must leave the compositor
+ * healthy: no device is created, the connection stays open, and a later
+ * device with a real keymap works normally. */
+static int hostile_keymap_first(struct wl_display *display,
+	struct zwp_virtual_keyboard_manager_v1 *manager,
+	struct wl_seat *seat, uint32_t keycode)
+{
+	struct zwp_virtual_keyboard_v1 *keyboard =
+		zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
+			manager, seat);
+	for (size_t i = 0;
+		i < sizeof(hostile_keymaps) / sizeof(hostile_keymaps[0]);
+		i++) {
+		const struct hostile_keymap *hostile = &hostile_keymaps[i];
+		int fd = make_keymap_fd(hostile->data, hostile->data_len);
+		if (fd < 0) {
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
+		zwp_virtual_keyboard_v1_keymap(keyboard,
+			KEYMAP_FORMAT_XKB_V1, fd, hostile->declared_size);
+		close(fd);
+		char what[64];
+		snprintf(what, sizeof what, "hostile %s before any keymap",
+			hostile->name);
+		if (flush_and_roundtrip(display, what) != 0) {
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
+		printf("ok   compositor survived %s keymap before any accepted one\n",
+			hostile->name);
+	}
+	zwp_virtual_keyboard_v1_destroy(keyboard);
+
+	/* The device after the refusals still works end to end. */
+	keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
+		manager, seat);
+	int fd = make_keymap_fd(NULL, 0);
+	if (fd < 0) {
+		zwp_virtual_keyboard_v1_destroy(keyboard);
+		return 1;
+	}
+	zwp_virtual_keyboard_v1_keymap(keyboard, KEYMAP_FORMAT_NO_KEYMAP, fd, 0);
+	close(fd);
+	send_key(keyboard, keycode);
+	if (flush_and_roundtrip(display, "keymap after hostile refusals") != 0) {
+		zwp_virtual_keyboard_v1_destroy(keyboard);
+		return 1;
+	}
+	printf("ok   a fresh virtual keyboard still works after the refusals\n");
+	zwp_virtual_keyboard_v1_destroy(keyboard);
+	return 0;
+}
+
+static int hostile_keymap_run(struct wl_display *display,
+	struct zwp_virtual_keyboard_manager_v1 *manager,
+	struct wl_seat *seat)
+{
+	uint32_t keycode = 30; /* evdev KEY_A */
+	if (replace_accepted_keymap(display, manager, seat, keycode) != 0)
+		return 1;
+	if (hostile_keymap_first(display, manager, seat, keycode) != 0)
+		return 1;
+	return 0;
+}
+
 int main(int argc, char *argv[])
 {
 	/* evdev KEY_A, the least likely key on the desk to be bound to
 	 * anything, and so an act with no meaning but "somebody is here". */
 	uint32_t keycode = 30;
+	bool hostile = false;
 	if (argc > 2) {
-		fprintf(stderr, "usage: %s [evdev-keycode]\n", argv[0]);
+		fprintf(stderr,
+			"usage: %s [evdev-keycode | --hostile-keymaps]\n",
+			argv[0]);
 		return 2;
 	}
 	if (argc == 2) {
-		keycode = (uint32_t)strtoul(argv[1], NULL, 0);
+		if (strcmp(argv[1], "--hostile-keymaps") == 0) {
+			hostile = true;
+		} else {
+			keycode = (uint32_t)strtoul(argv[1], NULL, 0);
+		}
 	}
 
 	struct wl_display *display = wl_display_connect(NULL);
@@ -115,6 +311,12 @@ int main(int argc, char *argv[])
 			(void *)state.seat, (void *)state.manager);
 		wl_display_disconnect(display);
 		return 2;
+	}
+
+	if (hostile) {
+		int rc = hostile_keymap_run(display, state.manager, state.seat);
+		wl_display_disconnect(display);
+		return rc;
 	}
 
 	struct zwp_virtual_keyboard_v1 *keyboard =
