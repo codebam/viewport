@@ -216,6 +216,34 @@ fn stub_grim(tag: &str) -> PathBuf {
     path
 }
 
+/// A stub grim that records every argv line into a sidecar log and returns the
+/// same 14 stub bytes, so a test can assert the exact screenshot selection
+/// flags without a real compositor.
+fn recording_stub_grim(tag: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!(
+        "viewport-mcp-grim-record-{}-{tag}",
+        std::process::id()
+    ));
+    let path = base.with_extension("sh");
+    let log = base.with_extension("args");
+    let _ = std::fs::remove_file(&log);
+    let script = format!(
+        "#!/bin/sh\n: > '{log}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{log}'; done\nprintf 'stub-png-bytes'\n",
+        log = log.display()
+    );
+    std::fs::write(&path, script).expect("write recording stub grim");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod recording stub grim");
+    (path, log)
+}
+
+fn recorded_grim_args(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // A real native Wayland client: two toplevels and the seat objects that let
 // the test observe the pointer, wheel and keyboard events the bridge injects.
@@ -1808,4 +1836,225 @@ fn screenshot_is_the_documented_grim_fallback_and_opens_no_control_socket() {
         "{unavailable}"
     );
     let _ = std::fs::remove_file(&grim);
+}
+
+#[test]
+fn screenshot_selects_output_and_relative_scale_without_a_control_socket() {
+    let (grim, log) = recording_stub_grim("select");
+    let missing_socket = PathBuf::from(format!(
+        "/tmp/viewport-mcp-no-such-select-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing_socket);
+    let mut bridge = BridgeClient::start(&missing_socket, &grim);
+    let init = bridge.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(init["serverInfo"]["name"], "viewport");
+
+    let tools = bridge.request("tools/list", json!({}));
+    let properties = &tools["tools"][0]["inputSchema"]["properties"];
+    for key in ["output", "window", "scale"] {
+        assert!(
+            properties.get(key).is_some(),
+            "screenshot parameter `{key}` missing from schema: {properties}"
+        );
+    }
+
+    let result = bridge.tool_result(json!({
+        "action": "screenshot", "output": "DP-2", "scale": 0.5
+    }));
+    assert!(result.get("isError").is_none(), "{result}");
+    let content = result["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 2, "{result}");
+    let meta: Value =
+        serde_json::from_str(content[0]["text"].as_str().expect("meta text")).expect("meta JSON");
+    assert_eq!(meta["ok"], true, "{meta}");
+    assert_eq!(meta["output"], "DP-2");
+    assert_eq!(meta["scale"], 0.5);
+    let args = recorded_grim_args(&log);
+    assert!(
+        args.windows(2).any(|pair| pair == ["-o", "DP-2"]),
+        "expected grim -o DP-2, got {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|pair| pair == ["-s", "0.5"]),
+        "expected grim -s 0.5, got {args:?}"
+    );
+    assert!(
+        !args.contains(&"-g".to_owned()),
+        "output capture must not add a geometry: {args:?}"
+    );
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        0,
+        "screenshot selection must not open a control socket"
+    );
+
+    // `screen` is accepted as an alias; scale absent means no -s flag.
+    let alias = bridge.tool_result(json!({"action": "screenshot", "screen": "HDMI-A-1"}));
+    assert!(alias.get("isError").is_none(), "{alias}");
+    let alias_meta: Value =
+        serde_json::from_str(alias["content"][0]["text"].as_str().expect("alias meta"))
+            .expect("alias meta JSON");
+    assert_eq!(alias_meta["output"], "HDMI-A-1");
+    assert!(alias_meta.get("scale").is_none(), "{alias_meta}");
+    let args = recorded_grim_args(&log);
+    assert!(
+        args.windows(2).any(|pair| pair == ["-o", "HDMI-A-1"]),
+        "expected grim -o HDMI-A-1, got {args:?}"
+    );
+    assert!(
+        !args.contains(&"-s".to_owned()),
+        "no scale means no grim -s: {args:?}"
+    );
+
+    // 1.0 is the unscaled capture: reported, but no grim -s flag is needed.
+    let full = bridge.tool_result(json!({"action": "screenshot", "scale": 1.0}));
+    assert!(full.get("isError").is_none(), "{full}");
+    let full_meta: Value =
+        serde_json::from_str(full["content"][0]["text"].as_str().expect("full meta"))
+            .expect("full meta JSON");
+    assert_eq!(full_meta["scale"], 1.0);
+    let args = recorded_grim_args(&log);
+    assert!(
+        !args.contains(&"-s".to_owned()),
+        "scale 1.0 must not pass grim -s: {args:?}"
+    );
+    assert_eq!(socket_fds(bridge.pid()), 0, "still no control socket");
+
+    // Invalid selections are refused before grim is spawned.
+    for bad in [json!(0), json!(-0.25), json!(1.5), json!("0.5")] {
+        let error = bridge.tool_err(json!({"action": "screenshot", "scale": bad}));
+        assert_eq!(error["code"], "invalid_argument", "{error}");
+    }
+    let empty_output = bridge.tool_err(json!({"action": "screenshot", "output": "  "}));
+    assert_eq!(empty_output["code"], "invalid_argument", "{empty_output}");
+    let conflicting = bridge.tool_err(json!({
+        "action": "screenshot", "output": "DP-1", "window": "s00000000:1"
+    }));
+    assert_eq!(conflicting["code"], "invalid_argument", "{conflicting}");
+
+    // A window selector needs a capture; with none it is stale_token, and it
+    // still must not connect to discover that.
+    let no_capture = bridge.tool_err(json!({"action": "screenshot", "window": "s00000000:1"}));
+    assert_eq!(no_capture["code"], "stale_token", "{no_capture}");
+    assert_eq!(
+        socket_fds(bridge.pid()),
+        0,
+        "window selector with no capture must not open a control socket"
+    );
+
+    let _ = std::fs::remove_file(&grim);
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn screenshot_crops_to_a_captured_window_selected_by_token_or_id() {
+    let compositor = Compositor::builder("mcp-screenshot-window")
+        .prefix("viewport-mcp-shot")
+        .no_shell()
+        .start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    let connection = open_connection(&compositor, &display);
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut target = Target::default();
+    queue.roundtrip(&mut target).expect("globals");
+    make_window(&mut target, &mut queue, "shot-a", 300, 200);
+    make_window(&mut target, &mut queue, "shot-b", 300, 200);
+    let id_a = view_id_for(&mut ipc, "shot-a");
+    let id_b = view_id_for(&mut ipc, "shot-b");
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id_a},"x":100,"y":100,"width":300,"height":200}}"#
+    ));
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id_b},"x":600,"y":100,"width":300,"height":200}}"#
+    ));
+    wait_for_rect(&mut ipc, id_a, 100, 100);
+    wait_for_rect(&mut ipc, id_b, 600, 100);
+
+    let (grim, log) = recording_stub_grim("window");
+    let mut bridge = BridgeClient::start(&compositor.socket, &grim);
+    let init = bridge.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(init["serverInfo"]["name"], "viewport");
+
+    let capture = bridge.tool(json!({"action": "capture"}));
+    let windows = capture["windows"].as_array().expect("capture windows");
+    let win_a = windows
+        .iter()
+        .find(|window| window["app_id"] == "shot-a")
+        .expect("shot-a in capture");
+    let win_b = windows
+        .iter()
+        .find(|window| window["app_id"] == "shot-b")
+        .expect("shot-b in capture");
+    let token_a = win_a["token"].as_str().expect("token a").to_owned();
+    assert_eq!(win_a["rect"]["x"], 100, "{win_a}");
+    assert_eq!(win_a["rect"]["y"], 100, "{win_a}");
+    assert_eq!(win_b["rect"]["x"], 600, "{win_b}");
+
+    // By window token, plus a relative scale in the same call.
+    let by_token = bridge.tool_result(json!({
+        "action": "screenshot", "window": token_a, "scale": 0.5
+    }));
+    assert!(by_token.get("isError").is_none(), "{by_token}");
+    let token_meta: Value =
+        serde_json::from_str(by_token["content"][0]["text"].as_str().expect("token meta"))
+            .expect("token meta JSON");
+    assert_eq!(token_meta["window"], id_a, "{token_meta}");
+    assert_eq!(token_meta["window_rect"]["x"], 100, "{token_meta}");
+    assert_eq!(token_meta["window_rect"]["y"], 100, "{token_meta}");
+    assert_eq!(token_meta["scale"], 0.5, "{token_meta}");
+    let args = recorded_grim_args(&log);
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-g", "100,100 300x200"]),
+        "expected grim geometry for shot-a, got {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|pair| pair == ["-s", "0.5"]),
+        "expected grim -s 0.5, got {args:?}"
+    );
+
+    // By integer window id (no token needed).
+    let by_id = bridge.tool_result(json!({"action": "screenshot", "window": id_b}));
+    assert!(by_id.get("isError").is_none(), "{by_id}");
+    let id_meta: Value =
+        serde_json::from_str(by_id["content"][0]["text"].as_str().expect("id meta"))
+            .expect("id meta JSON");
+    assert_eq!(id_meta["window"], id_b, "{id_meta}");
+    assert_eq!(id_meta["window_rect"]["x"], 600, "{id_meta}");
+    let args = recorded_grim_args(&log);
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-g", "600,100 300x200"]),
+        "expected grim geometry for shot-b, got {args:?}"
+    );
+    assert!(
+        !args.contains(&"-o".to_owned()),
+        "window capture must not pass an output: {args:?}"
+    );
+
+    // `token` is accepted as an alias for `window`.
+    let by_alias = bridge.tool_result(json!({"action": "screenshot", "token": token_a}));
+    assert!(by_alias.get("isError").is_none(), "{by_alias}");
+    let alias_meta: Value =
+        serde_json::from_str(by_alias["content"][0]["text"].as_str().expect("alias meta"))
+            .expect("alias meta JSON");
+    assert_eq!(alias_meta["window"], id_a, "{alias_meta}");
+
+    // An unknown id names a missing snapshot view.
+    let unknown = bridge.tool_err(json!({"action": "screenshot", "window": 999_999}));
+    assert_eq!(unknown["code"], "no_such_view", "{unknown}");
+
+    // A newer capture expires the old window token for screenshots too.
+    let _newer = bridge.tool(json!({"action": "capture"}));
+    let stale = bridge.tool_err(json!({"action": "screenshot", "window": token_a}));
+    assert_eq!(stale["code"], "stale_token", "{stale}");
+
+    let _ = std::fs::remove_file(&grim);
+    let _ = std::fs::remove_file(&log);
 }
