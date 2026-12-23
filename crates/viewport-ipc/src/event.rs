@@ -182,6 +182,15 @@ pub enum Event {
     #[serde(rename = "session.restore")]
     SessionRestore { state: String },
 
+    /// The compositor's authoritative answer to `session.lock.query`.
+    ///
+    /// `session.lock`/`session.unlock` tell subscribers when the lock state
+    /// changes; a connection made after a lock has already started receives
+    /// neither until it toggles. This carries the current state directly,
+    /// answering the asker alone rather than broadcasting it.
+    #[serde(rename = "session.lock.state")]
+    SessionLockState { locked: bool },
+
     /// Draw the lock screen: the session is locked and nothing else is
     /// drawing one.
     ///

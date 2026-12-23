@@ -95,6 +95,7 @@ of what was asked.
 | `gesture.update` | `kind`, cumulative `dx`, `dy`, and, for a pinch, cumulative `scale` and `rotation` since begin |
 | `gesture.end` | `kind`, `cancelled` — completion or cancellation of the captured sequence |
 | `session.restore` | `state` (whatever was last saved, or empty) |
+| `session.lock.state` | `locked` (whether the session is locked right now) — the compositor's authoritative answer to `session.lock.query`, sent to the asker alone |
 | `session.lock` | `generation`, `can_authenticate` — the session is locked and the shell draws the lock screen. Sent only where `idle.lock_command` is unset, since a configured locker draws its own. While it is up the compositor draws the shell's buffer and nothing else — no windows, no layer surfaces, no wallpaper — so the page must cover itself completely and opaquely; what it leaves uncovered is its own desktop showing through. `generation` identifies this lock and comes back on `session.lock.drawn` and `session.unlock`; a message naming any other one is dropped. `can_authenticate` false is a machine whose libpam would not load, which is a lock screen that will refuse every password — still a lock screen, and worth saying out loud rather than swallowing every attempt |
 | `session.lock.error` | `generation`, `message` — the password was refused, in PAM's own words. "Wrong password" and "your account has expired" are different problems and only one of them is worth trying again |
 | `session.unlock` | — the session is not locked any more; take the lock screen down. Sent on a correct password and also on an unlock the shell had no part in, such as an external locker taking the session over |
@@ -179,6 +180,7 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `screencast.rect` | `x`, `y`, `width`, `height` — the older single-rectangle form of `shell.overlay`, still accepted; a zero size means nothing is above the windows |
 | `session.save` | `state` (opaque string, but a complete JSON object carrying a top-level `version` of `1` — an empty, truncated, or header-less blob is refused, answered with an `error` naming the reason, and the previous layout kept. Everything below `version`, `workspaces` included, is the shell's and is not inspected here) |
 | `session.query` | — |
+| `session.lock.query` | — asks whether the session is locked right now. Answers the asker alone with a `session.lock.state`; unlike the `session.lock`/`session.unlock` broadcasts, it is authoritative for a connection made after a lock has already started |
 | `session.lock` | — lock the session now, which is the one thing the `lock` binding, the idle deadline and the lid all do. What locking *means* is the compositor's answer, not this message's: `idle.lock_command` if the config names one, the shell's own lock screen if it does not. Not a `power.action` verb, because those three go to logind and this one does not |
 | `session.lock.drawn` | `generation` — the shell has painted the lock screen for that lock. The compositor draws no part of the shell's buffer on a locked screen until this has arrived *and* a further frame has landed after it; send it from a double `requestAnimationFrame` so the frame it refers to has really been submitted. Sent early it costs nothing (the frame requirement still holds); not sent at all is a black screen for as long as that lasts, which is the safe direction and the point |
 | `session.unlock` | `generation`, `password` — somebody typed a password. The compositor hands it to PAM on a thread of its own and answers with `session.unlock` or `session.lock.error`; there is no third answer and nothing here is told whether a password was close. An attempt naming a lock that has ended is dropped rather than checked, and one sent while another is still with PAM is dropped too |
@@ -329,11 +331,19 @@ While the session is locked, `apply` also refuses what would *act* rather than
 read: `shell.exec`, synthetic input, `bind.add`, `ai.login`,
 `launcher.launch`, `quit`, `view.close`, `output.configure`, the tray actions
 and `notification.action`, plus the four requests that move the keyboard.
-Reads, the session's own lock lifecycle (`session.lock`, `session.lock.drawn`,
-`session.unlock`) and the panel setters are still answered, so a lock screen
-can draw itself and offer its own bar. The allow list and the reason for each
-family live beside the gate in `apply.rs`, and a test walks every `Request`
-variant so a new one is classified before it can inherit the hole.
+The four `input.*` refusals answer the sender with a structured `error` naming
+the message (`input.key`, `input.button`, `input.pointer`, `input.scroll`)
+instead of dropping silently. `osk.key` is accepted while locked only from a
+supervised shell connection (or the in-process page) while the shell-owned lock
+screen is drawing — the built-in lock screen's own on-screen keyboard — and
+every other sender gets an `osk.key` error; `session.lock.query` answers the
+asker with the authoritative `session.lock.state` (`locked`) so a connection
+that started mid-lock can find out. Reads, the session's own lock lifecycle
+(`session.lock`, `session.lock.query`, `session.lock.drawn`, `session.unlock`)
+and the panel setters are still answered, so a lock screen can draw itself and
+offer its own bar. The allow list and the reason for each family live beside
+the gate in `apply.rs`, and a test walks every `Request` variant so a new one
+is classified before it can inherit the hole.
 
 The compositor does trust a reconnection of its own binary: that is how
 `viewport msg` works without a token. The check is the executable path, so any
@@ -584,14 +594,19 @@ turn, stay `unverifiable`), and `suspected_noop` means the after-capture shows
 the expected focus change did not happen.
 
 **Locked sessions** are refused as a structured `session_locked` code, not a
-hang or a silent no-op. The compositor's locked gate drops `input.*` and focus
-changes without sending an error (see above), so the bridge watches
-`session.lock` / `session.unlock` broadcasts on its connection and drains queued
-broadcasts before acting. Reads (`capture`, `wait_for`) still work while locked;
-mutating actions return `session_locked`. One limitation is the protocol's: a
-connection made *after* a session is already locked receives no lock event, so
-a lock that predates the bridge process is only discovered once the lock state
-toggles and sends `session.unlock`/`session.lock`.
+hang or a silent no-op. The compositor now answers `input.*` while locked with a
+structured `error`, and the bridge also watches `session.lock` / `session.unlock`
+broadcasts on its connection, draining queued broadcasts before acting. Because
+a connection made after a lock has already started receives no lock edge, the
+bridge asks the compositor's authoritative state with `session.lock.query` on
+every action check (and resets its observed state on connect/reconnect); the
+answer is `session.lock.state.locked`. Reads (`capture`, `wait_for`) still work
+while locked; mutating actions return `session_locked`. `osk.key` while locked
+is only accepted from the shell connection that draws the built-in lock screen,
+so the bridge's `type`/`key`/`set_value` seat fallback and `viewport msg` cannot
+reach the lock-screen password field; an unmap-able keysym (for example one the
+active non-US layout does not produce) comes back as a compositor `osk.key`
+error rather than `ok: true` with nothing injected.
 
 Structured failure codes are `invalid_argument`, `stale_token`,
 `stale_snapshot`, `no_such_view`, `no_such_element`, `no_rect`,

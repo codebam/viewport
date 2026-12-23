@@ -82,16 +82,18 @@
 //                      Node server and the dsh plugin, and it stays a spawn
 //                      only for screenshots, not for capture/actions.
 //
-// Locked-session refusals: the compositor refuses input.*/view.focus silently
-// while the lock screen is up (apply.rs's locked gate sends no error), so a
-// naive message would look accepted. This bridge watches the session.lock /
-// session.unlock broadcasts on its connection, drains queued broadcasts before
-// acting, and returns the structured error code `session_locked` instead of
-// sending input into a locked session. A session already locked before the
-// bridge started sends no lock event to a new connection, so a lock that
-// predates this process is only discovered if the lock later toggles; that is
-// the protocol's gap, not something this bridge can invent around without
-// changing the trial model it is required to keep.
+// Locked-session refusals: this bridge drains queued `session.lock` /
+// `session.unlock` broadcasts before acting, resets its observed lock state on
+// every connect/reconnect, and asks the compositor for the authoritative lock
+// state (`session.lock.query` → `session.lock.state`) before injecting. It
+// returns the structured error code `session_locked` instead of sending input
+// into a locked session, including one that was already locked before this
+// process started or reconnected. The compositor's own gate is the second
+// layer: `input.*` gets a structured `error`, and `osk.key` while locked is
+// accepted only from a supervised shell connection (the built-in lock screen's
+// own on-screen keyboard), so MCP `type`/`key`/`set_value` cannot reach the
+// lock-screen password field even if a check were racy. An unmap-able keysym
+// comes back as an `osk.key` compositor error rather than a silent no-op.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -777,6 +779,9 @@ impl Bridge {
     fn ensure_conn(&mut self) -> Result<(), ToolError> {
         if self.conn.is_none() {
             self.conn = Some(Conn::open(self.socket_override.as_deref())?);
+            // A fresh connection has not heard any lock edge: never carry the
+            // previous connection's observed state across a reconnect.
+            self.locked = None;
         }
         Ok(())
     }
@@ -886,6 +891,11 @@ impl Bridge {
 
     fn check_locked(&mut self) -> Result<(), ToolError> {
         self.drain_broadcasts()?;
+        // Broadcasts only describe edges this connection saw; a connection
+        // made after a lock already started — or after a reconnect — has
+        // seen none. Ask the compositor for the authoritative state before
+        // letting an action inject anything.
+        self.refresh_lock_state()?;
         if self.locked == Some(true) {
             return Err(ToolError::new(
                 "session_locked",
@@ -893,6 +903,83 @@ impl Bridge {
             ));
         }
         Ok(())
+    }
+
+    /// Query the compositor's authoritative lock state (`session.lock.query` →
+    /// `session.lock.state`) and store it in `locked`.
+    ///
+    /// The compositor's `session.lock`/`session.unlock` broadcasts are edges,
+    /// not state: a bridge that starts or reconnects while the session is
+    /// already locked receives neither. This query answers the connection
+    /// directly so `check_locked` never trusts a stale `None`/`Some(false)`.
+    fn refresh_lock_state(&mut self) -> Result<(), ToolError> {
+        self.ensure_conn()?;
+        self.write_lines(&[r#"{"type":"session.lock.query"}"#.to_owned()])?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let incoming = {
+                let conn = self.conn.as_mut().ok_or_else(|| {
+                    ToolError::new("compositor_disconnected", "not connected to the compositor")
+                })?;
+                conn.next(Some(deadline))
+            };
+            match incoming {
+                Ok(Incoming::Event(event)) => {
+                    self.note_event(&event);
+                    match event_type(&event) {
+                        Some("session.lock.state") => {
+                            let locked =
+                                event
+                                    .get("locked")
+                                    .and_then(Value::as_bool)
+                                    .ok_or_else(|| {
+                                        ToolError::new(
+                                            "protocol_error",
+                                            "session.lock.state carried no boolean `locked`",
+                                        )
+                                    })?;
+                            self.locked = Some(locked);
+                            return Ok(());
+                        }
+                        Some("error") => {
+                            let context = event
+                                .get("context")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ipc");
+                            if context == "session.lock.query" || context == "ipc" {
+                                let text = event
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("refused");
+                                return Err(ToolError::new(
+                                    "refused",
+                                    format!("{context}: {text}"),
+                                ));
+                            }
+                            self.push_backlog(event);
+                        }
+                        _ => self.push_backlog(event),
+                    }
+                }
+                Ok(Incoming::Timeout) => {
+                    return Err(ToolError::new(
+                        "timeout",
+                        "session.lock.query was not answered in time",
+                    ))
+                }
+                Ok(Incoming::Eof) => {
+                    self.conn = None;
+                    return Err(ToolError::new(
+                        "compositor_disconnected",
+                        "the compositor closed the control socket",
+                    ));
+                }
+                Err(error) => {
+                    self.conn = None;
+                    return Err(error);
+                }
+            }
+        }
     }
 
     fn write_lines(&mut self, lines: &[String]) -> Result<(), ToolError> {
@@ -950,6 +1037,12 @@ impl Bridge {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("refused");
+                        if message.contains("the session is locked") {
+                            return Err(ToolError::new(
+                                "session_locked",
+                                "the session is locked; the compositor refuses input and focus changes while the lock screen is up",
+                            ));
+                        }
                         return Err(ToolError::new("refused", format!("{context}: {message}")));
                     }
                     self.push_backlog(event);

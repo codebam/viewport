@@ -29,8 +29,8 @@ without breaking one.
 
 ### The IPC protocol
 
-The message vocabulary in `crates/viewport-ipc` — as of 0.12.0, 114
-`Request` variants and 47 `Event` variants, 157 distinct wire names
+The message vocabulary in `crates/viewport-ipc` — as of 0.12.0, 115
+`Request` variants and 48 `Event` variants, 159 distinct wire names
 (`session.lock`, `session.unlock`, `shell.command` and `tray.menu.closed`
 travel both ways) — on both transports: the page bridge
 and the control socket, which speak the same set. The wire names, the

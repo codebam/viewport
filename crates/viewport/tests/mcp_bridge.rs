@@ -1479,12 +1479,93 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     assert_eq!(locked_click["code"], "session_locked", "{locked_click}");
     let locked_type = bridge.tool_err(json!({"action": "type", "text": "x"}));
     assert_eq!(locked_type["code"], "session_locked", "{locked_type}");
+    let locked_key = bridge.tool_err(json!({"action": "key", "key": "Return"}));
+    assert_eq!(locked_key["code"], "session_locked", "{locked_key}");
+    let locked_window_token = latest["windows"][0]["token"]
+        .as_str()
+        .expect("a window token while locked")
+        .to_owned();
+    let locked_set_value = bridge.tool_err(json!({
+        "action": "set_value",
+        "token": locked_window_token,
+        "value": "x"
+    }));
+    assert_eq!(
+        locked_set_value["code"], "session_locked",
+        "{locked_set_value}"
+    );
     assert_eq!(
         socket_fds(bridge.pid()),
         1,
         "one control socket for the whole session"
     );
     let _ = std::fs::remove_file(&grim);
+}
+
+#[test]
+fn locked_session_refuses_synthetic_input_and_unmappable_keysym_errors() {
+    let compositor = Compositor::builder("mcp-lock-safety")
+        .prefix("viewport-mcp-lock-safety")
+        .no_shell()
+        .start();
+    let mut ipc = compositor.connect();
+
+    // The authoritative lock query answers for a connection that never saw a
+    // session.lock edge.
+    ipc.send(r#"{"type":"session.lock.query"}"#);
+    let state = ipc.expect("session.lock.state");
+    assert_eq!(state["locked"], false, "{state}");
+
+    // A keysym no key in the active layout produces is a compositor error,
+    // not ok with no key injected.
+    ipc.send(r#"{"type":"osk.key","keysym":268435456,"pressed":true}"#);
+    let error = ipc.expect("error");
+    assert_eq!(error["context"], "osk.key", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no key in the active keyboard layout produces keysym"),
+        "{error}"
+    );
+
+    // Lock the session and confirm the authoritative query reports it.
+    ipc.send(r#"{"type":"session.lock"}"#);
+    let _lock = ipc.expect("session.lock");
+    ipc.send(r#"{"type":"session.lock.query"}"#);
+    let state = ipc.expect("session.lock.state");
+    assert_eq!(state["locked"], true, "{state}");
+
+    // Every synthetic input path — including the on-screen keyboard route
+    // MCP type/key/set_value use — is refused with a structured error from a
+    // non-shell control-socket client.
+    for (message, context) in [
+        (
+            r#"{"type":"input.key","keycode":30,"pressed":true}"#,
+            "input.key",
+        ),
+        (r#"{"type":"input.pointer","x":1,"y":2}"#, "input.pointer"),
+        (
+            r#"{"type":"input.button","button":272,"pressed":true}"#,
+            "input.button",
+        ),
+        (r#"{"type":"input.scroll","dx":0,"dy":1}"#, "input.scroll"),
+        (
+            r#"{"type":"osk.key","keysym":97,"pressed":true}"#,
+            "osk.key",
+        ),
+    ] {
+        ipc.send(message);
+        let error = ipc.expect("error");
+        assert_eq!(error["context"], context, "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the session is locked"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

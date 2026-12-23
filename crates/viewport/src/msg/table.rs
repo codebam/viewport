@@ -257,6 +257,12 @@ pub(super) const TYPES: &[Type] = &[
         hint: "(replies with the saved session)",
     },
     Type {
+        name: "session.lock.query",
+        fields: &[],
+        strings: &[],
+        hint: "(replies with the authoritative lock state)",
+    },
+    Type {
         name: "session.lock",
         fields: &[],
         strings: &[],

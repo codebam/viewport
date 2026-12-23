@@ -300,6 +300,7 @@ fn reply_for(kind: &str) -> Reply {
         // question with two answers rather than a thing that becomes visible.
         "config.save" => Reply::First("config.saved"),
         "session.query" => Reply::First("session.restore"),
+        "session.lock.query" => Reply::First("session.lock.state"),
         "view.query" => Reply::Until(&["config", "view.added"]),
         "launcher.query" => Reply::First("launcher.list"),
         // Both are answered with an event rather than a reply, and both are
