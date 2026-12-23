@@ -215,10 +215,10 @@ impl Dispatch<ZwlrOutputPowerV1, usize> for Client {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_output_power_v1::Event::Mode { mode } => {
-                if let WEnum::Value(mode) = mode {
-                    state.power_slots[*slot].modes.push(mode as u32);
-                }
+            zwlr_output_power_v1::Event::Mode {
+                mode: WEnum::Value(mode),
+            } => {
+                state.power_slots[*slot].modes.push(mode as u32);
             }
             zwlr_output_power_v1::Event::Failed => {
                 state.power_slots[*slot].failed = true;
