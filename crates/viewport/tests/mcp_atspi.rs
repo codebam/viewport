@@ -792,6 +792,106 @@ fn atspi_element_tokens_click_and_set_value_on_an_occluded_gtk_window() {
     assert_eq!(stale["code"], "stale_token", "{stale}");
     eprintln!("TRANSCRIPT stale element token: {stale}");
 
+    // ── bounding knobs: window filter, max_elements/max_text, elements:false ─
+    let bounded = bridge.tool(json!({
+        "action": "capture",
+        "window": "org.viewport.CuaTest",
+        "max_elements": 2
+    }));
+    assert_eq!(bounded["ok"], true, "{bounded}");
+    let bounded_windows = bounded["windows"].as_array().expect("bounded windows");
+    assert_eq!(
+        bounded_windows.len(),
+        1,
+        "window filter bounds the capture: {bounded}"
+    );
+    assert_eq!(bounded_windows[0]["app_id"], "org.viewport.CuaTest");
+    let bounded_elements = bounded_windows[0]["elements"]
+        .as_array()
+        .expect("bounded elements");
+    assert_eq!(bounded_elements.len(), 2, "{bounded}");
+    assert_eq!(bounded_windows[0]["elements_count"], 2, "{bounded}");
+    assert_eq!(bounded_windows[0]["elements_truncated"], true, "{bounded}");
+
+    let text_bounded = bridge.tool(json!({
+        "action": "capture",
+        "window": "org.viewport.CuaTest",
+        "max_text": 2
+    }));
+    let text_windows = text_bounded["windows"].as_array().expect("text windows");
+    assert_eq!(text_windows.len(), 1, "{text_bounded}");
+    let text_elements = text_windows[0]["elements"]
+        .as_array()
+        .expect("text elements");
+    let entry_text = text_elements
+        .iter()
+        .find(|item| item["role"] == "text box" && item["name"] == "Value Field")
+        .expect("entry in text-bounded capture");
+    let entry_text_value = entry_text["text"].as_str().expect("entry text");
+    assert!(
+        entry_text_value.chars().count() <= 2,
+        "max_text bounds Text reads: {entry_text}"
+    );
+    assert_eq!(
+        text_windows[0]["elements_truncated"], true,
+        "{text_bounded}"
+    );
+
+    let no_elements = bridge.tool(json!({
+        "action": "capture",
+        "elements": false,
+        "window": "org.viewport.CuaTest"
+    }));
+    let no_elements_windows = no_elements["windows"]
+        .as_array()
+        .expect("no-elements windows");
+    assert_eq!(no_elements_windows.len(), 1, "{no_elements}");
+    assert_eq!(no_elements_windows[0]["elements"], json!([]));
+    assert_eq!(no_elements_windows[0]["elements_omitted"], true);
+    assert_eq!(no_elements["a11y"]["enabled"], false);
+
+    // ── delta: unchanged window omitted, cached elements reused ──────────────
+    let delta_base = bridge.tool(json!({
+        "action": "capture",
+        "window": "org.viewport.CuaTest"
+    }));
+    let delta_base_id = delta_base["snapshot_id"]
+        .as_str()
+        .expect("delta base snapshot")
+        .to_owned();
+    let delta_entry_index = delta_base["windows"][0]["elements"]
+        .as_array()
+        .expect("delta base elements")
+        .iter()
+        .find(|item| item["role"] == "text box" && item["name"] == "Value Field")
+        .expect("entry in delta base")["index"]
+        .as_u64()
+        .expect("entry index");
+    let delta = bridge.tool(json!({
+        "action": "capture",
+        "since": delta_base_id,
+        "window": "org.viewport.CuaTest"
+    }));
+    assert_eq!(delta["ok"], true, "{delta}");
+    assert_eq!(delta["full"], false, "{delta}");
+    assert_eq!(delta["delta"], true, "{delta}");
+    assert_eq!(
+        delta["windows"],
+        json!([]),
+        "an unchanged window is omitted from a delta capture: {delta}"
+    );
+    let delta_snapshot = delta["snapshot_id"].as_str().expect("delta snapshot");
+    let cached_token = format!("{delta_snapshot}:{target_id}:e{delta_entry_index}");
+    let reused = bridge.tool(json!({
+        "action": "set_value",
+        "element": cached_token,
+        "value": "cached"
+    }));
+    assert_eq!(reused["ok"], true, "{reused}");
+    assert_eq!(reused["path"], "ax", "{reused}");
+    assert_eq!(reused["verified"], true, "{reused}");
+    assert_eq!(reused["effect"], "confirmed", "{reused}");
+
     let _ = target;
     let _ = occluder;
     let _ = std::fs::remove_dir_all(&runtime);
@@ -880,6 +980,23 @@ fn capture_degrades_without_an_a11y_bus_instead_of_hanging() {
             .is_some_and(|token| token.starts_with('s')),
         "window-rect token must still be minted on the degraded path: {window}"
     );
+    let token = window["token"].as_str().expect("degraded window token");
+    let degraded_element = format!(
+        "{}:{}:e0",
+        capture["snapshot_id"].as_str().expect("snapshot_id"),
+        window["id"].as_u64().expect("window id")
+    );
+    for args in [
+        json!({"action": "click", "element": 0, "token": token}),
+        json!({"action": "type", "element": degraded_element.as_str(), "text": "x"}),
+        json!({"action": "set_value", "element": 0, "token": token, "value": "x"}),
+    ] {
+        let error = bridge.tool_err(args);
+        assert_eq!(
+            error["code"], "a11y_unavailable",
+            "degraded a11y code must survive element lookup: {error}"
+        );
+    }
     eprintln!("TRANSCRIPT degraded capture: {capture}");
 
     let _ = std::fs::remove_dir_all(&runtime);

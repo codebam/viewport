@@ -2166,9 +2166,9 @@ fn a_synthetic_logo_key_emits_modifiers_under_auto_bar() {
 ///
 /// `docs/ipc-coverage.md` is the audit this suite's neighbours cite, and the
 /// count at its head is only true while its two tables name every variant:
-/// 114 `Request` + 47 `Event` − the 4 names on both sides
+/// 115 `Request` + 48 `Event` − the 4 names on both sides
 /// (`session.lock`, `session.unlock`, `shell.command`, `tray.menu.closed`)
-/// = 157 distinct wire names. A variant added without a row used to pass
+/// = 159 distinct wire names. A variant added without a row used to pass
 /// unnoticed — 44 names had no row at all, which is how the audit came to
 /// claim counts and headless coverage it did not have.
 ///
@@ -2204,7 +2204,7 @@ fn every_wire_name_is_enumerated_in_the_coverage_audit() {
     }
     assert_eq!(
         declared.len(),
-        157,
+        159,
         "wire-name count moved; recount what the audit enumerates before \
          touching this table: {declared:?}"
     );

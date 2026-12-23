@@ -196,12 +196,12 @@ run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 # at all is not an error, it is the documented skip case strict_skip owns.
 # The example binary keeps its usual path either way.
 #
-# That path is where cargo was told to build, which is not necessarily this
-# checkout: the agent environment exports a shared CARGO_TARGET_DIR so parallel
-# worktrees do not each refill the disk (docs/worktrees.md). Looking in
-# $root/target regardless reported "no portal-frontend" for a toolchain that
-# had just built one into the shared directory, and every D-Bus example suite
-# then skipped — a failure under CI for a dependency that was present.
+# That path is where cargo was told to build, which is not necessarily
+# $root/target: an explicit CARGO_TARGET_DIR overrides the per-checkout default
+# (docs/worktrees.md). Looking in $root/target regardless reported "no
+# portal-frontend" for a toolchain that had just built one elsewhere, and every
+# D-Bus example suite then skipped — a failure under CI for a dependency that
+# was present.
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 # A relative CARGO_TARGET_DIR is resolved by cargo against the directory it is
 # run from, and the build below runs in $root; resolve it the same way here so

@@ -18,7 +18,8 @@
 #
 # Runs inside `nix develop .#asan` with cargo-fuzz from nixpkgs, exactly
 # as fuzz/README.md documents; invoke the bare script and it enters that
-# shell itself. The shared CARGO_TARGET_DIR is inherited untouched.
+# shell itself. CARGO_TARGET_DIR is inherited untouched (cargo's per-checkout
+# target/ by default).
 #
 # Exit codes: 0 = every selected target ran clean; 1 = a target crashed,
 # timed out, or failed to build; 2 = usage error, missing toolchain, or

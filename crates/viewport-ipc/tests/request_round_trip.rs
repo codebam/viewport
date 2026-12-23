@@ -155,6 +155,7 @@ fn representatives() -> Vec<(&'static str, Request)> {
             },
         ),
         ("SessionQuery", Request::SessionQuery),
+        ("SessionLockQuery", Request::SessionLockQuery),
         ("SessionLock", Request::SessionLock),
         (
             "SessionLockDrawn",

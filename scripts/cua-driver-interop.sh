@@ -79,22 +79,18 @@ if [ -n "${VIEWPORT_BIN:-}" ]; then
   [ -x "$VIEWPORT_BIN" ] || fail "VIEWPORT_BIN is not executable: $VIEWPORT_BIN"
   cp "$VIEWPORT_BIN" "$OUT/viewport"
 else
-  # Never create a per-worktree target/ directory. Prefer the shared target
-  # already exported by the agent environment, else the main checkout's target.
-  if [ -z "${CARGO_TARGET_DIR:-}" ]; then
-    GIT_COMMON=$(git -C "$REPO" rev-parse --git-common-dir 2>/dev/null || true)
-    case "$GIT_COMMON" in
-      */.git) CARGO_TARGET_DIR=$(cd "$(dirname "$GIT_COMMON")" && pwd)/target ;;
-      *) CARGO_TARGET_DIR=$REPO/target ;;
-    esac
-    export CARGO_TARGET_DIR
-  fi
+  # Each checkout builds into its own target/ (cargo default). Respect an
+  # explicit CARGO_TARGET_DIR, but never redirect a worktree to the main
+  # checkout's target: cargo artifact names are checkout-independent, so a
+  # shared target can cross-run another worktree's stale binary.
+  CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target}
+  export CARGO_TARGET_DIR
   TARGET_DIR=$CARGO_TARGET_DIR
   BUILT=$TARGET_DIR/debug/viewport
-  # The shared CARGO_TARGET_DIR can hold a crate compiled from another
-  # worktree that happens to share the same package hash. Rebuild (touching
-  # the sources so cargo cannot reuse that crate) unless the binary provably
-  # carries the virtual-pointer handler this branch is about.
+  # An explicit CARGO_TARGET_DIR can still point at a shared target holding a
+  # crate compiled from another worktree with the same package hash. Rebuild
+  # (touching the sources so cargo cannot reuse that crate) unless the binary
+  # provably carries the virtual-pointer handler this branch is about.
   if [ ! -x "$BUILT" ] || ! grep -aq 'virtual pointer: event refused while locked' "$BUILT"; then
     echo "building viewport from $REPO..."
     touch "$REPO/crates/viewport-ipc/src/lib.rs" \

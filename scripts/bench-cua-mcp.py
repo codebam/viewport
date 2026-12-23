@@ -41,7 +41,8 @@ Run from a clean shell (the script re-execs itself in `nix develop .#rust`):
 
 Environment overrides:
 
-  VIEWPORT_BIN         use this viewport binary (default: $CARGO_TARGET_DIR/debug/viewport)
+  VIEWPORT_BIN         use this viewport binary (default: $CARGO_TARGET_DIR/debug/viewport,
+                       or <checkout>/target/debug/viewport when unset)
   MCP_VIEWPORT_NODE_PKG  installed mcp-viewport package with lib/mcp-viewport/server.mjs
   NIXOS_REPO           nixos checkout to `nix build <repo>#mcp-viewport` from
   GRIM_BIN             use this grim binary (default: grim on PATH or nixpkgs#grim)
@@ -303,6 +304,7 @@ def resolve_viewport(arg: str | None) -> Path:
     elif os.environ.get("VIEWPORT_BIN"):
         path = Path(os.environ["VIEWPORT_BIN"])
     else:
+        # No CARGO_TARGET_DIR: use this checkout's cargo default target/.
         target = os.environ.get("CARGO_TARGET_DIR")
         path = (Path(target) if target else REPO / "target") / "debug" / "viewport"
         if not path.exists():
@@ -1401,7 +1403,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", type=int, default=3, help="timed iterations per path (default 3)")
     parser.add_argument("--out", default=os.environ.get("CUA_BENCH_OUT"), help="output directory for logs/results")
-    parser.add_argument("--viewport", default=None, help="viewport binary (default $CARGO_TARGET_DIR/debug/viewport)")
+    parser.add_argument(
+        "--viewport",
+        default=None,
+        help="viewport binary (default $CARGO_TARGET_DIR/debug/viewport, else <checkout>/target/debug/viewport)",
+    )
     parser.add_argument("--node-pkg", default=None, help="installed mcp-viewport package with lib/mcp-viewport/server.mjs")
     parser.add_argument("--grim", default=None, help="grim binary (default PATH or nixpkgs#grim)")
     args = parser.parse_args()

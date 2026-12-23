@@ -9,14 +9,13 @@
 # everything here is the contract they call.
 #
 # Why bounded and self-hosted: mutation testing against the whole
-# workspace would take hours and fights the shared CARGO_TARGET_DIR
-# lock used by every other build on this machine. The pilot scopes are
-# small (10 + 20 mutants), so a nightly-sized timeout budget covers
-# them with room to spare and yields to day builds instead of starving
-# them. A flock guard keeps two overlapping invocations (timer +
+# workspace would take hours. The pilot scopes are small (10 + 20 mutants),
+# so a nightly-sized timeout budget covers them with room to spare. Each
+# checkout builds into its own target/ (cargo default; docs/worktrees.md).
+# A flock guard keeps two overlapping invocations (timer +
 # manual) from racing the same output dir. Output defaults to
 # mutants.out/nightly (untracked, never committed); this script never
-# runs `cargo clean`, never touches CARGO_TARGET_DIR, and never runs
+# runs `cargo clean`, never overrides CARGO_TARGET_DIR, and never runs
 # `git add`.
 #
 # ViewLayout::resolve is deliberately NOT a scope here: the pilot pass

@@ -1381,6 +1381,13 @@ fn event_table() -> Vec<EventCase> {
             omitted: &[],
         },
         EventCase {
+            event: Event::SessionLockState { locked: true },
+            expected: serde_json::json!({
+                "type": "session.lock.state", "locked": true,
+            }),
+            omitted: &[],
+        },
+        EventCase {
             event: Event::SessionLock {
                 generation: 9,
                 can_authenticate: false,
@@ -1951,7 +1958,7 @@ fn every_event_variant_round_trips_with_its_documented_wire_shape() {
         .collect();
     assert_eq!(
         declared.len(),
-        47,
+        48,
         "Event variant count drifted: {declared:?}"
     );
     let pinned: Vec<&str> = table
