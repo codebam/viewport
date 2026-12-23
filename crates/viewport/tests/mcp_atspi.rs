@@ -980,6 +980,23 @@ fn capture_degrades_without_an_a11y_bus_instead_of_hanging() {
             .is_some_and(|token| token.starts_with('s')),
         "window-rect token must still be minted on the degraded path: {window}"
     );
+    let token = window["token"].as_str().expect("degraded window token");
+    let degraded_element = format!(
+        "{}:{}:e0",
+        capture["snapshot_id"].as_str().expect("snapshot_id"),
+        window["id"].as_u64().expect("window id")
+    );
+    for args in [
+        json!({"action": "click", "element": 0, "token": token}),
+        json!({"action": "type", "element": degraded_element.as_str(), "text": "x"}),
+        json!({"action": "set_value", "element": 0, "token": token, "value": "x"}),
+    ] {
+        let error = bridge.tool_err(args);
+        assert_eq!(
+            error["code"], "a11y_unavailable",
+            "degraded a11y code must survive element lookup: {error}"
+        );
+    }
     eprintln!("TRANSCRIPT degraded capture: {capture}");
 
     let _ = std::fs::remove_dir_all(&runtime);
