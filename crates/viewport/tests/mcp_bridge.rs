@@ -1271,6 +1271,204 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
 }
 
 #[test]
+fn bridge_click_uses_window_local_offsets_or_layout_pixels() {
+    let compositor = Compositor::builder("mcp-click")
+        .prefix("viewport-mcp-click")
+        .no_shell()
+        .start();
+    let mut ipc = compositor.connect();
+    let display = compositor
+        .wayland_display()
+        .expect("the compositor never announced a wayland display");
+    let connection = open_connection(&compositor, &display);
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut target = Target::default();
+    queue.roundtrip(&mut target).expect("globals");
+    make_window(&mut target, &mut queue, "click-target", 300, 200);
+    let id = view_id_for(&mut ipc, "click-target");
+    let surface = target
+        .windows
+        .iter()
+        .find(|window| window.app_id == "click-target")
+        .expect("click-target window")
+        .surface
+        .id();
+    ipc.send(&format!(
+        r#"{{"type":"view.layout","id":{id},"x":100,"y":100,"width":300,"height":200}}"#
+    ));
+    wait_for_rect(&mut ipc, id, 100, 100);
+
+    let grim = stub_grim("click");
+    let mut bridge = BridgeClient::start(&compositor.socket, &grim);
+    let init = bridge.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-click-test", "version": "1"}
+        }),
+    );
+    assert_eq!(init["serverInfo"]["name"], "viewport", "{init}");
+    bridge.notify("notifications/initialized");
+
+    let capture = bridge.tool(json!({ "action": "capture" }));
+    assert_eq!(capture["ok"], true, "{capture}");
+    let window = capture["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|window| window["app_id"] == "click-target")
+        .expect("click-target in capture");
+    assert_eq!(
+        window["rect"],
+        json!({"x": 100, "y": 100, "width": 300, "height": 200})
+    );
+    let token = window["token"].as_str().expect("window token").to_owned();
+
+    // ---- token + x/y: window-local offset from the placed rect's top-left.
+    // The window is focused press-free first, then clicked at rect + offset.
+    let local = bridge.tool(json!({
+        "action": "click",
+        "token": token,
+        "x": 40,
+        "y": 170
+    }));
+    assert_eq!(local["ok"], true, "{local}");
+    assert_eq!(local["action"], "click");
+    assert_eq!(local["path"], "foreground");
+    assert_eq!(local["x"].as_f64(), Some(140.0), "{local}");
+    assert_eq!(local["y"].as_f64(), Some(270.0), "{local}");
+    assert_eq!(local["target_id"], id, "{local}");
+    assert_eq!(local["token"].as_str(), Some(token.as_str()), "{local}");
+    assert_eq!(local["button"], 272, "{local}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.buttons.len() >= 2
+                && target.keyboard_surface.as_ref() == Some(&surface)
+        ),
+        "the token+x/y click did not reach click-target: buttons={:?} keyboard_surface={:?}",
+        target.buttons,
+        target.keyboard_surface
+    );
+    let (px, py) = target.pointer_pos.expect("pointer enter position");
+    assert!(
+        (px - 40.0).abs() < 0.01 && (py - 170.0).abs() < 0.01,
+        "window-local click should land at (40, 170), got ({px}, {py})"
+    );
+    assert!(
+        target.buttons.contains(&(272, true)),
+        "{:?}",
+        target.buttons
+    );
+    assert!(
+        target.buttons.contains(&(272, false)),
+        "{:?}",
+        target.buttons
+    );
+    eprintln!("TRANSCRIPT click(token+x/y): {local}");
+
+    // ---- token without x/y: keeps the historical centre click.
+    let centered = bridge.tool(json!({ "action": "click", "token": token }));
+    assert_eq!(centered["ok"], true, "{centered}");
+    assert_eq!(centered["path"], "foreground");
+    assert_eq!(centered["x"].as_f64(), Some(250.0), "{centered}");
+    assert_eq!(centered["y"].as_f64(), Some(200.0), "{centered}");
+    assert_eq!(centered["target_id"], id, "{centered}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.buttons.len() >= 4
+        ),
+        "the token-only click did not reach click-target: {:?}",
+        target.buttons
+    );
+    let (px, py) = target.pointer_pos.expect("pointer position");
+    assert!(
+        (px - 150.0).abs() < 0.01 && (py - 100.0).abs() < 0.01,
+        "token-only click should land at the window centre (150, 100), got ({px}, {py})"
+    );
+
+    // ---- tokenless x/y: raw layout pixels, unchanged.
+    let pixel = bridge.tool(json!({ "action": "click", "x": 350, "y": 250 }));
+    assert_eq!(pixel["ok"], true, "{pixel}");
+    assert_eq!(pixel["path"], "pixel");
+    assert_eq!(pixel["x"].as_f64(), Some(350.0), "{pixel}");
+    assert_eq!(pixel["y"].as_f64(), Some(250.0), "{pixel}");
+    assert!(pixel.get("target_id").is_none(), "{pixel}");
+    assert!(pixel.get("token").is_none(), "{pixel}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.buttons.len() >= 6
+        ),
+        "the tokenless pixel click did not reach click-target: {:?}",
+        target.buttons
+    );
+    let (px, py) = target.pointer_pos.expect("pointer position");
+    assert!(
+        (px - 250.0).abs() < 0.01 && (py - 150.0).abs() < 0.01,
+        "layout click (350, 250) should land at window-local (250, 150), got ({px}, {py})"
+    );
+
+    // ---- invalid token offsets refuse cleanly instead of centring.
+    let one_coord = bridge.tool_err(json!({
+        "action": "click",
+        "token": token,
+        "x": 40
+    }));
+    assert_eq!(one_coord["code"], "invalid_argument", "{one_coord}");
+    assert!(
+        one_coord["message"]
+            .as_str()
+            .expect("message")
+            .contains("both x and y"),
+        "{one_coord}"
+    );
+    let out_of_bounds = bridge.tool_err(json!({
+        "action": "click",
+        "token": token,
+        "x": 675,
+        "y": 1366
+    }));
+    assert_eq!(out_of_bounds["code"], "invalid_argument", "{out_of_bounds}");
+    assert!(
+        out_of_bounds["message"]
+            .as_str()
+            .expect("message")
+            .contains("outside window"),
+        "{out_of_bounds}"
+    );
+    let edge = bridge.tool_err(json!({
+        "action": "click",
+        "token": token,
+        "x": 300,
+        "y": 0
+    }));
+    assert_eq!(edge["code"], "invalid_argument", "{edge}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pump(&connection, &mut queue, &mut target));
+    assert_eq!(
+        target.buttons.len(),
+        6,
+        "refused token offsets must not inject buttons: {:?}",
+        target.buttons
+    );
+    let _ = std::fs::remove_file(&grim);
+}
+
+#[test]
 fn screenshot_is_the_documented_grim_fallback_and_opens_no_control_socket() {
     let grim = stub_grim("shot");
     let missing_socket = PathBuf::from(format!(
