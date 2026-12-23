@@ -169,7 +169,7 @@ mapped window, and each window's AT-SPI-indexed `elements` with tokens \
 (sXXXXXXXX:ID:eN). Act on a window's pixels with its `token` (click/scroll/\
 type/key/set_value), or act in the background on an accessible element with \
 `element` (an element token, or an index plus the window token) for click/\
-set_value/type. Element actions use AT-SPI (DoAction, Value.CurrentValue, \
+set_value/type. On a token click, omitting x/y clicks the window centre; supplying both treats them as window-local pixels from the window rect's top-left (the window is focused press-free first). Element actions use AT-SPI (DoAction, Value.CurrentValue, \
 EditableText) and work on occluded windows; they report `path: ax` and set \
 `verified: true` and `effect: confirmed` only after an accessibility read-back \
 proves the change. Seat injection reports `path: foreground` (window token) or \
@@ -1060,7 +1060,7 @@ impl Bridge {
         Ok((view_id, window.clone()))
     }
 
-    fn token_center(&self, token: &str) -> Result<(u32, f64, f64), ToolError> {
+    fn token_rect(&self, token: &str) -> Result<(u32, Rect), ToolError> {
         let (view_id, window) = self.resolve_token(token)?;
         let rect = window.rect.ok_or_else(|| {
             ToolError::new(
@@ -1071,8 +1071,33 @@ impl Bridge {
                 ),
             )
         })?;
+        Ok((view_id, rect))
+    }
+
+    fn token_center(&self, token: &str) -> Result<(u32, f64, f64), ToolError> {
+        let (view_id, rect) = self.token_rect(token)?;
         let (x, y) = rect.center();
         Ok((view_id, x, y))
+    }
+
+    /// Translate window-local pixel coordinates inside `token`'s placed rect
+    /// into layout coordinates. Out-of-bounds or non-finite offsets are refused
+    /// rather than silently falling back to the window centre.
+    fn token_local_point(&self, token: &str, x: f64, y: f64) -> Result<(u32, f64, f64), ToolError> {
+        let (view_id, rect) = self.token_rect(token)?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(invalid(format!(
+                "window-local click coordinates ({x}, {y}) for window {view_id} must be finite numbers"
+            )));
+        }
+        if x < 0.0 || y < 0.0 || x >= rect.width as f64 || y >= rect.height as f64 {
+            return Err(invalid(format!(
+                "window-local click ({x}, {y}) is outside window {view_id}'s {}x{} rect; \
+                 x must be in 0..{} and y in 0..{} (omit x and y to click the centre)",
+                rect.width, rect.height, rect.width, rect.height
+            )));
+        }
+        Ok((view_id, rect.x as f64 + x, rect.y as f64 + y))
     }
 
     /// Resolve an `element` argument (an element token string, or an integer
@@ -1709,14 +1734,26 @@ impl Bridge {
             return self.action_click_element(resolved, capture_after, base_id);
         }
         let token = opt_string(args, "token")?;
-        let mut target = None;
-        let (x, y) = match &token {
+        let (target, x, y) = match &token {
             Some(token) => {
-                let (view_id, x, y) = self.token_center(token)?;
-                target = Some(view_id);
-                (x, y)
+                // With a window token, `x`/`y` are window-local pixels from the
+                // rect's top-left. Omitting both keeps the historical
+                // token-only behaviour: click the placed centre.
+                match (opt_f64(args, "x")?, opt_f64(args, "y")?) {
+                    (Some(local_x), Some(local_y)) => {
+                        let (view_id, x, y) = self.token_local_point(token, local_x, local_y)?;
+                        (Some(view_id), x, y)
+                    }
+                    (None, None) => {
+                        let (view_id, x, y) = self.token_center(token)?;
+                        (Some(view_id), x, y)
+                    }
+                    _ => return Err(invalid(
+                        "click with a token needs both x and y (window-local pixels), or neither",
+                    )),
+                }
             }
-            None => (req_f64(args, "x")?, req_f64(args, "y")?),
+            None => (None, req_f64(args, "x")?, req_f64(args, "y")?),
         };
         if !x.is_finite() || !y.is_finite() {
             return Err(invalid("x and y must be finite layout coordinates"));
@@ -3249,7 +3286,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
 fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); on click with a window token, `x`/`y` are window-local pixels from the window rect's top-left, and omitting both clicks the window centre; capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -3265,7 +3302,7 @@ fn tool_schema() -> Value {
                 },
                 "token": {
                     "type": "string",
-                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to."
+                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to. For click, optional `x`/`y` are pixels relative to this window's placed rect (top-left origin); omit both to click its centre."
                 },
                 "element": {
                     "type": ["string", "integer"],
@@ -3275,8 +3312,8 @@ fn tool_schema() -> Value {
                     "type": "string",
                     "description": "For capture: a snapshot_id from an earlier capture, returning only windows added or changed and those removed (delta read). Unknown/expired ids are refused with stale_snapshot."
                 },
-                "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token." },
-                "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token." },
+                "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token. With `token` on click, window-local x inside that window's placed rect (requires `y`; omit both to click the centre)." },
+                "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token. With `token` on click, window-local y inside that window's placed rect (requires `x`; omit both to click the centre)." },
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
@@ -3520,6 +3557,85 @@ mod tests {
         assert_eq!(parse_element_token("s01a2b3c4:12:eX"), None);
         assert_eq!(parse_element_token("s01a2b3c4:12:7"), None);
         assert_eq!(parse_token("s01a2b3c4:12:e7"), None);
+    }
+
+    #[test]
+    fn token_click_offsets_are_window_local_and_bounded() {
+        let token = "s0badc0de:3";
+        let mut bridge = Bridge::new(None);
+        let (tag, id) = parse_token(token).expect("test token");
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            id,
+            WindowInfo {
+                id,
+                title: String::new(),
+                app_id: String::new(),
+                output: String::new(),
+                tag: None,
+                rect: Some(Rect {
+                    x: 2577,
+                    y: 17,
+                    width: 1254,
+                    height: 1406,
+                }),
+                pid: None,
+                minimized: false,
+                floating: false,
+                elements: Vec::new(),
+                a11y_code: None,
+            },
+        );
+        bridge.current = Some(Snapshot { tag, windows });
+
+        // Token-only clicks still land on the placed centre.
+        let (view_id, cx, cy) = bridge.token_center(token).expect("centre");
+        assert_eq!(view_id, 3);
+        assert_eq!((cx, cy), (3204.0, 720.0));
+
+        // Token + x/y is window-local: the reported click is rect + offset.
+        let (view_id, x, y) = bridge
+            .token_local_point(token, 675.0, 1366.0)
+            .expect("window-local click");
+        assert_eq!(view_id, 3);
+        assert_eq!((x, y), (3252.0, 1383.0));
+
+        // The top-left and the last interior coordinate are in bounds.
+        assert_eq!(
+            bridge.token_local_point(token, 0.0, 0.0).expect("top-left"),
+            (3, 2577.0, 17.0)
+        );
+        assert_eq!(
+            bridge
+                .token_local_point(token, 1253.0, 1405.0)
+                .expect("bottom-right interior"),
+            (3, 3830.0, 1422.0)
+        );
+
+        // Out-of-bounds offsets are refused rather than silently centred.
+        for (x, y) in [
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (1254.0, 0.0),
+            (0.0, 1406.0),
+            (675.0, 1406.0),
+        ] {
+            let error = bridge
+                .token_local_point(token, x, y)
+                .expect_err("out of bounds");
+            assert_eq!(error.code, "invalid_argument");
+            assert!(
+                error.message.contains("outside window 3"),
+                "{}",
+                error.message
+            );
+        }
+        for (x, y) in [(f64::NAN, 0.0), (0.0, f64::INFINITY)] {
+            let error = bridge
+                .token_local_point(token, x, y)
+                .expect_err("non-finite");
+            assert_eq!(error.code, "invalid_argument");
+        }
     }
 
     #[test]
