@@ -253,7 +253,22 @@ impl Compositor {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("the compositor never created {}", self.socket.display());
+        // The compositor's output went to a log file in its private runtime
+        // directory, and that directory is removed when `Compositor` drops, so
+        // a bare panic here discards the only evidence of why startup failed.
+        let log = self.log();
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = if lines.len() > 100 {
+            lines[lines.len() - 100..].join("\n")
+        } else {
+            lines.join("\n")
+        };
+        panic!(
+            "the compositor never created {} (log: {})\n--- compositor log tail ---\n{}\n--- end compositor log tail ---",
+            self.socket.display(),
+            self.log.display(),
+            tail
+        );
     }
 
     pub fn log(&self) -> String {
