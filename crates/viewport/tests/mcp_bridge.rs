@@ -653,6 +653,56 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         );
     }
 
+    // ---- compact JSON by default, pretty opt-in, and capture bounding knobs
+    let compact = bridge.tool_result(json!({
+        "action": "capture",
+        "elements": false,
+        "window": "subject-a"
+    }));
+    let compact_text = compact["content"][0]["text"]
+        .as_str()
+        .expect("compact text");
+    assert!(
+        !compact_text.contains('\n'),
+        "tool payload defaults to compact JSON: {compact_text}"
+    );
+    let compact_capture: Value =
+        serde_json::from_str(compact_text).expect("compact capture JSON parses");
+    assert_eq!(compact_capture["ok"], true, "{compact_capture}");
+    let compact_windows = compact_capture["windows"]
+        .as_array()
+        .expect("compact windows");
+    assert_eq!(
+        compact_windows.len(),
+        1,
+        "window filter bounds the capture to one window: {compact_capture}"
+    );
+    assert_eq!(compact_windows[0]["app_id"], "subject-a");
+    assert_eq!(compact_windows[0]["elements"], json!([]));
+    assert_eq!(compact_windows[0]["elements_omitted"], true);
+    assert_eq!(compact_capture["a11y"]["enabled"], false);
+
+    let pretty_result = bridge.tool_result(json!({
+        "action": "capture",
+        "elements": false,
+        "window": "subject-b",
+        "pretty": true
+    }));
+    let pretty_text = pretty_result["content"][0]["text"]
+        .as_str()
+        .expect("pretty text");
+    assert!(
+        pretty_text.contains('\n') && pretty_text.contains("  \"ok\""),
+        "pretty=true opts into indented JSON: {pretty_text}"
+    );
+    let pretty_capture: Value =
+        serde_json::from_str(pretty_text).expect("pretty capture JSON parses");
+    let pretty_windows = pretty_capture["windows"]
+        .as_array()
+        .expect("pretty windows");
+    assert_eq!(pretty_windows.len(), 1);
+    assert_eq!(pretty_windows[0]["app_id"], "subject-b");
+
     // ---- fused capture: snapshot_id, focused view, per-window tokens, rect/pid
     let capture = bridge.tool(json!({"action": "capture"}));
     assert_eq!(capture["ok"], true, "{capture}");
@@ -831,15 +881,24 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         "the typed key was never released: {:?}",
         target.keys
     );
-    let token_b3 = typed["after_capture"]["windows"]
-        .as_array()
-        .expect("type after windows")
-        .iter()
-        .find(|window| window["app_id"] == "subject-b")
-        .expect("subject-b after type")["token"]
-        .as_str()
-        .expect("token_b3")
-        .to_owned();
+    let typed_after = &typed["after_capture"];
+    assert_eq!(typed_after["ok"], true, "{typed}");
+    assert_eq!(typed_after["full"], false, "{typed}");
+    assert_eq!(typed_after["delta"], true, "{typed}");
+    assert_eq!(
+        typed_after["windows"]
+            .as_array()
+            .expect("type after windows")
+            .len(),
+        0,
+        "an unchanged window is omitted from a delta capture: {typed}"
+    );
+    let token_b3 = format!(
+        "{}:{id_b}",
+        typed_after["snapshot_id"]
+            .as_str()
+            .expect("type after snapshot_id")
+    );
 
     let scrolled = bridge.tool(json!({
         "action": "scroll",
@@ -871,15 +930,21 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         "non-finite axis value: {:?}",
         target.axes
     );
-    let token_b4 = scrolled["after_capture"]["windows"]
-        .as_array()
-        .expect("scroll after windows")
-        .iter()
-        .find(|window| window["app_id"] == "subject-b")
-        .expect("subject-b after scroll")["token"]
-        .as_str()
-        .expect("token_b4")
-        .to_owned();
+    let scrolled_after = &scrolled["after_capture"];
+    assert_eq!(
+        scrolled_after["windows"]
+            .as_array()
+            .expect("scroll after windows")
+            .len(),
+        0,
+        "an unchanged window is omitted from a delta capture: {scrolled}"
+    );
+    let token_b4 = format!(
+        "{}:{id_b}",
+        scrolled_after["snapshot_id"]
+            .as_str()
+            .expect("scroll after snapshot_id")
+    );
 
     let key_result = bridge.tool(json!({
         "action": "key",
@@ -890,15 +955,21 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     assert_eq!(key_result["ok"], true, "{key_result}");
     assert_eq!(key_result["key"], "ctrl+shift+a");
     assert_eq!(key_result["effect"], "confirmed", "{key_result}");
-    let token_b5 = key_result["after_capture"]["windows"]
-        .as_array()
-        .expect("key after windows")
-        .iter()
-        .find(|window| window["app_id"] == "subject-b")
-        .expect("subject-b after key")["token"]
-        .as_str()
-        .expect("token_b5")
-        .to_owned();
+    let key_after = &key_result["after_capture"];
+    assert_eq!(
+        key_after["windows"]
+            .as_array()
+            .expect("key after windows")
+            .len(),
+        0,
+        "an unchanged window is omitted from a delta capture: {key_result}"
+    );
+    let token_b5 = format!(
+        "{}:{id_b}",
+        key_after["snapshot_id"]
+            .as_str()
+            .expect("key after snapshot_id")
+    );
 
     let set = bridge.tool(json!({
         "action": "set_value",
@@ -943,9 +1014,14 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
             .any(|id| id.as_u64() == Some(id_a)),
         "moved window must be in changed: {diff}"
     );
-    let moved_a = diff["windows"]
-        .as_array()
-        .expect("diff windows")
+    let diff_windows = diff["windows"].as_array().expect("diff windows");
+    assert_eq!(
+        diff_windows.len(),
+        1,
+        "a delta capture emits only changed windows: {diff}"
+    );
+    assert_eq!(diff_windows[0]["app_id"], "subject-a");
+    let moved_a = diff_windows
         .iter()
         .find(|window| window["app_id"] == "subject-a")
         .expect("subject-a in diff");
@@ -955,6 +1031,111 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     );
     let stale_since = bridge.tool_err(json!({"action": "capture", "since": "sdeadbeef"}));
     assert_eq!(stale_since["code"], "stale_snapshot", "{stale_since}");
+
+    // ---- capture_after modes: summary (metadata only), full, explicit diff
+    let mode_base = bridge.tool(json!({"action": "capture"}));
+    let mode_base_id = mode_base["snapshot_id"]
+        .as_str()
+        .expect("mode base snapshot")
+        .to_owned();
+    let token_a_mode = mode_base["windows"]
+        .as_array()
+        .expect("mode base windows")
+        .iter()
+        .find(|window| window["app_id"] == "subject-a")
+        .expect("subject-a in mode base")["token"]
+        .as_str()
+        .expect("token_a_mode")
+        .to_owned();
+    let summary_click = bridge.tool(json!({
+        "action": "click",
+        "token": token_a_mode,
+        "capture_after": "summary"
+    }));
+    assert_eq!(summary_click["ok"], true, "{summary_click}");
+    assert_eq!(summary_click["effect"], "confirmed", "{summary_click}");
+    let summary_after = &summary_click["after_capture"];
+    assert_eq!(summary_after["ok"], true, "{summary_after}");
+    assert_eq!(summary_after["summary"], true, "{summary_after}");
+    assert_eq!(summary_after["full"], false, "{summary_after}");
+    assert_eq!(summary_after["delta"], true, "{summary_after}");
+    assert_eq!(summary_after["since"], mode_base_id, "{summary_after}");
+    assert_eq!(summary_after["focused"], id_a, "{summary_after}");
+    let summary_windows = summary_after["windows"]
+        .as_array()
+        .expect("summary windows");
+    assert!(
+        summary_windows
+            .iter()
+            .any(|window| window["app_id"] == "subject-a"),
+        "focus change is in the summary delta: {summary_after}"
+    );
+    assert!(
+        summary_windows
+            .iter()
+            .all(|window| window.get("elements").is_none()),
+        "summary mode embeds no element lists: {summary_after}"
+    );
+    let summary_snapshot = summary_after["snapshot_id"]
+        .as_str()
+        .expect("summary snapshot")
+        .to_owned();
+    let token_b_mode = format!("{summary_snapshot}:{id_b}");
+
+    let full_click = bridge.tool(json!({
+        "action": "click",
+        "token": token_b_mode,
+        "capture_after": "full"
+    }));
+    assert_eq!(full_click["ok"], true, "{full_click}");
+    assert_eq!(full_click["effect"], "confirmed", "{full_click}");
+    let full_after = &full_click["after_capture"];
+    assert_eq!(full_after["full"], true, "{full_after}");
+    assert_eq!(full_after["delta"], false, "{full_after}");
+    assert_eq!(
+        full_after["windows"]
+            .as_array()
+            .expect("full windows")
+            .len(),
+        2,
+        "capture_after full embeds every window: {full_after}"
+    );
+    assert!(
+        full_after["windows"]
+            .as_array()
+            .expect("full windows")
+            .iter()
+            .all(|window| window.get("elements").is_some()),
+        "capture_after full keeps element lists: {full_after}"
+    );
+    let full_snapshot = full_after["snapshot_id"]
+        .as_str()
+        .expect("full snapshot")
+        .to_owned();
+    let token_b_diff = format!("{full_snapshot}:{id_b}");
+    let diff_click = bridge.tool(json!({
+        "action": "click",
+        "token": token_b_diff,
+        "capture_after": "diff"
+    }));
+    assert_eq!(diff_click["ok"], true, "{diff_click}");
+    let diff_after = &diff_click["after_capture"];
+    assert_eq!(diff_after["full"], false, "{diff_after}");
+    assert_eq!(diff_after["delta"], true, "{diff_after}");
+    assert_eq!(
+        diff_after["windows"]
+            .as_array()
+            .expect("diff after windows")
+            .len(),
+        0,
+        "capture_after diff omits unchanged windows: {diff_after}"
+    );
+    let bad_after = bridge.tool_err(json!({
+        "action": "click",
+        "token": format!("{}:{id_b}", diff_after["snapshot_id"].as_str().expect("diff snapshot")),
+        "capture_after": "everything"
+    }));
+    assert_eq!(bad_after["code"], "invalid_argument", "{bad_after}");
 
     // ---- wait_for on the subscribe stream: one match and one timeout
     ipc.send(&format!(r#"{{"type":"view.focus","id":{id_a}}}"#));
@@ -1015,13 +1196,13 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         observe["focused"], id_a,
         "clicking subject-a in the batch must focus it: {observe}"
     );
-    assert!(
+    assert_eq!(
         observe["windows"]
             .as_array()
             .expect("observe windows")
-            .iter()
-            .any(|window| window["app_id"] == "subject-a"),
-        "{observe}"
+            .len(),
+        0,
+        "a batch that only moves focus already settled in the base snapshot omits unchanged windows: {observe}"
     );
 
     let batch_base2 = bridge.tool(json!({"action": "capture"}));

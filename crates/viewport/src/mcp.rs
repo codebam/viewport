@@ -50,8 +50,10 @@
 //                      `unverifiable` for injected input with no after-capture,
 //                      and `suspected_noop` when an after-capture shows a
 //                      focus change that should have happened did not. Any
-//                      action can ask for `capture_after: true`, which embeds a
-//                      diff capture in the same tool result.
+//                      action can ask for `capture_after` (boolean, or
+//                      `"summary"`/`"diff"`/`"full"`), which embeds a capture
+//                      in the same tool result; tool JSON is compact unless
+//                      `pretty: true` is passed.
 //   * wait_for       — waits on the connection's broadcast stream for
 //                      view.focused / view.added / view.props (or any other
 //                      named event) with a timeout.
@@ -133,11 +135,18 @@ const A11Y_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Bounded walk of one window's AT-SPI tree: enough for real dialog/form trees
 /// without letting a pathological tree turn one capture into an unbounded
-/// crawl. Truncation is reported as `truncated: true` on the element list's
-/// container when it happens.
+/// crawl. These are the defaults; `capture` can override them per call with
+/// `max_elements`, `depth` and `max_text`. Truncation is reported per window
+/// as `elements_truncated: true` alongside `elements_count`.
 const MAX_A11Y_ELEMENTS: usize = 256;
 const MAX_A11Y_DEPTH: usize = 16;
 const MAX_A11Y_TEXT: usize = 4096;
+
+/// Hard ceilings for the per-call capture bounds, so a caller cannot turn a
+/// capture into an unbounded tree crawl by asking for a huge bound.
+const MAX_A11Y_ELEMENTS_LIMIT: usize = 10_000;
+const MAX_A11Y_DEPTH_LIMIT: usize = 64;
+const MAX_A11Y_TEXT_LIMIT: usize = 65_536;
 
 const TOOL_NAME: &str = "viewport";
 const SERVER_NAME: &str = "viewport";
@@ -175,13 +184,18 @@ EditableText) and work on occluded windows; they report `path: ax` and set \
 proves the change. Seat injection reports `path: foreground` (window token) or \
 `path: pixel` (raw coordinates), with `verified: false` and `effect` derived \
 from focus only. A token from an earlier capture is refused as stale_token, so \
-re-capture (or use `capture_after: true` on the action and take tokens from the \
-returned after_capture) before the next token action. When no accessibility \
-bus or app is present, capture still returns window tokens with `elements: []` \
-and a structured `code`. Pass `since` to capture for a diff read; `wait_for` \
-waits on view.focused/added/props with a timeout; `run_steps` batches up to 64 \
-actions with one trailing diff observe. Input lands in the real session a \
-person is sitting at; keep them told what you are about to do.";
+re-capture (or use `capture_after` on the action and take tokens from the \
+returned after_capture) before the next token action. Capture returns compact \
+JSON by default (pass `pretty: true` for indented output) and accepts bounding \
+knobs `elements` (default true), `window`, `max_elements`, `max_text` and \
+`depth`; `capture_after` takes true/false or \"summary\" (metadata-only), \
+\"diff\" (changed windows) and \"full\". When no accessibility bus or app is \
+present, capture still returns window tokens with `elements: []` and a \
+structured `code`. Pass `since` to capture for a delta read (unchanged windows \
+are omitted and their cached elements reused); `wait_for` waits on \
+view.focused/added/props with a timeout; `run_steps` batches up to 64 actions \
+with one trailing diff observe. Input lands in the real session a person is \
+sitting at; keep them told what you are about to do.";
 
 /// A structured tool failure. `code` is the stable string callers switch on.
 #[derive(Debug)]
@@ -297,6 +311,9 @@ struct WindowInfo {
     minimized: bool,
     floating: bool,
     elements: Vec<ElementInfo>,
+    /// True when the bounded AT-SPI walk stopped at an element/depth/text
+    /// limit, so `elements` is a prefix rather than the whole tree.
+    elements_truncated: bool,
     /// Set when the window's element list is empty because the AX rung could
     /// not serve it (`a11y_unavailable`, `a11y_no_app`, ...). The window-rect
     /// token still works on the pixel/foreground rung.
@@ -333,11 +350,12 @@ impl WindowInfo {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             elements: Vec::new(),
+            elements_truncated: false,
             a11y_code: None,
         })
     }
 
-    fn to_json(&self, tag: u32, focused: u32) -> Value {
+    fn common_json(&self, tag: u32, focused: u32) -> Map<String, Value> {
         let mut object = Map::new();
         object.insert("token".into(), json!(format!("s{tag:08x}:{}", self.id)));
         object.insert("id".into(), json!(self.id));
@@ -356,15 +374,41 @@ impl WindowInfo {
         object.insert("minimized".into(), json!(self.minimized));
         object.insert("floating".into(), json!(self.floating));
         object.insert("focused".into(), json!(focused == self.id));
+        object
+    }
+
+    fn to_json(&self, tag: u32, focused: u32) -> Value {
+        let mut object = self.common_json(tag, focused);
         let elements: Vec<Value> = self
             .elements
             .iter()
             .map(|element| element.to_json(tag, self.id))
             .collect();
+        object.insert("elements_count".into(), json!(elements.len()));
+        if self.elements_truncated {
+            object.insert("elements_truncated".into(), json!(true));
+        }
         object.insert("elements".into(), Value::Array(elements));
         if let Some(code) = self.a11y_code {
             object.insert("elements_code".into(), json!(code));
         }
+        Value::Object(object)
+    }
+
+    /// A compact window card for `capture_after: "summary"`: metadata and the
+    /// fresh token, without the AT-SPI element list.
+    fn to_summary_json(&self, tag: u32, focused: u32) -> Value {
+        Value::Object(self.common_json(tag, focused))
+    }
+
+    /// A window card for a capture that asked for `elements: false`: the
+    /// element list is omitted from the response even when a cached one is
+    /// still held internally for a later delta.
+    fn to_omitted_elements_json(&self, tag: u32, focused: u32) -> Value {
+        let mut object = self.common_json(tag, focused);
+        object.insert("elements".into(), json!([]));
+        object.insert("elements_count".into(), json!(0));
+        object.insert("elements_omitted".into(), json!(true));
         Value::Object(object)
     }
 }
@@ -431,6 +475,7 @@ fn parse_element_token(token: &str) -> Option<(u32, u32, usize)> {
 #[derive(Debug, Clone)]
 struct Snapshot {
     tag: u32,
+    focused: u32,
     windows: BTreeMap<u32, WindowInfo>,
 }
 
@@ -579,6 +624,82 @@ impl Conn {
 
 fn event_type(event: &Value) -> Option<&str> {
     event.get("type").and_then(Value::as_str)
+}
+
+/// Per-call capture bounds for the AT-SPI walk (the defaults are the module
+/// `MAX_A11Y_*` constants).
+#[derive(Debug, Clone, Copy)]
+struct A11yBounds {
+    enabled: bool,
+    max_elements: usize,
+    max_depth: usize,
+    max_text: usize,
+}
+
+impl Default for A11yBounds {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_elements: MAX_A11Y_ELEMENTS,
+            max_depth: MAX_A11Y_DEPTH,
+            max_text: MAX_A11Y_TEXT,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum WindowFilter {
+    Id(u32),
+    Text(String),
+}
+
+impl WindowFilter {
+    fn matches(&self, window: &WindowInfo) -> bool {
+        match self {
+            Self::Id(id) => window.id == *id,
+            Self::Text(needle) => {
+                let app = window.app_id.to_lowercase();
+                let title = window.title.to_lowercase();
+                app == *needle || title == *needle || app.contains(needle) || title.contains(needle)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CaptureOptions {
+    bounds: A11yBounds,
+    window: Option<WindowFilter>,
+    summary: bool,
+}
+
+impl CaptureOptions {
+    fn summary() -> Self {
+        Self {
+            bounds: A11yBounds {
+                enabled: false,
+                ..A11yBounds::default()
+            },
+            window: None,
+            summary: true,
+        }
+    }
+}
+
+/// What `capture_after` asked for: off (absent/false), a lightweight summary,
+/// a delta diff (also what boolean `true` still means), or a full snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureAfter {
+    Off,
+    Summary,
+    Diff,
+    Full,
+}
+
+impl CaptureAfter {
+    fn is_on(self) -> bool {
+        self != Self::Off
+    }
 }
 
 struct Bridge {
@@ -862,6 +983,14 @@ impl Bridge {
     }
 
     fn capture_with_since(&mut self, since: Option<&Value>) -> Result<Value, ToolError> {
+        self.capture_with_options(since, &CaptureOptions::default())
+    }
+
+    fn capture_with_options(
+        &mut self,
+        since: Option<&Value>,
+        options: &CaptureOptions,
+    ) -> Result<Value, ToolError> {
         let (since_seq, since_label) = self.resolve_since(since)?;
         let mut message = Map::new();
         message.insert("type".into(), Value::String("view.query".into()));
@@ -873,7 +1002,6 @@ impl Bridge {
         let deadline = Instant::now() + self.timeout;
         let mut added: Vec<Value> = Vec::new();
         let mut removed: Vec<u32> = Vec::new();
-        let mut changed_ids: BTreeSet<u32> = BTreeSet::new();
         let (seq, focused, full);
         loop {
             let incoming = {
@@ -904,13 +1032,6 @@ impl Bridge {
                             self.push_backlog(event);
                         }
                         Some("view.added") => {
-                            if let Some(id) = event
-                                .get("id")
-                                .and_then(Value::as_u64)
-                                .and_then(|v| u32::try_from(v).ok())
-                            {
-                                changed_ids.insert(id);
-                            }
                             added.push(event);
                         }
                         Some("view.removed") => {
@@ -961,38 +1082,105 @@ impl Bridge {
         }
 
         let tag = self.fresh_tag(seq);
-        let mut windows = if full {
-            let mut map = BTreeMap::new();
-            for event in &added {
-                if let Some(window) = WindowInfo::from_view_added(event) {
-                    map.insert(window.id, window);
+        // In delta mode the bridge keeps the cached windows untouched except
+        // for the ones the compositor announced as added/changed: their cached
+        // `elements` (and `a11y_code`/truncation flag) are reused instead of
+        // re-walking AT-SPI, and only changed windows are serialized back.
+        let (mut windows, changed, walk_ids): (BTreeMap<u32, WindowInfo>, Vec<u32>, BTreeSet<u32>) =
+            if full {
+                let mut map = BTreeMap::new();
+                for event in &added {
+                    if let Some(window) = WindowInfo::from_view_added(event) {
+                        map.insert(window.id, window);
+                    }
                 }
-            }
-            map
-        } else {
-            let mut map = self
-                .current
-                .as_ref()
-                .map(|snapshot| snapshot.windows.clone())
-                .unwrap_or_default();
-            for id in &removed {
-                map.remove(id);
-            }
-            for event in &added {
-                if let Some(window) = WindowInfo::from_view_added(event) {
-                    map.insert(window.id, window);
+                let ids: BTreeSet<u32> = map.keys().copied().collect();
+                let changed = ids.iter().copied().collect::<Vec<u32>>();
+                (map, changed, ids)
+            } else {
+                let previous = self.current.as_ref();
+                let previous_focused = previous.map(|snapshot| snapshot.focused);
+                let mut map = previous
+                    .map(|snapshot| snapshot.windows.clone())
+                    .unwrap_or_default();
+                for id in &removed {
+                    map.remove(id);
                 }
-            }
-            map
-        };
+                let mut added_ids: BTreeSet<u32> = BTreeSet::new();
+                for event in &added {
+                    if let Some(window) = WindowInfo::from_view_added(event) {
+                        added_ids.insert(window.id);
+                        map.insert(window.id, window);
+                    }
+                }
+                let mut changed: BTreeSet<u32> = added_ids.clone();
+                // `focused` is part of a window's serialized card, so a window
+                // whose focus flag flipped is changed too; its elements are
+                // reused from cache rather than re-walked.
+                if let Some(previous_focused) = previous_focused {
+                    for id in map.keys().copied().collect::<Vec<u32>>() {
+                        if !changed.contains(&id) && (previous_focused == id) != (focused == id) {
+                            changed.insert(id);
+                        }
+                    }
+                }
+                let changed = changed.into_iter().collect::<Vec<u32>>();
+                (map, changed, added_ids)
+            };
 
-        let (a11y_summary, top_code) = attach_a11y_elements(&mut windows);
+        // Walk AT-SPI only for windows whose compositor metadata changed (all
+        // windows for a full snapshot), and only when the caller left elements
+        // enabled and the window filter matched. Focus-only changes and
+        // unchanged windows keep their cached elements.
+        let targets: BTreeSet<u32> = if options.summary || !options.bounds.enabled {
+            BTreeSet::new()
+        } else {
+            walk_ids
+                .into_iter()
+                .filter(|id| {
+                    windows.get(id).is_some_and(|window| {
+                        options
+                            .window
+                            .as_ref()
+                            .is_none_or(|filter| filter.matches(window))
+                    })
+                })
+                .collect()
+        };
+        let (a11y_summary, top_code) =
+            attach_a11y_elements(&mut windows, &targets, &options.bounds);
+
+        let emitted_ids: Vec<u32> = (if full {
+            windows.keys().copied().collect::<Vec<u32>>()
+        } else {
+            changed
+        })
+        .into_iter()
+        .filter(|id| {
+            windows.get(id).is_some_and(|window| {
+                options
+                    .window
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(window))
+            })
+        })
+        .collect();
 
         let snapshot_id = format!("s{tag:08x}");
-        let windows_json: Vec<Value> = windows
-            .values()
-            .map(|window| window.to_json(tag, focused))
+        let windows_json: Vec<Value> = emitted_ids
+            .iter()
+            .filter_map(|id| windows.get(id))
+            .map(|window| {
+                if options.summary {
+                    window.to_summary_json(tag, focused)
+                } else if options.bounds.enabled {
+                    window.to_json(tag, focused)
+                } else {
+                    window.to_omitted_elements_json(tag, focused)
+                }
+            })
             .collect();
+        let changed_out: Vec<u32> = emitted_ids;
         self.history.insert(tag, seq);
         self.history_order.push_back(tag);
         while self.history_order.len() > MAX_SNAPSHOT_HISTORY {
@@ -1001,7 +1189,11 @@ impl Bridge {
             }
         }
         self.focused_hint = Some(focused);
-        self.current = Some(Snapshot { tag, windows });
+        self.current = Some(Snapshot {
+            tag,
+            focused,
+            windows,
+        });
 
         let mut result = json!({
             "ok": true,
@@ -1013,16 +1205,27 @@ impl Bridge {
             "since": since_label,
             "focused": focused,
             "windows": windows_json,
-            "changed": changed_ids.into_iter().collect::<Vec<u32>>(),
+            "changed": changed_out,
             "removed": removed,
             "a11y": a11y_summary,
         });
+        if options.summary {
+            if let Some(object) = result.as_object_mut() {
+                object.insert("summary".into(), json!(true));
+            }
+        }
         if let Some(code) = top_code {
             if let Some(object) = result.as_object_mut() {
                 object.insert("code".into(), json!(code));
             }
         }
         Ok(result)
+    }
+
+    /// `capture` action: parse the per-call bounding knobs and run the query.
+    fn capture_action(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
+        let options = parse_capture_options(args)?;
+        self.capture_with_options(args.get("since"), &options)
     }
 
     fn resolve_token(&self, token: &str) -> Result<(u32, WindowInfo), ToolError> {
@@ -1208,23 +1411,38 @@ impl Bridge {
         }
     }
 
+    /// Run the capture an action's `capture_after` mode asked for: `summary`
+    /// (lightweight, no elements), `diff` (delta since the action's baseline;
+    /// what boolean `true` still means), or `full`.
+    fn run_after_capture(
+        &mut self,
+        mode: CaptureAfter,
+        base_id: Option<&str>,
+    ) -> Option<Result<Value, ToolError>> {
+        match mode {
+            CaptureAfter::Off => None,
+            CaptureAfter::Summary => {
+                let since = base_id.map(|id| Value::String(id.to_owned()));
+                Some(self.capture_with_options(since.as_ref(), &CaptureOptions::summary()))
+            }
+            CaptureAfter::Diff => {
+                let since = base_id.map(|id| Value::String(id.to_owned()));
+                Some(self.capture_with_options(since.as_ref(), &CaptureOptions::default()))
+            }
+            CaptureAfter::Full => Some(self.capture_with_options(None, &CaptureOptions::default())),
+        }
+    }
+
     /// Embed an after-capture diff for an AX action whose `effect` is already
     /// derived from its accessibility read-back (not from focus metadata).
     fn embed_after_capture(
         &mut self,
         result: &mut Map<String, Value>,
         base_id: Option<String>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
     ) {
-        if !capture_after {
+        let Some(outcome) = self.run_after_capture(capture_after, base_id.as_deref()) else {
             return;
-        }
-        let outcome = match &base_id {
-            Some(id) => {
-                let since = Value::String(id.clone());
-                self.capture_with_since(Some(&since))
-            }
-            None => self.capture_with_since(None),
         };
         match outcome {
             Ok(value) => {
@@ -1264,7 +1482,7 @@ impl Bridge {
     fn action_click_element(
         &mut self,
         resolved: ResolvedElement,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
     ) -> Result<Value, ToolError> {
         let view_id = resolved.view_id;
@@ -1304,7 +1522,7 @@ impl Bridge {
                 ),
             ));
         };
-        let before = a11y.elements_for_window(pid, &resolved.window.title)?;
+        let (before, _) = a11y.elements_for_window(pid, &resolved.window.title)?;
         let before_sig = ax_signature(&before);
         let fired: bool = dbus_call(
             &a11y.conn,
@@ -1336,7 +1554,7 @@ impl Bridge {
         let deadline = Instant::now() + A11Y_READBACK_TIMEOUT;
         let mut changed = false;
         loop {
-            if let Ok(after) = a11y.elements_for_window(pid, &resolved.window.title) {
+            if let Ok((after, _)) = a11y.elements_for_window(pid, &resolved.window.title) {
                 if ax_signature(&after) != before_sig {
                     changed = true;
                     break;
@@ -1371,7 +1589,7 @@ impl Bridge {
         &mut self,
         args: &Map<String, Value>,
         resolved: ResolvedElement,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
     ) -> Result<Value, ToolError> {
         let value_arg = args
@@ -1526,7 +1744,7 @@ impl Bridge {
         &mut self,
         args: &Map<String, Value>,
         resolved: ResolvedElement,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
     ) -> Result<Value, ToolError> {
         let text =
@@ -1649,24 +1867,19 @@ impl Bridge {
         target: Option<u32>,
         focused_before: Option<u32>,
         base_id: Option<String>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
     ) {
         let mut after: Option<Value> = None;
-        if capture_after {
-            let outcome = match &base_id {
-                Some(id) => {
-                    let since = Value::String(id.clone());
-                    self.capture_with_since(Some(&since))
-                }
-                None => self.capture_with_since(None),
-            };
-            match outcome {
-                Ok(value) => {
-                    after = Some(value.clone());
-                    result.insert("after_capture".into(), value);
-                }
-                Err(error) => {
-                    result.insert("after_capture".into(), error.json());
+        if capture_after.is_on() {
+            if let Some(outcome) = self.run_after_capture(capture_after, base_id.as_deref()) {
+                match outcome {
+                    Ok(value) => {
+                        after = Some(value.clone());
+                        result.insert("after_capture".into(), value);
+                    }
+                    Err(error) => {
+                        result.insert("after_capture".into(), error.json());
+                    }
                 }
             }
         }
@@ -1702,9 +1915,9 @@ impl Bridge {
             return self.wait_for(args);
         }
         let capture_after = if capture_after_allowed {
-            opt_bool(args, "capture_after")?.unwrap_or(false)
+            parse_capture_after(args)?
         } else {
-            false
+            CaptureAfter::Off
         };
         let base_id = self.current.as_ref().map(Snapshot::id);
         let focused_before = self.focused_hint;
@@ -1725,7 +1938,7 @@ impl Bridge {
     fn action_click(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
@@ -1801,7 +2014,7 @@ impl Bridge {
     fn action_scroll(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
     ) -> Result<Value, ToolError> {
         self.check_locked()?;
@@ -1857,7 +2070,7 @@ impl Bridge {
     fn action_type(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
@@ -1903,7 +2116,7 @@ impl Bridge {
     fn action_key(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
@@ -1953,7 +2166,7 @@ impl Bridge {
     fn action_set_value(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
         focused_before: Option<u32>,
     ) -> Result<Value, ToolError> {
@@ -2003,7 +2216,7 @@ impl Bridge {
     fn action_move(
         &mut self,
         args: &Map<String, Value>,
-        capture_after: bool,
+        capture_after: CaptureAfter,
         base_id: Option<String>,
     ) -> Result<Value, ToolError> {
         self.check_locked()?;
@@ -2539,20 +2752,44 @@ impl A11y {
         Ok((app.dest.clone(), app.root.clone()))
     }
 
-    fn elements_for_window(&self, pid: i64, title: &str) -> Result<Vec<ElementInfo>, ToolError> {
+    fn elements_for_window(
+        &self,
+        pid: i64,
+        title: &str,
+    ) -> Result<(Vec<ElementInfo>, bool), ToolError> {
+        self.elements_for_window_bounded(pid, title, &A11yBounds::default())
+    }
+
+    /// Walk one window's accessible tree under `bounds`. Returns the elements
+    /// in walk order plus whether the walk stopped at an element, depth or
+    /// text bound.
+    fn elements_for_window_bounded(
+        &self,
+        pid: i64,
+        title: &str,
+        bounds: &A11yBounds,
+    ) -> Result<(Vec<ElementInfo>, bool), ToolError> {
         let app = self.app_for_pid(pid)?;
         let (dest, root) = self.window_subtree(&app, title)?;
         let mut out = Vec::new();
         let mut visited = BTreeSet::new();
         let mut truncated = false;
-        self.walk_recursive(&dest, &root, 0, &mut visited, &mut out, &mut truncated)
-            .map_err(|error| {
-                ToolError::new(
-                    "a11y_unavailable",
-                    format!("AT-SPI tree walk failed: {}", zbus_complaint(error)),
-                )
-            })?;
-        Ok(out)
+        self.walk_recursive(
+            &dest,
+            &root,
+            0,
+            bounds,
+            &mut visited,
+            &mut out,
+            &mut truncated,
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "a11y_unavailable",
+                format!("AT-SPI tree walk failed: {}", zbus_complaint(error)),
+            )
+        })?;
+        Ok((out, truncated))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2561,15 +2798,16 @@ impl A11y {
         dest: &str,
         path: &str,
         depth: usize,
+        bounds: &A11yBounds,
         visited: &mut BTreeSet<(String, String)>,
         out: &mut Vec<ElementInfo>,
         truncated: &mut bool,
     ) -> zbus::Result<()> {
-        if out.len() >= MAX_A11Y_ELEMENTS {
+        if out.len() >= bounds.max_elements {
             *truncated = true;
             return Ok(());
         }
-        if depth > MAX_A11Y_DEPTH {
+        if depth > bounds.max_depth {
             *truncated = true;
             return Ok(());
         }
@@ -2634,7 +2872,10 @@ impl A11y {
                 get_all_properties(&self.conn, dest, path, IFACE_TEXT).unwrap_or_default();
             let count = prop_i32(&text_props, "CharacterCount").unwrap_or(0);
             if count > 0 {
-                let end = count.min(MAX_A11Y_TEXT as i32);
+                let end = count.min(bounds.max_text as i32);
+                if (end as usize) < count as usize {
+                    *truncated = true;
+                }
                 text = dbus_call::<_, String>(
                     &self.conn,
                     dest,
@@ -2671,7 +2912,7 @@ impl A11y {
             &(),
         ) {
             for (child_dest, child_path) in children {
-                if out.len() >= MAX_A11Y_ELEMENTS {
+                if out.len() >= bounds.max_elements {
                     *truncated = true;
                     break;
                 }
@@ -2684,6 +2925,7 @@ impl A11y {
                     &child_dest,
                     child_path.as_str(),
                     depth + 1,
+                    bounds,
                     visited,
                     out,
                     truncated,
@@ -2694,66 +2936,93 @@ impl A11y {
     }
 }
 
-/// Fill every window's `elements` from the real AT-SPI tree for its trusted
-/// pid, and report the degradation honestly when the a11y bus or app is absent.
-/// Returns `(summary, top_level_code)`: the summary is always the `a11y` object
-/// on capture; the code is set on capture when the AX rung could not serve any
+/// Fill the targeted windows' `elements` from the real AT-SPI tree for their
+/// trusted pid, reusing cached elements for every other window, and report the
+/// degradation honestly when the a11y bus or app is absent. Returns
+/// `(summary, top_level_code)`: the summary is always the `a11y` object on
+/// capture; the code is set on capture when the AX rung could not serve any
 /// window (so a caller that only checks `code` sees the degraded path).
-fn attach_a11y_elements(windows: &mut BTreeMap<u32, WindowInfo>) -> (Value, Option<&'static str>) {
+fn attach_a11y_elements(
+    windows: &mut BTreeMap<u32, WindowInfo>,
+    targets: &BTreeSet<u32>,
+    bounds: &A11yBounds,
+) -> (Value, Option<&'static str>) {
     let mut summary = Map::new();
+    if !bounds.enabled {
+        let served = windows.values().filter(|w| !w.elements.is_empty()).count();
+        summary.insert("enabled".into(), json!(false));
+        summary.insert("windows_served".into(), json!(served));
+        return (Value::Object(summary), None);
+    }
+    if targets.is_empty() {
+        let served = windows.values().filter(|w| !w.elements.is_empty()).count();
+        summary.insert("available".into(), json!(true));
+        summary.insert("windows_served".into(), json!(served));
+        let top = if served == 0 && !windows.is_empty() {
+            windows.values().find_map(|window| window.a11y_code)
+        } else {
+            None
+        };
+        return (Value::Object(summary), top);
+    }
     match A11y::connect() {
         Ok(a11y) => {
             summary.insert("available".into(), json!(true));
-            let mut served = 0usize;
-            let mut first_code: Option<&'static str> = None;
-            for window in windows.values_mut() {
+            for id in targets {
+                let Some(window) = windows.get_mut(id) else {
+                    continue;
+                };
                 window.elements.clear();
+                window.elements_truncated = false;
                 window.a11y_code = None;
                 let Some(pid) = window.pid else {
                     window.a11y_code = Some("a11y_no_pid");
-                    if first_code.is_none() {
-                        first_code = Some("a11y_no_pid");
-                    }
                     continue;
                 };
-                match a11y.elements_for_window(pid, &window.title) {
-                    Ok(elements) => {
-                        if elements.is_empty() {
+                match a11y.elements_for_window_bounded(pid, &window.title, bounds) {
+                    Ok((elements, truncated)) => {
+                        if elements.is_empty() && !truncated {
                             window.a11y_code = Some("a11y_empty");
-                            if first_code.is_none() {
-                                first_code = Some("a11y_empty");
-                            }
                         } else {
                             window.elements = elements;
-                            served += 1;
+                            window.elements_truncated = truncated;
                         }
                     }
                     Err(error) => {
-                        let code = error.code;
-                        window.a11y_code = Some(code);
-                        if first_code.is_none() {
-                            first_code = Some(code);
-                        }
+                        window.a11y_code = Some(error.code);
                     }
                 }
             }
+            let served = windows.values().filter(|w| !w.elements.is_empty()).count();
             summary.insert("windows_served".into(), json!(served));
             let top = if served == 0 && !windows.is_empty() {
-                first_code
+                windows.values().find_map(|window| window.a11y_code)
             } else {
                 None
             };
             (Value::Object(summary), top)
         }
         Err(error) => {
+            let code = error.code;
+            let message = error.message;
             summary.insert("available".into(), json!(false));
-            summary.insert("code".into(), json!(error.code));
-            summary.insert("message".into(), json!(error.message));
-            for window in windows.values_mut() {
-                window.elements.clear();
-                window.a11y_code = Some(error.code);
+            summary.insert("code".into(), json!(code));
+            summary.insert("message".into(), json!(message));
+            for id in targets {
+                if let Some(window) = windows.get_mut(id) {
+                    window.elements.clear();
+                    window.elements_truncated = false;
+                    window.a11y_code = Some(code);
+                }
             }
-            (Value::Object(summary), Some(error.code))
+            let served = windows.values().filter(|w| !w.elements.is_empty()).count();
+            summary.insert("windows_served".into(), json!(served));
+            let top = if served == 0 && !windows.is_empty() {
+                Some(code)
+            } else {
+                None
+            };
+            (Value::Object(summary), top)
         }
     }
 }
@@ -2937,6 +3206,94 @@ fn opt_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, ToolErro
                 .map_err(|_| invalid(format!("`{key}` is out of range")))
         }
         Some(_) => Err(invalid(format!("`{key}` must be an integer"))),
+    }
+}
+
+fn capture_bound(
+    args: &Map<String, Value>,
+    key: &str,
+    default: usize,
+    limit: usize,
+) -> Result<usize, ToolError> {
+    match opt_u64(args, key)? {
+        None => Ok(default),
+        Some(value) => {
+            if value > limit as u64 {
+                return Err(invalid(format!(
+                    "`{key}` must be between 0 and {limit}; got {value}"
+                )));
+            }
+            Ok(value as usize)
+        }
+    }
+}
+
+/// Parse `capture`'s bounding knobs: `elements` (default true), `window`
+/// filter (id, token, or app_id/title substring), `max_elements`, `max_text`
+/// and `depth`.
+fn parse_capture_options(args: &Map<String, Value>) -> Result<CaptureOptions, ToolError> {
+    let enabled = opt_bool(args, "elements")?.unwrap_or(true);
+    let bounds = A11yBounds {
+        enabled,
+        max_elements: capture_bound(
+            args,
+            "max_elements",
+            MAX_A11Y_ELEMENTS,
+            MAX_A11Y_ELEMENTS_LIMIT,
+        )?,
+        max_depth: capture_bound(args, "depth", MAX_A11Y_DEPTH, MAX_A11Y_DEPTH_LIMIT)?,
+        max_text: capture_bound(args, "max_text", MAX_A11Y_TEXT, MAX_A11Y_TEXT_LIMIT)?,
+    };
+    let window = match args.get("window") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let id = number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| invalid("`window` id must be a non-negative integer"))?;
+            Some(WindowFilter::Id(id))
+        }
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(invalid("`window` filter must not be empty"));
+            }
+            if let Some((_, id)) = parse_token(trimmed) {
+                Some(WindowFilter::Id(id))
+            } else if let Ok(id) = trimmed.parse::<u32>() {
+                Some(WindowFilter::Id(id))
+            } else {
+                Some(WindowFilter::Text(trimmed.to_ascii_lowercase()))
+            }
+        }
+        Some(_) => {
+            return Err(invalid(
+                "`window` must be a window id/token or an app_id/title string",
+            ))
+        }
+    };
+    Ok(CaptureOptions {
+        bounds,
+        window,
+        summary: false,
+    })
+}
+
+fn parse_capture_after(args: &Map<String, Value>) -> Result<CaptureAfter, ToolError> {
+    match args.get("capture_after") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(CaptureAfter::Off),
+        Some(Value::Bool(true)) => Ok(CaptureAfter::Diff),
+        Some(Value::String(text)) => match text.as_str() {
+            "summary" => Ok(CaptureAfter::Summary),
+            "diff" => Ok(CaptureAfter::Diff),
+            "full" => Ok(CaptureAfter::Full),
+            other => Err(invalid(format!(
+                "`capture_after` must be true/false or one of \"summary\", \"diff\", \"full\"; got `{other}`"
+            ))),
+        },
+        Some(_) => Err(invalid(
+            "`capture_after` must be a boolean or \"summary\", \"diff\" or \"full\"",
+        )),
     }
 }
 
@@ -3286,7 +3643,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
 fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); on click with a window token, `x`/`y` are window-local pixels from the window rect's top-left, and omitting both clicks the window centre; capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; capture accepts bounding knobs (elements, window, max_elements, max_text, depth) and pretty=true for indented JSON (compact JSON is the default); click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); on click with a window token, `x`/`y` are window-local pixels from the window rect's top-left, and omitting both clicks the window centre; capture_after=true embeds a diff capture in the same call, or pass \"summary\", \"diff\" or \"full\"; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -3310,7 +3667,31 @@ fn tool_schema() -> Value {
                 },
                 "since": {
                     "type": "string",
-                    "description": "For capture: a snapshot_id from an earlier capture, returning only windows added or changed and those removed (delta read). Unknown/expired ids are refused with stale_snapshot."
+                    "description": "For capture: a snapshot_id from an earlier capture, returning only windows added or changed (and removed ids) as a delta read; unchanged windows are omitted and their cached elements reused. Unknown/expired ids are refused with stale_snapshot."
+                },
+                "pretty": {
+                    "type": "boolean",
+                    "description": "Pretty-print the tool result JSON with indentation; default false (compact single-line JSON)."
+                },
+                "elements": {
+                    "type": "boolean",
+                    "description": "For capture: walk and include each window's AT-SPI elements (default true). false skips the accessibility walk and returns empty element lists."
+                },
+                "window": {
+                    "type": ["string", "integer"],
+                    "description": "For capture: bound the response and AT-SPI walk to windows matching this filter: a window id (integer or numeric/token string) or an app_id/title substring."
+                },
+                "max_elements": {
+                    "type": "integer",
+                    "description": "For capture: maximum AT-SPI elements per window (default 256, ceiling 10000). Truncation sets elements_truncated: true and elements_count."
+                },
+                "max_text": {
+                    "type": "integer",
+                    "description": "For capture: maximum characters read for an element's Text content (default 4096, ceiling 65536)."
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "For capture: maximum AT-SPI tree depth to walk (default 16, ceiling 64)."
                 },
                 "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token. With `token` on click, window-local x inside that window's placed rect (requires `y`; omit both to click the centre)." },
                 "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token. With `token` on click, window-local y inside that window's placed rect (requires `x`; omit both to click the centre)." },
@@ -3325,8 +3706,9 @@ fn tool_schema() -> Value {
                 "key": { "type": "string", "description": "Key or chord for key: Return, Escape, F5, a single character, or modifiers joined with + (ctrl+alt+t). With a token, focuses that window first." },
                 "value": { "type": ["string", "number"], "description": "For set_value: with `element` writes EditableText.SetTextContents (string) or Value.CurrentValue (number/numeric string) and verifies by AX read-back; with only `token` falls back to focusing the window, ctrl+a, and typing the value on the foreground seat rung (verified=false)." },
                 "capture_after": {
-                    "type": "boolean",
-                    "description": "For click/scroll/type/key/set_value/move: run a diff capture in the same call, under `after_capture`, and derive the effect verdict from it."
+                    "type": ["boolean", "string"],
+                    "enum": [true, false, "summary", "diff", "full"],
+                    "description": "For click/scroll/type/key/set_value/move: embed a post-action capture under `after_capture` and derive the effect verdict from it. true (or \"diff\") runs a compact delta; \"summary\" is a lightweight metadata-only delta with no elements; \"full\" runs a full capture."
                 },
                 "events": {
                     "type": "array",
@@ -3354,54 +3736,75 @@ fn tool_text_result(text: &str, is_error: bool) -> Value {
     Value::Object(content)
 }
 
-fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+/// Compact JSON is the default tool payload: the bridge emits large capture
+/// structures and pretty indentation multiplies their byte size. Callers that
+/// want indented JSON pass `pretty: true`.
+fn serialize_json(value: &Value, pretty: bool) -> String {
+    if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+    .unwrap_or_else(|_| value.to_string())
 }
 
-fn tool_error_result(error: &ToolError) -> Value {
-    tool_text_result(&pretty(&error.json()), true)
+fn tool_error_result(error: &ToolError, pretty_output: bool) -> Value {
+    tool_text_result(&serialize_json(&error.json(), pretty_output), true)
 }
 
-fn tool_result(error: &Result<Value, ToolError>) -> Value {
+fn tool_result(error: &Result<Value, ToolError>, pretty_output: bool) -> Value {
     match error {
         Ok(value) => {
             let is_error = value.get("ok").and_then(Value::as_bool) == Some(false);
-            tool_text_result(&pretty(value), is_error)
+            tool_text_result(&serialize_json(value, pretty_output), is_error)
         }
-        Err(error) => tool_error_result(error),
+        Err(error) => tool_error_result(error, pretty_output),
     }
 }
 
 fn call_tool(bridge: &mut Bridge, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     if name != TOOL_NAME {
-        return tool_error_result(&ToolError::new(
-            "unknown_tool",
-            format!("this server exposes one tool, `{TOOL_NAME}`, not `{name}`"),
-        ));
+        return tool_error_result(
+            &ToolError::new(
+                "unknown_tool",
+                format!("this server exposes one tool, `{TOOL_NAME}`, not `{name}`"),
+            ),
+            false,
+        );
     }
     let arguments = match params.get("arguments") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
-        Some(_) => return tool_error_result(&invalid("`arguments` must be an object")),
+        Some(_) => return tool_error_result(&invalid("`arguments` must be an object"), false),
+    };
+    let pretty_output = match arguments.get("pretty") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return tool_error_result(&invalid("`pretty` must be a boolean"), false),
     };
     let action = match arguments.get("action").and_then(Value::as_str) {
         Some(action) => action.to_owned(),
-        None => return tool_error_result(&invalid("`action` is required and must be a string")),
+        None => {
+            return tool_error_result(
+                &invalid("`action` is required and must be a string"),
+                pretty_output,
+            )
+        }
     };
     let outcome: Result<Value, ToolError> = match action.as_str() {
         "screenshot" => match take_screenshot() {
             Ok((meta, data)) => {
                 return json!({
                     "content": [
-                        { "type": "text", "text": pretty(&meta) },
+                        { "type": "text", "text": serialize_json(&meta, pretty_output) },
                         { "type": "image", "data": data, "mimeType": "image/png" },
                     ]
                 })
             }
             Err(error) => Err(error),
         },
-        "capture" => bridge.capture_with_since(arguments.get("since")),
+        "capture" => bridge.capture_action(&arguments),
         "wait_for" => bridge.wait_for(&arguments),
         "run_steps" => bridge.run_steps(&arguments),
         "click" | "scroll" | "type" | "key" | "set_value" | "move" => {
@@ -3415,7 +3818,7 @@ fn call_tool(bridge: &mut Bridge, params: &Value) -> Value {
             ),
         )),
     };
-    tool_result(&outcome)
+    tool_result(&outcome, pretty_output)
 }
 
 fn handle_message(bridge: &mut Bridge, message: Value) -> Option<Value> {
@@ -3729,5 +4132,142 @@ mod tests {
         // Unknown names are refused.
         assert!(chord_messages("ctrl+nope").is_err());
         assert!(chord_messages("hyper+a").is_err());
+    }
+
+    #[test]
+    fn compact_json_is_the_default_and_pretty_is_opt_in() {
+        let value = json!({"ok": true, "windows": [{"id": 1}]});
+        let compact = serialize_json(&value, false);
+        assert_eq!(compact, r#"{"ok":true,"windows":[{"id":1}]}"#);
+        assert!(!compact.contains('\n'));
+        let indented = serialize_json(&value, true);
+        assert!(indented.contains('\n'));
+        assert!(indented.contains("  \"ok\""));
+    }
+
+    #[test]
+    fn capture_options_parse_bounds_and_window_filter() {
+        let empty = Map::new();
+        let defaults = parse_capture_options(&empty).expect("defaults");
+        assert!(defaults.bounds.enabled);
+        assert_eq!(defaults.bounds.max_elements, MAX_A11Y_ELEMENTS);
+        assert_eq!(defaults.bounds.max_depth, MAX_A11Y_DEPTH);
+        assert_eq!(defaults.bounds.max_text, MAX_A11Y_TEXT);
+        assert!(defaults.window.is_none());
+
+        let args = json!({
+            "elements": false,
+            "window": "  Subject-A ",
+            "max_elements": 7,
+            "max_text": 11,
+            "depth": 2
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let options = parse_capture_options(&args).expect("bounded");
+        assert!(!options.bounds.enabled);
+        assert_eq!(options.bounds.max_elements, 7);
+        assert_eq!(options.bounds.max_text, 11);
+        assert_eq!(options.bounds.max_depth, 2);
+        assert!(matches!(
+            &options.window,
+            Some(WindowFilter::Text(text)) if text == "subject-a"
+        ));
+
+        let token = json!({"window": "s01a2b3c4:42"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!(matches!(
+            parse_capture_options(&token).expect("token").window,
+            Some(WindowFilter::Id(42))
+        ));
+        let id = json!({"window": 42}).as_object().cloned().unwrap();
+        assert!(matches!(
+            parse_capture_options(&id).expect("id").window,
+            Some(WindowFilter::Id(42))
+        ));
+
+        let too_many = json!({"max_elements": MAX_A11Y_ELEMENTS_LIMIT + 1})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            parse_capture_options(&too_many)
+                .expect_err("over ceiling")
+                .code,
+            "invalid_argument"
+        );
+        let negative = json!({"depth": -1}).as_object().cloned().unwrap();
+        assert_eq!(
+            parse_capture_options(&negative).expect_err("negative").code,
+            "invalid_argument"
+        );
+    }
+
+    #[test]
+    fn capture_after_accepts_modes_and_boolean_compat() {
+        let mode = |value: Value| {
+            let mut args = Map::new();
+            args.insert("capture_after".into(), value);
+            parse_capture_after(&args).expect("valid capture_after")
+        };
+        assert_eq!(parse_capture_after(&Map::new()).unwrap(), CaptureAfter::Off);
+        assert_eq!(mode(json!(true)), CaptureAfter::Diff);
+        assert_eq!(mode(json!(false)), CaptureAfter::Off);
+        assert_eq!(mode(json!("summary")), CaptureAfter::Summary);
+        assert_eq!(mode(json!("diff")), CaptureAfter::Diff);
+        assert_eq!(mode(json!("full")), CaptureAfter::Full);
+        let mut bad = Map::new();
+        bad.insert("capture_after".into(), json!("everything"));
+        assert_eq!(
+            parse_capture_after(&bad).expect_err("bad mode").code,
+            "invalid_argument"
+        );
+        let mut bad_type = Map::new();
+        bad_type.insert("capture_after".into(), json!(7));
+        assert_eq!(
+            parse_capture_after(&bad_type).expect_err("bad type").code,
+            "invalid_argument"
+        );
+    }
+
+    #[test]
+    fn window_json_reports_truncation_and_summary_omits_elements() {
+        let window = WindowInfo {
+            id: 7,
+            title: "Demo".into(),
+            app_id: "demo".into(),
+            output: "DP-1".into(),
+            tag: None,
+            rect: Some(Rect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            }),
+            pid: Some(99),
+            minimized: false,
+            floating: false,
+            elements: Vec::new(),
+            elements_truncated: true,
+            a11y_code: None,
+        };
+        let full = window.to_json(0x01a2_b3c4, 7);
+        assert_eq!(full["token"], "s01a2b3c4:7");
+        assert_eq!(full["focused"], true);
+        assert_eq!(full["elements_count"], 0);
+        assert_eq!(full["elements_truncated"], true);
+        assert_eq!(full["elements"], json!([]));
+
+        let summary = window.to_summary_json(0x01a2_b3c4, 0);
+        assert_eq!(summary["token"], "s01a2b3c4:7");
+        assert!(summary.get("elements").is_none());
+        assert!(summary.get("elements_truncated").is_none());
+
+        let omitted = window.to_omitted_elements_json(0x01a2_b3c4, 0);
+        assert_eq!(omitted["elements"], json!([]));
+        assert_eq!(omitted["elements_omitted"], true);
     }
 }
