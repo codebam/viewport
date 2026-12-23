@@ -44,21 +44,35 @@
 //                      `verified: false` (honest unverifiable input). Every
 //                      capture expires the previous snapshot's tokens: a token
 //                      from an earlier capture is refused as `stale_token`
-//                      rather than acted on silently. Verdicts are honest:
-//                      `confirmed` when an after-capture proves the target
-//                      window holds focus (or the focus change landed),
-//                      `unverifiable` for injected input with no after-capture,
-//                      and `suspected_noop` when an after-capture shows a
-//                      focus change that should have happened did not. Any
-//                      action can ask for `capture_after` (boolean, or
+//                      rather than acted on silently. Verdicts are honest and
+//                      split: a separate `focus` object reports the target,
+//                      before/after ids, and verdict (`changed`,
+//                      `already_focused`, `focus_lost`, `suspected_noop` or
+//                      `unverifiable`), and `effect` is `confirmed` only when
+//                      focus actually changed to the target — an already
+//                      focused target is `unverifiable`, not a false
+//                      confirmation. `suspected_noop` means the after-capture
+//                      shows the expected focus change did not happen. A
+//                      tokenless pixel click resolves the snapshot window under
+//                      (x, y) and focuses it before injecting, so subsequent
+//                      `type`/`key` reach the clicked window. Selectors are
+//                      validated per action rather than silently ignored, and
+//                      a missing element lookup preserves the window's a11y
+//                      degradation code when its list is empty for that reason.
+//                      Any action can ask for `capture_after` (boolean, or
 //                      `"summary"`/`"diff"`/`"full"`), which embeds a capture
 //                      in the same tool result; tool JSON is compact unless
 //                      `pretty: true` is passed.
 //   * wait_for       — waits on the connection's broadcast stream for
 //                      view.focused / view.added / view.props (or any other
-//                      named event) with a timeout.
-//   * run_steps      — up to 64 actions, stop at the first failure, with one
-//                      trailing diff observe in the same result.
+//                      named event) with a timeout; refuses timeout_ms above
+//                      its 60000 ms ceiling instead of clamping, prefers the
+//                      newest matching backlog event, and reports from_backlog.
+//   * run_steps      — up to 64 actions, pre-validated (shape, selectors,
+//                      unsupported actions, and step-level capture_after are
+//                      refused before any action executes), stop at the first
+//                      runtime failure, with one trailing diff observe in the
+//                      same result.
 //   * screenshot     — grim fallback (documented below): the transport spawns
 //                      grim once for the image and returns PNG bytes as MCP
 //                      image content. An in-process wlr-screencopy client would
@@ -115,6 +129,10 @@ const MAX_TYPE_CHARS: usize = 2000;
 
 /// Batched steps cap, from the task contract.
 const MAX_STEPS: usize = 64;
+
+/// `wait_for` timeout ceiling. Values above this are refused rather than
+/// silently clamped, so a caller cannot believe it waited longer than it did.
+const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 60_000;
 
 /// Bound on the recent-broadcast queue `wait_for` scans.
 const MAX_BACKLOG: usize = 256;
@@ -182,8 +200,15 @@ set_value/type. On a token click, omitting x/y clicks the window centre; supplyi
 EditableText) and work on occluded windows; they report `path: ax` and set \
 `verified: true` and `effect: confirmed` only after an accessibility read-back \
 proves the change. Seat injection reports `path: foreground` (window token) or \
-`path: pixel` (raw coordinates), with `verified: false` and `effect` derived \
-from focus only. A token from an earlier capture is refused as stale_token, so \
+`path: pixel` (raw coordinates), with `verified: false`; a separate `focus` \
+verdict reports whether focus actually changed, so an already-focused target \
+leaves `effect: unverifiable` instead of confirming a no-op. A tokenless pixel \
+click resolves and focuses the window under (x, y). Per-action selectors are \
+validated: conflicting or unsupported selectors (scroll token+x/y, move token, \
+element plus button/x/y, key/scroll/move element, string element plus token) \
+are refused as invalid_argument. Missing element indices preserve the a11y \
+degradation code (a11y_unavailable/a11y_no_app/a11y_no_pid) instead of \
+no_such_element. A token from an earlier capture is refused as stale_token, so \
 re-capture (or use `capture_after` on the action and take tokens from the \
 returned after_capture) before the next token action. Capture returns compact \
 JSON by default (pass `pretty: true` for indented output) and accepts bounding \
@@ -193,9 +218,12 @@ knobs `elements` (default true), `window`, `max_elements`, `max_text` and \
 present, capture still returns window tokens with `elements: []` and a \
 structured `code`. Pass `since` to capture for a delta read (unchanged windows \
 are omitted and their cached elements reused); `wait_for` waits on \
-view.focused/added/props with a timeout; `run_steps` batches up to 64 actions \
-with one trailing diff observe. Input lands in the real session a person is \
-sitting at; keep them told what you are about to do.";
+view.focused/added/props with a timeout (refusing timeout_ms above 60000 \
+instead of clamping, and preferring the newest backlog match); `run_steps` \
+batches up to 64 actions with one trailing diff observe, validates every step \
+before executing any, and rejects step-level `capture_after`. Input lands in \
+the real session a person is sitting at; keep them told what you are about to \
+do.";
 
 /// A structured tool failure. `code` is the stable string callers switch on.
 #[derive(Debug)]
@@ -1303,6 +1331,42 @@ impl Bridge {
         Ok((view_id, rect.x as f64 + x, rect.y as f64 + y))
     }
 
+    /// Resolve the window under layout `(x, y)` from the current snapshot.
+    ///
+    /// A synthetic `input.button` enters at the pointer grab rather than the
+    /// compositor's click-to-focus gate, so a tokenless pixel click uses this
+    /// to focus the window it lands on explicitly (`view.focus`) before the
+    /// seat injection. Snapshot cards carry no explicit z-order; prefer the
+    /// stacking band (floating above tiled), then the focused window, then the
+    /// highest id, and skip minimized windows.
+    fn view_at(&self, x: f64, y: f64) -> Option<u32> {
+        let snapshot = self.current.as_ref()?;
+        let mut best: Option<(bool, bool, u32)> = None;
+        for window in snapshot.windows.values() {
+            if window.minimized {
+                continue;
+            }
+            let Some(rect) = window.rect else {
+                continue;
+            };
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            let left = rect.x as f64;
+            let top = rect.y as f64;
+            let right = left + rect.width as f64;
+            let bottom = top + rect.height as f64;
+            if x < left || y < top || x >= right || y >= bottom {
+                continue;
+            }
+            let rank = (window.floating, snapshot.focused == window.id, window.id);
+            if best.is_none_or(|current| rank > current) {
+                best = Some(rank);
+            }
+        }
+        best.map(|(_, _, id)| id)
+    }
+
     /// Resolve an `element` argument (an element token string, or an integer
     /// index with a window token) against the current snapshot. An element from
     /// an older snapshot is refused as `stale_token`, same as a window token.
@@ -1316,6 +1380,12 @@ impl Bridge {
         };
         match selected {
             Value::String(token) => {
+                if opt_string(args, "token")?.is_some() {
+                    return Err(invalid(
+                        "`element` as an element token already names its window; omit `token` \
+                         (or pass `element` as an integer index with `token`)",
+                    ));
+                }
                 let (tag, view_id, index) = parse_element_token(token).ok_or_else(|| {
                     invalid(format!(
                         "`element` token `{token}` must look like sXXXXXXXX:ID:eN from the latest capture"
@@ -1346,15 +1416,11 @@ impl Bridge {
                         ),
                     )
                 })?;
-                let element = window.elements.get(index).cloned().ok_or_else(|| {
-                    ToolError::new(
-                        "no_such_element",
-                        format!(
-                            "element {index} is not in window {view_id}'s element list ({} elements); capture again",
-                            window.elements.len()
-                        ),
-                    )
-                })?;
+                let element = window
+                    .elements
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| element_missing_error(view_id, index, window))?;
                 Ok(Some(ResolvedElement {
                     view_id,
                     window: window.clone(),
@@ -1388,15 +1454,11 @@ impl Bridge {
                         }
                     }
                 };
-                let element = window.elements.get(index).cloned().ok_or_else(|| {
-                    ToolError::new(
-                        "no_such_element",
-                        format!(
-                            "element {index} is not in window {view_id}'s element list ({} elements); capture again",
-                            window.elements.len()
-                        ),
-                    )
-                })?;
+                let element = window
+                    .elements
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| element_missing_error(view_id, index, &window))?;
                 let token = format!("s{:08x}:{view_id}:e{index}", snapshot.tag);
                 Ok(Some(ResolvedElement {
                     view_id,
@@ -1883,22 +1945,10 @@ impl Bridge {
                 }
             }
         }
-        let effect = match (&after, target) {
-            (Some(after), Some(target)) => {
-                let after_focused = after
-                    .get("focused")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
-                if after_focused == Some(target) {
-                    "confirmed"
-                } else if focused_before != Some(target) {
-                    "suspected_noop"
-                } else {
-                    "unverifiable"
-                }
-            }
-            _ => "unverifiable",
-        };
+        let (focus, effect) = verdict_from_focus(target, focused_before, after.as_ref());
+        if let Some(focus) = focus {
+            result.insert("focus".into(), focus);
+        }
         result.insert("effect".into(), json!(effect));
     }
 
@@ -1914,6 +1964,7 @@ impl Bridge {
         if action == "wait_for" {
             return self.wait_for(args);
         }
+        validate_action_arguments(action, args)?;
         let capture_after = if capture_after_allowed {
             parse_capture_after(args)?
         } else {
@@ -1966,7 +2017,16 @@ impl Bridge {
                     )),
                 }
             }
-            None => (None, req_f64(args, "x")?, req_f64(args, "y")?),
+            None => {
+                let x = req_f64(args, "x")?;
+                let y = req_f64(args, "y")?;
+                // Synthetic `input.button` bypasses the compositor's
+                // click-to-focus gate, so resolve the snapshot window under
+                // the pixel and focus it before injecting the press; later
+                // `type`/`key` calls then reach the window the click hit.
+                let target = self.view_at(x, y);
+                (target, x, y)
+            }
         };
         if !x.is_finite() || !y.is_finite() {
             return Err(invalid("x and y must be finite layout coordinates"));
@@ -1974,10 +2034,11 @@ impl Bridge {
         let button = button_code(args)?;
         // The synthetic `input.button` path enters at the pointer grab, not
         // through the backend's `on_pointer_button_at` click-to-focus gate, so
-        // a token click focuses the window it names explicitly (`view.focus`)
-        // before the seat injection. Without that a token click would press a
-        // button in the window without ever giving it the keyboard, and the
-        // after-capture could only report suspected_noop.
+        // a click focuses its target explicitly (`view.focus`) before the seat
+        // injection: the token's window for a token click, or the snapshot
+        // window under (x, y) for a tokenless pixel click. Without that the
+        // click would press a button in the window without ever giving it the
+        // keyboard, and the after-capture could only report suspected_noop.
         let mut messages = Vec::new();
         if let Some(id) = target {
             messages.push(json!({"type": "view.focus", "id": id}));
@@ -2238,27 +2299,12 @@ impl Bridge {
     }
 
     fn wait_for(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
-        let events: Vec<String> = match args.get("events") {
-            None | Some(Value::Null) => vec!["view.focused".to_owned()],
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| {
-                    item.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| invalid("`events` must be an array of event type strings"))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => {
-                return Err(invalid(
-                    "`events` must be an array of event type strings, e.g. [\"view.focused\"]",
-                ))
-            }
-        };
-        if events.is_empty() {
-            return Err(invalid("`events` must name at least one event type"));
-        }
-        let id_filter = opt_u32(args, "id")?;
-        let timeout_ms = opt_u64(args, "timeout_ms")?.unwrap_or(2000).min(60_000);
+        validate_action_arguments("wait_for", args)?;
+        let WaitForSpec {
+            events,
+            id: id_filter,
+            timeout_ms,
+        } = parse_wait_for_args(args)?;
         let started = Instant::now();
         let matches = |event: &Value| -> bool {
             let type_matches =
@@ -2269,19 +2315,16 @@ impl Bridge {
             };
             type_matches && id_matches
         };
-        let mut found: Option<usize> = None;
-        for (index, event) in self.backlog.iter().enumerate() {
-            if matches(event) {
-                found = Some(index);
-                break;
-            }
-        }
-        if let Some(index) = found {
+        // Prefer the newest matching backlog event: a burst of focus changes
+        // queued while a capture waited should not hand back an older one and
+        // leave the newest buried for the next call.
+        if let Some(index) = self.backlog.iter().rposition(&matches) {
             if let Some(event) = self.backlog.remove(index) {
                 return Ok(json!({
                     "ok": true,
                     "action": "wait_for",
                     "matched": true,
+                    "from_backlog": true,
                     "event": event,
                     "waited_ms": started.elapsed().as_millis() as u64,
                 }));
@@ -2302,6 +2345,7 @@ impl Bridge {
                             "ok": true,
                             "action": "wait_for",
                             "matched": true,
+                            "from_backlog": false,
                             "event": event,
                             "waited_ms": started.elapsed().as_millis() as u64,
                         }));
@@ -2313,6 +2357,7 @@ impl Bridge {
                         "ok": true,
                         "action": "wait_for",
                         "matched": false,
+                        "from_backlog": false,
                         "timeout": true,
                         "events": events,
                         "waited_ms": started.elapsed().as_millis() as u64,
@@ -2347,17 +2392,11 @@ impl Bridge {
                 steps.len()
             )));
         }
-        self.check_locked()?;
-        let before_capture = if self.current.is_none() {
-            Some(self.capture_with_since(None)?)
-        } else {
-            None
-        };
-        let base_id = self.current.as_ref().map(Snapshot::id);
-
-        let mut results: Vec<Value> = Vec::new();
-        let mut success_count = 0usize;
-        let mut failed: Option<(usize, &'static str, String)> = None;
+        // Validate every step's shape before any action runs: a later malformed
+        // or conflicting step must not leave earlier steps half-executed with
+        // side effects already injected. Token existence/staleness stays a
+        // runtime step failure so the result can still report which step broke.
+        let mut prepared: Vec<(usize, &str, &Map<String, Value>)> = Vec::with_capacity(steps.len());
         for (index, step) in steps.iter().enumerate() {
             let object = step
                 .as_object()
@@ -2370,20 +2409,47 @@ impl Bridge {
                 action,
                 "click" | "scroll" | "type" | "key" | "set_value" | "move" | "wait_for"
             ) {
-                let message = format!(
-                    "step {index}: `{action}` cannot run inside run_steps \
-                     (use click, scroll, type, key, set_value, move or wait_for)"
-                );
-                results.push(json!({
-                    "index": index,
-                    "action": action,
-                    "ok": false,
-                    "code": "unsupported_action",
-                    "message": message,
-                }));
-                failed = Some((index, "unsupported_action", message));
-                break;
+                return Err(ToolError::new(
+                    "unsupported_action",
+                    format!(
+                        "step {index}: `{action}` cannot run inside run_steps \
+                         (use click, scroll, type, key, set_value, move or wait_for)"
+                    ),
+                ));
             }
+            match parse_capture_after(object) {
+                Ok(CaptureAfter::Off) => {}
+                Ok(_) => {
+                    return Err(invalid(format!(
+                        "step {index}: `capture_after` is not supported inside run_steps; \
+                         run_steps appends one trailing diff observe (run the action directly \
+                         for its own capture_after)"
+                    )));
+                }
+                Err(error) => {
+                    return Err(ToolError::new(
+                        error.code,
+                        format!("step {index}: {}", error.message),
+                    ));
+                }
+            }
+            validate_action_arguments(action, object).map_err(|error| {
+                ToolError::new(error.code, format!("step {index}: {}", error.message))
+            })?;
+            prepared.push((index, action, object));
+        }
+        self.check_locked()?;
+        let before_capture = if self.current.is_none() {
+            Some(self.capture_with_since(None)?)
+        } else {
+            None
+        };
+        let base_id = self.current.as_ref().map(Snapshot::id);
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut success_count = 0usize;
+        let mut failed: Option<(usize, &'static str, String)> = None;
+        for (index, action, object) in prepared {
             match self.perform_action(action, object, false) {
                 Ok(value) => {
                     let ok = value.get("ok").and_then(Value::as_bool) != Some(false);
@@ -3297,6 +3363,430 @@ fn parse_capture_after(args: &Map<String, Value>) -> Result<CaptureAfter, ToolEr
     }
 }
 
+struct WaitForSpec {
+    events: Vec<String>,
+    id: Option<u32>,
+    timeout_ms: u64,
+}
+
+fn parse_wait_for_args(args: &Map<String, Value>) -> Result<WaitForSpec, ToolError> {
+    let events: Vec<String> = match args.get("events") {
+        None | Some(Value::Null) => vec!["view.focused".to_owned()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("`events` must be an array of event type strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(invalid(
+                "`events` must be an array of event type strings, e.g. [\"view.focused\"]",
+            ))
+        }
+    };
+    if events.is_empty() {
+        return Err(invalid("`events` must name at least one event type"));
+    }
+    let id = opt_u32(args, "id")?;
+    let timeout_ms = match opt_u64(args, "timeout_ms")? {
+        None => 2000,
+        Some(ms) if ms > MAX_WAIT_FOR_TIMEOUT_MS => {
+            return Err(invalid(format!(
+                "`timeout_ms` {ms} exceeds the {MAX_WAIT_FOR_TIMEOUT_MS} ms maximum; it is refused rather than silently clamped"
+            )))
+        }
+        Some(ms) => ms,
+    };
+    Ok(WaitForSpec {
+        events,
+        id,
+        timeout_ms,
+    })
+}
+
+/// Missing-element lookup error: if the window's element list is empty because
+/// the accessibility bridge degraded, keep that structured code instead of
+/// hiding it behind `no_such_element`.
+fn element_missing_error(view_id: u32, index: usize, window: &WindowInfo) -> ToolError {
+    if window.elements.is_empty() {
+        if let Some(code) = window.a11y_code {
+            return ToolError::new(
+                code,
+                format!(
+                    "window {view_id}'s element list is empty because the accessibility bridge \
+                     degraded ({code}); use the window token for the pixel/foreground rung or \
+                     capture again"
+                ),
+            );
+        }
+    }
+    ToolError::new(
+        "no_such_element",
+        format!(
+            "element {index} is not in window {view_id}'s element list ({} elements); capture again",
+            window.elements.len()
+        ),
+    )
+}
+
+/// Derive an honest verdict from an after-capture. The focus verdict is kept
+/// separate from the action's `effect`: focus that merely stayed on the target
+/// was already there before the action, so it cannot confirm a no-op action.
+fn verdict_from_focus(
+    target: Option<u32>,
+    focused_before: Option<u32>,
+    after: Option<&Value>,
+) -> (Option<Value>, &'static str) {
+    let Some(target) = target else {
+        return (None, "unverifiable");
+    };
+    let after_focused = after
+        .and_then(|value| value.get("focused"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    let (verdict, effect) = match (after_focused, focused_before) {
+        (Some(after), Some(before)) if after == target && before == target => {
+            ("already_focused", "unverifiable")
+        }
+        (Some(after), Some(before)) if after == target && before != target => {
+            ("changed", "confirmed")
+        }
+        (Some(after), _) if after == target => ("unverifiable", "unverifiable"),
+        (Some(_), Some(before)) if before == target => ("focus_lost", "unverifiable"),
+        (Some(_), _) => ("suspected_noop", "suspected_noop"),
+        (None, _) => ("unverifiable", "unverifiable"),
+    };
+    let changed =
+        after_focused == Some(target) && focused_before.is_some_and(|before| before != target);
+    (
+        Some(json!({
+            "target": target,
+            "before": focused_before,
+            "after": after_focused,
+            "changed": changed,
+            "verdict": verdict,
+        })),
+        effect,
+    )
+}
+
+fn arg_present(args: &Map<String, Value>, key: &str) -> bool {
+    matches!(args.get(key), Some(value) if !value.is_null())
+}
+
+fn present_keys(args: &Map<String, Value>, keys: &[&'static str]) -> Vec<&'static str> {
+    keys.iter()
+        .copied()
+        .filter(|key| arg_present(args, key))
+        .collect()
+}
+
+fn quoted_keys(keys: &[&str]) -> String {
+    match keys {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [first, second] => format!("`{first}` and `{second}`"),
+        [rest @ .., last] => format!(
+            "{}, and `{last}`",
+            rest.iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn reject_selector_arg(
+    action: &str,
+    args: &Map<String, Value>,
+    key: &str,
+    reason: &str,
+) -> Result<(), ToolError> {
+    if arg_present(args, key) {
+        Err(invalid(format!(
+            "`{action}` does not accept `{key}`: {reason}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_token_literal(token: &str) -> Result<(), ToolError> {
+    if parse_token(token).is_none() {
+        return Err(invalid(format!(
+            "token `{token}` must look like sXXXXXXXX:ID (eight lowercase hex digits, a colon, \
+             and the window id) from the latest capture"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_element_literal(token: &str) -> Result<(), ToolError> {
+    if parse_element_token(token).is_none() {
+        return Err(invalid(format!(
+            "`element` token `{token}` must look like sXXXXXXXX:ID:eN from the latest capture"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an `element` selector and return whether the action is taking the
+/// AT-SPI element path. Element actions refuse pointer selectors (`button`,
+/// `x`, `y`) and a string element token refuses a redundant `token`; an integer
+/// index still accepts `token` because that names its window.
+fn validate_element_choice(
+    action: &str,
+    args: &Map<String, Value>,
+    allow_pointer_selectors: bool,
+) -> Result<bool, ToolError> {
+    let Some(value) = args.get("element") else {
+        return Ok(false);
+    };
+    if value.is_null() {
+        return Ok(false);
+    }
+    match value {
+        Value::String(token) => {
+            validate_element_literal(token)?;
+            if let Some(token_arg) = opt_string(args, "token")? {
+                return Err(invalid(format!(
+                    "`{action}` with a string `element` token already names its window; omit \
+                     `token` (got `{token_arg}`) — use the element token alone, or pass `element` \
+                     as an integer index with `token`"
+                )));
+            }
+        }
+        Value::Number(number) => {
+            if number
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .is_none()
+            {
+                return Err(invalid("`element` index must be a non-negative integer"));
+            }
+            if let Some(token) = opt_string(args, "token")? {
+                validate_token_literal(&token)?;
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "`element` must be an element token string or an integer index",
+            ))
+        }
+    }
+    if !allow_pointer_selectors {
+        let extra = present_keys(args, &["button", "x", "y"]);
+        if !extra.is_empty() {
+            return Err(invalid(format!(
+                "`{action}` with `element` does not accept {}; element actions use the AT-SPI \
+                 accessible, not pointer coordinates or buttons",
+                quoted_keys(&extra)
+            )));
+        }
+    }
+    Ok(true)
+}
+
+/// Static per-action argument validation: selector conflicts, required fields,
+/// and literal shapes are checked without touching the snapshot or the socket.
+/// `run_steps` calls this for every step before executing any of them.
+fn validate_action_arguments(action: &str, args: &Map<String, Value>) -> Result<(), ToolError> {
+    match action {
+        "click" => {
+            if validate_element_choice("click", args, false)? {
+                return Ok(());
+            }
+            let token = opt_string(args, "token")?;
+            if let Some(token) = token.as_deref() {
+                validate_token_literal(token)?;
+                match (opt_f64(args, "x")?, opt_f64(args, "y")?) {
+                    (Some(x), Some(y)) => {
+                        if !x.is_finite() || !y.is_finite() {
+                            return Err(invalid(format!(
+                                "window-local click coordinates ({x}, {y}) must be finite numbers"
+                            )));
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Err(invalid(
+                        "click with a token needs both x and y (window-local pixels), or neither",
+                    )),
+                }
+            } else {
+                let x = req_f64(args, "x")?;
+                let y = req_f64(args, "y")?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(invalid("x and y must be finite layout coordinates"));
+                }
+            }
+            let _ = button_code(args)?;
+        }
+        "scroll" => {
+            reject_selector_arg(
+                "scroll",
+                args,
+                "element",
+                "scroll acts by window token or layout x/y, not by an AT-SPI element",
+            )?;
+            reject_selector_arg("scroll", args, "button", "button is only for click")?;
+            let token = opt_string(args, "token")?;
+            let x = opt_f64(args, "x")?;
+            let y = opt_f64(args, "y")?;
+            if let Some(token) = token.as_deref() {
+                if x.is_some() || y.is_some() {
+                    let extra = present_keys(args, &["x", "y"]);
+                    return Err(invalid(format!(
+                        "`scroll` with `token` does not accept {}; pass a window token alone or \
+                         layout x/y without a token",
+                        quoted_keys(&extra)
+                    )));
+                }
+                validate_token_literal(token)?;
+            } else {
+                match (x, y) {
+                    (Some(x), Some(y)) => {
+                        if !x.is_finite() || !y.is_finite() {
+                            return Err(invalid("x and y must be finite layout coordinates"));
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Err(invalid("scroll needs both x and y, or neither")),
+                }
+            }
+            let dx = opt_i32(args, "dx")?.unwrap_or(0);
+            let dy = opt_i32(args, "dy")?.unwrap_or(0);
+            if dx == 0 && dy == 0 {
+                return Err(invalid("scroll needs dx or dy (wheel notches)"));
+            }
+        }
+        "type" => {
+            let has_element = validate_element_choice("type", args, false)?;
+            let text =
+                opt_string(args, "text")?.ok_or_else(|| invalid("`text` is required for type"))?;
+            if has_element {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                if normalized.chars().count() > MAX_TYPE_CHARS {
+                    return Err(invalid(format!(
+                        "`text` is longer than {MAX_TYPE_CHARS} characters"
+                    )));
+                }
+            } else {
+                reject_selector_arg(
+                    "type",
+                    args,
+                    "x",
+                    "type acts by window token or the current keyboard focus, not pixel coordinates",
+                )?;
+                reject_selector_arg(
+                    "type",
+                    args,
+                    "y",
+                    "type acts by window token or the current keyboard focus, not pixel coordinates",
+                )?;
+                reject_selector_arg("type", args, "button", "button is only for click")?;
+                if let Some(token) = opt_string(args, "token")? {
+                    validate_token_literal(&token)?;
+                }
+                let _ = type_messages(&text)?;
+            }
+        }
+        "key" => {
+            reject_selector_arg(
+                "key",
+                args,
+                "element",
+                "key acts by window token or the current keyboard focus, not an AT-SPI element",
+            )?;
+            reject_selector_arg(
+                "key",
+                args,
+                "x",
+                "key acts by window token or the current keyboard focus, not pixel coordinates",
+            )?;
+            reject_selector_arg(
+                "key",
+                args,
+                "y",
+                "key acts by window token or the current keyboard focus, not pixel coordinates",
+            )?;
+            reject_selector_arg("key", args, "button", "button is only for click")?;
+            let chord = opt_string(args, "key")?
+                .ok_or_else(|| invalid("`key` is required for key (e.g. Return, ctrl+shift+t)"))?;
+            let _ = chord_messages(&chord)?;
+            if let Some(token) = opt_string(args, "token")? {
+                validate_token_literal(&token)?;
+            }
+        }
+        "set_value" => {
+            let has_element = validate_element_choice("set_value", args, false)?;
+            reject_selector_arg(
+                "set_value",
+                args,
+                "x",
+                "set_value takes no pixel coordinates",
+            )?;
+            reject_selector_arg(
+                "set_value",
+                args,
+                "y",
+                "set_value takes no pixel coordinates",
+            )?;
+            reject_selector_arg("set_value", args, "button", "button is only for click")?;
+            if !has_element {
+                let token = opt_string(args, "token")?
+                    .ok_or_else(|| invalid("`token` or `element` is required for set_value"))?;
+                validate_token_literal(&token)?;
+            }
+            let value_arg = args
+                .get("value")
+                .ok_or_else(|| invalid("`value` is required for set_value"))?;
+            let _ = set_value_parts(value_arg)?;
+        }
+        "move" => {
+            reject_selector_arg(
+                "move",
+                args,
+                "token",
+                "move takes layout x/y only and does not target a window",
+            )?;
+            reject_selector_arg(
+                "move",
+                args,
+                "element",
+                "move is pointer motion only and does not act on an element",
+            )?;
+            reject_selector_arg("move", args, "button", "move is pointer motion only")?;
+            let x = req_f64(args, "x")?;
+            let y = req_f64(args, "y")?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(invalid("x and y must be finite layout coordinates"));
+            }
+        }
+        "wait_for" => {
+            reject_selector_arg(
+                "wait_for",
+                args,
+                "token",
+                "wait_for filters events by `id`, not by a window token",
+            )?;
+            reject_selector_arg(
+                "wait_for",
+                args,
+                "element",
+                "wait_for observes broadcasts and does not act on an element",
+            )?;
+            reject_selector_arg("wait_for", args, "x", "wait_for takes no coordinates")?;
+            reject_selector_arg("wait_for", args, "y", "wait_for takes no coordinates")?;
+            reject_selector_arg("wait_for", args, "button", "wait_for takes no button")?;
+            let _ = parse_wait_for_args(args)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn button_code(args: &Map<String, Value>) -> Result<u32, ToolError> {
     match args.get("button") {
         None | Some(Value::Null) => Ok(272),
@@ -3643,7 +4133,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
 fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; capture accepts bounding knobs (elements, window, max_elements, max_text, depth) and pretty=true for indented JSON (compact JSON is the default); click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); on click with a window token, `x`/`y` are window-local pixels from the window rect's top-left, and omitting both clicks the window centre; capture_after=true embeds a diff capture in the same call, or pass \"summary\", \"diff\" or \"full\"; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; capture accepts bounding knobs (elements, window, max_elements, max_text, depth) and pretty=true for indented JSON (compact JSON is the default); click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); on click with a window token, `x`/`y` are window-local pixels from the window rect's top-left, and omitting both clicks the window centre; a tokenless pixel click resolves and focuses the window under (x, y); per-action selectors are validated (conflicting or unsupported selectors are refused as invalid_argument instead of ignored); seat actions report a separate `focus` verdict so an already-focused target is unverifiable, not confirmed; capture_after=true embeds a diff capture in the same call, or pass \"summary\", \"diff\" or \"full\"; wait_for waits on view.focused/added/props with a timeout (refusing values above 60000 ms) and prefers the newest backlog match; run_steps validates every step before executing any and rejects step-level capture_after. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -3659,11 +4149,11 @@ fn tool_schema() -> Value {
                 },
                 "token": {
                     "type": "string",
-                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to. For click, optional `x`/`y` are pixels relative to this window's placed rect (top-left origin); omit both to click its centre."
+                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to. For click, optional `x`/`y` are pixels relative to this window's placed rect (top-left origin); omit both to click its centre. Scroll refuses token together with x/y; move and key reject a token or element where unsupported."
                 },
                 "element": {
                     "type": ["string", "integer"],
-                    "description": "For click/set_value/type: an AT-SPI element selector from the latest capture. Either an element token `sXXXXXXXX:ID:eN`, or an integer index N (with `token` naming the window, unless the snapshot has one window). Acts in the background via AT-SPI (path=ax) with read-back verification; stale tokens are refused with stale_token, unknown indices with no_such_element."
+                    "description": "For click/set_value/type: an AT-SPI element selector from the latest capture. Either an element token `sXXXXXXXX:ID:eN`, or an integer index N (with `token` naming the window, unless the snapshot has one window). Acts in the background via AT-SPI (path=ax) with read-back verification; stale tokens are refused with stale_token, unknown indices with no_such_element unless the window's element list is empty from an accessibility degradation, in which case that code (a11y_unavailable/a11y_no_app/a11y_no_pid) is preserved. A string element token refuses a redundant `token`, and element-path click/type/set_value refuse `button`/`x`/`y`."
                 },
                 "since": {
                     "type": "string",
@@ -3693,12 +4183,12 @@ fn tool_schema() -> Value {
                     "type": "integer",
                     "description": "For capture: maximum AT-SPI tree depth to walk (default 16, ceiling 64)."
                 },
-                "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token. With `token` on click, window-local x inside that window's placed rect (requires `y`; omit both to click the centre)." },
-                "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token. With `token` on click, window-local y inside that window's placed rect (requires `x`; omit both to click the centre)." },
+                "x": { "type": "number", "description": "Layout x in pixels for move/click/scroll without a token. With `token` on click, window-local x inside that window's placed rect (requires `y`; omit both to click the centre). A tokenless click focuses the window under (x, y) when the snapshot has one." },
+                "y": { "type": "number", "description": "Layout y in pixels for move/click/scroll without a token. With `token` on click, window-local y inside that window's placed rect (requires `x`; omit both to click the centre). A tokenless click focuses the window under (x, y) when the snapshot has one." },
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
-                    "description": "Mouse button for click; defaults to left."
+                    "description": "Mouse button for click only; defaults to left. Refused on element-path clicks and non-click actions."
                 },
                 "dx": { "type": "number", "description": "Wheel notches to the right (negative: left), for scroll." },
                 "dy": { "type": "number", "description": "Wheel notches up (negative: down), for scroll." },
@@ -3708,7 +4198,7 @@ fn tool_schema() -> Value {
                 "capture_after": {
                     "type": ["boolean", "string"],
                     "enum": [true, false, "summary", "diff", "full"],
-                    "description": "For click/scroll/type/key/set_value/move: embed a post-action capture under `after_capture` and derive the effect verdict from it. true (or \"diff\") runs a compact delta; \"summary\" is a lightweight metadata-only delta with no elements; \"full\" runs a full capture."
+                    "description": "For click/scroll/type/key/set_value/move: embed a post-action capture under `after_capture` and derive the verdict from it. true (or \"diff\") runs a compact delta; \"summary\" is a lightweight metadata-only delta with no elements; \"full\" runs a full capture. The result carries a separate `focus` verdict (changed/already_focused/focus_lost/suspected_noop/unverifiable); an already-focused target leaves `effect: unverifiable` rather than claiming confirmed."
                 },
                 "events": {
                     "type": "array",
@@ -3716,11 +4206,11 @@ fn tool_schema() -> Value {
                     "description": "For wait_for: event types to wait for (default [\"view.focused\"]), e.g. view.added, view.props."
                 },
                 "id": { "type": "integer", "description": "For wait_for: only match events carrying this window id." },
-                "timeout_ms": { "type": "integer", "description": "For wait_for: timeout in milliseconds (default 2000, max 60000)." },
+                "timeout_ms": { "type": "integer", "description": "For wait_for: timeout in milliseconds (default 2000, max 60000). Values above 60000 are refused with invalid_argument instead of silently clamped." },
                 "steps": {
                     "type": "array",
                     "items": { "type": "object" },
-                    "description": "For run_steps: 1..=64 step objects, each {action, ...args of that action}. Runs in order, stops at the first failure, and appends one trailing diff observe."
+                    "description": "For run_steps: 1..=64 step objects, each {action, ...args of that action}. Every step is validated before any runs; a malformed/unsupported/conflicting step or a step-level capture_after is refused with no earlier side effects. Runs in order, stops at the first runtime failure, and appends one trailing diff observe."
                 }
             }
         }
@@ -3986,10 +4476,15 @@ mod tests {
                 minimized: false,
                 floating: false,
                 elements: Vec::new(),
+                elements_truncated: false,
                 a11y_code: None,
             },
         );
-        bridge.current = Some(Snapshot { tag, windows });
+        bridge.current = Some(Snapshot {
+            tag,
+            focused: id,
+            windows,
+        });
 
         // Token-only clicks still land on the placed centre.
         let (view_id, cx, cy) = bridge.token_center(token).expect("centre");
@@ -4269,5 +4764,291 @@ mod tests {
         let omitted = window.to_omitted_elements_json(0x01a2_b3c4, 0);
         assert_eq!(omitted["elements"], json!([]));
         assert_eq!(omitted["elements_omitted"], true);
+    }
+
+    fn window_info(id: u32, rect: Rect, floating: bool, minimized: bool) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: format!("window-{id}"),
+            app_id: format!("app-{id}"),
+            output: "DP-1".into(),
+            tag: None,
+            rect: Some(rect),
+            pid: Some(100 + id as i64),
+            minimized,
+            floating,
+            elements: Vec::new(),
+            elements_truncated: false,
+            a11y_code: None,
+        }
+    }
+
+    #[test]
+    fn selector_validation_rejects_conflicts_and_keeps_click_token_offsets() {
+        let check = |action: &str, value: Value| {
+            let object = value.as_object().expect("object");
+            validate_action_arguments(action, object)
+        };
+
+        // Valid selector combinations, including the click token+x/y offset.
+        for (action, value) in [
+            ("click", json!({"token": "s01a2b3c4:3", "x": 10, "y": 20})),
+            ("click", json!({"token": "s01a2b3c4:3"})),
+            ("click", json!({"x": 10, "y": 20})),
+            ("click", json!({"element": "s01a2b3c4:3:e0"})),
+            ("click", json!({"element": 0, "token": "s01a2b3c4:3"})),
+            ("scroll", json!({"token": "s01a2b3c4:3", "dx": 1})),
+            ("scroll", json!({"x": 10, "y": 20, "dy": -1})),
+            ("type", json!({"element": "s01a2b3c4:3:e0", "text": "hi"})),
+            ("type", json!({"token": "s01a2b3c4:3", "text": "hi"})),
+            ("key", json!({"token": "s01a2b3c4:3", "key": "Return"})),
+            (
+                "set_value",
+                json!({"element": 0, "token": "s01a2b3c4:3", "value": "hi"}),
+            ),
+            ("move", json!({"x": 10, "y": 20})),
+            (
+                "wait_for",
+                json!({"events": ["view.focused"], "timeout_ms": 60000}),
+            ),
+        ] {
+            check(action, value).unwrap_or_else(|error| {
+                panic!("expected `{action}` to accept selector: {}", error.message)
+            });
+        }
+
+        // Conflicting/unsupported selectors are invalid_argument, never ignored.
+        for (action, value) in [
+            (
+                "scroll",
+                json!({"token": "s01a2b3c4:3", "x": 10, "y": 20, "dx": 1}),
+            ),
+            ("scroll", json!({"token": "s01a2b3c4:3", "x": 10, "dx": 1})),
+            ("move", json!({"token": "s01a2b3c4:3", "x": 10, "y": 20})),
+            (
+                "click",
+                json!({"element": "s01a2b3c4:3:e0", "token": "s01a2b3c4:3"}),
+            ),
+            ("key", json!({"element": "s01a2b3c4:3:e0", "key": "Return"})),
+            (
+                "scroll",
+                json!({"element": 0, "token": "s01a2b3c4:3", "dx": 1}),
+            ),
+            (
+                "move",
+                json!({"element": 0, "token": "s01a2b3c4:3", "x": 10, "y": 20}),
+            ),
+            (
+                "click",
+                json!({"element": 0, "token": "s01a2b3c4:3", "x": 10, "y": 20}),
+            ),
+            (
+                "click",
+                json!({"element": 0, "token": "s01a2b3c4:3", "button": "left"}),
+            ),
+            (
+                "type",
+                json!({"element": 0, "token": "s01a2b3c4:3", "text": "hi", "x": 1}),
+            ),
+            (
+                "set_value",
+                json!({"element": 0, "token": "s01a2b3c4:3", "value": "hi", "button": "left"}),
+            ),
+            (
+                "type",
+                json!({"token": "s01a2b3c4:3", "text": "hi", "y": 5}),
+            ),
+            (
+                "wait_for",
+                json!({"events": ["view.focused"], "timeout_ms": 60001}),
+            ),
+        ] {
+            let error = check(action, value).expect_err("selector must be rejected");
+            assert_eq!(
+                error.code, "invalid_argument",
+                "{action}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_click_view_at_prefers_topmost_containing_window() {
+        let token = "s0badc0de:1";
+        let (tag, _) = parse_token(token).expect("test token");
+        let mut windows = BTreeMap::new();
+        for (id, rect, floating, minimized) in [
+            (
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                false,
+                false,
+            ),
+            (
+                2,
+                Rect {
+                    x: 50,
+                    y: 50,
+                    width: 100,
+                    height: 100,
+                },
+                false,
+                false,
+            ),
+            (
+                3,
+                Rect {
+                    x: 60,
+                    y: 60,
+                    width: 20,
+                    height: 20,
+                },
+                true,
+                false,
+            ),
+            (
+                4,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 200,
+                },
+                true,
+                true,
+            ),
+        ] {
+            windows.insert(id, window_info(id, rect, floating, minimized));
+        }
+        let mut bridge = Bridge::new(None);
+        bridge.current = Some(Snapshot {
+            tag,
+            focused: 0,
+            windows,
+        });
+
+        // Overlap 1/2: higher id wins when neither is floating over the other.
+        assert_eq!(bridge.view_at(55.0, 55.0), Some(2));
+        // Floating window 3 beats tiled windows 1 and 2 inside its rect.
+        assert_eq!(bridge.view_at(70.0, 70.0), Some(3));
+        // Minimized floating window 4 is skipped.
+        assert_eq!(bridge.view_at(5.0, 5.0), Some(1));
+        // Within one band the focused window wins over a higher-id sibling.
+        if let Some(snapshot) = bridge.current.as_mut() {
+            snapshot.focused = 1;
+        }
+        assert_eq!(bridge.view_at(55.0, 55.0), Some(1));
+        // Outside every window resolves no target.
+        assert_eq!(bridge.view_at(500.0, 500.0), None);
+    }
+
+    #[test]
+    fn missing_elements_preserve_a11y_degradation_codes() {
+        let token = "s0badc0de:3";
+        let (tag, id) = parse_token(token).expect("test token");
+        for code in ["a11y_unavailable", "a11y_no_app", "a11y_no_pid"] {
+            let mut windows = BTreeMap::new();
+            let mut window = window_info(
+                id,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                false,
+                false,
+            );
+            window.elements.clear();
+            window.a11y_code = Some(code);
+            windows.insert(id, window);
+            let mut bridge = Bridge::new(None);
+            bridge.current = Some(Snapshot {
+                tag,
+                focused: id,
+                windows,
+            });
+
+            for args in [
+                json!({"element": 0, "token": token}),
+                json!({"element": format!("s{tag:08x}:{id}:e0")}),
+            ] {
+                let error = bridge
+                    .resolve_element(args.as_object().expect("object"))
+                    .expect_err("empty element list")
+                    .code;
+                assert_eq!(error, code);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_verdict_separates_already_focused_from_action_effect() {
+        let changed = verdict_from_focus(Some(2), Some(1), Some(&json!({"focused": 2})));
+        let focus = changed.0.expect("focus object");
+        assert_eq!(focus["verdict"], "changed");
+        assert_eq!(focus["changed"], true);
+        assert_eq!(focus["before"], 1);
+        assert_eq!(focus["after"], 2);
+        assert_eq!(changed.1, "confirmed");
+
+        let already = verdict_from_focus(Some(2), Some(2), Some(&json!({"focused": 2})));
+        let focus = already.0.expect("focus object");
+        assert_eq!(focus["verdict"], "already_focused");
+        assert_eq!(focus["changed"], false);
+        assert_eq!(
+            already.1, "unverifiable",
+            "an already-focused no-op must not confirm the action"
+        );
+
+        let noop = verdict_from_focus(Some(2), Some(1), Some(&json!({"focused": 1})));
+        assert_eq!(noop.0.expect("focus object")["verdict"], "suspected_noop");
+        assert_eq!(noop.1, "suspected_noop");
+
+        let lost = verdict_from_focus(Some(2), Some(2), Some(&json!({"focused": 1})));
+        assert_eq!(lost.0.expect("focus object")["verdict"], "focus_lost");
+        assert_eq!(lost.1, "unverifiable");
+
+        let unobserved = verdict_from_focus(Some(2), Some(1), None);
+        assert_eq!(
+            unobserved.0.expect("focus object")["verdict"],
+            "unverifiable"
+        );
+        assert_eq!(unobserved.1, "unverifiable");
+
+        let untargeted = verdict_from_focus(None, Some(1), Some(&json!({"focused": 1})));
+        assert!(untargeted.0.is_none());
+        assert_eq!(untargeted.1, "unverifiable");
+    }
+
+    #[test]
+    fn wait_for_prefers_newest_backlog_match_and_refuses_clamped_timeout() {
+        let mut bridge = Bridge::new(None);
+        bridge.push_backlog(json!({"type": "view.focused", "id": 1}));
+        bridge.push_backlog(json!({"type": "view.focused", "id": 2}));
+        let args = json!({"events": ["view.focused"], "timeout_ms": 25})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let newest = bridge.wait_for(&args).expect("newest backlog match");
+        assert_eq!(newest["matched"], true);
+        assert_eq!(newest["from_backlog"], true);
+        assert_eq!(newest["event"]["id"], 2);
+        let older = bridge.wait_for(&args).expect("older backlog match");
+        assert_eq!(older["from_backlog"], true);
+        assert_eq!(older["event"]["id"], 1);
+
+        let clamped = json!({"events": ["view.focused"], "timeout_ms": 60_001})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let error = bridge.wait_for(&clamped).expect_err("over ceiling");
+        assert_eq!(error.code, "invalid_argument");
+        assert!(error.message.contains("60000"), "{}", error.message);
     }
 }

@@ -824,7 +824,7 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         "left release: {:?}",
         target.buttons
     );
-    assert_eq!(target.pointer_surface, Some(surface_b));
+    assert_eq!(target.pointer_surface, Some(surface_b.clone()));
     let (px, py) = target.pointer_pos.expect("pointer enter position");
     assert!(
         (px - 150.0).abs() < 0.01 && (py - 100.0).abs() < 0.01,
@@ -864,7 +864,11 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     }));
     assert_eq!(typed["ok"], true, "{typed}");
     assert_eq!(typed["chars"], 1);
-    assert_eq!(typed["effect"], "confirmed", "{typed}");
+    assert_eq!(
+        typed["effect"], "unverifiable",
+        "typing into the already-focused window cannot confirm the action from focus alone: {typed}"
+    );
+    assert_eq!(typed["focus"]["verdict"], "already_focused", "{typed}");
     assert!(
         wait_until(
             &connection,
@@ -954,7 +958,14 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     }));
     assert_eq!(key_result["ok"], true, "{key_result}");
     assert_eq!(key_result["key"], "ctrl+shift+a");
-    assert_eq!(key_result["effect"], "confirmed", "{key_result}");
+    assert_eq!(
+        key_result["effect"], "unverifiable",
+        "an already-focused key action is not focus-confirmed: {key_result}"
+    );
+    assert_eq!(
+        key_result["focus"]["verdict"], "already_focused",
+        "{key_result}"
+    );
     let key_after = &key_result["after_capture"];
     assert_eq!(
         key_after["windows"]
@@ -982,7 +993,11 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         set["stub"].as_str().expect("stub note").contains("AT-SPI"),
         "{set}"
     );
-    assert_eq!(set["effect"], "confirmed", "{set}");
+    assert_eq!(
+        set["effect"], "unverifiable",
+        "set_value on the already-focused window is not focus-confirmed: {set}"
+    );
+    assert_eq!(set["focus"]["verdict"], "already_focused", "{set}");
     assert_eq!(set["after_capture"]["focused"], id_b, "{set}");
     assert_eq!(
         socket_fds(bridge.pid()),
@@ -1157,6 +1172,19 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
     assert_eq!(timed_out["ok"], true, "{timed_out}");
     assert_eq!(timed_out["matched"], false, "{timed_out}");
     assert_eq!(timed_out["timeout"], true, "{timed_out}");
+    let clamped = bridge.tool_err(json!({
+        "action": "wait_for",
+        "events": ["view.props"],
+        "timeout_ms": 60001
+    }));
+    assert_eq!(clamped["code"], "invalid_argument", "{clamped}");
+    assert!(
+        clamped["message"]
+            .as_str()
+            .expect("message")
+            .contains("60000"),
+        "{clamped}"
+    );
 
     // ---- run_steps: batch by token, stop at first failure, one trailing diff
     let batch_base = bridge.tool(json!({"action": "capture"}));
@@ -1249,6 +1277,195 @@ fn bridge_fuses_capture_token_actions_and_after_capture_on_one_socket() {
         .collect();
     let too_many_err = bridge.tool_err(json!({"action": "run_steps", "steps": too_many}));
     assert_eq!(too_many_err["code"], "invalid_argument", "{too_many_err}");
+
+    // ---- selector conflicts are refused instead of silently ignored
+    let selector_base = bridge.tool(json!({"action": "capture"}));
+    let selector_snapshot = selector_base["snapshot_id"]
+        .as_str()
+        .expect("selector snapshot");
+    let selector_token = selector_base["windows"]
+        .as_array()
+        .expect("selector windows")
+        .iter()
+        .find(|window| window["id"].as_u64() == Some(id_b))
+        .expect("subject-b in selector capture")["token"]
+        .as_str()
+        .expect("selector token")
+        .to_owned();
+    let selector_element = format!("{selector_snapshot}:{id_b}:e0");
+    for (label, args) in [
+        (
+            "scroll token+x/y",
+            json!({"action": "scroll", "token": selector_token.as_str(), "x": 1, "y": 2, "dx": 1}),
+        ),
+        (
+            "move token",
+            json!({"action": "move", "token": selector_token.as_str(), "x": 1, "y": 2}),
+        ),
+        (
+            "string element + token",
+            json!({"action": "click", "element": selector_element.as_str(), "token": selector_token.as_str()}),
+        ),
+        (
+            "key element",
+            json!({"action": "key", "key": "Return", "element": selector_element.as_str()}),
+        ),
+        (
+            "scroll element",
+            json!({"action": "scroll", "element": 0, "token": selector_token.as_str(), "dx": 1}),
+        ),
+        (
+            "move element",
+            json!({"action": "move", "x": 1, "y": 2, "element": 0, "token": selector_token.as_str()}),
+        ),
+        (
+            "element + button",
+            json!({"action": "click", "element": 0, "token": selector_token.as_str(), "button": "left"}),
+        ),
+        (
+            "element + x",
+            json!({"action": "type", "element": 0, "token": selector_token.as_str(), "text": "hi", "x": 1}),
+        ),
+    ] {
+        let error = bridge.tool_err(args);
+        assert_eq!(error["code"], "invalid_argument", "{label}: {error}");
+    }
+
+    // ---- run_steps pre-validates every step before executing any
+    let validation_base = bridge.tool(json!({"action": "capture"}));
+    let validation_focus = validation_base["focused"]
+        .as_u64()
+        .expect("validation focused");
+    let validation_windows = validation_base["windows"]
+        .as_array()
+        .expect("validation windows");
+    let other = validation_windows
+        .iter()
+        .find(|window| window["id"].as_u64() != Some(validation_focus))
+        .expect("window outside focus");
+    let other_token = other["token"].as_str().expect("other token").to_owned();
+    for (label, args, expected_code) in [
+        (
+            "malformed later step",
+            json!({
+                "action": "run_steps",
+                "steps": [
+                    {"action": "click", "token": other_token.as_str()},
+                    {"action": "type"}
+                ]
+            }),
+            "invalid_argument",
+        ),
+        (
+            "unsupported later step",
+            json!({
+                "action": "run_steps",
+                "steps": [
+                    {"action": "click", "token": other_token.as_str()},
+                    {"action": "screenshot"}
+                ]
+            }),
+            "unsupported_action",
+        ),
+        (
+            "selector conflict later step",
+            json!({
+                "action": "run_steps",
+                "steps": [
+                    {"action": "click", "token": other_token.as_str()},
+                    {"action": "move", "token": other_token.as_str(), "x": 1, "y": 1}
+                ]
+            }),
+            "invalid_argument",
+        ),
+        (
+            "step capture_after rejected",
+            json!({
+                "action": "run_steps",
+                "steps": [
+                    {"action": "click", "token": other_token.as_str(), "capture_after": true}
+                ]
+            }),
+            "invalid_argument",
+        ),
+    ] {
+        let error = bridge.tool_err(args);
+        assert_eq!(error["code"], expected_code, "{label}: {error}");
+    }
+    let validation_after = bridge.tool(json!({"action": "capture"}));
+    assert_eq!(
+        validation_after["focused"], validation_focus,
+        "a later invalid step must not let earlier steps execute: {validation_after}"
+    );
+
+    // ---- tokenless pixel click resolves and focuses the window under (x, y)
+    let pixel_base = bridge.tool(json!({"action": "capture"}));
+    let pixel_focus = pixel_base["focused"].as_u64().expect("pixel focus");
+    let pixel_window = pixel_base["windows"]
+        .as_array()
+        .expect("pixel windows")
+        .iter()
+        .find(|window| window["id"].as_u64() != Some(pixel_focus))
+        .expect("pixel target");
+    let pixel_id = pixel_window["id"].as_u64().expect("pixel target id");
+    let pixel_x = pixel_window["rect"]["x"].as_f64().expect("rect x") + 25.0;
+    let pixel_y = pixel_window["rect"]["y"].as_f64().expect("rect y") + 30.0;
+    let pixel_click = bridge.tool(json!({
+        "action": "click",
+        "x": pixel_x,
+        "y": pixel_y,
+        "capture_after": true
+    }));
+    assert_eq!(pixel_click["ok"], true, "{pixel_click}");
+    assert_eq!(pixel_click["path"], "pixel", "{pixel_click}");
+    assert_eq!(pixel_click["target_id"], pixel_id, "{pixel_click}");
+    assert_eq!(pixel_click["effect"], "confirmed", "{pixel_click}");
+    assert_eq!(pixel_click["focus"]["verdict"], "changed", "{pixel_click}");
+    assert_eq!(
+        pixel_click["after_capture"]["focused"], pixel_id,
+        "{pixel_click}"
+    );
+    let expected_surface = if pixel_id == id_a {
+        target
+            .windows
+            .iter()
+            .find(|window| window.app_id == "subject-a")
+            .expect("subject-a surface")
+            .surface
+            .id()
+    } else {
+        surface_b
+    };
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.keyboard_surface.as_ref() == Some(&expected_surface)
+                && target.pointer_surface.as_ref() == Some(&expected_surface)
+        ),
+        "pixel click did not focus and land on window {pixel_id}: keyboard={:?} pointer={:?}",
+        target.keyboard_surface,
+        target.pointer_surface
+    );
+    // Tokenless type now reaches the window the pixel click focused.
+    let keys_before = target.keys.len();
+    let focused_typed = bridge.tool(json!({"action": "type", "text": "q"}));
+    assert_eq!(focused_typed["ok"], true, "{focused_typed}");
+    assert!(
+        wait_until(
+            &connection,
+            &mut queue,
+            &mut target,
+            Duration::from_secs(5),
+            |target| target.keys.len() > keys_before
+                && target.keyboard_surface.as_ref() == Some(&expected_surface)
+        ),
+        "tokenless typing did not reach the pixel-clicked window: keys={:?} keyboard={:?}",
+        target.keys,
+        target.keyboard_surface
+    );
 
     // ---- locked session: structured refusal, reads still answered
     ipc.send(r#"{"type":"session.lock"}"#);
@@ -1397,13 +1614,13 @@ fn bridge_click_uses_window_local_offsets_or_layout_pixels() {
         "token-only click should land at the window centre (150, 100), got ({px}, {py})"
     );
 
-    // ---- tokenless x/y: raw layout pixels, unchanged.
+    // ---- tokenless x/y: raw layout pixels; focuses the view under the point.
     let pixel = bridge.tool(json!({ "action": "click", "x": 350, "y": 250 }));
     assert_eq!(pixel["ok"], true, "{pixel}");
-    assert_eq!(pixel["path"], "pixel");
+    assert_eq!(pixel["path"], "pixel", "{pixel}");
     assert_eq!(pixel["x"].as_f64(), Some(350.0), "{pixel}");
     assert_eq!(pixel["y"].as_f64(), Some(250.0), "{pixel}");
-    assert!(pixel.get("target_id").is_none(), "{pixel}");
+    assert_eq!(pixel["target_id"], id, "{pixel}");
     assert!(pixel.get("token").is_none(), "{pixel}");
     assert!(
         wait_until(

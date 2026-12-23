@@ -449,14 +449,14 @@ The server exposes one MCP tool, `viewport`, whose `action` is:
 | Action | Payload |
 | --- | --- |
 | `capture` | optional `since` (a previous `snapshot_id` or seq), `elements` (bool, default true; false skips the AT-SPI walk and returns `elements: []`, `elements_omitted: true`), `window` filter (window id, token, or app_id/title substring), `max_elements` (default 256, ceiling 10000), `max_text` (default 4096, ceiling 65536), `depth` (default 16, ceiling 64), and optional `pretty: true` (tool JSON is compact by default). Sends one `view.query` and returns `snapshot_id` (opaque `s` + eight hex digits), `seq`, `full`/`delta`, `focused`, windows as `{id, token, title, app_id, output, rect, pid, focused, minimized, floating, tag?, elements, elements_count, elements_truncated?, elements_code?}`, the `changed` ids and `removed` ids, and an `a11y` summary (`available`, `windows_served`, and `code`/`message` when the AX rung is degraded; `enabled: false` when `elements` was false). A trusted reader gets the `rect` and `pid` card 3 added. `elements` is the window's real AT-SPI tree indexed for the AX rung (see § AT-SPI element tokens); when the bounded walk stops at an element/depth/text limit the window carries `elements_truncated: true` and `elements_count` is the number of elements returned; on the degraded path `elements` is `[]` and capture carries a top-level `code`. `since` sends `view.query` with the mapped seq, so the reply is a delta (`full:false`) unless the compositor's 32-snapshot history has aged it out (then it falls back to a full snapshot honestly). A delta emits only changed windows (compositor `view.added` changes plus a flipped `focused` flag) and `removed` ids; unchanged windows are omitted and their cached `elements` reused instead of re-walking AT-SPI, and an aged-out/unknown id is refused with `stale_snapshot`. |
-| `click` | `element` (element token or index+`token`) for the background AX rung, or `token` (or `x`/`y`), optional `button` (`left`/`right`/`middle`, default left), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, calls AT-SPI `DoAction` on the accessible (the click/press/activate action) and verifies by re-reading the window tree; `path:"ax"`, `verified`/`effect` from that read-back. A window-token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release through the seat, the same messages `viewport msg` sends (`path:"foreground"`, `verified:false`). With a token alone it clicks the window's placed centre; with a token plus both `x` and `y`, those are window-local pixels from the placed rect's top-left and the click lands at `(rect.x + x, rect.y + y)` (out-of-bounds, non-finite or one-coordinate-only offsets are refused as `invalid_argument`, never silently centred). Raw layout `x`/`y` without a token is `path:"pixel"` and unchanged. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
-| `scroll` | `token` or `x`/`y`, `dx`/`dy` wheel notches (positive right/up), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Moves the pointer when a point is named, then sends `input.scroll`; `path:"pixel"`, `verified:false`. |
-| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `element` (AT-SPI `EditableText.InsertText` at the caret, verified by Text read-back, `path:"ax"`), optional `token` (focuses that window and types through `osk.key`, `path:"foreground"`, `verified:false`), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Seat typing goes through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
-| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse; `path:"foreground"` with a token, `path:"pixel"` without, `verified:false`. |
-| `set_value` | `value` plus either `element` or `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, writes AT-SPI `Value.CurrentValue` (numbers: sliders/scroll bars/spin buttons) or `EditableText.SetTextContents` (strings: inputs) and reports `path:"ax"`, `verified`/`effect` from the value/text read-back. With only `token`, the documented foreground fallback focuses the window, selects all with ctrl+a, types the value through `osk.key`, and says `stub` + `path:"foreground"` + `verified:false` in its result rather than pretending to be a widget setter. |
-| `move` | `x`, `y`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Pointer motion only. |
-| `wait_for` | `events[]` (default `["view.focused"]`; e.g. `view.added`, `view.props`), optional `id`, optional `timeout_ms` (default 2000, max 60000). Watches the same connection's broadcast stream (and the recent-event backlog collected while waiting for replies) and returns `{matched, event, waited_ms}` or `{matched:false, timeout:true}`. |
-| `run_steps` | `steps[]` of 1–64 `{action, ...}` objects (`click`, `scroll`, `type`, `key`, `set_value`, `move`, `wait_for`). Runs in order, stops at the first failure, and appends one trailing diff `observe` captured with `since` the baseline snapshot. A failed step gives `ok:false`, `failed_step`, the step's `code`, and still includes the observe. More than 64 steps is `invalid_argument`. |
+| `click` | `element` (element token or integer index + `token`) for the background AX rung, or `token` (or `x`/`y`) for seat injection, optional `button` (`left`/`right`/`middle`, default left), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, calls AT-SPI `DoAction` on the accessible (the click/press/activate action) and verifies by re-reading the window tree; `path:"ax"`, `verified`/`effect` from that read-back. Element-path clicks refuse `button`/`x`/`y`, and a string element token refuses a redundant `token`. A window-token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release through the seat, the same messages `viewport msg` sends (`path:"foreground"`, `verified:false`). With a token alone it clicks the window's placed centre; with a token plus both `x` and `y`, those are window-local pixels from the placed rect's top-left and the click lands at `(rect.x + x, rect.y + y)` (out-of-bounds, non-finite or one-coordinate-only offsets are refused as `invalid_argument`, never silently centred). Raw layout `x`/`y` without a token is `path:"pixel"` and resolves the snapshot window under `(x, y)` to send `view.focus` before the press, so later `type`/`key` reach the clicked window when the snapshot names one. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
+| `scroll` | `token` or `x`/`y` (not both: `token` with either coordinate is `invalid_argument`), `dx`/`dy` wheel notches (positive right/up), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Moves the pointer when a point is named, then sends `input.scroll`; `path:"pixel"`, `verified:false`. `element` and `button` are refused. |
+| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `element` (AT-SPI `EditableText.InsertText` at the caret, verified by Text read-back, `path:"ax"`), optional `token` (focuses that window and types through `osk.key`, `path:"foreground"`, `verified:false`), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). A string element token refuses a redundant `token`; element-path type refuses `button`/`x`/`y`, and token/foreground type refuses `x`/`y`/`button`. Seat typing goes through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
+| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). `element`/`x`/`y`/`button` are refused. Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse; `path:"foreground"` with a token, `path:"pixel"` without, `verified:false`. |
+| `set_value` | `value` plus either `element` or `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, writes AT-SPI `Value.CurrentValue` (numbers: sliders/scroll bars/spin buttons) or `EditableText.SetTextContents` (strings: inputs) and reports `path:"ax"`, `verified`/`effect` from the value/text read-back; a string element token refuses a redundant `token`, and `x`/`y`/`button` are refused. With only `token`, the documented foreground fallback focuses the window, selects all with ctrl+a, types the value through `osk.key`, and says `stub` + `path:"foreground"` + `verified:false` in its result rather than pretending to be a widget setter. |
+| `move` | `x`, `y`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Pointer motion only; `token`, `element` and `button` are refused. |
+| `wait_for` | `events[]` (default `["view.focused"]`; e.g. `view.added`, `view.props`), optional `id`, optional `timeout_ms` (default 2000, max 60000; larger values are refused with `invalid_argument` instead of silently clamped). Watches the same connection's broadcast stream (and the recent-event backlog collected while waiting for replies) and returns `{matched, from_backlog, event, waited_ms}` or `{matched:false, from_backlog:false, timeout:true}`; when several backlog events match, the newest is returned. |
+| `run_steps` | `steps[]` of 1–64 `{action, ...}` objects (`click`, `scroll`, `type`, `key`, `set_value`, `move`, `wait_for`). Every step's shape, action, selectors and required fields are validated before any action executes, so a malformed/unsupported/conflicting later step has no earlier side effects; step-level `capture_after` is refused (`invalid_argument`) because run_steps appends one trailing diff `observe` captured with `since` the baseline snapshot. Runs in order, stops at the first runtime failure, and includes the observe. A failed step gives `ok:false`, `failed_step`, the step's `code`, and still includes the observe. More than 64 steps is `invalid_argument`. |
 | `screenshot` | Image content (base64 PNG) plus metadata. **Documented fallback: grim**, spawned once per image (`grim -t png -`, path from `$VIEWPORT_MCP_GRIM` then `$MCP_VIEWPORT_GRIM` then `grim`). The bridge recovers `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` from the compositor's runtime socket names when a service-launched harness has none, as the Node transport did. An in-process wlr-screencopy client would need `wayland-protocols-wlr` as a runtime dependency (today a dev-dependency only), so it is not used here; screenshots alone spawn, capture/actions stay on the persistent socket. |
 
 Tokens (`^s[0-9a-f]{8}:[0-9]+$`, and element tokens
@@ -465,10 +465,13 @@ every new capture — including the `after_capture` a tool call embeds — issue
 fresh `snapshot_id` and expires the previous snapshot's tokens. Acting with an
 expired token is refused with `stale_token`; a token whose window is gone is
 `no_such_view`; a token whose window has no placed rect is `no_rect`; an
-element index outside the captured list is `no_such_element`; a malformed token
-or invalid click offset (non-finite, out of the token window's rect, or only one
-of `x`/`y` with a token) is `invalid_argument`. The action is never sent for a
-refused token.
+element index outside the captured list is `no_such_element`, unless the
+window's element list is empty because the accessibility bridge degraded, in
+which case the window's degradation code (`a11y_unavailable`, `a11y_no_app` or
+`a11y_no_pid`, etc.) is preserved; a malformed token or invalid click offset
+(non-finite, out of the token window's rect, or only one of `x`/`y` with a
+token) is `invalid_argument`, as are conflicting/unsupported per-action
+selectors. The action is never sent for a refused argument or token.
 
 ### AT-SPI element tokens
 
@@ -515,8 +518,8 @@ The AX rung is background and honest:
   background, `verified` only from AX read-back), `path: "foreground"` (window
   token focused the window and injected seat input, `verified: false`), or
   `path: "pixel"` (raw seat injection at coordinates, `verified: false`).
-  `effect` on the seat rungs remains the focus-metadata verdict described
-  below.
+  `effect` on the seat rungs remains derived from focus metadata, with a
+  separate `focus` verdict described below.
 
 Fallback ladder (structured, never a hang):
 
@@ -534,7 +537,9 @@ Fallback ladder (structured, never a hang):
   with `a11y_no_action`, `a11y_not_editable`, or `a11y_not_settable` and names
   the fallback rung; a D-Bus refusal is `a11y_action_refused`. Calling with an
   element token from an earlier snapshot is `stale_token`; an index outside the
-  captured list is `no_such_element`.
+  captured list is `no_such_element`, but when the list is empty because the
+  AX rung degraded the window's `elements_code` (`a11y_unavailable`,
+  `a11y_no_app`, `a11y_no_pid`, ...) is returned instead.
 
 Headless verification environment (nixos-server has no live desktop; the test
 `crates/viewport/tests/mcp_atspi.rs` starts all of this itself):
@@ -568,12 +573,15 @@ Every input action can ask for `capture_after`. Boolean `true` (and the explicit
 started from and puts it under `after_capture`. `"summary"` is a lightweight
 metadata-only delta (`summary: true`, window cards without `elements`),
 `"full"` embeds a full capture, and `false`/absent skips the after-capture. The
-`effect` verdict is derived from that capture and is deliberately narrow:
-`confirmed` when the after-capture shows the target window holding focus (or
-that the focus change landed), `unverifiable` for injected input without an
-after-capture (or actions window metadata cannot confirm, such as a wheel
-turn), and `suspected_noop` when an after-capture shows the expected focus
-change did not happen.
+`focus` object and `effect` verdict are derived from that capture and kept
+separate: `focus` reports `{target, before, after, changed, verdict}` where
+`verdict` is `changed`, `already_focused`, `focus_lost`, `suspected_noop` or
+`unverifiable`; `effect` is `confirmed` only when focus actually changed to
+the target. An already-focused target leaves `effect: "unverifiable"` rather
+than falsely confirming a no-op, a missing after-capture leaves it
+`unverifiable` (and actions window metadata cannot confirm, such as a wheel
+turn, stay `unverifiable`), and `suspected_noop` means the after-capture shows
+the expected focus change did not happen.
 
 **Locked sessions** are refused as a structured `session_locked` code, not a
 hang or a silent no-op. The compositor's locked gate drops `input.*` and focus
