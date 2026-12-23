@@ -37,14 +37,33 @@ use std::time::{Duration, Instant};
 /// up — the wait ends on the message, not on the clock.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// `sockaddr_un.sun_path` is 108 bytes including its terminating NUL.
+const SUN_PATH_LEN: usize = 107;
+
+/// Room the compositor's private staging directory takes beside the final
+/// control socket name.
+///
+/// `ipc.rs` binds the listener inside a fresh `.viewport-<pid>-<nanos hex>`
+/// sibling and renames it onto the well-known name, so the *staged* path —
+/// longer than the advertised one — is what has to fit `sun_path`. A pid is at
+/// most 7 digits (2^22) and `subsec_nanos` at most 8 hex digits.
+const STAGING_DIR_RESERVE: usize = ".viewport-".len() + 7 + 1 + 8;
+
+/// Room for the longest socket file name anything puts in the runtime
+/// directory beside the control socket: Smithay's `wayland-123.lock` is 16
+/// bytes, the harness's own fallback stem `c123-123.sock` is 13.
+const MAX_SOCKET_NAME_LEN: usize = 16;
+
 /// How long a harness-owned runtime directory may be.
 ///
-/// `sockaddr_un.sun_path` is 108 bytes including its terminating NUL, and
-/// Smithay puts the Wayland socket and its `.lock` beside our control socket
-/// in this directory. Leaving room for a display name (`wayland-12.lock`)
-/// keeps the socket paths valid even when `TMPDIR` itself is short but not
-/// tiny, and a `TMPDIR` longer than that falls back to `/tmp`.
-const MAX_RUNTIME_DIR_LEN: usize = 72;
+/// The compositor stages each socket in a private sibling directory before
+/// renaming it, so the runtime directory, that staging directory and a socket
+/// file name all have to fit `sun_path` together. Budgeting only for the final
+/// name leaves a runtime directory that names its control socket fine and then
+/// refuses to start — and the harness waits ten seconds for a socket that will
+/// never appear. Smithay's Wayland socket and its `.lock` sit beside the control
+/// socket in this directory, which the name budget above also covers.
+const MAX_RUNTIME_DIR_LEN: usize = SUN_PATH_LEN - 1 - STAGING_DIR_RESERVE - 1 - MAX_SOCKET_NAME_LEN;
 
 /// A shared, private runtime directory for this test process.
 ///
@@ -469,10 +488,29 @@ impl Builder {
         };
         let seq = NEXT_COMPOSITOR.fetch_add(1, Ordering::Relaxed);
         let label = format!("{prefix}-{tag}");
-        let stem = if runtime.as_os_str().as_bytes().len() + 1 + label.len() + 16 <= 107 {
+        // The compositor binds the listener inside a private staging directory
+        // beside its final name and renames it onto `runtime/<stem>-<seq>.sock`,
+        // so the staged path — not the advertised one — is what must fit
+        // `sun_path`. A long tag (colour management's `viewport-color-
+        // management-color-management-1`) fits the final path and still leaves
+        // the staged path over the limit, which makes the compositor refuse to
+        // start before the socket exists.
+        let runtime_len = runtime.as_os_str().as_bytes().len();
+        let fits = |stem: &str| {
+            runtime_len + 1 + STAGING_DIR_RESERVE + 1 + format!("{stem}-{seq}.sock").len()
+                <= SUN_PATH_LEN
+        };
+        let stem = if fits(&label) {
             label
         } else {
-            format!("c{seq}")
+            let short = format!("c{seq}");
+            assert!(
+                fits(&short),
+                "runtime directory {} ({runtime_len} bytes) leaves no room for a control \
+                 socket inside sun_path's {SUN_PATH_LEN} bytes",
+                runtime.display(),
+            );
+            short
         };
         let socket = runtime.join(format!("{stem}-{seq}.sock"));
         let _ = std::fs::remove_file(&socket);
