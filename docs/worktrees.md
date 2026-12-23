@@ -3,24 +3,32 @@
 A git worktree is a second working tree for the same repository:
 `git worktree add .worktrees/<task> <commit>` checks out a branch beside the
 main checkout, and parallel workers each get one. They share the object store
-and nothing else — except the build directory, which they share on purpose.
+and nothing else — each checkout has its own build directory.
 
 ## The rule
 
-Every checkout — the main one and every worktree — builds into the one
-`target/` named by `CARGO_TARGET_DIR` in the environment, which on the build
-server is the main checkout's `target/`. Do not unset it, do
-not pass `--target-dir`, and do not create `<worktree>/target`: a per-checkout
-directory is a second copy of every dependency in the workspace, multiple
-gigabytes each, and filling the disk is how building stops being possible at
-all. `AGENTS.md` carries the same rule for agents.
+Every checkout — the main one and every worktree — builds into its own
+`target/`, cargo's default. `.gitignore` already covers `/target`, so a
+worktree's build directory stays out of the commit. Never share
+`CARGO_TARGET_DIR` between the main checkout and a worktree, or between two
+worktrees: a shared target is not a cache, it is a collision waiting for a
+freshness check (see [Why sharing is a risk](#why-sharing-is-a-risk)).
 
-Cargo takes a lock on the build directory, so two checkouts building at once is
-serialised rather than corrupted. On "Blocking waiting for file lock on build
-directory", wait and retry the same command; do not give one checkout a private
-directory to get around the wait.
+Cargo takes a lock on its build directory. On "Blocking waiting for file lock
+on build directory", another cargo process is using this same checkout's
+`target/`; wait and retry the same command rather than pointing at another
+checkout's directory to get around the wait. `AGENTS.md` carries the same rule
+for agents.
 
-## Why sharing is a risk, and what makes it acceptable
+On the Hermes hosts this is the configuration: the gateway exports no
+`CARGO_TARGET_DIR`, `RUSTC_WRAPPER` is `viewport-sccache-rustc` (which exports
+`SCCACHE_BASEDIRS="$root:${CARGO_HOME:-$HOME/.cargo}:$HOME"` per invocation so
+sccache reuses cross-worktree compiles), and `CARGO_INCREMENTAL=0` keeps worker
+compiles cacheable and avoids multi-GB incremental dirs. `hermes-sweep-targets`
+runs daily and `disk-guard.py` (which skips worktrees with live `cargo`/`rustc`
+processes) reclaims stale worktree targets.
+
+## Why sharing is a risk
 
 Cargo gives a workspace member an artifact name that is stable across
 checkouts, deliberately: a package's path is hashed relative to the workspace
@@ -35,17 +43,24 @@ With one shared directory there is a single file, and cargo decides whether to
 reuse it by mtime: if the artifact is newer than every source file, the unit is
 fresh. A sibling checkout's build is newer than this checkout's sources, so
 this checkout's next run is "fresh" and executes the sibling's binary. The exit
-status is 0 and the test count is whatever the other branch has. That is the
-cost of the shared directory, and it is paid deliberately: the merge train
-re-gates the merged tree in the main checkout, so a stale binary that one run
-reported green is caught before it lands (see [The backstop](#the-backstop)).
-Cargo's own file lock keeps concurrent builds correct; it is freshness across
-checkouts, not corruption, that the measurement below is about.
+status is 0 and the test count is whatever the other branch has. Cargo's own
+file lock keeps concurrent builds correct; it is freshness across checkouts,
+not corruption, that the measurement below is about.
+
+That is not only a test-count curiosity. On 2026-12-23 `.worktrees/t_47fba980`
+built an uncommitted `viewport-ipc` `Request::SessionLockQuery` variant into
+the shared target's `libviewport_ipc-9f3fc345aae9d1e1`; the main checkout then
+linked it against its clean `apply.rs` and failed with `E0004 non-exhaustive
+patterns: viewport_ipc::Request::SessionLockQuery not covered` at
+`apply.rs:339`. A clean `.worktrees/t_d4f7618c` reproduced it. The shared
+target had been poisoning the merge-train gate, so it was retired in favour of
+per-checkout `target/` directories.
 
 ## Measured, 2026-12-12
 
-Two checkouts, both `cargo test -p viewport-shell-bridge --lib`, the same runs
-measured against a shared `target/` and against one per checkout:
+At the time the shared target was still in force. Two checkouts, both
+`cargo test -p viewport-shell-bridge --lib`, the same runs measured against a
+shared `target/` and against one per checkout:
 
 | checkout | `#[test]` in source | shared `target/` | own `target/` |
 | --- | --- | --- | --- |
@@ -76,21 +91,21 @@ the same crate in both with one shared `CARGO_TARGET_DIR`, and compare
 
 ## The backstop
 
-The measurement above is why a per-checkout directory is the intuitive answer,
-and it is not the one in force: every copy is another full dependency set on
-the same disk (see [What it costs](#what-it-costs)), so the shared directory
-stays and the staleness it allows is handled by never treating one worktree's
-green as the gate. The merge train builds and tests the *merged* tree in the
-main checkout, from its own sources, so an artifact cross-run by a sibling
-checkout is caught there rather than landing. `AGENTS.md` names the same
-backstop. Treat a green run in a worktree as provisional and that re-gate as
-the correctness check.
+The merge train builds and tests the *merged* tree in the main checkout. With
+per-checkout `target/` that gate builds from its own sources and its own
+artifacts, so it is the correctness check: treat a green run in a worktree as
+provisional and let the merge train confirm it. Sharing the directory defeats
+that role — the main checkout can link a sibling's rlib against clean sources
+(the 2026-12-23 `E0004`) or run a sibling's binary as fresh — so never point
+the merge train or any other checkout at a shared target. `AGENTS.md` names
+the same rule.
 
 ## `scripts/cargo-worktree`
 
-`scripts/cargo-worktree` runs cargo with `CARGO_TARGET_DIR` set to the checkout
-it was invoked from, and exits 2 when an inherited value points outside that
-checkout:
+`scripts/cargo-worktree` is an optional wrapper: it runs cargo with
+`CARGO_TARGET_DIR` set to the checkout it was invoked from, and exits 2 when an
+inherited value, a `--target-dir`, or `--config build.target-dir=...` points
+outside that checkout:
 
 ```sh
 nix develop /home/codebam/git/viewport#rust --command \
@@ -101,20 +116,24 @@ nix develop /home/codebam/git/viewport#rust --command \
 inside a linked worktree fails, because nix tries to fetch the worktree itself
 as a `git+file://` input.)
 
-It is there for a checkout that must not share — a runner with its own disk,
-where the private directory is the point rather than a duplicate. It is not for
-parallel work on the build server: `AGENTS.md` says never to run it there, since
-a private directory per worktree is a full dependency copy each.
+Workers do not need to run it — cargo's default is already this checkout's
+`target/`. It is useful for a shell or script that may carry an inherited
+`CARGO_TARGET_DIR`, or on a runner that wants the refusal enforced;
+`CARGO_WORKTREE_ALLOW_SHARED=1` overrides the check deliberately.
 
 ## What it costs
 
-A test build of `viewport-shell-bridge` and its 42 dependencies came to 270 MB
-and about 35 s from a warm registry cache; a full workspace build is multiple
-GB. Those are per directory, so a per-checkout copy multiplies them by the
-number of worktrees in flight: `target-t_<task>` directories left in the main
-checkout by earlier runs came to 50 GB across six of them, and they were not
-ignored by git either. One shared directory holds one copy, and every checkout
-reuses it.
+Per-checkout directories multiply disk use. A test build of
+`viewport-shell-bridge` and its 42 dependencies came to 270 MB and about 35 s
+from a warm registry cache; a full workspace build is multiple GB. Earlier
+`target-t_<task>` directories left in the main checkout by per-checkout runs
+came to 50 GB across six of them, and they were not ignored by git either;
+today's per-checkout `target/` is gitignored, and the host reclaims stale
+worktree targets with `hermes-sweep-targets` (daily) and `disk-guard.py`
+(which skips worktrees with live `cargo`/`rustc` processes). Cross-worktree
+compile reuse comes from the host's sccache `RUSTC_WRAPPER`
+(`viewport-sccache-rustc`) rather than from sharing a target directory, and
+`CARGO_INCREMENTAL=0` keeps worker target dirs smaller and cacheable.
 
 ## Removing a worktree
 
@@ -122,7 +141,9 @@ reuses it.
 git worktree remove .worktrees/<task>
 ```
 
-There is no build cache inside the worktree to clean up — it lives in the
-shared directory, and removing the worktree leaves it alone for the next
-checkout to reuse. `git worktree remove` refuses when the worktree has
-non-ignored untracked files, which `--force` deletes along with the tree.
+The worktree's `target/` is gitignored and lives inside the worktree, so it
+normally goes away with the tree; if git refuses because of build leftovers,
+remove `.worktrees/<task>/target` first or pass `--force`, which deletes the
+tree. `git worktree remove` refuses when the worktree has non-ignored untracked
+files, which `--force` deletes along with the tree. The host's
+`hermes-sweep-targets` and `disk-guard.py` also reclaim stale worktree targets.

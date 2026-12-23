@@ -99,8 +99,7 @@ hand. The script itself never runs `git add`.
 `scripts/mutants-nightly.sh` runs `cargo-mutants` (27.1.0 in
 `devShells.rust`) over exactly the two scopes the pilot proved, inside
 `nix develop .#rust`. Mutation testing the whole workspace would take
-hours and fight the shared `CARGO_TARGET_DIR` lock, so the nightly
-stays scoped and bounded:
+hours, so the nightly stays scoped and bounded:
 
 ```sh
 scripts/mutants-nightly.sh                                  # --timeout 60 (default)
@@ -120,9 +119,10 @@ pinned everything it found, so re-running it nightly would only
 re-prove a clean surface. Each scope runs with `--no-shuffle` and
 `--timeout 60` per mutant by default; output defaults to
 `mutants.out/nightly` (untracked, never committed; pass `--output DIR`
-to choose). The script never runs `cargo clean`, never touches
-`CARGO_TARGET_DIR`, and takes a per-checkout/output `flock` guard so
-overlapping invocations cannot race the same report dir.
+to choose). The script never runs `cargo clean`, inherits the checkout's own
+`target/` (cargo default; an explicit `CARGO_TARGET_DIR` is not overridden),
+and takes a per-checkout/output `flock` guard so overlapping invocations
+cannot race the same report dir.
 
 One counts line is printed per scope:
 
