@@ -460,6 +460,17 @@ pub enum Request {
     #[serde(rename = "session.query")]
     SessionQuery,
 
+    /// Ask whether the session is locked right now.
+    ///
+    /// `session.lock`/`session.unlock` are broadcast edges, so a client that
+    /// connects while the session is already locked has missed the edge and
+    /// cannot tell a locked session from an unlocked one. This is the
+    /// authoritative read: the compositor answers the asker alone with a
+    /// `session.lock.state`, whether or not a lock event ever reached that
+    /// connection.
+    #[serde(rename = "session.lock.query")]
+    SessionLockQuery,
+
     /// Lock the session now.
     ///
     /// The power menu's Lock row, and anything else that wants the one thing

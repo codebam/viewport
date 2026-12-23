@@ -17,8 +17,8 @@ side (`tests/shell.test.js` stubs the DOM — it never starts a compositor).
 
 ## How the count was done
 
-- **157 distinct wire names at current tip** (114 `Request` variants in
-  `crates/viewport-ipc/src/request.rs` and 47 `Event` variants in
+- **159 distinct wire names at current tip** (115 `Request` variants in
+  `crates/viewport-ipc/src/request.rs` and 48 `Event` variants in
   `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock`,
   `shell.command` and `tray.menu.closed` appear in both). The original
   2026-11-11 sweep below covered the 115 wire types that existed then
@@ -96,6 +96,8 @@ acceptance plus liveness rather than an error.
 | `shell.overview` | — | `shell-session-ipc` (accept; window still listed) | pass (acceptance) |
 | `session.save` | — | `shell-session-ipc` (round-trip via `session.query`) | pass |
 | `session.query` | — | `shell-session-ipc` (`session.restore` fields) | pass |
+| `session.lock.query` | — | `mcp_bridge` (authoritative unlocked/locked answer to a fresh connection) | pass |
+| `session.lock.state` | — | `mcp_bridge` (`session.lock.query` answer, locked false then true) | pass |
 | `session.lock` | `lock-builtin` (black screen + log) | `shell-session-ipc` (`session.lock` event fields) | pass |
 | `session.lock.drawn` | `lock-builtin` | `shell-session-ipc` (stale dropped + current heard, log) | pass |
 | `session.unlock` | `lock-builtin` (wrong password stays locked) | `shell-session-ipc` (stale dropped; wrong password → `session.lock.error`) | pass (valid-password unlock needs real credentials, see below) |

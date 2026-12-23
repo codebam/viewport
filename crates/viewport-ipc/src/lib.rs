@@ -414,6 +414,7 @@ fn is_known_type(name: &str) -> bool {
             | "session.save"
             | "session.query"
             | "session.lock"
+            | "session.lock.query"
             | "session.lock.drawn"
             | "session.unlock"
             | "notification.action"
@@ -623,7 +624,7 @@ mod tests {
         let declared = crate::schema::request_variants();
         assert_eq!(
             declared.len(),
-            114,
+            115,
             "Request variant count drifted: {declared:?}"
         );
         for variant in declared {
@@ -635,7 +636,7 @@ mod tests {
         }
     }
 
-    /// Exact wire vocabulary: 114 `Request` + 47 `Event` = 157 distinct
+    /// Exact wire vocabulary: 115 `Request` + 48 `Event` = 159 distinct
     /// names, with 4 bidirectional overlaps. Pinning the counts (rather
     /// than `>=` floors) makes enum/classifier/docs drift fail here.
     #[test]
@@ -649,8 +650,8 @@ mod tests {
             .iter()
             .map(|v| v.wire_name)
             .collect();
-        assert_eq!(request.len(), 114, "Request count drifted");
-        assert_eq!(event.len(), 47, "Event count drifted");
+        assert_eq!(request.len(), 115, "Request count drifted");
+        assert_eq!(event.len(), 48, "Event count drifted");
         let overlap: HashSet<&str> = request.intersection(&event).copied().collect();
         assert_eq!(
             overlap,
@@ -664,7 +665,7 @@ mod tests {
         );
         assert_eq!(
             request.union(&event).count(),
-            157,
+            159,
             "distinct wire-name count drifted"
         );
     }

@@ -196,6 +196,23 @@ fn acts_while_locked(request: &Request) -> bool {
     )
 }
 
+/// The request the locked gate refused only because it drives the seat.
+///
+/// Those used to be dropped with nothing but a log line while every other
+/// refused request was either answered or was a shell bookkeeping message; a
+/// script or the MCP bridge got a barrier success for a key that never moved.
+/// Naming the wire message here lets `apply` answer the sender with a real
+/// `error` while leaving the wider refusal set alone.
+fn locked_input_context(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::InputKey { .. } => Some("input.key"),
+        Request::InputButton { .. } => Some("input.button"),
+        Request::InputPointer { .. } => Some("input.pointer"),
+        Request::InputScroll { .. } => Some("input.scroll"),
+        _ => None,
+    }
+}
+
 /// Whether carrying this request out only asks for state, changing nothing.
 ///
 /// The control socket is shared by the shell, by scripts and — through a
@@ -203,9 +220,14 @@ fn acts_while_locked(request: &Request) -> bool {
 /// answer for any same-user client. Everything else acts on the session, the
 /// desktop or the host, and is held to the sender check in `apply`.
 ///
-/// `OskKey` is deliberately absent from `acts_while_locked`: a synthetic key
-/// still has to reach the lock screen, so its refusal happens per key in
-/// `inject_key`.
+/// `OskKey` is deliberately absent from `acts_while_locked`: the built-in
+/// lock screen has its own on-screen keyboard, and that is the only synthetic
+/// key allowed to reach the password field while locked. `apply` gates it on
+/// the sender being a supervised shell connection (or client zero, the
+/// in-process page) and on the shell-owned lock screen actually drawing;
+/// every other sender — `viewport msg`, the MCP bridge, any trusted script —
+/// is refused with an `osk.key` error. The lock-screen keyboard still types
+/// through this path, which is why it cannot simply be in `acts_while_locked`.
 fn reads_only(request: &Request) -> bool {
     // `SessionQuery` looks like a read but is not one: while locked it
     // withdraws the lock screen state and asks the page to draw the lock
@@ -231,6 +253,7 @@ fn reads_only(request: &Request) -> bool {
             | Request::NotificationList
             | Request::OutputQuery
             | Request::ExtensionsQuery
+            | Request::SessionLockQuery
     )
 }
 
@@ -333,7 +356,33 @@ pub fn apply(state: &mut ViewportState, request: Request) {
     // these do not need the focus to matter.
     if state.locked && acts_while_locked(&request) {
         tracing::warn!("refusing {request:?} while the session is locked");
+        if let Some(context) = locked_input_context(&request) {
+            reject(
+                state,
+                context,
+                "the session is locked; synthetic input is refused while the lock screen is up",
+            );
+        }
         return;
+    }
+    // The one synthetic-key exception: the built-in lock screen's own
+    // on-screen keyboard is driven by the supervised shell connection (or the
+    // in-process page), and a desk with no keyboard needs it to type the
+    // password. Anything else — the MCP bridge, `viewport msg`, a script —
+    // must not be able to reach that password field while locked, so it gets
+    // a structured error instead of an injected key.
+    if state.locked && matches!(request, Request::OskKey { .. }) {
+        let client = state.dispatch_client;
+        let from_shell = client == 0 || state.shell_for_client(client).is_some();
+        if !from_shell || !state.lock_owned_by_shell || !state.lock_screen_is_drawing() {
+            tracing::warn!("refusing osk.key while the session is locked");
+            reject(
+                state,
+                "osk.key",
+                "the session is locked; synthetic keys are refused while the lock screen is up",
+            );
+            return;
+        }
     }
 
     match request {
@@ -886,6 +935,16 @@ pub fn apply(state: &mut ViewportState, request: Request) {
             }
         }
 
+        // The authoritative read behind `session.lock`/`session.unlock`:
+        // answered to the asker alone, from the compositor's own `locked`
+        // flag, so a connection that began after the lock started can still
+        // find out before it tries to inject anything.
+        Request::SessionLockQuery => {
+            let locked = state.locked;
+            let client = state.dispatch_client;
+            state.answer(client, &Event::SessionLockState { locked });
+        }
+
         // The one thing the `lock` binding, the idle deadline and the lid all
         // do. Nothing here decides what locking means; `lock_session` does,
         // once, from the config.
@@ -1318,7 +1377,22 @@ pub fn apply(state: &mut ViewportState, request: Request) {
         // See `Request::OskKey`'s doc comment for why this is `inject_keysym`
         // and not `commit_string` through the input-method path.
         Request::OskKey { keysym, pressed } => {
-            state.inject_keysym(keysym, pressed);
+            // `inject_keysym` answers whether the active keymap had a key for
+            // this symbol. Discarding it turned a non-US layout or an
+            // unsupported character into `ok: true` with a silent no-op; the
+            // caller gets the refusal instead, against `osk.key`.
+            if !state.inject_keysym(keysym, pressed) {
+                let name = smithay::input::keyboard::xkb::keysym_get_name(
+                    smithay::input::keyboard::Keysym::new(keysym),
+                );
+                reject(
+                    state,
+                    "osk.key",
+                    &format!(
+                        "no key in the active keyboard layout produces keysym {keysym:#x} ({name})"
+                    ),
+                );
+            }
         }
 
         // The two radios. Everything here is handed straight to the worker
@@ -1712,6 +1786,11 @@ mod tests {
         assert!(reads_only(&Request::OutputQuery));
         assert!(!moves_focus(&Request::OutputQuery));
         assert!(!acts_while_locked(&Request::OutputQuery));
+        // Lock state is a read too: it names what the screen is already
+        // showing and is answered to the asker alone.
+        assert!(reads_only(&Request::SessionLockQuery));
+        assert!(!moves_focus(&Request::SessionLockQuery));
+        assert!(!acts_while_locked(&Request::SessionLockQuery));
         // The draw hints belong to the same negative space: they change what
         // a frame is made of, not where the keyboard is or what the session
         // does, and behind a lock screen there is nothing to blur anyway —
@@ -1779,6 +1858,7 @@ mod tests {
                 "LauncherQuery",
                 "OutputQuery",
                 "ExtensionsQuery",
+                "SessionLockQuery",
             ],
             "a read: they answer the asker from data the compositor already owns and change nothing",
         ),
@@ -1819,8 +1899,10 @@ mod tests {
         ),
         (
             &["OskKey"],
-            "a synthetic key has to reach the lock screen; `inject_key` refuses it per key where \
-             it would not",
+            "the built-in lock screen's own on-screen keyboard (and only that) needs to reach \
+             its password field: `apply` allows it while locked only from a supervised shell \
+             connection and when the shell-owned lock is drawing, and refuses every other \
+             sender with an `osk.key` error; `inject_key` still holds its own lock floor",
         ),
         (
             &["NotificationDismiss", "NotificationExpire", "NotificationForget"],
