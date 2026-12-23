@@ -64,7 +64,13 @@
 //                      adding a dependency is outside this change's file set;
 //                      grim is already the documented screenshot path for the
 //                      Node server and the dsh plugin, and it stays a spawn
-//                      only for screenshots, not for capture/actions.
+//                      only for screenshots, not for capture/actions. The call
+//                      can select one output (`output`), crop to one captured
+//                      window's placed rect (`window`, a token or id from the
+//                      latest capture), and downscale the returned image with
+//                      `scale` in (0.0, 1.0] (grim's image scale factor,
+//                      aspect ratio preserved). No selector preserves the
+//                      full-desktop default and opens no control socket.
 //
 // Locked-session refusals: the compositor refuses input.*/view.focus silently
 // while the lock screen is up (apply.rs's locked gate sends no error), so a
@@ -166,7 +172,11 @@ The `viewport` tool drives the real Viewport desktop this harness runs at, over 
 one persistent control-socket connection. Start with `capture`: it returns a \
 snapshot_id, the focused window, an opaque token (sXXXXXXXX:ID) for every \
 mapped window, and each window's AT-SPI-indexed `elements` with tokens \
-(sXXXXXXXX:ID:eN). Act on a window's pixels with its `token` (click/scroll/\
+(sXXXXXXXX:ID:eN). `screenshot` returns a PNG; pass `output` (an output name, \
+e.g. a window's `output` from capture) to capture one screen, `window` (a \
+token or id from capture) to capture that window's rect, or `scale` in \
+(0.0, 1.0] to downscale the image (aspect ratio preserved); with no selector \
+it captures the full desktop. Act on a window's pixels with its `token` (click/scroll/\
 type/key/set_value), or act in the background on an accessible element with \
 `element` (an element token, or an index plus the window token) for click/\
 set_value/type. Element actions use AT-SPI (DoAction, Value.CurrentValue, \
@@ -3068,6 +3078,146 @@ fn modifier_keysym(name: &str) -> Option<u32> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum WindowSelector {
+    Token(String),
+    Id(u32),
+}
+
+/// Parse the screenshot-only `output`/`screen` selection. `screen` is accepted
+/// as an alias for `output` so either spelling reaches the same grim `-o`.
+fn screenshot_output(args: &Map<String, Value>) -> Result<Option<String>, ToolError> {
+    let output = opt_string(args, "output")?;
+    let screen = opt_string(args, "screen")?;
+    let chosen =
+        match (output, screen) {
+            (Some(a), Some(b)) if a.trim() != b.trim() => return Err(invalid(
+                "`output` and `screen` are aliases for the same selection; pass one output name",
+            )),
+            (Some(a), _) | (_, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+    let Some(name) = chosen else {
+        return Ok(None);
+    };
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("`output` must be a non-empty output name"));
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "`output` `{trimmed}` is not a valid output name"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Parse screenshot window selection: `window` (token string or integer id),
+/// `window_id` (integer id alias), or `token` (window token alias). Selectors
+/// naming the same target are harmless; two different ones are refused rather
+/// than guessed.
+fn screenshot_window_selector(
+    args: &Map<String, Value>,
+) -> Result<Option<WindowSelector>, ToolError> {
+    let window = match args.get("window") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) => Some(WindowSelector::Token(token.clone())),
+        Some(Value::Number(number)) => {
+            let id = number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    invalid("`window` as a number must be a non-negative integer window id")
+                })?;
+            Some(WindowSelector::Id(id))
+        }
+        Some(_) => {
+            return Err(invalid(
+                "`window` must be a window token string or a window id integer",
+            ))
+        }
+    };
+    let window_id_alias = opt_u32(args, "window_id")?.map(WindowSelector::Id);
+    let token_alias = opt_string(args, "token")?.map(WindowSelector::Token);
+    let mut chosen: Option<WindowSelector> = None;
+    for candidate in [window, window_id_alias, token_alias].into_iter().flatten() {
+        if let Some(previous) = &chosen {
+            if *previous != candidate {
+                return Err(invalid(
+                    "`window`, `window_id` and `token` name different windows; pass one selector",
+                ));
+            }
+        } else {
+            chosen = Some(candidate);
+        }
+    }
+    Ok(chosen)
+}
+
+/// Parse the relative screenshot scale. Only downscaling is accepted: 1.0 is
+/// the unscaled capture, and values in (0.0, 1.0) ask grim for a smaller image
+/// with the aspect ratio preserved.
+fn screenshot_scale(args: &Map<String, Value>) -> Result<Option<f64>, ToolError> {
+    let Some(scale) = opt_f64(args, "scale")? else {
+        return Ok(None);
+    };
+    if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+        return Err(invalid(
+            "`scale` must be a number in (0.0, 1.0] (1.0 is the unscaled capture)",
+        ));
+    }
+    Ok(Some(scale))
+}
+
+/// Resolve a screenshot window selector against the latest capture, without
+/// connecting: a screenshot with no selector must open no control socket, and
+/// a selector with no capture is refused as stale_token just like an action.
+fn resolve_screenshot_window(
+    bridge: &Bridge,
+    selector: &WindowSelector,
+) -> Result<(u32, Rect), ToolError> {
+    let (view_id, window) = match selector {
+        WindowSelector::Token(token) => bridge.resolve_token(token)?,
+        WindowSelector::Id(id) => {
+            let snapshot = bridge.current.as_ref().ok_or_else(|| {
+                ToolError::new(
+                    "stale_token",
+                    "no capture has been taken yet; call capture first",
+                )
+            })?;
+            let window = snapshot.windows.get(id).cloned().ok_or_else(|| {
+                ToolError::new(
+                    "no_such_view",
+                    format!(
+                        "window {id} is not in snapshot {}; capture again",
+                        snapshot.id()
+                    ),
+                )
+            })?;
+            (*id, window)
+        }
+    };
+    let rect = window.rect.ok_or_else(|| {
+        ToolError::new(
+            "no_rect",
+            format!(
+                "window {view_id} has no placed rect in the snapshot; the shell has not laid \
+                 it out yet — wait and capture again"
+            ),
+        )
+    })?;
+    if rect.width <= 0 || rect.height <= 0 {
+        return Err(ToolError::new(
+            "no_rect",
+            format!(
+                "window {view_id} has an empty placed rect ({}x{})",
+                rect.width, rect.height
+            ),
+        ));
+    }
+    Ok((view_id, rect))
+}
+
 /// One chord into its canonical spelling and `osk.key` messages. Modifiers
 /// press in canonical order (ctrl, alt, shift, super), the key taps, and the
 /// modifiers release in reverse.
@@ -3156,7 +3306,23 @@ fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (Some(width), Some(height))
 }
 
-fn take_screenshot() -> Result<(Value, String), ToolError> {
+fn take_screenshot(
+    bridge: &Bridge,
+    args: &Map<String, Value>,
+) -> Result<(Value, String), ToolError> {
+    let selection = screenshot_output(args)?;
+    let selector = screenshot_window_selector(args)?;
+    let scale = screenshot_scale(args)?;
+    if selection.is_some() && selector.is_some() {
+        return Err(invalid(
+            "`output` and `window` select different screenshot targets; pass one, or neither \
+             for the full desktop",
+        ));
+    }
+    let window = match selector {
+        Some(selector) => Some(resolve_screenshot_window(bridge, &selector)?),
+        None => None,
+    };
     let grim = std::env::var("VIEWPORT_MCP_GRIM")
         .ok()
         .filter(|value| !value.is_empty())
@@ -3172,6 +3338,20 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(output) = &selection {
+        command.args(["-o", output]);
+    }
+    if let Some((_, rect)) = &window {
+        command.args([
+            "-g",
+            &format!("{},{} {}x{}", rect.x, rect.y, rect.width, rect.height),
+        ]);
+    }
+    if let Some(scale) = scale {
+        if scale < 1.0 {
+            command.args(["-s", &format!("{scale}")]);
+        }
+    }
 
     // Harnesses launched from a service have no Wayland variables, but the
     // compositor's socket name carries the display it listens on; recovering it
@@ -3230,7 +3410,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
     }
     let (width, height) = png_dimensions(&bytes);
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let meta = json!({
+    let mut meta = json!({
         "ok": true,
         "action": "screenshot",
         "via": "grim",
@@ -3240,6 +3420,16 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
         "height": height,
         "note": "grim is the documented per-image fallback spawn; capture and actions stay on the one control-socket connection",
     });
+    if let Some(output) = &selection {
+        meta["output"] = json!(output);
+    }
+    if let Some((window_id, rect)) = &window {
+        meta["window"] = json!(window_id);
+        meta["window_rect"] = rect.to_json();
+    }
+    if let Some(scale) = scale {
+        meta["scale"] = json!(scale);
+    }
     Ok((meta, data))
 }
 
@@ -3249,7 +3439,7 @@ fn take_screenshot() -> Result<(Value, String), ToolError> {
 fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
+        "description": "Persistent Viewport computer-use bridge: capture returns a snapshot_id, the focused window id, an opaque per-window token (sXXXXXXXX:ID) for every mapped window, and each window's AT-SPI elements with tokens (sXXXXXXXX:ID:eN) plus structured degradation codes when no a11y bus/app is present; click/scroll/type/key/set_value act by window token (seat injection: path foreground/pixel, verified=false) or by `element` on the AT-SPI accessible in the background (path=ax, verified=true/effect=confirmed only after AX read-back); capture_after=true embeds a diff capture in the same call; wait_for waits on view.focused/added/props with a timeout; run_steps batches up to 64 actions with one trailing diff observe; screenshot captures the desktop, one `output`, one captured `window`'s rect, or a scaled image with `scale` in (0.0, 1.0]. A token from an earlier capture is refused as stale_token: re-capture (or use the after_capture tokens) before the next token action.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -3265,7 +3455,19 @@ fn tool_schema() -> Value {
                 },
                 "token": {
                     "type": "string",
-                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to."
+                    "description": "Opaque per-window token `sXXXXXXXX:ID` from the latest capture (click/scroll/type/key/set_value/move, or an alias for `window` on screenshot). Expired tokens are refused with code stale_token. For `element` as an integer index, names the window whose element list index refers to."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "For screenshot: capture only this output/screen by name (the `output` field of a window from capture, or `output.query`); `screen` is accepted as an alias. Omit for the full desktop. Mutually exclusive with `window`."
+                },
+                "window": {
+                    "type": ["string", "integer"],
+                    "description": "For screenshot: capture only this window's placed rect. Either a window token `sXXXXXXXX:ID` or an integer window id from the latest capture (`window_id` and `token` are accepted as aliases); requires a prior capture in this session and expires with its snapshot (stale_token). Mutually exclusive with `output`."
+                },
+                "scale": {
+                    "type": "number",
+                    "description": "For screenshot: relative scale factor in (0.0, 1.0] for the returned image (1.0 = unscaled capture; smaller values downscale, preserving aspect ratio) to save tokens/bandwidth."
                 },
                 "element": {
                     "type": ["string", "integer"],
@@ -3353,7 +3555,7 @@ fn call_tool(bridge: &mut Bridge, params: &Value) -> Value {
         None => return tool_error_result(&invalid("`action` is required and must be a string")),
     };
     let outcome: Result<Value, ToolError> = match action.as_str() {
-        "screenshot" => match take_screenshot() {
+        "screenshot" => match take_screenshot(bridge, &arguments) {
             Ok((meta, data)) => {
                 return json!({
                     "content": [
@@ -3592,6 +3794,134 @@ mod tests {
         );
         let refused = type_messages("\u{0007}").expect_err("control refused");
         assert_eq!(refused.code, "invalid_argument");
+    }
+
+    #[test]
+    fn screenshot_selection_parses_output_window_and_scale() {
+        let args = json!({"output": " DP-1 ", "scale": 0.5})
+            .as_object()
+            .expect("args object")
+            .clone();
+        assert_eq!(
+            screenshot_output(&args).expect("output").as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(screenshot_scale(&args).expect("scale"), Some(0.5));
+        assert_eq!(screenshot_window_selector(&args).expect("window"), None);
+
+        // `screen` is an alias, and disagreeing aliases are refused.
+        let alias = json!({"screen": "HDMI-A-1"})
+            .as_object()
+            .expect("alias")
+            .clone();
+        assert_eq!(
+            screenshot_output(&alias).expect("screen").as_deref(),
+            Some("HDMI-A-1")
+        );
+        let both = json!({"output": "DP-1", "screen": "DP-2"})
+            .as_object()
+            .expect("both")
+            .clone();
+        assert_eq!(
+            screenshot_output(&both).expect_err("conflict").code,
+            "invalid_argument"
+        );
+        for bad in [json!(""), json!("   "), json!("-o")] {
+            let bad_args = json!({"output": bad})
+                .as_object()
+                .expect("bad output")
+                .clone();
+            assert_eq!(
+                screenshot_output(&bad_args).expect_err("bad output").code,
+                "invalid_argument"
+            );
+        }
+
+        // Scale is strictly (0.0, 1.0], and 1.0 stays the unscaled capture.
+        for good in [json!(1), json!(1.0), json!(0.25), json!(0.999)] {
+            let good_args = json!({"scale": good})
+                .as_object()
+                .expect("good scale")
+                .clone();
+            assert!(screenshot_scale(&good_args).expect("scale").is_some());
+        }
+        for bad in [
+            json!(0),
+            json!(0.0),
+            json!(-0.5),
+            json!(1.0001),
+            json!("0.5"),
+            json!(true),
+        ] {
+            let bad_args = json!({"scale": bad})
+                .as_object()
+                .expect("bad scale")
+                .clone();
+            assert_eq!(
+                screenshot_scale(&bad_args).expect_err("bad scale").code,
+                "invalid_argument",
+                "scale {bad} must be refused"
+            );
+        }
+
+        // Window selection accepts a token, an integer id, or the token alias.
+        let token = json!({"window": "s01a2b3c4:12"})
+            .as_object()
+            .expect("token")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&token).expect("token selector"),
+            Some(WindowSelector::Token("s01a2b3c4:12".into()))
+        );
+        let id = json!({"window": 12}).as_object().expect("id").clone();
+        assert_eq!(
+            screenshot_window_selector(&id).expect("id selector"),
+            Some(WindowSelector::Id(12))
+        );
+        let alias = json!({"token": "s01a2b3c4:12"})
+            .as_object()
+            .expect("alias")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&alias).expect("alias selector"),
+            Some(WindowSelector::Token("s01a2b3c4:12".into()))
+        );
+        let id_alias = json!({"window_id": 12})
+            .as_object()
+            .expect("id alias")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&id_alias).expect("id alias selector"),
+            Some(WindowSelector::Id(12))
+        );
+        let id_both = json!({"window": 12, "window_id": 12})
+            .as_object()
+            .expect("duplicate id")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&id_both).expect("duplicate id selector"),
+            Some(WindowSelector::Id(12))
+        );
+        let conflict = json!({"window": 12, "token": "s01a2b3c4:13"})
+            .as_object()
+            .expect("conflict")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&conflict)
+                .expect_err("window/token conflict")
+                .code,
+            "invalid_argument"
+        );
+        let bad_window = json!({"window": -1})
+            .as_object()
+            .expect("negative id")
+            .clone();
+        assert_eq!(
+            screenshot_window_selector(&bad_window)
+                .expect_err("negative id")
+                .code,
+            "invalid_argument"
+        );
     }
 
     #[test]
