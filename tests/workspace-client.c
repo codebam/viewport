@@ -221,7 +221,7 @@ int main(void)
 	 * resulting workspace.request on the control socket. */
 	ext_workspace_handle_v1_activate(state.handle);
 	ext_workspace_manager_v1_commit(state.manager);
-	wl_display_flush(display);
+	wl_display_roundtrip(display);
 
 	printf("ok   activate + commit sent\n");
 	wl_display_disconnect(display);

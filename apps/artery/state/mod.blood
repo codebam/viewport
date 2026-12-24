@@ -220,7 +220,14 @@ pub fn ArteryState.compose_outputs(mut r#self: ArteryState, now_ms: u64) -> Vec<
         )
         frames.push(move f)
     }
-    if r#self.ipc.shell_pid > 0 {
+    let shell_connected = false
+    for ci in 0..r#self.ipc.clients.len() {
+        if !r#self.ipc.clients[ci].dead && r#self.ipc.clients[ci].is_shell {
+            shell_connected = true
+            break
+        }
+    }
+    if shell_connected {
         r#self.lock_power.on_frame_presented()
     }
     frames

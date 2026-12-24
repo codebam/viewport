@@ -426,7 +426,7 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
     rt.display.flush()
 }
 
-priv fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     if is_primary {
         rt.xw.wl_primary_mimes = mimes.clone()
         rt.xw.wl_primary_bytes = bytes.clone()
@@ -467,7 +467,7 @@ priv fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary:
     }
 }
 
-priv fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     if is_primary {
         rt.xw.wl_primary_mimes = []
         rt.xw.wl_primary_bytes = []
@@ -889,27 +889,7 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "clipboard.paste" {
-        let id = (try { cur.field("id")? } catch { std.json.Bad { .. } => return }).as_u64() catch { std.json.Bad { .. } => return }
-        for i in 0..rt.xw.clip_history.len() {
-            if rt.xw.clip_history[i].id == id {
-                let e = rt.xw.clip_history[i].clone()
-                rt.xw.wl_clip_mimes = [e.mime.clone()]
-                rt.xw.wl_clip_bytes = e.bytes.clone()
-                rt.xw.clip_is_x11 = false
-                rt.xw.clip_active = true
-                rt.broadcast_wl_offer(false, [e.mime.clone()], false)
-                if rt.x11wm.is_some() {
-                    let taken = rt.x11wm.clone()
-                    rt.x11wm = .None
-                    if taken is .Some(wm_in) {
-                        let wm = wm_in.clone()
-                        wm.notify_wayland_clipboard([e.mime], e.bytes, 0u32)
-                        rt.x11wm = .Some(move wm)
-                    }
-                }
-                return
-            }
-        }
+        // Handled by main.blood via state.pending_clip_paste_id + publish_clipboard_bytes.
         return
     }
     if req_type == "clipboard.forget" {
@@ -1088,6 +1068,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.xw.clip_is_x11 = false
                 rt.xw.wl_clip_bytes = []
                 rt.xw.wl_clip_mimes = []
+                rt.handlers.selection.clear_clipboard()
                 rt.broadcast_wl_offer(false, [], true)
             }
             if prim_changed {

@@ -401,13 +401,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
         if state.pending_clip_paste_id is .Some(cid) {
             state.pending_clip_paste_id = .None
-            let _ = artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid)
+            if artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid) {
+                rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false)
+            }
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.display.flush()
         }
         if state.pending_clip_forget {
             state.pending_clip_forget = false
             artery.runtime_lock_clip.forget_clipboard(mut rt.lc, mut rt.handlers.selection)
+            rt.clear_clipboard(false)
+            rt.xw.clip_history = []
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.display.flush()
         }
